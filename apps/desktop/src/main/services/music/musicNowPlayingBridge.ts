@@ -3,10 +3,10 @@ import { musicArtworkUrl, type MusicCommand, type MusicState } from "../../../sh
 import type { NowPlayingService } from "../home/nowPlayingService";
 
 /**
- * Puts the Music tab's player (Apple Music, or the Spotify device ADE drives)
+ * Puts the Music tab's player (Apple Music, or the Spotify app)
  * in the home page's Now Playing list.
  *
- * While ADE's own player has a track loaded it is a Now Playing source (the
+ * While that player has a track loaded it is a Now Playing source (the
  * first one while it plays) and the widget's buttons drive it; when it has
  * nothing loaded (signed out, unloaded with no track, never started) it leaves
  * the list to the browser tabs and other apps.
@@ -14,6 +14,8 @@ import type { NowPlayingService } from "../home/nowPlayingService";
 export function createMusicNowPlayingBridge(args: {
   nowPlaying: () => NowPlayingService | null;
   command: (command: MusicCommand) => Promise<unknown>;
+  /** A browser tab started to play sound. */
+  otherSound: () => void;
 }): (state: MusicState) => void {
   let latest: HomeNowPlayingState = { available: true, session: null, source: "ade-music" };
   let push: ((state: HomeNowPlayingState) => void) | null = null;
@@ -47,8 +49,8 @@ export function createMusicNowPlayingBridge(args: {
         updatedAt: state.playback.positionAt,
         canPlay: true,
         canPause: true,
-        canNext: true,
-        canPrevious: true,
+        canNext: state.app?.can.next ?? true,
+        canPrevious: state.app?.can.previous ?? true,
         artwork: musicArtworkUrl(track.artwork, 192),
       },
     };
@@ -58,6 +60,7 @@ export function createMusicNowPlayingBridge(args: {
         command: async (command) => {
           await args.command({ type: command });
         },
+        otherSound: args.otherSound,
       });
     }
     push(latest);

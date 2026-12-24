@@ -563,7 +563,7 @@ existing `ade_feature_used` budget.
 (`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
 records why a ready automatic update waited: closed `defer_*` outcomes only
 (`defer_os_active`, `defer_runtime_busy`, `defer_unsaved_editors`,
-`defer_voice_dictation`, `defer_recording`, `defer_remote_interaction`,
+`defer_voice_dictation`, `defer_recording`, `defer_music`, `defer_remote_interaction`,
 `defer_scheduled_work`, `defer_power_event`, `defer_safety_check`,
 `defer_agents_running`, `defer_work_unknown`). Never file paths, project names,
 versions, or error strings. A four-hour dedupe key per action and outcome bounds

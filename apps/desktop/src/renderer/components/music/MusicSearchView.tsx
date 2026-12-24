@@ -1,56 +1,59 @@
 import React from "react";
-import { CircleNotch, MagnifyingGlass, Play, WarningCircle, X } from "@phosphor-icons/react";
+import { CircleNotch, MagnifyingGlass, WarningCircle, X } from "@phosphor-icons/react";
 
 import type { MusicItem, MusicSearchResult, MusicSearchScope } from "../../../shared/types/music";
-import { MusicArt, MusicEmpty, SongRow } from "./musicParts";
+import { MusicEmpty, SongRow } from "./musicParts";
 import { isNowPlayingItem, queueActions, queueFromList } from "./musicQueue";
-import { TileSection, useLoad, type RowProps } from "./musicViewParts";
-import { useMusicProvider, useMusicProviderName } from "./musicProvider";
+import { FeatureCard, TileSection, useLoad, type RowProps } from "./musicViewParts";
 import { MusicSignedOutHome } from "./MusicWelcome";
 
 /** Quick searches for the empty search page: a tap fills the field. */
 const SEARCH_IDEAS = ["Deep focus", "Lo-fi beats", "Synthwave", "Jazz for work", "Film scores", "Ambient", "Classical piano", "Coding mix"];
 
+/** What was searched last, so Back from an album (or another tab) finds it again. */
+let lastSearch: { term: string; scope: MusicSearchScope } = { term: "", scope: "catalog" };
+
 export function SearchView({
   authorized,
-  pendingTerm,
-  onConsumePending,
+  focusOnOpen,
+  onSearched,
   nowPlayingId,
   isPlaying,
   onOpen,
   onPlayContainer,
 }: RowProps & {
   authorized: boolean;
-  pendingTerm: string | null;
-  onConsumePending: () => void;
+  focusOnOpen: boolean;
+  /** There is something typed to find. */
+  onSearched: () => void;
   onOpen: (item: MusicItem) => void;
   onPlayContainer: (item: MusicItem, shuffle?: boolean) => void;
 }) {
-  const provider = useMusicProvider();
-  const providerName = useMusicProviderName();
-  const [term, setTerm] = React.useState("");
-  const [debounced, setDebounced] = React.useState("");
-  const [scope, setScope] = React.useState<MusicSearchScope>("catalog");
-  const inputRef = React.useRef<HTMLInputElement>(null);
+  const [term, setTerm] = React.useState(lastSearch.term);
+  const [debounced, setDebounced] = React.useState(lastSearch.term.trim());
+  const [scope, setScope] = React.useState<MusicSearchScope>(lastSearch.scope);
   React.useEffect(() => {
-    if (pendingTerm) {
-      setTerm(pendingTerm);
-      setDebounced(pendingTerm);
-      setScope("catalog");
-      onConsumePending();
-    }
-  }, [pendingTerm, onConsumePending]);
+    lastSearch = { term, scope };
+  }, [term, scope]);
+  const inputRef = React.useRef<HTMLInputElement>(null);
   React.useEffect(() => {
     const id = window.setTimeout(() => setDebounced(term.trim()), 280);
     return () => window.clearTimeout(id);
   }, [term]);
-  React.useEffect(() => inputRef.current?.focus(), []);
-  const effectiveScope: MusicSearchScope = authorized && provider !== "spotify" ? scope : "catalog";
+  React.useEffect(() => {
+    if (debounced) onSearched();
+  }, [debounced, onSearched]);
+  // Not when coming back to earlier results: Space plays and pauses there.
+  React.useEffect(() => {
+    if (focusOnOpen) inputRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const effectiveScope: MusicSearchScope = authorized ? scope : "catalog";
   const { data, error, loading } = useLoad<MusicSearchResult>(
-    (debounced && (authorized || provider !== "spotify")) ? () => window.ade!.music!.search({ term: debounced, scope: effectiveScope, limit: 20 }) : null,
+    debounced ? () => window.ade!.music!.search({ term: debounced, scope: effectiveScope, limit: 20 }) : null,
     [debounced, effectiveScope],
   );
-  const results = debounced ? data : null;
+  const results = debounced && !error ? data : null;
   const songs = results?.songs ?? [];
   // Library-scope results are library songs: queue them by catalog id.
   const playSongs = (index: number) => queueFromList(songs, index);
@@ -64,7 +67,7 @@ export function SearchView({
             ref={inputRef}
             value={term}
             onChange={(event) => setTerm(event.target.value)}
-            placeholder={effectiveScope === "library" ? "Search your library" : `Search ${providerName}`}
+            placeholder={effectiveScope === "library" ? "Search your library" : "Search Apple Music"}
             aria-label="Search"
             data-testid="music-search-input"
           />
@@ -74,17 +77,17 @@ export function SearchView({
           ) : null}
         </label>
         <div className="kit-seg" data-case="sentence" role="tablist">
-          <button type="button" role="tab" aria-selected={effectiveScope === "catalog"} onClick={() => setScope("catalog")}>{providerName}</button>
-          {provider !== "spotify" ? <button
+          <button type="button" role="tab" aria-selected={effectiveScope === "catalog"} onClick={() => setScope("catalog")}>Apple Music</button>
+          <button
             type="button"
             role="tab"
             aria-selected={effectiveScope === "library"}
             onClick={() => setScope("library")}
             disabled={!authorized}
-            title={authorized ? undefined : `Connect ${providerName} to search your library`}
+            title={authorized ? undefined : "Connect Apple Music to search your library"}
           >
             Library
-          </button> : null}
+          </button>
         </div>
       </div>
       <div className="ade-music-scroll">
@@ -92,7 +95,7 @@ export function SearchView({
         {!debounced ? (
           authorized ? (
             <div className="ade-music-search-start">
-              <MusicEmpty icon={<MagnifyingGlass size={22} />} title="Search songs, albums, playlists and artists" hint={provider === "spotify" ? "Results play straight from Spotify." : "Results play straight from Apple Music."} />
+              <MusicEmpty icon={<MagnifyingGlass size={22} />} title="Search songs, albums, playlists and artists" hint="Results play straight from Apple Music." />
               <div className="ade-music-ideas-label">Try</div>
               <div className="ade-music-ideas" aria-label="Search ideas">
                 {SEARCH_IDEAS.map((idea) => (
@@ -134,7 +137,7 @@ export function SearchView({
           <MusicEmpty
             icon={<MagnifyingGlass size={22} />}
             title={`Nothing found for “${debounced}”`}
-            hint={effectiveScope === "library" ? `Try ${providerName} instead of your library.` : "Check the spelling, or try an artist or album name."}
+            hint={effectiveScope === "library" ? "Try Apple Music instead of your library." : "Check the spelling, or try an artist or album name."}
           />
         ) : null}
         {results && songs.length + results.albums.length + results.playlists.length + results.artists.length > 0 ? (
@@ -194,6 +197,11 @@ function SearchResults({
     if (top.kind === "song") onPlaySong(Math.max(0, songs.findIndex((s) => s.id === top.id)));
     else if (top.kind !== "artist") onPlayContainer(top);
   };
+  const openTop = () => {
+    if (!top) return;
+    if (top.kind === "song") playTop();
+    else onOpen(top);
+  };
   const songRow = (item: MusicItem, index: number) => (
     <SongRow
       key={item.id}
@@ -212,24 +220,13 @@ function SearchResults({
         {top ? (
           <section className="ade-music-section">
             <h3 className="ade-music-section-title">Top result</h3>
-            <div
-              className={`ade-music-top-result${top.kind === "artist" ? " is-artist" : ""}`}
-              style={top.artwork?.bgColor ? ({ "--music-tint": `#${top.artwork.bgColor}` } as React.CSSProperties) : undefined}
-            >
-              <button type="button" className="ade-music-top-open" onClick={() => (top.kind === "song" ? playTop() : onOpen(top))}>
-                <MusicArt artwork={top.artwork} size={104} round={top.kind === "artist"} eager className="ade-music-top-art" />
-                <span className="ade-music-top-title">{top.title}</span>
-                <span className="ade-music-top-sub">
-                  <span className="kit-tag">{KIND_LABEL[top.kind]}</span>
-                  {top.kind !== "artist" ? <span className="truncate">{top.subtitle}</span> : null}
-                </span>
-              </button>
-              {top.kind !== "artist" ? (
-                <button type="button" className="ade-music-top-play" onClick={playTop} aria-label={`Play ${top.title}`} title="Play">
-                  <Play size={18} weight="fill" />
-                </button>
-              ) : null}
-            </div>
+            <FeatureCard
+              item={top}
+              tag={KIND_LABEL[top.kind]}
+              detail={top.kind === "artist" ? null : top.subtitle}
+              onOpen={openTop}
+              onPlay={top.kind === "artist" ? undefined : playTop}
+            />
           </section>
         ) : null}
         {firstSongs.length ? (

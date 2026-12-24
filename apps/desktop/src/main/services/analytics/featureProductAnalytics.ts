@@ -85,7 +85,6 @@ export type FeatureAnalyticsAction =
   | "notification_sent"
   | "settled_lane_released"
   | "music_connected"
-  | "spotify_connected"
   | "server_toggled"
   | "app_connected"
   | "token_created"

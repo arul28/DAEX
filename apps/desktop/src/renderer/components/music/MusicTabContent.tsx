@@ -12,9 +12,9 @@ import "./music.css";
  * a hairline of progress along the tab's bottom edge. With nothing loaded it is
  * the plain "Music" tab.
  *
- * The tab being open is music being "on": closing it pauses and unloads the
- * player (`closeMusicTab`), and reopening shows the last song paused, ready to
- * resume where it stopped.
+ * With Apple Music the tab being open is music being "on": closing it pauses and
+ * unloads the player (`closeMusicTab`), and reopening shows the last song paused,
+ * ready to resume where it stopped. The Spotify app plays on without the tab.
  */
 export function MusicTabContent({ active }: { active: boolean }) {
   const providerName = useMusicProviderName();
@@ -69,7 +69,7 @@ function MusicTabProgress() {
 }
 
 /**
- * Closing the Music tab turns music off: pause now, then unload the player
+ * Closing the Music tab turns Apple Music off: pause now, then unload the player
  * (it keeps the queue and second, so reopening resumes there, paused). No
  * confirm: closing the tab is the explicit "stop" gesture, and nothing is lost.
  */

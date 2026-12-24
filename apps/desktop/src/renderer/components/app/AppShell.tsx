@@ -123,12 +123,15 @@ import {
   isBrowserTabRoute,
 } from "../browser/browserTab";
 import {
+  MUSIC_NEXT_KEYBINDING,
+  MUSIC_PREVIOUS_KEYBINDING,
   MUSIC_TAB_KEYBINDING,
   MUSIC_TAB_ROUTE,
+  MUSIC_TOGGLE_KEYBINDING,
   isMusicTabRoute,
   musicTabAvailable,
 } from "../music/musicTab";
-import { setMusicTabOpener } from "../music/musicStore";
+import { musicActions, setMusicTab } from "../music/musicStore";
 import { UPSTREAM_ROUTE, isUpstreamRoute as isUpstreamPath } from "../../../shared/upstreamRoutes";
 import { isImeComposing } from "../../lib/imeComposition";
 import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
@@ -153,10 +156,10 @@ function WorktreeOpenDialogHost() {
 
 /**
  * A shortcut that opens a machine tab (Browser, Music) from anywhere, project
- * or not. Like the command palette it works while a field has focus; a handler
+ * or not, or works the music player. Like the command palette it works while a field has focus; a handler
  * that already used the chord wins by calling preventDefault first.
  */
-function useOpenMachineTabShortcut(
+function useMachineTabShortcut(
   keybindings: KeybindingsSnapshot | null,
   shortcut: { id: string; fallback: string },
   available: boolean,
@@ -1542,7 +1545,7 @@ ${githubReaderPin.key}`;
     setBrowserTabOpen(true);
     if (!isBrowserRouteRef.current) navigate(BROWSER_TAB_ROUTE);
   }, [navigate, setBrowserTabOpen]);
-  useOpenMachineTabShortcut(keybindings, BROWSER_TAB_KEYBINDING, browserTabAvailable(), openBrowserTab);
+  useMachineTabShortcut(keybindings, BROWSER_TAB_KEYBINDING, browserTabAvailable(), openBrowserTab);
 
   // Mod+Shift+M opens the Music tab from anywhere, the same way. The top-bar
   // mini player and the home page's Now Playing widget open it through
@@ -1554,10 +1557,13 @@ ${githubReaderPin.key}`;
     if (!isMusicRouteRef.current) navigate(MUSIC_TAB_ROUTE);
   }, [navigate, setMusicTabOpen]);
   useEffect(() => {
-    setMusicTabOpener(openMusicTab);
-    return () => setMusicTabOpener(null);
-  }, [openMusicTab]);
-  useOpenMachineTabShortcut(keybindings, MUSIC_TAB_KEYBINDING, musicTabAvailable(), openMusicTab);
+    setMusicTab({ open: openMusicTab, show: () => setMusicTabOpen(true) });
+    return () => setMusicTab(null);
+  }, [openMusicTab, setMusicTabOpen]);
+  useMachineTabShortcut(keybindings, MUSIC_TAB_KEYBINDING, musicTabAvailable(), openMusicTab);
+  useMachineTabShortcut(keybindings, MUSIC_TOGGLE_KEYBINDING, musicTabAvailable(), musicActions.toggleOrOpen);
+  useMachineTabShortcut(keybindings, MUSIC_NEXT_KEYBINDING, musicTabAvailable(), musicActions.next);
+  useMachineTabShortcut(keybindings, MUSIC_PREVIOUS_KEYBINDING, musicTabAvailable(), musicActions.previous);
 
   const tintClass = useMemo(() => {
     const tintMap: Record<string, string> = {

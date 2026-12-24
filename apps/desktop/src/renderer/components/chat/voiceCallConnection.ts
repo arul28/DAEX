@@ -215,6 +215,15 @@ const pendingStartupCancels = new Set<() => void>();
 /** Deferred DAEX usage/revoke settlements waiting on the 400ms completion drain; flushed synchronously on `pagehide`. */
 const pendingDeferredSettlements = new Set<() => void>();
 
+let musicHeld = false;
+/** The Music player on this computer is quiet from the moment the mic opens until the call ends. */
+function holdMusic(): void {
+  const inCall = pendingStartupCancels.size > 0 || activeConnections.size > 0;
+  if (inCall === musicHeld) return;
+  musicHeld = inCall;
+  void window.ade?.music?.hold(inCall).catch(() => {});
+}
+
 let offSuspend: (() => void) | undefined;
 export function registerPendingVoiceAttempt(cancel: () => void, pin?: OpenProjectBinding | null): () => void {
   // Refresh even when the federated proxy is unchanged. The previous call
@@ -222,8 +231,11 @@ export function registerPendingVoiceAttempt(cancel: () => void, pin?: OpenProjec
   offSuspend?.();
   offSuspend = window.ade?.voice?.onSystemSuspend?.(suspendVoice, pin);
   pendingStartupCancels.add(cancel);
+  holdMusic();
   return () => {
     pendingStartupCancels.delete(cancel);
+    // The call this attempt became is added in the same moment.
+    window.setTimeout(holdMusic, 0);
   };
 }
 
@@ -361,6 +373,7 @@ export function closeConnection(
   }
   connection.stopLoops?.();
   connection.stopLoops = undefined;
+  holdMusic();
 
   // Snapshot media, duration, and remote flag BEFORE releasing/clearing so
   // revokeToken and reportUsage always receive real DAEX session details
@@ -588,6 +601,7 @@ export function startConnectionLoops(connection: VoiceConnection): void {
   document.addEventListener("visibilitychange", onVisibility);
 
   activeConnections.add(connection);
+  holdMusic();
   connection.stopLoops = () => {
     stopped = true;
     activeConnections.delete(connection);

@@ -1,27 +1,92 @@
+import React from "react";
 import { CaretRight, Queue, WarningCircle } from "@phosphor-icons/react";
 
-import type { MusicQueue } from "../../../shared/types/music";
+import type { MusicItem, MusicQueue, MusicQueueEdit } from "../../../shared/types/music";
 import { MusicEmpty, SongRow } from "./musicParts";
-import { musicActions, useMusicState } from "./musicStore";
+import { withQueueEdit } from "./musicQueue";
+import { musicActions } from "./musicStore";
 import { useLoad, ViewHeader, type RowProps } from "./musicViewParts";
 
-/** Up Next: the player's own queue (catalog songs), the current one first. */
+/** Rows drawn; the rest is a count. */
+const MAX_ROWS = 100;
+
+/**
+ * Up Next: the player's own queue (catalog songs), the current one first. The
+ * songs that follow can be dragged, moved to the front, removed or cleared,
+ * except on a station.
+ */
 export function QueueView({ nowPlayingId, isPlaying, revision, hostStatus }: RowProps & { revision: number; hostStatus: string }) {
   const { data, error } = useLoad<MusicQueue>(() => window.ade!.music!.queue(), [revision, nowPlayingId, hostStatus]);
-  // Spotify has no "jump to a song in Up Next".
-  const canPlayAt = useMusicState((state) => state?.provider !== "spotify");
-  const position = data?.position ?? -1;
-  const items = data?.items ?? [];
+  const editable = data?.editable === true && hostStatus === "running";
+  /** The list as an edit leaves it, until the player's own list lands. */
+  const [edited, setEdited] = React.useState<MusicQueue | null>(null);
+  React.useEffect(() => setEdited(null), [data]);
+  const queue = edited ?? data;
+  const position = queue?.position ?? -1;
+  const items = queue?.items ?? [];
   const current = position >= 0 ? items[position] : undefined;
-  const upcoming = position >= 0 ? items.slice(position + 1) : items;
+  const first = position + 1;
+  const upcoming = items.slice(first);
+
+  const listRef = React.useRef<HTMLDivElement>(null);
+  /** The row whose Remove button takes the keyboard after one was removed. */
+  const focusRow = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    if (focusRow.current === null) return;
+    const buttons = listRef.current?.querySelectorAll<HTMLElement>("[data-remove]");
+    buttons?.[Math.min(focusRow.current, buttons.length - 1)]?.focus();
+    focusRow.current = null;
+  }, [edited]);
+
+  const edit = (change: MusicQueueEdit) => {
+    if (!queue) return;
+    if (change.op === "remove" && document.activeElement?.matches(":focus-visible")) focusRow.current = change.index - first;
+    setEdited(withQueueEdit(queue, change));
+    void musicActions.editQueue(change).then((result) => {
+      if (!result.ok) setEdited(null);
+    });
+  };
+
+  // Native drag and drop: one listener set per drag, nothing measured or animated.
+  const [dragged, setDragged] = React.useState<number | null>(null);
+  const [dropAt, setDropAt] = React.useState<number | null>(null);
+  const endDrag = () => {
+    setDragged(null);
+    setDropAt(null);
+  };
+  // The song that is dragged starts to play: it left the list.
+  React.useEffect(() => {
+    if (dragged !== null && dragged <= position) endDrag();
+  }, [dragged, position]);
+  const drop = () => {
+    const song = dragged === null ? undefined : items[dragged];
+    if (song && dragged !== null && dragged > position && dropAt !== null) {
+      // The gap below the song itself closes when it is taken out.
+      const to = dropAt > dragged ? dropAt - 1 : dropAt;
+      if (to !== dragged) edit({ op: "move", index: dragged, id: song.id, to });
+    }
+    endDrag();
+  };
+
+  // A row keeps its key when the songs above it change, so it is moved and not built again.
+  const seen = new Map<string, number>();
+  const rowKey = (item: MusicItem) => {
+    const nth = seen.get(item.id) ?? 0;
+    seen.set(item.id, nth + 1);
+    return `${item.id}:${nth}`;
+  };
+
   return (
-    <div className="ade-music-view" data-testid="music-queue">
+    <div className="ade-music-view ade-music-queue" data-testid="music-queue">
       <ViewHeader title="Up Next">
         {hostStatus === "suspended" ? <span className="kit-tag">Resumes where you left off</span> : null}
+        {editable && upcoming.length ? (
+          <button type="button" className="ade-music-pill is-small" onClick={() => edit({ op: "clear" })}>Clear</button>
+        ) : null}
       </ViewHeader>
       <div className="ade-music-scroll">
         {error ? <MusicEmpty icon={<WarningCircle size={22} />} title="Couldn't read the queue" hint={error} /> : null}
-        {!items.length && !error ? (
+        {queue && !items.length && !error ? (
           <MusicEmpty icon={<Queue size={22} />} title="Nothing queued" hint="Play a song, album or playlist and what comes next shows here." />
         ) : null}
         {current ? (
@@ -37,24 +102,42 @@ export function QueueView({ nowPlayingId, isPlaying, revision, hostStatus }: Row
             <h3 className="kit-eyebrow">
               Next <span className="kit-num">{upcoming.length}</span>
             </h3>
-            <div className="ade-music-songs" role="table">
-              {upcoming.slice(0, 200).map((item, i) => {
-                const index = position + 1 + i;
+            <div
+              ref={listRef}
+              className="ade-music-songs"
+              role="table"
+              onDragOver={dragged === null ? undefined : (event) => event.preventDefault()}
+              onDrop={dragged === null ? undefined : (event) => {
+                event.preventDefault();
+                drop();
+              }}
+            >
+              {upcoming.slice(0, MAX_ROWS).map((item, i) => {
+                const index = first + i;
                 return (
                   <SongRow
-                    key={`${item.id}:${index}`}
+                    key={rowKey(item)}
                     item={item}
                     index={i}
                     current={false}
                     playing={false}
-                    onPlay={canPlayAt ? () => void musicActions.playAt(index) : undefined}
+                    onPlay={() => void musicActions.playAt(index)}
+                    onPlayNext={editable && i > 0 ? () => edit({ op: "move", index, id: item.id, to: first }) : undefined}
+                    onRemove={editable ? () => edit({ op: "remove", index, id: item.id }) : undefined}
+                    drag={editable ? {
+                      dragging: dragged === index,
+                      line: dragged === null ? null : dropAt === index ? "above" : i === upcoming.length - 1 && dropAt === index + 1 ? "below" : null,
+                      onStart: () => setDragged(index),
+                      onOver: (below) => setDropAt(below ? index + 1 : index),
+                      onEnd: endDrag,
+                    } : undefined}
                   />
                 );
               })}
             </div>
-            {upcoming.length > 200 ? (
+            {upcoming.length > MAX_ROWS ? (
               <div className="ade-music-more kit-num">
-                and {upcoming.length - 200} more <CaretRight size={11} />
+                and {upcoming.length - MAX_ROWS} more <CaretRight size={11} />
               </div>
             ) : null}
           </section>

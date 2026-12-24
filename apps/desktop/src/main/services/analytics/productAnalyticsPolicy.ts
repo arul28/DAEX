@@ -709,7 +709,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // failed. Never the title, the body, the link, or which phones got it.
   "notification_sent",
   // The dev home. Which machine-level top tab was opened, which widget was
-  // added to the home page, and how connecting Apple Music or Spotify ended.
+  // added to the home page, and how connecting Apple Music ended.
   // Never a URL, a tab, a song, a layout, an account, or a widget's settings.
   "tab_opened",
   "widget_added",
@@ -738,7 +738,6 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // the action, or which slot.
   "shortcut_changed", "quick_slot_used",
   "music_connected",
-  "spotify_connected",
   // Find in a chat or a diff (⌘F), and the ⌘K "Find … in this chat" hand-off.
   // Whether an installation opens find, on which surface, and whether the
   // palette's words get used. Never the query, the chat, the diff, or a match.
@@ -1145,7 +1144,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // `install_on_quit_deferred`, feature "updates"). Prefixed and closed so no
     // arbitrary blocker name or free text can cross the boundary.
     "defer_os_active", "defer_runtime_busy", "defer_unsaved_editors",
-    "defer_voice_dictation", "defer_recording", "defer_remote_interaction",
+    "defer_voice_dictation", "defer_recording", "defer_music", "defer_remote_interaction",
     "defer_scheduled_work", "defer_power_event", "defer_safety_check",
     "defer_agents_running", "defer_work_unknown",
     // Crash referee (`crash_referee`), server kill switch (`update_blocked`),

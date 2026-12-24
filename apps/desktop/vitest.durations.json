@@ -351,7 +351,6 @@
     "src/main/services/messages/messagesReadWorkerClient.test.ts": 41,
     "src/main/services/music/musicDeveloperToken.test.ts": 41,
     "src/main/services/music/musicTokenStore.test.ts": 7,
-    "src/main/services/music/spotifyService.test.ts": 280,
     "src/main/services/native/nativeHelperPaths.test.ts": 105,
     "src/main/services/opencode/openCodeAccounts.test.ts": 231,
     "src/main/services/opencode/openCodeBinaryManager.test.ts": 21,

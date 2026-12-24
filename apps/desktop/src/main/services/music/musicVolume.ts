@@ -1,9 +1,9 @@
 /**
- * Where one provider's volume slider was left, shared by both music services.
+ * Where the Apple Music player's volume slider was left.
  *
  * The value is a 0–1 fraction on the slider's own percent steps. It lives in
  * the settings file while ADE runs (`musicProviderRouter` owns that write), and
- * each service keeps a session copy so the position can be applied the moment
+ * the service keeps a session copy so the position can be applied the moment
  * its player starts.
  */
 
@@ -28,7 +28,7 @@ export type VolumeMemory = {
   remember: (value: number) => void;
 };
 
-/** A provider's remembered volume, with or without a settings file behind it. */
+/** The remembered volume, with or without a settings file behind it. */
 export function createVolumeMemory(memory?: MusicVolumeMemory): VolumeMemory {
   let saved = clampVolume(memory?.get());
   return {

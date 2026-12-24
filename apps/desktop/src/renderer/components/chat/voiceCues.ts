@@ -9,6 +9,22 @@
 export type VoiceCueKind = "connect" | "lookup" | "disconnect";
 
 let sharedCtx: AudioContext | null = null;
+let suspendTimer: number | null = null;
+/** Longer than any cue below. */
+const CUE_END_MS = 1_000;
+
+/**
+ * A running context keeps the computer's audio output open and fed in small
+ * steps, also with nothing to play. That can make other sound crackle, so it
+ * only runs while a cue does.
+ */
+function suspendAfterCue(ctx: AudioContext): void {
+  if (suspendTimer !== null) window.clearTimeout(suspendTimer);
+  suspendTimer = window.setTimeout(() => {
+    suspendTimer = null;
+    if (ctx.state === "running") void ctx.suspend().catch(() => {});
+  }, CUE_END_MS);
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -58,6 +74,7 @@ export function playVoiceCue(
   if (!options.enabled || options.muted) return;
   const ctx = getAudioContext();
   if (!ctx) return;
+  suspendAfterCue(ctx);
   try {
     if (kind === "connect") {
       // Warm ascending fifth: A4 -> E5

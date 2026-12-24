@@ -163,6 +163,7 @@ type AutoApplyDeferOutcome =
   | "defer_unsaved_editors"
   | "defer_voice_dictation"
   | "defer_recording"
+  | "defer_music"
   | "defer_remote_interaction"
   | "defer_scheduled_work"
   | "defer_power_event"
@@ -177,6 +178,7 @@ function mapIdleBlockerToDeferOutcome(
   if (blockedBy === "unsaved_editors") return "defer_unsaved_editors";
   if (blockedBy === "voice_dictation") return "defer_voice_dictation";
   if (blockedBy === "active_recordings") return "defer_recording";
+  if (blockedBy === "music_playing") return "defer_music";
   if (blockedBy === "recent_remote_interaction" || reason === "recent_remote_interaction") {
     return "defer_remote_interaction";
   }

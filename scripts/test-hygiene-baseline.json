@@ -22,9 +22,6 @@
     "apps/account-directory/test/musicDeveloperToken.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/account-directory/test/prProofAndSettle.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/account-directory/test/trustedOrigin.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -109,9 +106,6 @@
       "no-wall-clock-sleep": 6,
       "no-kitchen-sink-test": 1
     },
-    "apps/ade-cli/src/services/credentials/windowsDpapiMaterial.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/github/cloudGitIdentity.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -148,14 +142,8 @@
     "apps/ade-cli/src/services/remoteMcp/remoteMcpContextBudget.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/remoteMcp/remoteMcpTools.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/runtime/compileCachePrune.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/ade-cli/src/services/runtime/liveTurnProjectsOpen.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/runtime/localBrainUpdateAnnouncement.test.ts": {
       "no-splinter-test-file": 1
@@ -163,14 +151,8 @@
     "apps/ade-cli/src/services/runtime/localIpcListenOptions.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/runtime/runtimeWorkSummary.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/runtime/socketSpawnLock.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-splinter-test-file": 1
-    },
-    "apps/ade-cli/src/services/sync/appleRemoteCommands.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/sync/brainChatSubscriptions.test.ts": {
@@ -221,9 +203,6 @@
     },
     "apps/desktop/src/main/services/adeCloud/cloudLaneLaunchService.test.ts": {
       "no-wall-clock-sleep": 3
-    },
-    "apps/desktop/src/main/services/adeCloud/cloudLaneLife.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/adeCloud/cloudLaunchFileCopies.test.ts": {
       "no-splinter-test-file": 1
@@ -276,9 +255,6 @@
       "no-kitchen-sink-test": 5
     },
     "apps/desktop/src/main/services/chat/acpHost/acpDialects/antigravityWorkflowWork.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/chat/acpHost/acpDialects/grokAskUserQuestion.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/chat/acpHost/acpHost.test.ts": {
@@ -402,9 +378,6 @@
     "apps/desktop/src/main/services/chat/droidLoopScheduledWork.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/main/services/chat/geminiVoiceSession.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/chat/harnessRouteTest.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -422,9 +395,6 @@
     },
     "apps/desktop/src/main/services/computerUse/artifactMediaServer.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/desktop/src/main/services/cto/ctoStateService.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/cto/linearAuth.test.ts": {
       "no-wall-clock-sleep": 1
@@ -464,14 +434,8 @@
       "no-wall-clock-sleep": 1,
       "no-kitchen-sink-test": 5
     },
-    "apps/desktop/src/main/services/github/githubSessionEnv.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/ios/appleStreamRelay.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/desktop/src/main/services/ios/appleTestRun.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/ios/iosSimulatorExpoPhoneSend.test.ts": {
       "no-splinter-test-file": 1
@@ -528,9 +492,6 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/mcp/mcpRegistryService.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/music/musicDeveloperToken.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/popout/popoutWindowController.test.ts": {
@@ -658,10 +619,6 @@
     "apps/desktop/src/renderer/components/chat/sandboxedFrame.test.ts": {
       "no-dom-render-test": 1
     },
-    "apps/desktop/src/renderer/components/files/v2/viewers/HtmlViewer.test.tsx": {
-      "no-dom-render-test": 1,
-      "no-tsx-test-file": 1
-    },
     "apps/desktop/src/renderer/components/files/v2/viewers/RichMarkdown.test.tsx": {
       "no-dom-render-test": 1,
       "no-tsx-test-file": 1
@@ -683,11 +640,6 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/renderer/lib/remoteBrowserCallHost.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/renderer/state/accountCloudLaunches.test.ts": {
-      "no-dom-render-test": 1,
-      "no-wall-clock-sleep": 1,
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/renderer/state/accountOwnedCaches.test.ts": {
@@ -729,9 +681,6 @@
     "apps/desktop/src/shared/chatFallbackChain.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/shared/cloudLaneLaunch.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/shared/crossMachineMoveLock.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -742,9 +691,6 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/shared/publicIssueLink.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/shared/secretRedaction.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/shared/secretText.test.ts": {
