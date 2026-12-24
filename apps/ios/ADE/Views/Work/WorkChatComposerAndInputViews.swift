@@ -1428,9 +1428,11 @@ struct WorkStructuredQuestionCard: View {
     workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
   }
 
-  /// An agent's card wears its color; a scout's keeps DAEX's.
-  private var agentColor: WorkAgentCardColor? { scoutAvatar == nil ? .of(resolvedProvider) : nil }
-  private var cardAccent: Color { agentColor?.fill(colorScheme) ?? ADEColor.accent }
+  /// The asking agent's color, or a scout's. The card is dark in either theme.
+  private var askerColor: WorkAgentCardColor { scoutAvatar == nil ? .of(resolvedProvider) : .scout }
+  private var answerTint: Color {
+    scoutAvatar == nil ? settingsProviderHexColor(askerColor.light).mix(with: WorkSkyCard.ink, by: 0.18) : settingsProviderHexColor(0x6A3FD0)
+  }
   @Environment(\.colorScheme) private var colorScheme
 
   @State private var currentPage: Int = 0
@@ -1499,11 +1501,17 @@ struct WorkStructuredQuestionCard: View {
   /// chase each other.
   private var isTight: Bool { freeformFocused || (maxCardHeight > 0 && maxCardHeight < 320) }
 
-  /// The question is on the banner, where it is read first, unless it is too
+  /// The question is pinned on top, where it is read first, unless it is too
   /// long to be pinned (past about two lines where there is little room): then
   /// it opens the scrolling part. It is never cut.
   private var asksOnBanner: Bool {
     activeQuestion.question.count <= (isTight ? 64 : 140) && !dynamicTypeSize.isAccessibilitySize
+  }
+
+  /// What the person decides on goes right under the question, or scrolls with
+  /// the answers where it is long.
+  private var factsOnBanner: Bool {
+    asksOnBanner && !isTight && activeQuestion.question.count + facts.reduce(0) { $0 + $1.count } <= 260
   }
 
   private func openAlwaysAllowed() {
@@ -1609,12 +1617,12 @@ struct WorkStructuredQuestionCard: View {
             Text("Always allowed")
               .font(.caption.weight(.medium))
           }
-          .foregroundStyle(ADEColor.textSecondary)
+          .foregroundStyle(.white.opacity(0.88))
         }
         .buttonStyle(.plain)
       }
     }
-    .workPromptCard(padding: Self.cardPadding)
+    .workSkyCard(padding: Self.cardPadding, glow: scoutAvatar == nil ? askerColor.fill(.dark) : nil)
     .onPreferenceChange(WorkQuestionTopChromeHeightKey.self) { height in
       guard height > 0, abs(topChromeHeight - height) > 0.5 else { return }
       topChromeHeight = height
@@ -1642,19 +1650,19 @@ struct WorkStructuredQuestionCard: View {
       guard didRestoreDrafts else { return }
       persistDrafts()
     }
-    .environment(\.workAgentCardColor, agentColor)
-    .tint(cardAccent)
+    .environment(\.workAgentCardColor, askerColor)
+    .tint(askerColor.fill(.dark))
     .sheet(item: $lookingAt) { option in
       WorkQuestionPictureSheet(
         question: activeQuestion,
         picks: selections[activeQuestion.questionId] ?? [],
-        accent: WorkPromptCard.mainInk(colorScheme, agent: agentColor),
+        accent: WorkPromptCard.mainInk(colorScheme, agent: askerColor),
         onPick: { picked in
           if selections[activeQuestion.questionId]?.contains(picked.value) != true { tapOption(picked, in: activeQuestion) }
         },
         shown: option
       )
-      .environment(\.workAgentCardColor, agentColor)
+      .environment(\.workAgentCardColor, askerColor)
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(askerLine). \(activeQuestion.question)")
@@ -1727,14 +1735,15 @@ struct WorkStructuredQuestionCard: View {
     }
   }
 
-  /// Pinned above the scroll region: who asks and what, on their own sky. Its
-  /// height is bounded, since a long question goes to the scrolling part.
+  /// Pinned above the scroll region: who asks what. Its height is bounded,
+  /// since a long question or long facts go to the scrolling part.
   private var topChrome: some View {
     WorkQuestionBanner(
       asker: askerLine,
       provider: resolvedProvider,
       chips: bannerChips,
       question: asksOnBanner ? activeQuestion.question : nil,
+      facts: factsOnBanner ? facts : [],
       isAnswered: isQuestionAnswered(activeQuestion),
       isTight: isTight
     ) {
@@ -1760,24 +1769,25 @@ struct WorkStructuredQuestionCard: View {
     VStack(alignment: .leading, spacing: 10) {
       if !asksOnBanner {
         Text(activeQuestion.question)
-          .font(.headline)
-          .foregroundStyle(ADEColor.textPrimary)
+          .font(.callout.weight(.semibold))
+          .foregroundStyle(.white)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      ForEach(requestWords, id: \.self) { words in
-        Text(words)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      if !factsOnBanner { ForEach(facts, id: \.self) { WorkQuestionFact(text: $0) } }
       questionPage(activeQuestion)
     }
   }
 
   private var hasScrollableBody: Bool {
     let q = activeQuestion
-    return !asksOnBanner || !requestWords.isEmpty || !q.options.isEmpty || !(q.impact ?? "").isEmpty || !(q.defaultAssumption ?? "").isEmpty
+    return !asksOnBanner || !q.options.isEmpty || (!factsOnBanner && !facts.isEmpty)
+  }
+
+  /// The request's own words, what a yes does or where it runs, and what
+  /// happens with no answer.
+  private var facts: [String] {
+    let assumption = activeQuestion.defaultAssumption.flatMap { $0.isEmpty ? nil : "Default: \($0)" }
+    return requestWords + [activeQuestion.impact, assumption].compactMap { $0 }.filter { !$0.isEmpty }
   }
 
   /// The request's own headline and words, where they add something to the question.
@@ -1785,6 +1795,7 @@ struct WorkStructuredQuestionCard: View {
     var said = Set(question.questions.map { normalizedText($0.question) })
     said.insert(normalizedText(question.title ?? ""))
     said.insert(normalizedText(askerLine))
+    said.formUnion(question.questions.compactMap(\.impact).map(normalizedText))
     return [scoutAvatar == nil ? question.cardHeadline : nil, isPaged ? nil : question.body].compactMap { words in
       guard let words, !words.isEmpty, !Self.saysOnlyThatItAsks(words), said.insert(normalizedText(words)).inserted else { return nil }
       return words
@@ -1840,31 +1851,6 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func questionPage(_ q: WorkPendingQuestion) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if let impact = q.impact, !impact.isEmpty, scoutAvatar != nil || answersByTap {
-        // Where it runs, quiet, as on the desktop.
-        Text(impact)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .fixedSize(horizontal: false, vertical: true)
-      } else if let impact = q.impact, !impact.isEmpty {
-        WorkStructuredQuestionMetaRow(
-          icon: "exclamationmark.triangle",
-          label: "Impact",
-          value: impact,
-          tint: ADEColor.warning
-        )
-      }
-
-      if let assumption = q.defaultAssumption, !assumption.isEmpty {
-        WorkStructuredQuestionMetaRow(
-          icon: "wand.and.stars",
-          label: "Default",
-          value: assumption,
-          tint: ADEColor.accent
-        )
-      }
-
       if answersByTap, q.options.count <= 3, q.options.allSatisfy({ ($0.description ?? "").isEmpty && ($0.preview ?? "").isEmpty }) {
         decisionButtons(q)
       } else if !q.options.isEmpty {
@@ -1873,7 +1859,9 @@ struct WorkStructuredQuestionCard: View {
           picks: selections[q.questionId] ?? [],
           multiSelect: q.multiSelect,
           asker: scoutAvatar == nil && resolvedProvider == nil ? nil : workCardAskerName(scoutAvatar, provider: resolvedProvider),
-          accent: WorkPromptCard.mainInk(colorScheme, agent: agentColor),
+          accent: WorkPromptCard.mainInk(.dark, agent: askerColor),
+          tint: answerTint,
+          marks: !sendsOnTap(q),
           edge: Self.cardPadding,
           onTap: { tapOption($0, in: q) },
           onLookCloser: { lookingAt = $0 }
@@ -1979,15 +1967,18 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func freeformRow(for q: WorkPendingQuestion) -> some View {
     let binding = freeformBinding(for: q)
-    let placeholder = q.notePlaceholder(hasPick: !(selections[q.questionId] ?? []).isEmpty)
+    let hasPick = !(selections[q.questionId] ?? []).isEmpty
+    // Next to both buttons there is room for two words.
+    let placeholder = q.notePlaceholder(hasPick: hasPick, isNarrow: repliesOnOneRow && !sendsOnTap(q))
+    let prompt = Text(placeholder).foregroundStyle(ADEColor.textSecondary)
     // Nothing to pick: the field is the answer, so it gets the room.
     let isOpen = q.options.isEmpty && !q.isSecret
     let shape = RoundedRectangle(cornerRadius: isOpen ? 16 : 22, style: .continuous)
     Group {
       if q.isSecret {
-        SecureField(placeholder, text: binding)
+        SecureField(placeholder, text: binding, prompt: prompt)
       } else {
-        TextField(placeholder, text: binding, axis: .vertical)
+        TextField(placeholder, text: binding, prompt: prompt, axis: .vertical)
           .lineLimit(isOpen && !isTight ? 2...5 : 1...4)
           .adePromptInputTraits()
       }
@@ -1998,10 +1989,12 @@ struct WorkStructuredQuestionCard: View {
     .padding(.horizontal, 14)
     .padding(.vertical, 11)
     .frame(minHeight: 44)
-    .background(WorkPromptCard.field, in: shape)
-    .overlay(shape.strokeBorder(freeformFocused ? cardAccent : WorkApplePlanInk.hair2, lineWidth: freeformFocused ? 1.5 : 1))
+    .background(ADEColor.cardBackground, in: shape)
+    .overlay(shape.strokeBorder(freeformFocused ? askerColor.fill(.dark) : .white.opacity(0.16), lineWidth: freeformFocused ? 2 : 1))
     .contentShape(shape)
     .onTapGesture { freeformFocused = true }
+    // Solid, in the app's own theme.
+    .environment(\.colorScheme, colorScheme)
     // Standard iOS escape hatch from a multi-line field: the vertical-axis
     // TextField swallows Return as a newline, so without an explicit Done there
     // is no way to lower the keyboard.
@@ -2074,7 +2067,7 @@ struct WorkStructuredQuestionCard: View {
           .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
           .disabled(busy)
           .accessibilityLabel("\(left) left to answer")
-      } else {
+      } else if !sendsOnTap(activeQuestion) || canSubmit {
         sendButton(wide: wide)
       }
     }
@@ -2109,9 +2102,9 @@ struct WorkStructuredQuestionCard: View {
       } label: {
         Image(systemName: "keyboard.chevron.compact.down")
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
+          .foregroundStyle(.white)
           .frame(width: 36, height: 36)
-          .background(WorkPromptCard.choice, in: Circle())
+          .background(WorkSkyCard.button, in: Circle())
       }
       .buttonStyle(.plain)
       .accessibilityLabel("Dismiss keyboard")
@@ -2212,10 +2205,11 @@ struct WorkStructuredQuestionCard: View {
   }
 
   /// Tap-to-submit is intentional ONLY for a single question with one answer to
-  /// pick. Paged cards collect answers and send them together, and choices with
-  /// a picture are looked at first: there a tap marks, and Send sends.
+  /// pick. Paged cards collect answers and send them together, choices with a
+  /// picture are looked at first, and one that deletes is not a slip of the
+  /// thumb away: there a tap marks, and Send sends.
   private func sendsOnTap(_ q: WorkPendingQuestion) -> Bool {
-    !isPaged && !q.multiSelect && !q.options.isEmpty && !q.options.contains(where: \.isPictured)
+    !isPaged && !q.multiSelect && !q.options.isEmpty && !q.options.contains { $0.isPictured || $0.deletes }
   }
 
   private func tapOption(_ option: WorkPendingQuestionOption, in q: WorkPendingQuestion) {
@@ -2236,32 +2230,6 @@ struct WorkStructuredQuestionCard: View {
           clearQuestionDrafts()
         }
       }
-    }
-  }
-}
-
-private struct WorkStructuredQuestionMetaRow: View {
-  let icon: String
-  let label: String
-  let value: String
-  let tint: Color
-
-  var body: some View {
-    HStack(alignment: .top, spacing: 8) {
-      Image(systemName: icon)
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(tint)
-        .frame(width: 18, height: 18)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(label.uppercased())
-          .font(.caption2.weight(.bold))
-          .tracking(0.6)
-          .foregroundStyle(ADEColor.textMuted)
-        Text(value)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-      }
-      Spacer(minLength: 0)
     }
   }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
-import { ArrowsOutSimple, CaretDown, CaretLeft, CaretRight, CaretUp, Check, Eye, Paperclip, Robot } from "@phosphor-icons/react";
+import { ArrowsOutSimple, CaretDown, CaretLeft, CaretRight, CaretUp, Check, Eye, Paperclip, Robot, Warning } from "@phosphor-icons/react";
 import { waitingOnYouDescription, type PendingInputOption, type PendingInputQuestion, type PendingInputRequest } from "../../../shared/types";
 import {
   answerState,
@@ -27,7 +27,7 @@ import {
   type AskQuestionDraftState,
   type PendingInputSubmittedDraft,
 } from "./closingPendingInputs";
-import { useOptionGlyph } from "./questionOptionGlyph";
+import { areActions, ToolMark, useOptionGlyph } from "./questionOptionGlyph";
 import { OptionPictureView } from "./questionOptionPicture";
 import { QuestionPictureDialog } from "./QuestionPictureDialog";
 import { agentCardColors, PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
@@ -196,6 +196,7 @@ function AnswerOption({
   questionId,
   folded,
   viewed,
+  action,
   onToggle,
   onView,
 }: {
@@ -211,11 +212,13 @@ function AnswerOption({
   folded: boolean;
   /** Its picture is the one beside the list. */
   viewed: boolean;
+  /** Every choice is something to do: this one wears its action. */
+  action: boolean;
   onToggle: () => void;
   onView: () => void;
 }) {
   const face = useMemo(() => optionFace(option), [option]);
-  const glyph = useOptionGlyph(face);
+  const glyph = useOptionGlyph(face, action);
   const pictured = Boolean(option.preview?.trim());
   const view = pictured ? (
     <button
@@ -263,6 +266,22 @@ function AnswerOption({
   );
 }
 
+/**
+ * What an answer changes. It may list its items one per line (the lanes whose
+ * work isn't on GitHub). A line about GitHub wears its logo, and one that says
+ * work would be lost is a warning.
+ */
+function QuestionImpact({ text }: { text: string }) {
+  const lost = /^Not on GitHub/m.test(text);
+  const mark = lost ? <Warning size={15} weight="fill" /> : /\bon GitHub\b/.test(text) ? <ToolMark name="GitHub" size={14} /> : null;
+  return (
+    <PromptCardFact testId="ask-question-impact" lines tone={lost ? "warn" : undefined}>
+      {mark ? <span className="ade-pq-fact-mark" aria-hidden>{mark}</span> : null}
+      <span>{text}</span>
+    </PromptCardFact>
+  );
+}
+
 /** Beside a folded list: the one choice being looked at, in a place that keeps its size. */
 function ViewedOption({ option, paneRef, onKeyDown, onLookCloser }: {
   option: PendingInputOption;
@@ -289,6 +308,10 @@ function ViewedOption({ option, paneRef, onKeyDown, onLookCloser }: {
     </section>
   );
 }
+
+const ANSWER_FIELD = ".ade-pq-field :is(textarea, input, [contenteditable='true'])";
+/** Where a number already means something else. */
+const KEEPS_ITS_NUMBERS = "input, textarea, select, [contenteditable='true'], [role='menu'], [role='listbox'], [role='grid'], [role='application'], .xterm, iframe";
 
 export function AskQuestionComposer({
   chatId,
@@ -508,6 +531,34 @@ export function AskQuestionComposer({
     });
   }, [question]);
 
+  /** The question whose field the person clicked into: its numbers are words there. */
+  const fieldUsedRef = useRef<string | null>(null);
+  /** Picks an answer by its number, and takes the keys, so Enter sends it. */
+  const pickByNumber = useCallback((number: number): boolean => {
+    const option = options[number - 1];
+    if (!option) return false;
+    toggle(option.value);
+    rootNode?.focus({ preventScroll: true });
+    return true;
+  }, [options, rootNode, toggle]);
+  /* The numbers on the answers work before anything on the card is clicked, but
+     never while the person types somewhere, in a dialog, or beside a second card. */
+  const numbersWork = !responding && !folded && !answerButtons && options.length > 0;
+  useEffect(() => {
+    if (!rootNode || !numbersWork) return;
+    const onWindowKey = (event: globalThis.KeyboardEvent) => {
+      if (!/^[1-9]$/.test(event.key) || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || rootNode.contains(target) || !rootNode.offsetParent) return;
+      if (target !== document.body && !target.matches("button, a, [role='tab'], [role='button'], [tabindex]")) return;
+      if (target.closest(KEEPS_ITS_NUMBERS) || document.querySelector("[role='dialog'][data-state='open'], [aria-modal='true']")) return;
+      const cards = [...document.querySelectorAll<HTMLElement>(".ade-pq")].filter((card) => card.offsetParent);
+      if (cards.length === 1 && pickByNumber(Number(event.key))) event.preventDefault();
+    };
+    window.addEventListener("keydown", onWindowKey);
+    return () => window.removeEventListener("keydown", onWindowKey);
+  }, [numbersWork, pickByNumber, rootNode]);
+
   const submit = useCallback(() => {
     onSubmit(buildAnswers(questions, picksById, effectiveNotes), {
       picksById,
@@ -641,12 +692,27 @@ export function AskQuestionComposer({
       return;
     }
     if (answerButtons) return;
-    if (!inField && /^[1-9]$/.test(event.key)) {
-      const option = options[Number(event.key) - 1];
-      if (option) {
-        event.preventDefault();
-        toggle(option.value);
-      }
+    // Words in the field, or a Tab into it: from here on its numbers are words too.
+    if (event.key === "Tab" || (inField && event.key.length === 1 && !/^[1-9]$/.test(event.key))) fieldUsedRef.current = question?.id ?? null;
+    // A field that got its focus from the prompt box, and has nothing in it yet,
+    // is not being typed in: a number picks there too.
+    const inIdleField = inField && fieldUsedRef.current !== question?.id && note === "" && question?.isSecret !== true
+      && Boolean(target?.closest(".ade-pq-field"));
+    if ((!inField || inIdleField) && /^[1-9]$/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (pickByNumber(Number(event.key))) event.preventDefault();
+      return;
+    }
+    if (!inField && (event.key === "ArrowDown" || event.key === "ArrowUp") && options.length > 0) {
+      const rows = [...event.currentTarget.querySelectorAll<HTMLElement>(".ade-pq-option-main")];
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const from = rows.findIndex((row) => row === target);
+      event.preventDefault();
+      rows[from < 0 ? (step > 0 ? 0 : rows.length - 1) : (from + step + rows.length) % rows.length]?.focus();
+      return;
+    }
+    // Words typed with the card or an answer focused belong in the answer field.
+    if (!inField && /^\p{L}$/u.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.currentTarget.querySelector<HTMLElement>(ANSWER_FIELD)?.focus();
       return;
     }
     if (!inField && questions.length > 1 && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
@@ -663,6 +729,8 @@ export function AskQuestionComposer({
       // A focused button keeps its own Enter: "Not now" must never send. On an
       // answer, or on the tab already open, Enter moves on.
       const button = target?.closest("button");
+      // On an answer that is not picked, Enter picks it.
+      if (button?.matches(".ade-pq-option-main[aria-checked='false']")) return;
       if (button && !button.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
       event.preventDefault();
       if (canAdvance) advance();
@@ -689,16 +757,18 @@ export function AskQuestionComposer({
   const askerLabel = scoutName
     ? `${scoutName} ${verb}`
     : answerCard?.headline ?? pendingInputHeaderLabel(askerFamily, request.kind, { blocking: request.blocking });
+  // A DAEX Cloud ask's title and words are its question and its facts again.
+  const cloudAsk = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true;
   // The card's own headline ("Linear needs some details"), when it says more than who asks.
-  const headline = !scoutName && answerCard?.headline && answerCard.headline !== question.question && !saysOnlyThatItAsks(answerCard.headline)
+  const headline = !scoutName && !cloudAsk && answerCard?.headline && answerCard.headline !== question.question && !saysOnlyThatItAsks(answerCard.headline)
     ? answerCard.headline
     : null;
   // The request's own words, when they add something the questions do not already say.
   const description = request.description?.trim();
-  const about = description && !saysOnlyThatItAsks(description) && !questions.some((entry) => entry.question.trim() === description)
+  const about = description && !(cloudAsk && question.impact) && description !== question.impact?.trim() && !saysOnlyThatItAsks(description) && !questions.some((entry) => entry.question.trim() === description)
     ? description
     : null;
-  const alwaysAllowedLink = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
+  const alwaysAllowedLink = cloudAsk ? (
     <button
       type="button"
       data-testid="ask-question-cloud-always-allowed-link"
@@ -734,6 +804,7 @@ export function AskQuestionComposer({
   const placeholder = notePlaceholder({ hasOptions: options.length > 0, picks, example: question.placeholder });
   const header = ownHeader(question);
   const layout = answerLayout(options, narrow);
+  const actions = areActions(options.map((option) => optionFace(option).label));
   const pictured = options.filter((option) => option.preview?.trim());
   const viewed = layout !== "list" ? null
     : pictured.find((option) => option.value === viewedValue)
@@ -771,6 +842,7 @@ export function AskQuestionComposer({
             disabled={responding}
             folded={layout === "list"}
             viewed={!narrow && option === viewed}
+            action={actions}
             onToggle={() => toggle(option.value)}
             onView={() => {
               setViewedValue(option.value);
@@ -813,21 +885,28 @@ export function AskQuestionComposer({
         question={question.question}
         className="ade-pq"
         rootProps={agentColors ? { "data-agent": "", style: agentColors } : undefined}
-        banner={scoutName
-          ? <CtoAvatar look={scoutLook} state={hasAnswer ? "happy" : "idle"} size={54} />
-          : <span className="ade-pc-agent">{askerFamily ? <ProviderLogo family={askerFamily} size={38} /> : <Robot size={24} weight="duotone" />}</span>}
-        sky="70% 62%"
+        scene={scoutName
+          ? <CtoAvatar look={scoutLook} state={hasAnswer ? "happy" : "idle"} size={46} />
+          : <span className="ade-pc-agent">{askerFamily ? <ProviderLogo family={askerFamily} size={30} /> : <Robot size={22} weight="duotone" />}</span>}
+        facts={
+          <>
+            {headline ? <PromptCardFact>{headline}</PromptCardFact> : null}
+            {about ? <PromptCardFact>{about}</PromptCardFact> : null}
+            {question.impact ? <QuestionImpact text={question.impact} /> : null}
+            {question.defaultAssumption ? (
+              <PromptCardFact testId="ask-question-default-assumption"><b>Default</b> {question.defaultAssumption}</PromptCardFact>
+            ) : null}
+          </>
+        }
         rootRef={setRootNode}
         onKeyDown={onKeyDown}
-        /* The number keys only reach this card while focus is inside it: unless
-           it was already, every keystroke went to whatever had focus instead —
-           usually the chat composer. A click anywhere on the card that is not
-           itself a control arms the shortcuts, which is the gesture a user
-           reaching for "1" has already made. Focus is never taken on its own:
-           stealing it from a composer mid-sentence would be the worse bug. */
+        /* A click anywhere on the card that is not itself a control gives it the
+           keys. Focus is never taken on its own: stealing it from a composer
+           mid-sentence would be the worse bug. */
         onMouseDown={(event) => {
           const target = event.target as HTMLElement | null;
           if (!target) return;
+          if (target.closest(".ade-pq-field")) fieldUsedRef.current = question.id;
           if (target.closest("button, a, input, textarea, select, [contenteditable='true']")) return;
           event.currentTarget.focus({ preventScroll: true });
         }}
@@ -880,14 +959,6 @@ export function AskQuestionComposer({
         closeDisabled={responding}
         closeTestId={onDismiss ? "ask-question-dismiss-x" : "ask-question-decline-x"}
       >
-        {headline ? <PromptCardFact>{headline}</PromptCardFact> : null}
-        {about ? <PromptCardFact>{about}</PromptCardFact> : null}
-        {/* Pre-line: an impact may list its items one per line (the lanes whose work isn't on GitHub). */}
-        {question.impact ? <div className="ade-pq-impact"><PromptCardFact testId="ask-question-impact">{question.impact}</PromptCardFact></div> : null}
-        {question.defaultAssumption ? (
-          <PromptCardFact testId="ask-question-default-assumption"><b>Default</b> {question.defaultAssumption}</PromptCardFact>
-        ) : null}
-
         {answerButtons ? (
           <>
             {error ? (
