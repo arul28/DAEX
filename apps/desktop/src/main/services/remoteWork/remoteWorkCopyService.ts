@@ -832,6 +832,14 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   };
 
   /**
+   * Git's record of a copy whose folder is gone, and of no other worktree:
+   * `git worktree prune` would also drop a lane whose folder is only missing
+   * right now (one on an unplugged drive), and the lane list then drops that lane.
+   */
+  const dropCopyRecord = (copyPath: string): Promise<GitRunResult> =>
+    git(["worktree", "remove", "--force", "--force", copyPath], projectRoot);
+
+  /**
    * Take a copy out of its place, and answer where its files wait for their
    * delete. A rename, never `git worktree remove`: Windows refuses to rename a
    * folder a program still uses, so nothing is half deleted, and Git for
@@ -841,7 +849,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const moveCopyAside = async (copyPath: string): Promise<string> => {
     try {
       const trashPath = await moveLaneFolderAsideWhenReleased(copyPath, { waitMs: process.platform === "win32" ? COPY_RELEASE_WAIT_MS : 0 });
-      await git(["worktree", "prune"], projectRoot);
+      await dropCopyRecord(copyPath);
       return trashPath;
     } catch (error) {
       if (!(error instanceof LaneFolderBusyError)) throw error;
@@ -1054,9 +1062,10 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     const copyPath = pathFor(owner);
     await makeRoomForCopy(owner);
     await ensureCommit(source);
-    if (fs.existsSync(copyPath)) removeLaneTrashInBackground(await moveCopyAside(copyPath), trashLogger);
-    await git(["worktree", "prune"], projectRoot);
     fs.mkdirSync(root, { recursive: true });
+    if (fs.existsSync(copyPath)) removeLaneTrashInBackground(await moveCopyAside(copyPath), trashLogger);
+    // Someone deleted the folder: Git would refuse a new copy in its place.
+    else await dropCopyRecord(copyPath);
     await gitOrThrow([...WORK_COPY_NO_HOOKS, "worktree", "add", "--detach", copyPath, source.head], projectRoot, "Could not make the copy of your code there");
     const syncedTree = await syncCopy(copyPath, source, patch);
     const copy: RemoteWorkCopy = {

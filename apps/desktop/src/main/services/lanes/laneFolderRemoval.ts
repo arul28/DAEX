@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
+import { runGitOrThrow } from "../git/git";
+import { GIT_TREE_WRITE_TIMEOUT_MS } from "../git/gitTimeouts";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { pathsEqual } from "../shared/pathCompare";
@@ -88,6 +90,38 @@ export async function removeWorktreeDirectoryWithRecovery(targetPath: string): P
       }
     }
   }
+}
+
+/**
+ * Remove a checkout nobody keeps (a failed create, an orphan): its folder, and
+ * Git's record of it alone, locked or not.
+ *
+ * On Windows `git worktree remove` never gets a folder that exists: Git for
+ * Windows follows a junction in it (a linked `node_modules`) and empties what
+ * it points to. Given a folder that is gone it only drops the record and,
+ * unlike `git worktree prune`, keeps the record of every other worktree whose
+ * folder is missing right now (one on an unplugged drive).
+ */
+export async function removeWorktreeCheckout(target: string, projectRoot: string): Promise<void> {
+  const git = (args: string[], timeoutMs = 30_000) => runGitOrThrow(["worktree", ...args], { cwd: projectRoot, timeoutMs });
+  if (process.platform !== "win32") {
+    try {
+      await git(["remove", "--force", "--force", target], GIT_TREE_WRITE_TIMEOUT_MS);
+      return;
+    } catch {
+      // Half deleted, or not a worktree (any more): finished below.
+    }
+  }
+  try {
+    await removeWorktreeDirectoryWithRecovery(target);
+  } catch (error) {
+    // A file is still held open. Drop the record of the half-deleted folder, so its branch is free.
+    await git(["unlock", target]).catch(() => undefined);
+    await git(["prune"]).catch(() => undefined);
+    throw error;
+  }
+  // It fails when Git has no record, which is the state wanted here.
+  await git(["remove", "--force", "--force", target]).catch(() => undefined);
 }
 
 /** A lane folder renamed aside (see `shared/deletingTrash`), removed without waiting. */
@@ -294,7 +328,7 @@ export function findOwnWorktreeRecord(folder: string, projectRoot: string): stri
 export async function removeWorktreeRecord(adminDir: string): Promise<string | null> {
   if (fs.existsSync(path.join(adminDir, "locked"))) return "Git has this worktree locked.";
   try {
-    await fs.promises.rm(adminDir, { recursive: true, force: true });
+    await fs.promises.rm(adminDir, { recursive: true, force: true, maxRetries: 3 });
     return null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);

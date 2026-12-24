@@ -59,6 +59,16 @@ function makeTempRepoRoot(prefix: string): string {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
+/**
+ * Git's own removal, which Windows never runs on a folder that exists: there
+ * DAEX takes the folder away itself. Returns the way back.
+ */
+function forgeLinux(): () => void {
+  const originalPlatform = process.platform;
+  Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+  return () => Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+}
+
 function createLogger() {
   return {
     debug: () => {},
@@ -1185,13 +1195,15 @@ describe("laneService delete outside .daex/worktrees", () => {
     });
     try {
       stubGitForDelete({ worktreePath });
+      stubWorktreeListWhilePresent(worktreePath);
       const removeGit = vi.mocked(runGit).getMockImplementation()!;
       let releaseRemove = () => {};
       const removeHeld = new Promise<void>((resolve) => { releaseRemove = resolve; });
       let removeStarted = () => {};
       const removeReached = new Promise<void>((resolve) => { removeStarted = resolve; });
       vi.mocked(runGit).mockImplementation(async (gitArgs: string[], opts?: any) => {
-        if (gitArgs[0] === "worktree" && gitArgs[1] === "remove") {
+        // Windows prunes the folder it renamed away; elsewhere Git removes it.
+        if (["worktree remove", "worktree prune"].includes(gitSubcommand(gitArgs))) {
           removeStarted();
           await removeHeld;
         }
@@ -1221,6 +1233,7 @@ describe("laneService delete outside .daex/worktrees", () => {
     });
     try {
       stubGitForDelete({ worktreePath });
+      stubWorktreeListWhilePresent(worktreePath);
 
       await service.delete({ laneId: "lane-external", deleteBranch: false });
 
@@ -1242,6 +1255,7 @@ describe("laneService delete outside .daex/worktrees", () => {
     });
     try {
       stubGitForDelete({ worktreePath });
+      stubWorktreeListWhilePresent(worktreePath);
 
       await service.delete({ laneId: "lane-external", deleteBranch: false });
 
@@ -1328,6 +1342,7 @@ describe("laneService delete outside .daex/worktrees", () => {
       projectId: "proj-delete-left-files",
       prefix: "ade-lane-delete-left-files-",
     });
+    const restorePlatform = forgeLinux();
     try {
       fs.writeFileSync(path.join(worktreePath, "work.txt"), "user work\n", "utf8");
       stubGitForDelete({ worktreePath });
@@ -1350,6 +1365,7 @@ describe("laneService delete outside .daex/worktrees", () => {
       expect(fs.existsSync(path.join(worktreePath, "work.txt"))).toBe(true);
       expect(db.get("select id from lanes where id = ?", ["lane-external"])).toBeNull();
     } finally {
+      restorePlatform();
       db.close();
       fs.rmSync(worktreePath, { recursive: true, force: true });
     }
@@ -1392,6 +1408,7 @@ describe("laneService delete outside .daex/worktrees", () => {
       projectId: "proj-delete-git-failure",
       prefix: "ade-lane-delete-git-failure-",
     });
+    const restorePlatform = forgeLinux();
     try {
       fs.writeFileSync(path.join(worktreePath, "work.txt"), "user work\n", "utf8");
       stubGitForDelete({
@@ -1413,6 +1430,7 @@ describe("laneService delete outside .daex/worktrees", () => {
         ),
       ).toBeNull();
     } finally {
+      restorePlatform();
       db.close();
       fs.rmSync(worktreePath, { recursive: true, force: true });
     }
@@ -1542,11 +1560,7 @@ describe("laneService delete outside .daex/worktrees", () => {
     Object.defineProperty(process, "platform", { value: "win32", configurable: true });
     try {
       fs.writeFileSync(path.join(worktreePath, "work.txt"), "user work\n", "utf8");
-      stubGitForDelete({
-        worktreePath,
-        removeExitCode: 1,
-        removeStderr: "error: failed to delete 'external': Invalid argument",
-      });
+      stubGitForDelete({ worktreePath });
       // A locked worktree, or a prune that did not take: git keeps listing it,
       // so the rename must not stand — the folder is not ADE's to rename away.
       vi.mocked(runGitOrThrow).mockImplementation(async (gitArgs: string[]) => {
@@ -1557,13 +1571,14 @@ describe("laneService delete outside .daex/worktrees", () => {
       });
 
       await expect(service.delete({ laneId: "lane-external", deleteBranch: false })).rejects.toThrow(
-        /failed to delete/i,
+        /deleted nothing/i,
       );
 
+      const gitCalls = vi.mocked(runGit).mock.calls.map(([gitArgs]) => gitSubcommand(gitArgs));
       // The rename really happened first: the prune only runs on that path.
-      expect(vi.mocked(runGit).mock.calls.map(([gitArgs]) => gitSubcommand(gitArgs))).toContain(
-        "worktree prune",
-      );
+      expect(gitCalls).toContain("worktree prune");
+      // Git for Windows would follow a linked `node_modules` and empty the folder behind it.
+      expect(gitCalls).not.toContain("worktree remove");
       expect(fs.existsSync(path.join(worktreePath, "work.txt"))).toBe(true);
       expect(fs.readdirSync(parentDir).filter((name) => name.includes(".ade-deleting-"))).toEqual([]);
       expect(db.get("select id from lanes where id = ?", ["lane-external"])).toMatchObject({ id: "lane-external" });
@@ -1664,6 +1679,7 @@ describe("laneService delete outside .daex/worktrees", () => {
       projectId: "proj-delete-partial",
       prefix: "ade-lane-delete-partial-",
     });
+    const restorePlatform = forgeLinux();
     try {
       fs.writeFileSync(path.join(worktreePath, "work.txt"), "user work\n", "utf8");
       // The pre-check sees a real worktree root; git then unregisters it and
@@ -1698,6 +1714,7 @@ describe("laneService delete outside .daex/worktrees", () => {
       expect(db.get("select id from lanes where id = ?", ["lane-external"])).toBeNull();
       expect(events.at(-1).progress.overallStatus).toBe("completed");
     } finally {
+      restorePlatform();
       db.close();
       fs.rmSync(parentDir, { recursive: true, force: true });
     }
@@ -1813,7 +1830,7 @@ describe("laneService symlinked project root path space", () => {
 
       // A sibling of the project root is not ADE's to delete, under either spelling.
       await expect(service.delete({ laneId: "lane-external", deleteBranch: false })).rejects.toThrow(
-        /cannot remove working tree/i,
+        process.platform === "win32" ? /deleted nothing/i : /cannot remove working tree/i,
       );
       expect(fs.existsSync(path.join(externalPath, "work.txt"))).toBe(true);
       expect(fixture.db.get("select id from lanes where id = ?", ["lane-external"])).toMatchObject({ id: "lane-external" });
@@ -2784,7 +2801,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
       fake.calls.push("stop_chats");
       return 1;
     });
-    const { service } = await setupWithLane({ teardown: fake, events });
+    const { service, childPath } = await setupWithLane({ teardown: fake, events });
     // git status: clean. git_worktree_remove: succeeds. branch ref check: not found (skip branch delete).
     vi.mocked(runGit).mockImplementation(async (args: string[]) => {
       const laneBranchGitStub = defaultLaneBranchGitStub(args);
@@ -2799,6 +2816,11 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     });
     vi.mocked(runGitOrThrow).mockImplementation(async () => {
       return { exitCode: 0, stdout: "", stderr: "" } as any;
+    });
+    // On Windows DAEX deletes the folder itself.
+    vi.mocked(removeTreeOffProcess).mockImplementation(async (target) => {
+      if (path.resolve(target) === path.resolve(childPath)) fake.calls.push("git_worktree_remove");
+      return removeTreeForReal(target);
     });
 
     await service.delete({ laneId: "lane-child", deleteBranch: false });
@@ -2844,7 +2866,12 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     });
     vi.mocked(runGitOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as any);
 
-    await service.delete({ laneId: "lane-child", deleteBranch: false });
+    const restorePlatform = forgeLinux();
+    try {
+      await service.delete({ laneId: "lane-child", deleteBranch: false });
+    } finally {
+      restorePlatform();
+    }
 
     expect(fs.existsSync(childPath)).toBe(false);
     expect(db.get<{ id: string }>("select id from lanes where id = ?", ["lane-child"])).toBeNull();

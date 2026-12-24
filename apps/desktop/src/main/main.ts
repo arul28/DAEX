@@ -323,6 +323,7 @@ import {
   type SavedChatCopy,
 } from "../shared/savedChatRoute";
 import { pathKey, pathsEqual } from "./services/shared/pathCompare";
+import { sameFolder } from "./services/shared/sameFolder";
 import {
   assertLocalProjectDataAvailable,
   deriveProjectId,
@@ -2803,8 +2804,11 @@ app.whenReady().then(async () => {
   // The first window opens the project of what this launch was asked for. A
   // folder is done with that; a file, or a folder inside a project, still has
   // to show there, once that window is up.
-  const isProjectFolderRequest = (filePath: string): boolean =>
-    !isExistingFile(filePath) && isLikelyRepoRoot(normalizeProjectPath(filePath));
+  // A lane's folder, and one inside it, read as their project's root here.
+  const isProjectFolderRequest = (filePath: string): boolean => {
+    const root = normalizeProjectPath(filePath);
+    return isLikelyRepoRoot(root) && sameFolder(filePath, root);
+  };
   const projectRootAround = (filePath: string): string | null => {
     for (let folder = normalizeProjectPath(filePath); ; folder = path.dirname(folder)) {
       if (isLikelyRepoRoot(folder)) return normalizeProjectPath(folder);
