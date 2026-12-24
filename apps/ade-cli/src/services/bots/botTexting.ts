@@ -71,6 +71,8 @@ export type BotTextingDeps = {
   relayBaseUrl: () => string;
   fetchImpl: typeof fetch;
   stateDir: string;
+  /** Which run of DAEX this is; a test names its own. */
+  runId?: string;
   logger: Logger;
   now: () => number;
 };
@@ -99,6 +101,9 @@ type Asked = {
 
 type Written = { key: string; itemId: string; phase?: AgentChatTextPhase; text: string; worked: boolean; owed: boolean };
 const NOTHING_WRITTEN: Written = { key: "", itemId: "", text: "", worked: true, owed: false };
+
+/** Names this run of DAEX in what it saves (`Handed.waiting`): Claude's queue ends with the process, not with this service. */
+const PROCESS_RUN = randomUUID();
 
 /** A text handed to the scout, until Claude says it started on it (`command_lifecycle`). The other providers never say. */
 type Handed = {
@@ -239,8 +244,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let turnReports = false;
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
-  /** Names this run of the service in what it saves (`Handed.waiting`). */
-  const runId = randomUUID();
+  const runId = deps.runId ?? PROCESS_RUN;
   let releasing = false;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;

@@ -45,8 +45,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   let row: Row = { botId: SCOUT, at: "1" };
   /** What the account says, before this computer has heard it. */
   let news: Row = null;
+  let run = 1;
   const start = () => {
     const texting = createBotTexting({
+      runId: `run-${run}`,
       texting: () => row,
       pull: async () => { if (news) row = news; return true; },
       isHere: (botId) => botId === SCOUT,
@@ -104,6 +106,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
     },
     restart() {
+      run += 1;
       texting.dispose();
       texting = start();
     },
