@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.153] - 2026-12-24
+
+DAEX Cloud and chat reliability: wakes, backups, sign-ins, updates and starts that no longer get stuck, honest chat and helper states, sign-ins that survive a restart, Scouts with their own browser and screen, and live video of apps and browser tabs.
+
+### Desktop and web
+
+- DAEX Cloud: starts that survive a missing template file, a setup that leaves a process running, an old saved copy, an empty project and a late registration; no freeze after a wake, backups that save `.ade` work, rescue after a failed update, signed-out computers that sign in again, chats that save before sleep without a freeze, honest refusals, a free sign-in wait for new Macs, starts from other devices in the desktop app, Start anyway after a failed setup, a CTO computer that a failed start never deletes, and sleep that lasts, and Scouts that work like any cloud chat (#3656, #3659, #3662, #3679, #3682, #3684, #3685, #3686, #3689, #3691, #3692, #3693, #3694, #3695, #3696, #3708, #3713, #3715, #3717, #3722, #3723, #3724, #3725, #3726).
+- Chats and connections: sent messages show at once, no chat stays on Starting, correct sleep, wake and slow-network states, honest helper states, very long threads that stay on the newest messages, complete Activity from the first read, chats that open with one download in DAEX Web, project changes that reach every open app at once, typed answers and unsent first messages that stay with their chat, and open questions that stay on screen in a long chat (#3662, #3670, #3671, #3673, #3678, #3680, #3700, #3706, #3707, #3711, #3720, #3723, #3725, #3727, #3759, #3763, #3764, #3765).
+- Your computer: sign-ins that survive a stopped process, a full disk and a clock change, new projects that always finish, the right version after a fast update, no more killed dev servers, opens that survive a slow update, agents that work on through a slow drive, Windows deletes that keep the files of linked folders, runs that end with their command, project settings that follow the account and join the changes of two computers, pushes of the branch you see, and computer settings that no longer come from the project folder (#3667, #3675, #3677, #3681, #3687, #3688, #3690, #3697, #3698, #3706, #3709, #3710, #3712, #3713, #3719, #3724, #3725, #3726, #3727).
+- New: Scouts with Browser and Screen tabs and take over, live video for App Control and browser tabs, borrowed DAEX Cloud computers for heavy work, one-time waits in chats, and redesigned question and approval cards (#3648, #3658, #3664, #3665, #3666, #3669, #3676).
+
+### iOS
+
+- Live video and touch for desktop apps and browser tabs, redesigned cards with Back and Next, actions on sleeping cloud chats, Sign in again for cloud computers, Start anyway after a failed lane setup, one quiet line for a failed turn, open questions that stay on screen in a long chat, and links that survive a short app switch (#3656, #3658, #3666, #3676, #3682, #3714, #3717, #3718, #3759).
+
 ## [1.2.152] - 2026-12-22
 
 Zero-GitHub onboarding with private DAEX project hosting and one-click Publish to GitHub, live Android touch and low-latency iPhone Duo streaming, unified DAEX Voice with 1 fps live watch, faster session imports, flat account-first project lists, and web and desktop surveys.
@@ -3221,7 +3236,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.152...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.153...HEAD
+[1.2.153]: https://github.com/arul28/DAEX/compare/v1.2.152...v1.2.153
 [1.2.152]: https://github.com/arul28/DAEX/compare/v1.2.151...v1.2.152
 [1.2.151]: https://github.com/arul28/DAEX/compare/v1.2.150...v1.2.151
 [1.2.150]: https://github.com/arul28/DAEX/compare/v1.2.149...v1.2.150

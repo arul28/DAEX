@@ -12,6 +12,7 @@ import type { RendererMemorySnapshot } from "../shared/types/rendererMemory";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
+import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
@@ -23,7 +24,7 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -1654,6 +1655,8 @@ declare global {
         reportDirtyBufferCount?: (count: number) => void;
         /** Whether live voice dictation capture/transcription is active in this window. */
         reportVoiceDictationActive?: (active: boolean) => void;
+        /** Whether a voice call runs in this window. */
+        reportVoiceCallActive?: (active: boolean, call?: import("../shared/types/chat").VoiceWindowCall) => void;
       };
       /**
        * One copy's storage (Settings › Disk space): `pin` names the
@@ -3257,6 +3260,16 @@ declare global {
           args: ChatSetDeviceSourceArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<ChatDeviceSourcesResult>;
+        /** Where one kind of device work runs for a chat, and where it could. Absent on an older brain. */
+        getDevicePick?: (
+          args: { sessionId: string; kind: DevicePickKind },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<DevicePickPanel>;
+        /** The person moves it, for this chat, lane, project or everywhere. */
+        setDevicePick?: (
+          args: DevicePickSetArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<DevicePickPanel>;
         /** Whether Claude may run with Full access as root on the chat's machine. */
         getRootFullAccess?: (pin: OpenProjectBinding | null) => Promise<AgentChatRootFullAccessState>;
         /** The person allows (or stops allowing) Full access as root on the chat's machine. */
@@ -3808,7 +3821,10 @@ declare global {
         revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
         reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
         sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
-        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void, pin?: OpenProjectBinding | null) => () => void;
+        /** A live call in another window of this app. The web has one window per page and none of these two. */
+        callInOtherWindow?: () => Promise<import("../shared/types/chat").VoiceWindowCall | null>;
+        endCallsInOtherWindows?: () => void;
+        onSystemSuspend: (listener: (payload: { reason: import("../shared/types/chat").VoiceHangUpReason }) => void) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.
@@ -5878,9 +5894,9 @@ declare global {
         cloudSignInSaveKey?: (id: CloudSignInId, key: string) => Promise<CloudSignInStatus | null>;
         cloudSignInRemove?: (id: CloudSignInId) => Promise<CloudSignInStatus | null>;
         onCloudSignInChanged?: (cb: () => void) => () => void;
-        /** What unattended agents may do on ADE Cloud (account vault; no pin). */
-        getAgentLimits?: () => Promise<CloudAgentLimits | null>;
-        setAgentLimits?: (limits: Partial<CloudAgentLimits>) => Promise<CloudAgentLimits | null>;
+        /** The account's always-allow rules (account vault; no pin). */
+        getAgentLimits?: () => Promise<CloudAlwaysAllow | null>;
+        setAgentLimits?: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">) => Promise<CloudAlwaysAllow | null>;
         /** The account's plan (no pin): extra hours for paid accounts, and Stripe's pages in the browser. */
         setExtraHours?: (enabled: boolean) => Promise<CloudAccountState | null>;
         /**

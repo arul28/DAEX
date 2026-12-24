@@ -1185,3 +1185,21 @@ struct SettingsReadErrorCard: View {
     }
   }
 }
+
+/// The round X of a small sheet that has no navigation bar. In a bar, use
+/// `Button(role: .close)`: outside one that draws the word "Close".
+struct ADESheetCloseButton: View {
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: "xmark")
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(width: 26, height: 30)
+    }
+    .buttonStyle(.glass)
+    .buttonBorderShape(.circle)
+    .accessibilityLabel("Close")
+  }
+}

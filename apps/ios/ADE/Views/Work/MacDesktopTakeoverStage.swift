@@ -141,7 +141,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.duoLayout) private var duo
   @Environment(\.liveStagePictureTurned) private var turned
-  @AppStorage(MacDesktopPointerSpeed.storageKey) private var speedRaw = MacDesktopPointerSpeed.normal.rawValue
+  @SavedSetting(MacDesktopPointerSpeed.storageKey) private var speedRaw = MacDesktopPointerSpeed.normal.rawValue
 
   @StateObject private var input = MacDesktopTakeoverInput()
   @State private var zoom = MacDesktopZoom.identity

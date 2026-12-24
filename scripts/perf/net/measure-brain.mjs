@@ -134,7 +134,11 @@ async function start() {
   if (!fs.existsSync(cli)) throw new Error(`Missing ${cli}; run npm --prefix apps/ade-cli run build first.`);
   if (!fs.existsSync(guard)) throw new Error(`Missing ${guard}; refusing to start a sync brain without the port guard.`);
   // An older build ignores ADE_SYNC_HOST_LOCK_PATH and would share the machine's sync host lease.
-  if (!fs.readFileSync(cli, "utf8").includes("ADE_SYNC_HOST_LOCK_PATH")) {
+  // The build splits the CLI into lazy chunks beside it, so the read may sit in one of those.
+  const cliDir = path.dirname(cli);
+  const readsLockPath = [cli, ...fs.readdirSync(cliDir).filter((f) => /^lazy-.*\.cjs$/.test(f)).map((f) => path.join(cliDir, f))]
+    .some((file) => fs.readFileSync(file, "utf8").includes("ADE_SYNC_HOST_LOCK_PATH"));
+  if (!readsLockPath) {
     throw new Error(`${cli} does not read ADE_SYNC_HOST_LOCK_PATH; refusing to start it without its own sync host lease.`);
   }
   if (fs.existsSync(recordPath)) {

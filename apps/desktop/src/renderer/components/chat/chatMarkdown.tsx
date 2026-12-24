@@ -171,7 +171,7 @@ function ChatMarkdownAnchor({
   const openWorkspacePath = useChatWorkspacePathOpener();
   const workspacePath = resolveWorkspacePathFromHref(href);
   // A `localhost` link means the chat's machine, not necessarily this one.
-  const runtimePin = useChatRuntimeScope().pin;
+  const runtimePin = useChatRuntimeScope().homePin;
   const openChatLink = useChatLinkOpener();
   // Right-click on a link: copy it, or open it in a browser of your choosing.
   const { onContextMenu: onLinkContextMenu, menu: linkContextMenu } = useChatLinkContextMenu(runtimePin);

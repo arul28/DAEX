@@ -76,9 +76,9 @@ connected computer; a person with no computer online sees none.
   `turn_in_flight`).
 - **Strict MCP is a Claude-only guarantee.** Branch on `mcpCapability.level`,
   never on the object's presence ([SDK](../sdk/README.md#strict-mcp-honesty)).
-- **`pendingInputs` is resident state only.** After a runtime restart it is
-  empty; the provider processes that raised the requests are gone. An
-  unanswered approval blocks the turn with no timeout.
+- **`pendingInputs` also lists what a restart left open.** The provider
+  process that raised it is gone, so the answer goes on to the agent as a
+  message. An unanswered approval blocks the turn with no timeout.
 
 ## Storage and runtime scope
 

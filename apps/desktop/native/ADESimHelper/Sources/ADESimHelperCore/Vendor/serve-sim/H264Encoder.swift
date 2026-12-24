@@ -75,6 +75,7 @@ actor H264Encoder {
     deinit {
         if let session { VTCompressionSessionInvalidate(session) }
         if let transferSession { VTPixelTransferSessionInvalidate(transferSession) }
+        if let scaledPool { CVPixelBufferPoolFlush(scaledPool, .excessBuffers) }
     }
 
     /// Update the encoder bitrate in place without tearing down `VTCompressionSession`
@@ -127,24 +128,26 @@ actor H264Encoder {
         frameCount += 1
         lastEncodedAt = .now
         let pts = CMTime(value: frameCount, timescale: fps)
-        let frameProps: NSDictionary? = forceKeyframe
-            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as NSDictionary
-            : nil
 
         let buffer: CMSampleBuffer? = await withCheckedContinuation { continuation in
-            let status = VTCompressionSessionEncodeFrame(
-                session,
-                imageBuffer: inputBuffer,
-                presentationTimeStamp: pts,
-                duration: .invalid,
-                frameProperties: frameProps,
-                infoFlagsOut: nil
-            ) { @Sendable status, _, sampleBuffer in
-                guard status == noErr, let sb = sampleBuffer else {
-                    continuation.resume(returning: nil)
-                    return
+            let status: OSStatus = autoreleasepool {
+                let frameProps: NSDictionary? = forceKeyframe
+                    ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as NSDictionary
+                    : nil
+                return VTCompressionSessionEncodeFrame(
+                    session,
+                    imageBuffer: inputBuffer,
+                    presentationTimeStamp: pts,
+                    duration: .invalid,
+                    frameProperties: frameProps,
+                    infoFlagsOut: nil
+                ) { @Sendable status, _, sampleBuffer in
+                    guard status == noErr, let sb = sampleBuffer else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: sb)
                 }
-                continuation.resume(returning: sb)
             }
             if status != noErr {
                 continuation.resume(returning: nil)
@@ -163,7 +166,10 @@ actor H264Encoder {
             VTPixelTransferSessionInvalidate(transferSession)
             self.transferSession = nil
         }
-        scaledPool = nil
+        if let scaledPool {
+            CVPixelBufferPoolFlush(scaledPool, .excessBuffers)
+            self.scaledPool = nil
+        }
         scaledPoolSize = (0, 0)
     }
 
@@ -197,166 +203,181 @@ actor H264Encoder {
     }
 
     private func scaleBuffer(_ source: CVPixelBuffer, toWidth dstW: Int32, height dstH: Int32) -> CVPixelBuffer? {
-        if transferSession == nil {
-            var created: VTPixelTransferSession?
-            guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &created) == noErr,
-                  let created else { return nil }
-            VTSessionSetProperty(created, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Normal)
-            transferSession = created
+        autoreleasepool {
+            if transferSession == nil {
+                var created: VTPixelTransferSession?
+                guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &created) == noErr,
+                      let created else { return nil }
+                VTSessionSetProperty(created, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Normal)
+                transferSession = created
+            }
+            if scaledPool == nil || scaledPoolSize != (dstW, dstH) {
+                if let oldPool = scaledPool {
+                    CVPixelBufferPoolFlush(oldPool, .excessBuffers)
+                    scaledPool = nil
+                }
+                let poolAttrs: NSDictionary = [
+                    kCVPixelBufferPoolMaximumBufferAgeKey: NSNumber(value: 5.0),
+                ]
+                let attrs: NSDictionary = [
+                    kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey: NSNumber(value: dstW),
+                    kCVPixelBufferHeightKey: NSNumber(value: dstH),
+                    kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary,
+                ]
+                var pool: CVPixelBufferPool?
+                guard CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs, attrs, &pool) == kCVReturnSuccess,
+                      let pool else { return nil }
+                scaledPool = pool
+                scaledPoolSize = (dstW, dstH)
+            }
+            guard let transfer = transferSession, let pool = scaledPool else { return nil }
+            var dst: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) == kCVReturnSuccess,
+                  let dst else { return nil }
+            guard VTPixelTransferSessionTransferImage(transfer, from: source, to: dst) == noErr else { return nil }
+            return dst
         }
-        if scaledPool == nil || scaledPoolSize != (dstW, dstH) {
-            let attrs: NSDictionary = [
-                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey: NSNumber(value: dstW),
-                kCVPixelBufferHeightKey: NSNumber(value: dstH),
-                kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary,
-            ]
-            var pool: CVPixelBufferPool?
-            guard CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs, &pool) == kCVReturnSuccess,
-                  let pool else { return nil }
-            scaledPool = pool
-            scaledPoolSize = (dstW, dstH)
-        }
-        guard let transfer = transferSession, let pool = scaledPool else { return nil }
-        var dst: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) == kCVReturnSuccess,
-              let dst else { return nil }
-        guard VTPixelTransferSessionTransferImage(transfer, from: source, to: dst) == noErr else { return nil }
-        return dst
     }
 
     private func applyBitrateProperties(to sess: VTCompressionSession) {
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-        // Soft 1.5x peak ceiling per 1s window prevents giant keyframes from
-        // blowing past a phone's WAN pacing budget while preserving sharp text.
-        let bytesPerSec = max(25_000.0, Double(bitrate) * 1.5 / 8.0)
-        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        autoreleasepool {
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+            // Soft 1.5x peak ceiling per 1s window prevents giant keyframes from
+            // blowing past a phone's WAN pacing budget while preserving sharp text.
+            let bytesPerSec = max(25_000.0, Double(bitrate) * 1.5 / 8.0)
+            let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        }
     }
 
     private func rebuildSession() {
-        if let session {
-            VTCompressionSessionInvalidate(session)
-            self.session = nil
-        }
+        autoreleasepool {
+            if let session {
+                VTCompressionSessionInvalidate(session)
+                self.session = nil
+            }
 
-        // Low-latency rate control puts VideoToolbox in its real-time/low-delay
-        // pipeline and, crucially, emits a bitstream the *decoder* treats as
-        // low-latency (small max_dec_frame_buffering). Without it the decoder
-        // fills a large DPB before emitting, adding ~300ms of latency on the
-        // client even though the stream carries no B-frames. Falls back to the
-        // default spec on the rare hardware that rejects it.
-        let lowLatencySpec: NSDictionary = [
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue!,
-        ]
-        var sess: VTCompressionSession?
-        func create(codecType: CMVideoCodecType, spec: CFDictionary?) -> OSStatus {
-            VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: width, height: height,
-                codecType: codecType,
-                encoderSpecification: spec,
-                imageBufferAttributes: nil,
-                compressedDataAllocator: kCFAllocatorDefault,
-                outputCallback: nil,
-                refcon: nil,
-                compressionSessionOut: &sess
-            )
-        }
-        let primaryType: CMVideoCodecType = requestedCodec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-        activeCodec = requestedCodec
-        var status = create(codecType: primaryType, spec: lowLatencySpec)
-        if status != noErr || sess == nil {
-            sess = nil
-            status = create(codecType: primaryType, spec: nil)
-        }
-        // Automatic fallback to H.264 if HEVC encoder creation fails on this host.
-        if (status != noErr || sess == nil) && requestedCodec == .hevc {
-            sess = nil
-            activeCodec = .h264
-            status = create(codecType: kCMVideoCodecType_H264, spec: lowLatencySpec)
+            // Low-latency rate control puts VideoToolbox in its real-time/low-delay
+            // pipeline and, crucially, emits a bitstream the *decoder* treats as
+            // low-latency (small max_dec_frame_buffering). Without it the decoder
+            // fills a large DPB before emitting, adding ~300ms of latency on the
+            // client even though the stream carries no B-frames. Falls back to the
+            // default spec on the rare hardware that rejects it.
+            let lowLatencySpec: NSDictionary = [
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue!,
+            ]
+            var sess: VTCompressionSession?
+            func create(codecType: CMVideoCodecType, spec: CFDictionary?) -> OSStatus {
+                VTCompressionSessionCreate(
+                    allocator: kCFAllocatorDefault,
+                    width: width, height: height,
+                    codecType: codecType,
+                    encoderSpecification: spec,
+                    imageBufferAttributes: nil,
+                    compressedDataAllocator: kCFAllocatorDefault,
+                    outputCallback: nil,
+                    refcon: nil,
+                    compressionSessionOut: &sess
+                )
+            }
+            let primaryType: CMVideoCodecType = requestedCodec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+            activeCodec = requestedCodec
+            var status = create(codecType: primaryType, spec: lowLatencySpec)
             if status != noErr || sess == nil {
                 sess = nil
-                status = create(codecType: kCMVideoCodecType_H264, spec: nil)
+                status = create(codecType: primaryType, spec: nil)
             }
-        }
-        guard status == noErr, let sess else { return }
+            // Automatic fallback to H.264 if HEVC encoder creation fails on this host.
+            if (status != noErr || sess == nil) && requestedCodec == .hevc {
+                sess = nil
+                activeCodec = .h264
+                status = create(codecType: kCMVideoCodecType_H264, spec: lowLatencySpec)
+                if status != noErr || sess == nil {
+                    sess = nil
+                    status = create(codecType: kCMVideoCodecType_H264, spec: nil)
+                }
+            }
+            guard status == noErr, let sess else { return }
 
-        let profileLevel: CFString = activeCodec == .hevc
-            ? kVTProfileLevel_HEVC_Main_AutoLevel
-            : kVTProfileLevel_H264_High_AutoLevel
-        var props: [(CFString, Any)] = [
-            (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue!),
-            (kVTCompressionPropertyKey_ProfileLevel, profileLevel),
-            (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!),
-            (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0)),
-            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue!),
-            (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
-        ]
-        if periodicKeyframes {
-            // Both a frame cap AND a 2s wall-clock cap: at the 5fps idle floor
-            // a frame-only interval of fps*5 waited 60s between natural IDRs.
-            props.append((kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 3)))
-            props.append((kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2.0)))
-        } else {
-            // Said out loud: left unset, VideoToolbox may still place its own.
-            props.append((kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max)))
+            let profileLevel: CFString = activeCodec == .hevc
+                ? kVTProfileLevel_HEVC_Main_AutoLevel
+                : kVTProfileLevel_H264_High_AutoLevel
+            var props: [(CFString, Any)] = [
+                (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue!),
+                (kVTCompressionPropertyKey_ProfileLevel, profileLevel),
+                (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!),
+                (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0)),
+                (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue!),
+                (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
+            ]
+            if periodicKeyframes {
+                // Both a frame cap AND a 2s wall-clock cap: at the 5fps idle floor
+                // a frame-only interval of fps*5 waited 60s between natural IDRs.
+                props.append((kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 3)))
+                props.append((kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2.0)))
+            } else {
+                // Said out loud: left unset, VideoToolbox may still place its own.
+                props.append((kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max)))
+            }
+            for (key, value) in props {
+                VTSessionSetProperty(sess, key: key, value: value as CFTypeRef)
+            }
+            applyBitrateProperties(to: sess)
+            VTCompressionSessionPrepareToEncodeFrames(sess)
+            session = sess
+            emittedDescription = false
         }
-        for (key, value) in props {
-            VTSessionSetProperty(sess, key: key, value: value as CFTypeRef)
-        }
-        applyBitrateProperties(to: sess)
-        VTCompressionSessionPrepareToEncodeFrames(sess)
-        session = sess
-        emittedDescription = false
     }
 
     private func extract(from sample: CMSampleBuffer) throws -> Encoded {
-        let isKeyframe = !notSync(sample)
-        guard let dataBuf = CMSampleBufferGetDataBuffer(sample) else {
-            throw Errors.invalidSampleBuffer
-        }
+        try autoreleasepool {
+            let isKeyframe = !notSync(sample)
+            guard let dataBuf = CMSampleBufferGetDataBuffer(sample) else {
+                throw Errors.invalidSampleBuffer
+            }
 
-        var totalLength = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
-            dataBuf, atOffset: 0, lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength, dataPointerOut: &dataPointer
-        ) == noErr, let dataPointer else {
-            throw Errors.invalidSampleBuffer
-        }
-        let avcc = Data(bytes: dataPointer, count: totalLength)
+            var totalLength = 0
+            var dataPointer: UnsafeMutablePointer<Int8>?
+            guard CMBlockBufferGetDataPointer(
+                dataBuf, atOffset: 0, lengthAtOffsetOut: nil,
+                totalLengthOut: &totalLength, dataPointerOut: &dataPointer
+            ) == noErr, let dataPointer else {
+                throw Errors.invalidSampleBuffer
+            }
+            let avcc = Data(bytes: dataPointer, count: totalLength)
 
-        var description: Data?
-        var parameterSetsAnnexB: Data?
-        var codecString: String?
-        if isKeyframe, let format = CMSampleBufferGetFormatDescription(sample), !emittedDescription {
-            switch activeCodec {
-            case .h264:
-                if let nextDescription = avcCBlob(from: format) {
-                    emittedDescription = true
-                    description = nextDescription
-                    if let parsed = AnnexB.parseAVCC(nextDescription) {
-                        parameterSetsAnnexB = parsed.annexB
-                        codecString = parsed.codec
+            var description: Data?
+            var parameterSetsAnnexB: Data?
+            var codecString: String?
+            if isKeyframe, let format = CMSampleBufferGetFormatDescription(sample), !emittedDescription {
+                switch activeCodec {
+                case .h264:
+                    if let nextDescription = avcCBlob(from: format) {
+                        emittedDescription = true
+                        description = nextDescription
+                        if let parsed = AnnexB.parseAVCC(nextDescription) {
+                            parameterSetsAnnexB = parsed.annexB
+                            codecString = parsed.codec
+                        }
+                    }
+                case .hevc:
+                    if let hevcSets = hevcParameterSetsAnnexB(from: format) {
+                        emittedDescription = true
+                        parameterSetsAnnexB = hevcSets
+                        codecString = "hvc1.1.6.L120.90"
                     }
                 }
-            case .hevc:
-                if let hevcSets = hevcParameterSetsAnnexB(from: format) {
-                    emittedDescription = true
-                    parameterSetsAnnexB = hevcSets
-                    codecString = "hvc1.1.6.L120.90"
-                }
             }
+            return Encoded(
+                codec: activeCodec,
+                description: description,
+                parameterSetsAnnexB: parameterSetsAnnexB,
+                codecString: codecString,
+                kind: isKeyframe ? .keyframe : .delta,
+                avcc: avcc
+            )
         }
-        return Encoded(
-            codec: activeCodec,
-            description: description,
-            parameterSetsAnnexB: parameterSetsAnnexB,
-            codecString: codecString,
-            kind: isKeyframe ? .keyframe : .delta,
-            avcc: avcc
-        )
     }
 
     private func notSync(_ sample: CMSampleBuffer) -> Bool {

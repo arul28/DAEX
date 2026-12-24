@@ -4348,9 +4348,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       ...(isWarmTabSwitch
         ? {
             projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
+            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
             laneSnapshots: cachedWarmLanes?.laneSnapshots ?? [],
             lanes: cachedWarmLanes?.lanes ?? [],
             // Status measured under the freshness window is current: no read
@@ -4418,9 +4416,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             projectTransition: null,
             projectTransitionError: null,
             projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
+            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
           }
         : {
             projectHydrated: true,

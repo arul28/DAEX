@@ -52,7 +52,7 @@ export type ChatInboxQuestion = {
 /**
  * One thing a chat waits on. `requestId` is what `ade chat respond --item`
  * takes; it is null for an `ask` (answered with `ade chat send`) and for a card
- * ADE can no longer read (its runtime restarted).
+ * ADE could not read.
  */
 export type ChatInboxItem = {
   sessionId: string;

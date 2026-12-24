@@ -60,6 +60,8 @@ function sensitiveAttachmentDenyRoots(options: {
   for (const adeHome of adeHomes) {
     roots.push(
       path.join(adeHome, "secrets"),
+      // Each project's settings, with the keys of its lane templates.
+      path.join(adeHome, "project-data"),
       path.join(adeHome, "account-settings.json"),
       path.join(adeHome, "account-settings-owner.json"),
       path.join(adeHome, "account-vault.json"),

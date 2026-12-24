@@ -151,20 +151,38 @@ function useIsNarrow(card: HTMLElement | null): boolean {
 /**
  * What is picked on the cards still open, so leaving a card's page and coming
  * back keeps it (the Scouts page closes behind you). Words in the shared editor
- * are the prompt box's own draft. In memory only, never a secret, and only the
- * last few.
+ * are the prompt box's own draft. In memory only, never a secret, only the last
+ * few, and gone once the card is answered.
  */
 const OPEN_ANSWERS_KEPT = 20;
 const openAnswers = new Map<string, AskQuestionDraftState>();
 
-function openAnswersKey(request: PendingInputRequest): string {
-  return JSON.stringify([request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
+/**
+ * One card of one chat. The provider's ids repeat between chats: every Codex
+ * process counts its own requests from the start. A chat's id is random, so it
+ * names one chat on one computer.
+ */
+function openAnswersKey(chatId: string, request: PendingInputRequest): string {
+  return JSON.stringify([chatId, request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
 }
 
-function keepOpenAnswers(key: string, state: AskQuestionDraftState): void {
+function keepOpenAnswers(key: string, questions: PendingInputRequest["questions"], state: AskQuestionDraftState): void {
+  const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
+  const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
   openAnswers.delete(key);
-  openAnswers.set(key, state);
+  openAnswers.set(key, { picksById: open(state.picksById), notesById: open(state.notesById), page: state.page });
   if (openAnswers.size > OPEN_ANSWERS_KEPT) openAnswers.delete(openAnswers.keys().next().value!);
+}
+
+/**
+ * For a host whose card can go away while its answer is on the way (a CLI's):
+ * keeps what was sent until it arrives, so a card opened again after a failure
+ * still has it.
+ */
+export function keepAnswersUntilSent(chatId: string, request: PendingInputRequest, state: AskQuestionDraftState, sent: Promise<boolean>): void {
+  const key = openAnswersKey(chatId, request);
+  keepOpenAnswers(key, request.questions, state);
+  void sent.then((arrived) => { if (arrived) openAnswers.delete(key); });
 }
 
 /** One answer: its picture when it has one, the real thing it names, its words, and the key that picks it. */
@@ -273,28 +291,34 @@ function ViewedOption({ option, paneRef, onKeyDown, onLookCloser }: {
 }
 
 export function AskQuestionComposer({
+  chatId,
   request,
   responding = false,
   error = null,
+  answerFailed = false,
   restoredDraft = null,
-  onSubmit,
-  onDecline,
+  onSubmit: sendAnswers,
+  onDecline: declineCard,
   renderAnswerEditor,
   answerValue,
   onAnswerValueChange,
   onAttachFiles,
-  onDismiss,
+  onDismiss: dismissCard,
   attachDisabled = false,
   attachBlockedReason,
   onFocusLost,
   chatProvider,
 }: {
+  /** The chat (or CLI session) that asks. Without one, what is picked is not kept for later. */
+  chatId: string | null;
   request: PendingInputRequest;
   /** The chat's provider: the asker's logo when the card's source is DAEX's own tools. */
   chatProvider?: string | null;
   responding?: boolean;
   /** Inline retry error when a previous submission (or optimistic close) failed. */
   error?: string | null;
+  /** The last answer did not arrive, and its error shows elsewhere than on this card. */
+  answerFailed?: boolean;
   /** Previously submitted draft to pre-fill when an optimistic close fails and reopens the card. */
   restoredDraft?: PendingInputSubmittedDraft | null;
   /** Answering disables or removes the focused control; this returns focus to the composer. */
@@ -351,8 +375,25 @@ export function AskQuestionComposer({
   const scoutName = useChatPaneScope()?.scoutName;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   const asker = usePromptCardAsker(askerFamily);
-  const openKey = openAnswersKey(request);
-  const [leftOpen] = useState(() => openAnswers.get(openKey));
+  const openKey = chatId ? openAnswersKey(chatId, request) : null;
+  const [leftOpen] = useState(() => (openKey ? openAnswers.get(openKey) : undefined));
+  const closedKeyRef = useRef<string | null>(null);
+  const forgetPicks = useCallback(() => {
+    closedKeyRef.current = openKey;
+    if (openKey) openAnswers.delete(openKey);
+  }, [openKey]);
+  const onSubmit = useCallback<typeof sendAnswers>((answers, draftState) => {
+    forgetPicks();
+    sendAnswers(answers, draftState);
+  }, [forgetPicks, sendAnswers]);
+  const onDecline = useCallback(() => {
+    forgetPicks();
+    declineCard();
+  }, [declineCard, forgetPicks]);
+  const onDismiss = dismissCard ? () => {
+    forgetPicks();
+    dismissCard();
+  } : null;
   const initialHydrated = useMemo(
     () => hydrateAskQuestionDraft(request, restoredDraft ?? (leftOpen && { askQuestionState: leftOpen })),
     [leftOpen, request, restoredDraft],
@@ -361,11 +402,12 @@ export function AskQuestionComposer({
   const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
   const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
   useEffect(() => {
+    // An answer that failed leaves the card open, with its picks.
+    if (error || answerFailed) closedKeyRef.current = null;
+    if (!openKey || closedKeyRef.current === openKey) return;
     if (page === 0 && Object.keys(picksById).length === 0 && !openAnswers.has(openKey)) return;
-    const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
-    const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
-    keepOpenAnswers(openKey, { picksById: open(picksById), notesById: open(notesById), page });
-  }, [notesById, openKey, page, picksById, questions]);
+    keepOpenAnswers(openKey, questions, { picksById, notesById, page });
+  }, [answerFailed, error, notesById, openKey, page, picksById, questions]);
   const [closerValue, setCloserValue] = useState<string | null>(null);
   const [viewedValue, setViewedValue] = useState<string | null>(null);
   const viewRef = useRef<HTMLElement | null>(null);
@@ -656,15 +698,15 @@ export function AskQuestionComposer({
   const about = description && !saysOnlyThatItAsks(description) && !questions.some((entry) => entry.question.trim() === description)
     ? description
     : null;
-  const cloudLimits = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
+  const alwaysAllowedLink = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
     <button
       type="button"
-      data-testid="ask-question-cloud-limits-link"
+      data-testid="ask-question-cloud-always-allowed-link"
       onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
       className="ade-pc-btn ade-pc-push"
       data-kind="quiet"
     >
-      What agents may do
+      Always allowed
     </button>
   ) : null;
 
@@ -886,7 +928,7 @@ export function AskQuestionComposer({
                   {option.label}
                 </button>
               ))}
-              {cloudLimits}
+              {alwaysAllowedLink}
             </div>
           </>
         ) : (
@@ -1005,7 +1047,7 @@ export function AskQuestionComposer({
                   </div>
                 ) : null}
                 <div className="ade-pq-buttons">
-                  {cloudLimits}
+                  {alwaysAllowedLink}
                   <button type="button" disabled={responding} data-testid="ask-question-decline" onClick={onDecline} className="ade-pc-btn" data-kind="quiet">
                     {AGENT_CARD_LABELS.notNow}
                     <kbd aria-hidden>esc</kbd>

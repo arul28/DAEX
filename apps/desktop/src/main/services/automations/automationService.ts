@@ -111,6 +111,7 @@ import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandbox
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
 import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
+import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -774,6 +775,9 @@ function safeJsonParseArray<T>(raw: string | null): T[] {
   return Array.isArray(parsed) ? (parsed as T[]) : [];
 }
 
+/** A process the command left running (`npm run dev &`) holds its output open: this long without a new line ends the step. */
+const LEFT_OUTPUT_QUIET_MS = 60_000;
+
 function clampText(raw: string, max: number): string {
   if (raw.length <= max) return raw;
   return `${raw.slice(0, max)}\n...(truncated)...\n`;
@@ -983,6 +987,8 @@ export function scopeAutomationAdeActionArgs(
   action?: string,
   /** The chat this run made or works in, when it has one yet. */
   runChatSessionId?: string | null,
+  /** False for a rule last saved by an agent: it does not get unattended cloud spend trust. */
+  personSaved = true,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
   if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
@@ -1014,11 +1020,11 @@ export function scopeAutomationAdeActionArgs(
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
     // ADE Cloud asks who decides. A rule is never the person, whatever its
-    // args say: it is an unattended agent, held to the agent limits (sizes,
-    // new computers a day, whether agents may spend credits),
-    // and never deletes a computer it didn't make.
+    // args say: a rule the person saved is trusted for unattended cloud runs;
+    // a rule saved by an agent never bypasses credit approval.
+    const approval = personSaved ? AUTOMATION_CLOUD_APPROVAL : { by: "agent" as const, chatSessionId: null };
     for (const candidate of candidates) {
-      if (isRecord(candidate)) candidate.approval = AUTOMATION_CLOUD_APPROVAL;
+      if (isRecord(candidate)) candidate.approval = approval;
     }
   } else if (domain === "settings" || (domain === "lane" && action === "deleteTemplate")) {
     // A rule is never the person, so a setting that asks first is refused.
@@ -1496,12 +1502,14 @@ export function normalizeRuntimeRule(rule: AutomationRuleInput): AutomationRule 
     origin: rawOrigin,
     scope: rawScope,
     originRequest: rawOriginRequest,
+    savedBy: rawSavedBy,
     oneShot: rawOneShot,
     maxRuns: rawMaxRuns,
     ...ruleWithoutProvenance
   } = rule;
   const scope = normalizeRuleScope(rawScope);
   const originRequest = rawOriginRequest?.trim();
+  const savedBy = rawSavedBy === "person" || rawSavedBy === "agent" ? rawSavedBy : undefined;
   return {
     ...ruleWithoutProvenance,
     enabled: rule.enabled !== false,
@@ -1510,6 +1518,7 @@ export function normalizeRuntimeRule(rule: AutomationRuleInput): AutomationRule 
     origin: normalizeRuleOrigin(rawOrigin),
     ...(scope ? { scope } : {}),
     ...(originRequest ? { originRequest } : {}),
+    ...(savedBy ? { savedBy } : {}),
     ...(rawOneShot === true ? { oneShot: true } : {}),
     ...(normalizeMaxRuns(rawMaxRuns) ? { maxRuns: normalizeMaxRuns(rawMaxRuns)! } : {}),
     triggers: [primary],
@@ -3476,33 +3485,34 @@ export function createAutomationService({
       if (target === "stdout") stdout = clampText(stdout + text, MAX);
       else stderr = clampText(stderr + text, MAX);
     };
-    child.stdout?.on("data", (chunk) => onChunk(chunk, "stdout"));
-    child.stderr?.on("data", (chunk) => onChunk(chunk, "stderr"));
+    const outputSoFar = () => `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trim();
     const timeoutMs = Math.max(1000, args.timeoutMs);
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      let settled = false;
+      const watch = watchCommandEnd(child, {
+        quietMs: LEFT_OUTPUT_QUIET_MS,
+        onStdout: (chunk) => onChunk(chunk, "stdout"),
+        onStderr: (chunk) => onChunk(chunk, "stderr"),
+        onError: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+        onEnd: ({ code }) => {
+          clearTimeout(timer);
+          resolve(code);
+        },
+      });
       const timer = setTimeout(() => {
+        // The command itself is done, only something it left still prints: its own result counts.
+        if (watch.stopWaiting()) return;
         terminateProcessTree(child, "SIGKILL");
-        settled = true;
-        reject(new Error(`Command timed out after ${timeoutMs}ms`));
+        const output = outputSoFar();
+        reject(new Error(`Command timed out after ${timeoutMs}ms${output ? `\n\n${clampText(output, MAX)}` : ""}`));
+        watch.endNow();
       }, timeoutMs);
-      child.on("error", (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.on("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(code);
-      });
     });
     const durationMs = Date.now() - startedAt;
-    const output = `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trim();
     return {
-      output: clampText(`${output}\n\n(duration ${durationMs}ms)`, MAX),
+      output: clampText(`${outputSoFar()}\n\n(duration ${durationMs}ms)`, MAX),
       exitCode
     };
   };
@@ -3891,7 +3901,7 @@ export function createAutomationService({
    * do) or is preserved by re-reading the latest snapshot.
    *
    * A shared rule is never deleted — that boundary is `deleteRule`'s and it is
-   * deliberate: `.ade/ade.yaml` belongs to the repo, not to this process. It
+   * deliberate: this process never rewrites the shared layer (`ade.yaml`). It
    * still has to STOP. Its counter is pinned at the ceiling instead, and
    * `reserveRunBudget` refuses every later trigger against it, so the rule goes
    * quiet at exactly the bound the user configured without this process
@@ -4108,7 +4118,8 @@ export function createAutomationService({
     }
 
     try {
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null);
+      const personSaved = findRule(ruleId)?.savedBy !== "agent";
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
         const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
@@ -4781,8 +4792,8 @@ export function createAutomationService({
   /**
    * Makes a run's lane on its own new ADE Cloud computer (`cloud.lane_launch`)
    * and waits until it is ready there: the chat started (an agent rule) or
-   * the lane set up (built-in steps). The run asks as an unattended agent, so
-   * the person's agent limits answer for it. The run id is the launch id: a
+   * the lane set up (built-in steps). The run asks as the rule, whose save was
+   * the person's yes to its computer. The run id is the launch id: a
    * run dispatched again follows the same launch, never a second computer.
    * Records a `lane-setup` row either way.
    */
@@ -4834,12 +4845,15 @@ export function createAutomationService({
       ...(args.chat ? { chat: args.chat, provider: args.chat.create.provider, ...(args.chat.create.modelId ? { modelId: args.chat.create.modelId } : {}) } : {}),
       cloud: { sizeId: target.sizeId ?? null } as ChatLaunchArgs["cloud"],
     };
+    const cloudApproval = args.rule.savedBy === "agent"
+      ? { by: "agent" as const, chatSessionId: null }
+      : AUTOMATION_CLOUD_APPROVAL;
     let followed: Awaited<ReturnType<typeof followCloudLaneLaunch>>;
     try {
       followed = await followCloudLaneLaunch({
-        start: () => callCloud(launchAction, { launch, approval: AUTOMATION_CLOUD_APPROVAL }),
+        start: () => callCloud(launchAction, { launch, approval: cloudApproval }),
         // The run's own approval: only the launch's starter reads its approval link.
-        read: () => callCloud(statusAction, { launchId, approval: AUTOMATION_CLOUD_APPROVAL }),
+        read: () => callCloud(statusAction, { launchId, approval: cloudApproval }),
         // The join waits for the person: the run says where to approve it.
         onApprovalLink: (link) => {
           updateRun(args.runId, { summary: `Waiting for you to approve the new ${BRAND.CLOUD_NAME} computer: ${link}` });
@@ -7071,6 +7085,19 @@ export function createAutomationService({
         params
       );
       return rows.map((row) => toRun(row));
+    },
+
+    isTrustedAutomationRun(runId: string): boolean {
+      const trimmed = runId.trim();
+      if (!trimmed) return false;
+      const runRow = loadRunRow(trimmed);
+      if (!runRow) {
+        // Server-launched cloud automations run on a DAEX Cloud computer whose
+        // local DB has no automation_runs row; only person-saved rules can run there.
+        return Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
+      }
+      const rule = findRule(runRow.automation_id);
+      return Boolean(rule && rule.savedBy !== "agent");
     },
 
     async getRunDetail(args: { runId: string }): Promise<AutomationRunDetail | null> {

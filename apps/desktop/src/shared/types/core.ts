@@ -662,6 +662,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   unsavedEditors?: number;
   /** Voice dictation is recording in a desktop window on this machine. */
   voiceDictationActive?: boolean;
+  /** A desktop window on this machine is on a voice call. */
+  voiceCallActive?: boolean;
 };
 
 /**
@@ -920,11 +922,15 @@ export type AppNavigationTarget =
       projectKey?: string | null;
       /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
       accountMachineKey?: string | null;
+      /** From a call link: no call starts here, and the page says why. */
+      startVoiceCall?: boolean;
     }
   | {
       kind: "files-external";
       /** Absolute local path requested by Finder/Open With or a native OS drop. */
       path: string;
+      /** The file is inside a project, and main sent it to a window for that project. */
+      inProject?: true;
     };
 
 /**
@@ -943,6 +949,8 @@ export type AppNavigationFailure = {
 export type AppNavigationRequest = {
   target: AppNavigationTarget;
   source?: "desktop" | "cli" | string;
+  /** Set by the preload: how long this waited for the app to mount (sign-in, setup). */
+  heldMs?: number;
 };
 
 /**

@@ -15,7 +15,7 @@ import {
 } from "./useSceneOnScreen";
 import { knownSceneHeight } from "./sceneDocumentCache";
 import { peekLocalSceneStill } from "./sceneLocalCache";
-import { rememberSceneStill, resetSceneStillsForTest } from "./sceneStillStore";
+import { readSceneStill, rememberSceneStill, resetSceneStillsForTest } from "./sceneStillStore";
 import { publishAccountStatus } from "../../lib/account";
 import type { AdeAccountStatus } from "../../../shared/types";
 import {
@@ -616,12 +616,26 @@ describe("SceneFrame", () => {
         provider: null,
         imageUrl: null,
       } as AdeAccountStatus);
+      act(() => { publishAccountStatus(makeStatus("user-a")); });
+      let finishSnapshot: (dataUrl: string) => void = () => {};
+      bridge.snapshot.mockImplementationOnce(() => new Promise<string>((resolve) => { finishSnapshot = resolve; }));
+      render(
+        <ChatRuntimeScopeProvider pin={REMOTE_BINDING} binding={REMOTE_BINDING} laneId={null} sessionId="chat-remote-late">
+          <SceneFrame source={'<div id="n">3</div>'} live scopeKey="row-remote-late" />
+        </ChatRuntimeScopeProvider>,
+      );
+      const lateFrame = await screen.findByTestId("chat-scene-frame");
       act(() => {
-        publishAccountStatus(makeStatus("user-a"));
-        publishAccountStatus(makeStatus("user-b"));
+        postSceneMessage(lateFrame, "ready", 360);
+        postSceneMessage(lateFrame, "settled", 360);
       });
+      await waitFor(() => expect(bridge.snapshot).toHaveBeenCalledTimes(2));
+      act(() => { publishAccountStatus(makeStatus("user-b")); });
       expect(knownSceneHeight("row-remote-cache")).toBeNull();
       expect(peekLocalSceneStill("row-remote-cache", "dark")).toBeNull();
+      // A picture still being taken at the switch is the last account's too.
+      await act(async () => { finishSnapshot(SCENE_STILL_DATA_URL); });
+      expect(readSceneStill("row-remote-late")).toBeNull();
     });
   });
 

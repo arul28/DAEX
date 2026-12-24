@@ -16,7 +16,7 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
   /// Where the status bar leaves an empty band beside the clock
   /// (`hubStatusBandReading`): the band's width and height. The header
   /// moves up into it and everything under it gains the row's height.
-  @State private var statusBand: CGSize?
+  @State private var statusBand = HubHeaderPlace.shared.reading.band
   /// The software keyboard is up.
   @State private var keyboardUp = false
   /// What the display leaves for the column (above the keyboard while it is
@@ -103,6 +103,7 @@ struct HubPhoneLayout<Title: View, FilterBar: View, Roster: View, Composer: View
       )
     } action: { geometry in
       if geometry.band != statusBand { statusBand = geometry.band }
+      HubHeaderPlace.shared.note { $0.band = geometry.band }
       HubLayoutDiagnostics.shared.hubHeader = geometry.detail
     }
     .navigationBarTitleDisplayMode(.inline)

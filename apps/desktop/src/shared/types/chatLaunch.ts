@@ -154,7 +154,7 @@ export type ChatLaunchCloudState = {
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
   /** How the size was chosen (`CloudLaunchSizeChoice`); absent is `picked`. */
-  sizeChoice?: "default" | "picked" | "capped";
+  sizeChoice?: "default" | "picked";
   /** A DAEX Cloud Mac (`CloudServerLaunchRequest.os`); absent is Linux. */
   os?: "linux" | "mac";
   /** Why the computer is bigger than the size asked for, in plain words ("Medium: this repo's setup needed more than 4 GB before."). */
@@ -502,7 +502,7 @@ export type ChatLaunchCloudTarget = {
    * one for this launch, so a Small may move to Medium when its setup needs
    * more memory. Absent is `picked`: the size stays.
    */
-  sizeChoice?: "default" | "picked" | "capped";
+  sizeChoice?: "default" | "picked";
   /**
    * `mac`: a DAEX Cloud Mac, only when a person picked it for this start or a
    * caller asked for it by name (a saved default never makes a Mac for an

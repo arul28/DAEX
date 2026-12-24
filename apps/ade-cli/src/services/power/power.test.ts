@@ -63,6 +63,7 @@ import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLO
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
 import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
+import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { checkPushForSecrets } from "./cloudPushSecretCheck";
 import { createCloudMacDriveCare } from "./cloudMacDriveCare";
 
@@ -958,6 +959,8 @@ describe("what another client's call counts as on a cloud computer", () => {
     ["a desktop leaves the Terminal pane open", "work_tools", "noteWatching", { tool: "terminal" }, null],
     ["an unnamed tool ping does not keep awake", "workTools", "noteWatching", {}, null],
     ["a phone polls the tools", "workTools", "getLaneState", {}, null],
+    ["a ChatGPT voice call is live", "chat", "getCodexRealtimeState", {}, "work"],
+    ["a scout's voice call hangs up", "bots", "call", { method: "chat.stopCodexRealtime" }, null],
   ])("%s", (_name, domain, action, args, kind) => {
     expect(cloudRemoteUseKind(domain, action, args)).toBe(kind);
   });
@@ -2371,7 +2374,7 @@ describe("cloud prepare-stop before a delete", () => {
 
   // After a move the app deletes the computer on this answer, with no save in between.
   it("a move's last read refuses new work from before it until the delete, and only while the computer goes", async () => {
-    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, stashes: [], lanes: [] };
     let refusedDuringRead: string | null = null;
     const readWork = async () => {
       refusedDuringRead = cloudDeleteFreezeRefusal();
@@ -2429,6 +2432,12 @@ describe("cloud push-work tally reasons", () => {
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-push-work-"));
     repo("clean");
+    const left = repo("left");
+    git(left, "checkout", "-qb", "x");
+    fs.writeFileSync(path.join(left, "x.ts"), "export const x = 1;\n");
+    git(left, "add", "-A");
+    git(left, "commit", "-qm", "on no lane");
+    git(left, "checkout", "-q", "-");
     const { spawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
     spawnMock.mockImplementation(spawn);
   });
@@ -2441,8 +2450,9 @@ describe("cloud push-work tally reasons", () => {
     { id: "lane-1", name: "Fix login", branchRef: "ade/fix-login", laneType: "worktree", worktreePath: path.join(root, folder) },
   ];
   const calls: string[] = [];
-  const project = (fail: { fetch?: Error; commit?: Error; push?: Error }, folder?: string, secrets: Record<string, string> = {}) => async () =>
+  const project = (fail: { fetch?: Error; commit?: Error; push?: Error }, folder?: string, secrets: Record<string, string> = {}, main = "clean") => async () =>
     ({
+      projectRoot: path.join(root, main),
       laneService: {
         invalidateListCache() {},
         list: async () => lanes(folder),
@@ -2457,7 +2467,8 @@ describe("cloud push-work tally reasons", () => {
       projectSecretService: { valuesForProcess: () => secrets },
     }) as never;
 
-  it.each<[string, { fetch?: Error; commit?: Error; push?: Error }, string[]]>([
+  it.each<[string, { fetch?: Error; commit?: Error; push?: Error }, string[], string?]>([
+    ["a branch no lane names is named and never pushed", {}, ["main:clean:-", "lane-1:pushed:-", "x:unpushed:-"], "left"],
     [
       "GitHub says the repository is gone at the fetch",
       { fetch: new Error("remote: Repository not found.\nfatal: repository 'https://x-access-token:t@github.com/o/r.git/' not found") },
@@ -2502,10 +2513,10 @@ describe("cloud push-work tally reasons", () => {
       { push: new Error(" ! [rejected] ade/fix-login -> ade/fix-login (fetch first)") },
       ["main:clean:-", "lane-1:failed:-"],
     ],
-  ])("%s", async (_label, fail, expected) => {
-    const tally = await pushCloudComputerWork({ projects: [project(fail)] });
+  ])("%s", async (_label, fail, expected, main) => {
+    const tally = await pushCloudComputerWork({ projects: [project(fail, undefined, undefined, main)] });
 
-    expect(tally.lanes.map((lane) => `${lane.laneId}:${lane.state}:${lane.reason ?? "-"}`)).toEqual(expected);
+    expect(tally.lanes.map((lane) => `${lane.laneId === unownedBranchId(path.join(root, "left"), "x") ? lane.branchRef : lane.laneId}:${lane.state}:${lane.reason ?? "-"}`)).toEqual(expected);
   });
 
   it("a lane whose changes hold one of the project's secrets is neither committed nor pushed, and its index is left as it was", async () => {

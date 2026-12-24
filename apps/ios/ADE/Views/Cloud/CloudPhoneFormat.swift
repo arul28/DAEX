@@ -535,23 +535,6 @@ func cloudPhoneTier(type: String?, cpu: Int, memoryGb: Double, in tiers: [CloudP
   return tiers.first { $0.type == kind && $0.cpu == cpu && $0.memoryGb == memoryGb }
 }
 
-struct CloudShapeOption {
-  let id: String
-  let label: String
-}
-
-/// The shapes `set_limits`'s largest size takes (`CLOUD_SHAPES`).
-let cloudShapes: [CloudShapeOption] = [
-  .init(id: "2x4", label: "2 vCPU · 4 GB"),
-  .init(id: "4x8", label: "4 vCPU · 8 GB"),
-  .init(id: "4x16", label: "4 vCPU · 16 GB"),
-  .init(id: "4x32", label: "4 vCPU · 32 GB"),
-]
-
-func cloudShapeLabel(_ id: String) -> String {
-  cloudShapes.first { $0.id == id }?.label ?? id
-}
-
 func cloudPlanLabel(_ id: String) -> String {
   switch id {
   case "free": return "Free"
@@ -789,24 +772,6 @@ func cloudAgo(_ ms: Double, now: Date) -> String {
   if seconds < 86_400 { return "\(Int(seconds / 3600)) h ago" }
   let days = Int(seconds / 86_400)
   return days == 1 ? "yesterday" : "\(days) days ago"
-}
-
-func cloudLimitsPresetName(_ limits: CloudPhoneLimits) -> String {
-  switch limits.preset {
-  case "ask": return "Ask me"
-  case "balanced": return "Balanced"
-  case "hands_off": return "Hands-off"
-  default: return "Custom"
-  }
-}
-
-func cloudLimitsSummary(_ limits: CloudPhoneLimits, words: CloudBalanceWords) -> String {
-  let alwaysCount = limits.alwaysAllow?.count ?? 0
-  let alwaysTail = alwaysCount > 0 ? " · \(alwaysCount) always allowed" : ""
-  guard limits.unattendedSpend else {
-    return "Unattended agents ask before anything uses \(words.unit)\(alwaysTail)"
-  }
-  return "\(limits.machinesPerDay) new computers a day, up to \(cloudShapeLabel(limits.maxShape))\(alwaysTail)"
 }
 
 // MARK: - "You're on Plus"

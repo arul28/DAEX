@@ -16,7 +16,8 @@ import { ApprovalText } from "./ApprovalText";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
 import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { useChatPaneScope } from "./agentChatApi";
-import { ChatCard, ChatCardRow, ChatCardSub, ChatCardTitle } from "./chatCardPrimitives";
+import { cn } from "../ui/cn";
+import { CHAT_CARD_BODY_TEXT, CHAT_QUIET_LINK_CLASS, ChatCard, ChatCardRow, ChatCardSub, ChatCardTitle, ChatDetailsText } from "./chatCardPrimitives";
 import "./integrationConnectCard.css";
 
 /** One field on the card's row: a key (hidden, with Show), or plain text. */
@@ -150,6 +151,7 @@ export function CardReceipt({
   before,
   after,
   sub,
+  details,
 }: {
   testId: string;
   logo: ReactNode;
@@ -160,25 +162,38 @@ export function CardReceipt({
   /** Dim words after it ("connected with a token"). */
   after?: string;
   sub?: ReactNode;
+  /** The exact words behind it (a provider's error), under a "Details" link. */
+  details?: string;
 }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
   return (
     <ChatCard skin="line" data-testid={testId}>
       <ChatCardRow
+        align={sub ? "top" : "center"}
         tone={state === "open" ? "running" : state === "done" ? "ok" : "idle"}
         {...(state === "open" ? { meta: AGENT_CARD_LABELS.receiptWaiting } : { icon: state === "done" ? CheckCircle : Prohibit })}
       >
-        <ChatCardTitle>
-          <span className="inline-flex items-center gap-1.5 align-middle">
-            {logo}
-            <span>
-              {before ? <span className="font-normal text-fg/55">{before}</span> : null}
-              {name}
-              {after ? <span className="font-normal text-fg/55"> {after}</span> : null}
-            </span>
-          </span>
-        </ChatCardTitle>
+        <div className="flex min-w-0 items-center gap-1.5">
+          {logo}
+          <ChatCardTitle>
+            {before ? <span className="font-normal text-fg/55">{before}</span> : null}
+            {name}
+            {after ? <span className="font-normal text-fg/55"> {after}</span> : null}
+          </ChatCardTitle>
+          {details ? (
+            <button
+              type="button"
+              className={cn(CHAT_QUIET_LINK_CLASS, CHAT_CARD_BODY_TEXT, "shrink-0")}
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((open) => !open)}
+            >
+              Details
+            </button>
+          ) : null}
+        </div>
         {sub ? <ChatCardSub>{sub}</ChatCardSub> : null}
       </ChatCardRow>
+      {details && detailsOpen ? <ChatDetailsText text={details} className="ml-[26px] mt-1.5" /> : null}
     </ChatCard>
   );
 }

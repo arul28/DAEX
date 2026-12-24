@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatVoiceEndReason,
+  AppNavigationTarget,
   OpenProjectBinding,
   VoiceSurfaceKind,
   VoiceUiAction,
@@ -10,32 +11,53 @@ import type {
 import {
   codexPlanIncludesVoice,
   resolveVoiceEngine,
+  VOICE_USER_ACTIVITY_MARK,
   type CodexVoicePreferences,
   type VoiceEngine,
 } from "../../../shared/codexVoice";
 import { peekAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import { plainErrorText } from "../../lib/plainError";
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
+import { useAppStoreApi } from "../../state/appStore";
+import { sessionTitle } from "../personalChats/sessionHelpers";
+import { confirmDialog } from "../ui/dialog";
 import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
-import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
+import { useAgentChatApi, useChatPaneScope, type AgentChatApi } from "./agentChatApi";
 import { chatApiPin, withChatPin } from "./chatMachinePin";
+import { takePendingVoiceCall } from "./pendingVoiceCallRequests";
+import { endScoutCallWake, useScoutCallWakes } from "./scoutCallWake";
 import { playVoiceCue } from "./voiceCues";
 import { useLiveSurfaceWatch } from "./useLiveSurfaceWatch";
 import "../settings/VoiceSettingsSection.css";
 import { connectGeminiVoiceWebRTC } from "./geminiVoiceTransport";
 import {
+  callInOtherWindow,
+  callInTheWay,
+  cancelAllPendingAttempts,
+  cancelPendingCallsInOtherWindows,
   closeConnection,
+  closeOtherLiveCalls,
   executeVoiceUiAction,
   logVoice,
+  noteCallMuted,
+  parkCall,
   registerPendingVoiceAttempt,
   releaseMedia,
   retainMediaAcrossWindows,
   retainedInWindowCalls,
   retainedKey,
   sameCaptions,
+  setCallBarOnScreen,
+  spokenCallName,
   startConnectionLoops,
+  takeParkedCall,
+  toggleCallMute,
+  updatePendingVoiceAttemptName,
+  useLiveVoiceCall,
   type CodexMedia,
   type ExistingVoiceCall,
+  type PendingVoiceAttempt,
   type VoiceBarActivity,
   type VoiceConnection,
 } from "./voiceCallConnection";
@@ -57,12 +79,19 @@ export type CodexVoiceController = {
   working: boolean;
   captions: AgentChatCodexRealtimeCaption[];
   activity: VoiceBarActivity | null;
+  notice: string | null;
   idleSecondsLeft: number | null;
+  limitSecondsLeft: number | null;
+  /** What the bar says while it connects, when that is not the voice service itself. */
+  connectingLabel?: string;
   canLookAtSurface: boolean;
   lookingAtSurface: boolean;
   watchingSurface: boolean;
-  start: () => void;
+  /** `switchAgreed`: the person already agreed to end the call that is in the way. */
+  start: (options?: { switchAgreed?: boolean; agreedOtherWindowSessionId?: string | null }) => void;
   stop: () => void;
+  /** The call bar tells whether it is on screen. The top bar shows the call while it is not. */
+  setBarOnScreen: (onScreen: boolean) => void;
   toggleMute: () => void;
   stayOnCall: () => void;
   toggleWatchSurface: () => void;
@@ -76,9 +105,81 @@ function cleanError(error: unknown): string {
   return plainErrorText(error, "voice isn't available right now.");
 }
 
+/** Only a refused microphone is a permission problem. */
+function microphoneStartError(error: unknown): string {
+  const name = error instanceof DOMException ? error.name : "";
+  if (name === "NotFoundError" || name === "OverconstrainedError") return "No microphone found. Connect one and try again.";
+  if (name === "NotReadableError" || name === "AbortError") return "Your microphone could not start. Another app may be using it.";
+  return microphonePermissionGuidance();
+}
+
+/** A chat's title as the lists show it, or null while its computer does not answer. */
+async function readChatName(api: AgentChatApi, sessionId: string, pin: OpenProjectBinding | null): Promise<string | null> {
+  const summary = await withChatPin(pin, (chatPin) => api.getSummary({ sessionId }, chatPin)).catch(() => null);
+  return summary ? sessionTitle(summary) : null;
+}
+
+let switchQuestionOpen = false;
+
+export type VoiceCallSwitchDecision = {
+  agreed: boolean;
+  /** The other-window call the person agreed to replace, if any. */
+  otherWindowSessionId: string | null;
+};
+
+/**
+ * Asks before this chat's call takes the place of another one, also one in
+ * another window. No question when none is in the way. A live call goes on until the new one is ready to
+ * take over (`closeOtherLiveCalls`); one that still connects ends with a yes.
+ */
+export async function confirmVoiceCallSwitch({ sessionId, botId, who, signal }: {
+  sessionId: string;
+  /** The Scout that is called, or null for a chat. */
+  botId: string | null;
+  /** Whom the new call is with, as the question names them. */
+  who: () => string | Promise<string>;
+  signal: AbortSignal;
+}): Promise<VoiceCallSwitchDecision> {
+  const otherWakes = () => Object.entries(useScoutCallWakes.getState())
+    .flatMap(([id, wake]) => (wake && id !== botId ? [{ id, name: wake.name }] : []));
+  if (switchQuestionOpen) return { agreed: false, otherWindowSessionId: null };
+  switchQuestionOpen = true;
+  try {
+    const inThisWindow = callInTheWay(sessionId)
+      ?? otherWakes().map(({ name }) => ({ who: name, live: false }))[0]
+      ?? null;
+    const inOtherWindow = inThisWindow ? null : await callInOtherWindow(sessionId);
+    const other = inThisWindow ?? inOtherWindow;
+    if (!other) return { agreed: !signal.aborted, otherWindowSessionId: null };
+    // A chat's title comes from its computer, which can be slow to answer.
+    const target = await Promise.race([
+      who(),
+      new Promise<string>((resolve) => window.setTimeout(() => resolve("this chat"), 1_500)),
+    ]);
+    const agreed = await confirmDialog({
+      title: other.live ? `You're on a call with ${other.who}` : `You're calling ${other.who}`,
+      message: `End it and call ${target}?`,
+      confirmLabel: "End and call",
+      cancelLabel: other.live ? "Stay on this call" : "Keep calling",
+      signal,
+    });
+    if (!agreed) return { agreed: false, otherWindowSessionId: null };
+    cancelAllPendingAttempts();
+    if (inOtherWindow && !inOtherWindow.live) cancelPendingCallsInOtherWindows();
+    for (const { id } of otherWakes()) {
+      endScoutCallWake(id);
+      takePendingVoiceCall({ kind: "bot", botId: id });
+    }
+    return { agreed: true, otherWindowSessionId: inOtherWindow?.sessionId ?? null };
+  } finally {
+    switchQuestionOpen = false;
+  }
+}
+
 export function useCodexVoice({
   sessionId,
   laneId = null,
+  page = null,
   provider,
   runtimePin,
   preferences,
@@ -88,6 +189,8 @@ export function useCodexVoice({
 }: {
   sessionId: string | null;
   laneId?: string | null;
+  /** The page of a chat that does not open in Work (a Scout's). */
+  page?: AppNavigationTarget | null;
   provider?: string;
   runtimePin: OpenProjectBinding | null;
   preferences: CodexVoicePreferences;
@@ -111,10 +214,14 @@ export function useCodexVoice({
   const daexReady = isDaexVoiceReady(daexStatus) && Boolean(api.codex.geminiStart && window.ade?.voice?.mintSession);
   const canStart = preferences.enabled && (daexReady || codexReady);
 
+  const botId = scout && scope.modelCatalogScopeKey.startsWith("bot:") ? scope.modelCatalogScopeKey.slice(4) : null;
   const machine = scout
     ? JSON.stringify([scope.modelCatalogScopeKey, scope.cloudMachine?.machineKey, scope.cloudMachine?.targetId])
     : pin?.key ?? "";
   const existingCall = React.useContext(CodexVoiceTransfer);
+  const projectStore = useAppStoreApi();
+  // Another pane of this chat left the page, and its call waits for this one.
+  const parkedHere = useLiveVoiceCall((s) => Boolean(s.call?.parked && s.call.sessionId === sessionId));
 
   const [phase, setPhase] = useState<Phase>("idle");
   const [activeEngine, setActiveEngine] = useState<VoiceEngine>(
@@ -128,7 +235,9 @@ export function useCodexVoice({
   const [working, setWorking] = useState(false);
   const [captions, setCaptions] = useState<AgentChatCodexRealtimeCaption[]>([]);
   const [activity, setActivity] = useState<VoiceBarActivity | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [idleSecondsLeft, setIdleSecondsLeft] = useState<number | null>(null);
+  const [limitSecondsLeft, setLimitSecondsLeft] = useState<number | null>(null);
   const [browserSurfaceOpen, setBrowserSurfaceOpen] = useState(false);
 
   const connectionRef = useRef<VoiceConnection | null>(null);
@@ -143,8 +252,6 @@ export function useCodexVoice({
   preferencesRef.current = preferences;
   const runtimePinRef = useRef(pin);
   runtimePinRef.current = pin;
-  const laneIdRef = useRef(laneId);
-  laneIdRef.current = laneId;
   const providerRef = useRef(provider);
   providerRef.current = provider;
   const openSurfacesRef = useRef<VoiceSurfaceKind[]>(openSurfaces ?? []);
@@ -153,6 +260,18 @@ export function useCodexVoice({
   mutedRef.current = muted;
   const phaseRef = useRef<Phase>(phase);
   phaseRef.current = phase;
+  const barOnScreenRef = useRef(false);
+  /** Aborted when this pane shows another chat or goes away: its question goes too. */
+  const paneRef = useRef(new AbortController());
+  /** What a call keeps of the chat it belongs to. */
+  const ownerRef = useRef<() => Pick<VoiceConnection, "laneId" | "provider" | "home" | "name" | "readName" | "barOnScreen">>(null!);
+  ownerRef.current = () => ({
+    laneId,
+    provider,
+    home: { page, store: scout ? null : projectStore },
+    ...(scout ? { name: scope.scoutName } : { readName: () => readChatName(api, sessionId!, pin) }),
+    barOnScreen: barOnScreenRef.current,
+  });
 
   const {
     lookingAtSurface,
@@ -177,7 +296,9 @@ export function useCodexVoice({
     setWorking(false);
     setCaptions([]);
     setActivity(null);
+    setNotice(null);
     setIdleSecondsLeft(null);
+    setLimitSecondsLeft(null);
     setBrowserSurfaceOpen(false);
   }, [stopLiveWatch]);
 
@@ -208,13 +329,7 @@ export function useCodexVoice({
   }, [machine, resetUiState, sessionId, stopPendingStream]);
 
   const attachConnectionUi = useCallback((conn: VoiceConnection) => {
-    conn.onUiAction = (action) => executeVoiceUiAction(action, {
-      sessionId: conn.sessionId,
-      laneId: conn.laneId,
-      pin: conn.pin,
-      isRetained: () => retainedInWindowCalls.get(retainedKey(conn.sessionId, conn.machine)) === conn,
-      onLocalAction: onUiActionRef.current,
-    });
+    conn.onLocalAction = (action) => onUiActionRef.current?.(action) ?? false;
     conn.onUiUpdate = (patch) => {
       if (connectionRef.current !== conn) return;
       if (patch.captions !== undefined) {
@@ -227,6 +342,8 @@ export function useCodexVoice({
       if (patch.speaking !== undefined) setSpeaking(patch.speaking);
       if (patch.muted !== undefined) setMuted(patch.muted);
       if (patch.idleSecondsLeft !== undefined) setIdleSecondsLeft(patch.idleSecondsLeft);
+      if (patch.limitSecondsLeft !== undefined) setLimitSecondsLeft(patch.limitSecondsLeft);
+      if (patch.notice !== undefined) setNotice(patch.notice);
       if (patch.ended) {
         connectionRef.current = null;
         resetUiState();
@@ -241,36 +358,15 @@ export function useCodexVoice({
   attachConnectionUiRef.current = attachConnectionUi;
 
   // Persist live calls across tab/pane switches in this window while keeping
-  // connection-owned heartbeats, idle/ceiling timers, and close hooks active!
+  // connection-owned heartbeats, idle/limit timers, and close hooks active!
   useEffect(() => {
-    if (!sessionId) {
-      resetUiState();
-      return;
-    }
-    const key = retainedKey(sessionId, machine);
-    const parked = retainedInWindowCalls.get(key);
-    if (parked && !parked.closed && !connectionRef.current) {
-      retainedInWindowCalls.delete(key);
-      connectionRef.current = parked;
-      attachConnectionUiRef.current(parked);
-      setActiveEngine(parked.engine);
-      setFallbackFrom(parked.fallbackFrom);
-      setStartedAt(parked.startedAt);
-      setWorking(parked.working);
-      setCaptions(parked.captions);
-      setActivity(parked.activity);
-      phaseRef.current = "live";
-      setPhase("live");
-      if (parked.media) {
-        const isMuted = parked.media.kind === "daex"
-          ? parked.media.handle.isMuted()
-          : !parked.media.stream.getAudioTracks().some((t) => t.enabled);
-        setMuted(isMuted);
-      }
-    } else if (!connectionRef.current) {
-      resetUiState();
-    }
+    if (!connectionRef.current) resetUiState();
+    if (!sessionId) return;
+    paneRef.current = new AbortController();
     return () => {
+      paneRef.current.abort();
+      // The watch belongs to this composer, not to the call that goes on.
+      stopLiveWatch(true);
       const conn = connectionRef.current;
       if (!conn) {
         attemptRef.current += 1;
@@ -278,21 +374,31 @@ export function useCodexVoice({
         return;
       }
       if (!conn.closed && conn.token && (conn.media || conn.remote)) {
-        conn.onUiUpdate = undefined;
-        // Rebind UI actions without closing over the unmounted/switched composer.
-        conn.onUiAction = (action) => executeVoiceUiAction(action, {
-          sessionId: conn.sessionId,
-          laneId: conn.laneId,
-          pin: conn.pin,
-          isRetained: () => retainedInWindowCalls.get(retainedKey(conn.sessionId, conn.machine)) === conn,
-        });
-        retainedInWindowCalls.set(key, conn);
         connectionRef.current = null;
+        parkCall(conn);
       } else {
         teardownRef.current(true, "user", null, false);
       }
     };
-  }, [machine, resetUiState, sessionId, stopPendingStream]);
+  }, [machine, resetUiState, sessionId, stopLiveWatch, stopPendingStream]);
+
+  // After the effect above, which clears what the last chat of this pane showed.
+  useEffect(() => {
+    if (!sessionId || connectionRef.current || phaseRef.current !== "idle") return;
+    const parked = takeParkedCall(retainedKey(sessionId, machine));
+    if (!parked) return;
+    connectionRef.current = parked;
+    attachConnectionUiRef.current(parked);
+    setActiveEngine(parked.engine);
+    setFallbackFrom(parked.fallbackFrom);
+    setStartedAt(parked.startedAt);
+    setWorking(parked.working);
+    setCaptions(parked.captions);
+    setActivity(parked.activity);
+    setMuted(Boolean(parked.muted));
+    phaseRef.current = "live";
+    setPhase("live");
+  }, [machine, parkedHere, sessionId]);
 
   const detach = useCallback((): ExistingVoiceCall | null => {
     const connection = connectionRef.current;
@@ -311,8 +417,10 @@ export function useCodexVoice({
       connection.remote.close();
       connection.remote = undefined;
     }
+    connection.offSuspend?.();
+    connection.offSuspend = undefined;
     connection.onUiUpdate = undefined;
-    connection.onUiAction = undefined;
+    connection.onLocalAction = undefined;
     connectionRef.current = null;
     if (sessionId) retainedInWindowCalls.delete(retainedKey(sessionId, machine));
     resetUiState();
@@ -324,6 +432,7 @@ export function useCodexVoice({
       fallbackFrom: connection.fallbackFrom,
       token: connection.token,
       startedAt,
+      limitMs: connection.limitMs,
       channel,
     };
   }, [machine, resetUiState, sessionId, startedAt]);
@@ -341,13 +450,13 @@ export function useCodexVoice({
         api,
         sessionId,
         machine,
-        laneId: laneIdRef.current,
-        provider: providerRef.current,
+        ...ownerRef.current(),
         pin: runtimePinRef.current,
         engine: existingCall.engine,
         fallbackFrom: existingCall.fallbackFrom,
         token: existingCall.token,
         startedAt: existingCall.startedAt,
+        limitMs: existingCall.limitMs,
         wentLive: true,
         media: null,
         remote,
@@ -372,15 +481,15 @@ export function useCodexVoice({
       connectionRef.current = conn;
       attachConnectionUi(conn);
       remote.onmessage = ({ data }) => {
-        if (connectionRef.current?.remote !== remote) return;
+        if (conn.closed || conn.remote !== remote) return;
         if (data === "ended") {
           closeConnection(conn, false, "user", null, false);
         } else if (typeof data === "object" && data) {
           conn.lastMediaAt = Date.now();
-          setMuted(data.muted);
-          setMicLevel(data.micLevel);
-          setSpeaking(data.speaking);
-          if (data.speaking || data.micLevel > 0.18) {
+          if (data.heard) conn.notIdleAt = Date.now();
+          noteCallMuted(conn, data.muted);
+          conn.onUiUpdate?.({ micLevel: data.micLevel, speaking: data.speaking });
+          if (data.speaking || data.micLevel > 0.16) {
             conn.lastActivityAt = Date.now();
           }
         }
@@ -429,8 +538,7 @@ export function useCodexVoice({
       api,
       sessionId: activeSessionId,
       machine,
-      laneId: laneIdRef.current,
-      provider: providerRef.current,
+      ...ownerRef.current(),
       pin: runtimePinRef.current,
       engine: "codex",
       fallbackFrom: fallbackSource,
@@ -488,6 +596,7 @@ export function useCodexVoice({
         sessionId: activeSessionId,
         sdp: offer.sdp ?? "",
         preferences: preferencesRef.current,
+        fallbackFrom: fallbackSource,
       }, chatPin));
       if (attemptRef.current !== attempt || connectionRef.current !== connection) {
         void withChatPin(connection.pin, (chatPin) => connection.api.codex.realtimeStop({ sessionId: activeSessionId, token: result.token }, chatPin)).catch(() => {});
@@ -495,6 +604,7 @@ export function useCodexVoice({
         return false;
       }
       connection.token = result.token;
+      connection.limitMs = result.limitMs;
       await pc.setRemoteDescription({ type: "answer", sdp: result.sdp });
       await audioContext?.resume().catch(() => {});
       if (attemptRef.current !== attempt || connectionRef.current !== connection) {
@@ -504,6 +614,10 @@ export function useCodexVoice({
     } catch (error) {
       // Release pc/audioContext while preserving shared `stream` for DAEX fallback.
       cleanupPartialCodex();
+      const { token } = connection;
+      if (token) {
+        void withChatPin(connection.pin, (chatPin) => connection.api.codex.realtimeStop({ sessionId: activeSessionId, token }, chatPin)).catch(() => {});
+      }
       if (connectionRef.current === connection) connectionRef.current = null;
       throw error;
     }
@@ -515,6 +629,7 @@ export function useCodexVoice({
     const liveAt = Date.now();
     connection.startedAt = liveAt;
     connection.lastActivityAt = liveAt;
+    closeOtherLiveCalls(connection);
     startConnectionLoops(connection);
     setActiveEngine("codex");
     setFallbackFrom(fallbackSource);
@@ -529,7 +644,7 @@ export function useCodexVoice({
     stream: MediaStream,
     attempt: number,
     fallbackSource: VoiceEngine | null,
-  ): Promise<{ ok: true } | { ok: false; reason: string; allowFallback: boolean }> => {
+  ): Promise<{ ok: true } | { ok: false; reason: string; allowFallback: boolean; notice?: string }> => {
     const geminiStart = api.codex.geminiStart;
     const geminiTool = api.codex.geminiTool;
     const geminiStop = api.codex.geminiStop;
@@ -538,12 +653,19 @@ export function useCodexVoice({
       return { ok: false, reason: "DAEX Voice isn't available in this host.", allowFallback: true };
     }
     const startPin = runtimePinRef.current;
-    const brainSession = await withChatPin(startPin, (chatPin) => geminiStart({
-      sessionId: activeSessionId,
-      preferences: preferencesRef.current,
-      fallbackFrom: fallbackSource,
-      openSurfaces: openSurfacesRef.current,
-    }, chatPin));
+    let brainSession: Awaited<ReturnType<typeof geminiStart>>;
+    try {
+      brainSession = await withChatPin(startPin, (chatPin) => geminiStart({
+        sessionId: activeSessionId,
+        preferences: preferencesRef.current,
+        fallbackFrom: fallbackSource,
+        openSurfaces: openSurfacesRef.current,
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      }, chatPin));
+    } catch (error) {
+      logVoice("DAEX Voice session start failed", error);
+      return { ok: false, reason: cleanError(error), allowFallback: true };
+    }
 
     const stopBrainSession = () => {
       if (!geminiStop) return;
@@ -558,41 +680,50 @@ export function useCodexVoice({
       return { ok: false, reason: "Cancelled.", allowFallback: false };
     }
 
-    const minted = await voiceBridge.mintSession({
-      systemInstruction: brainSession.systemInstruction,
-      tools: brainSession.tools,
-      voice: brainSession.voice,
-      language: brainSession.language,
-      provider: providerRef.current,
-      sessionId: activeSessionId,
-    });
+    let minted: Awaited<ReturnType<typeof voiceBridge.mintSession>>;
+    try {
+      minted = await voiceBridge.mintSession({
+        systemInstruction: brainSession.systemInstruction,
+        tools: brainSession.tools,
+        voice: brainSession.voice,
+        language: brainSession.language,
+        provider: providerRef.current,
+        sessionId: activeSessionId,
+      });
+    } catch (error) {
+      logVoice("DAEX Voice mint failed", error);
+      stopBrainSession();
+      return { ok: false, reason: cleanError(error), allowFallback: true };
+    }
     if (!minted.ok) {
       logVoice("DAEX Voice mint failed", minted.message);
       stopBrainSession();
       return {
         ok: false,
         reason: minted.message,
-        allowFallback: minted.code === "requires_paid_plan" || minted.code === "safety_cap" || minted.code === "not_configured" || minted.code === "signed_out",
+        allowFallback: true,
+        // A refused saved key stays refused until the person fixes it, so a
+        // fallback that works must not hide it.
+        ...(minted.code === "byo_key_rejected" ? { notice: minted.message } : {}),
       };
     }
+    const { interactionId, authToken, source } = minted;
 
     let revoked = false;
     const revokeMinted = (endReason: AgentChatVoiceEndReason = "user") => {
       if (revoked) return;
       revoked = true;
-      void voiceBridge.revokeToken({
-        interactionId: minted.interactionId,
-        authToken: minted.authToken,
-        source: minted.source,
-      }).catch(() => {});
-      // Settle zero usage on pre-live aborts so the Worker releases its admission
-      // spend reservation without emitting a false ended-call analytics event.
-      if (minted.source === "daex") {
+      void voiceBridge.revokeToken({ interactionId, authToken, source }).catch(() => {});
+      // Mark a pre-live abort settled at zero usage. The Worker still holds the
+      // reserved spend until it expires. A failed connect counts as a failed
+      // call; a cancel is no call at all, so it sends no analytics event.
+      const failed = endReason === "error";
+      if (source === "daex" || failed) {
         void voiceBridge.reportUsage({
-          source: "daex",
+          source,
           engine: "daex",
-          interactionId: minted.interactionId,
-          skipAnalytics: true,
+          interactionId,
+          skipAnalytics: !failed,
           fallbackFrom: fallbackSource,
           endReason,
           durationSeconds: 0,
@@ -622,13 +753,13 @@ export function useCodexVoice({
       api,
       sessionId: activeSessionId,
       machine,
-      laneId: laneIdRef.current,
-      provider: providerRef.current,
+      ...ownerRef.current(),
       pin: startPin,
       engine: "daex",
       fallbackFrom: fallbackSource,
       token: brainSession.token,
       startedAt: now,
+      limitMs: brainSession.limitMs,
       wentLive: false,
       media: null,
       nextTranscriptSeq: 1,
@@ -651,12 +782,12 @@ export function useCodexVoice({
     connectionRef.current = connection;
     attachConnectionUi(connection);
 
-    if (isWebClientMode()) connection.cancelPendingMint = revokeMinted;
+    connection.cancelPendingMint = revokeMinted;
     let handle: Awaited<ReturnType<typeof connectGeminiVoiceWebRTC>>;
     try {
       handle = await connectGeminiVoiceWebRTC({
-        interactionId: minted.interactionId,
-        authToken: minted.authToken,
+        interactionId,
+        authToken,
         stream,
         callbacks: {
           onCaptionUpdate: (nextCaptions) => {
@@ -680,7 +811,7 @@ export function useCodexVoice({
           onUserSpeechActivity: () => {
             connection.lastActivityAt = Date.now();
             if (!connection.pendingUserSpokeText) {
-              connection.pendingUserSpokeText = " ";
+              connection.pendingUserSpokeText = VOICE_USER_ACTIVITY_MARK;
               connection.pendingUserSpokeSeq += 1;
             }
           },
@@ -715,30 +846,39 @@ export function useCodexVoice({
             if (!activeToken) {
               return { isError: true, result: { error: "Voice session ended." } };
             }
-            const toolRes = await withChatPin(connection.pin, (chatPin) => geminiTool({
-              sessionId: connection.sessionId,
-              token: activeToken,
-              callId: call.callId,
-              name: call.name,
-              arguments: call.arguments,
-            }, chatPin));
+            let toolRes: Awaited<ReturnType<typeof geminiTool>>;
+            connection.runningLookups = (connection.runningLookups ?? 0) + 1;
+            try {
+              toolRes = await withChatPin(connection.pin, (chatPin) => geminiTool({
+                sessionId: connection.sessionId,
+                token: activeToken,
+                callId: call.callId,
+                name: call.name,
+                arguments: call.arguments,
+              }, chatPin));
+            } catch (error) {
+              const failedActivity: VoiceBarActivity = { ...pendingActivity, running: false, ok: false, updatedAt: Date.now() };
+              connection.activity = failedActivity;
+              connection.onUiUpdate?.({ activity: failedActivity });
+              throw error;
+            } finally {
+              connection.runningLookups -= 1;
+              connection.lastActivityAt = Date.now();
+            }
 
-            connection.lastActivityAt = Date.now();
             if (toolRes.followedTurnStarted) {
               connection.followingCallTurn = true;
               connection.handoffCount += 1;
             } else if (call.name !== "end_call") {
               connection.lookupCount += 1;
             }
-            if (toolRes.uiAction) {
-              connection.onUiAction?.(toolRes.uiAction);
-            }
+            const notOpened = toolRes.uiAction ? await executeVoiceUiAction(connection, toolRes.uiAction) : null;
             const finishedActivity: VoiceBarActivity = {
               kind,
               label: toolRes.lookup.label,
-              detail: toolRes.lookup.detail,
+              detail: notOpened ? "did not open" : toolRes.lookup.detail,
               running: false,
-              ok: toolRes.ok,
+              ok: toolRes.ok && !notOpened,
               updatedAt: Date.now(),
             };
             connection.activity = finishedActivity;
@@ -750,16 +890,21 @@ export function useCodexVoice({
                 }
               }, 2_600);
             }
+            if (notOpened) return { isError: true, result: { error: notOpened } };
             return {
               isError: !toolRes.ok,
               result: toolRes.result,
               ...(toolRes.videoFrame ? { videoFrame: { mimeType: toolRes.videoFrame.mimeType, dataBase64: toolRes.videoFrame.dataBase64 } } : {}),
             };
           },
-          onClosed: (err) => {
-            if (!connection.closed) {
-              closeConnection(connection, true, err ? "error" : "user", err, true);
-            }
+          onReconnecting: (reconnecting) => {
+            connection.reconnecting = reconnecting;
+          },
+          onClosed: (error) => {
+            // The service can finish a call that the voice was asked to end
+            // before this window does.
+            const endedByVoice = connection.endCallTimer != null;
+            closeConnection(connection, true, endedByVoice ? "voice" : "error", endedByVoice ? null : error, true);
           },
         },
       });
@@ -783,9 +928,9 @@ export function useCodexVoice({
     connection.media = {
       kind: "daex",
       handle,
-      interactionId: minted.interactionId,
-      authToken: minted.authToken,
-      source: minted.source,
+      interactionId,
+      authToken,
+      source,
     };
     // Transfer microphone stream ownership from startup attempt to the live connection.
     if (pendingStreamRef.current === stream) pendingStreamRef.current = null;
@@ -794,6 +939,7 @@ export function useCodexVoice({
     const liveAt = Date.now();
     connection.startedAt = liveAt;
     connection.lastActivityAt = liveAt;
+    closeOtherLiveCalls(connection);
     startConnectionLoops(connection);
     setActiveEngine("daex");
     setFallbackFrom(fallbackSource);
@@ -804,14 +950,32 @@ export function useCodexVoice({
     return { ok: true };
   }, [api, attachConnectionUi, machine]);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (options?: { switchAgreed?: boolean; agreedOtherWindowSessionId?: string | null }) => {
     const activeSessionId = sessionId;
-    if (!canStart || !activeSessionId || connectionRef.current || phaseRef.current !== "idle") return;
-    // Close any retained background call on a different chat before starting a new one.
-    for (const [key, conn] of [...retainedInWindowCalls]) {
-      retainedInWindowCalls.delete(key);
-      closeConnection(conn, true, "user", null, false);
-    }
+    const free = () => !connectionRef.current && phaseRef.current === "idle";
+    if (!canStart || !activeSessionId || !free()) return;
+    const owner = ownerRef.current();
+    const isScout = Boolean(owner.home?.page);
+    // Agreed before a wake covers this window's calls and the same other-window
+    // call already confirmed. A different call that went live in another window
+    // since then is still asked about.
+    const otherWindow = options?.switchAgreed ? await callInOtherWindow(activeSessionId) : null;
+    const otherWindowCovered = !otherWindow || otherWindow.sessionId === options?.agreedOtherWindowSessionId;
+    const agreed = (Boolean(options?.switchAgreed) && otherWindowCovered)
+      || (await confirmVoiceCallSwitch({
+        sessionId: activeSessionId,
+        botId,
+        who: async () => {
+          const name = owner.name ?? await owner.readName?.();
+          return name ? spokenCallName(name, isScout) : "this chat";
+        },
+        signal: paneRef.current.signal,
+      })).agreed;
+    if (!agreed || !free()) return;
+    // Another chat's live call goes on until this one is ready to take over
+    // (`closeOtherLiveCalls`): a start that fails must not cost it.
+    cancelAllPendingAttempts();
+    globalVoiceRecorder.yieldToCall();
 
     attemptRef.current += 1;
     const attempt = attemptRef.current;
@@ -821,11 +985,18 @@ export function useCodexVoice({
     setFallbackFrom(null);
 
     unregisterPendingRef.current?.();
-    unregisterPendingRef.current = registerPendingVoiceAttempt(() => {
-      if (attemptRef.current === attempt) {
-        teardownRef.current(true, "system_sleep", null, false);
-      }
-    }, runtimePinRef.current);
+    const pending: PendingVoiceAttempt = {
+      sessionId: activeSessionId,
+      name: owner.name ?? null,
+      isScout,
+      cancel: () => {
+        if (attemptRef.current === attempt) {
+          teardownRef.current(true, "system_sleep", null, false);
+        }
+      },
+    };
+    unregisterPendingRef.current = registerPendingVoiceAttempt(pending);
+    void owner.readName?.().then((name) => updatePendingVoiceAttemptName(pending, name));
 
     const ensureAccess = isWebClientMode() ? undefined : window.ade?.transcription?.requestMicAccess;
     if (ensureAccess) {
@@ -849,7 +1020,7 @@ export function useCodexVoice({
       if (attemptRef.current === attempt) {
         stopPendingStream();
         resetUiState();
-        onErrorRef.current?.(microphonePermissionGuidance());
+        onErrorRef.current?.(microphoneStartError(error));
       }
       return;
     }
@@ -881,7 +1052,12 @@ export function useCodexVoice({
           }
           return;
         }
-        await startCodexEngine(activeSessionId, stream, attempt, explicitFallbackSource("daex"));
+        try {
+          await startCodexEngine(activeSessionId, stream, attempt, explicitFallbackSource("daex"));
+        } catch (codexErr) {
+          throw result.notice ? new Error(result.notice) : codexErr;
+        }
+        if (result.notice) onErrorRef.current?.(result.notice);
         return;
       }
       if (plan.primary === "codex") {
@@ -908,25 +1084,18 @@ export function useCodexVoice({
       teardown(true, "error", cleanError(error), false);
       onErrorRef.current?.(`Voice could not start: ${cleanError(error)}`);
     }
-  }, [canStart, codexReady, daexReady, resetUiState, sessionId, startCodexEngine, startDaexEngine, stopPendingStream, teardown]);
+  }, [botId, canStart, codexReady, daexReady, resetUiState, sessionId, startCodexEngine, startDaexEngine, stopPendingStream, teardown]);
 
   const stop = useCallback(() => teardown(true, "user", null), [teardown]);
-  const startVoice = useCallback(() => void start(), [start]);
+  const startVoice = useCallback((options?: { switchAgreed?: boolean }) => void start(options), [start]);
 
   const toggleMute = useCallback(() => {
-    const connection = connectionRef.current;
-    if (!connection) return;
-    if (connection.remote) return connection.remote.postMessage("toggle");
-    if (connection.media?.kind === "daex") {
-      const next = !connection.media.handle.isMuted();
-      connection.media.handle.setMuted(next);
-      setMuted(next);
-      return;
-    }
-    const tracks = connection.media?.stream.getAudioTracks() ?? [];
-    const next = tracks.some((track) => track.enabled);
-    tracks.forEach((track) => { track.enabled = !next; });
-    setMuted(next);
+    if (connectionRef.current) toggleCallMute(connectionRef.current);
+  }, []);
+
+  const setBarOnScreen = useCallback((onScreen: boolean) => {
+    barOnScreenRef.current = onScreen;
+    if (connectionRef.current) setCallBarOnScreen(connectionRef.current, onScreen);
   }, []);
 
   const stayOnCall = useCallback(() => {
@@ -963,12 +1132,15 @@ export function useCodexVoice({
     working,
     captions,
     activity,
+    notice,
     idleSecondsLeft,
+    limitSecondsLeft,
     canLookAtSurface,
     lookingAtSurface,
     watchingSurface,
     start: startVoice,
     stop,
+    setBarOnScreen,
     toggleMute,
     stayOnCall,
     toggleWatchSurface: () => void toggleWatchSurface(),
@@ -982,10 +1154,13 @@ export function useCodexVoice({
     detach,
     fallbackFrom,
     idleSecondsLeft,
+    limitSecondsLeft,
     lookingAtSurface,
     micLevel,
     muted,
+    notice,
     phase,
+    setBarOnScreen,
     speaking,
     startVoice,
     startedAt,

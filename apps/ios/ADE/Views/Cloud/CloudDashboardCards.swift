@@ -3,7 +3,7 @@ import UIKit
 
 // The ADE Cloud page's cards (`CloudDashboardScreen`), top to bottom: the
 // hero (your plan) with the ads switch and the notices, lanes and computers,
-// sizes and prices, invite friends, sign-ins and what agents may do. No other
+// sizes and prices, invite friends, sign-ins and the always-allowed list. No other
 // plan is shown: one can't be bought or changed here (App Store 3.1.1). A wide
 // page puts the money (credits, invites) left and the computers right. The
 // switches are `CloudAdsCards.swift`, the sign-ins card
@@ -17,6 +17,9 @@ struct CloudDashboardScreen: View {
   var onClose: (() -> Void)?
   /// True on a phone: a row pushes the computer. False in the book layout: a row selects it.
   var pushes: Bool
+  /// Opens a row's computer in the sheet's own stack. Nil where the page is
+  /// itself pushed (Settings): a row there is a plain link.
+  var onOpenComputer: ((String) -> Void)?
   /// "You're on Plus", once per account, plan and period (`CloudPlanSeenStore`).
   @State private var moment: CloudPlanMoment?
   /// The account server's own read wins for a tester's provider pick: a save lands there first.
@@ -43,7 +46,7 @@ struct CloudDashboardScreen: View {
     ForEach(store.shownMoves) { move in
       CloudMoveCard(store: store, move: move)
     }
-    CloudLanesCard(store: store, pushes: pushes)
+    CloudLanesCard(store: store, pushes: pushes, onOpenComputer: onOpenComputer)
     CloudSavedLaneWorkCard(store: store)
     if let account = store.account, account.catalog != nil {
       CloudSizesCard(account: account, tiers: store.tiers)
@@ -63,7 +66,7 @@ struct CloudDashboardScreen: View {
     }
   }
 
-  /// The rest that is about the computers: sign-ins, what agents may do, the testers' iPhone pick.
+  /// The rest that is about the computers: sign-ins, what agents may always start, the testers' iPhone pick.
   @ViewBuilder private var machinesRest: some View {
     if store.isDirect {
       // No computer answers for the account: show GitHub and the account's ADE Cloud provider sign-ins directly.
@@ -147,8 +150,8 @@ struct CloudDashboardScreen: View {
   }
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
-    guard let target = store.syncService.settingsRequestedAnchor, target == "cloud-sign-ins" else { return }
-    // Keep the scroll request until the sign-ins card actually renders (not while
+    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
+    // Keep the scroll request until its card actually renders (not while
     // loading empty or showing an error banner before a retry succeeds).
     if case .loading = store.phase, store.machines.isEmpty, store.account == nil { return }
     if case .failed = store.phase { return }
@@ -702,6 +705,7 @@ struct CloudIdleHeldCard: View {
 struct CloudLanesCard: View {
   @ObservedObject var store: CloudPaneStore
   var pushes: Bool
+  var onOpenComputer: ((String) -> Void)?
   /// The lanes ADE kept without a computer, every project's: they list under the computers.
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
@@ -776,19 +780,18 @@ struct CloudLanesCard: View {
       now: store.now,
       busy: store.busy.contains(machine.instanceId)
     )
-    if pushes {
-      // A link that carries its page, not a value: Settings' stack keeps a
-      // `[String]` path, which can't hold a machine, so a value link there
-      // did nothing.
-      NavigationLink { CloudMachineScreen(store: store, instanceId: machine.instanceId) } label: { rowView }
-        .buttonStyle(ADEKitRowButtonStyle())
-    } else {
+    if let onOpenComputer {
       Button {
-        ADEHaptics.light()
-        store.selectedId = machine.instanceId
+        if !pushes { ADEHaptics.light() }
+        onOpenComputer(machine.instanceId)
       } label: { rowView }
         .buttonStyle(ADEKitRowButtonStyle())
-        .background(store.selected?.instanceId == machine.instanceId ? ADEColor.accent.opacity(0.12) : Color.clear)
+        .background(!pushes && store.selected?.instanceId == machine.instanceId ? ADEColor.accent.opacity(0.12) : Color.clear)
+    } else {
+      // A link that carries its page, not a value: Settings' stack keeps a
+      // `[String]` path of its own pages, so a value link there did nothing.
+      NavigationLink { CloudMachineScreen(store: store, instanceId: machine.instanceId) } label: { rowView }
+        .buttonStyle(ADEKitRowButtonStyle())
     }
   }
 }
@@ -1478,7 +1481,6 @@ struct CloudAccountCode: View {
 
 struct CloudReadingRow: View {
   let title: String
-  var showsChevron = false
 
   var body: some View {
     HStack(spacing: 9) {
@@ -1488,7 +1490,6 @@ struct CloudReadingRow: View {
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
-      if showsChevron { ADESettingsChevron() }
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 10)
@@ -1497,27 +1498,22 @@ struct CloudReadingRow: View {
   }
 }
 
+/// What agents may start without asking, listed in place: no page behind it.
 struct CloudAgentsCard: View {
   @ObservedObject var store: CloudPaneStore
 
   var body: some View {
-    ADEKitCard(title: "What agents may do", symbol: "shield.lefthalf.filled", flush: true) {
-      NavigationLink {
-        CloudLimitsScreen(store: store)
-      } label: {
-        if let limits = store.limits {
-          ADESettingsRow(
-            title: cloudLimitsPresetName(limits),
-            hint: cloudLimitsSummary(limits, words: CloudBalanceWords(store.account))
-          ) { ADESettingsChevron() }
-        } else if let error = store.limitsError {
-          ADESettingsRow(title: "Agent limits", hint: error) { ADESettingsChevron() }
-        } else {
-          CloudReadingRow(title: "Reading agent limits…", showsChevron: true)
-        }
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
+    let count = store.alwaysAllow?.count ?? 0
+    ADEKitCard(
+      title: "Always allowed",
+      symbol: "shield.lefthalf.filled",
+      count: count > 0 ? "\(count)" : nil,
+      hint: count > 0 ? "These start without asking you." : nil,
+      flush: true
+    ) {
+      CloudAlwaysAllowedRows(store: store, folds: true)
     }
+    .id(CloudAlwaysAllowedRows.anchor)
   }
 }
 

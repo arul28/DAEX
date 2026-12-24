@@ -98,7 +98,7 @@ function registryProjectsAsRecent(
       registry.add(project.rootPath, {
         catalogVisibility: "recent",
         registrationSource: "desktop",
-      });
+      }, { hadBefore: true });
     }
     return registry.listRecent().map((project) => ({
       rootPath: project.rootPath,
@@ -146,7 +146,7 @@ export function runMachineStateMigration(args: MachineStateMigrationArgs): Machi
       projectRegistry.add(project.rootPath, {
         catalogVisibility: "recent",
         registrationSource: "desktop",
-      });
+      }, { hadBefore: true });
     } catch {
       // Ignore projects that disappeared or became unreadable during startup.
     }

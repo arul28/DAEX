@@ -1378,9 +1378,9 @@ export type SyncMobileProjectSummary = {
   /**
    * Canonical coordinates parsed from the project's GitHub origin. Additive
    * for wire compatibility: older hosts omit both fields, while current hosts
-   * send both strings, or both nulls for a project that is not on GitHub. The
-   * background service leaves both out when it could not read the origin: the
-   * phone hides its PRs tab on null only.
+   * send both strings, or both nulls for a project that is not on GitHub. They
+   * leave both out while they can't tell where the origin points: the phone
+   * hides its PRs tab on null only.
    */
   repoOwner?: string | null;
   repoName?: string | null;
@@ -3576,6 +3576,8 @@ export type SyncRemoteCommandAction =
   | "chat.setRootFullAccess"
   | "chat.getDeviceSources"
   | "chat.setDeviceSource"
+  | "chat.getDevicePick"
+  | "chat.setDevicePick"
   | "chat.handoff"
   | "chat.startSideChat"
   | "chat.endSideChat"
@@ -3606,6 +3608,9 @@ export type SyncRemoteCommandAction =
   | "chat.executeGeminiVoiceTool"
   | "chat.syncGeminiVoiceState"
   | "chat.stopGeminiVoice"
+  | "chat.startCodexRealtime"
+  | "chat.getCodexRealtimeState"
+  | "chat.stopCodexRealtime"
   | "chat.saveTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"

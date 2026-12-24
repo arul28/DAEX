@@ -4,7 +4,6 @@ import path from "node:path";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
-import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 // Unpatched fs for the stat and readdir below: under Electron a stat of a
 // lane's `.asar` file would open the archive and read it as a folder.
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -64,6 +63,8 @@ import { createLinkedFileTally, pnpmSharedStoreDir } from "./diskUsage";
 import { createLaneBuildOutputSweeper } from "./laneBuildOutput";
 import { createLaneLifecycleScan, type LaneLifecycleBackend, type LifecycleLaneRow } from "./laneLifecycleScan";
 import { parseGitWorktreePorcelain } from "../lanes/gitWorktreePorcelain";
+import { removeWorktreeCheckout } from "../lanes/laneFolderRemoval";
+import { isExpiredLaneWorktreeLock } from "../lanes/laneWorktreeLockService";
 import { isDirectChildFolder, isFolderInside, sameFolder } from "../shared/sameFolder";
 import { BRAND } from "../../../shared/brand";
 
@@ -506,14 +507,11 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
 
   const hasActiveLaneWorktreeLock = (laneId: string): boolean => {
     const now = Date.now();
-    const locks = options.db.all<{ expires_at: string }>(
-      "select expires_at from lane_worktree_locks where lane_id = ?",
+    const locks = options.db.all<{ owner_kind: string; token: string; created_at: string; heartbeat_at: string; expires_at: string }>(
+      "select owner_kind, token, created_at, heartbeat_at, expires_at from lane_worktree_locks where lane_id = ?",
       [laneId],
     );
-    return locks.some((lock) => {
-      const expiresAt = Date.parse(lock.expires_at);
-      return Number.isFinite(expiresAt) && expiresAt > now;
-    });
+    return locks.some((lock) => !isExpiredLaneWorktreeLock(lock, now));
   };
 
   const lifecycle = createLaneLifecycleScan({
@@ -1492,16 +1490,6 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
     }
   };
 
-  const removeWorktree = async (targetPath: string): Promise<void> => {
-    const removeResult = await runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: 30_000 });
-    if (removeResult.exitCode !== 0) {
-      // A whole checkout: removed in a separate process, which also takes
-      // `.asar` files as files (see removeTreeOffProcess).
-      await removeTreeOffProcess(targetPath);
-    }
-    await runGit(["worktree", "prune"], { cwd: projectRoot, timeoutMs: 30_000 }).catch(() => null);
-  };
-
   const performCleanup = async (
     targets: StorageCleanupTarget[],
     opts: { preview: StorageCleanupPreview },
@@ -1568,7 +1556,7 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
       }
       try {
         if (target.kind === "orphaned_worktree" || target.kind === "archived_lane_worktree") {
-          await removeWorktree(checked.valid.path);
+          await removeWorktreeCheckout(checked.valid.path, projectRoot);
         } else if (checked.valid.plan) {
           const outcome = await removeDeletedLanePlanFiles(checked.valid.plan);
           if (outcome.failed.length > 0) {

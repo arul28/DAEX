@@ -498,12 +498,15 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
    * names it alone: rows of one list often share a ref (one identifier for all
    * of them), and an index counts from another row once the first ones scroll
    * away. So the ref and the label must both agree. An element whose words
-   * changed in place still counts when it is the query's only match; anything
-   * else is not found, rather than another row.
+   * changed in place still counts when it is, and always was, the query's only
+   * match; anything else is not found, rather than another row.
+   * `hadOthers`: the query matched more than this one on a screen seen before,
+   * so the only match now can be another row, after this one left the list.
    */
   const findAgain = async (
     args: IosSimulatorFindElementArgs,
     found: IosSimulatorElementMatch,
+    hadOthers: boolean,
   ): ReturnType<typeof findMatch> => {
     const next = await findMatch(args, { labelPrefix: true });
     const sameLabel = next.match?.element.label === found.element.label;
@@ -512,7 +515,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const byRef = await findMatch({ ...args, query: { ref: found.ref, label: found.element.label } });
       if (byRef.match?.matchCount === 1) return byRef;
     }
-    if (!next.match || sameLabel || next.match.matchCount === 1) return next;
+    if (!next.match || sameLabel || (next.match.matchCount === 1 && !hadOthers)) return next;
     return { ...next, match: null, choice: null };
   };
 
@@ -527,12 +530,21 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     initial: { match: IosSimulatorElementMatch; choice: string | null; snapshot: IosScreenSnapshot },
     maxSteps = MAX_AUTO_SCROLL_STEPS,
   ): Promise<
-    | { ok: true; match: IosSimulatorElementMatch; choice: string | null; snapshot: IosScreenSnapshot; scrolledSteps: number }
+    | {
+      ok: true;
+      match: IosSimulatorElementMatch;
+      choice: string | null;
+      snapshot: IosScreenSnapshot;
+      scrolledSteps: number;
+      /** For the next {@link findAgain}. */
+      hadOthers: boolean;
+    }
     | { ok: false; match: IosSimulatorElementMatch | null; snapshot: IosScreenSnapshot; message: string; scrolledSteps: number }
   > => {
     let current = initial;
+    let hadOthers = initial.match.matchCount > 1;
     if (isElementInViewport(current.match.element, current.snapshot.screen)) {
-      return { ok: true, ...current, scrolledSteps: 0 };
+      return { ok: true, ...current, scrolledSteps: 0, hadOthers };
     }
     if (!deps.scroll) {
       return {
@@ -546,7 +558,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
     for (let step = 1; step <= maxSteps; step += 1) {
       const plan = scrollDirectionTowardElement(current.match.element, current.snapshot.screen);
       if (!plan) {
-        return { ok: true, ...current, scrolledSteps: step - 1 };
+        return { ok: true, ...current, scrolledSteps: step - 1, hadOthers };
       }
       const scale = current.snapshot.screen.scale > 0 ? current.snapshot.screen.scale : 1;
       await deps.scroll({
@@ -556,7 +568,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         noRecord: args.noRecord,
       });
       await pause(AUTO_SCROLL_SETTLE_MS);
-      const next = await findAgain(args, current.match);
+      const next = await findAgain(args, current.match, hadOthers);
       if (!next.match) {
         return {
           ok: false,
@@ -567,8 +579,9 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         };
       }
       current = { match: next.match, choice: next.choice, snapshot: next.snapshot };
+      hadOthers ||= next.match.matchCount > 1;
       if (isElementInViewport(current.match.element, current.snapshot.screen)) {
-        return { ok: true, ...current, scrolledSteps: step };
+        return { ok: true, ...current, scrolledSteps: step, hadOthers };
       }
     }
     return {
@@ -1407,7 +1420,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           effect: unsentEffect(positioned.scrolledSteps > 0),
         };
       }
-      let { match, choice, snapshot } = positioned;
+      let { match, choice, snapshot, hadOthers } = positioned;
       const { scrolledSteps } = positioned;
       // A switch row answers only at the end that holds its switch.
       const oneTap = holdMs === null && tapCount === 1;
@@ -1506,13 +1519,14 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           }
           readTwice = true;
           await pause(AUTO_SCROLL_SETTLE_MS);
-          let next = await findAgain(args, match);
+          let next = await findAgain(args, match, hadOthers);
           // A list glides on after the scroll, and a tap would go where the
           // target was: wait until two looks find it in one place.
           for (let look = 0, still = !nudge; !still && next.match && look < 6; look += 1) {
             const seenAt = next.match.element.frame.y;
+            hadOthers ||= next.match.matchCount > 1;
             await pause(AUTO_SCROLL_SETTLE_MS);
-            next = await findAgain(args, next.match);
+            next = await findAgain(args, next.match, hadOthers);
             still = next.match !== null && Math.abs(next.match.element.frame.y - seenAt) < 2;
           }
           if (!next.match) {
@@ -1528,6 +1542,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           match = next.match;
           choice = next.choice;
           snapshot = next.snapshot;
+          hadOthers ||= match.matchCount > 1;
           point = nextPoint;
         }
       }

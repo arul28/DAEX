@@ -496,8 +496,8 @@ argument). **Personal skills in the home folder never reach a connected app**
 (compared by real path).
 
 DAEX Cloud guidance arrives through the `daex-cloud` prompt (only for accounts
-with DAEX Cloud). An app counts as an unattended agent: held to agent limits, and
-on the Free plan the server refuses its create, start, resize, copy, move and
+with DAEX Cloud). An app counts as an unattended agent: each new
+computer needs the person's yes on a native card, and on the Free plan the server refuses its create, start, resize, copy, move and
 message with 403 `outside_agent_free_plan`. See
 [Guidance for agents](../ade-cloud/README.md#guidance-for-agents).
 

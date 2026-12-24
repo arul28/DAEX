@@ -17,6 +17,23 @@ struct SettingsLanesPage: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var account = AccountService.shared
 
+  /// What this page last read, kept in `ScreenMemory` per computer and
+  /// project, so its rows open in place.
+  private struct Known {
+    var defaults: NewLaneDefaultsSnapshot?
+    var templates: [LaneTemplate]?
+    var defaultTemplateId: String?
+    var branchListLaneId: String?
+  }
+
+  /// The same for the account's PR settings, per account and repository.
+  private struct KnownPr {
+    var deeplinkFooter = true
+    var transcriptGists = false
+    var autoMapByBranch = true
+    var pollIntervalSeconds = 60
+  }
+
   @State private var defaults: NewLaneDefaultsSnapshot?
   @State private var defaultsError: String?
   @State private var savingStart = false
@@ -43,6 +60,11 @@ struct SettingsLanesPage: View {
   @State private var prPollIntervalSeconds = 60
   @State private var savingPrSetting = false
   @State private var prScopeGeneration = 0
+  /// Counts saves: a read that was out while one started is older than what
+  /// the person chose.
+  @State private var prWrites = 0
+  /// The account and repository the PR settings belong to (`prLoadTaskKey`).
+  @State private var prLoadedKey: String
 
   struct LaneTemplateDraft: Identifiable {
     let id: String
@@ -56,18 +78,86 @@ struct SettingsLanesPage: View {
   /// The primary lane's checkout lists the branches a lane can start from.
   @State private var branchListLaneId: String?
   @State private var toast: ADEToastMessage?
-  /// The project the page's values were read from.
+  /// The project the page's values were read from, and its computer with it
+  /// (`settingsScope`).
   @State private var loadedProjectId: String?
+  @State private var loadedScope: String
   /// Bumped on a project change, so a save started for the old project
   /// neither changes the new project's rows nor holds them.
   @State private var projectGeneration = 0
 
+  init(syncService: SyncService) {
+    self.syncService = syncService
+    let scope = syncService.settingsScope
+    let known = Self.known(scope)
+    _loadedScope = State(initialValue: scope)
+    _loadedProjectId = State(initialValue: syncService.activeProjectId)
+    _defaults = State(initialValue: known.defaults)
+    _patternDraft = State(initialValue: known.defaults.map(Self.pattern) ?? "")
+    _templates = State(initialValue: known.templates)
+    _defaultTemplateId = State(initialValue: known.defaultTemplateId)
+    _branchListLaneId = State(initialValue: known.branchListLaneId)
+
+    let prKey = Self.prKey(AccountService.shared, syncService)
+    let knownPr = Self.knownPr(prKey)
+    let pr = knownPr ?? KnownPr()
+    _prLoadedKey = State(initialValue: prKey)
+    _prSettingsLoaded = State(initialValue: knownPr != nil)
+    _prDeeplinkFooter = State(initialValue: pr.deeplinkFooter)
+    _prTranscriptGists = State(initialValue: pr.transcriptGists)
+    _prAutoMapByBranch = State(initialValue: pr.autoMapByBranch)
+    _prPollIntervalSeconds = State(initialValue: pr.pollIntervalSeconds)
+  }
+
+  private static func known(_ scope: String) -> Known {
+    ScreenMemory.shared.value("settings-lanes", scope: scope) ?? Known()
+  }
+
+  private static func knownPr(_ key: String) -> KnownPr? {
+    ScreenMemory.shared.value("settings-lanes-pr", scope: key)
+  }
+
+  private static func pattern(_ snapshot: NewLaneDefaultsSnapshot) -> String {
+    snapshot.defaults.branchPattern ?? legacyPattern
+  }
+
+  private func remember() {
+    guard loadedScope == syncService.settingsScope else { return }
+    ScreenMemory.shared.store(
+      Known(
+        defaults: defaults,
+        templates: templates,
+        defaultTemplateId: defaultTemplateId,
+        branchListLaneId: branchListLaneId
+      ),
+      "settings-lanes",
+      scope: loadedScope
+    )
+  }
+
+  private func rememberPr() {
+    guard prSettingsLoaded, prLoadedKey == prLoadTaskKey else { return }
+    ScreenMemory.shared.store(
+      KnownPr(
+        deeplinkFooter: prDeeplinkFooter,
+        transcriptGists: prTranscriptGists,
+        autoMapByBranch: prAutoMapByBranch,
+        pollIntervalSeconds: prPollIntervalSeconds
+      ),
+      "settings-lanes-pr",
+      scope: prLoadedKey
+    )
+  }
+
+  /// For drawing: a link that only dials again after a return to the app
+  /// keeps the page as it was.
+  private var showsConnected: Bool { syncService.presentedLink.showsLive }
   private var connected: Bool { syncService.connectionState == .connected }
   private var machine: String { syncService.machineDisplayName }
 
   var body: some View {
     ADESettingsPage(route: .lanes) {
-      if !connected {
+      if !showsConnected {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else if syncService.activeProjectId == nil {
         ADESettingsNotice(message: SettingsPageCopy.openProject, tone: .neutral)
@@ -100,25 +190,30 @@ struct SettingsLanesPage: View {
     .adeToast($toast)
     .task(id: "\(connected):\(syncService.activeProjectId ?? "-")") {
       guard connected, let projectId = syncService.activeProjectId else { return }
-      if loadedProjectId != projectId {
+      let scope = syncService.settingsScope
+      if loadedScope != scope {
         // Another project's defaults must never show, or save, under this one.
-        defaults = nil
+        let known = Self.known(scope)
+        defaults = known.defaults
         defaultsError = nil
-        templates = nil
+        templates = known.templates
         templatesError = nil
-        defaultTemplateId = nil
-        branchListLaneId = nil
+        defaultTemplateId = known.defaultTemplateId
+        branchListLaneId = known.branchListLaneId
         customPattern = false
-        patternDraft = ""
+        patternDraft = known.defaults.map(Self.pattern) ?? ""
         patternError = nil
         savingStart = false
         savingPattern = false
         savingTemplate = false
         projectGeneration += 1
         loadedProjectId = projectId
+        loadedScope = scope
       }
       await load(projectId)
+      remember()
     }
+    .onDisappear { remember() }
   }
 
   // MARK: - New lanes
@@ -133,7 +228,7 @@ struct SettingsLanesPage: View {
       let repo = scope.repo.map { $0.replacingOccurrences(of: "github.com/", with: "") }
       return uses + " Saved to your account" + (repo.map { " for \($0)" } ?? "") + "."
     }
-    return uses + " This project has no remote, so they're saved on \(machine) only."
+    return uses + " They're saved on \(machine) only: the project has no Git remote, or \(machine) isn't signed in."
   }
 
   @ViewBuilder
@@ -462,13 +557,17 @@ struct SettingsLanesPage: View {
   /// Repository scope for per-repo PR settings (`prs.transcriptGists`,
   /// `prs.autoMapByBranch`, `prs.pollIntervalSeconds`), matching
   /// `projectConfigAccountKeys.ts`. `prs.deeplinkFooter` lives on `"all"`.
-  private var prRepoScope: String? {
+  private var prRepoScope: String? { Self.prRepoScope(syncService) }
+
+  private static func prRepoScope(_ syncService: SyncService) -> String? {
     guard let project = syncService.activeProject else { return nil }
     return AccountProjectIdentity(folder: project)?.repoKey
   }
 
-  private var prLoadTaskKey: String {
-    "\(account.identity?.userId ?? "-"):\(syncService.activeProjectId ?? "-"):\(prRepoScope ?? "-")"
+  private var prLoadTaskKey: String { Self.prKey(account, syncService) }
+
+  private static func prKey(_ account: AccountService, _ syncService: SyncService) -> String {
+    "\(account.identity?.userId ?? "-"):\(syncService.activeProjectId ?? "-"):\(prRepoScope(syncService) ?? "-")"
   }
 
   private func prBoolBinding(
@@ -560,13 +659,21 @@ struct SettingsLanesPage: View {
   }
 
   private func loadPrSettings() async {
-    prScopeGeneration &+= 1
-    let gen = prScopeGeneration
-    savingPrSetting = false
     guard account.isSignedIn, let userId = account.identity?.userId else { return }
     let projectId = syncService.activeProjectId
     let repoScope = prRepoScope
-    prSettingsLoaded = false
+    let key = prLoadTaskKey
+    if prLoadedKey != key {
+      prScopeGeneration &+= 1
+      savingPrSetting = false
+      let known = Self.knownPr(key)
+      show(known ?? KnownPr())
+      prSettingsLoaded = known != nil
+      prLoadedKey = key
+    }
+    let gen = prScopeGeneration
+    let writes = prWrites
+    let wasSaving = savingPrSetting
     prSettingsError = nil
     let client = AccountSettingsClient()
     do {
@@ -574,20 +681,28 @@ struct SettingsLanesPage: View {
       async let repoValues: [String: Any] = repoScope != nil ? client.readAll(scope: repoScope!) : [:]
       let (all, repo) = try await (allValues, repoValues)
       guard prScopeGeneration == gen, account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
-      prDeeplinkFooter = (all["prs.deeplinkFooter"] as? Bool) ?? true
-      prTranscriptGists = (repo["prs.transcriptGists"] as? Bool) ?? false
-      prAutoMapByBranch = (repo["prs.autoMapByBranch"] as? Bool) ?? true
-      if let seconds = repo["prs.pollIntervalSeconds"] as? Int, seconds > 0 {
-        prPollIntervalSeconds = seconds
-      } else {
-        prPollIntervalSeconds = 60
-      }
+      guard !wasSaving, prWrites == writes else { return }
+      var read = KnownPr()
+      if let on = all["prs.deeplinkFooter"] as? Bool { read.deeplinkFooter = on }
+      if let on = repo["prs.transcriptGists"] as? Bool { read.transcriptGists = on }
+      if let on = repo["prs.autoMapByBranch"] as? Bool { read.autoMapByBranch = on }
+      if let seconds = repo["prs.pollIntervalSeconds"] as? Int, seconds > 0 { read.pollIntervalSeconds = seconds }
+      show(read)
       prSettingsLoaded = true
+      rememberPr()
     } catch {
       guard prScopeGeneration == gen, account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
       settingsLanesLog.notice("pr_settings.load_failed error=\(error.localizedDescription, privacy: .public)")
-      prSettingsError = error.localizedDescription
+      // Settings read before stay on screen; each switch saves only its own key.
+      if !prSettingsLoaded { prSettingsError = error.localizedDescription }
     }
+  }
+
+  private func show(_ pr: KnownPr) {
+    prDeeplinkFooter = pr.deeplinkFooter
+    prTranscriptGists = pr.transcriptGists
+    prAutoMapByBranch = pr.autoMapByBranch
+    prPollIntervalSeconds = pr.pollIntervalSeconds
   }
 
   private func savePrSetting(scope: String, key: String, value: Any, apply: @escaping () -> Void, revert: @escaping () -> Void) {
@@ -595,12 +710,14 @@ struct SettingsLanesPage: View {
     let gen = prScopeGeneration
     apply()
     savingPrSetting = true
+    prWrites &+= 1
     Task {
       defer {
         if prScopeGeneration == gen { savingPrSetting = false }
       }
       do {
         try await AccountSettingsClient().write(scope: scope, key: key, value: value)
+        if prScopeGeneration == gen { rememberPr() }
       } catch {
         settingsLanesLog.notice("pr_settings.save_failed key=\(key, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
         guard prScopeGeneration == gen else { return }
@@ -641,10 +758,14 @@ struct SettingsLanesPage: View {
   /// Each read is dropped when the project changed while it was out; the new
   /// project's load owns the page.
   private func load(_ projectId: String) async {
-    await loadDefaults(projectId)
-    await loadTemplates(projectId)
-    let lanes = (try? await syncService.fetchLanes()) ?? []
-    guard syncService.activeProjectId == projectId else { return }
+    async let defaultsRead: Void = loadDefaults(projectId)
+    async let templatesRead: Void = loadTemplates(projectId)
+    async let branchLaneRead: Void = loadBranchListLane(projectId)
+    _ = await (defaultsRead, templatesRead, branchLaneRead)
+  }
+
+  private func loadBranchListLane(_ projectId: String) async {
+    guard let lanes = try? await syncService.fetchLanes(), syncService.activeProjectId == projectId else { return }
     branchListLaneId = lanes.first(where: { $0.laneType == "primary" && $0.archivedAt == nil })?.id
       ?? lanes.first(where: { $0.archivedAt == nil })?.id
   }
@@ -658,7 +779,7 @@ struct SettingsLanesPage: View {
       // A save in flight keeps what the person just picked.
       if !savingStart && !savingPattern {
         defaults = snapshot
-        if !customPattern { patternDraft = snapshot.defaults.branchPattern ?? Self.legacyPattern }
+        if !customPattern { patternDraft = Self.pattern(snapshot) }
       }
     } catch {
       guard syncService.activeProjectId == projectId else { return }
@@ -671,22 +792,33 @@ struct SettingsLanesPage: View {
     guard syncService.supportsRemoteAction("lanes.listTemplates") else { return }
     templatesError = nil
     do {
+      // The list waits for its default, so the picker never says "None" first.
+      async let defaultRead = readDefaultTemplateId()
       let loaded = try await syncService.fetchLaneTemplates(disconnectOnTimeout: false)
+      let defaultId = await defaultRead
       guard syncService.activeProjectId == projectId else { return }
       templates = loaded
-      do {
-        // A successful nil is "None" and clears the pick.
-        let defaultId = try await syncService.fetchDefaultLaneTemplateId(disconnectOnTimeout: false)
-        guard syncService.activeProjectId == projectId else { return }
-        if !savingTemplate { defaultTemplateId = defaultId }
-      } catch {
-        // A failed read keeps the default shown so far rather than "None".
-        settingsLanesLog.warning("Default lane template read failed: \(error.localizedDescription, privacy: .public)")
-      }
+      // A failed read keeps the default shown so far.
+      if let defaultId, !savingTemplate { defaultTemplateId = defaultId.id }
     } catch {
       guard syncService.activeProjectId == projectId else { return }
       settingsLanesLog.warning("Lane templates read failed: \(error.localizedDescription, privacy: .public)")
       if templates == nil { templatesError = SyncUserFacingError.message(for: error) }
+    }
+  }
+
+  private struct DefaultTemplateRead {
+    /// Nil is an answer: "None".
+    var id: String?
+  }
+
+  /// Nil when the read failed.
+  private func readDefaultTemplateId() async -> DefaultTemplateRead? {
+    do {
+      return DefaultTemplateRead(id: try await syncService.fetchDefaultLaneTemplateId(disconnectOnTimeout: false))
+    } catch {
+      settingsLanesLog.warning("Default lane template read failed: \(error.localizedDescription, privacy: .public)")
+      return nil
     }
   }
 

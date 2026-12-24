@@ -322,6 +322,10 @@ func workAdeCardModel(
   if variant == WorkApplePhoneLink.variant {
     model.phoneLink = WorkApplePhoneLink(eventDict["phoneLink"] as? [String: Any])
   }
+  if variant == WorkDevicePickFacts.variant, let raw = eventDict["devicePick"] as? [String: Any],
+     let data = try? JSONSerialization.data(withJSONObject: raw) {
+    model.devicePick = WorkDevicePickFacts(try? JSONDecoder().decode(AgentChatAdeCardDevicePick.self, from: data))
+  }
   return model
 }
 
@@ -455,6 +459,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
       let stopSource = optionalString(eventDict["stopSource"])
       let stopReason = optionalString(eventDict["stopReason"])
       let subagentResumed = eventDict["resumed"] as? Bool
+      let subagentStandby = eventDict["standby"] as? Bool
+      let subagentChildMachineName = optionalString(eventDict["childMachineName"])
       let subagentReadOnly = eventDict["readOnly"] as? Bool
       // Host-attached HTTP status on a terminal SDK API error (429 = usage
       // limit). The only limit signal the transcript itself carries; never
@@ -760,6 +766,9 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           turnId: turnId
         )
       case "pending_input_resolved":
+        let rawResolution = stringValue(eventDict["resolution"])
+        let answers = eventDict["answers"] as? [String: Any]
+        let resolution = (answers?["__closed"] as? String) == "replaced" ? "replaced" : rawResolution
         event = .pendingInputResolved(
           itemId: itemId ?? workFallbackItemID(
             sessionId: sessionId,
@@ -769,10 +778,10 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             seed: [
               "pending_input_resolved",
               turnId ?? "",
-              stringValue(eventDict["resolution"]),
+              rawResolution,
             ].joined(separator: "|")
           ),
-          resolution: stringValue(eventDict["resolution"]),
+          resolution: resolution,
           turnId: turnId
         )
       case "structured_question":
@@ -1032,7 +1041,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             automaticRecoveryAttempted: eventDict["automaticRecoveryAttempted"] as? Bool ?? false,
             provider: optionalString(eventDict["provider"]),
             recoveryCount: max(0, optionalWorkInt(eventDict["recoveryCount"]) ?? 0),
-            providerNeutral: true
+            providerNeutral: true,
+            providerRetryCause: optionalString((eventDict["providerRetry"] as? [String: Any])?["cause"])
           )
         )
       case "turn_resumable":
@@ -1296,6 +1306,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         subagentSpawnDepth: subagentSpawnDepth,
         subagentResourceLinks: subagentResourceLinks,
         subagentResumed: subagentResumed,
+        subagentStandby: subagentStandby,
+        subagentChildMachineName: subagentChildMachineName,
         subagentReadOnly: subagentReadOnly,
         apiErrorStatus: apiErrorStatus,
         isLegacySubagentCompletedFrame: type == "subagent.completed",
@@ -1368,6 +1380,16 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
       }
       if type == "status" {
         parsed.statusSilentTurn = eventDict["silentTurn"] as? Bool
+        if let rawIds = eventDict["openPendingInputItemIds"] as? [Any] {
+          let trimmedIds = rawIds.compactMap { item -> String? in
+            guard let id = item as? String else { return nil }
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+          }
+          if !trimmedIds.isEmpty {
+            parsed.statusOpenPendingInputItemIds = trimmedIds
+          }
+        }
       }
       if type == "done" {
         parsed.doneQuiet = (eventDict["quiet"] as? Bool) == true

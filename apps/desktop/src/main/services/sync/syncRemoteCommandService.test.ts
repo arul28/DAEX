@@ -544,8 +544,7 @@ describe("createSyncRemoteCommandService", () => {
         laneType: "feature",
         worktreePath: "/repo/.ade/worktrees/lane-1",
       };
-      // `buildLaneEnvTeardown` builds a closure whenever the lane resolves an
-      // env-init config at all; this one has a compose stack to bring down.
+      // This one has a compose stack to bring down.
       const envInitConfig = {
         dependencies: ["npm install"],
         docker: { composePath: "docker-compose.yml" },

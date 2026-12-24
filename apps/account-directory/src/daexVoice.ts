@@ -32,9 +32,9 @@ import { dailyLimitVar, readBoundedBody, readBoundedJson, secondsUntilNextUtcDay
  *   mints a short-lived interaction-scoped auth token (`auth_tokens/...`),
  *   records ownership in `voice_sessions`, and returns `{ interactionId,
  *   authToken, expiresAt, planId, model }`.
- * - `POST /voice/usage`: validates paid plan + minted `voice_sessions` ownership
- *   (settled at most once per `interactionId`), bounds client-reported duration
- *   & estimated spend, and updates `voice_usage_days` (user + `__all__` fleet).
+ * - `POST /voice/usage`: validates minted `voice_sessions` ownership (settled at
+ *   most once per `interactionId`), bounds client-reported duration & estimated
+ *   spend, and updates `voice_usage_days` (user + `__all__` fleet).
  * - `POST /voice/revoke`: best-effort revokes an ephemeral auth token on hangup.
  * - `POST /voice/sample`: synthesizes a short preview clip for Settings → Voice.
  *
@@ -65,21 +65,25 @@ const MAX_SESSION_BODY_BYTES = 180_000;
 const MAX_USAGE_BODY_BYTES = 8_192;
 const MAX_REVOKE_BODY_BYTES = 4_096;
 const MAX_SAMPLE_BODY_BYTES = 4_096;
-const MAX_DURATION_SECONDS = 4 * 60 * 60;
+// The token is dead after this, so no call ran longer.
+const MAX_DURATION_SECONDS = DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS;
 const MAX_TOKEN_COUNT = 50_000_000;
+// About one search every three seconds of a full call.
+const MAX_GROUNDED_SEARCHES = 200;
 // Upper sanity bound on client-reported spend per second of active call ($0.90/min,
 // ~6x Gemini Live 1's typical audio+video spend) so a forged usage body cannot
 // exhaust the shared fleet cap.
 const MAX_MICROS_PER_SECOND = 15_000;
 const MIN_SESSION_COST_CEILING_MICROS = 50_000;
-// Bounded per-call spend hold at admission ($0.25), tracked separately from
-// settled `estimated_cost_micros` in `voice_usage_days.reserved_cost_micros`.
+// Bounded per-call spend hold at admission ($0.25, about 10 minutes of audio both
+// ways, the longest call), tracked separately from settled `estimated_cost_micros`
+// in `voice_usage_days.reserved_cost_micros`.
 // Daily USD limits (`DAEX_VOICE_DAILY_*_CAP_USD`) act as admission thresholds
 // (settled spend is recorded truthfully once a live call ends, and blocks new
 // calls once `estimated + reserved + hold > threshold`). Google's Live
 // Interactions `auth_tokens` enforce `expire_time` as a hard deadline ("messages
-// rejected after this time", 30m), so holds expire after 30m + 5m grace for
-// delayed client settlement retries.
+// rejected after this time"), so a hold expires 5 minutes after its token. A
+// client reports at hangup and retries for about a minute at most.
 const DEFAULT_RESERVED_CALL_SPEND_MICROS = 250_000;
 const EXPIRED_HOLD_MS = (DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS + 5 * 60) * 1000;
 const SESSION_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
@@ -103,6 +107,9 @@ const MICROS_PER_M_INPUT_VIDEO = 1_000_000;
 const MICROS_PER_M_CACHED_INPUT = 150_000;
 const MICROS_PER_M_OUTPUT_TEXT = 4_500_000;
 const MICROS_PER_M_OUTPUT_AUDIO = 12_000_000;
+// Google Search: $14 per 1,000 queries. The free monthly allowance is shared by
+// the whole Google project, so every search counts as paid.
+const MICROS_PER_GROUNDED_SEARCH = 14_000;
 // Conservative floor ($0.005/min audio in) if a call disconnects before usage_update arrives.
 const FALLBACK_MICROS_PER_SECOND = 84;
 
@@ -144,6 +151,7 @@ export type DaexVoiceUsagePayload = {
   cachedInputTokens: number;
   outputAudioTokens: number;
   outputTextTokens: number;
+  groundedSearches: number;
 };
 
 type VoiceReason =
@@ -215,11 +223,12 @@ function clampInt(value: unknown, max: number): number {
 }
 
 /**
- * Estimates Gemini Live 1 cost in micro-dollars from reported token counts and
- * call duration. Falls back to a conservative duration-based audio-in floor
- * when no token counts were received before disconnect.
+ * Estimates Gemini Live 1 cost in micro-dollars from reported token counts,
+ * Google searches and call duration. Falls back to a conservative duration-based
+ * audio-in floor when no token counts were received before disconnect.
  */
 export function estimateGeminiLiveCostMicros(usage: DaexVoiceUsagePayload): number {
+  const searchCost = usage.groundedSearches * MICROS_PER_GROUNDED_SEARCH;
   const totalTokens =
     usage.inputAudioTokens
     + usage.inputVideoTokens
@@ -228,16 +237,27 @@ export function estimateGeminiLiveCostMicros(usage: DaexVoiceUsagePayload): numb
     + usage.outputAudioTokens
     + usage.outputTextTokens;
   if (totalTokens === 0) {
-    return Math.round(usage.durationSeconds * FALLBACK_MICROS_PER_SECOND);
+    return Math.round(usage.durationSeconds * FALLBACK_MICROS_PER_SECOND) + searchCost;
   }
+  // Google's input counts include the cached part, so take it out before the full
+  // rates apply. Clients send no split; cheapest first keeps the estimate high.
+  let cachedLeft = usage.cachedInputTokens;
+  const uncached = (tokens: number): number => {
+    const cached = Math.min(tokens, cachedLeft);
+    cachedLeft -= cached;
+    return tokens - cached;
+  };
+  const inputTextTokens = uncached(usage.inputTextTokens);
+  const inputVideoTokens = uncached(usage.inputVideoTokens);
+  const inputAudioTokens = uncached(usage.inputAudioTokens);
   const tokenCost =
-    (usage.inputTextTokens * MICROS_PER_M_INPUT_TEXT) / 1_000_000
-    + (usage.inputAudioTokens * MICROS_PER_M_INPUT_AUDIO) / 1_000_000
-    + (usage.inputVideoTokens * MICROS_PER_M_INPUT_VIDEO) / 1_000_000
+    (inputTextTokens * MICROS_PER_M_INPUT_TEXT) / 1_000_000
+    + (inputAudioTokens * MICROS_PER_M_INPUT_AUDIO) / 1_000_000
+    + (inputVideoTokens * MICROS_PER_M_INPUT_VIDEO) / 1_000_000
     + (usage.cachedInputTokens * MICROS_PER_M_CACHED_INPUT) / 1_000_000
     + (usage.outputTextTokens * MICROS_PER_M_OUTPUT_TEXT) / 1_000_000
     + (usage.outputAudioTokens * MICROS_PER_M_OUTPUT_AUDIO) / 1_000_000;
-  return Math.max(0, Math.round(tokenCost));
+  return Math.max(0, Math.round(tokenCost)) + searchCost;
 }
 
 async function planOf(env: DaexVoiceEnv, userId: string): Promise<{ plan: CloudPlanId; comp: boolean }> {
@@ -333,10 +353,11 @@ async function refundCallSlot(
 /**
  * Conditionally upserts settled usage and releases ONLY the portion of the
  * session's admission hold covered by `settledCostMicros` (`min(hold, settled)`),
- * leaving any residual hold in `reserved_cost_micros` until the 35-minute token
- * window expires. That prevents a caller from escaping daily spend caps by
+ * leaving any residual hold in `reserved_cost_micros` until the hold expires
+ * (`EXPIRED_HOLD_MS`). That prevents a caller from escaping daily spend caps by
  * immediately submitting a zero-usage report while keeping an active WebRTC
- * session running, without ever double-counting settled spend.
+ * session running, without ever double-counting settled spend. A report that
+ * comes after the cron counted the expired hold as spend replaces that amount.
  */
 function prepareConditionalUsageStmt(
   env: DaexVoiceEnv,
@@ -353,10 +374,10 @@ function prepareConditionalUsageStmt(
     insert into voice_usage_days (
       day, user_id, calls, duration_seconds,
       input_audio_tokens, input_video_tokens, input_text_tokens,
-      cached_input_tokens, output_audio_tokens, output_text_tokens,
+      cached_input_tokens, output_audio_tokens, output_text_tokens, grounded_searches,
       estimated_cost_micros, reserved_cost_micros, updated_at
     )
-    select ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
+    select ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
     where exists (
       select 1 from voice_sessions
       where interaction_id = ? and user_id = ? and settled_at is null
@@ -369,7 +390,14 @@ function prepareConditionalUsageStmt(
       cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
       output_audio_tokens = output_audio_tokens + excluded.output_audio_tokens,
       output_text_tokens = output_text_tokens + excluded.output_text_tokens,
-      estimated_cost_micros = estimated_cost_micros + excluded.estimated_cost_micros,
+      grounded_searches = grounded_searches + excluded.grounded_searches,
+      estimated_cost_micros = max(
+        0,
+        estimated_cost_micros - coalesce(
+          (select provisional_cost_micros from voice_sessions where interaction_id = ? and user_id = ? and settled_at is null),
+          0
+        )
+      ) + excluded.estimated_cost_micros,
       reserved_cost_micros = max(
         0,
         reserved_cost_micros - min(
@@ -391,8 +419,11 @@ function prepareConditionalUsageStmt(
     usage.cachedInputTokens,
     usage.outputAudioTokens,
     usage.outputTextTokens,
+    usage.groundedSearches,
     settled,
     nowMs,
+    interactionId,
+    ownerUserId,
     interactionId,
     ownerUserId,
     interactionId,
@@ -525,7 +556,7 @@ export async function handleDaexVoiceRequest(
   let plan: CloudPlanId | undefined;
   let comp = false;
   let upstreamStatus: number | undefined;
-  let usageForLog: { durationSeconds?: number; estimatedCostMicros?: number } = {};
+  let usageForLog: { durationSeconds?: number; elapsedSeconds?: number; estimatedCostMicros?: number } = {};
   let analyticsSeedKey: string | undefined;
   let skipAnalytics = false;
 
@@ -538,11 +569,13 @@ export async function handleDaexVoiceRequest(
       plan,
       upstreamStatus,
       durationSeconds: usageForLog.durationSeconds,
+      elapsedSeconds: usageForLog.elapsedSeconds,
       estimatedCostMicros: usageForLog.estimatedCostMicros,
       durationMs,
     });
     reportVoiceProblem(routeName, reason, response.status, upstreamStatus);
-    if (!skipAnalytics && caller && (routeName === "session" || routeName === "usage")) {
+    if (!skipAnalytics && caller
+      && (routeName === "session" || routeName === "usage" || (routeName === "webrtc" && reason))) {
       captureDaexVoice(env, waitUntil, caller, {
         route: routeName,
         status: response.status,
@@ -665,7 +698,10 @@ export async function handleDaexVoiceRequest(
         method: "POST", body: upstream.body, headers: upstream.headers, duplex: "half",
       } as RequestInit), 128_000);
       if (!result.ok) throw new Error("Invalid signaling response");
-      return finish(json({ status: upstream.status, body: result.text }, 200));
+      return finish(
+        json({ status: upstream.status, body: result.text }, 200),
+        upstream.status >= 400 ? mapUpstreamStatus(upstream.status).reason : undefined,
+      );
     } catch {
       return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 502), "upstream_failed");
     }
@@ -691,18 +727,21 @@ export async function handleDaexVoiceRequest(
         return finish(json({ ok: true }, 200));
       }
     } catch {
-      return finish(json({ ok: true }, 200));
+      return finish(json({ ok: true }, 200), "budget_unavailable");
     }
     upstreamStatus = await revokeUpstreamToken(env, apiKey, interactionId, String(body?.authToken ?? ""));
-    return finish(json({ ok: true }, 200));
+    // Still `ok`, so no client retries at hangup; the reason makes the failure
+    // visible. 404 means the token is already gone.
+    const failure: VoiceReason | undefined = upstreamStatus === undefined
+      ? "upstream_unreachable"
+      : upstreamStatus >= 300 && upstreamStatus !== 404 ? mapUpstreamStatus(upstreamStatus).reason : undefined;
+    return finish(json({ ok: true }, 200), failure);
   }
 
-  ({ plan, comp } = await planOf(env, caller));
-  if (plan === "free") {
-    return finish(json({ error: DAEX_VOICE_ERRORS.requiresPaidPlan, planId: plan }, 403), "requires_paid_plan");
-  }
-
+  // Before the plan gate: a call minted on a paid plan settles even if the plan
+  // lapsed during it. The plan is read for the log and analytics only.
   if (pathname === USAGE_PATH) {
+    ({ plan, comp } = await planOf(env, caller).catch(() => ({ plan: undefined, comp: false })));
     const body = await readBoundedJson(request, MAX_USAGE_BODY_BYTES);
     if (!body) return finish(json({ error: DAEX_VOICE_ERRORS.badRequest }, 400), "bad_request");
     const interactionId = typeof body.interactionId === "string" ? body.interactionId.trim() : "";
@@ -725,8 +764,8 @@ export async function handleDaexVoiceRequest(
       return finish(json({ ok: true, duplicate: true }, 200));
     }
 
-    const elapsedSeconds = Math.max(0, Math.ceil((nowMs - Number(sessionRow.created_at || nowMs)) / 1000) + 30);
-    const maxAllowedDuration = Math.min(MAX_DURATION_SECONDS, elapsedSeconds);
+    const elapsedSeconds = Math.max(0, Math.ceil((nowMs - Number(sessionRow.created_at || nowMs)) / 1000));
+    const maxAllowedDuration = Math.min(MAX_DURATION_SECONDS, elapsedSeconds + 30);
     const usage: DaexVoiceUsagePayload = {
       durationSeconds: Math.min(maxAllowedDuration, clampInt(body.durationSeconds, MAX_DURATION_SECONDS)),
       inputAudioTokens: clampInt(body.inputAudioTokens, MAX_TOKEN_COUNT),
@@ -735,6 +774,8 @@ export async function handleDaexVoiceRequest(
       cachedInputTokens: clampInt(body.cachedInputTokens, MAX_TOKEN_COUNT),
       outputAudioTokens: clampInt(body.outputAudioTokens, MAX_TOKEN_COUNT),
       outputTextTokens: clampInt(body.outputTextTokens, MAX_TOKEN_COUNT),
+      // Older clients send no count.
+      groundedSearches: clampInt(body.groundedSearches, MAX_GROUNDED_SEARCHES),
     };
     const rawEstimatedCostMicros = estimateGeminiLiveCostMicros(usage);
     const perSessionCeiling = Math.max(
@@ -746,15 +787,15 @@ export async function handleDaexVoiceRequest(
       : perSessionCeiling;
     const estimatedCostMicros = Math.min(rawEstimatedCostMicros, boundedCeiling);
     const settlementDay = sessionRow.day || day;
-    usageForLog = { durationSeconds: usage.durationSeconds, estimatedCostMicros };
+    usageForLog = { durationSeconds: usage.durationSeconds, elapsedSeconds, estimatedCostMicros };
     analyticsSeedKey = `usage:${interactionId}`;
     skipAnalytics = body.skipAnalytics === true && usage.durationSeconds === 0 && estimatedCostMicros === 0;
 
     // Commit both aggregate updates and the settled marker inside one atomic D1
     // transaction so retries never observe `duplicate: true` without settled totals.
     // Only the portion of the admission hold covered by `estimatedCostMicros` is
-    // released immediately; any residual hold stays until the 35-minute token TTL
-    // expires so a zero-usage report cannot bypass daily spend caps.
+    // released immediately; any residual hold stays until it expires
+    // (`EXPIRED_HOLD_MS`) so a zero-usage report cannot bypass daily spend caps.
     try {
       const results = await env.DB.batch([
         prepareConditionalUsageStmt(
@@ -789,6 +830,11 @@ export async function handleDaexVoiceRequest(
       return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
     }
     return finish(json({ ok: true, estimatedCostMicros }, 200));
+  }
+
+  ({ plan, comp } = await planOf(env, caller));
+  if (plan === "free") {
+    return finish(json({ error: DAEX_VOICE_ERRORS.requiresPaidPlan, planId: plan }, 403), "requires_paid_plan");
   }
 
   if (!apiKey || !apiBase) {
@@ -966,8 +1012,8 @@ export async function handleDaexVoiceRequest(
 
 /**
  * One line for the owner's daily cost report (`costReport.ts`): month-to-date
- * DAEX Voice calls, active minutes, and estimated Gemini spend. Null when no
- * voice calls ran this month.
+ * DAEX Voice calls, active minutes, Google searches, and estimated Gemini
+ * spend. Null when no voice calls ran this month.
  */
 export async function voiceReportLine(
   env: { DB: D1Database },
@@ -977,12 +1023,14 @@ export async function voiceReportLine(
   const row = await env.DB.prepare(`
     select coalesce(sum(calls), 0) as calls,
       coalesce(sum(duration_seconds), 0) as duration_seconds,
+      coalesce(sum(grounded_searches), 0) as grounded_searches,
       coalesce(sum(estimated_cost_micros), 0) as cost_micros
     from voice_usage_days
     where user_id = ? and day >= ? and day <= ?
   `).bind(VOICE_FLEET_ROW, monthStart, day).first<{
     calls: number;
     duration_seconds: number;
+    grounded_searches: number;
     cost_micros: number;
   }>();
   const calls = Number(row?.calls ?? 0) || 0;
@@ -991,13 +1039,15 @@ export async function voiceReportLine(
   if (calls === 0 && durationSeconds === 0 && costMicros === 0) return null;
   const minutes = Math.round(durationSeconds / 60);
   const usd = `$${(costMicros / 1_000_000).toFixed(2)}`;
-  return `DAEX Voice this month through ${day}: ${calls} ${calls === 1 ? "call" : "calls"}, ${minutes} ${minutes === 1 ? "minute" : "minutes"}, ${usd} estimated Gemini spend.`;
+  const searches = Number(row?.grounded_searches ?? 0) || 0;
+  const searchPart = searches > 0 ? ` including ${searches} Google ${searches === 1 ? "search" : "searches"}` : "";
+  return `DAEX Voice this month through ${day}: ${calls} ${calls === 1 ? "call" : "calls"}, ${minutes} ${minutes === 1 ? "minute" : "minutes"}, ${usd} estimated Gemini spend${searchPart}.`;
 }
 
 /**
- * Cron: release expired admission holds (unsettled sessions past the 30m token
- * TTL + 5m grace) and prune usage rows older than 45 days and session records
- * older than 2 days.
+ * Cron: close expired admission holds (sessions past `EXPIRED_HOLD_MS`; an
+ * unreported call's hold counts as spend) and prune usage rows older than 45
+ * days and session records older than 2 days.
  */
 export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: number = Date.now()): Promise<void> {
   const holdCutoffMs = nowMs - EXPIRED_HOLD_MS;
@@ -1005,39 +1055,34 @@ export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: numb
     "select interaction_id, user_id, day, reserved_cost_micros from voice_sessions where reserved_cost_micros > 0 and created_at < ? limit 100",
   ).bind(holdCutoffMs).all<{ interaction_id: string; user_id: string; day: string; reserved_cost_micros: number }>();
   for (const row of expired.results ?? []) {
-    // Release any remaining admission hold (abandoned mints or residual holds
-    // from short/zero-usage settlements) once the 30m hard token deadline + 5m
-    // settlement grace has elapsed, reading the live hold inside the transaction
-    // so concurrent settlement never double-subtracts, and leaving `settled_at`
-    // untouched so delayed `/voice/usage` retries after 35m still settle truthfully.
+    // A settled call's residual hold is released. A call that never reported
+    // (app killed, network lost) still cost money, so its hold becomes spend. The
+    // live hold and `settled_at` are read inside the transaction so a concurrent
+    // settlement is never counted twice, and `settled_at` stays untouched so a
+    // delayed `/voice/usage` still settles truthfully.
     await env.DB.batch([
       env.DB.prepare(`
         update voice_usage_days
         set reserved_cost_micros = max(
           0,
           reserved_cost_micros - coalesce(
-            (select reserved_cost_micros from voice_sessions where interaction_id = ? and reserved_cost_micros > 0),
+            (select reserved_cost_micros from voice_sessions where interaction_id = ?),
             0
           )
         ),
+        estimated_cost_micros = estimated_cost_micros + coalesce(
+          (select reserved_cost_micros from voice_sessions where interaction_id = ? and settled_at is null),
+          0
+        ),
         updated_at = ?
-        where day = ? and user_id = ?
-      `).bind(row.interaction_id, nowMs, row.day, row.user_id),
+        where day = ? and user_id in (?, ?)
+      `).bind(row.interaction_id, row.interaction_id, nowMs, row.day, row.user_id, VOICE_FLEET_ROW),
       env.DB.prepare(`
-        update voice_usage_days
-        set reserved_cost_micros = max(
-          0,
-          reserved_cost_micros - coalesce(
-            (select reserved_cost_micros from voice_sessions where interaction_id = ? and reserved_cost_micros > 0),
-            0
-          )
-        ),
-        updated_at = ?
-        where day = ? and user_id = ?
-      `).bind(row.interaction_id, nowMs, row.day, VOICE_FLEET_ROW),
-      env.DB.prepare(
-        "update voice_sessions set reserved_cost_micros = 0 where interaction_id = ? and reserved_cost_micros > 0",
-      ).bind(row.interaction_id),
+        update voice_sessions
+        set provisional_cost_micros = case when settled_at is null then reserved_cost_micros else 0 end,
+          reserved_cost_micros = 0
+        where interaction_id = ? and reserved_cost_micros > 0
+      `).bind(row.interaction_id),
     ]);
   }
   const cutoffDay = utcDayKey(nowMs - KEEP_DAYS * 24 * 60 * 60 * 1000);

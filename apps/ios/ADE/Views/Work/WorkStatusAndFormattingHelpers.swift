@@ -1301,40 +1301,9 @@ func sessionStatusLabel(for status: String) -> String {
   }
 }
 
-private let workDateFormatterFractional: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private final class WorkParsedDateCacheBox: NSObject {
-  let date: Date
-
-  init(_ date: Date) {
-    self.date = date
-  }
-}
-
-private let workParsedDateCache: NSCache<NSString, WorkParsedDateCacheBox> = {
-  let cache = NSCache<NSString, WorkParsedDateCacheBox>()
-  cache.countLimit = 2_048
-  return cache
-}()
-
+/// Computers send timestamps with and without fractional seconds.
 func workParsedDate(_ value: String?) -> Date? {
-  guard let value, !value.isEmpty else { return nil }
-  let cacheKey = value as NSString
-  if let cached = workParsedDateCache.object(forKey: cacheKey) {
-    return cached.date
-  }
-  // Sync hosts emit timestamps with fractional seconds (`...095Z`); the default
-  // ISO8601DateFormatter rejects those, leaving `relativeTimestamp` to fall back
-  // to the raw ISO string and leaking it into the UI.
-  guard let date = workDateFormatterFractional.date(from: value) ?? workDateFormatter.date(from: value) else {
-    return nil
-  }
-  workParsedDateCache.setObject(WorkParsedDateCacheBox(date), forKey: cacheKey)
-  return date
+  RemoteRosterTimestamp.parseDate(value)
 }
 
 func formattedSessionDuration(startedAt: String, endedAt: String?) -> String {
@@ -1383,6 +1352,7 @@ func pendingInputResolutionLabel(for resolution: String) -> String {
   case "accepted": return "Accepted"
   case "declined": return "Declined"
   case "cancelled": return "Cancelled"
+  case "replaced": return "Replaced by a newer question"
   default: return resolution.replacingOccurrences(of: "_", with: " ").lowercased().adeSentenceCased
   }
 }
@@ -1391,7 +1361,7 @@ func pendingInputResolutionIcon(for resolution: String) -> String {
   switch resolution {
   case "accepted": return "checkmark.circle.fill"
   case "declined": return "xmark.circle.fill"
-  case "cancelled": return "minus.circle.fill"
+  case "cancelled", "replaced": return "minus.circle.fill"
   default: return "checkmark.circle"
   }
 }
@@ -1400,7 +1370,7 @@ func pendingInputResolutionTint(for resolution: String) -> ColorToken {
   switch resolution {
   case "accepted": return .success
   case "declined": return .danger
-  case "cancelled": return .secondary
+  case "cancelled", "replaced": return .secondary
   default: return .accent
   }
 }

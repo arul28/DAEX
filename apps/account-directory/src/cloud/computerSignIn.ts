@@ -91,7 +91,7 @@ async function askSignIn(provider: Partial<SignInProvider>, computer: ComputerRo
   let state: ReturnType<typeof readSignInAnswer>;
   try {
     if ((await provider.getInstance(computer.instance_id)).status !== "running") return "not_asked";
-    state = readSignInAnswer((await provider.exec(computer.instance_id, SIGN_IN_STATUS_COMMAND, EXEC_MS)).stdout);
+    state = readSignInAnswer((await provider.exec(computer.instance_id, SIGN_IN_STATUS_COMMAND, EXEC_MS)).stdout, computer.user_id);
   } catch (error) {
     logCloud("cloud.sign_in_check_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return "not_asked";
@@ -173,7 +173,7 @@ export async function signInComputer(env: CloudEnv, provider: SignInProvider, co
   let handed = false;
   try {
     // The code goes to this one command and nowhere else: never logged, never kept.
-    handed = /\bhanded\b/.test((await provider.exec(computer.instance_id, handCopyJoinCommand(signInId, code), EXEC_MS)).stdout);
+    handed = /\bhanded\b/.test((await provider.exec(computer.instance_id, handCopyJoinCommand(signInId, code, computer.user_id), EXEC_MS)).stdout);
   } catch (error) {
     logCloud("cloud.sign_in_hand_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
   }

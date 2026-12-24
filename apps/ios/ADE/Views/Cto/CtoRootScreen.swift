@@ -13,11 +13,14 @@ struct CtoRootScreen: View {
   /// A home that signs in again (`ctoHomeOfflineCopy`).
   @ObservedObject private var computerActions = CloudComputerActions.shared
 
-  @StateObject private var store = CtoStore()
-  @StateObject private var live = CtoLiveModel()
+  /// Both start from what this CTO last showed, so it opens on its thread.
+  @StateObject private var store = CtoStore.remembered()
+  @StateObject private var live = CtoLiveModel.remembered()
   /// The CTO's account copy, read once while its home can't answer.
   @StateObject private var accountCopy = CtoAccountCopyModel()
   @State private var isLoadingSnapshot = false
+  /// The CTO's home answered on this screen (a remembered snapshot is no answer).
+  @State private var snapshotRead = false
   @State private var snapshotLoadError: String?
   @State private var lastLiveSnapshotReloadAt: Date?
   @State private var sheet: CtoRootSheet?
@@ -29,9 +32,7 @@ struct CtoRootScreen: View {
   @State private var showingHomeChooser = false
   /// "Moved from …" after a move that took the CTO's account copy.
   @State private var moveNote: ADEToastMessage?
-  /// The Duo's closed display, held upright: its rail beside the thread, so
-  /// the composer lines up with the rail's bottom, as in a Work chat.
-  @State private var compactEdgeRail = false
+  @Environment(\.duoLayout) private var duo
 
   var body: some View {
     page
@@ -41,7 +42,7 @@ struct CtoRootScreen: View {
         let previousHome = syncService.ctoHomeMachineKey
         let hadHome = !syncService.ctoHomeNeedsChoice
         await syncService.refreshCtoHomeMachine()
-        let changed = store.snapshot == nil
+        let changed = !snapshotRead
           || syncService.ctoHomeMachineKey != previousHome
           || (!hadHome && !syncService.ctoHomeNeedsChoice)
         // No home yet: the chooser asks, and nothing is called meanwhile.
@@ -61,7 +62,7 @@ struct CtoRootScreen: View {
         await loadSnapshot()
       }
       .onChange(of: store.snapshot) { _, snapshot in applySnapshot(snapshot) }
-      .onChange(of: syncService.connectionState.isHostUnreachable) { _, unreachable in
+      .onChange(of: hostUnreachable) { _, unreachable in
         live.offline = unreachable
       }
       .adeToast($moveNote)
@@ -89,10 +90,14 @@ struct CtoRootScreen: View {
     return note
   }
 
+  /// For drawing: a link that only dials again after a return to the app
+  /// keeps the thread and its awake avatar.
+  private var hostUnreachable: Bool { syncService.presentedConnectionState.isHostUnreachable }
+
   private func wireLive() {
     live.onOpenProfile = { sheet = .profile }
     live.onOpenSettings = { sheet = .settings(nil) }
-    live.offline = syncService.connectionState.isHostUnreachable
+    if live.offline != hostUnreachable { live.offline = hostUnreachable }
   }
 
   private func applySnapshot(_ snapshot: CtoSnapshot?) {
@@ -100,7 +105,7 @@ struct CtoRootScreen: View {
     if live.look != identity.avatar { live.look = identity.avatar }
     let name = store.name
     if live.name != name { live.name = name }
-    live.noModel = identity.needsModelPick
+    if live.noModel != identity.needsModelPick { live.noModel = identity.needsModelPick }
   }
 
   @ViewBuilder
@@ -113,12 +118,9 @@ struct CtoRootScreen: View {
       )
       .environmentObject(syncService)
       .tint(live.look.ctoAccent)
-      .environment(\.workCompactEdgeRail, compactEdgeRail)
-      .onGeometryChange(for: Bool.self) { proxy in
-        workDisplayHasEdgeRail(proxy)
-      } action: { hasRail in
-        if compactEdgeRail != hasRail { compactEdgeRail = hasRail }
-      }
+      // The Duo's closed display, held upright: its rail beside the thread, so
+      // the composer lines up with the rail's bottom, as in a Work chat.
+      .environment(\.workCompactEdgeRail, duo.hasEdgeRail)
     } else {
       content
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -146,7 +148,7 @@ struct CtoRootScreen: View {
     ctoRootContent(
       identity: store.snapshot?.identity,
       loadError: snapshotLoadError,
-      hostUnreachable: syncService.connectionState.isHostUnreachable,
+      hostUnreachable: hostUnreachable,
       homeOffline: syncService.ctoHomeIsOffline
     )
   }
@@ -325,7 +327,13 @@ struct CtoRootScreen: View {
     isLoadingSnapshot = true
     defer { isLoadingSnapshot = false }
     do {
-      store.snapshot = try await syncService.fetchCtoState()
+      let scope = syncService.ctoMemoryScope
+      let read = try await syncService.fetchCtoState()
+      if store.snapshot != read { store.snapshot = read }
+      if scope == syncService.ctoMemoryScope {
+        ScreenMemory.shared.store(read, "cto-snapshot", scope: scope)
+      }
+      snapshotRead = true
       snapshotLoadError = nil
       await syncTimeZoneIfNeeded()
     } catch {

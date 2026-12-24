@@ -1,7 +1,7 @@
 import { buildAccountMachineListPayload, cloudComputerTruthFromRows } from "../directory";
 import { buildAccountState } from "./accountState";
-import type { CloudBootstrapResponse, CloudInstance } from "./contract";
-import { accountSnapshotStatements, accountWithUnsettledPhones, parseAccountSnapshot } from "./credits";
+import type { CloudBootstrapResponse, CloudInstance, CloudUpstreamCredits } from "./contract";
+import { ACCOUNT_SNAPSHOT_STATEMENT_COUNT, accountSnapshotStatements, accountWithUnsettledPhones, parseAccountSnapshot } from "./credits";
 import { settledSpendMapOf, settledSpendStatement } from "./diskUsage";
 import { jsonWithEtag } from "./http";
 import { macReaches } from "./macSwitch";
@@ -49,20 +49,23 @@ async function loadBootstrapCloudSnapshot(
   let account: AccountRow = initialAccount;
   let liveComputers: ComputerRow[];
   let liveUsed: number;
+  let upstreamCredits: CloudUpstreamCredits | null = null;
   let settled: Map<string, number> | null = null;
   if (batchResults) {
     const parsed = parseAccountSnapshot(batchResults, now);
     if (parsed.account) account = parsed.account;
     liveComputers = parsed.computers;
     liveUsed = parsed.liveUsedMilli ?? liveUsedMilli(account, [], now);
+    upstreamCredits = parsed.upstreamCredits;
     if (options.includeSpend) {
-      settled = settledSpendMapOf(batchResults[3]);
+      settled = settledSpendMapOf(batchResults[ACCOUNT_SNAPSHOT_STATEMENT_COUNT]);
     }
   } else {
     const fallback = await accountWithUnsettledPhones(env, userId, now);
     if (fallback.account) account = fallback.account;
     liveComputers = fallback.computers;
     liveUsed = fallback.liveUsedMilli ?? liveUsedMilli(account, [], now);
+    upstreamCredits = fallback.upstreamCredits;
   }
   const shownRaw = liveComputers.filter((computer) => computer.mac_delete_after_save_at == null);
   const [shownComputers, macShown] = await Promise.all([
@@ -76,6 +79,7 @@ async function loadBootstrapCloudSnapshot(
     account,
     shownComputers,
     liveUsedMilli: liveUsed,
+    upstreamCredits,
     settled,
     settings,
     macShown,
@@ -107,7 +111,7 @@ export async function handleCloudBootstrap(args: {
     buildAccountMachineListPayload(env, userId, now, { cloudTruth: shared.cloudTruth }),
     buildAccountState(env, userId, now, request, {
       account: shared.account,
-      snapshot: { shownComputers: shared.shownComputers, liveUsedMilli: shared.liveUsedMilli },
+      snapshot: { shownComputers: shared.shownComputers, liveUsedMilli: shared.liveUsedMilli, upstreamCredits: shared.upstreamCredits },
       settings: shared.settings,
       macShown: shared.macShown,
     }),

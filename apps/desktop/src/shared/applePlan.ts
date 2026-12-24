@@ -1,3 +1,4 @@
+import { readDevicePickCardInfo, type DevicePickCardInfo } from "./devicePicks";
 import type { PendingInputRequest } from "./types/chat";
 import type { MachineMemoryStressLevel } from "./types/machineStats";
 
@@ -36,6 +37,9 @@ export const APPLE_PLAN_PREF_SLOTS = [
    * Project scope only.
    */
   "sim_model",
+  /** Where Android and Mac app work runs (`shared/devicePicks.ts`), beside `sim_target`. */
+  "android_target",
+  "mac_target",
 ] as const;
 export type ApplePlanPrefSlot = (typeof APPLE_PLAN_PREF_SLOTS)[number];
 
@@ -51,7 +55,7 @@ export function isAppleSpendConsentResource(value: unknown): value is AppleSpend
 }
 
 export type ApplePlanPrefScope = "lane" | "project";
-export type ApplePlanPrefSource = "chat-override" | "lane-default" | "project-default" | "resolver-default";
+export type ApplePlanPrefSource = "chat-override" | "lane-default" | "project-default" | "account-default" | "resolver-default";
 /** Who saved a preference: always a person (a card, the device picker, or Settings). */
 export type ApplePlanWriterKind = "plan-ask-card" | "question-card" | "device-picker" | "settings";
 
@@ -218,6 +222,8 @@ export type MobilePlanFacts = {
     humanHoldActive: boolean;
     reason: string | null;
   };
+  /** A cloud Mac this chat can borrow. Null where none can be: a cloud computer's own chat, or an account with none on offer. */
+  cloudMac?: { ratePerMin: number | null; rateLabel: string | null; outOfCredits: boolean; noRoom: boolean; ownRunning: boolean } | null;
   app: {
     root: string | null;
     stack: AppleAppStack;
@@ -304,7 +310,8 @@ export type MobilePlanFacts = {
     };
     laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
     projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; price?: string | null }>>;
+    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label?: string | null; price?: string | null }>>;
+    /** Why the person's pick can't be used as it is ("Mac Studio isn't available now (offline)."), or null. */
     offlineFallbackNotice: string | null;
   };
   physicalIphone: {
@@ -541,6 +548,8 @@ export type ApplePlanRequestArgs = {
   timeoutMs?: number;
   /** The person asked to change a remembered choice: show the card even though one is saved. */
   change?: boolean;
+  /** What the agent wants it for, in its words: the card shows it. */
+  why?: string | null;
 };
 
 /* ───────────────────── Non-Technical Question Card Contract ───────────────────── */
@@ -610,6 +619,11 @@ export type ApplePlanCardOption = {
   fix?: boolean;
   /** Others can open what it makes (a link, a build): "Use this next time" never starts ticked. */
   publishes?: boolean;
+  /** Where it runs, as a device pick names it (`shared/devicePicks.ts`), with the price a pick is kept at. */
+  place?: string;
+  priceKey?: string;
+  /** The computer's system ("win32", "linux"), for its icon. Absent: a Mac. */
+  platform?: string;
 };
 
 /**
@@ -663,6 +677,11 @@ export type ApplePlanCardMetadata = {
   receipt?: string;
   /** The "Simulator: <model> · Change" line. Absent from an older brain, and whenever it does not apply. */
   simulatorModel?: ApplePlanSimulatorModel;
+  /**
+   * "Where should iPhone work run?": who asks, why, and how far a pick can
+   * reach. Absent from an older brain, and on cards about anything else.
+   */
+  where?: DevicePickCardInfo;
 };
 
 function cleanSteps(value: unknown): string[] | null {
@@ -770,6 +789,9 @@ export function readApplePlanCard(
       ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
       ...(opt.fix === true ? { fix: true } : {}),
       ...(opt.publishes === true ? { publishes: true } : {}),
+      ...(typeof opt.place === "string" && opt.place.trim() ? { place: opt.place.trim() } : {}),
+      ...(typeof opt.priceKey === "string" && opt.priceKey.trim() ? { priceKey: opt.priceKey.trim() } : {}),
+      ...(typeof opt.platform === "string" && opt.platform.trim() ? { platform: opt.platform.trim() } : {}),
     });
   }
   if (options.length === 0) return null;
@@ -788,6 +810,7 @@ export function readApplePlanCard(
   }
   const receipt = typeof entry.receipt === "string" && entry.receipt.trim() ? entry.receipt.trim() : null;
   const simulatorModel = readApplePlanSimulatorModel(entry.simulatorModel);
+  const where = readDevicePickCardInfo(entry.where);
   const rememberScopeLabel = typeof entry.rememberScopeLabel === "string" && entry.rememberScopeLabel.trim()
     ? entry.rememberScopeLabel.trim()
     : "Use this next time";
@@ -811,5 +834,6 @@ export function readApplePlanCard(
     defaultSpendCapMinutes,
     ...(receipt ? { receipt } : {}),
     ...(simulatorModel ? { simulatorModel } : {}),
+    ...(where ? { where } : {}),
   };
 }

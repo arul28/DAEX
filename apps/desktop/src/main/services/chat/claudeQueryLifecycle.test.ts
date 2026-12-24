@@ -11,13 +11,30 @@ const claudeSdk = vi.hoisted(() => ({
   applyFlagSettings: null as null | ((settings: Record<string, unknown>) => Promise<void>),
   /** Keep the stream open after the result until close(), as a live process does. */
   holdOpen: false,
+  /** Set: Claude says nothing before a message, answers each one, and keeps its text here. */
+  received: null as null | string[],
 }));
 
-function makeClaudeQuery(messages: Array<Record<string, unknown>>) {
+function makeClaudeQuery(messages: Array<Record<string, unknown>>, prompt: AsyncIterable<unknown>) {
+  const { received } = claudeSdk;
   let closeStream = () => {};
   const closed = new Promise<void>((resolve) => { closeStream = resolve; });
   const holdOpen = claudeSdk.holdOpen;
   const iterator = (async function* () {
+    if (received) {
+      const input = prompt[Symbol.asyncIterator]();
+      let next = await input.next();
+      while (!next.done) {
+        received.push(JSON.stringify(next.value));
+        yield* messages;
+        await claudeSdk.gate?.open;
+        yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-query-lifecycle" };
+        // A stream that ends saves each turn the second it waits for more after its result.
+        if (!claudeSdk.holdOpen) return;
+        next = await input.next();
+      }
+      return;
+    }
     for (const message of messages) yield message;
     if (claudeSdk.gate) {
       claudeSdk.gate.reached();
@@ -63,10 +80,10 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
   getSessionInfo: vi.fn(),
   getSessionMessages: vi.fn(async () => []),
   listSessions: vi.fn(async () => []),
-  query: vi.fn(() => makeClaudeQuery(claudeSdk.messages)),
+  query: vi.fn(({ prompt }: { prompt: AsyncIterable<unknown> }) => makeClaudeQuery(claudeSdk.messages, prompt)),
   renameSession: vi.fn(async () => undefined),
   startup: vi.fn(async () => ({
-    query: () => makeClaudeQuery(claudeSdk.messages),
+    query: (prompt: AsyncIterable<unknown>) => makeClaudeQuery(claudeSdk.messages, prompt),
     close: vi.fn(),
   })),
   tagSession: vi.fn(async () => undefined),
@@ -130,8 +147,10 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
   parseAgentChatTranscript: vi.fn(() => []),
 }));
 
+import { registerComposioAppsWarm } from "../composio/composioAppsCache";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
+import type { AgentChatStopMode } from "../../../shared/chatStopModes";
 import type { AgentChatEventEnvelope } from "../../../shared/types";
 
 let tempRoot: string;
@@ -148,10 +167,11 @@ function createReaperSpy(): ClaudeSubprocessReaper {
     recordsForSession: vi.fn(() => []),
     terminatedByAdeSince: vi.fn(() => false),
     stderrTail: () => null,
+    watchOutput: () => () => undefined,
   };
 }
 
-function createHarness(messages: Array<Record<string, unknown>>) {
+function createHarness(messages: Array<Record<string, unknown>>, machineAdeHome?: string) {
   claudeSdk.messages = [
     { type: "system", subtype: "init", session_id: "sdk-query-lifecycle", slash_commands: [] },
     ...messages,
@@ -220,9 +240,11 @@ function createHarness(messages: Array<Record<string, unknown>>) {
   const transcriptsDir = path.join(tempRoot, "transcripts");
   fs.mkdirSync(transcriptsDir, { recursive: true });
 
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const service = createAgentChatService({
     getAccountUsage: () => null,
     projectRoot: tempRoot,
+    machineAdeHome,
     transcriptsDir,
     laneService: laneService as any,
     sessionService: sessionService as any,
@@ -244,17 +266,17 @@ function createHarness(messages: Array<Record<string, unknown>>) {
       getMode: vi.fn(() => "subscription"),
     } as any,
     claudeSubprocessReaper: reaper,
-    logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any,
+    logger: logger as any,
     appVersion: "0.0.1-test",
     getDirtyFileTextForPath: () => undefined,
     onEvent: (event: AgentChatEventEnvelope) => events.push(event),
   });
   activeServices.push(service);
-  return { service, events, reaper };
+  return { service, events, reaper, logger };
 }
 
-async function createDrivenSession(messages: Array<Record<string, unknown>>) {
-  const harness = createHarness(messages);
+async function createDrivenSession(messages: Array<Record<string, unknown>>, machineAdeHome?: string) {
+  const harness = createHarness(messages, machineAdeHome);
   const session = await harness.service.createSession({
     laneId: "lane-1",
     provider: "claude",
@@ -295,6 +317,7 @@ beforeEach(() => {
   claudeSdk.gate = null;
   claudeSdk.applyFlagSettings = null;
   claudeSdk.holdOpen = false;
+  claudeSdk.received = null;
   vi.clearAllMocks();
 });
 
@@ -472,6 +495,114 @@ describe("Claude query lifecycle", () => {
     // The deferred restart is scheduled on a zero-delay timer after `done`; let that timer run before asserting it did not fire.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(restartNotices()).toHaveLength(1);
+  });
+
+  const textsIn = (received: string[]) => received.flatMap((message) =>
+    ["Start again.", "Waiting message.", "Next message."].filter((text) => message.includes(text)));
+
+  /** A chat whose first Claude start, or its warm-up, waits until `answer` is called, with one message behind that turn. */
+  const startThatWaits = async (phase: "start" | "warm-up", note = "") => {
+    const machineAdeHome = path.join(tempRoot, "machine");
+    let answer = () => {};
+    const wait = new Promise<void>((resolve) => { answer = resolve; });
+    let holds = phase === "warm-up";
+    const asked = vi.fn(() => (holds ? wait : null));
+    registerComposioAppsWarm(machineAdeHome, asked);
+    const received: string[] = [];
+    claudeSdk.received = received;
+    const harness = createHarness([], machineAdeHome);
+    const { service, logger } = harness;
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1",
+      provider: "claude",
+      model: "claude-sonnet-5",
+      modelId: "anthropic/claude-sonnet-5",
+    });
+    if (phase === "start") {
+      await service.runSessionTurn({ sessionId, text: "Warm." });
+      await resetReasoningEffort(service, sessionId);
+      holds = true;
+    }
+    service.queueAgentNote({ sessionId, note });
+    received.length = 0;
+    harness.events.length = 0;
+    logger.info.mockClear();
+    logger.debug.mockClear();
+    if (phase === "start") asked.mockClear();
+    // This send waits until Claude takes the message, so it hears the stopped turn's failure.
+    const turn = service.sendMessage({ sessionId, text: "Start again." }, { awaitBackendDispatch: true }).catch(() => undefined);
+    await vi.waitFor(() => {
+      expect(asked).toHaveBeenCalled();
+      if (phase === "warm-up") expect(logger.info).toHaveBeenCalledWith("agent_chat.claude_turn_waiting_for_warmup", expect.anything());
+    });
+    await service.steerUserMessage({ sessionId, text: "Waiting message." });
+    return { ...harness, sessionId, received, turn, answer };
+  };
+
+  it("starts no Claude for a chat that closed while its start waited", async () => {
+    const { service, reaper, logger, sessionId, turn, answer } = await startThatWaits("start");
+    await service.dispose({ sessionId });
+    vi.mocked(reaper.reapForSession).mockClear();
+    answer();
+    await turn;
+    // The start reads nothing between its wait and this log line, so it is past both by now.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(logger.info).not.toHaveBeenCalledWith("agent_chat.claude_query_start", expect.anything());
+    // The chat can have a newer Claude by now: this start must not end it.
+    expect(reaper.reapForSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { phase: "start", stops: ["stop_only"], runs: ["Waiting message."], ends: ["interrupted", "completed"] },
+    { phase: "start", stops: ["stop_and_background"], runs: [], ends: ["interrupted"], later: ["Waiting message."] },
+    { phase: "start", stops: ["stop_and_clear"], runs: [], ends: ["interrupted"] },
+    { phase: "start", stops: ["stop_only", "stop_and_clear"], runs: [], ends: ["interrupted"] },
+    { phase: "warm-up", stops: ["stop_only"], runs: ["Waiting message."], ends: ["interrupted", "completed"] },
+    // The first Stop ends the warm-up, so the waiting message's turn starts at once, and the second Stop ends that one.
+    { phase: "warm-up", stops: ["stop_only", "stop_and_clear"], runs: [], ends: ["interrupted", "interrupted"] },
+  ] as Array<{ phase: "start" | "warm-up"; stops: AgentChatStopMode[]; runs: string[]; ends: string[]; later?: string[] }>)("a stopped $phase sends nothing of its turn after $stops, then runs $runs", async ({ phase, stops, runs, ends, later = [] }) => {
+    const { service, events, logger, sessionId, received, turn, answer } = await startThatWaits(phase);
+    claudeSdk.holdOpen = later.length > 0;
+    let finish = () => {};
+    if (runs.length) claudeSdk.gate = { reached: () => {}, open: new Promise<void>((resolve) => { finish = resolve; }) };
+    for (const mode of stops) await service.interrupt({ sessionId, mode });
+    answer();
+    await turn;
+    // The failed send must not take the state of the turn that runs next.
+    if (runs.length) expect((await service.getSessionSummary(sessionId))?.status).toBe("active");
+    finish();
+    const seenEnds = () => events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []));
+    await vi.waitFor(() => {
+      expect(seenEnds()).toEqual(ends);
+      // Logged at the end of the stopped start; a Stop with the background leaves no Claude to read.
+      if (!later.length) expect(logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything());
+    });
+    // A message that comes later finds nothing left of the stopped turn or of a cleared queue.
+    await service.runSessionTurn({ sessionId, text: "Next message." });
+    await vi.waitFor(() => expect(seenEnds()).toEqual([...ends, "completed", ...later.map(() => "completed")]));
+
+    expect(textsIn(received)).toEqual([...runs, "Next message.", ...later]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+  });
+
+  it.each([
+    { mode: "stop_and_clear", then: [] },
+    { mode: "stop_only", then: ["Waiting message."] },
+  ] as const)("sends a message that comes at once after $mode during a start, not the stopped one, then $then", async ({ mode, then }) => {
+    const { service, events, sessionId, received, turn, answer } = await startThatWaits("start", "Read this first.");
+    claudeSdk.holdOpen = then.length > 0;
+    await service.interrupt({ sessionId, mode });
+    const next = service.runSessionTurn({ sessionId, text: "Next message." });
+    answer();
+    await Promise.all([turn, next]);
+    await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "done")).toHaveLength(2 + then.length));
+
+    expect(textsIn(received)).toEqual(["Next message.", ...then]);
+    // The stopped turn took the note and never sent it: the next message carries it, once.
+    expect(received.map((message) => message.includes("Read this first."))).toEqual([true, ...then.map(() => false)]);
+    expect(events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []))).toEqual(["interrupted", "completed", ...then.map(() => "completed")]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {

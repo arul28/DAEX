@@ -55,6 +55,8 @@ export type InboundDeeplinkTarget =
 export type InboundDeeplinkDispatchOptions = {
   suppressUnresolved?: boolean;
   forceLocal?: boolean;
+  /** Wall-clock ms when an inbound call link was opened, so late arrival skips dialing. */
+  callOpenedAtMs?: number;
 };
 
 export type InboundDeeplinkModalProps = {

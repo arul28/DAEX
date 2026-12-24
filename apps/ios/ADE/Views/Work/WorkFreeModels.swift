@@ -1320,7 +1320,7 @@ struct WorkTrackingOffRecoverySheet: View {
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
         let sync = SyncMenuSafePublisher.shared.service
-        if sync.connectionState == .connected {
+        if sync.presentedLink.showsLive {
           SettingsProviderAccountsPage(syncService: sync)
         } else {
           ScrollView {

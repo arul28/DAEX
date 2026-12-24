@@ -90,7 +90,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "passwords.secrets",
   ],
   money: [
-    // What cloud machines spent, what unattended agents may spend, the optional cap.
+    // What cloud machines spent, and who may start one without asking.
     "integrations.ade-cloud-spending",
     "integrations.ade-cloud-agent-limits",
     // The plan (the Stripe subscription) and the size new lanes start at (its hours rate).
@@ -186,7 +186,7 @@ export function listedSettingAgentAccessIds(): string[] {
 }
 
 /**
- * The parts of the project config (`.ade/ade.yaml`, `.ade/local.yaml`) an agent
+ * The parts of the project config (`local.yaml`) an agent
  * may change through `project_config.save`: the setup of the work. Any other
  * top-level key is the person's — PR chat transcripts (publishing), AI and
  * provider config, cleanup rules, link handling, issue trackers — and a new key
@@ -229,7 +229,7 @@ function stableJson(value: unknown): string {
 /**
  * The first owner-only key an agent's config save would change, or null when
  * every change is to the work setup. Compares the local layer
- * (`.ade/local.yaml`), the only one a save writes. A key that is absent on both
+ * (`local.yaml`), the only one a save writes. A key that is absent on both
  * sides is unchanged; a key the save would drop counts as a change.
  */
 export function ownerOnlyProjectConfigChange(

@@ -81,6 +81,8 @@ function patchRow(row: GroupedRow, patch: RowPatch): GroupedRow {
  *   first line's Details. One whose recovery differs (a sign-in, capacity or
  *   usage limit the first line doesn't offer) keeps its row, so its card shows. An error-tone notice of that turn that says the same
  *   thing (the storage guard's notice next to its refusal) is dropped too.
+ *   So is the warning that a turn stopped on its sign-in, once that turn's own
+ *   sign-in failure is drawn.
  * - The turn-end line of a failed turn whose failure is already drawn says no
  *   second "FAILED": it reads like any other turn end (`failureShown`).
  * - A turn a restart cut short shows a restart notice instead of an error. That
@@ -118,6 +120,7 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
   // Each turn's error messages, so a notice of that turn that repeats one can
   // drop out whichever came first.
   const errorMessagesByTurn = new Map<string, Set<string>>();
+  const signInFailedTurns = new Set<string>();
   for (const row of rows) {
     if (row.event.type !== "error") continue;
     const turnId = rowTurnId(row.event);
@@ -125,6 +128,7 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
     const messages = errorMessagesByTurn.get(turnId) ?? new Set<string>();
     messages.add(row.event.message.trim());
     errorMessagesByTurn.set(turnId, messages);
+    if (recoveryKind(row.event) === "auth") signInFailedTurns.add(turnId);
   }
 
   const dropped = new Set<GroupedRow>();
@@ -200,6 +204,11 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       open = { signature, turnId, prompt: lastPrompt, usageLimit, count, error: row, done: null, replay: null };
       continue;
     }
+    if (event.type === "system_notice" && event.noticeKind === "auth" && event.severity === "warning"
+      && signInFailedTurns.has(rowTurnId(event) ?? "")) {
+      dropped.add(row);
+      continue;
+    }
     if (isErrorNotice(event)) {
       // Said once already by its turn's failure line.
       const turnId = rowTurnId(event);
@@ -243,8 +252,13 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       open = null;
       continue;
     }
-    // Anything but bookkeeping ends the run a repeat can fold into.
-    if (open && !isRetryNoise(event) && event.type !== "done" && !isErrorNotice(event)) open = null;
+    // Anything but bookkeeping ends the run a repeat can fold into. Unless it
+    // is only a notice, it also answers the prompt before it: folded away
+    // later, that prompt would leave its answer alone.
+    if (!isRetryNoise(event) && event.type !== "done" && !isErrorNotice(event)) {
+      open = null;
+      if (row.event.type !== "system_notice") lastPrompt = null;
+    }
   }
 
   const folded: GroupedRow[] = [];

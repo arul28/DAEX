@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SyncHostStorageWait } from "../../../../desktop/src/shared/types/sync";
-import { setUnansweringRoots } from "../../../../desktop/src/main/services/state/unansweringRoots";
+import { setUnansweringRoots, type UnansweringCause } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import { isStallCapablePath } from "../runtime/syncFsCallTracker";
 
 /**
@@ -40,6 +40,18 @@ import { isStallCapablePath } from "../runtime/syncFsCallTracker";
 export const PROJECT_ROOT_PROBE_INTERVAL_MS = 5_000;
 /** A healthy folder answers in milliseconds; a waiting one never does. */
 export const PROJECT_ROOT_PROBE_TIMEOUT_MS = 3_000;
+/**
+ * The deadline fired this late or later: this process was busy, so the time
+ * that passed says nothing about the drive. The listing gets a short extra
+ * window in which the process can hear its answer. Small, because a process
+ * stuck for the whole 3 s fires its deadline only a little late.
+ */
+const PROBE_TIMER_LATE_MS = 50;
+const PROBE_EXTRA_WINDOW_MS = 1_000;
+/** At most this many windows: a busy process must not keep a hung drive unmarked. */
+const PROBE_EXTRA_WINDOWS = 3;
+/** When a slow probe also asks the computer's own disk, so the mark can say which of them is slow. */
+const PROBE_COMPARE_AFTER_MS = 2_000;
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -73,6 +85,8 @@ const roots = new Map<string, RootState>();
 const volumes = new Map<string, VolumeState>();
 const listeners = new Set<() => void>();
 let logger: Logger | null = null;
+/** What the last mark blamed (`UnansweringCause`). */
+let cause: UnansweringCause = "drive";
 let timer: ReturnType<typeof setInterval> | null = null;
 
 function normalizeRoot(root: string): string {
@@ -110,7 +124,7 @@ function notify(): void {
   setUnansweringRoots([
     ...[...roots.values()].filter((state) => state.wait?.reason === "not_answering").map((state) => state.root),
     ...[...volumes.entries()].filter(([, state]) => state.driveMarked).map(([volume]) => volume),
-  ]);
+  ], cause);
   for (const listener of [...listeners]) {
     try {
       listener();
@@ -218,15 +232,44 @@ function probe(volume: string): void {
   const target = volumeState.probePath;
   const startedAt = Date.now();
   let settled = false;
-  const timeout = setTimeout(() => {
-    if (settled) return;
-    const waitedMs = Date.now() - startedAt;
-    settleVolume(volume, (state) => startWait(state, "not_answering", "probe", { waitedMs }), true);
-  }, PROJECT_ROOT_PROBE_TIMEOUT_MS);
-  timeout.unref?.();
+  let ownDisk: "asked" | "answered" | null = null;
+  const askOwnDisk = (): void => {
+    if (ownDisk) return;
+    ownDisk = "asked";
+    const answered = () => { ownDisk = "answered"; };
+    const ownRoot = process.platform === "win32" ? `${process.env.SystemDrive ?? "C:"}\\` : "/";
+    fs.promises.readdir(ownRoot).then(answered, answered);
+  };
+  const compare = setTimeout(askOwnDisk, PROBE_COMPARE_AFTER_MS);
+  compare.unref?.();
+  let timeout: ReturnType<typeof setTimeout>;
+  // The same listing is waited on all the time, never a second one: a hung
+  // drive must not take another thread of the pool.
+  const armDeadline = (delayMs: number, extraWindowsLeft: number): void => {
+    const dueAt = Date.now() + delayMs;
+    timeout = setTimeout(() => {
+      const late = Date.now() - dueAt >= PROBE_TIMER_LATE_MS;
+      // Timers run before the answers that wait in the event loop: hear those
+      // first, or a listing that finished long ago marks its drive.
+      setImmediate(() => {
+        if (settled) return;
+        if (late && extraWindowsLeft > 0) {
+          askOwnDisk();
+          armDeadline(PROBE_EXTRA_WINDOW_MS, extraWindowsLeft - 1);
+          return;
+        }
+        cause = ownDisk === "answered" ? "drive" : "computer";
+        const waitedMs = Date.now() - startedAt;
+        settleVolume(volume, (state) => startWait(state, "not_answering", "probe", { waitedMs, cause }), true);
+      });
+    }, delayMs);
+    timeout.unref?.();
+  };
+  armDeadline(PROJECT_ROOT_PROBE_TIMEOUT_MS, PROBE_EXTRA_WINDOWS);
   const finish = (error: NodeJS.ErrnoException | null): void => {
     settled = true;
     clearTimeout(timeout);
+    clearTimeout(compare);
     volumeState.probeInFlight = false;
     if (volumeState.probePath !== target) {
       // A report named a file that hung while this probe ran: this answer is
@@ -334,6 +377,7 @@ export function reportProjectRootNotAnswering(
 ): void {
   const state = stateFor(root);
   if (typeof extra.path === "string" && extra.path) volumes.get(state.volume)!.probePath = extra.path;
+  cause = "drive";
   settleVolume(state.volume, (member) => startWait(member, "not_answering", source, extra), true);
   ensureTimer();
   probe(state.volume);

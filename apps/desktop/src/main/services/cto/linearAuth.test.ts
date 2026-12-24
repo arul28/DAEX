@@ -3,6 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { openLocalProjectHome } from "../projects/projectHome";
 import { createLinearClient } from "./linearClient";
 import { createLinearCredentialService } from "./linearCredentialService";
 import {
@@ -137,7 +138,7 @@ describe("linearCredentialService", () => {
     const adeDir = path.join(root, ".ade");
     fs.mkdirSync(adeDir, { recursive: true });
     fs.writeFileSync(
-      path.join(adeDir, "local.secret.yaml"),
+      path.join(openLocalProjectHome(root, null), "local.secret.yaml"),
       "linear:\n  token: lin_legacy_abc\n",
       "utf8"
     );
@@ -245,7 +246,7 @@ describe("linearCredentialService", () => {
       const stored = 'enc:{"token":"lin_newer","authMode":"oauth","refreshToken":"refresh-newer"}';
       fs.writeFileSync(tokenPath, stored);
       fs.writeFileSync(oauthClientPath, 'enc:{"clientId":"client-newer"}');
-      fs.writeFileSync(path.join(adeDir, "local.secret.yaml"), "linear:\n  token: lin_older\n");
+      fs.writeFileSync(path.join(openLocalProjectHome(root, null), "local.secret.yaml"), "linear:\n  token: lin_older\n");
       const credentialStore = new MemoryCredentialStore();
       safeStorageMock.getSelectedStorageBackend.mockReturnValue("basic_text");
 

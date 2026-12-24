@@ -108,12 +108,12 @@ function UpstreamPageOfAccount() {
     page = account || accountFailed
       ? (
         <UpstreamMessage
-          title={account ? `${BRAND.UPSTREAM_NAME} isn't open for your account yet` : "Couldn't read your account"}
+          title={account ? `${BRAND.UPSTREAM_NAME} isn't available` : "Couldn't read your account"}
           action={account
             ? <button type="button" className="kit-btn" onClick={goHome}>Go to Home</button>
             : <button type="button" className="kit-btn kit-btn-primary" onClick={retryCloudAccountRead}>Try again</button>}
         >
-          {account ? "A few people are trying it first." : `Check your connection and that you are signed in to ${BRAND.NAME}.`}
+          {account ? `Your ${BRAND.NAME} account can't use it right now.` : `Check your connection and that you are signed in to ${BRAND.NAME}.`}
         </UpstreamMessage>
       )
       : null;

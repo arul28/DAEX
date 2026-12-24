@@ -90,6 +90,7 @@ import {
 import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
@@ -123,7 +124,10 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { assertStorageAnswering, whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
+import { addProjectFolder } from "./services/projects/renamedFolder";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -226,7 +230,9 @@ import {
   isRemoteBrainCallerClientName,
   parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
-import type { AgentMachineBridge } from "./services/account/agentMachineBridge";
+import type { AgentMachineBridge, MachineCallRequest } from "./services/account/agentMachineBridge";
+import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
+import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
 import { mayDeleteRemoteWorkCopy, parentSessionLookup, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
@@ -251,7 +257,6 @@ import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
-import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import { snapshotNotUpdated, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
@@ -1204,7 +1209,7 @@ function readOptionalString(value: unknown): string | undefined {
 }
 
 /**
- * Icon writes go through `.ade/local.yaml`, which would recreate a project
+ * Icon writes go through `local.yaml`, which would recreate a project
  * folder that was moved, deleted or unplugged.
  */
 function assertProjectFolderPresent(rootPath: string): void {
@@ -1651,7 +1656,7 @@ function runProjectIconWorker(root: string, mode: RemoteProjectIconRecordMode, c
  * with it: measured, a dev brain answering a lane list every 3 s started 24
  * such processes a minute. An answer is reused while the same signature the
  * in-process resolver trusts still holds (the folders it scans, the project's
- * `.ade/local.yaml` icon setting, the icon file itself). Past its age limit
+ * `local.yaml` icon setting, the icon file itself). Past its age limit
  * an answer whose signature still holds is served while one worker re-checks
  * in the background, so a list never waits on a cold worker for an icon it
  * already has. The stats are async: a project on a dead network mount must
@@ -1696,7 +1701,7 @@ async function projectIconSignature(rootPath: string, sourcePath: string | null)
     rootPath,
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
-    path.join(resolveProjectAdeDir(rootPath), "local.yaml"),
+    projectSettingsFile(rootPath) ?? "",
     ...(sourcePath ? [sourcePath] : []),
   ];
   return (await Promise.all(watched.map(statStamp))).join("|");
@@ -2137,6 +2142,15 @@ function forwardedToolAction(method: string, params: Record<string, unknown>): {
   const { domain, action } = params.arguments;
   if (typeof domain !== "string" || typeof action !== "string" || !toolHoldKindForAction(domain, action)) return null;
   return { domain, action };
+}
+
+/** The device action an `ade/actions/call` sent to another machine runs. */
+function forwardedDeviceWork(method: string, params: Record<string, unknown>): { domain: string; action: string } | null {
+  if (method !== "ade/actions/call" || params.name !== "run_ade_action" || !isRecord(params.arguments)) return null;
+  const { domain, action } = params.arguments;
+  return typeof domain === "string" && typeof action === "string" && isDevicePickDomain(domain)
+    ? { domain, action }
+    : null;
 }
 
 /** The tool mark each kind of work on another machine lights (`sessionToolUseRecord.ts`). */
@@ -5598,9 +5612,17 @@ export function createMultiProjectRpcRequestHandler(
           arguments: { laneId: copyDelete.laneId, keepUnsynced: !copyDelete.force },
         };
       }
-      const located = callerChat
+      // Device work waits for the person's pick, kept with the chat: its project is opened to read it.
+      const work = callerChat ? forwardedDeviceWork(forwardMethod, forwardParams) : null;
+      let located = callerChat
         ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
+      if (work && callerChat && !located && options.crossScopeChats) {
+        const hint = await options.crossScopeChats.findChat?.(callerChat).catch(() => null) ?? null;
+        if (hint) {
+          located = await options.crossScopeChats.locateChat(callerChat, { boot: true, hint }).catch(() => null) ?? null;
+        }
+      }
       // Take over / hand back: a tool the person holds is refused to the
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
@@ -5611,6 +5633,28 @@ export function createMultiProjectRpcRequestHandler(
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
         }
       }
+      const loadDeviceWorkFor = async () => (await import("../../desktop/src/main/services/adeActions/registry")).deviceWorkFor;
+      // Where iPhone, Android and Mac app work runs is the person's pick: an
+      // agent's work on another computer waits for it (`services/devicePicks`).
+      // Fail closed when the chat's project/picks cannot be loaded.
+      const authorizeDeviceWork: MachineCallRequest["authorize"] | undefined = work && callerChat
+        ? async (target) => {
+          const kind = devicePickKindOfAction(work.domain, work.action, target.onMac);
+          if (!kind) return;
+          if (!located) {
+            throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
+          }
+          const deviceWorkFor = await loadDeviceWorkFor();
+          await deviceWorkFor(located.runtime).picks.authorize({
+            kind,
+            chatSessionId: callerChat,
+            laneId: null,
+            target: target.ownRunner ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX) : machinePlace(target.machineKey),
+            why: devicePickReasonOfAction(work.action),
+            approved: target.ownRunner,
+          });
+        }
+        : undefined;
       const parentSlot = childParentSlot(forwardMethod, forwardParams);
       // A child this chat starts there gets a token that machine must hand
       // back with every report; only that report is accepted here.
@@ -5696,6 +5740,7 @@ export function createMultiProjectRpcRequestHandler(
           // A start this call made: the caller hears how long it waits (`daex … --machine` prints it).
           onWakeProgress: (progress) => notifier?.("machines/wakeProgress", progress),
           onSend: startRemoteUse,
+          ...(authorizeDeviceWork ? { authorize: authorizeDeviceWork } : {}),
         });
         // Bookkeeping for the chat's views: the call already ran there, so a
         // failure here is logged and never turns it into a failed call.
@@ -5783,8 +5828,20 @@ export function createMultiProjectRpcRequestHandler(
           }
         }
         return answer;
-      } catch (error) {
+      } catch (caught) {
         settleRemoteUse(false);
+        let error: unknown = caught;
+        // The computer the person picked is gone or off: they are asked for another one.
+        const lost = isRecord(caught) && (caught.code === "machine_not_found" || caught.code === "machine_offline");
+        if (work && callerChat && located && lost) {
+          const kind = devicePickKindOfAction(work.domain, work.action, true);
+          if (kind) {
+            const deviceWorkFor = await loadDeviceWorkFor();
+            error = await deviceWorkFor(located.runtime).picks.askInstead({
+              kind, chatSessionId: callerChat, laneId: null, target: machinePlace(machine), named: machine, why: devicePickReasonOfAction(work.action),
+            }).catch((failed: unknown) => failed) ?? caught;
+          }
+        }
         const code = isRecord(error) && typeof error.code === "string" ? error.code : null;
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidRequest,
@@ -5986,6 +6043,12 @@ export function createMultiProjectRpcRequestHandler(
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
       }
+      // A lane's folder is found by its files, so a drive that does not answer
+      // would make a project look like none. The CLI's call waits, and an
+      // agent's command goes on when the drive answers.
+      if (params.requireRegistered === true && await whenStorageAnswers(rootPath, { timeoutMs: HELD_SEND_LIMIT_MS }) === "timeout") {
+        assertStorageAnswering(rootPath);
+      }
       // The CLI's lookup of the folder it runs in: a folder no person added is
       // refused, never registered (`daex projects add` is the explicit way).
       if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
@@ -5996,7 +6059,7 @@ export function createMultiProjectRpcRequestHandler(
         );
       }
       const requestedName = readRequestedProjectDisplayName(params);
-      const added = await withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
+      const added = await withRequestedDisplayName(await addProjectFolder(projectRegistry, rootPath, readProjectRegistrationIntent(params)), requestedName);
       // A caller that only needs the project id (the desktop opening a project)
       // asks for no icon: resolving one starts a worker process, and a cold one
       // held every project open for up to its 750 ms budget. Every other
@@ -6024,7 +6087,7 @@ export function createMultiProjectRpcRequestHandler(
       // the project list included); only a new folder is registered here.
       const record = known
         ?? projectRegistry.findByRootPath(folder)
-        ?? projectRegistry.add(folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+        ?? await addProjectFolder(projectRegistry, folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
       const answer = await addRegisteredProjectToAccount(record);
       if (!answer.ok) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, answer.message, { code: answer.code });
       return answer;

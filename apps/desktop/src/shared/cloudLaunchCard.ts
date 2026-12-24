@@ -126,11 +126,9 @@ export function setChatLaunchStage(
   Object.assign(stage, patch);
 }
 
-/** The row a failure shows on: the first step not done, else the brain's first step. */
-export function failingChatLaunchStage(snapshot: ChatLaunchSnapshot): ChatLaunchStageId {
-  return snapshot.stages.find((stage) => !isFinishedStage(stage))?.id
-    ?? snapshot.stages.find((stage) => !isChatLaunchCloudStageId(stage.id))?.id
-    ?? "agent";
+/** The row a failure shows on: the first step not done. Null when none is left: then the card shows the reason under its rows. */
+export function failingChatLaunchStage(snapshot: ChatLaunchSnapshot): ChatLaunchStageId | null {
+  return snapshot.stages.find((stage) => !isFinishedStage(stage))?.id ?? null;
 }
 
 /** Cancelled: rows not done are skipped, and messages queued for the chat go with it. */
@@ -170,6 +168,22 @@ export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: C
 /** The computer's project is there once its clone is done (or the launch went on past it). */
 export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {
   return server.state !== "joined" || server.stages.some((stage) => stage.id === "clone" && stage.status === "done");
+}
+
+const agentStatus = (server: CloudLaunchRecord) => server.stages.find((stage) => stage.id === "agent")?.status ?? "pending";
+
+/**
+ * The agent's step started: the server's Retry leaves such a launch as it is (`agentStartedIn` in launches.ts),
+ * so its computer has the Retry. `skipped` never ran: the launch was stopped on the computer.
+ */
+export function cloudLaunchAgentBegan(server: CloudLaunchRecord): boolean {
+  return !["pending", "skipped"].includes(agentStatus(server));
+}
+
+/** The lane is there and its setup failed on the computer: the chat can start without it, unless it was stopped there. */
+export function cloudLaunchSetupFailed(server: CloudLaunchRecord): boolean {
+  return server.state === "failed" && agentStatus(server) === "pending"
+    && server.stages.some((stage) => stage.id === "environment" && stage.status === "failed");
 }
 
 /** The launch waits in (or ended in) its provider sign-in step, which has no row of its own on the card. */

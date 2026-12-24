@@ -29,7 +29,7 @@ import type { RepositoryKeys } from "../../../../desktop/src/shared/repositoryAl
 /**
  * The shared project record (`shared/projectRecord.ts`) as the brain reads
  * and writes it: in the machine's account settings store when sync is on,
- * otherwise in each project's `.ade/project-record.json`.
+ * otherwise in `project-record.json` in each project's folder in DAEX's home.
  *
  * Every read is a lookup in memory, so `projects.list` can ask for every
  * project: the account store is read as one snapshot of the record's rows at
@@ -78,7 +78,7 @@ export function createMachineProjectRecords(args: {
   /**
    * A project whose folder must not be read here (refused as too slow to
    * open): its reads answer from the account store only, skipping the
-   * stand-in and pending files in its `.ade` folder.
+   * stand-in file.
    */
   folderRefused?: (project: ProjectRecordTarget) => boolean;
   /**

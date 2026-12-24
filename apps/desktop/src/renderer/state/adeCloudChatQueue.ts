@@ -34,7 +34,7 @@
 
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudChatQueuedMessage, type CloudWakeOutcome } from "../../../../account-directory/src/cloud/contract";
-import { newClientSendId, queuedMessageOpen } from "../../shared/adeCloud/chatQueue";
+import { CLOUD_QUEUE_MESSAGE_ID_PATTERN, newClientSendId, queuedMessageOpen } from "../../shared/adeCloud/chatQueue";
 import type { CloudChatSendAnswer } from "../../shared/adeCloudMachine";
 import type { CloudTierId } from "../../shared/cloudTiers";
 import type { AgentChatSendArgs } from "../../shared/types/chat";
@@ -211,6 +211,13 @@ export async function refreshAdeCloudChatQueue(machineKey: string, chatId: strin
   try {
     const messages = await read({ machineKey, chatId });
     if (!messages || !isAccountReadCurrent(stamp)) return;
+    // The chat came back on another computer, which has its saved copy now: read its new address, once per message.
+    const elsewhere = (rows: CloudChatQueuedMessage[]) => rows.filter((message) => message.machineKey.toLowerCase() !== machineKey.toLowerCase());
+    const seen = new Set(elsewhere((states.get(key) ?? current).messages).map((message) => message.messageId));
+    if (elsewhere(openRows(messages)).some((message) => !seen.has(message.messageId))) {
+      refreshCloudMachines();
+      void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+    }
     publish(key, { ...(states.get(key) ?? current), messages: openRows(messages), failed: failedRows(messages), readFailed: false });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;
@@ -372,7 +379,7 @@ export const sendThroughAdeCloudQueue: SavedChatQueueSend = async (location, arg
   if (!text.trim()) return "unsupported";
   // Longer than the queue takes: the direct send carries it.
   if (text.length > CLOUD_CHAT_MESSAGE_MAX_CHARS) return "unsupported";
-  const messageId = args.clientSendId && /^[A-Za-z0-9_-]{1,64}$/.test(args.clientSendId) ? args.clientSendId : newClientSendId();
+  const messageId = args.clientSendId && CLOUD_QUEUE_MESSAGE_ID_PATTERN.test(args.clientSendId) ? args.clientSendId : newClientSendId();
   // The settings the composer shows (`shownChatPicks`: picks since the last
   // send, and those earlier sends carried that the computer hasn't saved
   // yet): the computer applies them before the message, the agent's controls

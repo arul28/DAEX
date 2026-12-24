@@ -477,6 +477,15 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // ADE Cloud's plan and hours (feature "connections"): plan_checkout | plan_portal
   // (the Stripe page opened) | extra_on | extra_off (the switch). Never an amount.
   "cloud_plan",
+  // "Where should iPhone work run?" (feature "connections"), one action per kind
+  // of work: started (the card showed) | completed (a place picked) | denied (No) |
+  // dismissed (closed) | blocked (an agent aimed at another place than the pick).
+  // `device_pick_changed`: a person moved a pick from the small line. Never the
+  // place, a computer, a price, or why it was asked.
+  "device_pick_ios",
+  "device_pick_android",
+  "device_pick_mac",
+  "device_pick_changed",
   // Sign-ins for cloud machines (feature "connections"): which providers
   // people sign in once for every new cloud machine. Outcome is the
   // provider, prefixed (signin_claude | signin_codex | …), only once it is
@@ -490,7 +499,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // partial: its chats couldn't all be deleted | failed). `cloud_clear_caches`: a computer's caches cleared
   // (completed | failed | denied, an agent's ask declined). `cloud_disk_grow`: an
   // agent's grow of its computer's disk (completed: a grow was asked | denied: the
-  // person or the agent limits said no | rejected: at the storage limit | failed:
+  // person said no | rejected: at the storage limit | failed:
   // busy or couldn't run); none when it already fits. `cloud_default_size`:
   // the person picked another size for new lanes (size_<tier>). Never the
   // lane, project, computer, branch, prompt, size of a computer, or an error.

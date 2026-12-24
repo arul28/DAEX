@@ -43,7 +43,7 @@
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
-import { mockUpstreamChats } from "./browserMockUpstream";
+import { mockUpstreamChats, mockUpstreamCredits } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
 import {
   CLOUD_MACHINE_DEFAULT_NAME,
@@ -835,7 +835,15 @@ export function applyBrowserMockCloud(ade: any): void {
   }
   let state = account(fix, machines, now);
   // `&mockUpstream=`: the account DAEX Upstream is open for (`browserMockUpstream.ts`).
-  if (param("mockUpstream")) state = { ...state, upstream: { chats: mockUpstreamChats() } };
+  if (param("mockUpstream")) {
+    state = {
+      ...state,
+      upstream: {
+        chats: mockUpstreamChats(),
+        credits: mockUpstreamCredits(now, state.billing.periodEnd),
+      },
+    };
+  }
   onMockGithubConnected = () => {
     // The account's own read lifts the GitHub hold; Free Models it held unlock with it.
     const next = withCredits(account(fix, machines, Date.now()));
@@ -1076,7 +1084,13 @@ export function applyBrowserMockCloud(ade: any): void {
       statusListeners.add(cb);
       return () => statusListeners.delete(cb);
     },
-    getAgentLimits: base.getAgentLimits ?? (async () => ({ maxShape: "4x8", machinesPerDay: 3, unattendedHours: true, askBeforeVm: true })),
+    getAgentLimits: base.getAgentLimits ?? (async () => ({
+      alwaysAllow: [
+        { id: "project:linux:github.com/acme/web", scope: "project", os: "linux", target: "github.com/acme/web", label: "acme/web", createdAt: 1 },
+        { id: "scout:mac:bot_mock", scope: "scout", os: "mac", target: "bot_mock", label: "Release Scout", createdAt: 2 },
+        { id: "all:iphone", scope: "all", os: "iphone", target: null, label: null, createdAt: 3 },
+      ],
+    })),
     setAgentLimits: base.setAgentLimits ?? (async (limits: unknown) => limits),
     setSponsoredConsent: async (choice: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean) => {
       if (!state.sponsored) return null;

@@ -27,10 +27,79 @@ struct SettingsIntegrationsPage: View {
     initialAnchor: String? = nil
   ) {
     self.syncService = syncService
-    _composioStore = StateObject(wrappedValue: composioStore ?? ComposioAppsStore())
-    _mcpStore = StateObject(wrappedValue: mcpStore ?? McpRegistryStore())
+    _composioStore = StateObject(wrappedValue: composioStore ?? Self.accountStore("settings-connected-apps") { ComposioAppsStore() })
+    _mcpStore = StateObject(wrappedValue: mcpStore ?? Self.accountStore("settings-mcp-servers") { McpRegistryStore() })
     _localRequestedAnchor = State(initialValue: initialAnchor)
+    let scope = syncService.settingsScope
+    let known = Self.known(scope)
+    _loadedScope = State(initialValue: scope)
+    _github = State(initialValue: known.github)
+    _githubRepo = State(initialValue: known.githubRepo)
+    _githubAccountCredentials = State(initialValue: known.githubAccountCredentials)
+    _githubAuthSource = State(initialValue: known.githubAuthSource)
+    _repoDiagnostics = State(initialValue: known.repoDiagnostics)
+    _jira = State(initialValue: known.jira)
+    _linearChecked = State(initialValue: known.linearChecked || syncService.linearConnected)
   }
+
+  /// The account's connected apps and MCP servers, kept while the app runs:
+  /// the page opens on the rows it had and reads them again under them. A
+  /// sign-out drops them with the rest of `ScreenMemory`.
+  private static func accountStore<Store: AnyObject>(_ name: String, _ make: () -> Store) -> Store {
+    guard let userId = AccountService.shared.identity?.userId else { return make() }
+    let scope = "account:\(userId)"
+    if let kept = ScreenMemory.shared.value(name, scope: scope, as: Store.self) { return kept }
+    let store = make()
+    ScreenMemory.shared.store(store, name, scope: scope)
+    return store
+  }
+
+  /// What the computer's cards last said, per computer and project.
+  private struct Known {
+    var github: IntegrationSummary = .checking
+    var githubRepo: String?
+    var githubAccountCredentials: SettingsGitHubAccountCredentials?
+    var githubAuthSource: String?
+    var repoDiagnostics: GitHubDirectRepositoriesDiagnosis?
+    var jira: IntegrationSummary = .checking
+    var linearChecked = false
+  }
+
+  private static func known(_ scope: String) -> Known {
+    ScreenMemory.shared.value("settings-integrations", scope: scope) ?? Known()
+  }
+
+  /// Another computer or project came in front: its own cards, not the last one's.
+  private func showKnown(_ scope: String) {
+    let known = Self.known(scope)
+    loadedScope = scope
+    github = known.github
+    githubRepo = known.githubRepo
+    githubAccountCredentials = known.githubAccountCredentials
+    githubAuthSource = known.githubAuthSource
+    jira = known.jira
+    linearChecked = known.linearChecked || syncService.linearConnected
+  }
+
+  private func remember() {
+    guard loadedScope == syncService.settingsScope else { return }
+    ScreenMemory.shared.store(
+      Known(
+        github: github,
+        githubRepo: githubRepo,
+        githubAccountCredentials: githubAccountCredentials,
+        githubAuthSource: githubAuthSource,
+        repoDiagnostics: repoDiagnostics,
+        jira: jira,
+        linearChecked: linearChecked
+      ),
+      "settings-integrations",
+      scope: loadedScope
+    )
+  }
+
+  /// The `settingsScope` the computer's cards belong to.
+  @State private var loadedScope: String
 
   @State private var github: IntegrationSummary = .checking
   @State private var githubRepo: String?
@@ -57,7 +126,13 @@ struct SettingsIntegrationsPage: View {
   /// that own `@StateObject LinearOAuthRunner` and `ASWebAuthenticationSession`.
   @State private var keepMachineSectionsMounted = false
 
-  private var connected: Bool { syncService.connectionState == .connected }
+  /// For drawing: a link that only dials again after a return to the app keeps
+  /// the page, and the sign-ins running in it, as they were.
+  private var connected: Bool { syncService.presentedLink.showsLive }
+  /// The cards are read when the computer answers, and again for another one.
+  private var readKey: String? {
+    syncService.connectionState == .connected ? syncService.settingsScope : nil
+  }
   private var machine: String { syncService.machineDisplayName }
   private var hasProject: Bool { syncService.activeProjectId != nil }
 
@@ -153,11 +228,12 @@ struct SettingsIntegrationsPage: View {
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
     .task { await mcpStore.load() }
-    .task(id: connected) { if connected { await loadGitHub() } }
+    .onChange(of: syncService.settingsScope) { _, scope in showKnown(scope) }
+    .task(id: readKey) { if readKey != nil { await loadGitHub() } }
     .task { await accountGitHub.refreshStatus() }
     .task(id: repoDiagnosticsTaskKey) { await loadRepoDiagnostics(force: false) }
-    .task(id: connected) { if connected { await loadLinear() } }
-    .task(id: connected) { if connected { await loadJira() } }
+    .task(id: readKey) { if readKey != nil { await loadLinear() } }
+    .task(id: readKey) { if readKey != nil { await loadJira() } }
   }
 
   // MARK: - Connected apps (account-wide, works with no computer awake)
@@ -742,16 +818,25 @@ struct SettingsIntegrationsPage: View {
 
   private func loadGitHub() async {
     guard hasProject, syncService.supportsRemoteAction("github.getStatus") else { return }
+    let scope = syncService.settingsScope
     do {
       let status = try await syncService.fetchGitHubSettingsStatus()
-      github = IntegrationSummary(github: status)
-      githubRepo = status.repo.map { "\($0.owner)/\($0.name)" }
-      githubAccountCredentials = status.accountCredentials
-      githubAuthSource = status.writeAuthSource ?? status.authSource
+      guard syncService.settingsScope == scope else { return }
+      show(status)
     } catch {
       settingsIntegrationsLog.warning("GitHub status read failed: \(error.localizedDescription, privacy: .public)")
-      github = .couldNotCheck
+      guard syncService.settingsScope == scope else { return }
+      // The last answer stays; only a card that never had one says so.
+      if github == .checking { github = .couldNotCheck }
     }
+  }
+
+  private func show(_ status: SettingsGitHubStatus) {
+    github = IntegrationSummary(github: status)
+    githubRepo = status.repo.map { "\($0.owner)/\($0.name)" }
+    githubAccountCredentials = status.accountCredentials
+    githubAuthSource = status.writeAuthSource ?? status.authSource
+    remember()
   }
 
   private func toggleAccountGitHubCredential(kind: String, enabled: Bool) async {
@@ -759,11 +844,7 @@ struct SettingsIntegrationsPage: View {
     githubSharingError = nil
     defer { githubSharingBusy = false }
     do {
-      let status = try await syncService.setGitHubAccountCredentialOnComputer(kind: kind, enabled: enabled)
-      github = IntegrationSummary(github: status)
-      githubRepo = status.repo.map { "\($0.owner)/\($0.name)" }
-      githubAccountCredentials = status.accountCredentials
-      githubAuthSource = status.writeAuthSource ?? status.authSource
+      show(try await syncService.setGitHubAccountCredentialOnComputer(kind: kind, enabled: enabled))
     } catch {
       settingsIntegrationsLog.warning("GitHub sharing toggle failed: \(error.localizedDescription, privacy: .public)")
       githubSharingError = "Couldn't update that on \(machine). Update \(Brand.name) there or try again."
@@ -811,6 +892,7 @@ struct SettingsIntegrationsPage: View {
     case .success(let diagnosis):
       repoDiagnostics = diagnosis
       repoDiagnosticsError = nil
+      remember()
     case .failure(let error):
       repoDiagnostics = nil
       repoDiagnosticsError = error
@@ -821,15 +903,21 @@ struct SettingsIntegrationsPage: View {
     guard hasProject, syncService.supportsRemoteAction("cto.getLinearConnectionStatus") else { return }
     await syncService.refreshLinearConnection()
     linearChecked = true
+    remember()
   }
 
   private func loadJira() async {
     guard hasProject, syncService.supportsRemoteAction("jira.getConnectionStatus") else { return }
+    let scope = syncService.settingsScope
     do {
-      jira = IntegrationSummary(jira: try await syncService.fetchJiraSettingsStatus())
+      let status = try await syncService.fetchJiraSettingsStatus()
+      guard syncService.settingsScope == scope else { return }
+      jira = IntegrationSummary(jira: status)
+      remember()
     } catch {
       settingsIntegrationsLog.warning("Jira status read failed: \(error.localizedDescription, privacy: .public)")
-      jira = .couldNotCheck
+      guard syncService.settingsScope == scope else { return }
+      if jira == .checking { jira = .couldNotCheck }
     }
   }
 }
@@ -1842,8 +1930,48 @@ struct SettingsAppStoreConnectCard: View {
   @State private var appsAsked: Set<String> = []
   @Environment(\.openURL) private var openURL
 
+  init(
+    syncService: SyncService,
+    previewStatus: SettingsAppStoreConnectStatus? = nil,
+    previewApps: [(SettingsAppStoreConnectApps.App, SettingsAppStoreConnectAppStatus)] = []
+  ) {
+    self.syncService = syncService
+    self.previewStatus = previewStatus
+    self.previewApps = previewApps
+    scope = syncService.settingsScope
+    guard previewStatus == nil,
+          let known: Known = ScreenMemory.shared.value("settings-app-store-connect", scope: scope)
+    else { return }
+    _appStoreStatus = State(initialValue: known.status)
+    _appStore = State(initialValue: IntegrationSummary(appStore: known.status))
+    _apps = State(initialValue: known.apps)
+    _appStatuses = State(initialValue: known.appStatuses)
+    _appsAsked = State(initialValue: Set(known.appStatuses.keys))
+  }
+
+  /// What the card last showed, per computer and project. Never the key form.
+  private struct Known {
+    var status: SettingsAppStoreConnectStatus
+    var apps: AppsLoad
+    var appStatuses: [String: SettingsAppStoreConnectAppStatus]
+  }
+
+  /// The computer and project this card is about.
+  private let scope: String
+
+  private func remember() {
+    guard previewStatus == nil, let status = appStoreStatus, syncService.settingsScope == scope else { return }
+    ScreenMemory.shared.store(
+      Known(status: status, apps: apps, appStatuses: appStatuses),
+      "settings-app-store-connect",
+      scope: scope
+    )
+  }
+
   private var machine: String { syncService.machineDisplayName }
-  private var connected: Bool { previewStatus != nil || syncService.connectionState == .connected }
+  /// For drawing; the reads wait for the real link.
+  private var connected: Bool { previewStatus != nil || syncService.presentedLink.showsLive }
+  private var canRead: Bool { previewStatus != nil || syncService.connectionState == .connected }
   private var supported: Bool { previewStatus != nil || syncService.supportsRemoteAction("appStoreConnect.getStatus") }
   private var disconnectTitle: String { (appStoreStatus?.teams?.count ?? 0) > 1 ? "Disconnect all teams" : "Disconnect" }
 
@@ -1985,8 +2113,11 @@ struct SettingsAppStoreConnectCard: View {
     } message: {
       Text("Every computer and cloud build will lose access.")
     }
-    .task(id: connected) {
-      guard connected else { resetAppStoreForm(); return }
+    .onChange(of: connected) { _, connected in
+      if !connected { resetAppStoreForm() }
+    }
+    .task(id: canRead) {
+      guard canRead else { return }
       if let previewStatus {
         applyAppStore(previewStatus)
         apps = .loaded(previewApps.map(\.0), team: (id: nil, name: previewStatus.teamName))
@@ -2160,6 +2291,7 @@ struct SettingsAppStoreConnectCard: View {
         askNext()
       }
     }
+    remember()
   }
 
   /// The brain writes `toISOString()`, which always has milliseconds.
@@ -2300,6 +2432,7 @@ struct SettingsAppStoreConnectCard: View {
   private func applyAppStore(_ status: SettingsAppStoreConnectStatus) {
     appStoreStatus = status
     appStore = IntegrationSummary(appStore: status)
+    remember()
   }
 
   private func loadAppStore() async {
@@ -2310,9 +2443,9 @@ struct SettingsAppStoreConnectCard: View {
       applyAppStore(status)
     } catch {
       guard !Task.isCancelled else { return }
-      appStoreStatus = nil
       settingsIntegrationsLog.warning("App Store Connect status read failed: \(error.localizedDescription, privacy: .public)")
-      appStore = .couldNotCheck
+      // The last answer stays; only a card that never had one says so.
+      if appStoreStatus == nil { appStore = .couldNotCheck }
     }
   }
 

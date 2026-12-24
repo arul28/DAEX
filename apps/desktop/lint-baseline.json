@@ -481,6 +481,9 @@
     "apps/desktop/src/main/services/projects/projectBrowserService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/projects/projectHome.ts": {
+      "ade-ui/no-cross-app-relative-import": 3
+    },
     "apps/desktop/src/main/services/projects/projectMoveController.ts": {
       "ade-ui/no-cross-app-relative-import": 4
     },
@@ -896,9 +899,6 @@
       "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/settings/useChatConfigToggle.ts": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/terminals/CliAgentPane.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/terminals/SessionSnoozeControl.tsx": {

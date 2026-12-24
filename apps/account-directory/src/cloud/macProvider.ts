@@ -91,7 +91,7 @@ import {
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput, type CloudProvider } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
-import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
+import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 import { channelOfComputer, followAccountTrack } from "./updates";
 import { sha256Hex } from "../sinkUtils";
 
@@ -415,12 +415,15 @@ function macReadyStatements(env: CloudEnv, row: ComputerRow, session: MacSession
 /**
  * The whole Mac minutes the account's credits buy now: the plan's and the
  * earned ones left, at 500 a minute; with extra credits on, a full run.
+ * For an Upstream computer, its separate monthly Upstream credits count too.
  */
-export async function macCreditMinutesLeft(env: CloudEnv, userId: string, now: number): Promise<number> {
-  const { account, liveUsedMilli } = await accountWithUnsettledPhones(env, userId, now);
+export async function macCreditMinutesLeft(env: CloudEnv, userId: string, now: number, upstream = false): Promise<number> {
+  const { account, liveUsedMilli, upstreamCredits } = await accountWithUnsettledPhones(env, userId, now);
   if (!account || liveUsedMilli == null) return 0;
   if (extraActiveForLimits(account)) return MAC_RUN_MINUTES;
-  const left = Math.max(0, includedMilliOf(account) - liveUsedMilli) + earnedLeftForLimits(account, liveUsedMilli);
+  const left = Math.max(0, includedMilliOf(account) - liveUsedMilli)
+    + earnedLeftForLimits(account, liveUsedMilli)
+    + (upstream ? (upstreamCredits?.leftMilli ?? 0) : 0);
   return Math.floor(left / MAC_MILLI_PER_MINUTE);
 }
 
@@ -466,7 +469,7 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
   if ((claimed.meta?.changes ?? 0) !== 1) return retry ? "stopped" : macStatusOf((row.mac_state as CloudMacStateName | null) ?? "stopped");
   row.mac_start_token = token;
   const [creditMinutes, template] = await Promise.all([
-    macCreditMinutesLeft(env, row.user_id, now),
+    macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)),
     templateDriveFor(env, row),
   ]);
   const minutes = Math.min(MAC_RUN_MINUTES, creditMinutes);
@@ -979,6 +982,7 @@ export async function createMac(env: CloudEnv, input: CloudCreateInput): Promise
     returning *
   `).bind(macLabelOf(env, instanceId), Date.now(), JSON.stringify(metadata), JSON.stringify(keptEnv), pending.instance_id).first<ComputerRow>();
   if (!row) throw new CloudProviderError("DAEX Cloud couldn't make that Mac.", "bad_request", 409);
+  await withBotLink(env, row);
   // The start writes on the pending row, keyed at NoMac by the Mac's own id: a retry reaches the same session.
   const status = await startMac(env, row, Date.now(), instanceId);
   return { ...macInstanceOf({ ...row, instance_id: instanceId, status }), status, metadata };
@@ -1015,7 +1019,7 @@ export function macInstancesOf(rows: readonly ComputerRow[]): CloudInstance[] {
 export async function macRowOf(env: CloudEnv, id: string): Promise<ComputerRow | null> {
   if (!looksLikeMacId(id)) return null;
   const row = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(id).first<ComputerRow>();
-  return isMacRow(row) ? row : null;
+  return isMacRow(row) ? await withBotLink(env, row) : null;
 }
 
 /**
@@ -1075,7 +1079,10 @@ export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reas
  */
 export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
   if (!env.NOMAC_API_KEY?.trim()) return;
-  const rows = (await env.DB.prepare("select * from cloud_computers where provider = 'nomac' and deleted_at is null and instance_id not like 'pending:%' and (mac_session_id is not null or mac_state = 'queued')").all<ComputerRow>()).results ?? [];
+  const rows = await withBotLinks(
+    env,
+    (await env.DB.prepare("select * from cloud_computers where provider = 'nomac' and deleted_at is null and instance_id not like 'pending:%' and (mac_session_id is not null or mac_state = 'queued')").all<ComputerRow>()).results ?? [],
+  );
   const settings = await readCloudSettings(env);
   const mode = await macMode(env, settings);
   // Off with nothing live: no NoMac call at all.
@@ -1141,7 +1148,7 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
  */
 async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, deadline: number, now: number): Promise<void> {
   const remaining = Math.ceil((deadline - now) / 60_000);
-  const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now) - remaining);
+  const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)) - remaining);
   if (!Number.isSafeInteger(minutes) || minutes < 1) return;
   const claimed = await env.DB.prepare(`update cloud_mac_sessions set extend_deadline_at = ?
     where session_id = ? and ended_at is null and upkeep = 0
@@ -1344,7 +1351,10 @@ export async function watchMacReady(env: CloudEnv, instanceId: string): Promise<
 
 /** The account's Macs, stopped (a tester taken off the list). Their drives stay. */
 export async function stopAccountMacs(env: CloudEnv, userId: string, now: number): Promise<void> {
-  const rows = (await env.DB.prepare("select * from cloud_computers where user_id = ? and provider = 'nomac' and deleted_at is null and (mac_session_id is not null or mac_state = 'queued')").bind(userId).all<ComputerRow>()).results ?? [];
+  const rows = await withBotLinks(
+    env,
+    (await env.DB.prepare("select * from cloud_computers where user_id = ? and provider = 'nomac' and deleted_at is null and (mac_session_id is not null or mac_state = 'queued')").bind(userId).all<ComputerRow>()).results ?? [],
+  );
   for (const row of rows) {
     await stopMac(env, row, now, "mac_access_removed").catch((error: unknown) => {
       reportCloudFailure("cloud.mac_access_stop_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" }, "cloud-mac");

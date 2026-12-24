@@ -94,6 +94,14 @@ function displayName(...names: Array<string | null | undefined>): string {
 
 /** Between two pairing tries with a cloud computer that is coming up. */
 const WOKEN_PAIR_RETRY_MS = 4_000;
+/** Short bounded retries when a newly joined computer's relay route is still registering. */
+const TRANSIENT_PAIR_RETRY_DELAYS_MS = [1_500, 3_000] as const;
+
+function isTransientStartupPairError(error: unknown): boolean {
+  const message = getErrorMessage(error);
+  return /sync endpoint closed before the relay was ready/i.test(message)
+    || /no directory-verified (?:wss relay |sync )?route/i.test(message);
+}
 
 function failure(
   machineKey: string,
@@ -162,11 +170,13 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
         return failure(key, "unreachable", `${BRAND.NAME} couldn't wake ${name}: ${reasonText(error)}.`);
       }
     }
-    // A computer that is still starting answers within minutes.
+    // A computer that is still starting answers within minutes; a brand-new
+    // computer whose directory/relay route just appeared gets two short retries
+    // even in the background, while an asleep or gone computer fails at once.
     const deadline = now() + (woken ? WOKEN_MACHINE_CONNECT_WAIT_MS : 0);
     let lastError: unknown = null;
-    do {
-      if (lastError) await sleep(WOKEN_PAIR_RETRY_MS);
+    let transientRetries = 0;
+    for (;;) {
       try {
         const paired = await deps.pairMachine(key);
         deps.logger?.info?.("machines.connect_paired", { targetId: paired.targetId, woken });
@@ -174,7 +184,18 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
       } catch (error) {
         lastError = error;
       }
-    } while (now() < deadline);
+      if (woken) {
+        if (now() >= deadline) break;
+        await sleep(WOKEN_PAIR_RETRY_MS);
+        continue;
+      }
+      const retryDelayMs = isTransientStartupPairError(lastError)
+        ? TRANSIENT_PAIR_RETRY_DELAYS_MS[transientRetries]
+        : undefined;
+      if (retryDelayMs == null) break;
+      transientRetries += 1;
+      await sleep(retryDelayMs);
+    }
     deps.logger?.warn?.("machines.connect_pair_failed", { error: getErrorMessage(lastError), woken });
     return failure(key, "unreachable", woken ? `${name} hasn't answered yet. ${WOKEN_MACHINE_STILL_STARTING}` : unreachableText(name, lastError));
   };

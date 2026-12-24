@@ -94,7 +94,7 @@ struct AccountSignInPromptCard: View {
 // MARK: - Identity card (signed in)
 
 struct AccountIdentityCard: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   var onSignOut: (() -> Void)?
 
@@ -144,7 +144,7 @@ struct AccountIdentityCard: View {
 }
 
 struct AccountAvatar: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
 
   private var initials: String {
@@ -159,16 +159,8 @@ struct AccountAvatar: View {
         .fill(identity.accent.opacity(0.18))
       if streamerMode {
         Image(systemName: "person.fill").foregroundStyle(identity.accent)
-      } else if let url = identity.imageURL {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().aspectRatio(contentMode: .fill)
-          } else {
-            initialsView
-          }
-        }
       } else {
-        initialsView
+        ADEAvatarImage(url: identity.imageURL) { initialsView }
       }
     }
     .frame(width: 44, height: 44)

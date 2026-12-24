@@ -3431,6 +3431,8 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       expect(presses).toBe(0);
       reachable = true;
       link.frame.x += 100;
+      for (let look = 0; look < 20; look += 1) await service.observe({ tabId, ephemeral: true }); // More than disk or memory keeps.
+      expect(fs.existsSync(snapshot.filePath!)).toBe(true);
       await click();
       expect(presses).toBe(1);
     } finally {

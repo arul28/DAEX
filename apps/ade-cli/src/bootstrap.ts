@@ -2,6 +2,7 @@
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
 import type { PasswordService } from "./services/passwords/passwordService";
@@ -10,6 +11,7 @@ import { registerProviderLoginRuntime } from "../../desktop/src/main/services/pr
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import {
   assertLocalProjectDataAvailable,
+  openLocalProjectHome,
   listMachineProjectsForReaders,
   recordLocalProjectDatabaseIdentity,
 } from "./services/projects/projectRegistry";
@@ -78,6 +80,7 @@ import {
   createLaneHotSparePool,
   hotSpareConfigFromProjectConfig,
 } from "../../desktop/src/main/services/lanes/hotSparePool";
+import { sweepLaneTrashLeftBefore } from "../../desktop/src/main/services/lanes/laneFolderRemoval";
 import { brainStartIsInRestartLoop } from "./sentry/brainRestartLoop";
 import {
   createSessionService,
@@ -115,10 +118,10 @@ import { resolveChatCreateModel } from "../../desktop/src/main/services/chat/cha
 import { fetchLaneStartBranch } from "../../desktop/src/main/services/chat/chatLaunchStartFetch";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { createLaneTemplateService } from "../../desktop/src/main/services/lanes/laneTemplateService";
-import { createCachedProjectOriginReader, createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
+import { createCachedProjectOriginReader } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
+import { createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/projectNewLaneSettings";
 import { createAutomationRuleAccountStore } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { createAutomationCloudRegistrar, type AutomationCloudRegistrar } from "../../desktop/src/main/services/automations/automationCloudRegistrar";
-import { CLOUD_AGENT_LIMITS_VAULT_KEY } from "../../desktop/src/main/services/adeCloud/cloudSleep";
 import { resolveWebhookRelayBaseUrl } from "../../desktop/src/main/services/automations/customWebhookService";
 import { ACCOUNT_RELAY_TOKEN_HEADER } from "../../desktop/src/main/services/github/githubRelayConfig";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
@@ -210,10 +213,7 @@ import {
   isKnownApiKeyProvider,
   saveOfferedApiKey,
 } from "../../desktop/src/main/services/ai/apiKeyStore";
-import {
-  moveLocalYamlApiKeys,
-  moveLocalYamlApiKeysForProject,
-} from "../../desktop/src/main/services/config/localYamlApiKeys";
+import { moveLocalYamlApiKeys } from "../../desktop/src/main/services/config/localYamlApiKeys";
 import type { createSyncService } from "./services/sync/syncService";
 import type { SharedSyncListener } from "./services/sync/sharedSyncListener";
 import { createSyncStatusEventPublisher } from "./services/sync/syncStatusEventPublisher";
@@ -436,7 +436,7 @@ import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScr
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
 import { createPushRelayClient } from "./services/push/pushRelayClient";
-import { createAccountRuntimeLifecycle } from "./services/account/accountRuntimeLifecycle";
+import { createAccountRuntimeLifecycle, createHeadlessAccountVaultBridge } from "./services/account/accountRuntimeLifecycle";
 import type { AccountSettingsStore } from "./services/account/accountSettingsStore";
 import { createAppleStreamRelayForService } from "../../desktop/src/main/services/ios/appleStreamRelayForService";
 import { setActiveAppleStreamRouter } from "./services/sync/appleStreamListenerRoute";
@@ -475,6 +475,7 @@ import {
 import {
   appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
+  deviceWorkFor,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
   stopCloudExpoForLane,
@@ -574,8 +575,8 @@ function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (provider: stri
   let providerReady: import("./services/account/cloudLaunchSignInWait").ProviderReady | null = null;
   return async (provider, modelId) => {
     if (!providerReady) {
-      const { createProviderReady } = await import("./services/account/cloudLaunchSignInWait");
-      providerReady = createProviderReady(async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options));
+      const { createBrainProviderReady } = await import("./services/account/cloudLaunchSignInWait");
+      providerReady = createBrainProviderReady(process.env);
     }
     if ((await providerReady(provider, { model: modelId ?? null })) !== "missing") return;
     const pull = (async () => {
@@ -642,6 +643,8 @@ export type AdeRuntimePaths = {
 
 /** How long a project's open waits to learn a repository's other addresses before it makes the project's CTO. */
 const CTO_ADDRESS_WAIT_MS = 2 * 60_000;
+/** Well after a project's start, which it must not slow down. */
+const LANE_TRASH_SWEEP_DELAY_MS = 90_000;
 
 export type AdeRuntimeSyncOptions = {
   enabled?: boolean;
@@ -1184,8 +1187,12 @@ export async function createAdeRuntime(args: {
   /** Disable project-oriented push/deep-link events for machine-scoped runtimes. */
   publishPushEvents?: boolean;
   syncRuntime?: AdeRuntimeSyncOptions;
+  /** Personal chats and scouts: `projectRoot` is DAEX's own folder in its home, and its settings stay in it. */
+  ownFolderInMachineHome?: true;
   /** The account settings of a runtime that does not sync (personal chats, scouts): it follows this computer's turned-off providers and the account-wide switches. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** The account vault of a runtime that does not sync (scouts): borrowed read/write access without owning sync, migrations or dispose. */
+  computerVault?: () => AccountVaultStore | null;
   /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
@@ -1328,6 +1335,11 @@ export async function createAdeRuntime(args: {
   ]);
   enterBootPhase("db_open");
   const paths = ensureAdePaths(projectRoot);
+  // Read before the database opens: an older DAEX's settings come over only
+  // when the database already names this folder.
+  const settingsDir = resolvedArgs.ownFolderInMachineHome
+    ? paths.adeDir
+    : openLocalProjectHome(projectRoot, migrationLogger);
   const runtimeSocketPath = typeof resolvedArgs.runtimeSocketPath === "string"
     ? resolvedArgs.runtimeSocketPath.trim() || paths.socketPath
     : paths.socketPath;
@@ -1727,6 +1739,15 @@ export async function createAdeRuntime(args: {
     // the 3 s teardown step cap), then stops it and waits for git to exit. The
     // lane works without its upstream then, as when a push fails.
     teardown.push(() => laneService.settleUpstreamPushes());
+    // Only Windows renames a lane's folder aside outside the worktrees folder.
+    const laneFoldersElsewhere = process.platform === "win32"
+      ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
+      : [];
+    teardown.push(sweepLaneTrashLeftBefore(
+      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      LANE_TRASH_SWEEP_DELAY_MS,
+      logger,
+    ));
     await laneService.ensurePrimaryLane();
 
     // Late-bound because the publisher is constructed after the session/PTY
@@ -1859,7 +1880,7 @@ export async function createAdeRuntime(args: {
 
     const projectConfigService = createProjectConfigService({
       projectRoot,
-      adeDir: paths.adeDir,
+      settingsDir,
       projectId,
       db,
       logger,
@@ -1959,6 +1980,15 @@ export async function createAdeRuntime(args: {
     } = accountRuntimeLifecycle;
     const passwordService = accountPasswordService ?? (embeddedRuntime ? null : resolvedArgs.computerPasswords?.() ?? null);
     const computerSettings = accountSettingsStore || embeddedRuntime ? null : resolvedArgs.computerSettings?.() ?? null;
+    const computerVault = accountVaultStore || embeddedRuntime ? null : resolvedArgs.computerVault?.() ?? null;
+    const effectiveSettingsStore = accountSettingsStore ?? computerSettings;
+    const effectiveVaultStore = accountVaultStore ?? computerVault;
+    const borrowedVaultBridge = !accountVaultStore && computerVault
+      ? createHeadlessAccountVaultBridge(() => computerVault)
+      : null;
+    const getEffectiveAccountVault = borrowedVaultBridge
+      ? () => borrowedVaultBridge
+      : accountRuntimeLifecycle.getAccountVault;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
         backend: () => computerSettings,
@@ -1966,7 +1996,7 @@ export async function createAdeRuntime(args: {
         readOriginUrl: () => null,
         computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
         noProject: true,
-        statePath: path.join(paths.adeDir, "account-settings-move.state.json"),
+        statePath: path.join(settingsDir, "account-settings-move.state.json"),
       });
     }
     if (accountSettingsStore) {
@@ -1981,53 +2011,40 @@ export async function createAdeRuntime(args: {
     }
     // The registry's secret values for the tracked agent CLIs this brain
     // starts (`trackedCliUserMcp.ts`): one account vault per brain process.
-    if (accountVaultStore) {
-      setTrackedCliRegistrySecretReader((vaultKey) => accountVaultStore.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null);
+    if (effectiveVaultStore) {
+      setTrackedCliRegistrySecretReader((vaultKey) => effectiveVaultStore.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null);
     }
     const keepAwakeService = resolvedArgs.keepAwakeService ?? null;
-    initApiKeyStore(projectRoot, {
-      credentialStore: new EncryptedFileCredentialStore(),
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
-      getAccountUserId: () => accountAuthService.getStatus().userId,
-      logger,
-      analytics: productAnalyticsService,
-    });
-    // Provider keys in plain text in `.ade/local.yaml` move to this store
+    // Global per process: a scouts scope without a vault must not clear a project's vault reader.
+    if (!isBotsScope || effectiveVaultStore) {
+      initApiKeyStore(projectRoot, {
+        credentialStore: new EncryptedFileCredentialStore(),
+        getAccountVault: getEffectiveAccountVault,
+        getAccountUserId: () => accountAuthService.getStatus().userId,
+        logger,
+        analytics: productAnalyticsService,
+      });
+    }
+    // Provider keys in plain text in an older `local.yaml` move to this store
     // (localYamlApiKeys.ts). Only the runtime does it: its store is the one
     // chats read and Settings writes, while the desktop's own store (Electron
-    // safeStorage) is one this runtime cannot read. The project's file first,
-    // now; then the copies in its lane worktrees, once the lane list is read.
+    // safeStorage) is one this runtime cannot read.
     moveLocalYamlApiKeys({
-      localPath: path.join(paths.adeDir, "local.yaml"),
+      localPath: path.join(settingsDir, "local.yaml"),
       adopt: adoptPlaintextApiKey,
       isKnownProvider: isKnownApiKeyProvider,
       logger,
     });
-    void laneService
-      .list({ includeArchived: true, includeStatus: false })
-      .then((lanes) => moveLocalYamlApiKeysForProject({
-        projectRoot,
-        worktreePaths: lanes.map((lane) => lane.worktreePath).filter((worktreePath) => worktreePath && worktreePath !== projectRoot),
-        adopt: adoptPlaintextApiKey,
-        isKnownProvider: isKnownApiKeyProvider,
-        logger,
-      }))
-      .catch((error: unknown) => {
-        logger.warn("projectConfig.api_keys_move_failed", {
-          scope: "lane_worktrees",
-          error: error instanceof Error ? error.name : "unknown",
-        });
-      });
     // The project's view of Passwords & Secrets. Secrets saved by the old
     // per-project store move in on their own (again on each account sync, a
     // no-op once nothing old is left).
     const projectSecretService = createProjectSecretService(projectRoot, {
-      getPasswordService: () => accountPasswordService ?? null,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getPasswordService: () => passwordService ?? null,
+      getAccountVault: getEffectiveAccountVault,
       logger,
     });
     projectSecretServiceForAccount = projectSecretService;
-    void projectSecretService.migrateLegacy();
+    if (accountVaultStore) void projectSecretService.migrateLegacy();
     const onboardingService = createOnboardingService({
       db,
       logger,
@@ -2046,11 +2063,11 @@ export async function createAdeRuntime(args: {
     });
 
     // New-lane defaults and templates follow the account, per repository
-    // (`repo:<origin>`). A brain without the account store keeps them in a
-    // file in this project's `.ade` folder instead.
+    // (`repo:<origin>`). Without the account they stay in this project's
+    // folder in DAEX's home.
     const newLaneSettings = createProjectNewLaneSettings({
       projectRoot,
-      adeDir: paths.adeDir,
+      settingsDir,
       accountStore: accountSettingsStore,
       projectConfigService,
       logger,
@@ -2058,7 +2075,6 @@ export async function createAdeRuntime(args: {
       computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
     });
     const laneTemplateService = createLaneTemplateService({
-      projectConfigService,
       logger,
       newLaneSettings,
     });
@@ -2069,7 +2085,7 @@ export async function createAdeRuntime(args: {
 
     // Automation rules follow the account too: rows per rule under the
     // repository, each run only by its home computer. Rules already in
-    // `.ade/local.yaml` move once the store has synced (so another computer's
+    // `local.yaml` move once the store has synced (so another computer's
     // copy of the same rule is known) and again after a sign-in. After every
     // sync, rules re-homed here are claimed for this checkout and writes
     // another computer could have raced are confirmed.
@@ -2094,13 +2110,14 @@ export async function createAdeRuntime(args: {
             ruleSyncAgain = false;
             const confirmed = await ruleStore.syncedEverything({ sync: options.sync || !first });
             first = false;
+            if (newLaneSettings.splitTemplates()) ruleSyncAgain = true;
             if (confirmed) {
               // The account answered, so another computer's rows are known:
               // move this project's settings that follow the account
               // (write-if-absent), and the old per-computer new-lane choices.
               projectConfigService.moveSettingsToAccount();
               newLaneSettings.adoptLegacySettings();
-              // The old spend cap in `.ade/local.yaml` moves to the account once.
+              // The old spend cap in `local.yaml` moves to the account once.
               spendCapServiceRef?.moveLocalCapToAccount();
             }
             const moved = projectConfigService.migrateAutomationRulesToAccount();
@@ -2135,13 +2152,14 @@ export async function createAdeRuntime(args: {
       });
       const readProjectOrigin = createCachedProjectOriginReader(projectRoot);
       // Small project settings follow the account under the repository
-      // (`projectConfigAccountLayer.ts`); `.ade/local.yaml` keeps a mirror.
+      // (`projectConfigAccountLayer.ts`); `local.yaml` keeps a mirror.
       projectConfigService.setAccountSettingsStore({
         backend: () => accountStoreForRules,
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
         readOriginUrl: readProjectOrigin,
         computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
-        statePath: path.join(paths.adeDir, "account-settings-move.state.json"),
+        statePath: path.join(settingsDir, "account-settings-move.state.json"),
+        newLaneSettings,
       });
       const ruleStore = createAutomationRuleAccountStore({
         backend: accountStoreForRules,
@@ -2157,7 +2175,7 @@ export async function createAdeRuntime(args: {
         },
         projectRoot,
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
-        statePath: path.join(paths.adeDir, "automation-rules.state.json"),
+        statePath: path.join(settingsDir, "automation-rules.state.json"),
         // A write another computer may race is confirmed after the next sync.
         onWrite: () => scheduleAutomationRuleSync(),
         logger,
@@ -2265,7 +2283,7 @@ export async function createAdeRuntime(args: {
       logger,
       isEnabled: (feature) => jevEnabled(projectConfigService.get().effective.ai?.chat, feature),
       // Spending the user's own Zen balance is theirs to switch on: read the
-      // machine-local file only, never a repo's shared `.ade/ade.yaml`.
+      // machine-local file only, never the shared layer (`ade.yaml`).
       useZenCredit: () => projectConfigService.get().local.ai?.chat?.jevZenCreditEnabled === true,
       bonus: {
         baseUrl: () => getSharedAccountDirectoryBaseUrl(),
@@ -3745,6 +3763,7 @@ export async function createAdeRuntime(args: {
       getMachineKey,
       projectRoot,
       adeDir: paths.adeDir,
+      settingsDir,
       paths,
       projectId,
       db,
@@ -3757,10 +3776,10 @@ export async function createAdeRuntime(args: {
       onGitHubStatusChanged: (status) =>
         pushEvent("runtime", { type: "github_status_changed", event: status }),
       getAccountAccessToken,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
-      getAccountSetting: (scope, key) => accountSettingsStore?.get(scope, key),
+      getAccountSetting: (scope, key) => effectiveSettingsStore?.get(scope, key),
       productAnalyticsService,
       getDeviceId: readSyncDeviceId,
       onPrHotRefreshChanged: () => prPollingServiceForHotRefresh?.poke(),
@@ -3783,7 +3802,7 @@ export async function createAdeRuntime(args: {
       credentialStore: new EncryptedFileCredentialStore({ secretsDir: path.join(paths.adeDir, "secrets"), projectRoot }),
       legacyCredentialStore: new EncryptedFileCredentialStore(),
       projectRoot,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       logger,
     });
@@ -3990,8 +4009,9 @@ export async function createAdeRuntime(args: {
             }
             if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
             if (edit.snoozedUntil) {
-              // A snooze that ended while the computer slept has nothing left to do.
               if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
+              // It ended while the computer slept, and so does the longer snooze it took the place of.
+              else sessionService.wakeSession(sessionId, "timer");
             } else if (edit.snoozedUntil === null) {
               sessionService.wakeSession(sessionId, "manual");
             }
@@ -4080,6 +4100,7 @@ export async function createAdeRuntime(args: {
     let linearAgentRuntime: LinearAgentRuntime | null = null;
     if (resolvedArgs.chatRuntime === "agent") {
       agentChatService = createAgentChatService({
+        projectHomeDir: resolvedArgs.ownFolderInMachineHome ? null : settingsDir,
         mcpHubProjectId: mcpProjectId,
         sessionToolUse,
         listActivePrWatches: () => headlessLinearServices.prService.chatWatchStore.activeBySession(),
@@ -4105,11 +4126,11 @@ export async function createAdeRuntime(args: {
         embeddedProviderLoginsIsolated: shouldIsolateEmbeddedProviderLogins(runtimeProfileLabel, process.env),
         jevDecide: jevService.decide,
         // The MCP registry's secret values: the generic vault kind, account-wide.
-        readAccountSecret: (vaultKey) => accountVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
+        readAccountSecret: (vaultKey) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
         adoptHarnessPreset: (preset) => {
-          if (!accountSettingsStore) return null;
+          if (!effectiveSettingsStore) return null;
           const next = mergeHarnessPresetSnapshot(
-            accountSettingsStore.get(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY),
+            effectiveSettingsStore.get(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY),
             preset,
           );
           if (!next) return null;
@@ -4118,20 +4139,20 @@ export async function createAdeRuntime(args: {
             logger.warn("harness_presets_adoption_too_large", { chars });
             return "This custom provider could not be copied here because your account's provider list is too large to sync. Remove a logo or provider in Settings, then try again.";
           }
-          accountSettingsStore.set(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY, next);
+          effectiveSettingsStore.set(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY, next);
           return null;
         },
         resolveMcpAuthToken: createMcpRegistryAuthTokenResolver({
           adeHome: resolveMachineAdeLayout().adeDir,
-          readSecret: (key) => accountVaultStore?.get("all", MCP_SECRET_VAULT_KIND, key) ?? null,
-          writeSecret: (key, value, refreshOwner) => accountVaultStore?.set(
+          readSecret: (key) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, key) ?? null,
+          writeSecret: (key, value, refreshOwner) => effectiveVaultStore?.set(
             "all",
             MCP_SECRET_VAULT_KIND,
             key,
             value,
             refreshOwner ? { refreshOwner } : undefined,
           ) ?? false,
-          getVault: () => accountRuntimeLifecycle.getAccountVault(),
+          getVault: () => getEffectiveAccountVault(),
           logger,
         }),
         runtimeBudget: chatRuntimeBudget,
@@ -4177,7 +4198,7 @@ export async function createAdeRuntime(args: {
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
         // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail
         // with "couldn't sign in" while the Claude pass was still on its way.
-        ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(accountVaultStore ?? null) } : {}),
+        ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(effectiveVaultStore ?? null) } : {}),
         // ADE Free Models: one relay for every project scope of this brain. On
         // an ADE Cloud computer the account is `ADE_ACCOUNT_TOKEN`, refreshed as
         // it nears expiry.
@@ -4274,18 +4295,16 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
-        runCrossMachineLaneSetup: async (laneId) => {
-          await runDefaultLaneEnvironmentSetup(
-            {
-              laneService,
-              projectConfigService,
-              portAllocationService,
-              laneEnvironmentService,
-              laneTemplateService,
-            },
-            laneId,
-          );
-        },
+        runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+          {
+            laneService,
+            projectConfigService,
+            portAllocationService,
+            laneEnvironmentService,
+            laneTemplateService,
+          },
+          laneId,
+        ),
         // An agent asked to move a chat, or an agent-started or queued move
         // ended while the person may be away.
         notifyCrossMachineHandoff: ({ sessionId, record, title }) => {
@@ -5122,7 +5141,7 @@ export async function createAdeRuntime(args: {
             defaultTemplate: template,
           });
         },
-        runEnvironment: ({ laneId, templateId, background }) =>
+        runEnvironment: ({ laneId, templateId, background, signal }) =>
           runLaneEnvironmentSetup(
             {
               laneService,
@@ -5131,7 +5150,7 @@ export async function createAdeRuntime(args: {
               laneEnvironmentService,
               laneTemplateService,
             },
-            { laneId, templateId, ...(background ? { background } : {}) },
+            { laneId, templateId, ...(background ? { background } : {}), ...(signal ? { signal } : {}) },
           ),
         onEnvironmentEvent: (listener) => laneEnvironmentService.onEvent(listener),
         abortEnvironment: ({ laneId, worktreePath }) => {
@@ -5190,7 +5209,7 @@ export async function createAdeRuntime(args: {
     if (automationService) {
       // A rule edited, added, deleted or re-homed on another computer reaches
       // this one through the account store; reschedule and tell the editor.
-      // The account's rows and `.ade/local.yaml` together: a move that only
+      // The account's rows and `local.yaml` together: a move that only
       // drops a file copy changes which rules run here without touching the account.
       const automationRulesFingerprint = () =>
         `${projectConfigService.accountAutomationRulesFingerprint() ?? ""}|${projectConfigService.get().trust.localHash}`;
@@ -5250,27 +5269,12 @@ export async function createAdeRuntime(args: {
       cloudAutomationRegistrarRef = registrar;
       automationService.setCloudHome({ stateFor: (ruleId) => registrar.stateFor(ruleId), runNow: (rule) => registrar.runNow(rule) });
       teardown.push(automationService.onRuleDeleted((rule) => void registrar.forget(rule)));
-      // The server reads the agent limits when a rule is registered: a change of
-      // them (on any computer) sends the cloud rules again, so it takes effect.
-      if (accountVaultStore) {
-        const vault = accountVaultStore;
-        let limitsSeen: string | null | undefined;
-        teardown.push(vault.startPeriodicSync(undefined, (status) => {
-          if (status !== "ready") return;
-          const limits = vault.get(ACCOUNT_SCOPE_ALL, "integration", CLOUD_AGENT_LIMITS_VAULT_KEY);
-          if (limitsSeen !== undefined && limits !== limitsSeen) {
-            logger.info("automations.cloud_home_limits_changed", {});
-            void registrar.resendAll();
-          }
-          limitsSeen = limits;
-        }));
-      }
       void registrar.reconcile();
       teardown.push(() => registrar.dispose());
     }
     teardown.push(() => automationService?.dispose());
     const automationSecretService = createAutomationSecretService({
-      adeDir: paths.adeDir,
+      settingsDir,
       logger,
     });
     // The ingress runs even when the automations feature is unavailable: its
@@ -5537,9 +5541,8 @@ export async function createAdeRuntime(args: {
     });
     const configReloadService = createConfigReloadService({
       paths: {
-        sharedPath: adeProjectService.paths.sharedConfigPath,
-        localPath: adeProjectService.paths.localConfigPath,
-        secretPath: adeProjectService.paths.secretConfigPath,
+        localPath: path.join(settingsDir, "local.yaml"),
+        secretPath: path.join(settingsDir, "local.secret.yaml"),
       },
       projectConfigService,
       adeProjectService,
@@ -6085,7 +6088,7 @@ export async function createAdeRuntime(args: {
       projectRoot,
       // The account's cap (repository and all-projects rows) and its counted
       // dollars; signed out, or a folder with no GitHub origin, keeps this
-      // computer's cap in `.ade/local.yaml`.
+      // computer's cap in `local.yaml`.
       account: accountSettingsStore
         ? {
             readSetting: (scope, key) => accountSettingsStore.get(scope, key),
@@ -6550,6 +6553,8 @@ export async function createAdeRuntime(args: {
       createAutomationAdeActionLookup(() => getAdeActionDomainServices(runtime)),
     );
     runtimeForCtoActions = runtime;
+    // Now, not at the first device command: a card a restart left open must take its answer.
+    deviceWorkFor(runtime);
 
     usageTrackingService.start();
     if (!callerClock) {

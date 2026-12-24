@@ -95,7 +95,7 @@ share the one-minute cache for topics without subscribers.
 - **Agent turns have no default clock.** `agentTurnLimits` passes `null` unless the step sets a limit.
 - **Active hours read the zone's clock** (`trigger.activeHours.timezone`). A computer fires cron on its own clock; `trigger.timezone` is read only by DAEX Cloud.
 - **Ingress runs are claimed when they start** (`run_claim`). Pass `claimStart` through `runRule` for a new ingress path.
-- **Every rule is yours.** `.ade/ade.yaml` is not read, so a clone cannot add a rule.
+- **Every rule is yours.** No rule is read from the project folder, so a clone cannot add one.
 
 ## Runtime ownership
 
@@ -123,7 +123,7 @@ account sync runs `migrateAutomationRulesToAccount` and
 - **The lease.** A home starts triggered runs only while it synced with the account in the last 10 minutes (`AUTOMATION_HOME_LEASE_MS`); otherwise the rule shows `homeOutOfTouch` and waits. Run now still works.
 - **Changing the home** (**Runs on**, `daex automations run-on <id> [--device … --name …]`): the new home waits `AUTOMATION_HOME_HANDOVER_MS` (12 minutes) before triggered runs, so the old home has seen the change or lost its lease. Run counts move with the rule.
 - **What stays on this computer** (`localReason`): chat-scoped rules, projects with no remote, rules over the relay's 16 KB per setting, and rules saved signed out or under another account.
-- **Moving existing rules** from `local.yaml` happens only after the store has synced this run; an id clash with a different rule is filed as `<id>-<device>`. Races are tracked in `.ade/automation-rules.state.json` until a sync confirms them.
+- **Moving existing rules** from `local.yaml` happens only after the store has synced this run; an id clash with a different rule is filed as `<id>-<device>`. Races are tracked in `automation-rules.state.json` beside it until a sync confirms them.
 - **Stale writers.** Only `saveAutomationRule` / `deleteAutomationRule` edit or delete an account rule; a generic `projectConfigService.save` may only add one, and a tombstoned rule does not come back.
 - **Signed out**, the state file's copy keeps rules showing and running; edits wait in `local.yaml` and move on sign-in under the same account only.
 - **Newer DAEX.** A rule this build cannot read back exactly is shown paused with `needsNewerAde`, never run, and refuses edits.
@@ -223,7 +223,7 @@ success.
 
 ### Run on DAEX Cloud
 
-- **A run on DAEX Cloud** (`execution.cloud`): the home machine still watches the trigger and keeps history, but each run starts its lane on a new cloud computer through `cloud.lane_launch`, under the agent limits. Needs `laneMode` "create" or "pr-branch", no bound chat, no step that needs this machine (`automationCloudProblem`). See [DAEX Cloud](../ade-cloud/README.md#a-new-lane).
+- **A run on DAEX Cloud** (`execution.cloud`): the home machine still watches the trigger and keeps history, but each run starts its lane on a new cloud computer through `cloud.lane_launch`, with no card (saving the rule was the yes). Needs `laneMode` "create" or "pr-branch", no bound chat, no step that needs this machine (`automationCloudProblem`). See [DAEX Cloud](../ade-cloud/README.md#a-new-lane).
 - **Runs on: DAEX Cloud**: the server is the home, so the rule runs with no computer on. The home `{ kind: "cloud", deviceId: "ade-cloud" }` makes every brain stamp `runsHere: false`. Only agent rules with a new lane per run and no bound chat, on a schedule, a custom webhook (no secret or filters) or Run now (`automationCloudHomeProblem`); the prompt may use only server-filled variables. `automationCloudRegistrar.ts` sends changed cloud-homed rules after each account sync and removes a rule only on positive evidence (home moved, rule deleted), naming the version it saw. Nothing runs on a timer.
 
 ## Cron and file triggers

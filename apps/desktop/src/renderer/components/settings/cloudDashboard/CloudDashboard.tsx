@@ -46,7 +46,7 @@ import { Banner, type NoticeAction } from "../../ui/notice";
 import { cloudFreeGithubHeroLine } from "./CloudFreeGithubNotice";
 import { FreeModelsDayBar, freeModelsUsageInCards } from "../../usage/FreeModelsDayBar";
 import { usageLeftLevel } from "../../usage/usageDesign";
-import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
+import { CloudAlwaysAllowCard } from "../CloudAlwaysAllowCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, decodeSettingsHash } from "../settingsHash";
 import { CloudLookInside } from "./CloudLookInside";
@@ -139,8 +139,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   // sign-ins; with all of them offline the account's cards show instead.
   const ownComputerOn = useOwnWebComputers().some((machine) => machine.status === "live");
   const ownComputer = useHasOwnComputer() && (!isWebClientMode() || ownComputerOn);
-  // ADE Web with no computer of its own still reads and sets the agent limits
-  // through a connected ADE Cloud computer, when one is connected.
+  // ADE Web with no computer of its own still reads and changes the
+  // always-allowed list through a connected ADE Cloud computer, when one is connected.
   const connectedMachine = useWebMachines().some((machine) => machine.status === "live");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [insideKey, setInsideKey] = useState<string | null>(null);
@@ -412,11 +412,11 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       <CloudPlans account={account} onChanged={refresh} newPlanId={moment?.planId ?? null} />
 
       {/* Two columns of about the same height: sign-ins with the invite card
-          under them, then agent limits with DAEX Free Models (B14-2). */}
+          under them, then the always-allowed list with DAEX Free Models (B14-2). */}
       {/* With no computer of the person's own (ADE Web), the sign-ins show as
           "Providers on ADE Cloud" below this page instead. The web app reads
-          the agent limits from the account; on a server without that route
-          they need a connected computer (an ADE Cloud one will do). */}
+          the always-allowed list from the account; on a server without that
+          route it needs a connected computer (an ADE Cloud one will do). */}
       <CloudSavedLaneWorkCard shownLaneIds={shownLaneIds} liveMachineKeys={liveMachineKeys} />
       {ownComputer ? (
         <div className="adecd-pair">
@@ -425,13 +425,13 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
             <CloudInviteCard account={account} onChanged={refresh} />
           </div>
           <div className="adecd-stack">
-            <CloudAgentLimitsCard />
+            <CloudAlwaysAllowCard />
             <CloudFreeModelsCard account={account} onChanged={refresh} />
           </div>
         </div>
       ) : (
         <div className="adecd-stack">
-          {connectedMachine || isWebClientMode() ? <CloudAgentLimitsCard /> : null}
+          {connectedMachine || isWebClientMode() ? <CloudAlwaysAllowCard /> : null}
           <CloudFreeModelsCard account={account} onChanged={refresh} />
           <CloudInviteCard account={account} onChanged={refresh} />
         </div>

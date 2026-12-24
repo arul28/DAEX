@@ -259,9 +259,10 @@ extension SyncService {
     return machineFleet?.machine(for: key) != nil ? key : nil
   }
 
-  /// A phone key has a live link now.
+  /// The computer of a phone key counts as live on screen (`presentedLink`):
+  /// a call to one whose link is coming back waits for it.
   func startOnIsLive(_ key: String) -> Bool {
-    key == focusedMachineKey ? connectionState == .connected : (machineFleet?.isLive(key) ?? false)
+    key == focusedMachineKey ? presentedLink.showsLive : (machineFleet?.isLive(key) ?? false)
   }
 
   /// The ordered Start-on list of an account project for this phone.
@@ -627,7 +628,7 @@ extension SyncService {
         isLive: true
       ))
     }
-    if let focused = focusedMachineKey, connectionState == .connected, !isCloudFleetKey(focused) {
+    if let focused = focusedMachineKey, presentedLink.showsLive, !isCloudFleetKey(focused) {
       add(phoneKey: focused, name: focusedMachineDisplayName)
     }
     for machine in machineFleet?.machines ?? [] where machine.state == .live && machine.machineKey != focusedMachineKey && !isCloudFleetKey(machine.machineKey) {
@@ -651,7 +652,7 @@ extension SyncService {
   /// for a computer with no live link (its last roster is old).
   func liveRoster(forPhoneKey phoneKey: String) -> [RemoteRosterProject]? {
     if phoneKey == focusedMachineKey {
-      return connectionState == .connected ? rosterProjects : nil
+      return presentedLink.showsLive ? rosterProjects : nil
     }
     guard let fleet = machineFleet?.machines.first(where: { $0.machineKey == phoneKey }), fleet.state == .live else { return nil }
     return fleet.projects

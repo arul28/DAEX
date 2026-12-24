@@ -15,16 +15,18 @@
  * `unconfirmed` is connected, and GitHub does not answer a disconnect.
  * `&mockModels=failed` makes the DAEX Cloud model list fail too.
  */
-import type {
-  CloudUpstreamChat,
-  CloudUpstreamHome,
-  CloudUpstreamIssue,
-  CloudUpstreamIssueDetail,
-  CloudUpstreamProject,
-  CloudUpstreamTask,
+import {
+  CLOUD_UPSTREAM_INCLUDED_MILLI,
+  type CloudUpstreamChat,
+  type CloudUpstreamCredits,
+  type CloudUpstreamHome,
+  type CloudUpstreamIssue,
+  type CloudUpstreamIssueDetail,
+  type CloudUpstreamProject,
+  type CloudUpstreamTask,
 } from "../../../account-directory/src/cloud/contract";
 import type { CloudModelCatalog } from "../shared/accountCloudLaunches";
-import { listModelDescriptorsForProvider } from "../shared/modelRegistry";
+import { encodeOpenCodeRegistryId, getModelById, listModelDescriptorsForProvider } from "../shared/modelRegistry";
 import { mockParam } from "./browserMockAndroidUtil";
 
 /** Read once: the page's own routes drop the query. */
@@ -286,6 +288,17 @@ export function mockUpstreamChats(): CloudUpstreamChat[] {
   return home(SCENARIO ?? "new").tasks.map(({ laneId, repo, number }) => ({ laneId, repo, number }));
 }
 
+/** The account's monthly free Upstream cloud credits in the browser preview. */
+export function mockUpstreamCredits(now: number, resetsAt: number): CloudUpstreamCredits {
+  const usedMilli = SCENARIO === "working" || SCENARIO === "year" ? 1_600 : 0;
+  return {
+    includedMilli: CLOUD_UPSTREAM_INCLUDED_MILLI,
+    usedMilli,
+    leftMilli: Math.max(0, CLOUD_UPSTREAM_INCLUDED_MILLI - usedMilli),
+    resetsAt: resetsAt || now + 20 * DAY,
+  };
+}
+
 const BODY = `When a button is close to the right edge of the window, its tooltip is cut off. It should move to the other side when there is no room.
 
 ## How to see it
@@ -327,18 +340,31 @@ const MODELS_FAIL = mockParam("mockModels") === "failed";
 
 /** The models DAEX Cloud lists, as this build knows them (`GET /cloud/models`). */
 function cloudModels(): CloudModelCatalog {
+  const openCodeModels = ["glm-5.3", "deepseek-v4.1-flash", "kimi-k2.7-code"]
+    .map((id) => getModelById(encodeOpenCodeRegistryId("opencode-go", id)))
+    .filter((model): model is NonNullable<typeof model> => Boolean(model))
+    .map((model) => ({
+      id: model.id,
+      displayName: model.displayName,
+      reasoningTiers: model.reasoningTiers ?? [],
+      defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+      fast: false,
+    }));
   return {
     version: "preview",
-    providers: ([["claude", "Claude", "url_paste"], ["codex", "Codex", "device"]] as const).map(([provider, label, remoteSignIn]) => {
-      const models = listModelDescriptorsForProvider(provider).filter((model) => !model.deprecated).map((model) => ({
-        id: model.id,
-        displayName: model.displayName,
-        reasoningTiers: model.reasoningTiers ?? [],
-        defaultReasoningEffort: model.defaultReasoningEffort ?? null,
-        fast: false,
-      }));
-      return { provider, label, remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
-    }),
+    providers: [
+      ...([["claude", "Claude", "url_paste"], ["codex", "Codex", "device"]] as const).map(([provider, label, remoteSignIn]) => {
+        const models = listModelDescriptorsForProvider(provider).filter((model) => !model.deprecated).map((model) => ({
+          id: model.id,
+          displayName: model.displayName,
+          reasoningTiers: model.reasoningTiers ?? [],
+          defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+          fast: false,
+        }));
+        return { provider, label, remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
+      }),
+      { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", defaultModelId: openCodeModels[0]?.id ?? null, models: openCodeModels },
+    ],
   };
 }
 

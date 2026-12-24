@@ -155,8 +155,9 @@ import { isCloudMacId } from "../adeCloud/cloudComputerRules";
 import { isRuntimeTransportTimeoutError, REMOTE_CONNECT_STOPPED_NOTICE } from "../../../shared/runtimeErrors";
 import { findMachineProject } from "../../../shared/projectIdentity";
 import { isMachineScopeOlderBrainError, MACHINE_SCOPE_PROJECT_ID, machineScopeDomainAnswered, machineScopeUpdateMessage } from "../../../shared/machineScope";
+import { BOTS_SCOPE_PROJECT_ID } from "../../../shared/botScreen";
 // How long a woken machine gets to come back online before the call fails as usual.
-import { CLOUD_WAKE_START_MS, WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs, type WokeForUse } from "../../../shared/wokenMachine";
+import { CLOUD_FREEZE_LINUX_CALL_WAIT_MS, CLOUD_FREEZE_MAC_CALL_WAIT_MS, CLOUD_FREEZE_RETRY_MS, CLOUD_WAKE_START_MS, WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs, type WokeForUse } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 import {
@@ -261,15 +262,6 @@ const CONNECT_ROUTE_WAIT_MS = 45_000;
 const CONNECTING_STATUS_DEADLINE_MS = CONNECT_ROUTE_WAIT_MS + CONNECT_HANDSHAKES_MS;
 /** The same cap from a wake's answer: the woken computer's wait plus the handshakes. */
 const wokenConnectingDeadlineMs = (mac: boolean): number => wokenMachineConnectWaitMs(mac) + CONNECT_HANDSHAKES_MS;
-/**
- * How long a person's write to a DAEX Cloud computer in its idle sleep's
- * freeze waits for the freeze to end (`waitOutCloudFreeze`): a Mac's stop
- * holds it up to 5 minutes, while a Linux sleep takes seconds (capped at 45 s
- * so a crashed/restarting Linux brain never wedges the composer for 5 min).
- */
-const CLOUD_FREEZE_MAC_CALL_WAIT_MS = 5 * 60_000;
-const CLOUD_FREEZE_LINUX_CALL_WAIT_MS = 45_000;
-const CLOUD_FREEZE_RETRY_MS = 4_000;
 /**
  * How often a cloud computer found asleep is asked about again, so one that
  * something else woke (a timer, the phone) reconnects by itself. No dial goes
@@ -2689,7 +2681,11 @@ export class RemoteConnectionService {
    * machine and id, with the pin's shape, to find the caller that sent it.
    */
   private noteUnroutedProjectId(targetId: string, projectId: string, hadRootPath: boolean): string {
-    if (projectId.startsWith("project_")) return projectId;
+    if (
+      projectId.startsWith("project_")
+      || projectId === MACHINE_SCOPE_PROJECT_ID
+      || projectId === BOTS_SCOPE_PROJECT_ID
+    ) return projectId;
     const key = `${targetId}\u0000${projectId}`;
     if (this.unroutedProjectIdsLogged.has(key)) return projectId;
     this.unroutedProjectIdsLogged.add(key);
@@ -3812,7 +3808,7 @@ export class RemoteConnectionService {
    * (a link closes up to a minute before the status says asleep). The freeze
    * ends in a refusal (the link comes back) or in the sleep, which the same
    * wake for use as a sleeping computer's then starts. Waits for either, up
-   * to {@link CLOUD_FREEZE_CALL_WAIT_MS} (a Mac's stop): "link" when the link
+   * to {@link CLOUD_FREEZE_MAC_CALL_WAIT_MS} (a Mac's stop): "link" when the link
    * came back, the woken machine's connect result after a wake, or null (not
    * a cloud computer, disconnected or removed meanwhile, or out of time). The
    * call is sent after it as after any wake, so it goes out once.

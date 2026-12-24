@@ -423,7 +423,7 @@ function McpAppResultFallback({ app, server, openLink, onReload }: {
 
 export function McpAppCard({ card }: { card: AdeCardPayload }) {
   const itemId = mcpAppItemIdFromCardId(card.cardId);
-  const { sessionId, pin } = useChatRuntimeScope();
+  const { sessionId, homePin: pin } = useChatRuntimeScope();
   const openLink = useChatLinkOpener();
   const cacheKey = sessionId && itemId ? `${sessionId}:${itemId}` : null;
   /** Where this app's last height is kept, apart from any scene's. */

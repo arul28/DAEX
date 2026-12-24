@@ -75,6 +75,14 @@ final class WorkLaunchAccountState {
       failure = .retryable
       return false
     }
+    // A return to the app dials the computer again: the read waits for that,
+    // and the accounts on screen stay.
+    if let connection = host as? MachineConnection {
+      try? await connection.waitForResumingLink()
+    } else {
+      try? await syncService.waitForResumingLink(targetProjectId: nil, actsInOpenProject: false)
+    }
+    guard loadedScope == scope, !Task.isCancelled else { return false }
     guard host.providerAccountsConnected else {
       failure = .retryable
       return false

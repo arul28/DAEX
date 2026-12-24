@@ -655,7 +655,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     let recoveryCount,
     let supportedActions,
     let automaticRecoveryAttempted,
-    let sourceSessionId
+    let sourceSessionId,
+    let providerRetryCause
   ):
     return .codexTurnStalled(
       message: message,
@@ -670,7 +671,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         automaticRecoveryAttempted: automaticRecoveryAttempted,
         provider: provider,
         recoveryCount: recoveryCount,
-        providerNeutral: true
+        providerNeutral: true,
+        providerRetryCause: providerRetryCause
       )
     )
   case .turnResumable(let provider, let turnId, let reason, let supportedActions, let at):
@@ -843,6 +845,7 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
     turnId: payload.turnId
   )
   model.toolHold = WorkToolHoldFacts(payload.toolHold)
+  if variant == WorkDevicePickFacts.variant { model.devicePick = WorkDevicePickFacts(payload.devicePick) }
   if variant == WorkApplePhoneLink.variant, let link = payload.phoneLink {
     model.phoneLink = WorkApplePhoneLink(
       kind: link.kind,
@@ -951,10 +954,15 @@ func workLegacyRecoveryAction(_ action: String) -> String? {
   }
 }
 
+/// The host stopped the turn because it could not read the project's drive in
+/// time. Known by `errorInfo.code` only: a model has no part in it, so its card
+/// offers Retry and no other model.
+let workStorageReadFailedCategory = "storage_read_failed"
+
 private func workStructuredErrorCategory(from errorInfo: RemoteJSONValue?) -> String? {
-  guard case .object(let fields)? = errorInfo,
-        case .string(let rawCategory)? = fields["category"]
-  else { return nil }
+  guard case .object(let fields)? = errorInfo else { return nil }
+  if case .string(workStorageReadFailedCategory)? = fields["code"] { return workStorageReadFailedCategory }
+  guard case .string(let rawCategory)? = fields["category"] else { return nil }
 
   let category = rawCategory.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   switch category {
@@ -1010,8 +1018,7 @@ struct WorkPresentedChatFailure {
 }
 
 /// Default recovery line when the host sent no specific next action. Left empty
-/// because `WorkTurnErrorBlockView` renders direct `Retry` and `Switch model`
-/// pill buttons instead of dead bullet copy.
+/// because `WorkTurnErrorBlockView` renders `Retry` and `Switch model` itself.
 private let workFailureDefaultNextAction = ""
 
 /// The technical fold never repeats the body, and never renders blank.

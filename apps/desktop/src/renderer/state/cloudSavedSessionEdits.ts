@@ -20,12 +20,13 @@ import { savedTerminalAddress } from "./cloudSavedTerminals";
 const SAVED_SESSIONS_BATCH = 200;
 
 /**
- * Sessions deleted here while their computer rested, until its own list comes
- * without them: right after a wake that list can still have one, for the
- * moment before the computer does the delete. `seenAt` is when it first did;
- * past `DELETE_WAIT_MS` the delete went wrong there and the row shows again.
+ * Sessions deleted here while their computer rested: right after a wake its
+ * own lists can still have one, for the moment before the computer does the
+ * delete. `answeredAt` is its first list since; past `DELETE_WAIT_MS` a row
+ * still there is a delete that went wrong, and it shows again. A list without
+ * the row ends nothing: the row can be on an older page.
  */
-const deletesWaiting = new Map<string, { machineKey: string; seenAt: number | null; deletedWith: string | null }>();
+const deletesWaiting = new Map<string, { machineKey: string; answeredAt: number | null; deletedWith: string | null }>();
 const DELETE_WAIT_MS = 60_000;
 
 registerAccountOwnedCache("cloud: saved session deletes", () => deletesWaiting.clear());
@@ -36,21 +37,16 @@ export function savedDeleteFamily(rowId: string): string[] {
   return [...new Set([rowId, root, ...[...deletesWaiting].flatMap(([id, waiting]) => (waiting.deletedWith === root ? [id] : []))])];
 }
 
-/** A woken computer's own session list, without what was deleted here while it slept. */
-export function withoutDeletesWaiting(targetId: string, sessions: TerminalSessionSummary[], fullList: boolean): TerminalSessionSummary[] {
+/** Rows of a woken computer's own session list, or of an older page of it, without what was deleted here while it slept. */
+export function withoutDeletesWaiting(targetId: string, sessions: TerminalSessionSummary[]): TerminalSessionSummary[] {
   if (deletesWaiting.size === 0) return sessions;
   const machineKey = cloudConnectionMachineKey(targetId)?.toLowerCase();
   if (!machineKey) return sessions;
-  const listed = new Set(sessions.map((session) => session.id));
   const hidden = new Set<string>();
   for (const [sessionId, waiting] of deletesWaiting) {
     if (waiting.machineKey !== machineKey) continue;
-    if (!listed.has(sessionId)) {
-      if (fullList) deletesWaiting.delete(sessionId);
-      continue;
-    }
-    waiting.seenAt ??= Date.now();
-    if (Date.now() - waiting.seenAt < DELETE_WAIT_MS) hidden.add(sessionId);
+    waiting.answeredAt ??= Date.now();
+    if (Date.now() - waiting.answeredAt < DELETE_WAIT_MS) hidden.add(sessionId);
     else deletesWaiting.delete(sessionId);
   }
   return hidden.size > 0 ? withoutDeleted(sessions, hidden) : sessions;
@@ -193,7 +189,7 @@ function hideDeleted(machineKey: string, roots: readonly SavedAddress[]): void {
     for (const rowId of withSubagents(sessions, new Set([root.rowId]))) {
       const sessionId = savedTerminalAddress(rowId)?.sessionId ?? rowId;
       gone.add(sessionId);
-      deletesWaiting.set(sessionId, { machineKey: root.machineKey.toLowerCase(), seenAt: null, deletedWith: rowId === root.rowId ? null : root.sessionId });
+      deletesWaiting.set(sessionId, { machineKey: root.machineKey.toLowerCase(), answeredAt: null, deletedWith: rowId === root.rowId ? null : root.sessionId });
     }
   }
   noteCloudSavedChatsDeleted({ chatIds: gone });

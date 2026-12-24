@@ -100,6 +100,17 @@ export function readProcChildren(): ProcChildren {
   return children;
 }
 
+/** How old a shared process table may be. A check asks every open project's service in one go. */
+const SHARED_TABLE_MS = 1_000;
+let sharedTable: { at: number; children: ProcChildren } | null = null;
+
+/** `readProcChildren`, once for all projects of one check: `ps` blocks this process for about 50 ms each time. */
+export function readSharedProcChildren(): ProcChildren {
+  const age = sharedTable ? Date.now() - sharedTable.at : -1;
+  if (!sharedTable || age < 0 || age >= SHARED_TABLE_MS) sharedTable = { children: readProcChildren(), at: Date.now() };
+  return sharedTable.children;
+}
+
 /**
  * Resolves a macOS shell's foreground state from a parsed `ps` snapshot:
  * at prompt when its tty foreground pgrp matches its own pgrp (or it has no

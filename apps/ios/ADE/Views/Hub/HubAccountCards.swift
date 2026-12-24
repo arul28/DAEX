@@ -52,16 +52,18 @@ func hubAccountStatusInputs(
   account: AccountService,
   list: AccountProjectStore,
   fleetMachines: [MachineFleet.Machine],
-  hasCards: Bool,
+  hasCards: Bool = false,
   canAddProject: Bool
 ) -> HubAccountStatusInputs {
   HubAccountStatusInputs(
     governedByAccount: list.governsHub,
     listPhase: list.phase,
     listHasSavedCopy: list.hasList,
-    // A project switch can re-dial; it is not a lost computer.
-    focusedState: sync.isProjectSwitching ? .connected : sync.connectionState,
+    // A project switch can re-dial, and so does a return to the app; neither
+    // is a lost computer.
+    focusedState: sync.isProjectSwitching ? .connected : sync.presentedConnectionState,
     focusedDisconnectedByUser: sync.primaryDisconnectedByUser,
+    focusedUpdatingLine: sync.focusedUpdatingLine,
     // The machine attached, or the one a connect in flight or just failed
     // targeted (the header pill names the same one).
     focusedMachineName: sync.focusedMachineAccountName
@@ -234,24 +236,48 @@ struct HubFolderHolder: Equatable {
   /// A computer that left the account, or a sleeping DAEX Cloud one, cannot
   /// show its loose folders again from here.
   let canReturn: Bool
+  /// Its rows show in Work and Lanes (`MachineRowState`).
+  let isListed: Bool
+  let isCloud: Bool
+
+  /// A folder known only from the list of a computer that is off goes with
+  /// that computer's rows. The focused computer's folders are the phone's own.
+  var keepsCard: Bool { reachable || isFocused || isListed }
+}
+
+/// The computer the folder of a card needs, when no other computer that
+/// answers has it.
+enum HubFolderWait: Equatable {
+  /// The computer the phone is on.
+  case focused
+  /// Another one, which is being dialed.
+  case other
 }
 
 /// Pure: the quiet line under a project that lives in a folder only, with no
 /// repository on the account: "Local folder" on the computer the phone is on,
-/// "Only on Studio Mac" on another one, with "offline" when none answers.
+/// "Only on Studio Mac" on another one, or when it does not answer.
 func hubLocalPlaceLine(_ holders: [HubFolderHolder]) -> String {
   if holders.isEmpty || holders.contains(where: { $0.isFocused && $0.reachable }) { return "Local folder" }
   let online = holders.filter(\.online)
   var seen = Set<String>()
   let names = (online.isEmpty ? holders : online).map(\.name).filter { seen.insert($0).inserted }
-  return "Only on \(hubRemovalNames(names))" + (online.isEmpty ? " \u{00B7} offline" : "")
+  return "Only on \(hubRemovalNames(names))"
+}
+
+/// Pure: what the card of a folder waits for (`HubFolderWait`). A copy on
+/// DAEX Cloud always opens, asleep too.
+func hubFolderWait(_ holders: [HubFolderHolder]) -> HubFolderWait? {
+  guard !holders.isEmpty,
+        !holders.contains(where: { $0.isCloud || ($0.reachable && !$0.isFocused) }) else { return nil }
+  return holders.contains(where: \.isFocused) ? .focused : .other
 }
 
 /// Pure: the same line for a local project of the account that no computer
 /// shows the phone now.
 func hubLocalPlaceLine(_ project: AccountProject, machines: [AccountMachine]) -> String {
   guard let owner = machines.first(where: { $0.machineKey == project.localMachineKey }) else { return "Only on the original computer" }
-  return "Only on \(owner.presentedName)" + (owner.online ? "" : " \u{00B7} offline")
+  return "Only on \(owner.presentedName)"
 }
 
 // MARK: - Saved order
@@ -389,6 +415,8 @@ struct HubBuildComputer {
   /// Online on the account, also when the phone has no link to it.
   var online = false
   var isCloud = false
+  /// Its rows show in Work and Lanes (`MachineRowState`).
+  var isListed = true
 }
 
 struct HubCardResult {
@@ -399,6 +427,11 @@ struct HubCardResult {
   /// Card id -> "Local folder" or "Only on <computer>", for a project that
   /// lives in a folder only.
   let placeLines: [String: String]
+  /// Card id -> the computer its folder needs. None for an account project.
+  let folderWaits: [String: HubFolderWait]
+  /// Folders left out because their computer is off, not because the person
+  /// hid or removed them.
+  let awayCardIds: Set<String>
   let hidden: [HubHiddenEntry]
 }
 
@@ -463,6 +496,8 @@ struct HubCardBuild {
     var accountPass: HubAccountCardPass?
     var hiddenMatched: [HubHiddenEntry] = []
     var placeLines: [String: String] = [:]
+    var folderWaits: [String: HubFolderWait] = [:]
+    var awayCardIds = Set<String>()
     /// The computers that hold a card's folder: its owner first, then the
     /// folded copies.
     func holders(_ cardId: String) -> [HubFolderHolder] {
@@ -478,7 +513,9 @@ struct HubCardBuild {
           reachable: computer.reachable,
           online: computer.reachable || computer.online,
           // The computer list did not load yet: keep what the phone shows.
-          canReturn: !computer.isCloud && (computer.accountKey != nil || directory.isEmpty)
+          canReturn: !computer.isCloud && (computer.accountKey != nil || directory.isEmpty),
+          isListed: computer.isListed,
+          isCloud: computer.isCloud
         ))
       }
       return found
@@ -541,29 +578,42 @@ struct HubCardBuild {
       for presentation in pass.localPresentations {
         // A throwaway folder in a temp location is no project anyone returns to.
         if hubIsSystemTempPath(presentation.project.rootPath) { continue }
-        // An offline computer keeps its folders in the list. A computer that
-        // left the account, or a sleeping cloud one, does not.
-        let holding = holders(presentation.project.id).filter { $0.reachable || $0.canReturn }
+        // A computer that left the account, or a sleeping cloud one, does not
+        // keep its folders in the list.
+        let cardId = presentation.project.id
+        let all = holders(cardId)
+        let holding = all.filter { $0.reachable || $0.canReturn }
         guard let first = holding.first(where: \.reachable) ?? holding.first else { continue }
-        let keys = folderHiddenKeys(presentation.project.id)
+        let keys = folderHiddenKeys(cardId)
         if let key = keys.sorted().first {
           hiddenMatched.append(HubHiddenEntry(key: key, name: presentation.project.displayName, computerKey: first.key, keys: keys))
-        } else {
-          placeLines[presentation.project.id] = hubLocalPlaceLine(holding)
+        } else if holding.contains(where: \.keepsCard) {
+          placeLines[cardId] = hubLocalPlaceLine(holding)
+          folderWaits[cardId] = hubFolderWait(all)
           nextPresentations.append(presentation)
+        } else {
+          awayCardIds.insert(cardId)
         }
       }
     } else {
       // The machine-only Hub (signed out, or an older server): every folder
       // is a card, less the ones removed from this list.
       nextPresentations = nextPresentations.filter { presentation in
-        let keys = folderHiddenKeys(presentation.project.id)
-        guard let key = keys.sorted().first else { return true }
-        hiddenMatched.append(HubHiddenEntry(key: key, name: presentation.project.displayName, computerKey: nil, keys: keys))
-        return false
-      }
-      for presentation in nextPresentations where identities[presentation.project.id] == nil {
-        placeLines[presentation.project.id] = hubLocalPlaceLine(holders(presentation.project.id))
+        let cardId = presentation.project.id
+        let keys = folderHiddenKeys(cardId)
+        if let key = keys.sorted().first {
+          hiddenMatched.append(HubHiddenEntry(key: key, name: presentation.project.displayName, computerKey: nil, keys: keys))
+          return false
+        }
+        guard identities[cardId] == nil else { return true }
+        let holding = holders(cardId)
+        guard holding.isEmpty || holding.contains(where: \.keepsCard) else {
+          awayCardIds.insert(cardId)
+          return false
+        }
+        placeLines[cardId] = hubLocalPlaceLine(holding)
+        folderWaits[cardId] = hubFolderWait(holding)
+        return true
       }
     }
     nextPresentations = hubRecentFirst(
@@ -574,7 +624,8 @@ struct HubCardBuild {
     hiddenMatched.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     return HubCardResult(
       merge: merge, presentations: nextPresentations, pass: accountPass,
-      identities: identities, placeLines: placeLines, hidden: hiddenMatched
+      identities: identities, placeLines: placeLines, folderWaits: folderWaits,
+      awayCardIds: awayCardIds, hidden: hiddenMatched
     )
   }
 }
