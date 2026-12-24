@@ -473,7 +473,7 @@ export function createAccountSettingsStore(args: {
       const changedAt = new Date(now()).toISOString();
       const written = cache.mutate((current, queue) => {
         const before = current.rows[cacheKey(scope, key)];
-        const last = key === LANE_TEMPLATES_KEY
+        const last: LastOnAccount = key === LANE_TEMPLATES_KEY
           ? {
               ...lastOnAccount(current, scope, key),
               times: editedLaneTemplateTimes(value, before, changedAt),
