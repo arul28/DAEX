@@ -178,6 +178,8 @@ type HeldLaunch = {
   brainReadAt: number;
   sizeReadAt: number;
   goneSince: number | null;
+  /** This attempt's clock is this app's. False for a found launch until it begins again: its times are the server's. */
+  ownClock: boolean;
   serverMessages: CloudLaunchMessage[];
   waiting: WaitingMessage[];
   delivering: boolean;
@@ -294,7 +296,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (held.get(snapshot.launchId) !== record) return;
     snapshot.sequence += 1;
     // The list shows this time: for one this app only found, when it ended.
-    snapshot.updatedAt = (!record.launch && snapshot.endedAt) || nowIso();
+    snapshot.updatedAt = (!record.ownClock && snapshot.endedAt) || nowIso();
     snapshot.queuedMessages = [...record.brainQueued, ...stillHere(record)];
     emit({ type: "launch-updated", launch: served(record) }, record);
     const finished = isChatLaunchTerminal(snapshot.phase) && !snapshot.queuedMessages.length && snapshot.cloud.computerLeft !== true;
@@ -343,6 +345,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       brainReadAt: 0,
       sizeReadAt: 0,
       goneSince: null,
+      ownClock: from.launch !== null,
       serverMessages: [],
       waiting: [],
       delivering: false,
@@ -364,6 +367,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     deps.onChatOpened?.({ outcome, waitMs: Date.now() - record.chatReadyAt });
     record.chatReadyAt = null;
   };
+
+  /** A launch this app only found can have failed long before this app read it. */
+  const failedAt = (record: HeldLaunch, server: CloudLaunchRecord): string => (record.ownClock ? nowIso() : new Date(server.updatedAt).toISOString());
 
   const fail = (record: HeldLaunch, error: unknown, endedAt = nowIso()): void => {
     const { snapshot } = record;
@@ -608,20 +614,18 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     }
     if (server.state === "failed") {
       const failure = new LaunchFailure(cloudLaunchFailureSentence(server));
-      // One this app only found can have failed long before this app saw it.
-      const failedAt = record.launch ? undefined : new Date(server.updatedAt).toISOString();
       if (record.launch && moved) deps.onStartFailed?.(null);
       if (!state.instanceId || !cloudLaunchAgentBegan(server)) {
         // Its lane is there: the card offers to start without the setup, and only that press reaches the computer (`startNow`).
         snapshot.laneCreated = cloudLaunchSetupFailed(server);
-        fail(record, failure, failedAt);
+        fail(record, failure, failedAt(record, server));
         return true;
       }
       // Its agent began: the computer's own launch is the one to hold, so Retry reaches the computer.
       const { attempt } = record;
       if (changed) publish(record);
       void bind(record).then(() => {
-        if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure, failedAt);
+        if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure, failedAt(record, server));
       });
       return true;
     }
@@ -848,7 +852,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (!server) return false;
     record.server = server;
     if (server.state === "cancelled") close(record, { endNote: server.endNote, kept: Boolean(server.keptComputerId) });
-    else if (server.state === "failed") fail(record, new LaunchFailure(cloudLaunchFailureSentence(server)));
+    else if (server.state === "failed") fail(record, new LaunchFailure(cloudLaunchFailureSentence(server)), failedAt(record, server));
     else if (server.state === "done" || server.sessionId) complete(record);
     else return false;
     return true;
@@ -1133,6 +1137,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     snapshot.laneCreated = false;
     snapshot.error = null;
     snapshot.startedAt = nowIso();
+    record.ownClock = true;
     snapshot.endedAt = null;
     delete snapshot.cloud.refusal;
     delete snapshot.cloud.fix;
