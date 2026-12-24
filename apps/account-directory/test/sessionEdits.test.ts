@@ -173,6 +173,22 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const settledAt = new Date(NOW + 5000).toISOString();
     expect(await peer()).toMatchObject({ title: "New name", settledAt });
     expect(await box.pending()).toMatchObject([{ sessionId: "peer", settledAt }]);
+
+    // Two devices at once: the newer unsettle ends before the older settle writes the saved row.
+    const { DB } = box.env;
+    const prepare = DB.prepare.bind(DB);
+    DB.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.includes("update cloud_chat_copies set settled_at")) return statement;
+      DB.prepare = prepare;
+      return { bind: (...values: unknown[]) => ({ run: async () => {
+        await box.call("POST", "", { sessionIds: ["peer"], edit: { settled: false } });
+        return await statement.bind(...values).run();
+      } }) } as unknown as D1PreparedStatement;
+    };
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { settled: true } });
+    expect(await peer()).toMatchObject({ settledAt: null });
+    expect(await box.pending()).toMatchObject([{ sessionId: "peer", settledAt: null }]);
   });
 
   it("ends a delete an older computer never does once the chat is used there again, never one a current computer will do", async () => {
