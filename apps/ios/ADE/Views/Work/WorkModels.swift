@@ -1466,6 +1466,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
     "cloud_disk_grow",
     "cloud_disk_limit",
     "tool_handoff",
+    WorkDevicePickFacts.variant,
   ]
 
   let id: String
@@ -1501,6 +1502,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   var toolHold: WorkToolHoldFacts? = nil
   /// `apple_phone_link`: the checked link "Open on this iPhone" opens; nil otherwise.
   var phoneLink: WorkApplePhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in this chat; nil otherwise.
+  var devicePick: WorkDevicePickFacts? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1551,7 +1554,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       timestamp: timestamp,
       wakeText: incoming.wakeText ?? wakeText,
       toolHold: incoming.toolHold ?? toolHold,
-      phoneLink: incoming.phoneLink ?? phoneLink
+      phoneLink: incoming.phoneLink ?? phoneLink,
+      devicePick: incoming.devicePick ?? devicePick
     )
   }
 }

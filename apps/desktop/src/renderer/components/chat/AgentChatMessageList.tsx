@@ -311,6 +311,8 @@ import { ProjectSecretRequestReceipt } from "./ProjectSecretCard";
 import { IntegrationConnectReceipt } from "./IntegrationConnectCard";
 import { CloudLaneApprovalReceipt } from "./CloudLaneApprovalCard";
 import { ApplePlanReceipt } from "./ApplePlanCard";
+import { DevicePickLine, DevicePickReceipt } from "./DevicePickLine";
+import { DEVICE_PICK_CARD_VARIANT, isDevicePickKind } from "../../../shared/devicePicks";
 import { ComposioConnectReceipt, ConnectionApprovalReceipt } from "./ConnectionApprovalCard";
 import { McpServerRequestReceipt } from "./LazyMcpServerCard";
 import { MachineRemovalReceipt } from "./MachineRemovalCard";
@@ -5017,6 +5019,17 @@ function renderEvent(
       );
     }
 
+    if (nativeCard?.kind === "apple-plan" && nativeCard.card.where) {
+      return (
+        <DevicePickReceipt
+          card={nativeCard.card}
+          resolution={isResolved ? (resolvedState ?? "cancelled") : null}
+          answers={options?.resolvedInputAnswers?.get(event.itemId)}
+          sessionId={options?.sessionId ?? null}
+        />
+      );
+    }
+
     if (nativeCard?.kind === "apple-plan") {
       return (
         <ApplePlanReceipt
@@ -5231,6 +5244,10 @@ function renderEvent(
     // take-over, with Take over / Done — hand back right here in the chat.
     if (event.variant === TOOL_HANDOFF_CARD_VARIANT || (event.variant === "browser_login_handoff" && event.toolHold)) {
       return <ToolHandoffCard card={event} sessionId={options?.sessionId ?? null} />;
+    }
+    // Where one kind of device work runs, with Change right on the line.
+    if (event.variant === DEVICE_PICK_CARD_VARIANT && event.devicePick && isDevicePickKind(event.devicePick.kind)) {
+      return <DevicePickLine pick={event.devicePick} sessionId={options?.sessionId ?? null} />;
     }
     // An MCP App: the page a server ships with a tool, run in the scene
     // sandbox. Where this build cannot host one (the web client) the card

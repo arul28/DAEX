@@ -258,7 +258,7 @@
 		A37A0000000000000000B0F1 /* CloudPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A0F1 /* CloudPreviews.swift */; };
 		C10D000000000000000B0001 /* CloudDashboardCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0001 /* CloudDashboardCards.swift */; };
 		C10D000000000000000B0002 /* CloudMachineScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0002 /* CloudMachineScreen.swift */; };
-		C10D000000000000000B0003 /* CloudLimitsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0003 /* CloudLimitsScreen.swift */; };
+		C10D000000000000000B0003 /* CloudAlwaysAllowedList.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */; };
 		C10D000000000000000B0004 /* CloudPhoneFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0004 /* CloudPhoneFormat.swift */; };
 		C1AD00000000000000AD0002 /* CloudAdPrice.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD00000000000000AD0001 /* CloudAdPrice.swift */; };
 		C10D000000000000000B0005 /* CloudSignInsCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0005 /* CloudSignInsCard.swift */; };
@@ -318,6 +318,8 @@
 		A9A1A9A1A9A1A9A1A9A1A906 /* WorkApplePhoneLinkCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */; };
 		A9A1A9A1A9A1A9A1A9A1A902 /* WorkApplePlanCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A901 /* WorkApplePlanCard.swift */; };
 		A9A1A9A1A9A1A9A1A9A1A908 /* WorkApplePlanPickLine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A907 /* WorkApplePlanPickLine.swift */; };
+		A9A1A9A1A9A1A9A1A9A1A912 /* WorkDevicePickModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A911 /* WorkDevicePickModel.swift */; };
+		A9A1A9A1A9A1A9A1A9A1A914 /* WorkDevicePickLine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A913 /* WorkDevicePickLine.swift */; };
 		E10000000000000000C0A7A1 /* WorkChatAccountNote.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */; };
 		E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */; };
 		E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */; };
@@ -1048,6 +1050,8 @@
 		A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApplePhoneLinkCard.swift; path = ADE/Views/Work/WorkApplePhoneLinkCard.swift; sourceTree = "<group>"; };
 		A9A1A9A1A9A1A9A1A9A1A901 /* WorkApplePlanCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApplePlanCard.swift; path = ADE/Views/Work/WorkApplePlanCard.swift; sourceTree = "<group>"; };
 		A9A1A9A1A9A1A9A1A9A1A907 /* WorkApplePlanPickLine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApplePlanPickLine.swift; path = ADE/Views/Work/WorkApplePlanPickLine.swift; sourceTree = "<group>"; };
+		A9A1A9A1A9A1A9A1A9A1A911 /* WorkDevicePickModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDevicePickModel.swift; path = ADE/Views/Work/WorkDevicePickModel.swift; sourceTree = "<group>"; };
+		A9A1A9A1A9A1A9A1A9A1A913 /* WorkDevicePickLine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDevicePickLine.swift; path = ADE/Views/Work/WorkDevicePickLine.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAccountNote.swift; path = ADE/Views/Work/WorkChatAccountNote.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignIn.swift; path = ADE/Views/Work/WorkProviderSignIn.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignInSteps.swift; path = ADE/Views/Work/WorkProviderSignInSteps.swift; sourceTree = "<group>"; };
@@ -1373,7 +1377,7 @@
 		A37A0000000000000000A0F1 /* CloudPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPreviews.swift; path = ADE/Views/Cloud/CloudPreviews.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0001 /* CloudDashboardCards.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudDashboardCards.swift; path = ADE/Views/Cloud/CloudDashboardCards.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0002 /* CloudMachineScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineScreen.swift; path = ADE/Views/Cloud/CloudMachineScreen.swift; sourceTree = "<group>"; };
-		C10D000000000000000A0003 /* CloudLimitsScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLimitsScreen.swift; path = ADE/Views/Cloud/CloudLimitsScreen.swift; sourceTree = "<group>"; };
+		C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAlwaysAllowedList.swift; path = ADE/Views/Cloud/CloudAlwaysAllowedList.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0004 /* CloudPhoneFormat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPhoneFormat.swift; path = ADE/Views/Cloud/CloudPhoneFormat.swift; sourceTree = "<group>"; };
 		C1AD00000000000000AD0001 /* CloudAdPrice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAdPrice.swift; path = ADE/Views/Cloud/CloudAdPrice.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0005 /* CloudSignInsCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSignInsCard.swift; path = ADE/Views/Cloud/CloudSignInsCard.swift; sourceTree = "<group>"; };
@@ -1697,7 +1701,7 @@
 				C1AE00000000000000A00004 /* CloudNoComputerPreviews.swift */,
 				C10D000000000000000A0001 /* CloudDashboardCards.swift */,
 				C10D000000000000000A0002 /* CloudMachineScreen.swift */,
-				C10D000000000000000A0003 /* CloudLimitsScreen.swift */,
+				C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */,
 				C10D000000000000000A0004 /* CloudPhoneFormat.swift */,
 				C1AD00000000000000AD0001 /* CloudAdPrice.swift */,
 				C10D000000000000000A0005 /* CloudSignInsCard.swift */,
@@ -2184,6 +2188,8 @@
 				A9A1A9A1A9A1A9A1A9A1A901 /* WorkApplePlanCard.swift */,
 				A9A1A9A1A9A1A9A1A9A1A903 /* WorkApplePlanModel.swift */,
 				A9A1A9A1A9A1A9A1A9A1A907 /* WorkApplePlanPickLine.swift */,
+				A9A1A9A1A9A1A9A1A9A1A911 /* WorkDevicePickModel.swift */,
+				A9A1A9A1A9A1A9A1A9A1A913 /* WorkDevicePickLine.swift */,
 				A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */,
 				D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */,
 				D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */,
@@ -3220,7 +3226,7 @@
 				C1AE00000000000000B00004 /* CloudNoComputerPreviews.swift in Sources */,
 				C10D000000000000000B0001 /* CloudDashboardCards.swift in Sources */,
 				C10D000000000000000B0002 /* CloudMachineScreen.swift in Sources */,
-				C10D000000000000000B0003 /* CloudLimitsScreen.swift in Sources */,
+				C10D000000000000000B0003 /* CloudAlwaysAllowedList.swift in Sources */,
 				C10D000000000000000B0004 /* CloudPhoneFormat.swift in Sources */,
 				C1AD00000000000000AD0002 /* CloudAdPrice.swift in Sources */,
 				C10D000000000000000B0005 /* CloudSignInsCard.swift in Sources */,
@@ -3578,6 +3584,8 @@
 				A9A1A9A1A9A1A9A1A9A1A902 /* WorkApplePlanCard.swift in Sources */,
 				A9A1A9A1A9A1A9A1A9A1A904 /* WorkApplePlanModel.swift in Sources */,
 				A9A1A9A1A9A1A9A1A9A1A908 /* WorkApplePlanPickLine.swift in Sources */,
+				A9A1A9A1A9A1A9A1A9A1A912 /* WorkDevicePickModel.swift in Sources */,
+				A9A1A9A1A9A1A9A1A9A1A914 /* WorkDevicePickLine.swift in Sources */,
 				A9A1A9A1A9A1A9A1A9A1A906 /* WorkApplePhoneLinkCard.swift in Sources */,
 				E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */,
 				E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */,

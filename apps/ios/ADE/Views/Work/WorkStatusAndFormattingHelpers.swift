@@ -1352,6 +1352,7 @@ func pendingInputResolutionLabel(for resolution: String) -> String {
   case "accepted": return "Accepted"
   case "declined": return "Declined"
   case "cancelled": return "Cancelled"
+  case "replaced": return "Replaced by a newer question"
   default: return resolution.replacingOccurrences(of: "_", with: " ").lowercased().adeSentenceCased
   }
 }
@@ -1360,7 +1361,7 @@ func pendingInputResolutionIcon(for resolution: String) -> String {
   switch resolution {
   case "accepted": return "checkmark.circle.fill"
   case "declined": return "xmark.circle.fill"
-  case "cancelled": return "minus.circle.fill"
+  case "cancelled", "replaced": return "minus.circle.fill"
   default: return "checkmark.circle"
   }
 }
@@ -1369,7 +1370,7 @@ func pendingInputResolutionTint(for resolution: String) -> ColorToken {
   switch resolution {
   case "accepted": return .success
   case "declined": return .danger
-  case "cancelled": return .secondary
+  case "cancelled", "replaced": return .secondary
   default: return .accent
   }
 }

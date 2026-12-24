@@ -119,3 +119,7 @@ bf19c8eb8f9162be096bdf21b226411125c47181:apps/desktop/src/main/services/chat/age
 # renamed to ephemeralSigningKey). Scoped to the original commit so the PR scan passes.
 4f0c42015d2a4f5c9263f7970dd1e1646bdb3add:apps/ios/ADE/Services/LaneShareGuestConnection.swift:generic-api-key:152
 182b2ab33cb37c69fc5004c3b35e2ca6c0d8f0b4:apps/ios/ADE/Services/LaneShareGuestConnection.swift:generic-api-key:68
+
+# Synthetic preview machine identifier in WorkDevicePickLine (PR #3754); the
+# working tree now uses a plainly fake placeholder value. Scoped to the initial commit.
+3de3b6b477814af5e8f06d3f2bf7d5ebd0fce638:apps/ios/ADE/Views/Work/WorkDevicePickLine.swift:generic-api-key:469

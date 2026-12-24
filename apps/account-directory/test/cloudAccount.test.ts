@@ -4498,9 +4498,9 @@ describe("ADE Cloud server launcher", () => {
       expect(madeCalls()[1]!.body!.resources).toEqual(expect.objectContaining({ cpu: 4, memory: 8 }));
     });
 
-    it.each<[string, Record<string, unknown>, "picked" | "capped" | null]>([
+    it.each<[string, Record<string, unknown>, "picked" | null]>([
       ["a size picked for the launch", {}, "picked"],
-      ["a default Small the agent limits keep", { sizeChoice: "capped" }, "capped"],
+      ["a default Small an older app's agent limits held (`capped`)", { sizeChoice: "capped" }, "picked"],
       ["a move the provider refuses", { sizeChoice: "default" }, null],
     ])("%s stays Small and records nothing", async (_label, choice, reason) => {
       await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, ...choice });
@@ -4532,11 +4532,11 @@ describe("ADE Cloud server launcher", () => {
     });
 
     // A Retry deletes the failed computer and starts a new one: at the size chosen now (the repository
-    // needed Medium since), and with the choice sent now (an agent whose limits were lowered sends "capped").
-    it.each<[string, "default" | "capped", string, { cpu: number; memory: number }]>([
-      ["a retry of a default launch after the repository needed Medium starts there", "default", "medium", { cpu: 4, memory: 8 }],
-      ["a retry the agent limits now hold at Small starts Small, and keeps that choice for a setup move", "capped", "small", { cpu: 2, memory: 4 }],
-    ])("%s", async (_label, retryChoice, sizeId, resources) => {
+    // needed Medium since), and with the choice sent now (an older app's agent limits send "capped", read as picked).
+    it.each<[string, "default" | "capped", string, string, { cpu: number; memory: number }]>([
+      ["a retry of a default launch after the repository needed Medium starts there", "default", "default", "medium", { cpu: 4, memory: 8 }],
+      ["a retry an older app holds at Small starts Small, and a setup move leaves it", "capped", "picked", "small", { cpu: 2, memory: 4 }],
+    ])("%s", async (_label, retryChoice, savedChoice, sizeId, resources) => {
       await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, sizeChoice: "default" });
       harness.insert("cloud_repo_sizes", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", size_id: "medium", launch_id: LAUNCH_2, recorded_at: clock });
       harness.exec("update cloud_launches set state = 'failed', error = 'The clone failed.' where launch_id = ?", LAUNCH);
@@ -4546,7 +4546,7 @@ describe("ADE Cloud server launcher", () => {
       expect(madeCalls()[1]!.body!.resources).toEqual(expect.objectContaining(resources));
       // What a setup move checks (`launchAutoSizeCheck`): the retry's own choice.
       const row = harness.row("select size_id, request_json from cloud_launches where launch_id = ?", LAUNCH) as { size_id: string; request_json: string };
-      expect([row.size_id, JSON.parse(row.request_json).sizeChoice]).toEqual([sizeId, retryChoice]);
+      expect([row.size_id, JSON.parse(row.request_json).sizeChoice]).toEqual([sizeId, savedChoice]);
     });
 
     it("moves only the launch's own computer", async () => {
@@ -5440,7 +5440,7 @@ describe("ADE Cloud automations", () => {
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
     harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
-    // The vault answers (a GitHub sign-in, no stored agent limits: the default): limits never read refuse spending.
+    // The vault answers with a GitHub sign-in.
     Object.assign(harness.env, {
       PUSH_RELAY_URL: "https://relay.test",
       ACTIVITY_RELAY: {
@@ -5514,20 +5514,6 @@ describe("ADE Cloud automations", () => {
     expect(await reportCheckout(harness, "github.com/acme/widgets", 99)).toBe("not_on_account");
     expect((await harness.send(OWNER, "PUT", `/cloud/automations/${idUnder("github.com/acme/widgets")}`, { ruleVersion: "2026-11-10T12:00:00.000Z", enabled: true, spec: spec([{ kind: "manual" }]) })).status).toBe(200);
     expect(harness.rows("select rule_id from cloud_automations order by rule_id").map((row) => row.rule_id)).toEqual([idUnder("github.com/acme/gadgets"), idUnder("github.com/acme/widgets")].sort());
-  });
-
-  it("two rules started at once can't both take the day's last computer", async () => {
-    for (const ruleId of ["first", "second"]) expect((await register(ruleId, { spec: spec([{ kind: "manual" }]) })).status).toBe(200);
-    harness.exec("update cloud_automations set limits_json = ?", JSON.stringify({ unattendedSpend: true, machinesPerDay: 1, maxShape: "4x16" }));
-    // The second rule's run starts while the first one's computer is being made.
-    let second: { state: string; reason: string | null } | null = null;
-    harness.net.after.push({ match: /POST .*\/instances$/, run: async () => {
-      second = await (await harness.send(OWNER, "POST", "/cloud/automations/second/run")).json() as { state: string; reason: string | null };
-    } });
-    const first = await (await harness.send(OWNER, "POST", "/cloud/automations/first/run")).json() as { state: string };
-    expect(first.state).toBe("running");
-    expect(second).toMatchObject({ state: "failed", reason: expect.stringContaining("1 new computer a day") });
-    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(1);
   });
 
   it("takes a webhook delivery only signed with the hook's own key, and one run per delivery", async () => {
@@ -5653,40 +5639,6 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(body.carriedOn).toEqual(carriedOn);
   });
 
-  // "May they start a Mac?" (`allowMacStart`): off until the person says yes, kept by a save of another field, and only a boolean.
-  it("PUT /cloud/limits keeps allowMacStart: off by default, on and off again, never dropped by another field's save", async () => {
-    seedAccount(harness, OWNER);
-    let stored: Row | null = null;
-    let revision = 0;
-    Object.assign(harness.env, {
-      PUSH_RELAY_URL: RELAY,
-      ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = new URL(String(input));
-          const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-          if (url.pathname === "/attention/account/vault/item") return reply({ item: stored });
-          if (url.pathname === "/attention/account/vault" && init?.method === "PUT") {
-            const item = (JSON.parse(String(init.body)) as { items: Row[] }).items[0]!;
-            revision += 1;
-            stored = { scope: item.scope, kind: item.kind, key: item.key, value: item.value, updatedAt: `2026-12-0${revision}T00:00:00.000Z` };
-            return reply({ ok: true, results: [{ status: "written" }] });
-          }
-          return reply({ ok: false }, 404);
-        },
-      },
-    });
-    const limits = async () => (await (await harness.send(OWNER, "GET", "/cloud/limits")).json() as { limits: Row }).limits;
-    const save = (changes: Row) => harness.send(OWNER, "PUT", "/cloud/limits", { limits: changes });
-    expect(await limits()).toMatchObject({ allowMacStart: false });
-    expect((await save({ allowMacStart: true })).status).toBe(200);
-    expect(await limits()).toMatchObject({ allowMacStart: true });
-    expect((await save({ machinesPerDay: 5 })).status).toBe(200);
-    expect(await limits()).toMatchObject({ allowMacStart: true, machinesPerDay: 5 });
-    expect((await save({ allowMacStart: "yes" })).status).toBe(400);
-    expect((await save({ allowMacStart: false })).status).toBe(200);
-    expect(await limits()).toMatchObject({ allowMacStart: false, machinesPerDay: 5 });
-  });
-
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {
     seedAccount(harness, OWNER);
     let stored: Row | null = null;
@@ -5710,7 +5662,8 @@ describe("ADE Cloud account data and event wakes", () => {
     });
     const limits = async () => (await (await harness.send(OWNER, "GET", "/cloud/limits")).json() as { limits: Row }).limits;
     const save = (changes: Row) => harness.send(OWNER, "PUT", "/cloud/limits", { limits: changes });
-    expect(await limits()).toMatchObject({ alwaysAllow: [] });
+    // An older app can't read the answer without its own limits fields: it gets that app's defaults.
+    expect(await limits()).toMatchObject({ unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", allowMacStart: false, alwaysAllow: [] });
 
     const rules = [
       { id: "ignored", scope: "project", os: "linux", target: "GitHub.com/Acme/Widgets", label: "Acme/Widgets", createdAt: 1000 },
@@ -5725,7 +5678,7 @@ describe("ADE Cloud account data and event wakes", () => {
         { id: "chat:iphone:chat_9", scope: "chat", os: "iphone", target: "chat_9", label: "Checkout test", createdAt: 3000 },
       ],
     });
-    // Saving another field preserves alwaysAllow untouched.
+    // An older app's save of its own field passes through and leaves the rules untouched.
     expect((await save({ machinesPerDay: 5 })).status).toBe(200);
     expect(await limits()).toMatchObject({
       machinesPerDay: 5,

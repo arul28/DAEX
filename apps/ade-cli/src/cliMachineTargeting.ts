@@ -1048,8 +1048,25 @@ export async function createMachineRemoteConnection(
   };
 
   /** The other machine's answer, and its display name when the brain says it. */
-  let targetName = machine;
+  let targetName = options.cloudRunner?.label ?? machine;
+  /**
+   * A computer's first command makes this chat's copy of its code there, which
+   * can take minutes. The command itself hasn't run then, so it is sent again
+   * until the copy is ready.
+   */
   const callRemoteAnswer = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
+    const giveUpAt = Date.now() + WORK_COPY_READY_WAIT_MS;
+    for (let told = false; ; told = true) {
+      try {
+        return await callRemoteAnswerOnce(method, params);
+      } catch (error) {
+        if (!isWorkCopyPreparing(error) || Date.now() >= giveUpAt) throw error;
+        if (!told) process.stderr.write(`· Copying this chat's code to ${targetName} for the first time. The command runs when it's there.\n`);
+        await new Promise((resolve) => setTimeout(resolve, WORK_COPY_READY_POLL_MS));
+      }
+    }
+  };
+  const callRemoteAnswerOnce = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
     // A verb that runs long there too (an iOS build, a Gradle install, a test
     // run): this brain waits that verb's own budget for it, so this end
     // waits longer still, and says on stderr that it is waiting.
@@ -2055,6 +2072,18 @@ function machineRefusal(error: unknown, machine: string): unknown {
   return new CliToolError(error.message, { machine, ...(error.data !== undefined ? { data: error.data as JsonObject } : {}) });
 }
 
+/** How long the first command on a computer waits for the copy of the chat's code there. */
+const WORK_COPY_READY_WAIT_MS = 15 * 60_000;
+const WORK_COPY_READY_POLL_MS = 5_000;
+
+/** `work_copy_preparing` (`adeRpcServer.ts`): nothing ran, and the copy goes on being made there. An older brain between them drops the code. */
+function isWorkCopyPreparing(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+  const data = details && isRecord(details.data) ? details.data : null;
+  return data?.code === "work_copy_preparing" || /^The copy of this chat's code on .+ is still being made/.test(error.message);
+}
+
 function isShellOrTerminalAction(params: JsonObject): boolean {
   const toolArgs = isRecord(params.arguments) ? params.arguments : null;
   return params.name === "run_ade_action" && (toolArgs?.domain === "pty" || toolArgs?.domain === "terminal");
@@ -2541,6 +2570,8 @@ export async function ensureCloudRunnerTarget(
         os,
         ...(size ? { size } : {}),
         ...(projectOrigin ? { projectOrigin } : {}),
+        // Whose pick covers the start: "Where should iPhone work run?" and its siblings.
+        ...(deviceKind === "ios" || deviceKind === "android" ? { deviceKind } : os === "mac" && deviceKind ? { deviceKind: "mac" } : {}),
       },
     });
     const payload = isRecord(answer) && isRecord(answer.result) ? answer.result : answer;

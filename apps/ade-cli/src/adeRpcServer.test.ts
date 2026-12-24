@@ -480,6 +480,10 @@ function createRuntime() {
       addComment: vi.fn(async ({ body }: { body: string }) => ({ id: "comment-new", body })),
     },
     agentChatService: {
+      // Nobody picked where device work runs.
+      setDevicePickHost: vi.fn(),
+      getSessionOrchestrationParentId: vi.fn(() => null),
+      getChatDevicePick: vi.fn(() => null),
       // null: no balanced account is picked, so the CLI runs on the machine's own login.
       pickNewCliSessionAccount: vi.fn(() => null),
       listSessions: vi.fn(async () => [
@@ -5448,10 +5452,7 @@ describe("ADE Cloud actions over the brain", () => {
 
   it("rejects oversized or malformed remoteWork.argv instead of falling back to startupCommand", async () => {
     const { runtime } = createRuntime();
-    (runtime.laneService as any).getPrimaryLane = () => ({
-      laneId: "lane-primary",
-      worktreePath: runtime.projectRoot,
-    });
+    (runtime.laneService as any).getPrimaryLane = () => ({ laneId: "lane-primary", worktreePath: runtime.projectRoot });
     const createTerminal = vi.fn(async () => ({ id: "pty-1" }));
     (runtime.ptyService as any).createTerminal = createTerminal;
     const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
@@ -5460,20 +5461,10 @@ describe("ADE Cloud actions over the brain", () => {
     const oversized = await callTool(handler, "run_ade_action", {
       domain: "pty",
       action: "create",
-      args: {
-        startupCommand: "asc apps list",
-        remoteWork: {
-          scratch: true,
-          exitWhenDone: true,
-          argv: ["asc", ...Array.from({ length: 1_000 }, (_, i) => `--arg-${i}`)],
-        },
-      },
+      args: { startupCommand: "asc apps list", remoteWork: { scratch: true, exitWhenDone: true, argv: ["asc", ...Array.from({ length: 1_000 }, (_, i) => `--arg-${i}`)] } },
     });
     expect(oversized?.isError).toBe(true);
-    expect(oversized?.error).toMatchObject({
-      code: JsonRpcErrorCode.invalidParams,
-      data: expect.objectContaining({ code: "argv_too_long" }),
-    });
+    expect(oversized?.error).toMatchObject({ code: JsonRpcErrorCode.invalidParams, data: expect.objectContaining({ code: "argv_too_long" }) });
 
     for (const remoteWork of [
       { scratch: true, exitWhenDone: true, argv: ["asc", 123] },
@@ -5483,16 +5474,10 @@ describe("ADE Cloud actions over the brain", () => {
       const malformed = await callTool(handler, "run_ade_action", {
         domain: "pty",
         action: "create",
-        args: {
-          startupCommand: "asc apps list",
-          remoteWork,
-        },
+        args: { startupCommand: "asc apps list", remoteWork },
       });
       expect(malformed?.isError).toBe(true);
-      expect(malformed?.error).toMatchObject({
-        code: JsonRpcErrorCode.invalidParams,
-        data: expect.objectContaining({ code: "invalid_argv" }),
-      });
+      expect(malformed?.error).toMatchObject({ code: JsonRpcErrorCode.invalidParams, data: expect.objectContaining({ code: "invalid_argv" }) });
     }
     expect(createTerminal).not.toHaveBeenCalled();
   });

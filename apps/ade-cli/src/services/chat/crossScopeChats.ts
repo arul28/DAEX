@@ -603,7 +603,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     lockedSave(movedParentsPath, () => mergeGrantsFromDisk({ setAside: true }), () => movedParentGrants, "moved_parents");
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
-    runtime.agentChatService?.permissionLevelOf(sessionId) != null;
+    runtime.agentChatService?.permissionLevelOf(sessionId) != null
+    || runtime.sessionService?.get(sessionId) != null;
 
   /** Every runtime open on this machine: projects, personal chats, scouts. Never boots one. */
   const openRuntimes = async (): Promise<AdeRuntime[]> => {

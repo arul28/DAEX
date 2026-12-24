@@ -1,6 +1,6 @@
 ---
 name: daex-cloud
-description: "Before DAEX Cloud work (`daex cloud`): account plan prices/features, computer/lane/agent limits, credits, Cloud iPhone (iOS Simulator) usage. Check if a new lane can start, size/start/follow/retry/cancel cloud lanes (Android, Docker, Windows VM), explain refusal, propose cleanup (`daex cloud lanes --stale`, free/delete), manage saved chats, CLI copies, backups, server jobs. Computers: list, sleep, wake, resize request, work-state, clear caches, delete. Agents start lanes, never create computers. Need free disk? `daex cloud resize --free`. On Cloud before suggesting new hosted services/tools (database, email API, auth): `daex cloud recommend`."
+description: "Before DAEX Cloud work (`daex cloud`): account plan prices/features, computer/lane limits, credits, Cloud iPhone (iOS Simulator) usage. Check if a new lane can start, size/start/follow/retry/cancel cloud lanes (Android, Docker, Windows VM), explain refusal, propose cleanup (`daex cloud lanes --stale`, free/delete), manage saved chats, CLI copies, backups, server jobs. Computers: list, sleep, wake, resize request, work-state, clear caches, delete. Agents start lanes, never create computers. Need free disk? `daex cloud resize --free`. On Cloud before suggesting new hosted services/tools (database, email API, auth): `daex cloud recommend`."
 ---
 
 # DAEX Cloud
@@ -85,14 +85,14 @@ You start lanes on DAEX Cloud; each new lane gets its own computer at the size y
 
 `daex chat create --machine cloud --launch-id <a new UUID> --provider <p> --model <id> --prompt "<task>"` starts a lane with a chat (the model is required, as for every launch).
 `daex lanes create --machine cloud --launch-id <a new UUID> --name "<name>"` makes the lane alone, with no chat.
-Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `size` (`small`/`medium`/`large`/`xlarge`), `os` (`mac`), and `launch_id`, and the `daex` tool takes `--machine cloud` on `chat create`, `lanes create`, `chat launch-status`, `chat launch`, and `chat launch-cancel` (plus machine-agnostic `daex cloud …` commands). Terminal CLI calls outside a DAEX chat and DAEX MCP calls both use the account's agent limits and native approval cards (below).
+Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `size` (`small`/`medium`/`large`/`xlarge`), `os` (`mac`), and `launch_id`, and the `daex` tool takes `--machine cloud` on `chat create`, `lanes create`, `chat launch-status`, `chat launch`, and `chat launch-cancel` (plus machine-agnostic `daex cloud …` commands). Terminal CLI calls outside a DAEX chat and DAEX MCP calls both ask the person on native approval cards (below).
 
 - Size: leave out `--size` to use the person's saved size (`defaultSize`). Small uses no credits, so prefer it; Medium when Small is too slow. Large or X-Large (full computers) only for Android, Docker or a Windows VM: pass `--size large` (or `xlarge`) when you start the lane. With no `--size`, a Small whose setup runs out of memory moves to Medium once by itself (the launch says so), and that repository starts at Medium after that; a size you pass stays, so passing `--size small` turns this off.
-- macOS (`--os mac`): when `mac` is present in `daex cloud status`, `daex chat create --machine cloud --os mac --launch-id <a new UUID> --provider <p> --model <id> --prompt "<task>"` (or `daex lanes create --machine cloud --os mac ...`, or `chat_start`/`lanes_create` over MCP with `machine: "cloud"`, `os: "mac"`) starts a DAEX Cloud Mac (one shape, no `--size`). When both `unattendedSpend` and `allowMacStart` are enabled in agent limits, full-auto chats, terminal CLI, and DAEX MCP can start a Cloud Mac within limits; otherwise DAEX asks the person on an approval card. Read its per-minute credit rate and idle-stop minutes from `status.mac` (or `pricing` in `status`).
+- macOS (`--os mac`): when `mac` is present in `daex cloud status`, `daex chat create --machine cloud --os mac --launch-id <a new UUID> --provider <p> --model <id> --prompt "<task>"` (or `daex lanes create --machine cloud --os mac ...`, or `chat_start`/`lanes_create` over MCP with `machine: "cloud"`, `os: "mac"`) starts a DAEX Cloud Mac (one shape, no `--size`). DAEX asks the person on an approval card, a full-auto chat too, unless they always allowed Macs for this chat, scout, project or all agents. Read its per-minute credit rate and idle-stop minutes from `status.mac` (or `pricing` in `status`).
 - Push the branch first. The lane starts from the pushed copy; uncommitted changes stay here.
 - The approval card asks the person in your chat, with the size and its credits rate. An expired card means no. The command waits for the answer: keep it running (or keep polling it) until it prints the outcome. A card that closed before anyone answered (your turn stopped, or the computer restarted or moved) is not a no: nothing was done, and you can ask again.
-- In a full-auto chat, an automation, a terminal CLI call with no DAEX chat, or a DAEX MCP app, DAEX applies the account's agent limits (`agents` in the status): only sizes in `sizesAllowed`, at most `newComputersLeftToday` new computers today (and `allowMacStart` for `--os mac` when `unattendedSpend` is on). Each new lane counts one. A person in the DAEX UI never counts.
-- Whenever a person's yes is required (above limits, `unattendedSpend` off, `--os mac` without `allowMacStart`, a size change, deleting a computer, looser agent limits): in a DAEX chat the card appears in that chat; from a terminal CLI or DAEX MCP call, DAEX opens a native approval card in the DAEX desktop app and sends an actionable push notification to signed-in phones, waiting up to 5 minutes for the answer (and printing `--launch-id` so the call can be resumed). An automation run still has nobody watching and is refused.
+- A new computer always asks the person, in a full-auto chat too. It starts without asking only when they picked an always-allow option on an earlier card (`daex cloud always-allowed --text` lists them) and credits are left. An automation run never asks: it and its agent start what they need (Linux, a Mac, the iPhone) while there are credits and computers left. So save an automation only when the person asked for one.
+- Where the person is asked (a new lane, a size change, deleting a computer): in a DAEX chat the card appears in that chat; from a terminal CLI or DAEX MCP call, DAEX opens a native approval card in the DAEX desktop app and sends an actionable push notification to signed-in phones, waiting up to 5 minutes for the answer (and printing `--launch-id` so the call can be resumed). DAEX MCP and a Mac from a terminal always ask. An automation run has nobody watching, so its size changes and its deletes of a computer it didn't make are refused.
 - A CLI session (Claude Code, Codex and others in a terminal) can be the first thing in a new cloud lane, but only from the DAEX app: the person picks CLI and Run on: DAEX Cloud. From the command line, start a chat or the lane alone.
 - One computer holds one lane. On a cloud computer, never plain `daex lanes create`: start a new lane on DAEX Cloud.
 - Right after a new cloud lane starts, old-history commands (`git blame`, `git log -p`, diffs of old commits) can be slow for the first minutes while its history downloads in the background.
@@ -122,9 +122,8 @@ Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `s
 | the computer's disk is full | Grow it (`daex cloud resize --free`, What you manage), or clear caches. |
 | Sign in to DAEX to use DAEX Cloud | The person signs in to DAEX in the app. |
 | isn't available on this account | Tell the person. Never ask for a key. |
-| your agents hit today's limit | Tell the person; the sentence names the setting. No retry today. |
-| agents may pick up to a size | Pick an allowed size, or ask the person. |
-| DAEX has no chat to ask you in | Open the DAEX desktop app or sign in on your phone so DAEX can show the approval card, or raise your agent limits in Settings › DAEX Cloud. |
+| starts only with the person's yes | Ask the person to start it, or run it from a DAEX chat so the card can show. |
+| DAEX has no chat to ask you in | Open the DAEX desktop app or sign in on your phone so DAEX can show the approval card. |
 | the person said no, or nobody answered | Stop. Don't ask again in a loop. |
 | credits are used up (Cloud iPhone) | Tell the person, with the reset day (`daex cloud status --text`). A paid plan can turn on extra credits in Settings › DAEX Cloud; the free plan picks a plan. |
 | already holds a lane, or belongs to the archived lane | Start a new lane on DAEX Cloud, or the person restores that lane. |
@@ -173,7 +172,8 @@ warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 `iphone` is in `daex cloud status` only when the account has the DAEX Cloud
 iPhone. Let `daex apple plan <preview|my-iphone|share|ship|test> --ask --text` handle target
 selection and spend consent (never spend credits silently, and on a DAEX Cloud
-Mac run `daex apple` directly on that Mac's own simulator).
+Mac run `daex apple` directly on that Mac's own simulator). One yes covers
+restarts of the same phone; DAEX asks again only when the price goes up.
 
 - Read live credit rates and usage from `daex cloud status --text`
   (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).
@@ -232,7 +232,7 @@ cards, they are watching).
 ## What you manage
 
 You may read and manage every computer on the account: `daex cloud status`,
-`list`, `hours`, `limits`, `work-state`, `sleep`, `wake`, `update`, a size
+`list`, `hours`, `always-allowed`, `work-state`, `sleep`, `wake`, `update`, a size
 change request (`daex cloud resize --request`), your own disk
 (`daex cloud resize --free`), clearing caches with its card, and `delete` with
 its card. The account's lanes, saved chats, CLI copies, lane backups and

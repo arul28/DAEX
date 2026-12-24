@@ -778,107 +778,105 @@ describe("createAgentChatService", () => {
         onEvent: (event: AgentChatEventEnvelope) => after.push(event),
       }).service;
       const sent = () => after.filter((event) => event.event.type === "user_message");
-      const answer = () => restarted.respondToInput({
-        sessionId: session.id,
-        itemId: "cut-off-approval",
-        decision,
-      });
+      const answer = () => restarted.respondToInput({ sessionId: session.id, itemId: "cut-off-approval", decision });
       await answer();
       expect(sent()).toHaveLength(1);
       expect(sent()[0]?.event).toMatchObject({ metadata: { pendingInputAnswer: { itemId: "cut-off-approval" } } });
-      expect(after).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }),
-      }));
+      expect(after).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }) }));
       expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
-      // The turn that waited on the person ends as done, not "Interrupted", and without a chime.
-      expect(after).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }),
-      }));
+      expect(after).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }) }));
       await answer();
       expect(sent()).toHaveLength(1);
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();
     });
 
-    // The reported case: a question waits, the cloud computer sleeps, and the
-    // person answers after it wakes. The answer reaches the agent as a message
-    // that no client draws, with no notice: the answered card is the record.
     it("sends a question's answer after a restart as a hidden message, with no notice", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       await first.service.sendMessage({ sessionId: session.id, text: "Find the missing usage row." }, { awaitDispatch: true });
-      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
-        event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
       void first.service.requestChatInput({
-        chatSessionId: session.id,
-        title: "Sign-in",
-        body: "How did you sign in?",
+        chatSessionId: session.id, title: "Sign-in", body: "How did you sign in?",
         questions: [{ id: "how", header: "Sign-in", question: "How did you sign in?", allowsFreeform: true }],
       }).catch(() => {});
-      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
-        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-      } => event.event.type === "approval_request");
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }> } => event.event.type === "approval_request");
       await flushAllQueuedTranscriptWrites();
       installRealTranscriptParser();
 
-      // Two restarts in a row (a cloud computer that sleeps twice): the chat
-      // still waits on the person after each, until they answer the card.
       first.sessionService.end({ sessionId: session.id, status: "detached" });
       const between = createService({ laneService: first.laneService, sessionService: first.sessionService }).service;
       await between.getChatTranscript({ sessionId: session.id });
       await expect(between.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       first.sessionService.end({ sessionId: session.id, status: "detached" });
       const after: AgentChatEventEnvelope[] = [];
-      const restarted = createService({
-        laneService: first.laneService,
-        sessionService: first.sessionService,
-        onEvent: (event: AgentChatEventEnvelope) => after.push(event),
-      }).service;
+      const restarted = createService({ laneService: first.laneService, sessionService: first.sessionService, onEvent: (event: AgentChatEventEnvelope) => after.push(event) }).service;
       await restarted.getChatTranscript({ sessionId: session.id });
       await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       expect(readPersistedChatState(session.id).awaitingInput).toBe(true);
-      await restarted.respondToInput({
-        sessionId: session.id,
-        itemId: card.event.itemId,
-        decision: "accept",
-        answers: { how: "Inside DAEX" },
-      });
+      await restarted.respondToInput({ sessionId: session.id, itemId: card.event.itemId, decision: "accept", answers: { how: "Inside DAEX" } });
       const sent = after.filter((event) => event.event.type === "user_message");
       expect(sent).toHaveLength(1);
-      expect(sent[0]?.event).toMatchObject({
-        text: expect.stringContaining("Inside DAEX"),
-        metadata: { pendingInputAnswer: { itemId: card.event.itemId } },
-      });
-      expect(after).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }),
-      }));
+      expect(sent[0]?.event).toMatchObject({ text: expect.stringContaining("Inside DAEX"), metadata: { pendingInputAnswer: { itemId: card.event.itemId } } });
+      expect(after).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }) }));
       expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
-      // Answered: the chat no longer waits on the person.
       await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
       restarted.forceDisposeAll();
       between.forceDisposeAll();
       first.service.forceDisposeAll();
     });
 
-    // The busy list decides whether a DAEX Cloud computer may sleep: a working
-    // agent counted as waiting is cut off in the middle of its turn.
+    it("keeps a device card over a restart, takes one answer to it, and reads only the person's own messages", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const host = () => ({ pickFor: () => null, onPersonMessage: vi.fn(), answerAfterRestart: vi.fn(async () => {}), panel: vi.fn(), set: vi.fn(), askNow: vi.fn(), personChose: vi.fn() });
+      const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      void first.service.requestChatInput({
+        chatSessionId: session.id, title: "Where should iPhone work run?", body: "Where should iPhone work run?", blocking: false,
+        providerMetadata: { applePlanChoice: { v: 1, planId: "where:1", intent: "preview", question: "Where should iPhone work run?", options: [{ id: "machine:57d1000000000000", label: "Mac Studio", costKind: "free" }], where: { kind: "ios", scopes: ["chat"], defaultScope: "chat" } } },
+        questions: [{ id: "apple_plan_option", header: "Where", question: "Where should iPhone work run?", options: [{ label: "Mac Studio", value: "machine:57d1000000000000" }] }],
+      }).catch(() => {});
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }> } => event.event.type === "approval_request");
+      await flushAllQueuedTranscriptWrites();
+      installRealTranscriptParser();
+
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
+      const restarted = createService({ laneService: first.laneService, sessionService: first.sessionService }).service;
+      const picks = host();
+      restarted.setDevicePickHost(picks);
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
+      expect(restarted.openDeviceCards(session.id).map((request) => request.itemId)).toEqual([card.event.itemId]);
+      expect(restarted.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual([card.event.itemId]);
+
+      await restarted.sendMessage({ sessionId: session.id, text: "use the mac studio" }, { awaitDispatch: true, author: { kind: "guest", userId: "u2", name: "Guest" } });
+      await Promise.resolve();
+      expect(picks.onPersonMessage).not.toHaveBeenCalled();
+
+      const answer = { sessionId: session.id, itemId: card.event.itemId };
+      expect(restarted.isUserOnlyPendingInput({ sessionId: session.id, itemId: card.event.itemId })).toBe(true);
+      await expect(restarted.approveToolUseAsAgent({ ...answer, decision: "accept" })).rejects.toThrow(/only the user/i);
+      await expect(restarted.approveToolUse({ ...answer, decision: "accept" })).rejects.toThrow(/only the user/i);
+      expect(restarted.openDeviceCards(session.id)).toHaveLength(1);
+      await restarted.respondToDaexCard({ ...answer, decision: "decline" });
+      await restarted.respondToInput({ ...answer, decision: "accept", answers: { apple_plan_option: ["machine:57d1000000000000"] } });
+      expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), "no"]]);
+      expect(restarted.openDeviceCards(session.id)).toEqual([]);
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
     it("counts work past or behind an open card as busy, and a card with nothing running as waiting", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       await service.sendMessage({ sessionId: session.id, text: "Run the checks." }, { awaitDispatch: true });
-      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
-        event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
       const clock = vi.spyOn(Date, "now");
       const start = Date.now();
       const agentRuns = async (itemId: string, at: number) => {
         clock.mockReturnValue(at);
-        mockState.emitCodexPayload({
-          jsonrpc: "2.0",
-          method: "item/started",
-          params: { turnId: "turn-1", item: { id: itemId, type: "commandExecution", command: "npm test", cwd: "/tmp", status: "inProgress" } },
-        });
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId: "turn-1", item: { id: itemId, type: "commandExecution", command: "npm test", cwd: "/tmp", status: "inProgress" } } });
         await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "command" && event.event.itemId === itemId);
       };
       try {
@@ -888,12 +886,7 @@ describe("createAgentChatService", () => {
         await agentRuns("same-step", start + 1_000);
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: false }]);
         expect(service.hasKeepAwakeWorkloads()).toBe(false);
-        // A subagent works on while the main agent waits on its card: the computer must stay up for it.
-        const subagent = (method: string, item: Record<string, unknown>) => mockState.emitCodexPayload({
-          jsonrpc: "2.0",
-          method,
-          params: { turnId: "turn-1", item: { type: "collabAgentToolCall", senderThreadId: "thread-1", receiverThreadIds: ["child-1"], ...item } },
-        });
+        const subagent = (method: string, item: Record<string, unknown>) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turnId: "turn-1", item: { type: "collabAgentToolCall", senderThreadId: "thread-1", receiverThreadIds: ["child-1"], ...item } } });
         subagent("item/started", { id: "spawn", tool: "spawnAgent", status: "inProgress", prompt: "Look into it", agentsStates: {} });
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: true }]);
         expect(service.hasKeepAwakeWorkloads()).toBe(true);

@@ -149,6 +149,12 @@ export type MachineCallRequest = {
    * device release). True: always.
    */
   wake?: boolean;
+  /**
+   * May the caller use this machine for what it asks? Read once the machine is
+   * known and before anything of it is started; a throw is the call's answer.
+   * `ownRunner`: the caller chat's own borrowed cloud computer.
+   */
+  authorize?: (machine: { machineKey: string; onMac: boolean; ownRunner: boolean }) => Promise<void>;
   /** Told while a start this call made waits for the computer (`MachineWakeProgress`). */
   onWakeProgress?: (progress: MachineWakeProgress) => void;
   /**
@@ -765,17 +771,27 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
    * not have run there" is no answer an agent can act on for a read.
    */
   const call = async (input: MachineCallRequest): Promise<MachineCallResult> => {
+    let authorized = false;
     const way = newAttempt(callLabel(input.method.trim(), isRecord(input.params) ? input.params : {}), input.onWakeProgress);
-    return await throughSleep(way, replaySafeCall(input), () => callReplayingReads(input, way));
+    return await throughSleep(way, replaySafeCall(input), () => callReplayingReads(input, way, () => authorized, () => { authorized = true; }));
   };
 
-  const callReplayingReads = async (input: MachineCallRequest, way: CallAttempt): Promise<MachineCallResult> => {
+  const callReplayingReads = async (
+    input: MachineCallRequest,
+    way: CallAttempt,
+    isAuthorized: () => boolean,
+    markAuthorized: () => void,
+  ): Promise<MachineCallResult> => {
     let attempt = 0;
     // A replay goes to the machine the first try picked, by its id: a name the
     // directory matches to another machine meanwhile must not move it.
     for (;;) {
       try {
-        return await callOnce(way.machine ? { ...input, machine: way.machine.machineKey } : input, way);
+        return await callOnce(
+          way.machine ? { ...input, machine: way.machine.machineKey, authorized: isAuthorized() } : { ...input, authorized: isAuthorized() },
+          way,
+          markAuthorized,
+        );
       } catch (error) {
         const comingBack = error instanceof MachineConnectionDroppedError
           || (attempt > 0 && (error instanceof MachineUnreachableError || error instanceof MachineOfflineError));
@@ -809,7 +825,11 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       ? `${params.arguments.domain}.${params.arguments.action}`
       : method;
 
-  const callOnce = async (input: MachineCallRequest, attempt: CallAttempt): Promise<MachineCallResult> => {
+  const callOnce = async (
+    input: MachineCallRequest & { authorized?: boolean },
+    attempt: CallAttempt,
+    markAuthorized?: () => void,
+  ): Promise<MachineCallResult> => {
     const method = input.method.trim();
     const params = isRecord(input.params) ? { ...input.params } : {};
     assertForwardable(method, params);
@@ -822,6 +842,11 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       const checked = await options.checkRemoteWorkTarget(selected, input.caller?.chatSessionId?.trim() || null);
       allowAutoClone = checked?.allowAutoClone === true;
       forbidWake = checked?.forbidWake === true;
+    }
+    // Once per call: a replay goes to the machine the first try was allowed on.
+    if (!input.authorized) {
+      await input.authorize?.({ machineKey: selected.machineKey, onMac: targetPathPlatform(selected.platform ?? null) === "darwin", ownRunner: forbidWake });
+      markAuthorized?.();
     }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
     // Borrowed DAEX Cloud runners (`forbidWake`) are never woken here behind `cloud.runner_ensure`'s approval gate.

@@ -3576,6 +3576,8 @@ export type SyncRemoteCommandAction =
   | "chat.setRootFullAccess"
   | "chat.getDeviceSources"
   | "chat.setDeviceSource"
+  | "chat.getDevicePick"
+  | "chat.setDevicePick"
   | "chat.handoff"
   | "chat.startSideChat"
   | "chat.endSideChat"

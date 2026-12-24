@@ -698,15 +698,15 @@ export function AskQuestionComposer({
   const about = description && !saysOnlyThatItAsks(description) && !questions.some((entry) => entry.question.trim() === description)
     ? description
     : null;
-  const cloudLimits = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
+  const alwaysAllowedLink = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
     <button
       type="button"
-      data-testid="ask-question-cloud-limits-link"
+      data-testid="ask-question-cloud-always-allowed-link"
       onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
       className="ade-pc-btn ade-pc-push"
       data-kind="quiet"
     >
-      What agents may do
+      Always allowed
     </button>
   ) : null;
 
@@ -928,7 +928,7 @@ export function AskQuestionComposer({
                   {option.label}
                 </button>
               ))}
-              {cloudLimits}
+              {alwaysAllowedLink}
             </div>
           </>
         ) : (
@@ -1047,7 +1047,7 @@ export function AskQuestionComposer({
                   </div>
                 ) : null}
                 <div className="ade-pq-buttons">
-                  {cloudLimits}
+                  {alwaysAllowedLink}
                   <button type="button" disabled={responding} data-testid="ask-question-decline" onClick={onDecline} className="ade-pc-btn" data-kind="quiet">
                     {AGENT_CARD_LABELS.notNow}
                     <kbd aria-hidden>esc</kbd>

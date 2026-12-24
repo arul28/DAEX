@@ -874,17 +874,17 @@ struct CloudPhoneList: Decodable {
   let account: CloudPhoneAccount?
 }
 
-struct CloudPhoneLimits: Decodable, Equatable {
-  let unattendedSpend: Bool
-  let machinesPerDay: Int
-  let maxShape: String
-  let preset: String
-  /// Older apps' limit on paid extra disk (no longer sold since Pricing v2), in cents a month. Kept as saved; never a limit.
-  let extraDiskMonthCents: Int?
-  /// "May they start a Mac?" (`CloudAgentLimits.allowMacStart`); nil from an older computer or server, read as no.
-  var allowMacStart: Bool? = nil
-  /// Saved always-allow rules (`CloudAgentLimits.alwaysAllow`); nil from an older computer or server, read as empty.
-  var alwaysAllow: [CloudAgentAlwaysAllowRule]? = nil
+/// The account's saved always-allow rules, as a connected computer answers them
+/// (`cloud.read limits`; the name dates from when agent limits sat beside them).
+struct CloudAlwaysAllowed: Decodable, Equatable {
+  let alwaysAllow: [CloudAgentAlwaysAllowRule]
+
+  private enum CodingKeys: String, CodingKey { case alwaysAllow }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    alwaysAllow = (try? c.decodeIfPresent([CloudAgentAlwaysAllowRule].self, forKey: .alwaysAllow)) ?? []
+  }
 }
 
 /// A make, copy or move the phone started in the background (`make_status`).

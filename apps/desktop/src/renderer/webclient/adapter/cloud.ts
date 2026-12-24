@@ -3,7 +3,7 @@ import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
 import type {
-  CloudAgentLimits,
+  CloudAlwaysAllow,
   CloudMachineActionArgs,
   CloudMachineActionResult,
   CloudMachinesResult,
@@ -18,7 +18,7 @@ import { savedChatProofResultOf, type CloudSavedChatList, type CloudSavedChatPag
 import { inBotsScope, scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra } from "./types";
 import { runAdeCloudAccountCall } from "../../../shared/adeCloud/accountCalls";
-import type { CloudAgentLimitsState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudAlwaysAllowState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
 import { launchFreeModelVia, type AccountCloudLaunchesBridge } from "../../../shared/accountCloudLaunches";
@@ -809,25 +809,24 @@ export function createWebCloudNamespace(
         cb();
       });
     },
-    // A connected computer answers for the account. With none, the account
-    // server does (`GET/PUT /cloud/limits`). The Settings card sends
-    // `ifRevision` itself (`CloudAgentLimitsCard`); this path is last-writer-wins.
+    // The always-allow rules. A connected computer answers for the account. With
+    // none, the account server does (`GET/PUT /cloud/limits`). The Settings card
+    // sends `ifRevision` itself (`CloudAlwaysAllowCard`); this path is last-writer-wins.
     getAgentLimits: async () => {
       if (commands.hasAction("cloud.read")) {
-        return await commands.call<CloudAgentLimits | null>("cloud.read", { action: "limits" }, { fallback: null, retainLastRead: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.read", { action: "limits" }, { fallback: null, retainLastRead: false });
       }
       const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "limits" });
       if (!answer.ok) throw new Error(answer.message);
-      return (answer.result as CloudAgentLimitsState | null)?.limits ?? null;
+      return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    setAgentLimits: async (limits) => {
+    setAgentLimits: async ({ alwaysAllow }) => {
       if (commands.hasAction("cloud.write")) {
-        return await commands.call<CloudAgentLimits | null>("cloud.write", { action: "set_limits", args: limits }, { idempotent: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: { alwaysAllow } }, { idempotent: false });
       }
-      const { fallback: _fallback, ...value } = limits;
-      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: value } });
+      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: { alwaysAllow } } });
       if (!answer.ok) throw new Error(answer.message);
-      return (answer.result as CloudAgentLimitsState | null)?.limits ?? null;
+      return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
     // The saved ADE Cloud keys and Claude passes, as names and states only (no key). An older brain has no
     // such read: then the sign-ins card shows the account's sign-ins without them.

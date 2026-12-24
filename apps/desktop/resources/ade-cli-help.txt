@@ -23,6 +23,9 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -1044,6 +1047,9 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -1286,6 +1292,9 @@ Linear workflows
 ## daex automations --help
 Automations
 
+  Agents: create one only when the person asks for it. A saved automation runs
+  without asking and can start cloud computers.
+
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
     $ daex automations create --from-file <path>    Create from YAML (also accepts --stdin)
@@ -1377,6 +1386,9 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app

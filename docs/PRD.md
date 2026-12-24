@@ -51,7 +51,7 @@ The rules for every tab:
 - One API key store (`provider_api_key`), shown the same for "This computer" and "DAEX Cloud" in Settings > Providers. Qwen on DAEX Cloud uses a DashScope API key.
 - Passwords and secrets (the vault). Any agent on any computer can use them. A browser never reads a secret value. Web Passwords says: "Open DAEX desktop or the iPhone to see and change Passwords. Agents on every computer, DAEX Cloud too, still use them."
 - Provider sign-ins, and DAEX proxy logins as access-only copies.
-- Launch defaults, quick slots and the agent limits for DAEX Cloud.
+- Launch defaults, quick slots and what may always start on DAEX Cloud.
 - A small account lane index (name, branch, machine, PR number), used only where something else names a lane (PR rows, notifications, CTO messages, search).
 - A tip that offers to import a lane's `.env` into DAEX secrets.
 

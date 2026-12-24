@@ -371,10 +371,39 @@ struct WorkCloudComputerArt: View {
   }
 }
 
-/// The person's iPhone coming up over the card, with what goes on it: Apple's
-/// logo, or the TestFlight icon for a build on its way there.
+/// Whoever asks: the scout looking up over the card, else the provider's logo
+/// as an app icon.
+struct WorkAskerArt: View {
+  let provider: String?
+  @Environment(\.ctoBotAvatar) private var scoutAvatar
+
+  var body: some View {
+    if let scoutAvatar {
+      BotAvatarView(look: scoutAvatar.look, size: 104, state: .idle, offline: scoutAvatar.homeOffline)
+        .offset(y: 14)
+    } else {
+      RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .fill(.white)
+        .overlay {
+          WorkProviderBareLogo(
+            provider: provider,
+            fallbackSymbol: providerIcon(provider ?? ""),
+            tint: ADEColor.providerChatAccent(for: provider),
+            size: 36
+          )
+          .environment(\.colorScheme, .light)
+        }
+        .frame(width: 60, height: 60)
+        .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
+    }
+  }
+}
+
+/// The person's phone coming up over the card, with what goes on it: Apple's or
+/// Android's logo, or the TestFlight icon for a build on its way there.
 struct WorkIphoneArt: View {
-  let testFlight: Bool
+  var testFlight = false
+  var android = false
 
   var body: some View {
     RoundedRectangle(cornerRadius: 17, style: .continuous)
@@ -386,6 +415,8 @@ struct WorkIphoneArt: View {
         Group {
           if testFlight {
             WorkTestFlightIcon(size: 38)
+          } else if android {
+            Image("AndroidLogo").resizable().scaledToFit().frame(width: 40, height: 40).foregroundStyle(ink(0x2F9E60))
           } else {
             Image(systemName: "apple.logo").font(.system(size: 36)).foregroundStyle(ink(0x17161F))
           }
@@ -396,6 +427,22 @@ struct WorkIphoneArt: View {
       .rotationEffect(.degrees(-5))
       .shadow(color: ink(0x0C0832).opacity(0.5), radius: 7, y: 5)
       .offset(y: 30)
+  }
+}
+
+/// A Mac with Apple's logo on its screen, for work on a Mac app.
+struct WorkMacArt: View {
+  var body: some View {
+    VStack(spacing: 0) {
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .fill(ink(0x17161F))
+        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(ink(0x6E63D9)).padding(4))
+        .overlay(Image(systemName: "apple.logo").font(.system(size: 26)).foregroundStyle(.white))
+        .frame(width: 108, height: 64)
+      Rectangle().fill(ink(0xA9AEBD)).frame(width: 20, height: 8)
+      Capsule().fill(ink(0xCFD3DD)).frame(width: 42, height: 5)
+    }
+    .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
   }
 }
 
@@ -648,7 +695,7 @@ struct WorkPromptCardsFixture: View {
               "If this repository's setup needs more than 4 GB, \(Brand.name) uses Medium (it uses 1 credit an hour) instead.", "Start it"),
         cloud("mac", "Start a lane on a \(Brand.cloudName) Mac?", "6 CPU, 8 GB, 20 GB drive · 5 credits a minute · 4 with ads", nil, "Start the Mac"),
         cloud("iphone", "Start the \(Brand.cloudName) iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", nil, "Start the iPhone",
-              notice: "Your agents reached today's limit of 20 new computers a day."),
+              notice: "\(Brand.name) couldn't verify your \(Brand.cloudName) credits right now, so it asked first."),
       ]
     case "delete":
       return [WorkPendingQuestionModel(id: "fixture-delete", questions: [
@@ -781,7 +828,7 @@ struct WorkPromptCardsFixture: View {
           WorkStructuredQuestionCard(
             question: card, busy: false,
             onSelectOption: { _, _ in true }, onSubmitAll: { _, _ in true }, onDecline: { true },
-            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
+            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenAlwaysAllowed: {}
           )
         }
       }

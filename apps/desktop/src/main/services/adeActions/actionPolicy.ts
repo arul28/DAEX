@@ -18,6 +18,7 @@ import {
 import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
+import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
 
@@ -515,6 +516,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     "executeGeminiVoiceTool",
     "syncGeminiVoiceState",
     "stopGeminiVoice",
+    // Where device work runs is the person's pick; an agent asks (`askDevicePick`).
+    "setDevicePick",
   ],
   // Granting an outside AI app this computer is the person's call. `ade mcp`
   // in their own terminal reaches the same service through `remoteMcp.call`.
@@ -556,9 +559,14 @@ export function isUserOnlyAdeAction(domain: AdeActionDomain, action: string): bo
 /**
  * Account settings only the person changes: the start rights of every new lane
  * share (an agent that raised them would widen the next share a person makes
- * without looking), and whether DAEX Cloud computers use the account's Passwords.
+ * without looking), whether DAEX Cloud computers use the account's Passwords,
+ * and where device work runs everywhere (the pick agents are held to).
  */
-const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([LANE_SHARE_DEFAULT_RIGHTS_KEY, PASSWORDS_CLOUD_SETTING_KEY]);
+const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([
+  LANE_SHARE_DEFAULT_RIGHTS_KEY,
+  PASSWORDS_CLOUD_SETTING_KEY,
+  ...DEVICE_PICK_KINDS.map(devicePickSettingKey),
+]);
 
 /** Why a caller that is not the person may not make this `account_settings` write, or null when it may. */
 export function personOnlyAccountSettingRefusal(
@@ -1200,6 +1208,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // `ade devices use|current`: the caller's own chat's device sources (self-scoped by the RPC server).
     "getDeviceSources",
     "setDeviceSource",
+    // Where iPhone, Android and Mac app work runs. An agent reads and asks; only the person sets it.
+    "getDevicePick",
+    "askDevicePick",
+    "setDevicePick",
     "createSession",
     "deleteSession",
     // Settings › Recently deleted (`ade chat deleted`). Agents may list and
@@ -1603,7 +1615,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // person first (the RPC server stamps who asks). Never the key.
   cloud: [
     // `status` is the whole account in one read (plan, hours, disk, lanes,
-    // sizes, agent limits, canStartLane); no key, no wake, no spend.
+    // sizes, canStartLane); no key, no wake, no spend. `limits` and
+    // `set_limits` read and save the always-allow rules.
     "access", "status", "list", "hours", "sleep", "wake", "computer_sign_in", "resize", "update",
     "delete", "limits", "set_limits",
     // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.

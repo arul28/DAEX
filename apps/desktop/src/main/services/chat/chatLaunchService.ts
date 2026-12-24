@@ -1208,7 +1208,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const previousMark = record.roomMark ?? null;
     record.roomMark = { at: nowIso(), resumes: 0, ...(memory ? { kind: "memory" as const } : {}) };
     setStage(record, "environment", "running", {
-      // Not "moving" yet: the server may keep the size (it was picked, the agent limits), and says so.
+      // Not "moving" yet: the server may keep the size (it was picked), and says so.
       detail: memory ? cloudAutoSizeSentence("checking") : "The disk filled up during setup. Making room…",
       steps: full.steps,
     });

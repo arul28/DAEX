@@ -886,6 +886,10 @@ export function isAwaitedCancelledWork(work: RestartCancelledWork): boolean {
 export const BACKGROUND_WORK_LOST_RESUME_PROMPT =
   `Background work you were waiting on was stopped before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
 
+/** Starts a turn for a card the person answered after its agent moved on; the answer is the note before it. */
+export const CARD_ANSWER_WAKE_PROMPT =
+  "The person answered your question; the answer is in the note above. Continue with it.";
+
 /**
  * Sent as the turn that starts when a person hands a tool back to a scout that
  * waited on it. The hand back itself, with what they said, rides the same note.

@@ -55,6 +55,7 @@ import { parseGitHubIssueListState } from "../../../../desktop/src/shared/github
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
 import type { ChatSetDeviceSourceArgs } from "../../../../desktop/src/shared/types/deviceSources";
+import type { DevicePickKind, DevicePickSetArgs } from "../../../../desktop/src/shared/devicePicks";
 import type {
   LaneLinearIssue,
   LinearIssueCreateInput,
@@ -5821,13 +5822,23 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       sessionId: requireString((payload as { sessionId?: unknown } | null)?.sessionId, "chat.getDeviceSources requires sessionId."),
     }),
   );
-  register("chat.setDeviceSource", { viewerAllowed: true, queueable: false }, async (payload) => {
+  register("chat.setDeviceSource", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const value = (payload ?? {}) as Record<string, unknown>;
-    return requireService(args.agentChatService, "Chats are not available on this machine.").setDeviceSource({
+    const chats = requireService(args.agentChatService, "Chats are not available on this machine.");
+    const choice: ChatSetDeviceSourceArgs = {
       ...(value as unknown as ChatSetDeviceSourceArgs),
       sessionId: requireString(value.sessionId, "chat.setDeviceSource requires sessionId."),
-    });
+    };
+    chats.notePersonDeviceChoice(choice);
+    return chats.setDeviceSource(choice);
   });
+  // The small line's Change panel on the phone and the web: always a person's.
+  register("chat.getDevicePick", { viewerAllowed: true }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").getDevicePick(payload as { sessionId?: string; kind?: DevicePickKind } | null),
+  );
+  register("chat.setDevicePick", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").setDevicePick((payload ?? {}) as unknown as DevicePickSetArgs),
+  );
   register("chat.handoff", { viewerAllowed: true, queueable: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").handoffSession(
       parseAgentChatHandoffArgs(payload),
@@ -8018,6 +8029,14 @@ const CLOUD_REMOTE_READS: ReadonlySet<string> = new Set([
   "saved_chats_list", "saved_chats_read",
 ]);
 /**
+ * An iPhone app from before DAEX dropped its agent limits can't read the
+ * always-allow rules (`limits`) without the fields that stood beside them, so
+ * the answer carries that app's own defaults. Nothing here reads them.
+ */
+const OLD_PHONE_LIMITS_FIELDS = {
+  unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", preset: "balanced", extraDiskMonthCents: null, allowMacStart: false,
+};
+/**
  * `invite_redeem`: the person enters someone's invite from their own phone (a controlling device only).
  * `tier_request_answer`: the person's answer to an agent's size request card in a chat of this machine.
  */
@@ -10171,8 +10190,10 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   register("cloud.previewKeptLaneRestore", { viewerAllowed: true }, async (payload) => await keptLaneCall("kept_lane_move_preview", payload));
   register("cloud.restoreKeptLane", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => await keptLaneCall("kept_lane_move", payload));
   register("cloud.getKeptLaneRestore", { viewerAllowed: true }, async (payload) => await keptLaneCall("kept_lane_move_status", payload));
-  register("cloud.read", { viewerAllowed: true }, async (payload) =>
-    await cloudCall(payload, CLOUD_REMOTE_READS), "runtime");
+  register("cloud.read", { viewerAllowed: true }, async (payload) => {
+    const answer = await cloudCall(payload, CLOUD_REMOTE_READS);
+    return asTrimmedString(payload.action) === "limits" && isRecord(answer) ? { ...OLD_PHONE_LIMITS_FIELDS, ...answer } : answer;
+  }, "runtime");
   register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
     await cloudCall(payload, CLOUD_REMOTE_WRITES), "runtime");
   register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {

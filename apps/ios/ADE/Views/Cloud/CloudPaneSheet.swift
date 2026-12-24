@@ -17,7 +17,7 @@ private let cloudPaneLog = Logger(subsystem: "com.ade.ios", category: "cloud-pan
 /// 4. the sizes (CPU, memory, disk limit, what it runs, rate, how long the
 ///    hours left last there);
 /// 5. the sign-ins cloud computers use, one row per provider;
-/// 6. what agents may do alone.
+/// 6. what agents are always allowed to start.
 ///
 /// App Store rule: the iPhone app never offers to buy or change a plan, shows
 /// no price, links to no checkout and says nowhere where to change a plan.
@@ -216,37 +216,6 @@ struct CloudSettingsPage: View {
   }
 }
 
-/// Direct sheet for "What agents may do" (`CloudLimitsScreen`), opened from
-/// any DAEX Cloud approval card on the phone so the person lands straight on
-/// the exact limits & saved always-allow rules rather than the top of DAEX Cloud.
-struct CloudLimitsSheet: View {
-  @StateObject private var store: CloudPaneStore
-  @Environment(\.dismiss) private var dismiss
-
-  init(syncService: SyncService) {
-    _store = StateObject(wrappedValue: CloudPaneStore(syncService: syncService))
-  }
-
-  #if DEBUG
-  init(store: CloudPaneStore) {
-    _store = StateObject(wrappedValue: store)
-  }
-  #endif
-
-  var body: some View {
-    NavigationStack {
-      CloudLimitsScreen(store: store)
-        .toolbar {
-          ToolbarItem(placement: .topBarTrailing) {
-            Button(role: .close) { dismiss() }
-              .accessibilityLabel("Close What agents may do")
-          }
-        }
-    }
-    .task { await store.load() }
-  }
-}
-
 /// A cloud lane's "Manage computer": the same `CloudMachineScreen` as ADE
 /// Cloud's dashboard, for one computer. It shows the computer's state, size,
 /// disk and last run; opens the lane's work (at rest when the computer is
@@ -291,12 +260,16 @@ final class CloudPaneStore: ObservableObject {
   @Published private(set) var phase: Phase = .loading
   @Published private(set) var machines: [CloudPhoneMachine] = []
   @Published private(set) var account: CloudPhoneAccount?
-  @Published private(set) var limits: CloudPhoneLimits? {
-    didSet { if limits != nil { limitsError = nil } }
+  /// The saved always-allow rules; nil before the read.
+  @Published private(set) var alwaysAllow: [CloudAgentAlwaysAllowRule]? {
+    didSet { if alwaysAllow != nil { alwaysAllowError = nil } }
   }
-  /// Why the account's limits could not be read; the card shows it in
-  /// place of "Reading…". Nil once limits are read.
-  @Published private(set) var limitsError: String?
+  /// Why the always-allow rules could not be read; the card shows it in
+  /// place of "Reading…". Nil once they are read.
+  @Published private(set) var alwaysAllowError: String?
+  /// Why saving or removing an always-allow rule failed; shown only on the
+  /// Always allowed list, separate from computer-action errors.
+  @Published var alwaysAllowActionError: String?
   /// The account's sign-ins (`providerLogins.status`); nil before the read,
   /// on an older machine, or when it can't be read.
   @Published private(set) var signIns: ProviderLoginsPhoneStatus?
@@ -323,7 +296,7 @@ final class CloudPaneStore: ObservableObject {
   /// The cards `AccountCloudStore` and the computer list don't hold, as they
   /// were last read (`ScreenMemory`), so the page opens whole.
   private struct Known {
-    var limits: CloudPhoneLimits?
+    var alwaysAllow: [CloudAgentAlwaysAllowRule]?
     var signIns: ProviderLoginsPhoneStatus?
   }
 
@@ -333,7 +306,7 @@ final class CloudPaneStore: ObservableObject {
   private func remember() {
     guard let memoryScope, memoryScope == syncService.accountComputerScope else { return }
     ScreenMemory.shared.store(
-      Known(limits: limits, signIns: signIns),
+      Known(alwaysAllow: alwaysAllow, signIns: signIns),
       "cloud-pane",
       scope: memoryScope
     )
@@ -345,7 +318,7 @@ final class CloudPaneStore: ObservableObject {
     memoryScope = scope
     isDirect = Self.readsDirect(syncService)
     if let known: Known = ScreenMemory.shared.value("cloud-pane", scope: scope) {
-      limits = known.limits
+      alwaysAllow = known.alwaysAllow
       signIns = known.signIns
     }
     // The last known state at once (the app's own account read and computer
@@ -366,12 +339,12 @@ final class CloudPaneStore: ObservableObject {
   }
 
   #if DEBUG
-  init(syncService: SyncService, fixtureList: CloudPhoneList, limits: CloudPhoneLimits, signIns: ProviderLoginsPhoneStatus? = nil, now: Date = Date()) {
+  init(syncService: SyncService, fixtureList: CloudPhoneList, alwaysAllow: [CloudAgentAlwaysAllowRule], signIns: ProviderLoginsPhoneStatus? = nil, now: Date = Date()) {
     self.syncService = syncService
     isFixture = true
     machines = CloudPaneStore.ordered(fixtureList.machines, now: now)
     account = fixtureList.account
-    self.limits = limits
+    self.alwaysAllow = alwaysAllow
     self.signIns = signIns
     self.now = now
     selectedId = machines.first?.instanceId
@@ -400,18 +373,18 @@ final class CloudPaneStore: ObservableObject {
   @Published private(set) var isDirect = false
   /// Why the direct read of the account's computers failed; nil once it worked.
   @Published private(set) var instancesError: String?
-  /// The revision of the limits a direct write names (`ifRevision`). Limits
-  /// kept from the last visit or read through a computer have none
-  /// (`knowsLimitsRevision`); nil is also the server's, with nothing saved.
-  private var limitsRevision: String?
-  private var knowsLimitsRevision = false
+  /// The revision of the always-allow rules a direct write names (`ifRevision`).
+  /// Rules kept from the last visit or read through a computer have none
+  /// (`knowsAlwaysAllowRevision`); nil is also the server's, with nothing saved.
+  private var alwaysAllowRevision: String?
+  private var knowsAlwaysAllowRevision = false
   /// Counts the starts and ends of direct writes: a read that began before one
   /// is older than what it changed.
-  private var limitsWrites = 0
+  private var alwaysAllowWrites = 0
 
-  /// The person may change what agents may do: through a connected
+  /// The person may remove always-allow rules: through a connected
   /// computer, or straight on the account with their own sign-in.
-  var canWriteLimits: Bool { isDirect || canWrite }
+  var canWriteAlwaysAllow: Bool { isDirect || canWrite }
 
   /// Whether this page reads the account server itself.
   static func readsDirect(_ sync: SyncService) -> Bool {
@@ -448,7 +421,7 @@ final class CloudPaneStore: ObservableObject {
         return
       }
     }
-    await readLimitsThroughComputer()
+    await readAlwaysAllowThroughComputer()
     await reloadSignIns()
   }
 
@@ -478,9 +451,9 @@ final class CloudPaneStore: ObservableObject {
     async let instancesRead: Result<[CloudServerInstance], Error> = {
       do { return .success(try await client.instances()) } catch { return .failure(error) }
     }()
-    limitsError = nil
-    let limitsWritesBefore = limitsWrites
-    async let limitsRead = client.agentLimits()
+    alwaysAllowError = nil
+    let alwaysAllowWritesBefore = alwaysAllowWrites
+    async let alwaysAllowRead = client.alwaysAllowed()
     let (account, instancesResult) = await (accountRead, instancesRead)
     // One list never forgets a computer (`cloudInstancesAfterList`): one it
     // leaves out stays until its own read answers 404 or deleted. The page's
@@ -513,29 +486,29 @@ final class CloudPaneStore: ObservableObject {
       phase = .loaded
     }
     do {
-      let state = try await limitsRead
-      if limitsWritesBefore == limitsWrites { showLimits(state) }
+      let state = try await alwaysAllowRead
+      if alwaysAllowWritesBefore == alwaysAllowWrites { showAlwaysAllow(state) }
     } catch CloudServerClient.Failure.noAccess {
-      // An older server has no limits route.
-      limitsError = "This \(Brand.cloudName) server can't show agent limits yet."
+      // An older server has no such route.
+      alwaysAllowError = "This \(Brand.cloudName) server can't show this list yet."
     } catch {
-      limitsError = cloudServerFailureMessage(error)
-      cloudPaneLog.notice("cloud_pane read=limits failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      alwaysAllowError = cloudServerFailureMessage(error)
+      cloudPaneLog.notice("cloud_pane read=always_allow failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
     signIns = nil
   }
 
-  /// The limits through the connected computer. A failed read gives the
-  /// card its reason in place of "Reading…".
-  private func readLimitsThroughComputer() async {
-    limitsError = nil
+  /// The always-allow rules through the connected computer. A failed read
+  /// gives the card its reason in place of "Reading…".
+  private func readAlwaysAllowThroughComputer() async {
+    alwaysAllowError = nil
     do {
-      limits = try await syncService.cloudRead("limits", as: CloudPhoneLimits.self)
-      knowsLimitsRevision = false
+      alwaysAllow = try await syncService.cloudRead("limits", as: CloudAlwaysAllowed.self).alwaysAllow
+      knowsAlwaysAllowRevision = false
       remember()
     } catch {
-      limitsError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.name) couldn't read the agent limits."
-      cloudPaneLog.notice("cloud_pane read=limits failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      alwaysAllowError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.name) couldn't read this list."
+      cloudPaneLog.notice("cloud_pane read=always_allow failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
   }
 
@@ -1001,78 +974,68 @@ final class CloudPaneStore: ObservableObject {
     if fresh.state != "failed" { moves[fresh.moveId] = nil }
   }
 
-  func setLimits(_ args: [String: Any]) async {
-    actionError = nil
-    if isDirect {
-      await setLimitsDirect(args)
-      return
-    }
-    do {
-      limits = nil
-      _ = try await syncService.cloudWrite("set_limits", args: args, as: CloudPhoneAck.self)
-    } catch {
-      actionError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.cloudName) couldn't do that."
-    }
-    await readLimitsThroughComputer()
-  }
-
-  /// The account's own answer about its limits, and the revision the next
-  /// direct write names.
-  private func showLimits(_ state: CloudAgentLimitsState) {
-    limits = state.phoneLimits
-    limitsRevision = state.revision
-    knowsLimitsRevision = true
-    remember()
-  }
-
-  private func readLimitsRevisionIfNeeded(_ client: CloudServerClient) async throws {
-    guard !knowsLimitsRevision else { return }
-    showLimits(try await client.agentLimits())
-  }
-
-  /// Removes one saved always-allow rule from the account's limits.
+  /// Removes one saved always-allow rule from the account.
   func removeAlwaysAllow(id: String) async {
     // The write sends the rules that stay: they must be the account's, not the
     // last visit's.
-    if isDirect, !knowsLimitsRevision, let client = await syncService.cloudServerClient() {
-      try? await readLimitsRevisionIfNeeded(client)
+    if isDirect, !knowsAlwaysAllowRevision, let client = await syncService.cloudServerClient() {
+      try? await readAlwaysAllowRevisionIfNeeded(client)
     }
-    let remaining = (limits?.alwaysAllow ?? []).filter { $0.id != id }
-    await setLimits(["alwaysAllow": remaining.map(\.jsonDictionary)])
+    await saveAlwaysAllow((alwaysAllow ?? []).filter { $0.id != id })
   }
 
-  /// Removes all saved always-allow rules from the account's limits.
+  /// Removes all saved always-allow rules from the account.
   func clearAlwaysAllow() async {
-    await setLimits(["alwaysAllow": []])
+    await saveAlwaysAllow([])
   }
 
-  /// One limits write on the account. A preset sends its whole set of
-  /// limits. Another device's newer write wins: the page reads it again and
-  /// says so.
-  private func setLimitsDirect(_ args: [String: Any]) async {
-    var changes = args
-    if let preset = changes.removeValue(forKey: "preset") as? String, let values = CloudAgentLimitsState.presets[preset] {
-      changes["unattendedSpend"] = values.unattendedSpend
-      changes["machinesPerDay"] = values.machinesPerDay
-      changes["maxShape"] = values.maxShape
-      changes["extraDiskMonthCents"] = values.extraDiskMonthCents ?? NSNull()
-      changes["allowMacStart"] = values.allowMacStart
-    }
-    guard let client = await syncService.cloudServerClient() else {
-      actionError = "Sign in to \(Brand.name) again, then try again."
+  private func saveAlwaysAllow(_ rules: [CloudAgentAlwaysAllowRule]) async {
+    alwaysAllowActionError = nil
+    if isDirect {
+      await saveAlwaysAllowDirect(rules)
       return
     }
-    limitsWrites += 1
-    defer { limitsWrites += 1 }
     do {
-      try await readLimitsRevisionIfNeeded(client)
-      showLimits(try await client.setAgentLimits(changes, ifRevision: limitsRevision))
+      alwaysAllow = nil
+      _ = try await syncService.cloudWrite("set_limits", args: ["alwaysAllow": rules.map(\.jsonDictionary)], as: CloudPhoneAck.self)
+    } catch {
+      alwaysAllowActionError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.cloudName) couldn't do that."
+    }
+    await readAlwaysAllowThroughComputer()
+  }
+
+  /// The account's own answer about its always-allow rules, and the revision
+  /// the next direct write names.
+  private func showAlwaysAllow(_ state: CloudAlwaysAllowState) {
+    alwaysAllow = state.alwaysAllow
+    alwaysAllowRevision = state.revision
+    knowsAlwaysAllowRevision = true
+    remember()
+  }
+
+  private func readAlwaysAllowRevisionIfNeeded(_ client: CloudServerClient) async throws {
+    guard !knowsAlwaysAllowRevision else { return }
+    showAlwaysAllow(try await client.alwaysAllowed())
+  }
+
+  /// One write on the account. Another device's newer write wins: the page
+  /// reads the list again and says so.
+  private func saveAlwaysAllowDirect(_ rules: [CloudAgentAlwaysAllowRule]) async {
+    guard let client = await syncService.cloudServerClient() else {
+      alwaysAllowActionError = "Sign in to \(Brand.name) again, then try again."
+      return
+    }
+    alwaysAllowWrites += 1
+    defer { alwaysAllowWrites += 1 }
+    do {
+      try await readAlwaysAllowRevisionIfNeeded(client)
+      showAlwaysAllow(try await client.setAlwaysAllowed(rules, ifRevision: alwaysAllowRevision))
       ADEHaptics.success()
     } catch CloudServerClient.Failure.refused(let code, _, _) where code == "limits_changed" {
-      actionError = "These limits changed on another device. Check them, then try again."
-      if let state = try? await client.agentLimits() { showLimits(state) }
+      alwaysAllowActionError = "This list changed on another device. Check it, then try again."
+      if let state = try? await client.alwaysAllowed() { showAlwaysAllow(state) }
     } catch {
-      actionError = cloudServerFailureMessage(error)
+      alwaysAllowActionError = cloudServerFailureMessage(error)
       ADEHaptics.error()
     }
   }

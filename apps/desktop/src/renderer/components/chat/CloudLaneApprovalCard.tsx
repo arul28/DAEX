@@ -155,7 +155,7 @@ export function CloudLaneApprovalComposer({
     }
   };
 
-  const limitsLink = (
+  const alwaysAllowedLink = (
     <button
       type="button"
       className="ade-pc-btn ade-pc-push"
@@ -164,7 +164,7 @@ export function CloudLaneApprovalComposer({
       data-testid="cloud-lane-approval-settings-link"
       onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
     >
-      What agents may do
+      Always allowed
     </button>
   );
 
@@ -221,7 +221,7 @@ export function CloudLaneApprovalComposer({
               Just this once
             </button>
             <button type="button" className="ade-pc-btn" data-kind="quiet" disabled={responding} data-testid="cloud-lane-approval-back" onClick={back}>Back</button>
-            {limitsLink}
+            {alwaysAllowedLink}
           </div>
         </>
       ) : (
@@ -249,7 +249,7 @@ export function CloudLaneApprovalComposer({
             ) : null}
           </span>
           <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-lane-approval-decline" onClick={onDecline}>Not now</button>
-          {limitsLink}
+          {alwaysAllowedLink}
         </div>
       )}
       {error ? <CardError id="cloud-lane-approval-error" message={error} /> : null}

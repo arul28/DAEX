@@ -142,8 +142,8 @@ import {
   type CloudAccountSecretKind,
   type CloudAccountSecrets,
   type CloudAccountSignInsWithCarried,
-  type CloudAgentLimitsState,
-  type CloudAgentLimitsUpdate,
+  type CloudAlwaysAllowState,
+  type CloudAlwaysAllowUpdate,
   type CloudBotCopySummary,
   type CloudBotShelf,
   type CloudCtoCopySummary,
@@ -947,7 +947,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     unregisterAutomation: (ruleId: string, options?: { through?: string }) =>
       request<{ deleted: boolean; kept?: boolean }>("DELETE", `${automationPath(ruleId)}${options?.through ? `?through=${encodeURIComponent(options.through)}` : ""}`),
-    /** Run now: a run made on ADE Cloud, under the agent limits. */
+    /** Run now: a run made on ADE Cloud. */
     runAutomation: (ruleId: string) => request<CloudAutomationRun>("POST", `${automationPath(ruleId)}/run`, { timeoutMs: timeoutMs * 4 }),
     automationRuns: async (ruleId: string) => (await request<{ runs: CloudAutomationRun[] }>("GET", `${automationPath(ruleId)}/runs`)).runs,
 
@@ -1084,11 +1084,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       orNullOn404(() => request<AccountLaneIndexPutResult>("PUT", CLOUD_PATHS.accountLanes, { body: index })),
 
     /* Account data and integrations with no computer. Null: an older server without the route (keep today's behavior). */
-    /** The account's agent limits. 409 `limits_unreadable` when a newer ADE saved them. */
-    agentLimits: () => orNullOn404(() => request<CloudAgentLimitsState>("GET", CLOUD_EDGE_PATHS.limits)),
-    /** Changes only the fields sent; 409 `limits_changed` when `ifRevision` is no longer the stored one. */
-    saveAgentLimits: (update: CloudAgentLimitsUpdate) =>
-      orNullOn404(() => request<CloudAgentLimitsState>("PUT", CLOUD_EDGE_PATHS.limits, { body: update })),
+    /** The account's always-allow rules. 409 `limits_unreadable` when a newer ADE saved them. */
+    alwaysAllow: () => orNullOn404(() => request<CloudAlwaysAllowState>("GET", CLOUD_EDGE_PATHS.limits)),
+    /** 409 `limits_changed` when `ifRevision` is no longer the stored one. */
+    saveAlwaysAllow: (update: CloudAlwaysAllowUpdate) =>
+      orNullOn404(() => request<CloudAlwaysAllowState>("PUT", CLOUD_EDGE_PATHS.limits, { body: update })),
     /** Saved secrets' names (never values), account-wide or of one repository (`origin`). */
     accountSecrets: (args: { kind?: CloudAccountSecretKind; origin?: string | null } = {}) => {
       const query = new URLSearchParams();

@@ -901,9 +901,6 @@
     "apps/desktop/src/renderer/components/settings/useChatConfigToggle.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/terminals/CliAgentPane.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/terminals/SessionSnoozeControl.tsx": {
       "ade-ui/no-fixed-overlay": 2,
       "ade-ui/no-pin-object-effect-dep": 1,

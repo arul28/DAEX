@@ -99,8 +99,8 @@ export type CloudMachineCreatorDeps = {
   approveHeadless?: (args: { url: string; signal: AbortSignal }) => Promise<CloudApprovalWindowResult>;
   /**
    * Whether this brain may approve the new machine itself: a machine it made
-   * for this request, once, soon after the create, within the hours and the
-   * agent limits. Logged by the brain each time it answers yes.
+   * for this request, once, soon after the create, within the hours. Logged
+   * by the brain each time it answers yes.
    */
   selfApproval?: (args: { instanceId: string; requestId: string }) => Promise<boolean>;
   /**

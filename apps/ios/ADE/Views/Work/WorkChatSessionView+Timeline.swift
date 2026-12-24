@@ -429,6 +429,9 @@ extension WorkChatSessionView {
       } else if let link = card.phoneLink {
         // The link a plan card answered here came back with: one tap opens it.
         WorkApplePhoneLinkCard(card: card, link: link, sessionId: session.id)
+      } else if let pick = card.devicePick {
+        // Where iPhone, Android or Mac app work runs in this chat, with Change.
+        WorkDevicePickLine(facts: pick, sessionId: session.id, canChange: providerSignInAllowed)
       } else if card.toolHold != nil {
         // A person's hold on one of the chat's tools: Take over / Done — hand back.
         WorkToolHandoffCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
@@ -616,7 +619,8 @@ extension WorkChatSessionView {
           ? workInlinePendingInputMaxHeight(transcriptViewportHeight: transcriptVisibleHeight)
           : max(240, transcriptVisibleHeight * 0.85),
         answerError: errorMessage,
-        onRefreshApplePlan: applePlanRefreshHandler(question.id)
+        onRefreshApplePlan: applePlanRefreshHandler(question.id),
+        onCloseApplePlan: cardCloseHandler(question.id)
       )
       .id("pending-question-\(question.id)")
     case .pendingPermission(let permission):
@@ -740,6 +744,8 @@ extension WorkChatSessionView {
         isExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggle: { toggleCard(card.id, entryId: entryId) }
       )
+    } else if card.kind == "question", let info = card.questionModel?.applePlanCard?.asksWhere, let resolution = nonEmptyTrimmed(card.resolution) {
+      WorkDevicePickReceipt(info: info, resolution: resolution.lowercased(), sessionId: session.id, canChange: providerSignInAllowed)
     } else if card.kind == "question" {
       WorkResolvedQuestionCard(card: card, fallbackProvider: chatSummaryContext.provider)
     } else if card.kind == "planApproval" {
@@ -1297,6 +1303,16 @@ extension WorkChatSessionView {
     }
   }
 
+  /// Closes a card with no answer (`cancel`): the agent waits, and nothing was refused.
+  private func cardCloseHandler(_ itemId: String) -> (@MainActor () async -> Bool)? {
+    guard let respond = onAnswerAgentCard else { return nil }
+    return {
+      await dispatchPendingInputAnswer(itemId: itemId) {
+        await respond(itemId, .cancel, nil, nil)
+      }
+    }
+  }
+
   /// Same as above for the consolidated pending-input strip, where the answer
   /// goes through the optimistic dispatch path.
   private func pendingQuestionDismissHandler(
@@ -1428,7 +1444,8 @@ extension WorkChatSessionView {
         applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
         maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
         answerError: errorMessage,
-        onRefreshApplePlan: applePlanRefreshHandler(model.id)
+        onRefreshApplePlan: applePlanRefreshHandler(model.id),
+        onCloseApplePlan: cardCloseHandler(model.id)
       )
     case .modelSelection(let model):
       WorkModelSelectionPendingCard(

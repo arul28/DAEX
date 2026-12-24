@@ -90,7 +90,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "passwords.secrets",
   ],
   money: [
-    // What cloud machines spent, what unattended agents may spend, the optional cap.
+    // What cloud machines spent, and who may start one without asking.
     "integrations.ade-cloud-spending",
     "integrations.ade-cloud-agent-limits",
     // The plan (the Stripe subscription) and the size new lanes start at (its hours rate).

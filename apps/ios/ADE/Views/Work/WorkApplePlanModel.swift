@@ -30,6 +30,8 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var outsideReady: Bool? = nil
   /// The account machine this option runs on, for its usual icon and color.
   var machineKey: String? = nil
+  /// That machine's system (`darwin`, `win32`, `linux`), when it may not be a Mac.
+  var platform: String? = nil
   /// The brain's words for the person holding the iPhone (`onPhone`). Nil
   /// from an older brain: the card then derives them from the row's kind.
   var onPhone: WorkApplePlanPhoneText? = nil
@@ -81,6 +83,9 @@ struct WorkApplePlanCardModel: Hashable {
   /// The model a new lane simulator will be (`simulatorModel`). Nil from an
   /// older brain and whenever no option would make a new simulator.
   var simulatorModel: WorkApplePlanSimulatorModel? = nil
+  /// The card asks where one kind of work runs, for every build, run and test
+  /// after it. Nil on the other cards, and from an older brain.
+  var asksWhere: WorkDevicePickCardInfo? = nil
 }
 
 /// One simulator model the person can pick ("iPhone 18 Pro").
@@ -191,6 +196,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
       setup: planSteps(entry["setup"], limit: 10),
       outsideReady: planFlag(entry["outsideReady"]),
       machineKey: planText(entry["machineKey"]),
+      platform: planText(entry["platform"]),
       onPhone: (entry["onPhone"] as? [String: Any]).flatMap { phone in
         let text = WorkApplePlanPhoneText(
           label: planText(phone["label"]),
@@ -231,7 +237,8 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
     options: options,
     canRemember: planTrue(raw["canRemember"]),
     rememberScopeLabel: planText(raw["rememberScopeLabel"]) ?? "Remember for this workspace",
-    simulatorModel: planSimulatorModel(raw["simulatorModel"])
+    simulatorModel: planSimulatorModel(raw["simulatorModel"]),
+    asksWhere: WorkDevicePickCardInfo(raw["where"])
   )
 }
 
@@ -241,7 +248,13 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
 @MainActor
 enum WorkApplePlanPicks {
   /// The team is kept on its own: a team with no ready place has no option to keep.
-  struct Pick { var optionId: String?; var remember: Bool?; var teamId: String? = nil; var simModelId: String? = nil }
+  struct Pick {
+    var optionId: String?
+    var remember: Bool?
+    var teamId: String? = nil
+    var simModelId: String? = nil
+    var scope: WorkDevicePickScope? = nil
+  }
   static var kept: [String: Pick] = [:]
   static func key(requestId: String?, planId: String) -> String { "\(requestId ?? ""):\(planId)" }
 }
@@ -363,7 +376,7 @@ enum WorkApplePlanWords {
     if id == "check-again" || id == "connect-asc" || id.hasPrefix("fix-") { return .setup }
     if id.hasPrefix("peer-mac:") || id.hasPrefix("local") || id.hasPrefix("release-local") || id.hasPrefix("release-peer-mac:") { return .mac }
     // `release-cloud:team:<id>` when the account has several Apple teams.
-    if id == "cloud-iphone" || id.hasPrefix("cloud-mac:") || id == "release-cloud" || id.hasPrefix("release-cloud:") { return .cloud }
+    if id == "cloud-iphone" || id == "cloud-linux" || id.hasPrefix("cloud-mac") || id == "release-cloud" || id.hasPrefix("release-cloud:") { return .cloud }
     if id.contains("testflight") || id.hasPrefix("release-") { return .flight }
     if id.hasPrefix("share-static-proof") { return .shot }
     if id.hasPrefix("expo-go") { return .expo }
@@ -452,9 +465,13 @@ enum WorkApplePlanWords {
     return option.publishes || intent == "ship" || isPaid(option) || kind == .flight || kind == .link || kind == .expo || kind == .watch
   }
 
-  /// The main button: what happens, plus the price when it costs credits.
-  static func actionLabel(_ option: WorkApplePlanOption, intent: String) -> String {
-    isPaid(option) ? "\(actionVerb(option, intent: intent)) · \(costText(option))" : actionVerb(option, intent: intent)
+  /// "Use Mac Studio": the main button of a card that asks where work runs.
+  static func pickVerb(_ option: WorkApplePlanOption) -> String {
+    if tileKind(option) == .expo { return "Use Expo Go" }
+    let name = place(cleanTitle(option.label))
+      .replacingOccurrences(of: #"^This\b"#, with: "this", options: .regularExpression)
+      .replacingOccurrences(of: #"^Your\b"#, with: "your", options: .regularExpression)
+    return "Use \(name)"
   }
 
   /// What the main button does, without the price.
@@ -482,6 +499,14 @@ enum WorkApplePlanWords {
     default: verb = "Open on \(where_)"
     }
     return verb
+  }
+
+  /// A computer's shape: a Mac's from its name, another one's from its system.
+  static func computerSymbol(_ name: String, platform: String?) -> String {
+    switch platform?.lowercased() {
+    case nil, "darwin", "macos": return macSymbol(name)
+    default: return macSymbol(name) == "laptopcomputer" ? "laptopcomputer" : "pc"
+    }
   }
 
   /// A Mac's shape from its name, as the desktop's `machineFormFactor` reads it.
@@ -533,6 +558,10 @@ enum WorkApplePlanCardFixtures {
     let base: [String: Any] = ["v": 1, "canRemember": true, "rememberScopeLabel": "Remember for this project", "defaultSpendCapMinutes": 60]
     var card: [String: Any]
     switch variant {
+    case "where": card = WorkDevicePickFixtures.card(.ios)
+    case "where-helper": card = WorkDevicePickFixtures.card(.ios, helper: true)
+    case "where-android": card = WorkDevicePickFixtures.card(.android)
+    case "where-mac": card = WorkDevicePickFixtures.card(.mac)
     case "test":
       card = ["planId": "ap_mock_test", "intent": "test", "question": "Where should I run the tests?", "options": [
         opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Results show up here.", "eta": "2–4 min", "recommended": true]),
@@ -678,7 +707,8 @@ enum WorkApplePlanCardFixtures {
       "kind": "structured_question",
       "title": question,
       "description": question,
-      "blocking": true,
+      // The question about where work runs leaves the text box open.
+      "blocking": card["where"] == nil,
       "allowsFreeform": false,
       "providerMetadata": ["applePlanChoice": card],
       "questions": [["id": WorkApplePlanAnswerKey.option, "header": "Apple target", "question": question, "allowsFreeform": false, "options": options]],

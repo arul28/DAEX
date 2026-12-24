@@ -486,9 +486,10 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   // What the app asked for; left out (the web and the phone send none) is
   // decided when the computer is made, from the stable image (`launchChannel`).
   const channel = readUpdateChannel(body.channel);
-  const sizeChoice: CloudLaunchSizeChoice | null = body.sizeChoice === "default" || body.sizeChoice === "capped" || body.sizeChoice === "picked"
+  // `capped`: an older ADE whose agent limits kept this launch at Small. It stays there, like a picked size.
+  const sizeChoice: CloudLaunchSizeChoice | null = body.sizeChoice === "default" || body.sizeChoice === "picked"
     ? body.sizeChoice
-    : sizeOmitted ? "default" : null;
+    : body.sizeChoice === "capped" ? "picked" : sizeOmitted ? "default" : null;
   // Continue a saved chat on the new computer: needs the chat's own lane, named by the caller.
   let continueChat: CloudServerLaunchRequest["continueChat"];
   if (body.continueChat != null) {
@@ -958,8 +959,7 @@ export async function launchAutoSizeCheck(
   if (!row || row.user_id !== computer.user_id || row.instance_id !== computer.instance_id) return { ok: false, reason: "not_launch" };
   if (row.state === "cancelled" || row.state === "retrying" || row.state === "draft") return { ok: false, reason: "not_launch" };
   const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" });
-  const choice = request?.sizeChoice ?? "picked";
-  if (choice !== "default") return { ok: false, reason: choice === "capped" ? "capped" : "picked" };
+  if (request?.sizeChoice !== "default") return { ok: false, reason: "picked" };
   // One step, once: a launch already at Medium (moved, or started there from memory), or a computer that isn't a Small.
   const small = cloudSizeForTier(CLOUD_AUTO_SIZE.from)!;
   if (
@@ -1386,8 +1386,7 @@ export async function startServerLaunch(
       // A Retry deleted the failed computer: nothing of the first attempt is
       // left to replay, so this start is a new one. It takes the size chosen
       // now (a repository that since needed Medium starts there) and the
-      // request as sent now (its size choice is what a setup move checks:
-      // an agent whose limits were lowered sends "capped").
+      // request as sent now (its size choice is what a setup move checks).
       await env.DB.prepare(`
         update cloud_launches set size_id = ?, auto_size = ?, request_json = ?, updated_at = ?
         where launch_id = ? and user_id = ? and state = 'making' and instance_id is null
