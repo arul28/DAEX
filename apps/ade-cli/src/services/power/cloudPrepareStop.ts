@@ -47,9 +47,11 @@ function prepareConfirmed(result: Pick<CloudPrepareStopResult, "stillRunning" | 
   return result.stillRunning === 0 && result.chatsNotUploaded === 0 && !result.timedOut;
 }
 
-function stillBusy(runtimes: readonly AdeRuntime[], keepCards: boolean): number {
-  return runtimes.flatMap((runtime) => runtime.agentChatService?.listBusyFacts?.() ?? [])
-    .filter((fact) => !(keepCards && fact.waitingOnPerson)).length;
+/** The chats with work in hand; with `keepCards`, one that waits on an open card is `kept`, not `running`. */
+function busyChats(runtimes: readonly AdeRuntime[], keepCards: boolean): { running: number; kept: number } {
+  const facts = runtimes.flatMap((runtime) => runtime.agentChatService?.listBusyFacts?.() ?? []);
+  const kept = keepCards ? facts.filter((fact) => fact.waitingOnPerson).length : 0;
+  return { running: facts.length - kept, kept };
 }
 
 export async function prepareCloudComputerToStop(args: {
@@ -113,11 +115,14 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
 
   // Turns take a moment to wind down and record that they were stopped.
   const waitUntil = deadline - FLUSH_RESERVE_MS;
-  while (!args.keepTurns && stillBusy(args.runtimes, keepCards) > 0 && Date.now() < waitUntil) {
+  while (!args.keepTurns && busyChats(args.runtimes, keepCards).running > 0 && Date.now() < waitUntil) {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
   // Kept turns run on through the restart by design: they aren't left over.
-  const remaining = args.keepTurns ? 0 : stillBusy(args.runtimes, keepCards);
+  const busy = busyChats(args.runtimes, keepCards);
+  const remaining = args.keepTurns ? 0 : busy.running;
+  // A turn that didn't stop can open its card only now.
+  if (busy.kept > 0) keptCard = true;
 
   const flushMs = Math.max(2_000, deadline - Date.now());
   const flush = await uploadPendingCloudChats(flushMs).catch((error: unknown) => {

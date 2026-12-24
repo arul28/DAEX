@@ -2318,8 +2318,8 @@ describe("cloud prepare-stop before a delete", () => {
     return {
       agentChatService: {
         interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void; keepWaitingOnPerson?: (sessionId: string) => void }) => {
-          options?.onStopping?.("chat-1");
-          if (args.waiting) options?.keepWaitingOnPerson?.("chat-2");
+          if (args.waiting && options?.keepWaitingOnPerson) options.keepWaitingOnPerson("chat-2");
+          else options?.onStopping?.(args.waiting ? "chat-2" : "chat-1");
           args.onInterrupt?.();
           return 1;
         },
@@ -2363,8 +2363,8 @@ describe("cloud prepare-stop before a delete", () => {
     expect(cloudDeleteFreezeRefusal()).toBe(frozen ? sentence : null);
     // A computer the server never deletes takes work again on its own.
     expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS + 1)).toBeNull();
-    // The stopped chat's saved row reads Stopped while the computer rests.
-    expect(cloudChatStoppedForRest("chat-1")).toBe(true);
+    // The stopped chat's saved row reads Stopped while the computer rests; a kept question's never does.
+    expect(cloudChatStoppedForRest(input.waiting ? "chat-2" : "chat-1")).toBe(!input.waiting);
   });
 
   it("a prepare that fails part way leaves nothing frozen", async () => {
