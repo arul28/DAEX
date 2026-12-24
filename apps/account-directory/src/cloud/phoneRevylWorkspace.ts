@@ -8,6 +8,7 @@
  * credential for that workspace when it needs one and keeps it in memory only.
  */
 
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { fail } from "./http";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
@@ -45,11 +46,6 @@ export const revylConfigured = (env: Pick<CloudEnv, "REVYL_PARTNER_API_KEY">): b
 function externalIdFor(userId: string): string | null {
   const id = `ade-${userId}`;
   return /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : null;
-}
-
-export async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function revylFetch(

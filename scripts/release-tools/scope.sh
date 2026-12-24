@@ -82,8 +82,10 @@ for s in $surfaces; do
   elif [ "$s" = webclient ]; then
     paths="apps/desktop/src/renderer apps/desktop/src/shared apps/desktop/vite.webclient.config.ts"
   else
-    # The root package-lock.json is the Workers' one workspace lockfile.
+    # The root package-lock.json is the Workers' one workspace lockfile, and
+    # apps/worker-common is the code they share.
     paths="apps/$s package-lock.json"
+    [ "$s" = password-key-service ] || paths="$paths apps/worker-common"
   fi
   b="$(base_of "$s")"
   if [ -z "$b" ]; then

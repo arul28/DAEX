@@ -1832,7 +1832,7 @@ policy's Retention section lists what stays; change it with this code.
 
 Only `production` reports: `env.production` sets `SENTRY_ENVIRONMENT`, and
 anything else (this development Worker, `wrangler dev`) is `development`,
-which `src/sentry.ts` never sends. The minute cron checks in to one Sentry
+which `apps/worker-common/src/sentry.ts` never sends. The minute cron checks in to one Sentry
 cron monitor, `account-directory-cleanup` (`CLEANUP_MONITOR_CONFIG` in
 `src/index.ts`); change its schedule with `triggers.crons`.
 

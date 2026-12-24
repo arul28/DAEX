@@ -16,7 +16,7 @@ import {
   type ModelRegistrySnapshot,
   type ModelRegistrySourceStatus,
 } from "./modelRegistryContract";
-import { sha256Hex } from "./sinkUtils";
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 /**
  * The model registry: one snapshot a day of what each model scores, costs and

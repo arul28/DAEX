@@ -12,7 +12,7 @@
 import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import type { CloudEnv } from "./store";
 import { CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_SLOT_PATTERN, withoutPhoneProviderNames, type CloudPhoneNomacTunnelAccess } from "./contract";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { fail } from "./http";
 import { cachedHmacSha256Key } from "./seal";
 import { reportCloudFailure } from "./store";

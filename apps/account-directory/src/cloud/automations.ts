@@ -1,5 +1,6 @@
 import { isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex, toHex } from "../../../worker-common/src/crypto";
 import { connectGitHubSentence, githubRepoVisibility, notifyAccount, readVaultGit, type RelayEnv, type VaultGit } from "./accountVault";
 import { isTimeZone, nextFireAt, parseCron } from "./automationSchedule";
 import {
@@ -417,8 +418,6 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
   return bytes;
 }
-
-const toHex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 
 async function hmacHex(key: Uint8Array<ArrayBuffer>, message: string): Promise<string> {
   const imported = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);

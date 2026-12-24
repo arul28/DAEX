@@ -18,9 +18,9 @@ import {
 import { boundedDisplayText } from "./displayText";
 import { machineUpdateDisconnectMaskMs } from "../../desktop/src/shared/machineUpdating";
 import { readBoundedBody } from "./sinkUtils";
-import { cloudflareTransientKind, logCloudflareTransient, transientUnavailableResponse } from "./cloudflareTransient";
+import { cloudflareTransientKind, logCloudflareTransient, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { logDirectoryLifecycle, logDirectoryRefusal } from "./logging";
-import { scrubString } from "./sentryScrub";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "./accountProjects/contract";
 import { notifyProjectChanges } from "./accountProjects/changes";

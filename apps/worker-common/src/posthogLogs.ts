@@ -1,10 +1,6 @@
 // Operational logs to PostHog Logs (OTLP/HTTP, JSON), for log alerts and the
 // self-driving "logs" scout.
 //
-// This file is the same in all four Workers (account-directory, push-relay,
-// tunnel-relay, webhook-relay). Worker sources stay self-contained, so it is
-// copied, not imported: change one, change all four.
-//
 // Privacy: a record carries only the worker name, an event name, a level, an
 // HTTP method, a route TEMPLATE, a status code, a duration, and an error class.
 // Never a URL, query, header, body, token, email, account id, machine key or IP.

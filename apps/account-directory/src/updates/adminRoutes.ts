@@ -8,8 +8,7 @@
 
 import { readBearerToken } from "../callerToken";
 import { fail, json, readJson, withNoStoreCorsHeaders } from "../cloud/http";
-import { constantTimeEqual } from "../githubApp/seal";
-import { sha256Hex } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import {
   listRevokedReleases,
   listRolloutHalts,

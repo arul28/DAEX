@@ -121,12 +121,15 @@ export async function smallUsesNoHoursToday(env: GravityEnv, account: AccountRow
 type SmallWhy = "not_free" | "unreached" | "look" | "lapsed" | "no_yes" | "pricing_v3";
 const SMALL_FREE_WHYS: ReadonlySet<SmallWhy> = new Set(["not_free", "unreached", "look"]);
 
+/** What `freeRuleCharges` reads of an account. */
+export type FreeRuleAccount = Pick<AccountRow, "plan" | "paid_plan" | "comp_plan" | "test_plan">;
+
 /**
  * Whether the Free rule may charge Small: the account is on Free and shows
  * it. A paid account acting as Free shows the rule (`smallStateOf`) but is
  * never charged for it; a Free account acting as a paid plan isn't either.
  */
-export const freeRuleCharges = (account: AccountRow): boolean => shownPlanIdOf(account) === "free" && boughtPlanIdOf(account) === "free";
+export const freeRuleCharges = (account: FreeRuleAccount): boolean => shownPlanIdOf(account) === "free" && boughtPlanIdOf(account) === "free";
 
 async function smallRule(env: GravityEnv, account: AccountRow, settings: CloudSettings | undefined, now: number, { beforeV3 = false }: { beforeV3?: boolean } = {}): Promise<SmallWhy> {
   const read = settings ?? (await readCloudSettings(env));

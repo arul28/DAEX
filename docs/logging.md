@@ -886,7 +886,7 @@ that are unmasked.
 ### Worker logs (PostHog Logs)
 
 The four Workers send sampled OTLP log records to PostHog Logs
-(`src/posthogLogs.ts` in each, `/i/v1/logs`, under `ctx.waitUntil` with a
+(`apps/worker-common/src/posthogLogs.ts`, `/i/v1/logs`, under `ctx.waitUntil` with a
 two-second timeout; a failure is swallowed). A record holds the Worker name and
 environment, the event name and closed fields only.
 
@@ -898,7 +898,7 @@ Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
 rules as the rest of DAEX:
 
 - **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
-  and all four Workers' `sentryScrub.ts` strip Google API keys (`AIza…`) and
+  and the Workers' `apps/worker-common/src/sentryScrub.ts` strip Google API keys (`AIza…`) and
   ephemeral Live Interactions tokens (`auth_tokens/<hex>` in both free text and
   `DELETE .../auth_tokens/<hex>` URLs). `CONTENT_KEY` and
   `ipcChannelRedaction.ts` redact `systemInstruction`, `transcriptLines`,
@@ -1066,7 +1066,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `src/posthogLogs.ts` in each Worker.
+  `src/cloud/analytics.ts`; `apps/worker-common/src/posthogLogs.ts` for the
+  Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

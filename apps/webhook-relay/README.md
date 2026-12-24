@@ -459,7 +459,8 @@ The Worker writes single-line JSON to `npx wrangler tail`. ADE Cloud lines:
 | `src/betaTimer.ts` | The Beta timer. |
 | `src/auth.ts` | Account token checks. |
 | `src/shared.ts` | The Worker env and shared helpers. |
-| `src/cloudflareTransient.ts`, `sentry.ts`, `sentryScrub.ts`, `posthogLogs.ts` | D1 retries, error reports and logs. |
+| `src/sentry.ts` | This Worker's Sentry name and sampling. |
+| `apps/worker-common/src/` | Shared by the Workers: D1 retries, Sentry options and scrubbing, logs, hashing. |
 | `migrations/` | D1 schema (`0015_custom_hook_forward.sql` adds the forward columns). |
 
 ## Gotchas

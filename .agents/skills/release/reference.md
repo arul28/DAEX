@@ -1394,7 +1394,7 @@ npx wrangler@4.105.0 pages deploy apps/desktop/dist/web-client \
 
 # Workers: one install at the repo root covers all of them.
 # Each Worker sends to Sentry only when deployed with SENTRY_RELEASE
-# (`workerSentryEnabled` in src/sentryScrub.ts), so pass the release the way
+# (`workerSentryEnabled` in apps/worker-common/src/sentryScrub.ts), so pass the release the way
 # deploy-web.yml computes it, or production errors go unreported.
 npm ci
 version="$(git describe --tags --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')"

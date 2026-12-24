@@ -18,7 +18,6 @@ import { notifyLinearTopic, runAfterResponse } from "./linearAgentCore";
 import {
   base64Encode,
   claimPeriodicRun,
-  constantTimeEqual,
   contentLengthExceedsLimit,
   isRecord,
   json,
@@ -26,10 +25,10 @@ import {
   readBodyWithinLimit,
   readString,
   requireWebSocketUpgrade,
-  sha256Hex,
   text,
   type RelayEnv,
 } from "./shared";
+import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
 

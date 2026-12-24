@@ -38,6 +38,8 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
+ *  13. A Worker that imports `apps/worker-common` lists it in its
+ *      `deploy-web.yml` filter, so a change to the shared code deploys it.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -1331,16 +1333,13 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
 
 const SECRET_REDACTION_TOKEN_FILES = [
   "apps/desktop/src/shared/secretTokenShapes.ts",
-  "apps/account-directory/src/sentryScrub.ts",
-  "apps/push-relay/src/sentryScrub.ts",
-  "apps/tunnel-relay/src/sentryScrub.ts",
-  "apps/webhook-relay/src/sentryScrub.ts",
+  "apps/worker-common/src/sentryScrub.ts",
 ];
 
 /**
  * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
  * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
- * and in every Cloudflare Worker's Sentry scrubber.
+ * and in the Cloudflare Workers' Sentry scrubber.
  */
 export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
   const errors = [];
@@ -1356,6 +1355,34 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
     }
     if (!/daex_git_v/.test(src)) {
       errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
+    }
+  }
+  return errors;
+}
+
+const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
+const WORKER_COMMON_GLOB = '- "apps/worker-common/**"';
+
+/**
+ * `deploy-web.yml` deploys a Worker only when a path in its filter changed. A
+ * Worker that imports `apps/worker-common` without listing it there keeps
+ * running the old shared code (its Sentry scrubber, say) after a merge.
+ */
+export function checkWorkerCommonDeploys(root = DEFAULT_ROOT) {
+  const appsDir = path.join(root, "apps");
+  const workers = fs.readdirSync(appsDir).filter((app) => fs.existsSync(path.join(appsDir, app, "wrangler.jsonc")));
+  const importers = workers.filter((worker) => {
+    const src = path.join(appsDir, worker, "src");
+    return fs.existsSync(src) && fs.readdirSync(src, { recursive: true }).some((file) =>
+      file.endsWith(".ts") && fs.readFileSync(path.join(src, file), "utf8").includes("../worker-common/src/"));
+  });
+  const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+  const errors = [];
+  if (!triggers.includes(WORKER_COMMON_GLOB)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
+  for (const worker of importers) {
+    const filter = new RegExp(`^ +${worker}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "";
+    if (!filter.includes(WORKER_COMMON_GLOB)) {
+      errors.push(`${DEPLOY_WEB_REL}: ${worker} imports apps/worker-common, so its filter must list apps/worker-common/**.`);
     }
   }
   return errors;
@@ -1456,6 +1483,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
+    ...checkWorkerCommonDeploys(root),
     ...checkSettingsMap(root),
   ];
 }
