@@ -39,6 +39,8 @@ export type ChatNotice = {
       text: string;
       attachments: readonly unknown[];
       contextAttachments: readonly unknown[];
+      /** The elements picked on a device, in App Control and in the browser. */
+      picks: { ios: readonly unknown[]; appControl: readonly unknown[]; browser: readonly unknown[] };
       joined?: {
         textBefore: string;
         attachments: AgentChatFileRef[];
