@@ -158,7 +158,9 @@ describe("ctoAccountCopyService across machines", () => {
 
   it("routines that wait for the new home's CTO thread come from the account's copy, whatever the folder's file lists", async () => {
     const account = createAccount();
-    const routines = [{ title: "Check", prompt: "Check builds", cron: "0 9 * * *" }];
+    const check = { title: "Check", prompt: "Check builds", cron: "0 9 * * *" };
+    const shared = { title: "Again", prompt: "Check issues", cron: "0 8 * * *" };
+    const routines = [check, shared];
     const old = createMachine("device-a", account);
     old.sources.routines = routines;
     await old.service.save("turn_ended");
@@ -190,16 +192,18 @@ describe("ctoAccountCopyService across machines", () => {
     }
     expect(landed).toEqual([]);
     expect(fs.existsSync(waiting)).toBe(true);
-    // A routine made here since stays, and the one it shares with the copy is not doubled.
+    // The copy comes with a save, or came with the account's own sync before it. A routine
+    // made here since stays, and one that is here already is not doubled.
     const madeHere = { title: "News", prompt: "Read the news", cron: "0 7 * * *" };
-    const shared = { title: "Again", prompt: "Check issues", cron: "0 8 * * *" };
-    next.sources.routines = [madeHere, shared];
-    next.reach.synced = "ready";
-    await next.service.save("session_ready");
-    expect(account.copy()?.routines).toEqual([madeHere, shared, ...routines]);
-    // The copy came with this save, after the thread had opened: nothing opens it again to bring them.
-    expect(landed).toEqual([routines]);
-    expect(fs.existsSync(waiting)).toBe(false);
+    for (const notPulled of [true, false]) {
+      Object.assign(next.reach, { synced: "ready", notPulled });
+      next.sources.routines = [madeHere, shared];
+      fs.writeFileSync(waiting, "{}", "utf8");
+      await next.service.save("session_ready");
+      expect(landed.splice(0)).toEqual([[check]]);
+      expect(account.copy()?.routines).toEqual([madeHere, shared, check]);
+      expect(fs.existsSync(waiting)).toBe(false);
+    }
 
     // A project whose CTO has no copy in the account has nothing waiting.
     const fresh = createMachine("device-c", createAccount(), undefined, {
@@ -208,7 +212,7 @@ describe("ctoAccountCopyService across machines", () => {
     fs.mkdirSync(path.join(fresh.adeDir, "cto"), { recursive: true });
     fs.writeFileSync(path.join(fresh.adeDir, "cto", "carried-routines.json"), JSON.stringify({ routines }), "utf8");
     await fresh.service.applyCarriedRoutines();
-    expect(landed).toHaveLength(1);
+    expect(landed).toEqual([]);
     await fresh.service.save("turn_ended");
     expect(fs.existsSync(path.join(fresh.adeDir, "cto", "carried-routines.json"))).toBe(false);
   });

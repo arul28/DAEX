@@ -690,8 +690,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         lastWrittenHash = null;
       }
     }
-    // The copy that lists them came with this save, after the thread had opened without them.
-    if (routinesWaited) await applyCarriedRoutines();
+    // The copy that lists them can come after the thread opened without them, with this save or with the account's own sync.
+    await applyCarriedRoutines();
     const local = await build();
     if (!local || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope) return;
     if (local.openWork != null) {
@@ -911,12 +911,12 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * Later the thread may have ones made since: they stay, and the carried ones
    * it lacks are added.
    */
-  const applyCarriedRoutines = async (moving = false): Promise<void> => {
-    const routines = carriedRoutines();
-    if (!routines) return;
+  const addCarriedRoutines = async (moving: boolean): Promise<void> => {
     const same = (a: CtoAccountCopyRoutine, b: CtoAccountCopyRoutine) => a.prompt === b.prompt && a.cron === b.cron
       && (a.timeZone ?? null) === (b.timeZone ?? null) && (a.check ?? null) === (b.check ?? null);
     try {
+      const routines = carriedRoutines();
+      if (!routines) return;
       const here = moving ? [] : (await args.readSources()).routines;
       const applied = await args.replaceRoutines(
         routines.filter((routine) => !here.some((made) => same(made, routine))),
@@ -928,6 +928,9 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       logger.warn("cto.account_copy_routines_failed", { error: error instanceof Error ? error.message : String(error) });
     }
   };
+  // One after another: a save and an opened thread at once would both add them.
+  let routinesAdding: Promise<void> = Promise.resolve();
+  const applyCarriedRoutines = (moving = false): Promise<void> => (routinesAdding = routinesAdding.then(() => addCarriedRoutines(moving)));
 
   /**
    * Takes a copy onto this machine. Returns null when the notes or open work couldn't
