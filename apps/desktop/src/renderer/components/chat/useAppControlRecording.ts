@@ -8,6 +8,7 @@ import type { MacDesktopPermissionKind, MacDesktopPermissions } from "../../../s
 import { RECORDING_RECEIPT_MS, revealProofArtifactRow } from "../shared/recordingFormat";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useTicker } from "../../lib/ticker";
+import { requestLocalMacGrant } from "./macDesktopApi";
 import { requireChatPin } from "./chatMachinePin";
 
 /**
@@ -80,7 +81,7 @@ export function useAppControlRecording({
     setReceipt(null);
     setPermissions(null);
     setPermissionCheck(null);
-  }, [laneId]);
+  }, [laneId, pinKey]);
 
   useEffect(() => {
     if (!receipt) return undefined;
@@ -99,15 +100,13 @@ export function useAppControlRecording({
         .then((status) => {
           if (cancelled || !status) return;
           setRecording(status);
-          // A start refused for a grant earlier (by an agent, say) still says so.
-          if (appControlRecordingMissingPermissions(status.permissions).length > 0) setPermissions(status.permissions ?? null);
         })
         .catch(() => {});
     }
     const unsubscribe = api.onEvent?.((event: AppControlEventPayload) => {
       if (event.type !== "recording-changed" || event.laneId !== laneId) return;
       setRecording(event.status);
-      if (event.status.permissions) setPermissions(event.status.permissions);
+      if (event.status.running || event.status.permissions?.screenRecording === "granted") setPermissions(null);
     }, pin);
     return () => {
       cancelled = true;
@@ -121,9 +120,17 @@ export function useAppControlRecording({
     ? Math.max(0, nowTick - (Date.parse(recording?.startedAt ?? "") || nowTick))
     : 0;
 
+  const requestRecordingGrant = useCallback(async (denied: MacDesktopPermissions) => {
+    const pin = pinRef.current;
+    const permissions = await requestLocalMacGrant("screenRecording", pin).catch(() => null);
+    if (laneIdRef.current !== laneId || pin?.key !== pinRef.current?.key) return;
+    setPermissions(permissions?.screenRecording === "granted" ? null : denied);
+  }, [laneId]);
+
   const start = useCallback(async (caption: string | null) => {
     const api = window.ade?.appControl;
     if (!laneId || !api?.startRecording) return;
+    const pin = pinRef.current;
     setBusy(true);
     setError(null);
     try {
@@ -131,23 +138,24 @@ export function useAppControlRecording({
         laneId,
         chatSessionId,
         caption: caption?.trim() || null,
-      }, requireChatPin(pinRef.current));
-      if (laneIdRef.current !== laneId) return;
+      }, requireChatPin(pin));
+      if (laneIdRef.current !== laneId || pin?.key !== pinRef.current?.key) return;
       setRecording(next);
       const missing = appControlRecordingMissingPermissions(next.permissions);
-      setPermissions(missing.length > 0 ? next.permissions ?? null : null);
+      if (!next.running && missing.length && next.permissions) await requestRecordingGrant(next.permissions);
+      else setPermissions(null);
       // A missing grant is the permission card's to say, with its fix.
       if (!next.running && next.lastError && missing.length === 0) setError(errorText(next.lastError));
     } catch (cause) {
-      if (laneIdRef.current !== laneId) return;
+      if (laneIdRef.current !== laneId || pin?.key !== pinRef.current?.key) return;
       const withPermissions = cause as { permissions?: MacDesktopPermissions | null };
       const missing = appControlRecordingMissingPermissions(withPermissions?.permissions);
-      if (missing.length > 0) setPermissions(withPermissions.permissions ?? null);
+      if (missing.length && withPermissions.permissions) await requestRecordingGrant(withPermissions.permissions);
       else setError(errorText(cause));
     } finally {
       setBusy(false);
     }
-  }, [chatSessionId, laneId]);
+  }, [chatSessionId, laneId, requestRecordingGrant]);
 
   const stop = useCallback(async () => {
     const api = window.ade?.appControl;

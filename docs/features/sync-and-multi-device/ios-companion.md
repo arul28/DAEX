@@ -156,6 +156,22 @@ Keychain behind biometrics, never synced).
 They share no data or pairings and one build-number sequence, so
 `MIN_SUPPORTED_MOBILE_APP_BUILD` means the same for both.
 
+### AppDrop installer error 46 on DAEX Beta
+
+On the same iPhone Duo and AppDrop link, Beta 10231 failed to install and
+10232 installed after we omitted the embedded widget. The exact cause is
+unconfirmed. If this recurs, try the following for the AppDrop build only.
+
+1. In a temporary copy of `apps/ios`, remove the `Embed Foundation Extensions`
+   phase from the `ADE` target’s `buildPhases` list in
+   `ADE.xcodeproj/project.pbxproj`. Leave the widget target and dependency intact.
+2. Keep the `ADE` scheme, `Beta` configuration, `com.ade.ios.beta` identifier
+   and sign-in URL schemes. A separate lab identifier caused a rejected OAuth
+   redirect. Use a fresh build number and verify the packaged app contains
+   no `ADEWidgets.appex`.
+3. Confirm installation on the phone. This build omits widgets and Live
+   Activities. Keep widget embedding enabled for TestFlight and App Store builds.
+
 ## Host version compatibility
 
 - **Protocol range** `1...1`; outside it the host sends

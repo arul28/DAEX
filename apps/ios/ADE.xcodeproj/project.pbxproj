@@ -124,6 +124,7 @@
 		B08A728CC24F9B6AE365EEBA /* SettingsMachinePage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29E0219FC10940A22C3E192B /* SettingsMachinePage.swift */; };
 		907867B2A59A820DEF598288 /* SettingsMachineRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27D7C72B397D7EFFE04A7410 /* SettingsMachineRows.swift */; };
 		AAB29DA5DA7F0F1A782AAA08 /* MachineDesktopScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70D10E49D924E28553F75DE1 /* MachineDesktopScreen.swift */; };
+		86DE93519BE34388AA5E231C /* MachinePermissionFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C48512BB6F64FE69FE04492 /* MachinePermissionFlow.swift */; };
 		51A98C7A27407414EEFE4AF6 /* MachineDesktopFileSend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 408A8042AD4C430CF348C2DC /* MachineDesktopFileSend.swift */; };
 		D7A67E2D7B7AFDF4400CEC7D /* MachineDesktopFileSendViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B592E17AE9F280421C77F336 /* MachineDesktopFileSendViews.swift */; };
 		2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */; };
@@ -949,6 +950,7 @@
 		29E0219FC10940A22C3E192B /* SettingsMachinePage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachinePage.swift; path = ADE/Views/Settings/SettingsMachinePage.swift; sourceTree = "<group>"; };
 		27D7C72B397D7EFFE04A7410 /* SettingsMachineRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineRows.swift; path = ADE/Views/Settings/SettingsMachineRows.swift; sourceTree = "<group>"; };
 		70D10E49D924E28553F75DE1 /* MachineDesktopScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopScreen.swift; path = ADE/Views/Hub/MachineDesktopScreen.swift; sourceTree = "<group>"; };
+		4C48512BB6F64FE69FE04492 /* MachinePermissionFlow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachinePermissionFlow.swift; path = ADE/Views/Hub/MachinePermissionFlow.swift; sourceTree = "<group>"; };
 		408A8042AD4C430CF348C2DC /* MachineDesktopFileSend.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopFileSend.swift; path = ADE/Views/Hub/MachineDesktopFileSend.swift; sourceTree = "<group>"; };
 		B592E17AE9F280421C77F336 /* MachineDesktopFileSendViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineDesktopFileSendViews.swift; path = ADE/Views/Hub/MachineDesktopFileSendViews.swift; sourceTree = "<group>"; };
 		B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineDashboard.swift; path = ADE/Views/Settings/SettingsMachineDashboard.swift; sourceTree = "<group>"; };
@@ -2323,6 +2325,7 @@
 				29E0219FC10940A22C3E192B /* SettingsMachinePage.swift */,
 				27D7C72B397D7EFFE04A7410 /* SettingsMachineRows.swift */,
 				70D10E49D924E28553F75DE1 /* MachineDesktopScreen.swift */,
+				4C48512BB6F64FE69FE04492 /* MachinePermissionFlow.swift */,
 				408A8042AD4C430CF348C2DC /* MachineDesktopFileSend.swift */,
 				B592E17AE9F280421C77F336 /* MachineDesktopFileSendViews.swift */,
 				B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */,
@@ -3372,6 +3375,7 @@
 				B08A728CC24F9B6AE365EEBA /* SettingsMachinePage.swift in Sources */,
 				907867B2A59A820DEF598288 /* SettingsMachineRows.swift in Sources */,
 				AAB29DA5DA7F0F1A782AAA08 /* MachineDesktopScreen.swift in Sources */,
+				86DE93519BE34388AA5E231C /* MachinePermissionFlow.swift in Sources */,
 				51A98C7A27407414EEFE4AF6 /* MachineDesktopFileSend.swift in Sources */,
 				D7A67E2D7B7AFDF4400CEC7D /* MachineDesktopFileSendViews.swift in Sources */,
 				2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */,

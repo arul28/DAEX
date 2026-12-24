@@ -11,6 +11,39 @@ import XCTest
 ///   (even when the window snapshot is empty) so unsaved work is protected,
 ///   distinct from background and switching displays.
 final class MachineDesktopLifecycleTests: XCTestCase {
+  @MainActor
+  func testReplacingDisplayFitWaitsForCommittedChangeAndSkipsCancelledLayouts() async {
+    let changes = MachineDesktopDisplayChanges()
+    let (started, start) = AsyncStream<Void>.makeStream()
+    let (replies, reply) = AsyncStream<Void>.makeStream()
+    var events: [String] = []
+    let first = Task {
+      await changes.perform {
+        events.append("sent trackpad")
+        start.finish()
+        for await _ in replies { break }
+        if !Task.isCancelled { events.append("confirmed trackpad") }
+      }
+    }
+    for await _ in started {}
+    first.cancel()
+    let stale = Task { await changes.perform { events.append("sent intermediate") } }
+    stale.cancel()
+    let (queued, entered) = AsyncStream<Void>.makeStream()
+    let latest = Task {
+      entered.finish()
+      await changes.perform { events.append("sent touch") }
+    }
+    for await _ in queued {}
+    XCTAssertTrue(changes.isChanging)
+    reply.finish()
+    await first.value
+    await stale.value
+    await latest.value
+    XCTAssertEqual(events, ["sent trackpad", "confirmed trackpad", "sent touch"])
+    XCTAssertFalse(changes.isChanging)
+  }
+
   func testBriefInactivePreservesSingleConnectionWithoutReload() {
     var policy = MachineDesktopStreamPolicy()
     XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
@@ -78,17 +111,9 @@ final class MachineDesktopLifecycleTests: XCTestCase {
       MachineDesktopWindowInfo(id: 2, appName: "Terminal", title: "zsh"),
     ]
 
-    // Background and switching displays NEVER end a temporary display.
+    // Backgrounding never ends a temporary display.
     XCTAssertEqual(
       MachineDesktopClosePolicy.decide(isPrivate: true, intent: .background, hostConnected: true, windows: []),
-      .leaveViewerOnly
-    )
-    XCTAssertEqual(
-      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .switchDisplay, hostConnected: true, windows: []),
-      .leaveViewerOnly
-    )
-    XCTAssertEqual(
-      MachineDesktopClosePolicy.decide(isPrivate: true, intent: .switchDisplay, hostConnected: true, windows: openWindows),
       .leaveViewerOnly
     )
 

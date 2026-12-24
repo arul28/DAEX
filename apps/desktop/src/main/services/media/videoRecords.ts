@@ -34,6 +34,26 @@ export type VideoRecord = {
   raw: Buffer;
 };
 
+function recordSize(bytes: Buffer, offset: number): number {
+  if (bytes.readUInt32BE(offset) !== VIDEO_RECORD_MAGIC) {
+    throw new VideoRecordFramingError("The video stream is not framed as expected.");
+  }
+  const length = bytes.readUInt32BE(offset + 8);
+  if (length > MAX_VIDEO_RECORD_BYTES) {
+    throw new VideoRecordFramingError(`The video stream declared a ${length} byte record.`);
+  }
+  return VIDEO_RECORD_HEADER_BYTES + length;
+}
+
+function unpack(raw: Buffer): VideoRecord {
+  return {
+    type: raw.readUInt8(4),
+    flags: raw.readUInt8(5),
+    payload: raw.subarray(VIDEO_RECORD_HEADER_BYTES),
+    raw,
+  };
+}
+
 /**
  * Splits a byte stream into whole records, buffering a partial tail.
  *
@@ -44,38 +64,50 @@ export function createVideoRecordSplitter(): {
   push(chunk: Buffer): VideoRecord[];
   pendingBytes(): number;
 } {
-  let pending: Buffer = Buffer.alloc(0);
+  // Complete records are views. For fragmented records grow a private buffer
+  // geometrically, without repeatedly copying an entire keyframe prefix or
+  // reserving a maximum-size payload for a header alone.
+  let partial: Buffer | null = null;
+  let used = 0;
+  let expected = VIDEO_RECORD_HEADER_BYTES;
   return {
     push(chunk: Buffer): VideoRecord[] {
-      pending = pending.byteLength === 0 ? chunk : (Buffer.concat([pending, chunk]) as Buffer);
       const records: VideoRecord[] = [];
       let offset = 0;
-      while (pending.byteLength - offset >= VIDEO_RECORD_HEADER_BYTES) {
-        const magic = pending.readUInt32BE(offset);
-        if (magic !== VIDEO_RECORD_MAGIC) {
-          throw new VideoRecordFramingError("The video stream is not framed as expected.");
+      while (offset < chunk.length) {
+        if (!partial) {
+          const remaining = chunk.length - offset;
+          expected = remaining < VIDEO_RECORD_HEADER_BYTES ? VIDEO_RECORD_HEADER_BYTES : recordSize(chunk, offset);
+          if (remaining >= expected) {
+            const raw = offset === 0 && remaining === expected ? chunk : chunk.subarray(offset, offset + expected);
+            records.push(unpack(raw));
+            offset += expected;
+            continue;
+          }
+          partial = Buffer.allocUnsafe(Math.min(expected, Math.max(VIDEO_RECORD_HEADER_BYTES, remaining * 2)));
         }
-        const length = pending.readUInt32BE(offset + 8);
-        if (length > MAX_VIDEO_RECORD_BYTES) {
-          throw new VideoRecordFramingError(`The video stream declared a ${length} byte record.`);
+        const count = Math.min(expected - used, chunk.length - offset);
+        if (used + count > partial.length) {
+          const grown = Buffer.allocUnsafe(Math.min(expected, Math.max(used + count, partial.length * 2)));
+          partial.copy(grown, 0, 0, used);
+          partial = grown;
         }
-        const end = offset + VIDEO_RECORD_HEADER_BYTES + length;
-        if (pending.byteLength < end) break;
-        records.push({
-          type: pending.readUInt8(offset + 4),
-          flags: pending.readUInt8(offset + 5),
-          payload: pending.subarray(offset + VIDEO_RECORD_HEADER_BYTES, end),
-          raw: pending.subarray(offset, end),
-        });
-        offset = end;
+        chunk.copy(partial, used, offset, offset + count);
+        used += count;
+        offset += count;
+        if (used === VIDEO_RECORD_HEADER_BYTES && expected === VIDEO_RECORD_HEADER_BYTES) {
+          expected = recordSize(partial, 0);
+        }
+        if (used === expected) {
+          records.push(unpack(partial));
+          partial = null;
+          used = 0;
+        }
       }
-      // Copy the tail: the slices above are views into this buffer and the
-      // caller keeps them until they have been written.
-      pending = offset === 0 ? pending : Buffer.from(pending.subarray(offset));
       return records;
     },
     pendingBytes(): number {
-      return pending.byteLength;
+      return used;
     },
   };
 }

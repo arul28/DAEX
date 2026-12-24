@@ -34,6 +34,7 @@ import { resolveSettingsTab } from "../settings/settingsManifest";
 import { ModernPage, SettingsMore } from "../settings/primitives";
 import { AccountDetailsRows } from "./AccountDetailsRows";
 import { AnotherDeviceSignInPanel } from "./AnotherDeviceSignInPanel";
+import { phoneScreenDisclosure } from "../../lib/accountLogin";
 import { useSignInFlow } from "./useSignInFlow";
 import { YourMacsCard } from "./YourMacsCard";
 import { AdeWordmark } from "../ui/AdeWordmark";
@@ -75,6 +76,7 @@ export function SignInCard({
    */
   sessionState?: AdeAccountSessionState;
 }) {
+  const phoneAccess = phoneScreenDisclosure();
   const { phase, error, beginLogin, cancel, busy, unreadable, expired, notice, repair, signInLabel, otherDevice } = useSignInFlow({
     onSignedIn,
     sessionState,
@@ -112,6 +114,11 @@ export function SignInCard({
             */}
             {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
           </div>
+          {phoneAccess && (
+            <div style={{ marginTop: 8, fontSize: 12.5, lineHeight: 1.5, color: COLORS.textSecondary }}>
+              {phoneAccess}
+            </div>
+          )}
           {notice ? (
             <div
               style={{

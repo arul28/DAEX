@@ -430,7 +430,24 @@ export function WindowsDesktopStateCard({
     );
   }
 
-  if (windows.state === "not_console_session" || windows.state === "unavailable") {
+  if (windows.state === "not_console_session" || windows.privateUnavailableReason === "not_console_session") {
+    return (
+      <MacDesktopStateCard
+        testId="windows-desktop-unavailable"
+        tone="idle"
+        icon={Lock}
+        title="Sign in at the Windows PC"
+        detail={windowsDesktopPrivateUnavailableMessage("not_console_session")}
+        actions={(
+          <button type="button" className={WORK_TOOL_PRIMARY_BUTTON} onClick={onChanged}>
+            Check again
+          </button>
+        )}
+      />
+    );
+  }
+
+  if (windows.state === "unavailable") {
     return (
       <MacDesktopStateCard
         testId="windows-desktop-unavailable"
