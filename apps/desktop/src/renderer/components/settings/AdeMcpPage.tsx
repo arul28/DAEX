@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import {
   BellRinging,
   CaretRight,
@@ -41,6 +41,7 @@ import { CopyButton } from "./adeMcp/adeMcpParts";
 import { AppSetupSheet } from "./adeMcp/AppSetupSheet";
 import { TokenDialog } from "./adeMcp/TokenDialog";
 import { WebhookDialog } from "./adeMcp/WebhookDialog";
+import { settingsRouteFor } from "./settingsManifest";
 import "./adeMcp/adeMcp.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -100,7 +101,6 @@ type TokenRequest = { label?: string; snippet?: TokenSnippetId };
 
 export function AdeMcpPage() {
   const navigate = useNavigate();
-  const location = useLocation();
   const mounted = useRef(true);
   const loadRequest = useRef(0);
   const [status, setStatus] = useState<RemoteMcpStatus | null>(null);
@@ -191,11 +191,6 @@ export function AdeMcpPage() {
     if (mounted.current) setStatus(next);
   }, `${BRAND.NAME} couldn't change that.`);
 
-  const setIncluded = (machine: RemoteMcpMachine, included: boolean) => void run(async () => {
-    const next = await call<RemoteMcpStatus>("setMachineIncluded", { machineKey: machine.machineKey, included });
-    if (mounted.current) setStatus(next);
-  }, `${BRAND.NAME} couldn't change ${machine.name}.`);
-
   // The dialog shows its own error; the page only refreshes its list.
   const createToken = useCallback(async (label: string, scope: RemoteMcpScope): Promise<RemoteMcpCreatedToken> => {
     const created = await call<RemoteMcpCreatedToken>("createToken", { label, scope });
@@ -262,7 +257,7 @@ export function AdeMcpPage() {
     return counts;
   }, [connections]);
 
-  const goSignIn = () => navigate({ pathname: location.pathname, search: "?tab=account", hash: "" });
+  const goSignIn = () => navigate(settingsRouteFor("account.profile"));
   const scrollToConnect = () => document.getElementById("ade-mcp-connect")?.scrollIntoView({ block: "start", behavior: "smooth" });
 
   if (loadError && !status) {
@@ -283,6 +278,8 @@ export function AdeMcpPage() {
 
   const included = machines.filter((machine) => machine.included);
   const answering = included.filter(isAnswering).length;
+  // Only the ones apps can't reach now, with the reason.
+  const silent = included.filter((machine) => !isAnswering(machine));
   const sheetApp = setupApp ? galleryApp(setupApp) : null;
   const heroFacts: IntegrationFact[] | undefined = enabled && status ? [
     {
@@ -441,57 +438,55 @@ export function AdeMcpPage() {
         </IntegrationCard>
       ) : null}
 
-      {/* ── Computers ── */}
+      {/* ── Computers ── Which ones take part is set on each computer's own page. */}
       {enabled && status ? (
         <IntegrationCard
-          anchor="ade-mcp-computers"
           icon={<Desktop size={16} weight="duotone" />}
           title="Computers"
-          hint={`Apps reach the computers you include. They can ask for one by name, or let ${BRAND.NAME} pick.`}
+          hint={machines.length === 0
+            ? "Computers show here once they sign in to your account."
+            : `Apps can use ${included.length} of your ${machines.length} ${machines.length === 1 ? "computer" : "computers"}. Open one to change that.`}
           actions={(
-            <button type="button" className="ade-modern-btn" data-size="sm" disabled={busy || loading} onClick={() => void load()}>
-              {loading ? "Checking…" : "Check again"}
-            </button>
+            <>
+              <button type="button" className="ade-modern-btn" data-variant="ghost" data-size="sm" disabled={busy || loading} onClick={() => void load()}>
+                {loading ? "Checking…" : "Check again"}
+              </button>
+              <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => navigate(settingsRouteFor("machines.list"))}>Your computers</button>
+            </>
           )}
         >
-          <div className="ade-ig-rows">
-            {machines.length ? machines.map((machine) => {
-              const state = machineState(machine, status.relayTurnedOff === true);
-              const reported = machine.isThisMachine ? null : agoText(machine.reportedAt);
-              return (
-                <div key={machine.machineKey} className="ade-amcp-row ade-amcp-machine" data-tone={state.tone}>
-                  <span className="ade-amcp-machine-icon" aria-hidden><Desktop size={16} /></span>
-                  <div className="ade-amcp-row-main">
-                    <div className="ade-amcp-row-title">
-                      <b>{machine.name}</b>
-                      {machine.isThisMachine ? <span className="kit-tag">This computer</span> : null}
+          {silent.length > 0 ? (
+            <div className="ade-ig-rows">
+              {silent.map((machine) => {
+                const state = machineState(machine, status.relayTurnedOff === true);
+                const reported = machine.isThisMachine ? null : agoText(machine.reportedAt);
+                return (
+                  <div key={machine.machineKey} className="ade-amcp-row ade-amcp-machine" data-tone={state.tone}>
+                    <span className="ade-amcp-machine-icon" aria-hidden><Desktop size={16} /></span>
+                    <div className="ade-amcp-row-main">
+                      <div className="ade-amcp-row-title">
+                        <b>{machine.name}</b>
+                        {machine.isThisMachine ? <span className="kit-tag">This computer</span> : null}
+                      </div>
+                      <div className="ade-amcp-row-detail">
+                        <span className="ade-amcp-state" data-tone={state.tone}>
+                          <i className="ade-ig-dot" data-tone={state.tone} />
+                          {state.label}
+                        </span>
+                        <span>{state.detail}</span>
+                      </div>
+                      {reported ? <span className="ade-amcp-row-meta">Reported {reported}</span> : null}
                     </div>
-                    <div className="ade-amcp-row-detail">
-                      <span className="ade-amcp-state" data-tone={state.tone}>
-                        <i className="ade-ig-dot" data-tone={state.tone} />
-                        {state.label}
-                      </span>
-                      <span>{state.detail}</span>
-                    </div>
-                    {reported ? <span className="ade-amcp-row-meta">Reported {reported}</span> : null}
-                  </div>
-                  <div className="ade-amcp-row-side">
                     {machine.isThisMachine && machine.notServingReason === "signed_out" ? (
-                      <button type="button" className="ade-modern-btn" data-size="sm" onClick={goSignIn}>Sign in</button>
+                      <div className="ade-amcp-row-side">
+                        <button type="button" className="ade-modern-btn" data-size="sm" onClick={goSignIn}>Sign in</button>
+                      </div>
                     ) : null}
-                    <SettingsToggle
-                      checked={machine.supported && machine.included}
-                      disabled={busy || !machine.supported}
-                      onChange={(next) => setIncluded(machine, next)}
-                      label={`Include ${machine.name}`}
-                    />
                   </div>
-                </div>
-              );
-            }) : (
-              <div className="ade-amcp-empty">Computers show here once they sign in to your account.</div>
-            )}
-          </div>
+                );
+              })}
+            </div>
+          ) : null}
         </IntegrationCard>
       ) : null}
 

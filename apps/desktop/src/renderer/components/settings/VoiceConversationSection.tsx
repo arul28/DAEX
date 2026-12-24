@@ -21,6 +21,7 @@ import {
   setDaexVoiceByoVerification,
   useDaexVoiceByoVerification,
   useDaexVoiceStatus,
+  useDaexVoiceStatusPending,
 } from "../../lib/daexVoiceStatusCache";
 import { plainErrorText } from "../../lib/plainError";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
@@ -220,6 +221,7 @@ export function VoiceConversationSection() {
   const preferences = web ? { ...saved, engine: "daex" as const } : saved;
   const update = useAppStore((s) => s.setCodexVoicePreferences);
   const daexStatus = useDaexVoiceStatus(true);
+  const daexStatusPending = useDaexVoiceStatusPending();
   const codexReady = useCodexVoiceReady();
 
   const [catalog, setCatalog] = useState<CodexVoiceCatalog | null>(null);
@@ -418,6 +420,8 @@ export function VoiceConversationSection() {
         showUpgrade: false,
       };
     }
+    // No advice to sign in or upgrade before the plan is known.
+    if (!daexStatus && daexStatusPending) return { tone: "neutral" as const, text: "Checking your plan…", showUpgrade: false };
     if (daexStatus?.hasByoKey) {
       if (byoVerified === "gemini_only") {
         return {

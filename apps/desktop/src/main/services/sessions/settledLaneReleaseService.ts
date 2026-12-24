@@ -125,7 +125,7 @@ export function createSettledLaneReleaseService(deps: SettledLaneReleaseDeps) {
         deps.notify({
           sessionId: lastChat.id,
           message: `Lane settled: released ${parts.join(", ")}.`,
-          detail: "Turn this off in Settings › Lanes.",
+          detail: "Turn this off in Settings › Lanes & pull requests.",
         });
       } catch (error) {
         deps.logger?.warn("settled_lane_release.notify_failed", {

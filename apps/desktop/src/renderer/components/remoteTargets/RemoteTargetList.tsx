@@ -741,6 +741,8 @@ export function RemoteTargetList({
             hostUpdateBlock: result.hostUpdateBlock ?? null,
             updateInstallMode: result.updateInstallMode,
             automaticInstall: result.automaticInstall,
+            updateReadyVersion: result.updateReadyVersion,
+            updateWaitingFor: result.updateWaitingFor,
             downloadUrl: result.downloadUrl,
             route: result.route,
             capabilities: result.capabilities,

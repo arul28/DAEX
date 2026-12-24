@@ -1,0 +1,72 @@
+/* Settings › Simulators: one table; its top row has both phones on the sky. A
+   recording draws its rings and badges in the accent, so the phones do too. */
+
+.ade-sim-table { container: sims / inline-size; min-width: 0; border: 1px solid var(--kit-panel-edge); border-radius: var(--radius-lg); background: var(--kit-panel-bg); overflow: hidden; }
+.ade-sim-line { display: grid; grid-template-columns: minmax(0, 1fr) 150px 150px; align-items: center; min-width: 0; }
+.ade-sim-line + .ade-sim-line { border-top: 1px solid var(--kit-rule); }
+.ade-sim-words { padding: 11px 14px; min-width: 0; }
+.ade-sim-cell { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; align-self: stretch; padding: 9px 8px; min-width: 0; scroll-margin-top: 16px; }
+.ade-sim-note { font-size: 11px; color: var(--kit-text-3); font-variant-numeric: tabular-nums; }
+
+.ade-sim-head > * { padding-block: 8px; font-size: 12.5px; font-weight: 500; color: var(--kit-text-3); }
+
+/* The top row: both phones whole (a click anywhere on one is a tap), each over its column. */
+.ade-sim-show { position: relative; isolation: isolate; background-color: #1b1650; background-size: cover; background-position: 50% 74%; color: #fff; }
+.ade-sim-show::before { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, rgb(12 8 42 / 72%), rgb(12 8 42 / 30%) 62%, rgb(12 8 42 / 12%)); }
+.ade-sim-show > .ade-sim-words { padding: 18px 24px; }
+.ade-sim-show > .ade-sim-cell { padding: 18px 0; }
+.ade-sim-fact { font-size: 22px; line-height: 1.25; font-weight: 600; letter-spacing: -0.02em; }
+.ade-sim-try { max-width: 46ch; margin-top: 4px; font-size: 13px; line-height: 1.5; color: rgb(255 255 255 / 76%); }
+
+.ade-sim-phone {
+  position: relative;
+  width: 104px;
+  height: 206px;
+  padding: 5px;
+  border: 0;
+  border-radius: 22px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 180ms ease, box-shadow 180ms ease;
+}
+.ade-sim-phone[data-kind="android"] { border-radius: 16px; }
+.ade-sim-phone[data-body="true"] {
+  background: linear-gradient(150deg, color-mix(in srgb, var(--color-fg) 46%, var(--color-bg)), color-mix(in srgb, var(--color-fg) 22%, var(--color-bg)));
+  box-shadow: 0 16px 30px -18px rgb(0 0 0 / 70%), inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 30%, transparent);
+}
+.ade-sim-phone::before, .ade-sim-phone::after { content: ""; position: absolute; width: 2px; border-radius: 1px; background: color-mix(in srgb, var(--color-fg) 40%, var(--color-bg)); opacity: 0; transition: opacity 180ms ease; }
+.ade-sim-phone[data-body="true"]::before, .ade-sim-phone[data-body="true"]::after { opacity: 1; }
+.ade-sim-phone::before { left: -2px; top: 46px; height: 24px; }
+.ade-sim-phone::after { right: -2px; top: 58px; height: 36px; }
+.ade-sim-phone[data-kind="android"]::before { left: auto; right: -2px; top: 38px; height: 16px; }
+.ade-sim-phone[data-kind="android"]::after { top: 62px; height: 32px; }
+.ade-sim-phone:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
+
+.ade-sim-screen { position: relative; display: block; height: 100%; border-radius: 17px; overflow: hidden; background: var(--color-bg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 14%, transparent); }
+.ade-sim-phone[data-kind="android"] .ade-sim-screen { border-radius: 12px; }
+.ade-sim-camera { position: absolute; top: 7px; left: 50%; width: 28px; height: 8px; border-radius: 999px; transform: translateX(-50%); background: color-mix(in srgb, var(--color-fg) 78%, var(--color-bg)); }
+.ade-sim-phone[data-kind="android"] .ade-sim-camera { width: 7px; height: 7px; }
+
+/* A lower quality looks softer, as a small stream does. */
+.ade-sim-app { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 9px; padding: 30px 10px 10px; filter: blur(var(--soft, 0px)); transition: filter 180ms ease; }
+.ade-sim-app > i { display: block; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--color-fg) 20%, transparent); flex: none; }
+.ade-sim-field { display: flex; align-items: center; height: 19px; padding: 0 7px; border-radius: 5px; font-size: 9px; color: var(--kit-text-2, var(--color-fg)); background: color-mix(in srgb, var(--color-fg) 7%, transparent); }
+.ade-sim-cta { display: grid; place-items: center; height: 21px; border-radius: 999px; font-size: 9px; font-weight: 500; color: var(--color-bg); background: color-mix(in srgb, var(--color-fg) 80%, var(--color-bg)); }
+.ade-sim-tile { flex: 1; border-radius: 7px; background: color-mix(in srgb, var(--color-fg) 7%, transparent); }
+
+.ade-sim-tap { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 999px; border: 2px solid var(--color-accent); background: color-mix(in srgb, var(--color-accent) 22%, transparent); box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-accent) 14%, transparent); pointer-events: none; animation: ade-sim-in 180ms ease-out; }
+.ade-sim-typed { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 3px 8px; border-radius: 6px; white-space: nowrap; font-size: 9.5px; font-weight: 500; color: var(--color-accent-fg, var(--color-bg)); background: var(--color-accent); pointer-events: none; animation: ade-sim-in 180ms ease-out; }
+.ade-sim-rec { position: absolute; top: 8px; right: 9px; width: 7px; height: 7px; border-radius: 999px; background: #F0616D; }
+@keyframes ade-sim-in { from { opacity: 0; } to { opacity: 1; } }
+
+@container sims (max-width: 560px) {
+  .ade-sim-line { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ade-sim-words { grid-column: 1 / -1; padding-bottom: 0; }
+  .ade-sim-show > .ade-sim-words { padding-bottom: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-sim-tap, .ade-sim-typed { animation: none; }
+  .ade-sim-phone, .ade-sim-app { transition: none; }
+}

@@ -2094,7 +2094,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     code still pays.
   - Typing a code (`AccountCode`, `CloudAccountCode` on iPhone) starts as one
     quiet line, "Have a promo code?", under the DAEX Cloud plan card and in
-    Settings > Account; it opens a small field in place. It shows only while
+    on the first page of Settings; it opens a small field in place. It shows only while
     `canEnterCode` is true: no code of either kind yet, under 30 days old by a
     sign-up date that could be read, and on no computer that already gave
     another account credits. A refusal no other code can get past takes the
@@ -2122,7 +2122,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
   sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No
   answer or `rate_limited` keeps it for later. Opened signed in, a link only
-  fills Settings > Account's box, which asks first.
+  fills the box on the first page of Settings, which asks first.
 - Abuse lines in the owner's daily report (`abuseSignals.ts`).
 
 ## Safety

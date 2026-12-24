@@ -228,32 +228,39 @@ export function getSharedAccountAuthService(args: {
 
 /**
  * Shared Traffic Cop base URL + signed-in account credentials resolver for
- * Desktop main, Brain, and CLI callers. Returns `{ baseUrl: null, auth: null }`
- * safely when no directory URL is configured or the machine is signed out.
+ * Desktop main, Brain, and CLI callers. Never throws: `baseUrl` is null when no
+ * directory URL is configured, and `auth` is null when the machine is signed
+ * out or its token can't be read now (`signedIn` tells the two apart).
  */
 export async function resolveSharedTrafficCopContext(args: {
   secretsDir?: string;
   env?: NodeJS.ProcessEnv;
   authService?: AccountAuthService;
   readMachineKey?: (secretsDir: string) => string | null;
-} = {}): Promise<{ baseUrl: string | null; auth: { accessToken: string; machineKey: string | null } | null }> {
+} = {}): Promise<{
+  baseUrl: string | null;
+  auth: { accessToken: string; machineKey: string | null } | null;
+  signedIn: boolean;
+}> {
   const env = args.env ?? process.env;
   const secretsDir = path.resolve(args.secretsDir ?? resolveMachineAdeLayout(env).secretsDir);
   const baseUrl = getSharedAccountDirectoryBaseUrl(env);
-  if (!baseUrl) return { baseUrl: null, auth: null };
+  let signedIn = false;
+  if (!baseUrl) return { baseUrl: null, auth: null, signedIn };
   try {
     const service = args.authService ?? getSharedAccountAuthService({ secretsDir, env });
-    if (!service.getStatus().signedIn) return { baseUrl, auth: null };
+    signedIn = service.getStatus().signedIn;
+    if (!signedIn) return { baseUrl, auth: null, signedIn };
     const accessToken = await getSignedInAccountAccessToken(service);
-    if (!accessToken) return { baseUrl, auth: null };
+    if (!accessToken) return { baseUrl, auth: null, signedIn };
     let machineKey: string | null = null;
     try {
       machineKey = args.readMachineKey ? args.readMachineKey(secretsDir) : readMachineKey(secretsDir);
     } catch {
       machineKey = null;
     }
-    return { baseUrl, auth: { accessToken, machineKey } };
+    return { baseUrl, auth: { accessToken, machineKey }, signedIn };
   } catch {
-    return { baseUrl, auth: null };
+    return { baseUrl, auth: null, signedIn };
   }
 }

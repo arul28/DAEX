@@ -6,13 +6,12 @@ import { useAccountStatus } from "../../lib/account";
 import { confirmDialog } from "../ui/dialog";
 import { Banner, type BannerModel } from "../ui/notice";
 import { markFoundHere } from "../../onboarding/foundFeatures";
-import { ModernRow, ModernRows, SettingsSegmented } from "./primitives";
+import { ModernRow, SettingsSegmented } from "./primitives";
 import { BRAND } from "../../../shared/brand";
 
-/** Stable and Beta, with what each means; the one list of tracks a control offers. */
-export const UPDATE_TRACK_OPTIONS = [
-  { value: "stable", label: "Stable", hint: "Tested releases" },
-  { value: "beta", label: "Beta", hint: "New builds every few hours" },
+const UPDATE_TRACK_OPTIONS = [
+  { value: "stable", label: "Stable" },
+  { value: "beta", label: "Beta" },
 ] as const;
 
 type Blocked = { target: UpdateTrack; reason: string };
@@ -133,7 +132,7 @@ function buildTrackSwitchConfirmMessage(args: {
 }
 
 /**
- * Stable or Beta for this computer (docs/plans/beta-track.md).
+ * Stable or Beta, as one row (docs/plans/beta-track.md).
  *
  * The words stay plain on purpose, because two tracks are easy to confuse:
  * the control shows what this computer follows, and one line under it says
@@ -204,25 +203,21 @@ export function UpdateTrackControls({ snapshot }: { snapshot: AutoUpdateSnapshot
   const displaySelected: UpdateTrack = track.compatHold?.target ?? track.selected;
 
   return (
-    <ModernRows>
-      <ModernRow
-        anchor="update-track"
-        title="Update track"
-        hint={accountWide
-          ? `Applies to every computer signed into your account and ${BRAND.CLOUD_NAME}. Both use the same projects, chats and settings.`
-          : "Both use the same projects, chats and settings."}
-        control={
-          <SettingsSegmented<UpdateTrack>
-            ariaLabel="Update track"
-            value={displaySelected}
-            options={UPDATE_TRACK_OPTIONS}
-            disabled={checking != null || snapshot.status === "installing"}
-            onChange={(next) => { void switchTo(next); }}
-          />
-        }
-      >
-        {status ? <Banner layout="inline" model={status} /> : null}
-      </ModernRow>
-    </ModernRows>
+    <ModernRow
+      anchor="update-track"
+      title="Update track"
+      hint={displaySelected === "beta" ? "New builds every few hours" : "Tested releases"}
+      control={
+        <SettingsSegmented<UpdateTrack>
+          ariaLabel="Update track"
+          value={displaySelected}
+          options={UPDATE_TRACK_OPTIONS}
+          disabled={checking != null || snapshot.status === "installing"}
+          onChange={(next) => { void switchTo(next); }}
+        />
+      }
+    >
+      {status ? <Banner layout="inline" model={status} /> : null}
+    </ModernRow>
   );
 }

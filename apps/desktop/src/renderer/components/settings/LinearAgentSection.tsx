@@ -262,7 +262,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             tone: "warning",
             icon: <LinearMark size={14} />,
             title: `Can't reach the ${BRAND.NAME} agent service`,
-            detail: `${overview?.message ?? "No answer from the relay."} Sign in to ${BRAND.NAME} in Settings › Account.`,
+            detail: `${overview?.message ?? "No answer from the relay."} Sign in to ${BRAND.NAME} at the top of Settings.`,
           }}
         />
       ) : null}
@@ -367,7 +367,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
                   </button>
                 </div>
                 <p className="ade-ig-note">
-                  Adds {answerMentions ? "two rules" : "a rule"} to Automations on this machine. If the model isn&rsquo;t available when an issue arrives, Linear says why.
+                  Adds {answerMentions ? "two rules" : "a rule"} to Automations on this computer. If the model isn&rsquo;t available when an issue arrives, Linear says why.
                 </p>
               </div>
             ) : (

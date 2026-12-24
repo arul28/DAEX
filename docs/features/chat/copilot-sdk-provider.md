@@ -476,7 +476,7 @@ prompt.
 - `onMcpAuthRequest`: if DAEX already sends a header for that URL, cancel
   quietly; if the registry holds a sign-in for that URL (`sameMcpServerUrl`),
   return that token; otherwise cancel and post one notice per chat and server
-  telling the user to add or sign in to the server in Settings → MCP servers.
+  telling the user to add or sign in to the server in Settings → Integrations → MCP servers.
   DAEX never starts a browser OAuth flow for these.
 
 ## Background tasks never start user MCP servers

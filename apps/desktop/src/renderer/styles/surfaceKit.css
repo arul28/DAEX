@@ -52,6 +52,9 @@
   --kit-card-bg: color-mix(in srgb, var(--color-bg) 72%, transparent);
   --kit-card-edge: color-mix(in srgb, var(--color-fg) 10%, transparent);
   --kit-text-2: color-mix(in srgb, var(--color-fg) 76%, var(--color-muted-fg));
+  --kit-ok: #15803d;
+  --kit-warn: #b45309;
+  --kit-crit: #be123c;
   --pr-open: #1a7f37;
   --pr-merged: #8250df;
   --pr-closed: #cf222e;

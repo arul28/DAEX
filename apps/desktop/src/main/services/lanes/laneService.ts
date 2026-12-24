@@ -8061,7 +8061,7 @@ export function createLaneService({
           effectiveStart = { from: "default", on: effectiveStart.on };
           resolved = await resolveStart(effectiveStart);
           fallbackNotes.push(
-            `The saved start branch ${savedBranch} no longer exists, so the lane started from ${resolved.sourceBranch}. Pick another in Settings › Lanes › New lanes.`,
+            `The saved start branch ${savedBranch} no longer exists, so the lane started from ${resolved.sourceBranch}. Pick another in Settings › Lanes & pull requests.`,
           );
         }
 

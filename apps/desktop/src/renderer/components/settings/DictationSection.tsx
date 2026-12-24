@@ -69,7 +69,7 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
 
   return (
     <section data-settings-group="Voice" className="ade-voice-section">
-      <p className="ade-voice-lede">Dictate into any composer. Speech is transcribed on this machine and never uploaded.</p>
+      <p className="ade-voice-lede">Dictate into any composer. Speech is transcribed on this computer and never uploaded.</p>
       <ModernRows>
         <ModernRow
           title="Voice input in chat"

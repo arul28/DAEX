@@ -292,7 +292,7 @@ export function LaneShareRightsPanel({
         ) : null}
         {showEnd ? afterEnd : null}
         <ToggleRow
-          title="Hide my machines"
+          title="Hide my computers"
           hint="Hide computer names from guests." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
         <ToggleRow
           title="Hide my models"

@@ -240,7 +240,7 @@ export function UsageBreakdown({
               {` › ${lane.name} · `}
             </>
           ) : null}
-          {view === "account" ? `${BRAND.NAME} chats on this machine.` : scope === "account" ? `${BRAND.NAME} chats in this project, on this machine.` : `${BRAND.NAME} chats in this project.`}
+          {view === "account" ? `${BRAND.NAME} chats on this computer.` : scope === "account" ? `${BRAND.NAME} chats in this project, on this computer.` : `${BRAND.NAME} chats in this project.`}
           {" Value is at list prices; billed is what API keys were charged."}
         </p>
       ) : null}

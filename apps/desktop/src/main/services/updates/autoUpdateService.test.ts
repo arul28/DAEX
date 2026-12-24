@@ -26,7 +26,7 @@ import {
   isStaleHandoffError,
 } from "./autoUpdateErrors";
 import { runUpdateTransaction, UPDATE_TRANSACTION_FAILURE_COPY } from "./updateTransaction";
-import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdateSnapshot } from "../../../shared/types";
+import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdateSnapshot, type UpdateInstallTiming } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import { readGlobalState, writeGlobalState } from "../state/globalState";
 import { readSavedUpdateTrack, writeSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -185,6 +185,24 @@ function expectCacheEmpty(updaterCacheDir: string): void {
   expect(fs.readdirSync(updaterCacheDir)).toEqual([]);
 }
 
+const TRAFFIC_COP_POLICY = {
+  appId: "daex",
+  userId: "user_1",
+  track: "stable" as const,
+  trackSource: "account" as const,
+  trackUpdatedAt: 1,
+  installTiming: null,
+  ring: "founder",
+  halted: false,
+  haltReason: null,
+  halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+  revokedVersions: [],
+  effectiveTargets: {
+    stable: { version: "1.2.150", ring: "founder", source: "ring" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
+    beta: { version: null, ring: "founder", source: "none" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
+  },
+};
+
 describe("auto-update error classification", () => {
   it("classifies read-only filesystem failures as permission errors in each phase", () => {
     const downloadError = new Error("read-only file system") as NodeJS.ErrnoException;
@@ -298,16 +316,18 @@ describe("createAutoUpdateService", () => {
       updater,
     });
 
-    expect(service.getPreferences()).toEqual({
+    expect(service.getPreferences()).toMatchObject({
+      installTiming: "when-idle",
       automaticInstall: true,
       onlyWhenIdle: true,
     });
     expect(service.getSnapshot().automaticInstall).toBe(true);
-    // Non-boolean inputs fall back to defaults (`true` / `true`).
+    // Non-boolean inputs change nothing.
     expect(service.setPreferences({
       automaticInstall: "yes",
       onlyWhenIdle: 0,
-    })).toEqual({
+    })).toMatchObject({
+      installTiming: "when-idle",
       automaticInstall: true,
       onlyWhenIdle: true,
     });
@@ -316,7 +336,8 @@ describe("createAutoUpdateService", () => {
     expect(service.setPreferences({
       automaticInstall: false,
       onlyWhenIdle: true,
-    })).toEqual({
+    })).toMatchObject({
+      installTiming: "manual",
       automaticInstall: false,
       onlyWhenIdle: true,
     });
@@ -2810,7 +2831,8 @@ describe("createAutoUpdateService", () => {
     expect(service.setPreferences({
       automaticInstall: true,
       onlyWhenIdle: false,
-    })).toEqual({
+    })).toMatchObject({
+      installTiming: "when-ready",
       automaticInstall: true,
       onlyWhenIdle: false,
     });
@@ -2848,6 +2870,49 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
+  it("keeps this computer's own switches until the account has an install timing, then follows it", async () => {
+    for (const [switches, own] of [
+      [{ automaticInstall: false, onlyWhenIdle: true }, "manual"],
+      [{ automaticInstall: false, onlyWhenIdle: false }, "manual"],
+      [{ automaticInstall: true, onlyWhenIdle: false }, "when-ready"],
+      [{ automaticInstall: true, onlyWhenIdle: true }, "when-idle"],
+    ] as const) {
+      const globalStatePath = makeStatePath();
+      vi.stubEnv("ADE_HOME", path.dirname(globalStatePath));
+      writeGlobalState(globalStatePath, { autoUpdateDefaultOnMigratedV1: true, autoUpdatePreferences: switches });
+      let installTiming: UpdateInstallTiming | null = null;
+      const updater = new FakeAutoUpdater();
+      const service = createAutoUpdateService({
+        logger: makeLogger(),
+        currentVersion: "1.2.149",
+        globalStatePath,
+        autoCheckEnabled: false,
+        readSelectedTrack: () => "stable",
+        writeSelectedTrack: () => undefined,
+        trafficCopBaseUrl: () => "https://account.ade-app.dev",
+        getTrafficCopAuthContext: async () => ({ accessToken: "tok", machineKey: "mk-1" }),
+        fetchTrafficCopPolicyImpl: async () => ({ ...TRAFFIC_COP_POLICY, installTiming }),
+        updater,
+      });
+      await service.refreshPolicy();
+      expect(service.getPreferences()).toMatchObject({ installTiming: own, automaticInstall: switches.automaticInstall });
+      expect(readState(globalStatePath)).toMatchObject({ autoUpdatePreferences: switches });
+
+      installTiming = "manual";
+      if (own === "when-ready") {
+        updater.emit("update-downloaded", { version: "1.2.150" });
+        expect(await service.quitAndInstall(true, { automaticInstall: true })).toBe(false);
+        expect(updater.quitAndInstall).not.toHaveBeenCalled();
+        expect(service.getPreferences()).toMatchObject({ installTiming: "manual", automaticInstall: false, onlyWhenIdle: false });
+        expect(service.setPreferences({ automaticInstall: true })).toMatchObject({ installTiming: "when-ready", onlyWhenIdle: false });
+      } else {
+        await service.refreshPolicy();
+        expect(service.getSnapshot()).toMatchObject({ installTiming: "manual", automaticInstall: false });
+      }
+      service.dispose();
+    }
+  });
+
   it("cancels a pending automatic install when the preference is turned off", async () => {
     vi.useFakeTimers();
     const updater = new FakeAutoUpdater();
@@ -2868,7 +2933,7 @@ describe("createAutoUpdateService", () => {
     service.setPreferences({ automaticInstall: false, onlyWhenIdle: true });
     await vi.advanceTimersByTimeAsync(10_000);
 
-    expect(service.getPreferences()).toEqual({
+    expect(service.getPreferences()).toMatchObject({
       automaticInstall: false,
       onlyWhenIdle: true,
     });
@@ -2880,7 +2945,7 @@ describe("createAutoUpdateService", () => {
   it("rechecks activity at the deadline and rearms after newly active work becomes idle", async () => {
     vi.useFakeTimers();
     let idle = true;
-    const getRuntimeActivitySummary = vi.fn(async () => ({ idle }));
+    const getRuntimeActivitySummary = vi.fn(async () => (idle ? { idle } : { idle, activeAgentTurns: 2, runningAgents: 2 }));
     const updater = new FakeAutoUpdater();
     const service = createAutoUpdateService({
       logger: makeLogger(),
@@ -2908,7 +2973,7 @@ describe("createAutoUpdateService", () => {
 
     expect(getRuntimeActivitySummary.mock.calls.length).toBeGreaterThan(checksBeforeDeadline);
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
-    expect(service.getSnapshot().autoApplyPending).toBeNull();
+    expect(service.getSnapshot()).toMatchObject({ autoApplyPending: null, waitingFor: { reason: "agents", count: 2 } });
 
     idle = true;
     await vi.advanceTimersByTimeAsync(13_000);
@@ -3815,8 +3880,8 @@ describe("update transaction on the snapshot", () => {
       periodicCheckMs: 60_000,
       updater: new FakeAutoUpdater(),
     });
-    expect(DEFAULT_AUTO_UPDATE_PREFERENCES).toEqual({ automaticInstall: true, onlyWhenIdle: true });
-    expect(fresh.getPreferences()).toEqual({ automaticInstall: true, onlyWhenIdle: true });
+    expect(DEFAULT_AUTO_UPDATE_PREFERENCES).toMatchObject({ installTiming: "when-idle", automaticInstall: true, onlyWhenIdle: true });
+    expect(fresh.getPreferences()).toMatchObject({ installTiming: "when-idle", automaticInstall: true, onlyWhenIdle: true });
     expect(fresh.getSnapshot().automaticInstall).toBe(true);
     expect(readGlobalState(freshPath).autoUpdateDefaultOnMigratedV1).toBe(true);
     expect(freshLogger.info).toHaveBeenCalledWith(
@@ -3839,7 +3904,7 @@ describe("update transaction on the snapshot", () => {
       periodicCheckMs: 60_000,
       updater: new FakeAutoUpdater(),
     });
-    expect(migrated.getPreferences()).toEqual({ automaticInstall: true, onlyWhenIdle: false });
+    expect(migrated.getPreferences()).toMatchObject({ installTiming: "when-ready", automaticInstall: true, onlyWhenIdle: false });
     expect(readGlobalState(legacyPath).autoUpdateDefaultOnMigratedV1).toBe(true);
     expect(legacyLogger.info).toHaveBeenCalledWith(
       "autoUpdate.default_on_migrated",
@@ -3857,7 +3922,7 @@ describe("update transaction on the snapshot", () => {
       periodicCheckMs: 60_000,
       updater: new FakeAutoUpdater(),
     });
-    expect(afterOptOut.getPreferences()).toEqual({ automaticInstall: false, onlyWhenIdle: false });
+    expect(afterOptOut.getPreferences()).toMatchObject({ installTiming: "manual", automaticInstall: false });
     expect(afterOptOut.getSnapshot().automaticInstall).toBe(false);
     afterOptOut.dispose();
 
@@ -3982,7 +4047,7 @@ describe("update transaction on the snapshot", () => {
         periodicCheckMs: 60_000,
         updater: new FakeAutoUpdater(),
       });
-      expect(resilient.getPreferences()).toEqual({ automaticInstall: true, onlyWhenIdle: true });
+      expect(resilient.getPreferences()).toMatchObject({ automaticInstall: true, onlyWhenIdle: true });
       expect(errLogger.warn).toHaveBeenCalledWith(
         "autoUpdate.default_on_migration_failed",
         expect.objectContaining({ message: expect.any(String) }),
@@ -4559,6 +4624,7 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
         track: "stable",
         trackSource: "account",
         trackUpdatedAt: 1,
+        installTiming: null,
         ring: "founder",
         halted: false,
         haltReason: null,
@@ -4627,6 +4693,7 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
         track: "stable",
         trackSource: "account",
         trackUpdatedAt: 1,
+        installTiming: null,
         ring: "default",
         halted,
         haltReason: halted ? "investigating crash" : null,
@@ -4751,22 +4818,7 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
 
 describe("autoUpdateService fast signed layers", () => {
   afterEach(() => { vi.useRealTimers(); });
-  const policy = {
-    appId: "daex",
-    userId: "user_1",
-    track: "stable" as const,
-    trackSource: "account" as const,
-    trackUpdatedAt: 1,
-    ring: "founder",
-    halted: false,
-    haltReason: null,
-    halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
-    revokedVersions: [],
-    effectiveTargets: {
-      stable: { version: "1.2.150", ring: "founder", source: "ring" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
-      beta: { version: null, ring: "founder", source: "none" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
-    },
-  };
+  const policy = TRAFFIC_COP_POLICY;
   const staged = {
     kind: "desktop_and_brain" as const,
     version: "1.2.150",

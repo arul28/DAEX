@@ -1,0 +1,111 @@
+/* The top of a settings page (picture, fact, button) and its closed "More"
+   lines. `--lead` is the page's hue, the one its sidebar tile has. */
+
+.ade-settings-stack { container: modernpage / inline-size; display: flex; flex-direction: column; gap: 28px; min-width: 0; }
+.ade-settings-stack:empty { display: none; }
+
+.ade-lead { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ade-lead[data-beside="true"] { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; align-items: center; }
+
+/* One card with a window onto the sky on its left. */
+.ade-lead[data-window="true"] {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 0;
+  align-items: stretch;
+  padding: 8px;
+  border: 1px solid var(--kit-panel-edge);
+  border-radius: calc(var(--radius-lg) + 4px);
+  background: color-mix(in srgb, var(--color-card) 82%, transparent);
+}
+.ade-lead[data-window="true"] > .ade-sky-window { min-height: 124px; }
+.ade-lead[data-window="true"] .ade-lead-text { padding: 12px 10px 12px 20px; }
+
+.ade-lead-art { position: relative; min-width: 0; }
+
+.ade-lead-text { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.ade-lead[data-beside="true"] .ade-lead-text { flex-direction: column; align-items: flex-start; }
+.ade-lead-words { flex: 1; min-width: 0; }
+.ade-lead-fact {
+  font-size: 22px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-fg);
+  overflow-wrap: anywhere;
+}
+.ade-lead-sub { margin-top: 3px; font-size: 13px; line-height: 1.45; color: var(--kit-text-3); }
+.ade-lead-action { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; }
+
+/* A picture that needs its own ground. */
+.ade-lead-stage {
+  position: relative;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--kit-panel-edge);
+  background: linear-gradient(180deg, color-mix(in oklab, var(--lead) 16%, var(--color-bg)), color-mix(in oklab, var(--lead) 5%, var(--color-bg)));
+  overflow: hidden;
+}
+
+.ade-more { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ade-more-title { margin: 0 2px; font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--kit-text-3); }
+.ade-more-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 24px; }
+.ade-more-aside { display: flex; align-items: center; gap: 8px; flex: none; }
+.ade-more-note { font-size: 12px; color: var(--kit-text-3); }
+.ade-more-row { min-width: 0; scroll-margin-top: 16px; }
+/* One line between any two rows, whatever draws them. */
+.ade-modern-rows > .ade-more-row + *, .ade-modern-rows > * + .ade-more-row, .ade-modern-rows > .ade-ap-rowcard + .ade-ap-rowcard { border-top: 1px solid var(--kit-rule); }
+.ade-more-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms ease;
+}
+.ade-more-head:hover { background: var(--kit-hover); }
+.ade-more-head:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; border-radius: var(--radius-md); }
+.ade-more-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 500; }
+.ade-more-value {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--kit-text-3);
+}
+.ade-more-caret { flex: none; color: var(--kit-text-3); transition: transform 140ms ease; }
+.ade-more-row[data-open="true"] .ade-more-caret { transform: rotate(180deg); }
+.ade-more-body { display: flex; flex-direction: column; gap: 28px; min-width: 0; padding: 6px 14px 18px; }
+
+/* Rows inside a line run to the panel's edges, a shade apart from the lines around them. */
+.ade-more-body > .ade-modern-rows:only-child { margin: -6px -14px -18px; border: 0; border-top: 1px solid var(--kit-rule); border-radius: 0; background: color-mix(in srgb, var(--color-fg) 2.5%, transparent); }
+
+/* A single section inside a line repeats the line's title: only its hint and buttons stay. */
+.ade-more-body:not([data-sections]) > .ade-ap-section > .ade-ap-head h2,
+.ade-more-body:not([data-sections]) > .ade-settings-stack > .ade-ap-section > .ade-ap-head h2 { display: none; }
+.ade-more-body[data-sections] .ade-ap-head h2 { font-size: 14px; }
+.ade-more-row > .ade-ap-rowcard { border: 0; }
+
+/* On a page with this shape every group heading is as quiet as "More". */
+:is(.ade-settings-stack, .ade-mx) :is(.ade-ap-head h2, .ade-mx-group-title) { margin: 0 2px; font-size: 12.5px; font-weight: 500; line-height: 18px; letter-spacing: 0; color: var(--kit-text-3); text-transform: none; font-family: inherit; }
+.ade-settings-stack .ade-ap-section { gap: 8px; }
+
+@container (max-width: 640px) {
+  .ade-more-aside > .ade-more-note { display: none; }
+  .ade-lead[data-beside="true"], .ade-lead[data-window="true"] { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .ade-lead[data-window="true"] { gap: 0; }
+  .ade-lead[data-window="true"] .ade-lead-text { flex-wrap: wrap; padding: 14px 8px 8px; }
+  .ade-lead[data-window="true"] .ade-lead-words { flex-basis: 220px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-more-caret, .ade-more-head { transition: none; }
+}

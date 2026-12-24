@@ -109,7 +109,7 @@ in one folder at a time.
 
 ### Branch names
 
-The pattern (Settings > Lanes > New lanes > Branch names) defaults to
+The pattern (Settings > Lanes & pull requests > Branch names) defaults to
 `daex/{slug}` (`DEFAULT_LANE_BRANCH_PATTERN`). Only the default changed at the
 rename: a project with a saved pattern keeps it (`ade/{slug}` stays a preset,
 `LEGACY_LANE_BRANCH_PATTERN`), and existing branches are never renamed. Code

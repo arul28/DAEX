@@ -372,7 +372,7 @@ export async function githubRepoVisibility(origin: string): Promise<RepoVisibili
 /** The plain sentence a refused launch gives (the desktop's `cloudGitPreflight`). */
 export function connectGitHubSentence(origin: string): string {
   const name = origin.replace(/^github\.com\//, "");
-  return `${name} isn't public on GitHub, and your DAEX account has no GitHub sign-in a cloud computer can clone it with. Connect GitHub in Settings › GitHub so your sign-in follows your DAEX account, then send again.`;
+  return `${name} isn't public on GitHub, and your DAEX account has no GitHub sign-in a cloud computer can clone it with. Connect GitHub in Settings › Integrations › GitHub so your sign-in follows your DAEX account, then send again.`;
 }
 
 /** The plain sentence a launch refused for a repository the App can't see gives. */

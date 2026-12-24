@@ -104,7 +104,7 @@ export function machineState(machine: RemoteMcpMachine, relayTurnedOff = false):
     return {
       tone: "warn",
       label: "Relay turned off",
-      detail: `${BRAND.NAME} Relay is turned off on this computer (Settings › Account), so apps can't reach it.`,
+      detail: `${BRAND.NAME} Relay is turned off on this computer (Settings › Your computers › Connections), so apps can't reach it.`,
     };
   }
   if (servingIsAGuess(machine)) {

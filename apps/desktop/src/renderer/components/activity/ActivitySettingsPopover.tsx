@@ -23,7 +23,7 @@ import "./Activity.css";
  * It replaces the old settings popover, whose three toggles sat behind a Save
  * button while the settings page saved instantly — the same preference,
  * two different contracts. Every row here comes from
- * `settings/ActivitySettingsControls`, mounted in its `popover` variant, and
+ * `settings/ActivitySettingsControls`, and
  * every change saves the moment it is made. There is no Save button anywhere in
  * ADE settings; there is no longer one here either.
  */
@@ -164,7 +164,7 @@ export function ActivitySettingsPopover() {
                   Loading your preferences…
                 </div>
               ) : (
-                <ActivitySettingsControls variant="popover" model={model} />
+                <ActivitySettingsControls model={model} />
               )}
 
               {model.error ? (
