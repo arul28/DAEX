@@ -205,8 +205,8 @@ Renderer components are under `renderer/components/`.
 
 **First run and help**
 
-- `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
-  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
+- `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`,
+  `FirstRunChatPicker.tsx`:
   2-step desktop first-run setup (Sign in -> `FirstRunProjects` to open an
   account project (`FirstRunAccountProjects.tsx`) or pick local git projects
   and optional chat imports; it never starts a new project, landing directly on Focus Home with

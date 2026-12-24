@@ -5,8 +5,7 @@
 import { writeFile, readFile, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { updateModelPricing } from "../../../shared/modelProfiles";
-import { enrichModelRegistry } from "../../../shared/modelRegistry";
+import { enrichModelRegistry, updateModelPricingInRegistry } from "../../../shared/modelRegistry";
 import { MODELS_DEV_API_URL, pickModelsDevEntries } from "./modelsDevCatalog";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
@@ -234,7 +233,7 @@ function applyEnrichment(): { pricingCount: number; enrichCount: number } {
       });
     }
   }
-  const pricingCount = updateModelPricing(pricingUpdates);
+  const pricingCount = updateModelPricingInRegistry(pricingUpdates);
   const enrichCount = enrichModelRegistry(enrichments);
   return { pricingCount, enrichCount };
 }

@@ -47,8 +47,6 @@ Coverage states:
 | work.group.expand | Expand a grouped tab lane/status cluster | measured | `WorkViewArea.tsx` |
 | work.pane.minimize | Minimize an embedded work pane | measured | `WorkViewArea.tsx` |
 | work.pane.expand | Expand a minimized embedded work pane | measured | `WorkViewArea.tsx` |
-| work.packed.select | Select packed grid tile | measured | `PackedSessionGrid.tsx` |
-| work.packed.resize | Resize packed grid tile | measured | `PackedSessionGrid.tsx` |
 | work.sidebar.open | Open DAEX tools pane | measured | `WorkViewArea.tsx` |
 | work.sidebar.close | Close Work sidebar | measured | `WorkSidebar.tsx` |
 | work.sidebar.tab.git | Select Git tools tab | measured | `WorkSidebar.tsx` |

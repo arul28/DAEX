@@ -46,9 +46,7 @@ import { BRAND } from "../../../shared/brand";
  * ADE's first run on a computer, after (or around) sign-in:
  *
  * 1. **Welcome**: the landing page's promise in one card and one button.
- * 2. **Connect your agents** (`FirstRunAgents.tsx`): which coding agents can
- *    run here, with sign-in for the ones that cannot.
- * 3. **Bring your projects in**: the git projects any coding agent ADE can
+ * 2. **Bring your projects in**: the git projects any coding agent ADE can
  *    import from (Claude Code, Codex, Cursor, OpenCode…) has worked in on this
  *    computer, already found and mostly ticked. Adding them adds them to
  *    Home's recent projects; the first open of each turns its worktrees into

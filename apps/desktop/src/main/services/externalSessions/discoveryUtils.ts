@@ -633,8 +633,8 @@ function isProviderGeneratedNotice(text: string): boolean {
 }
 
 /**
- * The one-line prompts ADE's provider probes send (`chat/acpHost/fixtures`,
- * runtime-title checks): "Reply with exactly the word ping and nothing else".
+ * The one-line prompts ADE's provider probes send (runtime-title checks, and
+ * the ACP capture scripts that recorded `chat/acpHost/fixtures`): "Reply with exactly the word ping and nothing else".
  * Only a session with at most one prompt can be a probe.
  */
 const ADE_PROBE_PROMPT = /^"?(?:reply with (?:exactly |only )?(?:the )?(?:single )?word\b|runtime title audit\b|for a runtime-title probe\b|reply with only continued\b|reply with only the word continued\b)/iu;
