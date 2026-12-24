@@ -752,9 +752,9 @@ struct MachineScreensSection: View {
     } else {
       headlessOrPrivateEntry(options, host: host, platform: platform, headless: false)
     }
+    let canChooseWindow = platform == .mac && targets?.windows.isEmpty == false
     if options.physical.supported, let targets, targets.mainDisplay != nil,
-       targets.displays.count > 1 || (platform == .mac && !targets.windows.isEmpty) {
-      let canChooseWindow = platform == .mac && !targets.windows.isEmpty
+       targets.displays.count > 1 || canChooseWindow {
       Button(canChooseWindow ? "Choose a screen or window" : "Choose another screen") {
         openViewer(nil, host: host)
       }
