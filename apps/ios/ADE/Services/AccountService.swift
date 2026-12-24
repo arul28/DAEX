@@ -4,6 +4,9 @@ import Combine
 import Foundation
 import SwiftUI
 import UIKit
+import os
+
+private let accountLog = Logger(subsystem: "com.ade.ios", category: "account")
 
 /// Build-time configuration for the account layer, sourced from Info.plist keys
 /// that are populated from build settings (`CLERK_PUBLISHABLE_KEY`,
@@ -1171,9 +1174,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     observeAuthEvents()
     if let pendingURL = pendingOAuthCallbackURL {
       pendingOAuthCallbackURL = nil
-      Task { @MainActor in
-        _ = try? await Clerk.shared.handle(pendingURL)
-      }
+      Task { await completeOAuthCallback(pendingURL) }
     }
     // A sign-out an app kill stopped finishes before anything reads the
     // account's data (SyncService's init ran it already when it could).
@@ -1701,10 +1702,23 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
       pendingOAuthCallbackURL = url
       return true
     }
-    Task { @MainActor in
-      _ = try? await Clerk.shared.handle(url)
-    }
+    Task { await completeOAuthCallback(url) }
     return true
+  }
+
+  /// No screen waits for this answer, so a callback that did not sign the
+  /// person in is reported here. Only Clerk's own code goes with it: the URL
+  /// holds a token, and Clerk's message can hold an email.
+  private func completeOAuthCallback(_ url: URL) async {
+    do {
+      guard try await !Clerk.shared.handle(url) else { return }
+      accountLog.notice("Clerk did not recognize a sign-in callback")
+      CrashReporting.breadcrumb("account.oauth_callback", message: "not recognized")
+    } catch {
+      let code = (error as? ClerkAPIError)?.code ?? "none"
+      accountLog.error("Sign-in callback failed: \(CrashReporting.errorTypeName(error), privacy: .public) \(code, privacy: .public)")
+      CrashReporting.capture(error, context: ["area": "account.oauth_callback", "code": code], withText: false)
+    }
   }
 
   /// Native Sign in with Apple. Uses DAEX's scene-aware presentation anchor

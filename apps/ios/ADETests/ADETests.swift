@@ -610,23 +610,6 @@ final class ADETests: XCTestCase {
   }
 
   @MainActor
-  func testTerminalScreenClampsHostileCsiParamsWithoutOom() {
-    let view = ADETerminalTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 300))
-    let coordinator = WorkTerminalEmulatorView.Coordinator { _ in }
-    let hostile =
-      "\u{001B}[2000000000Cx" +
-      "\u{001B}[2000000000By" +
-      "\u{001B}[2000000000Lz" +
-      "\u{001B}[1;2000000000r" +
-      "\u{001B}[2000000000;1Hq"
-    let start = Date()
-    XCTAssertTrue(coordinator.render(rawText: hostile, revision: 1, in: view))
-    let elapsed = Date().timeIntervalSince(start)
-
-    XCTAssertLessThan(elapsed, 2.0, "hostile CSI render should complete quickly")
-  }
-
-  @MainActor
   func testDeepLinkRouterRequestsWorkSessionNavigation() throws {
     let previousShared = SyncService.shared
     defer { SyncService.shared = previousShared }

@@ -560,88 +560,18 @@ struct ADEKitActionButton: View {
   }
 }
 
-/// A capsule action that runs only after a long press (destructive actions).
-struct ADEKitHoldButton: View {
-  let title: String
-  let symbol: String
-  let tint: Color
-  let holdHint: String
-  let minimumDuration: Double
-  let action: () -> Void
-
-  @State private var isPressing = false
-
-  init(
-    title: String,
-    symbol: String,
-    tint: Color = ADEColor.danger,
-    holdHint: String = "Hold to confirm",
-    minimumDuration: Double = 0.5,
-    action: @escaping () -> Void
-  ) {
-    self.title = title
-    self.symbol = symbol
-    self.tint = tint
-    self.holdHint = holdHint
-    self.minimumDuration = minimumDuration
-    self.action = action
-  }
-
-  var body: some View {
-    HStack(spacing: 5) {
-      Image(systemName: symbol)
-        .font(.system(size: 11, weight: .semibold))
-      Text(isPressing ? holdHint : title)
-        .font(.caption.weight(.medium))
-    }
-    .foregroundStyle(tint)
-    .padding(.horizontal, 10)
-    .frame(minHeight: 30)
-    .background((isPressing ? tint.opacity(0.2) : tint.opacity(0.12)), in: Capsule())
-    .contentShape(Capsule())
-    .onLongPressGesture(
-      minimumDuration: minimumDuration,
-      maximumDistance: 24,
-      pressing: { pressing in
-        withAnimation(.easeOut(duration: 0.15)) {
-          isPressing = pressing
-        }
-      },
-      perform: action
-    )
-    .accessibilityLabel("\(title). Hold to confirm.")
-  }
-}
-
 /// A quiet round icon button for a top bar (`.kit-icon-btn`): a neutral glyph
-/// on a calm circle with a hairline edge. `badge` is a small flat count for the
-/// one thing that needs attention; it is the only colour.
+/// on a calm circle with a hairline edge.
 struct ADEKitCircleIcon: View {
   let systemImage: String
-  /// Text colour instead of the secondary grey, for a button with news.
-  var emphasized = false
-  var badge: String?
   var size: CGFloat = 36
 
   var body: some View {
     Image(systemName: systemImage)
       .font(.system(size: 15, weight: .semibold))
-      .foregroundStyle(emphasized ? ADEColor.textPrimary : ADEColor.textSecondary)
+      .foregroundStyle(ADEColor.textSecondary)
       .frame(width: size, height: size)
       .adeKitChrome(in: Circle())
-      .overlay(alignment: .topTrailing) {
-        if let badge {
-          Text(badge)
-            .font(.system(size: 10, weight: .bold).monospacedDigit())
-            .foregroundStyle(ADEColor.pageBackground)
-            .padding(.horizontal, 4)
-            .frame(minWidth: 15, minHeight: 15)
-            .background(ADEColor.warning, in: Capsule())
-            .offset(x: 3, y: -3)
-            .transition(.scale.combined(with: .opacity))
-            .accessibilityHidden(true)
-        }
-      }
       .contentShape(Circle())
   }
 }

@@ -480,13 +480,6 @@ public final class ActivityDrawerModel: ObservableObject {
         Array((sessions + inbox).map(\.id).prefix(64))
     }
 
-    /// Count label for the bell. `nil` at zero, `"9+"` past nine so the 16pt
-    /// circle never grows past two glyphs.
-    public var badgeLabel: String? {
-        guard unreadCount > 0 else { return nil }
-        return unreadCount > 9 ? "9+" : "\(unreadCount)"
-    }
-
     // MARK: - Acknowledgements
 
     /// Per-item dismiss — the affordance iOS never had. Optimistic locally, and

@@ -4,6 +4,7 @@ import MachO
 import SQLite3
 import os
 
+private let databaseLog = Logger(subsystem: "com.ade.ios", category: "database")
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 private let localDeleteColumnId = "-1"
 private let legacyDeleteColumnId = "__ade_deleted"
@@ -377,6 +378,9 @@ final class DatabaseService {
   /// Readable without the access queue, like `publishedDbVersion`.
   private let replicaEpochState = OSAllocatedUnfairLock(initialState: 0)
   var replicaEpoch: Int { replicaEpochState.withLock { $0 } }
+  /// The site id while its file cannot be written, so that one run of the app
+  /// never sends its changes under several ids.
+  private let unsavedSiteIdState = OSAllocatedUnfairLock<String?>(initialState: nil)
   private var cachedSiteIdHex = ""
   private var cachedSiteIdBlob = Data()
   private var shouldCaptureLocalChanges = true
@@ -551,6 +555,7 @@ final class DatabaseService {
       if fileManager.fileExists(atPath: siteIdURL.path) {
         try fileManager.removeItem(at: siteIdURL)
       }
+      unsavedSiteIdState.withLock { $0 = nil }
       syncTableInfoCache = [:]
       activeProjectIdOverride = nil
       shouldCaptureLocalChanges = true
@@ -574,10 +579,42 @@ final class DatabaseService {
        cached.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil {
       return cached
     }
-    let fresh = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).map { String(format: "%02x", $0) }.joined()
-    try? fileManager.createDirectory(at: siteIdURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? fresh.write(to: siteIdURL, atomically: true, encoding: .utf8)
-    return fresh
+    let (siteId, isFirstTry) = unsavedSiteIdState.withLock { held -> (String, Bool) in
+      if let held { return (held, false) }
+      let fresh = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+      held = fresh
+      return (fresh, true)
+    }
+    do {
+      try fileManager.createDirectory(at: siteIdURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try siteId.write(to: siteIdURL, atomically: true, encoding: .utf8)
+      unsavedSiteIdState.withLock { $0 = nil }
+    } catch {
+      if isFirstTry { Self.report(error, area: "site_id_write") }
+    }
+    return siteId
+  }
+
+  /// Reports a failure the caller goes on from. Sentry can wait for the main
+  /// thread, which can wait for `accessQueue`, so it never runs on this thread.
+  private static func report(_ error: Error, area: String) {
+    databaseLog.error("\(area, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+    DispatchQueue.global(qos: .utility).async {
+      CrashReporting.capture(error, context: ["area": "database.\(area)"])
+    }
+  }
+
+  /// Turns foreign keys back on after a bulk write. SQLite ignores the pragma
+  /// inside an open transaction and returns no error, so the value is read back.
+  private func restoreForeignKeysLocked(after operation: String) {
+    do {
+      try exec("pragma foreign_keys = on")
+      guard queryInt64("pragma foreign_keys") == 1 else {
+        throw sqliteError("Foreign keys stayed off after \(operation).")
+      }
+    } catch {
+      Self.report(error, area: "foreign_keys_restore")
+    }
   }
 
   func currentDbVersion() -> Int {
@@ -700,7 +737,7 @@ final class DatabaseService {
     }
     defer {
       if shouldRestoreForeignKeys {
-        try? exec("pragma foreign_keys = on")
+        restoreForeignKeysLocked(after: "apply_changes")
       }
     }
     try exec("begin")
@@ -1508,7 +1545,7 @@ final class DatabaseService {
     }
     defer {
       if shouldRestoreForeignKeys {
-        try? exec("pragma foreign_keys = on")
+        restoreForeignKeysLocked(after: "replace_sessions")
       }
     }
 
@@ -5510,7 +5547,7 @@ final class DatabaseService {
     }
     defer {
       if shouldRestoreForeignKeys {
-        try? exec("pragma foreign_keys = on")
+        restoreForeignKeysLocked(after: "replay_columns")
       }
     }
 

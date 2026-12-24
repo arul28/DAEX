@@ -887,33 +887,6 @@ struct CloudAlwaysAllowed: Decodable, Equatable {
   }
 }
 
-/// A make, copy or move the phone started in the background (`make_status`).
-struct CloudPhoneMakeJob: Decodable, Equatable {
-  let requestId: String
-  let kind: String
-  let stage: String
-  let message: String
-  let instanceId: String?
-  /// While the new machine waits for the person: the sign-in link to approve.
-  let approvalUrl: String?
-  let done: Bool
-  let error: String?
-
-  /// The approval as the phone's own sign-in sheet takes it: the custom-scheme
-  /// form, which works whatever host the account service answers from.
-  var approvalRequest: DeviceSignInRequest? {
-    guard let raw = approvalUrl,
-          let components = URLComponents(string: raw),
-          let code = components.queryItems?.first(where: { $0.name == "user_code" })?.value,
-          let url = URL(string: "ade://device?user_code=\(code)") else { return nil }
-    return DeviceSignInRequest(url: url)
-  }
-}
-
-struct CloudPhoneMakeStarted: Decodable {
-  let requestId: String
-}
-
 /// Any answer: the write's own result isn't read, only that it worked.
 struct CloudPhoneAck: Decodable {
   init(from decoder: Decoder) throws {}
