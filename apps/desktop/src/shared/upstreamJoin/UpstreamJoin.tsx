@@ -176,9 +176,20 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
   const [seeFile, setSeeFile] = useState(false);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [watchRegistered, setWatchRegistered] = useState(false);
   const [result, setResult] = useState<JoinResult | null>(null);
   const { typed, opened } = draft;
   const sentFor = useRef<string | null>(null);
+  const submitSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   // The website's page is drawn before it knows this browser, so the draft comes a moment later.
   const loaded = useRef(false);
@@ -196,14 +207,14 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
   const project = facts && facts !== "missing" ? facts : null;
   const all = useGithub(project?.repo ?? null, (signal, fresh) => readJoinIssues(project!.repo, signal, fresh));
   // The pull request is looked for once the person was at GitHub.
-  const found = useGithub(project?.repo ?? null, (signal) => readJoinFile(project!.repo, signal, opened));
+  const found = useGithub(project?.repo ?? null, (signal) => readJoinFile(project!.repo, signal, opened, project?.branch));
   const file = found.value;
   const written = file?.there && "rules" in file.answer ? file.answer.rules : null;
 
-  // What the person chose; before that, what their file says; before that, every issue.
+  // What the person chose; before that, what their file says (preserving unlimited `null` on existing files); before that, every issue and 3 pull requests.
   const picking = draft.scope ?? (written?.labels.length ? "labels" : "all");
   const chosen = draft.labels ?? written?.labels ?? [];
-  const openPulls = draft.openPulls ?? written?.openPulls ?? USUAL_PULLS;
+  const openPulls: number | null = draft.openPulls !== null ? draft.openPulls : (written !== null ? written.openPulls : USUAL_PULLS);
   const counts = useMemo(() => countLabels(all.value), [all.value]);
   const offered = useMemo(() => {
     const known = project?.labels ?? USUAL_LABELS;
@@ -217,7 +228,7 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
   const text = upstreamRulesText({ labels: picked, openPulls });
   // With no label picked yet the file would say "every issue".
   const fileShown = seeFile && !needsLabel;
-  const same = written !== null && (written.openPulls ?? USUAL_PULLS) === openPulls && keysOf(written.labels) === keysOf(picked);
+  const same = written !== null && written.openPulls === openPulls && keysOf(written.labels) === keysOf(picked);
 
   // A big project is searched label by label; of any other, every issue is here already.
   const search = useGithub(project && picked.length && all.value && !all.value.whole ? `${project.repo} ${picked.join("\n")}` : null, (signal, fresh) => searchJoinIssues(project!.repo, picked, signal, fresh));
@@ -245,8 +256,11 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
   const says = otterSays({ typed: Boolean(typed.trim()), repo, facts, issues, needsLabel, file, same, opened, busy, result });
 
   const start = (next: string) => {
+    submitSeqRef.current += 1;
     sentFor.current = null;
     setDraft({ ...NO_DRAFT, typed: next });
+    setBusy(false);
+    setWatchRegistered(false);
     setResult(null);
     setMore(false);
     setSeeFile(false);
@@ -254,31 +268,45 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
+      if (!mountedRef.current) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1_600);
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 1_600);
     } catch {
       // No clipboard here: the text is on the page to select.
-      setSeeFile(true);
+      if (mountedRef.current) setSeeFile(true);
     }
   };
   /** `early`: the file can't be there yet, so its absence is no news. */
-  const submit = useCallback(async (name: string, early: boolean) => {
+  const submit = useCallback(async (name: string, early: boolean): Promise<JoinResult | null> => {
+    const seq = ++submitSeqRef.current;
     const asked = input.current?.value;
     setResult(null);
     if (!early) setBusy(true);
-    const answer = await send(name);
-    if (!early) setBusy(false);
-    // An answer about a name that is not in the field any more says nothing.
-    if (input.current?.value !== asked) return null;
+    let answer: JoinResult;
+    try {
+      answer = await send(name);
+    } catch {
+      answer = { state: "refused", message: "Could not reach DAEX right now. Try again." };
+    } finally {
+      if (!early && mountedRef.current && seq === submitSeqRef.current) setBusy(false);
+    }
+    // An answer about a stale call or a name that is not in the field any more says nothing.
+    if (!mountedRef.current || seq !== submitSeqRef.current || input.current?.value !== asked) return null;
     const good = answer.state === "sent" || answer.state === "joined";
+    if (answer.state === "no_rules" || good) setWatchRegistered(true);
+    else setWatchRegistered(false);
     if (!early || answer.state !== "no_rules") setResult(answer);
     if (good) setDraft((now) => ({ ...now, opened: true, sent: true }));
     return answer;
   }, [send]);
 
-  // The person went to GitHub, or sent the project on an earlier visit: once the file is there, nobody has to press anything.
+  // The person went to GitHub, or sent the project on an earlier visit: once the file is there and matches (or was fixed), nobody has to press anything.
   const target = project?.repo ?? null;
-  const ours = opened && file?.there === true && !("problem" in file.answer) ? target : null;
+  const ours = opened && file?.there === true && !("problem" in file.answer) && (same || !draft.sent) ? target : null;
   const earlier = draft.sent;
   useEffect(() => {
     if (!ours || sentFor.current === ours) return;
@@ -313,10 +341,15 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
   const openGithub = (event: { preventDefault: () => void }) => {
     if (!fileUrl) return;
     // GitHub fills in a new file, not one that is there.
-    if (changes) void copy();
-    // DAEX looks for the file from now on, also when this page is closed.
-    else if (!file?.there) void submit(where, true);
-    if (!file?.there) change({ opened: true });
+    if (changes) {
+      void copy();
+      sentFor.current = null;
+      change({ opened: true });
+    } else if (!file?.there) {
+      // DAEX looks for the file from now on, also when this page is closed.
+      void submit(where, true);
+      change({ opened: true });
+    }
     if (!openUrl) return;
     event.preventDefault();
     openUrl(fileUrl);
@@ -381,9 +414,9 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
           <div className="uj-limit" role="group" aria-label="Pull requests at one time">
             <p><b>Pull requests at one time</b>The most that you want to review. Work that has started counts too.</p>
             <span className="uj-count">
-              <button type="button" aria-label="Fewer" disabled={openPulls <= 1} onClick={() => change({ openPulls: openPulls - 1 })}><Icon name="minus" /></button>
-              <output aria-live="polite">{openPulls}</output>
-              <button type="button" aria-label="More" disabled={openPulls >= UPSTREAM_MAX_OPEN_PULLS} onClick={() => change({ openPulls: openPulls + 1 })}><Icon name="plus" /></button>
+              <button type="button" aria-label="Fewer" disabled={openPulls != null && openPulls <= 1} onClick={() => change({ openPulls: openPulls == null ? USUAL_PULLS : openPulls - 1 })}><Icon name="minus" /></button>
+              <output aria-live="polite">{openPulls ?? "Any"}</output>
+              <button type="button" aria-label="More" disabled={openPulls != null && openPulls >= UPSTREAM_MAX_OPEN_PULLS} onClick={() => change({ openPulls: openPulls == null ? USUAL_PULLS : openPulls + 1 })}><Icon name="plus" /></button>
             </span>
           </div>
         </Step>
@@ -422,7 +455,13 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
           ) : watching && file && !busy ? (
             <>
               <p className="uj-wait"><i aria-hidden />{pull ? <span>Pull request #{pull.number} has the file. Merge it.</span> : <span>Waiting for the file on {branch}.</span>}</p>
-              <p>That is all. {BRAND.NAME} sees the file by itself, and then a person looks at your project. You can close this page.</p>
+              <p>
+                {watchRegistered
+                  ? `That is all. ${BRAND.NAME} sees the file by itself, and then a person looks at your project. You can close this page.`
+                  : result?.state === "refused"
+                    ? `${BRAND.NAME} couldn't start watching yet. Try again, or keep this page open until you merge the file.`
+                    : `Keep this page open while ${BRAND.NAME} watches for the file on ${branch}.`}
+              </p>
               <div className="uj-actions">
                 {pull ? (
                   <a className="uj-btn" data-main href={pull.url} target="_blank" rel="noreferrer" onClick={(event) => {
@@ -431,7 +470,10 @@ export function UpstreamJoin({ otter, heading = "h2", send, onSent, openUrl, git
                     openUrl(pull.url);
                   }}>Open pull request #{pull.number}</a>
                 ) : null}
-                <button type="button" className={pull ? "uj-more" : "uj-btn"} disabled={found.reading} onClick={lookAgain}>{found.reading ? "Looking…" : "Look now"}</button>
+                {result?.state === "refused" ? (
+                  <button type="button" className="uj-btn" data-main={!pull || undefined} disabled={busy || !ready} onClick={() => void submit(where, false).then((answer) => answer?.state === "sent" && !earlier && onSent?.())}>Try again</button>
+                ) : null}
+                <button type="button" className={pull || result?.state === "refused" ? "uj-more" : "uj-btn"} disabled={found.reading} onClick={lookAgain}>{found.reading ? "Looking…" : "Look now"}</button>
               </div>
             </>
           ) : (
@@ -477,7 +519,7 @@ function Preview({ repo, project, issues, all, needsLabel, openPulls, reading, o
   /** Every issue, whatever the labels. */
   all: JoinIssues | null;
   needsLabel: boolean;
-  openPulls: number;
+  openPulls: number | null;
   reading: boolean;
   onAgain: () => void;
 }) {
@@ -523,8 +565,8 @@ function Preview({ repo, project, issues, all, needsLabel, openPulls, reading, o
         </ul>
       )}
       <footer>
-        <span className="uj-slots" aria-hidden>{Array.from({ length: Math.min(openPulls, SLOTS) }, (_, i) => <i key={i}><Icon name="pull" size={17} /></i>)}</span>
-        <span>{openPulls === 1 ? "One pull request" : `Up to ${openPulls} pull requests`} at one time</span>
+        <span className="uj-slots" aria-hidden>{Array.from({ length: openPulls == null ? 3 : Math.min(openPulls, SLOTS) }, (_, i) => <i key={i}><Icon name="pull" size={17} /></i>)}</span>
+        <span>{openPulls == null ? "No limit on pull requests at one time" : openPulls === 1 ? "One pull request at one time" : `Up to ${openPulls} pull requests at one time`}</span>
       </footer>
     </section>
   );

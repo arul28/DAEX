@@ -1281,9 +1281,9 @@ export type CloudAccountState = {
    * DAEX Upstream reaches this account (`upstream.ts`): the client shows its
    * page. `chats` are its latest tasks, so a click on one of their chats
    * anywhere opens it on that page. `credits` is the account's separate
-   * monthly free Upstream allowance (usable on any Upstream computer/Mac/iPhone
-   * before drawing from the regular monthly balance). Absent: it does not reach
-   * it, or an older server.
+   * monthly free Upstream allowance (usable on any Upstream Linux computer or
+   * Mac before drawing from the regular monthly balance). Absent: it does not
+   * reach it, or an older server.
    */
   upstream?: { chats: CloudUpstreamChat[]; credits?: CloudUpstreamCredits };
   /**

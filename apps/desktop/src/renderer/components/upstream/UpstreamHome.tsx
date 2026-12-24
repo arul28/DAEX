@@ -190,28 +190,30 @@ function Merged({ tasks, projects }: { tasks: UpstreamTaskView[]; projects: Proj
             {finished.length ? <p className="up-note" data-below="true"><b>Finished</b></p> : null}
           </>
         ) : null}
-        <div className="ade-fit-dialog" role="list" aria-label="Finished">
-          {finished.map(({ view, task, pull }) => (
-            <button
-              key={task.laneId}
-              type="button"
-              role="listitem"
-              className="kit-row ade-welcome-item"
-              // A deleted computer took the chat with it: the pull request is what stays.
-              title={view.chat ? `Open the chat: ${task.title}` : `Open pull request #${pull.number} on GitHub`}
-              onClick={() => (view.chat ? navigate(upstreamTaskRoute(view)) : openExternalUrl(pull.url))}
-            >
-              <span className="ade-welcome-item-glyph"><PrStateGlyph state={pull.state} color={`var(--pr-${pull.state})`} size={14} /></span>
-              <span className="ade-welcome-item-text">
-                <span className="ade-welcome-item-title"><IssueTitleText>{task.title}</IssueTitleText></span>
-                <span className="ade-welcome-item-sub">{projects.get(task.repo)?.name ?? task.repo} #{task.number}</span>
-              </span>
-              <span className="ade-welcome-item-state">
-                {pull.state === "merged" ? "Merged" : "Closed"} {pull.closedAt ? relativeWhen(new Date(pull.closedAt).toISOString()) : ""}
-              </span>
-            </button>
-          ))}
-        </div>
+        {finished.length ? (
+          <div className="ade-fit-dialog" role="list" aria-label="Finished">
+            {finished.map(({ view, task, pull }) => (
+              <button
+                key={task.laneId}
+                type="button"
+                role="listitem"
+                className="kit-row ade-welcome-item"
+                // A deleted computer took the chat with it: the pull request is what stays.
+                title={view.chat ? `Open the chat: ${task.title}` : `Open pull request #${pull.number} on GitHub`}
+                onClick={() => (view.chat ? navigate(upstreamTaskRoute(view)) : openExternalUrl(pull.url))}
+              >
+                <span className="ade-welcome-item-glyph"><PrStateGlyph state={pull.state} color={`var(--pr-${pull.state})`} size={14} /></span>
+                <span className="ade-welcome-item-text">
+                  <span className="ade-welcome-item-title"><IssueTitleText>{task.title}</IssueTitleText></span>
+                  <span className="ade-welcome-item-sub">{projects.get(task.repo)?.name ?? task.repo} #{task.number}</span>
+                </span>
+                <span className="ade-welcome-item-state">
+                  {pull.state === "merged" ? "Merged" : "Closed"} {pull.closedAt ? relativeWhen(new Date(pull.closedAt).toISOString()) : ""}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : null}
       </Dialog>
     </UpstreamCard>
   );

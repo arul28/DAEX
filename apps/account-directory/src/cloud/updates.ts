@@ -17,6 +17,7 @@ import {
   freeWakeStatements,
   isOutOfHoursFor,
   listComputers,
+  liveUpstreamLeftMilli,
   liveUsedMilli,
   loadAccount,
   logCloud,
@@ -1736,7 +1737,9 @@ export async function runCloudAutoUpdates(
         const live = liveUsedMilli(account, accountComputers, now);
         const smallFree = computer.multiplier_milli === 0 ? await smallUsesNoHours(env, account) : true;
         const rateMilli = computer.multiplier_milli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : computer.multiplier_milli;
-        if (isOutOfHoursFor(account, live, rateMilli)) continue;
+        const isUpstream = accountComputers.find((entry) => entry.instance_id === computer.instance_id)?.upstream === true;
+        const upstreamCovered = isUpstream && liveUpstreamLeftMilli(account, accountComputers, now) > 0;
+        if (!upstreamCovered && isOutOfHoursFor(account, live, rateMilli)) continue;
         const awakeRow = await env.DB.prepare(`
           select count(*) as awake from cloud_computers
           where user_id = ? and deleted_at is null and ${AWAKE_CAP_COUNT_SQL}

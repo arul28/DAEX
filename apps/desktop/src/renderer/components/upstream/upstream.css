@@ -139,17 +139,19 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
   outline-offset: 1px;
 }
 
-.up-page-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.up-page-head-end, .up-home-top { display: flex; align-items: center; gap: 8px; }
+.up-page-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; }
+.up-page-head-end, .up-home-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .up-add-link { margin: 0; padding: 0 12px 0 10px; }
-.up-home > .up-home-top { position: absolute; top: 20px; right: 40px; }
+.up-home > .up-home-top { position: absolute; top: 20px; left: 40px; right: 40px; pointer-events: none; }
+.up-home > .up-home-top > * { pointer-events: auto; }
 
 /* ---- free Upstream cloud credits ---- */
 
 .up-credits-pill { margin: 0; padding: 0 10px; gap: 6px; border: 0; font: inherit; font-size: 12.5px; cursor: pointer; }
 .up-credits-pill[data-empty] { opacity: 0.8; }
 .up-credits-icon { flex: none; color: var(--otter); }
-.up-credits-pill[data-empty] .up-credits-icon, .up-credits-dock[data-empty] .up-credits-icon { color: var(--kit-text-3); }
+.up-credits-pill[data-empty] .up-credits-icon { color: rgb(246 248 247 / 55%); }
+.up-credits-dock[data-empty] .up-credits-icon { color: var(--kit-text-3); }
 .up-credits-label { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
 .up-credits-label b { font-weight: 600; }
 .up-credits-of { opacity: 0.65; }
@@ -167,15 +169,17 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
 .up-credits-dock:focus-visible { outline: 2px solid color-mix(in srgb, var(--color-fg) 55%, transparent); outline-offset: 1px; }
 .up-credits-popover {
   --otter: #ff9d4d;
+  --otter-ink: #ff9d4d;
   width: 300px; max-width: calc(100vw - 24px); padding: 14px 16px; border-radius: 14px;
-  border: 1px solid var(--kit-rule); background: var(--work-popover-bg, var(--color-bg));
-  color: var(--color-fg); box-shadow: 0 18px 40px rgb(0 0 0 / 32%);
+  border: 1px solid var(--work-popover-border, var(--kit-rule)); background: var(--work-popover-bg, var(--color-bg));
+  color: var(--color-fg); box-shadow: var(--work-popover-shadow);
 }
+html[data-theme="light"] .up-credits-popover { --otter-ink: #a9500e; }
 .up-credits-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .up-credits-pop-title { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
 .up-credits-pop-badge {
   padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
-  background: color-mix(in srgb, var(--otter) 16%, transparent); color: var(--otter);
+  background: color-mix(in srgb, var(--otter) 16%, transparent); color: var(--otter-ink);
 }
 .up-credits-pop-stat { display: flex; align-items: baseline; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--kit-text-2); }
 .up-credits-pop-stat b { font-size: 24px; line-height: 1; font-weight: 650; letter-spacing: -0.03em; color: var(--color-fg); }
@@ -347,7 +351,7 @@ html[data-theme="light"] .up-add { --uj-field: #fff; --uj-link: #a9500e; --uj-bu
     grid-template-areas: "start start" "merged working" "chart chart";
     padding: 60px 24px 36px;
   }
-  .up-home > .up-home-top { right: 24px; }
+  .up-home > .up-home-top { left: 24px; right: 24px; }
   .up-hero { padding: 24px 0 14px; }
 }
 @container up (max-width: 600px) {
@@ -358,7 +362,7 @@ html[data-theme="light"] .up-add { --uj-field: #fff; --uj-link: #a9500e; --uj-bu
     grid-auto-rows: auto;
     padding: 56px 14px 28px;
   }
-  .up-home > .up-home-top { top: 14px; right: 14px; }
+  .up-home > .up-home-top { top: 14px; left: 14px; right: 14px; }
   .up-page { padding-left: 14px; padding-right: 14px; }
   .up-add-scroll { padding: 24px 18px 28px; }
   .up-hero { gap: 14px; }
@@ -369,6 +373,9 @@ html[data-theme="light"] .up-add { --uj-field: #fff; --uj-link: #a9500e; --uj-bu
   .up-working { height: 290px; }
   .up-merged { min-height: 230px; }
   .up-contributions { height: 320px; }
+}
+@container up (max-width: 480px) {
+  .up-credits-bar, .up-credits-of { display: none; }
 }
 /* The frost has only one window of picture, so on a page that scrolls the cards are almost solid. */
 @container up (max-width: 640px) or (max-height: 640px) {

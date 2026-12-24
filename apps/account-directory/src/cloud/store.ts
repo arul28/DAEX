@@ -922,7 +922,13 @@ export async function withBotLinks<
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
   const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
-  const upstreamCandidateIds = [...new Set(rows.flatMap((row) => [row.lane_id, row.request_id]).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  // Skip querying `cloud_upstream_tasks` for rows already hydrated by `parseAccountSnapshot`.
+  const upstreamCandidateIds = [...new Set(
+    rows
+      .filter((row) => row.upstream === undefined)
+      .flatMap((row) => [row.lane_id, row.request_id])
+      .filter((id): id is string => typeof id === "string" && id.length > 0),
+  )];
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
     env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
@@ -961,7 +967,7 @@ export async function withBotLinks<
     row.runner_chat_id = runner?.chat_id ?? null;
     row.runner_project_origin = runner?.project_origin ?? null;
     row.signed_out_at = signedOutById.get(row.instance_id) ?? null;
-    if (row.user_id) {
+    if (row.upstream === undefined && row.user_id) {
       row.upstream = Boolean(
         (row.lane_id && upstreamByKey.has(`${row.user_id}:${row.lane_id}`))
         || (row.request_id && upstreamByKey.has(`${row.user_id}:${row.request_id}`)),
@@ -1172,26 +1178,34 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
   statements.push(...spendStatements(env, computer.user_id, "compute", computeCostMicrosFor(upTo - start, shape),
     upTo, computer.instance_id + ":" + start, guard));
   if (chargedMilli > 0) {
-    if (computer.upstream) {
+    const canBeUpstream = computer.upstream !== false && (Boolean(computer.lane_id) || Boolean(computer.request_id));
+    if (canBeUpstream) {
       const guardSql = guard ? ` and ${guard.sql}` : "";
       const guardBinds = guard?.binds ?? [];
-      // Monthly Upstream free credits: draw up to the remaining monthly Upstream pool first
-      // (0 for accounts with no free plan), and spill only the overflow into `used_milli`.
-      // All three statements run in one D1 batch transaction under the same stretch guard.
+      const laneId = computer.lane_id ?? "";
+      const requestId = computer.request_id ?? "";
+      // Monthly Upstream free credits: check `cloud_upstream_tasks` atomically in SQL so even
+      // callers that pass raw `cloud_computers` rows (ad-price transitions, sign-in waits, Macs)
+      // never mis-bill covered Upstream work to `used_milli`. When not an Upstream task,
+      // `upstreamPoolSql` evaluates to 0 so the full `chargedMilli` goes straight into `used_milli`
+      // and `cloud_upstream_credits` is untouched.
+      const isUpstreamSql = `exists (select 1 from cloud_upstream_tasks t where t.user_id = cloud_accounts.user_id and t.launch_id in (?, ?))`;
       const poolSql = `case when plan = 'free' and comp_plan is null and (free_refused_at is not null or free_github_hold is not null) then 0 else ${UPSTREAM_INCLUDED_MILLI} end`;
+      const upstreamPoolSql = `case when ${isUpstreamSql} then (${poolSql}) else 0 end`;
       statements.push(
         env.DB.prepare(`
           insert or ignore into cloud_upstream_credits (user_id, period_start, used_milli, updated_at)
-          select user_id, period_start, 0, ? from cloud_accounts where user_id = ?${guardSql}
-        `).bind(upTo, computer.user_id, ...guardBinds),
+          select user_id, period_start, 0, ? from cloud_accounts
+          where user_id = ? and ${isUpstreamSql}${guardSql}
+        `).bind(upTo, computer.user_id, laneId, requestId, ...guardBinds),
         env.DB.prepare(`
           update cloud_accounts
           set used_milli = used_milli + max(0, ? - max(0,
-            (${poolSql}) - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0)
+            (${upstreamPoolSql}) - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0)
           )),
           updated_at = ?
           where user_id = ?${guardSql}
-        `).bind(chargedMilli, upTo, computer.user_id, ...guardBinds),
+        `).bind(chargedMilli, laneId, requestId, upTo, computer.user_id, ...guardBinds),
         env.DB.prepare(`
           update cloud_upstream_credits
           set used_milli = min(
@@ -1200,8 +1214,9 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
           ),
           updated_at = ?
           where user_id = ?
-            and period_start = (select period_start from cloud_accounts where user_id = ?)${guardSql}
-        `).bind(computer.user_id, chargedMilli, upTo, computer.user_id, computer.user_id, ...guardBinds),
+            and period_start = (select period_start from cloud_accounts where user_id = ?)
+            and exists (select 1 from cloud_upstream_tasks t where t.user_id = ? and t.launch_id in (?, ?))${guardSql}
+        `).bind(computer.user_id, chargedMilli, upTo, computer.user_id, computer.user_id, computer.user_id, laneId, requestId, ...guardBinds),
       );
     } else {
       statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
@@ -2255,16 +2270,46 @@ export function hoursState(account: AccountRow, liveUsed: number): CloudHoursSta
 }
 
 /** Gets the account, creating it (free) on first use and rolling a due period. */
+/** Hydrates `upstream_used_milli` for a batch of `cloud_accounts` rows from `cloud_upstream_credits`. */
+export async function hydrateUpstreamCredits<T extends Pick<AccountRow, "user_id" | "period_start" | "upstream_used_milli">>(
+  env: CloudDb,
+  accounts: T[],
+): Promise<T[]> {
+  if (accounts.length === 0) return accounts;
+  const userIdsJson = JSON.stringify([...new Set(accounts.map((account) => account.user_id))]);
+  const res = await env.DB.prepare(
+    "select user_id, period_start, used_milli from cloud_upstream_credits where user_id in (select value from json_each(?))",
+  ).bind(userIdsJson).all<{ user_id: string; period_start: number; used_milli: number }>();
+  const byUserPeriod = new Map((res.results ?? []).map((entry) => [`${entry.user_id}:${entry.period_start}`, entry.used_milli]));
+  for (const account of accounts) {
+    account.upstream_used_milli = byUserPeriod.get(`${account.user_id}:${account.period_start}`) ?? 0;
+  }
+  return accounts;
+}
+
 export async function loadAccount(env: CloudEnv, userId: string, now: number): Promise<AccountRow> {
-  let account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
-  if (!account) {
+  const [accountRes, upstreamRes] = await env.DB.batch([
+    env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
+    env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
+  ]);
+  let account = (accountRes?.results?.[0] as AccountRow | undefined) ?? null;
+  if (account) {
+    const upstreamRow = (upstreamRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
+    account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
+  } else {
     const period = freePeriodFor(now);
     await env.DB.prepare(`
       insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
       values (?, 'free', ?, ?, ?, ?, ?)
     `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now, now).run();
-    account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+    const [retryAccountRes, retryUpstreamRes] = await env.DB.batch([
+      env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
+      env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
+    ]);
+    account = (retryAccountRes?.results?.[0] as AccountRow | undefined) ?? null;
     if (!account) throw new Error("cloud account row missing after insert");
+    const retryUpstream = (retryUpstreamRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
+    account.upstream_used_milli = retryUpstream && retryUpstream.period_start === account.period_start ? retryUpstream.used_milli : 0;
     // Only on the account's first appearance, and only while the owner has testers waiting.
     if (account.created_at === now) await claimTesterInvites(env, userId, now);
   }

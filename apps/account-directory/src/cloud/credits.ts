@@ -183,6 +183,17 @@ export async function unsettledPhoneMilli(env: Pick<CloudEnv, "DB">, account: Pi
 /** Number of D1 statements returned by `accountSnapshotStatements`. */
 export const ACCOUNT_SNAPSHOT_STATEMENT_COUNT = 5;
 
+/** One account's settled Upstream free credits for its current period, as a statement for the caller's batch. */
+export function upstreamCreditsRead(db: CloudEnv["DB"], userId: string): D1PreparedStatement {
+  return db.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId);
+}
+
+/** Extracts `upstream_used_milli` for `account.period_start` from the result of `upstreamCreditsRead`. */
+export function upstreamUsedMilliOfRead(read: D1Result | undefined, account: Pick<AccountRow, "period_start">): number {
+  const row = (read?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
+  return row && row.period_start === account.period_start ? row.used_milli : 0;
+}
+
 /** The 5 atomic statements behind `accountWithUnsettledPhones` (also reused by `GET /cloud/bootstrap`). */
 export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [
   D1PreparedStatement,
@@ -195,7 +206,7 @@ export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [
     db.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
     db.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(userId),
     liveCreditPhonesRead(db, userId),
-    db.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
+    upstreamCreditsRead(db, userId),
     db.prepare(`
       select launch_id from cloud_upstream_tasks where user_id = ?
         and launch_id in (
@@ -223,8 +234,7 @@ export function parseAccountSnapshot(
     );
   }
   if (!account) return { account: null, computers: computerRows, liveUsedMilli: null, upstreamCredits: null };
-  const upstreamRow = (upstreamCreditsRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
-  account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
+  account.upstream_used_milli = upstreamUsedMilliOfRead(upstreamCreditsRes, account);
   return {
     account,
     computers: computerRows,

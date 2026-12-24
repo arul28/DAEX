@@ -10,7 +10,7 @@ import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
 import { enforcePhoneAllowance, runPhoneChecks, stopPhonesDue } from "./phones";
-import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead } from "./credits";
+import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead, upstreamCreditsRead, upstreamUsedMilliOfRead } from "./credits";
 import { sendCloudEmail } from "./email";
 import { hoursWarningDue, warnHours } from "./hoursWarnings";
 import { laneFactsStatement } from "./lanesWithoutComputer";
@@ -50,6 +50,7 @@ import {
   isProductionCloud,
   cloudEnvironmentOf,
   MOVE_GRACE_MS,
+  UPSTREAM_INCLUDED_MILLI,
   liveUpstreamLeftMilli,
   liveUsedMilli,
   logCloud,
@@ -379,13 +380,11 @@ async function freshAccountAndComputers(env: CloudEnv, userId: string, owned: Ti
       env.DB.prepare("select instance_id, status, status_changed_at, awake_since, multiplier_milli, ad_full_milli from cloud_computers where instance_id in (select value from json_each(?))")
         .bind(JSON.stringify(owned.map((computer) => computer.instance_id))),
       liveCreditPhonesRead(env.DB, userId),
-      env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)")
-        .bind(userId, userId),
+      upstreamCreditsRead(env.DB, userId),
     ]);
     const account = (accounts?.results as AccountRow[] | undefined)?.[0];
     if (!account) return null;
-    const upstreamRow = (upstreamCredits?.results as Array<{ period_start: number; used_milli: number }> | undefined)?.[0];
-    account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
+    account.upstream_used_milli = upstreamUsedMilliOfRead(upstreamCredits, account);
     type Fresh = Pick<TickComputer, "instance_id" | "status" | "status_changed_at" | "awake_since" | "multiplier_milli" | "ad_full_milli">;
     const byId = new Map(((rows?.results ?? []) as Fresh[]).map((row) => [row.instance_id, row]));
     for (const computer of owned) {
@@ -865,6 +864,7 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
     const ids = usage.instances.map((entry) => entry.id);
     const rows = await env.DB.prepare(`
       select c.instance_id, c.user_id, c.multiplier_milli as computer_mult, c.type, c.cpu, c.memory_gb, c.disk_gb, c.mac_delete_after_save_at as delete_waits_at, c.deleted_at, c.awake_since,
+        exists (select 1 from cloud_upstream_tasks t where t.user_id = c.user_id and t.launch_id in (coalesce(c.lane_id, ''), coalesce(c.request_id, ''))) as is_upstream,
         (select peak_gb from cloud_disk_days dd where dd.user_id = c.user_id and dd.day = ?1) as day_disk_gb,
         d.metered_ms, d.metered_milli, d.multiplier_milli, d.free_ms, d.reconciled_at, d.cost_micros, a.period_start,
         (select count(*) from cloud_power_log p where p.instance_id = c.instance_id and p.action in ('start', 'wake') and p.created_at >= ?3 and p.created_at < ?3 + 86400000)
@@ -874,7 +874,7 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
       left join cloud_computer_days d on d.instance_id = c.instance_id and d.day = ?1
       left join cloud_accounts a on a.user_id = c.user_id
       where c.instance_id in (select value from json_each(?2))
-    `).bind(day, JSON.stringify(ids), Date.parse(`${day}T00:00:00Z`)).all<ReconcileRow & { computer_mult: number; type: string; cpu: number; memory_gb: number; disk_gb: number; day_disk_gb: number | null; cost_micros: number | null; delete_waits_at: number | null; deleted_at: number | null; awake_since: number | null }>();
+    `).bind(day, JSON.stringify(ids), Date.parse(`${day}T00:00:00Z`)).all<ReconcileRow & { computer_mult: number; type: string; cpu: number; memory_gb: number; disk_gb: number; day_disk_gb: number | null; cost_micros: number | null; delete_waits_at: number | null; deleted_at: number | null; awake_since: number | null; is_upstream: number }>();
     const known = new Map((rows.results ?? []).map((row) => [row.instance_id, row]));
     const statements: D1PreparedStatement[] = [];
     for (const entry of usage.instances) {
@@ -916,10 +916,58 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
       const inPeriod = row.period_start != null && Date.parse(`${day}T00:00:00Z`) + 86_400_000 > row.period_start;
       // First: it reads the mark the next statement sets, so a repeat of this day charges once.
       if (inPeriod && delta !== 0) {
-        statements.push(env.DB.prepare(`
-          update cloud_accounts set used_milli = max(0, used_milli + ?), updated_at = ?
-          where user_id = ? and not exists (select 1 from cloud_computer_days where instance_id = ? and day = ? and reconciled_at is not null)
-        `).bind(delta, now, row.user_id, entry.id, day));
+        const notReconciledSql = "not exists (select 1 from cloud_computer_days where instance_id = ? and day = ? and reconciled_at is not null)";
+        if (row.is_upstream && delta > 0) {
+          const poolSql = `case when plan = 'free' and comp_plan is null and (free_refused_at is not null or free_github_hold is not null) then 0 else ${UPSTREAM_INCLUDED_MILLI} end`;
+          statements.push(
+            env.DB.prepare(`
+              insert or ignore into cloud_upstream_credits (user_id, period_start, used_milli, updated_at)
+              select user_id, period_start, 0, ? from cloud_accounts
+              where user_id = ? and ${notReconciledSql}
+            `).bind(now, row.user_id, entry.id, day),
+            env.DB.prepare(`
+              update cloud_accounts
+              set used_milli = used_milli + max(0, ? - max(0,
+                (${poolSql}) - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0)
+              )),
+              updated_at = ?
+              where user_id = ? and ${notReconciledSql}
+            `).bind(delta, now, row.user_id, entry.id, day),
+            env.DB.prepare(`
+              update cloud_upstream_credits
+              set used_milli = min(
+                coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
+                used_milli + ?
+              ),
+              updated_at = ?
+              where user_id = ?
+                and period_start = (select period_start from cloud_accounts where user_id = ?)
+                and ${notReconciledSql}
+            `).bind(row.user_id, delta, now, row.user_id, row.user_id, entry.id, day),
+          );
+        } else if (row.is_upstream && delta < 0) {
+          const refund = -delta;
+          statements.push(
+            env.DB.prepare(`
+              update cloud_accounts
+              set used_milli = max(0, used_milli - max(0, ? - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0))),
+                updated_at = ?
+              where user_id = ? and ${notReconciledSql}
+            `).bind(refund, now, row.user_id, entry.id, day),
+            env.DB.prepare(`
+              update cloud_upstream_credits
+              set used_milli = max(0, used_milli - ?), updated_at = ?
+              where user_id = ?
+                and period_start = (select period_start from cloud_accounts where user_id = ?)
+                and ${notReconciledSql}
+            `).bind(refund, now, row.user_id, row.user_id, entry.id, day),
+          );
+        } else {
+          statements.push(env.DB.prepare(`
+            update cloud_accounts set used_milli = max(0, used_milli + ?), updated_at = ?
+            where user_id = ? and ${notReconciledSql}
+          `).bind(delta, now, row.user_id, entry.id, day));
+        }
       }
       // The free share of the day's cost follows the correction in proportion; a day with no metered cost takes the plan the account is on now.
       statements.push(env.DB.prepare(`

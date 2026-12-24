@@ -91,7 +91,7 @@ import {
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput, type CloudProvider } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
-import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
+import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 import { channelOfComputer, followAccountTrack } from "./updates";
 import { sha256Hex } from "../sinkUtils";
 
@@ -982,6 +982,7 @@ export async function createMac(env: CloudEnv, input: CloudCreateInput): Promise
     returning *
   `).bind(macLabelOf(env, instanceId), Date.now(), JSON.stringify(metadata), JSON.stringify(keptEnv), pending.instance_id).first<ComputerRow>();
   if (!row) throw new CloudProviderError("DAEX Cloud couldn't make that Mac.", "bad_request", 409);
+  await withBotLink(env, row);
   // The start writes on the pending row, keyed at NoMac by the Mac's own id: a retry reaches the same session.
   const status = await startMac(env, row, Date.now(), instanceId);
   return { ...macInstanceOf({ ...row, instance_id: instanceId, status }), status, metadata };
@@ -1018,7 +1019,7 @@ export function macInstancesOf(rows: readonly ComputerRow[]): CloudInstance[] {
 export async function macRowOf(env: CloudEnv, id: string): Promise<ComputerRow | null> {
   if (!looksLikeMacId(id)) return null;
   const row = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(id).first<ComputerRow>();
-  return isMacRow(row) ? row : null;
+  return isMacRow(row) ? await withBotLink(env, row) : null;
 }
 
 /**
@@ -1078,7 +1079,10 @@ export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reas
  */
 export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
   if (!env.NOMAC_API_KEY?.trim()) return;
-  const rows = (await env.DB.prepare("select * from cloud_computers where provider = 'nomac' and deleted_at is null and instance_id not like 'pending:%' and (mac_session_id is not null or mac_state = 'queued')").all<ComputerRow>()).results ?? [];
+  const rows = await withBotLinks(
+    env,
+    (await env.DB.prepare("select * from cloud_computers where provider = 'nomac' and deleted_at is null and instance_id not like 'pending:%' and (mac_session_id is not null or mac_state = 'queued')").all<ComputerRow>()).results ?? [],
+  );
   const settings = await readCloudSettings(env);
   const mode = await macMode(env, settings);
   // Off with nothing live: no NoMac call at all.
@@ -1347,7 +1351,10 @@ export async function watchMacReady(env: CloudEnv, instanceId: string): Promise<
 
 /** The account's Macs, stopped (a tester taken off the list). Their drives stay. */
 export async function stopAccountMacs(env: CloudEnv, userId: string, now: number): Promise<void> {
-  const rows = (await env.DB.prepare("select * from cloud_computers where user_id = ? and provider = 'nomac' and deleted_at is null and (mac_session_id is not null or mac_state = 'queued')").bind(userId).all<ComputerRow>()).results ?? [];
+  const rows = await withBotLinks(
+    env,
+    (await env.DB.prepare("select * from cloud_computers where user_id = ? and provider = 'nomac' and deleted_at is null and (mac_session_id is not null or mac_state = 'queued')").bind(userId).all<ComputerRow>()).results ?? [],
+  );
   for (const row of rows) {
     await stopMac(env, row, now, "mac_access_removed").catch((error: unknown) => {
       reportCloudFailure("cloud.mac_access_stop_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" }, "cloud-mac");

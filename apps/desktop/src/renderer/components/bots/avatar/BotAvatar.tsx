@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { captureError } from "../../../../shared/sentry/capture";
 import type { BotAvatarState, BotLook } from "../../../../shared/types/bots";
 import { cn } from "../../ui/cn";
 import {
@@ -345,9 +346,11 @@ function BotAvatarLive({
         if (cancelled) return;
         setActive((current) => (current && current.id === activeId ? { ...current, sheet: { ...sheet, url } } : current));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        activeKeyRef.current = null;
+        // Keep `activeKeyRef.current` set to the failed key so a loop clip does not
+        // re-trigger an infinite retry loop until state or visibility actually changes.
+        captureError(error, { tags: { area: "bot-avatar", action: "sheet-load", animal: look.animal, clip: activeClip, tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-load"], handled: true });
         setActive((current) => (current && current.id === activeId ? null : current));
         setOneShot(null);
       });
@@ -371,9 +374,10 @@ function BotAvatarLive({
           return { ...current, running: true, delayMs: current.sheet.loop ? botLoopDelayMs(current.sheet.durationMs) : 0 };
         });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        activeKeyRef.current = null;
+        // Keep `activeKeyRef.current` set so a failed decode does not spin in a loop.
+        captureError(error, { tags: { area: "bot-avatar", action: "sheet-decode", animal: look.animal, clip: activeClip ?? "", tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-decode"], handled: true });
         setActive((current) => (current && current.id === activeId ? null : current));
       });
     return () => {

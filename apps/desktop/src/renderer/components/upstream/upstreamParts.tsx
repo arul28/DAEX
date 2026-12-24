@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { CaretLeft, Lightning, Plus } from "@phosphor-icons/react";
 import type { CloudUpstreamProject, CloudUpstreamTaken } from "../../../../../account-directory/src/cloud/contract";
@@ -73,6 +73,7 @@ export function UpstreamCreditsPill({ variant = "header" }: { variant?: "header"
   const account = useCloudAccount(true);
   const credits = account?.upstream?.credits ?? null;
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverId = useId();
   const [open, setOpen] = useState(false);
   if (!credits || credits.includedMilli <= 0) return null;
   const words = cloudUnitWords(account);
@@ -89,6 +90,7 @@ export function UpstreamCreditsPill({ variant = "header" }: { variant?: "header"
         className={cn(variant === "header" ? "up-back up-credits-pill" : "up-credits-dock")}
         data-empty={empty || undefined}
         aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
         aria-haspopup="dialog"
         onClick={() => setOpen((was) => !was)}
       >
@@ -110,9 +112,13 @@ export function UpstreamCreditsPill({ variant = "header" }: { variant?: "header"
         )}
       </button>
       <AnchoredMenu
+        id={popoverId}
         open={open}
         anchorRef={triggerRef}
-        onClose={() => setOpen(false)}
+        onClose={() => {
+          setOpen(false);
+          triggerRef.current?.focus();
+        }}
         placement={variant === "header" ? "bottom-end" : "top-start"}
         offset={8}
         className="up-credits-popover"

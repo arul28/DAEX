@@ -1754,7 +1754,8 @@ async function planFork(
     }
   }
   // Only the copy's own size: a Small copy never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(computer.upstream));
+  // A copy receives a fresh identity outside `cloud_upstream_tasks`, so it meters against regular credits.
+  const empty = outOfHoursFor(size.multiplierMilli, false, false);
   if (empty) return no(refuse(empty));
   if (await freeCapRefuses(env, account, now, waitUntil)) return no(refuse({ response: cantMakeComputer(), refusal: "owner_limit" }));
   const over = overPlanLimits(env, account, computers);

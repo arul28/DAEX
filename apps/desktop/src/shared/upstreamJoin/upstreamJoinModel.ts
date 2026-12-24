@@ -4,7 +4,7 @@
  * reads with no sign-in, so each answer can be missing and the form still works.
  */
 import type { CloudUpstreamJoinAnswer } from "../../../../account-directory/src/cloud/contract";
-import { UPSTREAM_RULES_PATH, UPSTREAM_STRANGERS, parseUpstreamRules, upstreamRepoOf, type UpstreamRulesAnswer } from "../../../../account-directory/src/cloud/upstreamRules";
+import { UPSTREAM_MAX_OPEN_PULLS, UPSTREAM_RULES_PATH, UPSTREAM_STRANGERS, parseUpstreamRules, upstreamRepoOf, type UpstreamRulesAnswer } from "../../../../account-directory/src/cloud/upstreamRules";
 import { githubAvatarAt } from "../githubAvatar";
 
 export type JoinLabel = { name: string; color: string | null };
@@ -144,16 +144,26 @@ export function withLabels(all: JoinIssues, labels: string[]): JoinIssues {
 }
 
 /** The rules file as it is on the main branch now. `pulls`: while it is missing, look for the pull request that adds it. Null: GitHub did not answer. */
-export async function readJoinFile(repo: string, signal: AbortSignal, pulls: boolean): Promise<JoinFile | null> {
+export async function readJoinFile(repo: string, signal: AbortSignal, pulls: boolean, branch?: string): Promise<JoinFile | null> {
   try {
     const response = await fetch(`${API}/repos/${repo}/contents/${UPSTREAM_RULES_PATH}`, { ...init(signal, true), headers: { accept: "application/vnd.github.raw+json" } });
     if (response.ok) return { there: true, answer: parseUpstreamRules(await response.text()) };
     if (response.status !== 404) return null;
     if (!pulls) return { there: false, pull: null };
     const open = await fetch(`${API}/repos/${repo}/pulls?state=open&sort=created&direction=desc&per_page=${PULLS_READ}`, init(signal, true));
-    // GitHub names the pull request after the new file.
-    const pull = open.ok ? ((await open.json()) as Array<{ number: number; title: string; html_url: string }>).find(({ title }) => /\bupstream\.ya?ml\b/i.test(title)) : undefined;
-    return { there: false, pull: pull ? { number: pull.number, url: pull.html_url } : null };
+    if (!open.ok) return { there: false, pull: null };
+    const candidates = ((await open.json()) as Array<{ number: number; title: string; html_url: string; base?: { ref?: string } }>)
+      .filter((entry) => (!branch || entry.base?.ref === branch) && /\bupstream\.ya?ml\b/i.test(entry.title))
+      .slice(0, 3);
+    for (const candidate of candidates) {
+      const filesRes = await fetch(`${API}/repos/${repo}/pulls/${candidate.number}/files?per_page=20`, init(signal, true));
+      if (!filesRes.ok) continue;
+      const files = (await filesRes.json()) as Array<{ filename?: string }>;
+      if (files.some((file) => file.filename === UPSTREAM_RULES_PATH)) {
+        return { there: false, pull: { number: candidate.number, url: candidate.html_url } };
+      }
+    }
+    return { there: false, pull: null };
   } catch {
     return null;
   }
@@ -178,13 +188,21 @@ const DRAFT_MS = 30 * 86_400_000;
 
 export function readDraft(): JoinDraft | null {
   try {
-    const { at, ...kept } = JSON.parse(window.localStorage.getItem(DRAFT_KEY) ?? "null") as Partial<JoinDraft> & { at: number };
-    if (Date.now() - at > DRAFT_MS || typeof kept.typed !== "string" || !upstreamRepoOf(kept.typed)) return null;
+    const stored = window.localStorage.getItem(DRAFT_KEY);
+    if (!stored) return null;
+    const raw = JSON.parse(stored) as unknown;
+    if (!raw || typeof raw !== "object") return null;
+    const { at, ...kept } = raw as Partial<JoinDraft> & { at?: unknown };
+    if (typeof at !== "number" || !Number.isFinite(at) || Date.now() - at > DRAFT_MS) return null;
+    if (typeof kept.typed !== "string" || !upstreamRepoOf(kept.typed)) return null;
+    const validPulls = typeof kept.openPulls === "number" && Number.isInteger(kept.openPulls) && kept.openPulls >= 1 && kept.openPulls <= UPSTREAM_MAX_OPEN_PULLS
+      ? kept.openPulls
+      : null;
     return {
       typed: kept.typed,
       scope: kept.scope === "labels" || kept.scope === "all" ? kept.scope : null,
       labels: Array.isArray(kept.labels) ? kept.labels.filter((label) => typeof label === "string") : null,
-      openPulls: Number.isInteger(kept.openPulls) ? kept.openPulls! : null,
+      openPulls: validPulls,
       opened: kept.opened === true,
       sent: kept.sent === true,
     };

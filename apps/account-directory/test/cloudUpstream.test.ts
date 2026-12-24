@@ -8,7 +8,7 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildAccountState } from "../src/cloud/accountState";
-import { cloudModelCatalog } from "../src/cloud/models";
+import { cloudModelCatalog, resetCloudModelCatalogCache } from "../src/cloud/models";
 import { lookForRules, handleOwnerUpstream, refuseUpstreamRetry, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
 import { CLOUD_UPSTREAM_INCLUDED_MILLI, type AccountLaneIndexEntry, type CloudUpstreamHome } from "../src/cloud/contract";
 import { handlePublicUpstream, tellOwnerAboutJoins } from "../src/cloud/upstreamPublic";
@@ -364,19 +364,23 @@ it("gives each account 100 monthly free Upstream credits separate from regular c
   expect(mid.upstream?.credits).toMatchObject({ includedMilli: 10_000, usedMilli: 5_000, leftMilli: 5_000 });
   expect(mid.hours.usedMilli).toBe(0);
 
-  // Settling those 2 hours keeps cloud_accounts.used_milli at 0 and records 5,000 in cloud_upstream_credits.
-  const computer1 = (await ownedComputer(env, "user_a", "inst-up-1"))!;
-  expect(computer1.upstream).toBe(true);
+  // Settling those 2 hours using a RAW unhydrated `cloud_computers` row (no `.upstream` flag)
+  // still keeps cloud_accounts.used_milli at 0 and records 5,000 in cloud_upstream_credits via SQL.
+  const rawComputer1 = (await env.DB.prepare("select * from cloud_computers where instance_id = ?").bind("inst-up-1").first<NonNullable<Awaited<ReturnType<typeof ownedComputer>>>>())!;
+  expect(rawComputer1.upstream).toBeUndefined();
   await env.DB.batch([
-    ...settleStatements(env, computer1, NOW + 2 * HOUR, statusGuard(computer1)),
+    ...settleStatements(env, rawComputer1, NOW + 2 * HOUR, statusGuard(rawComputer1)),
     env.DB.prepare("update cloud_computers set awake_since = ? where instance_id = ?").bind(NOW + 2 * HOUR, "inst-up-1"),
   ]);
+  const loadedAfterFirst = await loadAccount(env, "user_a", NOW + 2 * HOUR);
+  expect(loadedAfterFirst.upstream_used_milli).toBe(5_000);
   const afterFirst = await buildAccountState(env, "user_a", NOW + 2 * HOUR);
   expect(afterFirst.upstream?.credits).toMatchObject({ usedMilli: 5_000, leftMilli: 5_000 });
   expect(afterFirst.hours.usedMilli).toBe(0);
 
   // Settling 3 more hours (7,500 milli) exhausts the remaining 5,000 Upstream credits and spills only 2,500 into regular used_milli.
   const computer2 = (await ownedComputer(env, "user_a", "inst-up-1"))!;
+  expect(computer2.upstream).toBe(true);
   await env.DB.batch([
     ...settleStatements(env, computer2, NOW + 5 * HOUR, statusGuard(computer2)),
     env.DB.prepare("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?").bind("inst-up-1"),
@@ -411,11 +415,16 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
   };
   const body = JSON.stringify(snapshot);
   sql.exec(`insert into model_registry_snapshots (id, generated_at, bytes, etag, body) values (1, ${NOW}, ${body.length}, 'abc', ?)`, body);
-  const catalog = await cloudModelCatalog(env, "none", NOW + 100_000_000);
-  const opencode = catalog.providers.find((provider) => provider.provider === "opencode");
-  const ids = opencode?.models.map((model) => model.id) ?? [];
-  expect(ids).toContain("opencode/opencode-go/glm-5.3");
-  expect(ids).toContain("opencode/opencode-go/deepseek-v4.1-flash");
-  expect(ids).toContain("opencode/opencode/claude-sonnet-5");
-  expect(ids).not.toContain("opencode/opencode/deepseek-v4.1-flash-free");
+  resetCloudModelCatalogCache();
+  try {
+    const catalog = await cloudModelCatalog(env, "none", NOW);
+    const opencode = catalog.providers.find((provider) => provider.provider === "opencode");
+    const ids = opencode?.models.map((model) => model.id) ?? [];
+    expect(ids).toContain("opencode/opencode-go/glm-5.3");
+    expect(ids).toContain("opencode/opencode-go/deepseek-v4.1-flash");
+    expect(ids).toContain("opencode/opencode/claude-sonnet-5");
+    expect(ids).not.toContain("opencode/opencode/deepseek-v4.1-flash-free");
+  } finally {
+    resetCloudModelCatalogCache();
+  }
 });

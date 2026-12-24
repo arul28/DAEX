@@ -140,8 +140,8 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
   const text = message ?? standard;
   const upstreamCredits = cloud.account?.upstream?.credits ?? null;
   const notice = taken ? null : adeCloudAccountBlock(cloud.account, { newLane: true, personMessage: true, sizeId: cloud.tierId, os: cloud.os, upstream: true });
-  const totalHoursLeftMilli = cloud.hoursLeftMilli != null || upstreamCredits != null
-    ? (cloud.hoursLeftMilli ?? 0) + (upstreamCredits?.leftMilli ?? 0)
+  const totalHoursLeftMilli = cloud.hoursLeftMilli != null
+    ? cloud.hoursLeftMilli + (upstreamCredits?.leftMilli ?? 0)
     : null;
   // What stops the launch, in the person's words. The account's own reasons show in the tray.
   const blocked = taken ? `${upstreamTakenText(taken)}.` : cloud.doBlock ?? null;

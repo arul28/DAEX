@@ -34,7 +34,7 @@ import {
 import { badRequest, fail, json, jsonWithEtag, readJson, tooManyRequests, UUID_PATTERN } from "./http";
 import { handleOwnerTesterList } from "./phoneBeta";
 import { ownerLogStatement, readCloudSettings, type CloudSettings } from "./settings";
-import { UPSTREAM_TESTERS, logCloud, takeRequest, type CloudEnv } from "./store";
+import { UPSTREAM_TESTERS, logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
 import {
   commentsRead, issueRead, issuesRead, latestPullsRead, openPullsRead, pullRead, readAllPages, readGithub, readGithubFresh, readsInTurn, repoRead, rulesRead,
   type UpstreamAnswer, type UpstreamIssueFacts, type UpstreamPage, type UpstreamPullFacts, type UpstreamRepoFacts,
@@ -679,10 +679,15 @@ export async function lookForRules(env: CloudEnv, now: number): Promise<void> {
   // A new one is looked at every time, an older one less often.
   const { results } = await env.DB.prepare("select repo from cloud_upstream_joins where found_at is null and coalesce(looked_at, 0) <= ? - (? - asked_at) / 10 order by looked_at limit ?")
     .bind(now, now, FILE_LOOKS).all<{ repo: string }>();
-  await Promise.all((results ?? []).map(async ({ repo }) => {
+  const settled = await Promise.allSettled((results ?? []).map(async ({ repo }) => {
     const found = await readJoining(env, repo, now);
     const there = !(found instanceof Response) && found.rules !== null;
     await env.DB.prepare("update cloud_upstream_joins set looked_at = ?, found_at = ? where repo = ? and found_at is null").bind(now, there ? now : null, repo).run();
     if (there) logCloud("cloud.upstream.project_asked", { repo });
   }));
+  for (const outcome of settled) {
+    if (outcome.status === "rejected") {
+      reportCloudFailure("cloud.upstream.look_for_rules_failed", { message: outcome.reason instanceof Error ? outcome.reason.message : "unknown" });
+    }
+  }
 }

@@ -21,6 +21,7 @@
 
 import { stills as MANIFEST_STILLS, states as MANIFEST_STATES, tiers as MANIFEST_TIERS } from "../../../assets/bots/manifest.json";
 import type { BotAnimal, BotAvatarState } from "../../../../shared/types/bots";
+import type * as BotSheetUrls from "./botSheetUrls";
 
 /**
  * The faces with art: a scout's animals, and the otter that speaks for the
@@ -120,9 +121,9 @@ export function botSheetTierFor(size: number, devicePixelRatio: number, animal: 
   return pixels > MANIFEST_TIERS["160"].frameSize && LARGE_ART.has(animal) ? 320 : 160;
 }
 
-let sheetUrlsModule: Promise<typeof import("./botSheetUrls")> | null = null;
+let sheetUrlsModule: Promise<typeof BotSheetUrls> | null = null;
 
-function sheetUrls(): Promise<typeof import("./botSheetUrls")> {
+function sheetUrls(): Promise<typeof BotSheetUrls> {
   sheetUrlsModule ??= import("./botSheetUrls").catch((error: unknown) => {
     // A failed chunk load (an update swapped the files) is retried next time.
     sheetUrlsModule = null;
@@ -151,11 +152,15 @@ export async function loadBotSheet(animal: BotAvatarAnimal, clip: BotClip, tier:
   };
 }
 
+const warmedSheets = new Set<string>();
+
 /** Fetches and decodes a clip before somebody asks for it, so it starts at once. */
 export async function warmBotSheet(animal: BotAvatarAnimal, clip: BotClip, size: number): Promise<void> {
+  if (typeof window === "undefined" || botMotionReduced()) return;
   try {
     const sheet = await loadBotSheet(animal, clip, botSheetTierFor(size, window.devicePixelRatio, animal));
-    if (!sheet) return;
+    if (!sheet || warmedSheets.has(sheet.url)) return;
+    warmedSheets.add(sheet.url);
     const image = new Image();
     image.src = sheet.url;
     await image.decode();

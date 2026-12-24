@@ -76,9 +76,7 @@ function versionOf(providers: CloudCatalogProvider[]): string {
  */
 function openCodePaidDescriptors(openCodeGoIds: readonly string[], zenModelIds: readonly string[]): ModelDescriptor[] {
   const ids = [
-    ...openCodeGoIds
-      .filter((id) => !modelOnlyRunsInOpenCode("opencode-go", id))
-      .map((id) => encodeOpenCodeRegistryId("opencode-go", id)),
+    ...openCodeGoIds.map((id) => encodeOpenCodeRegistryId("opencode-go", id)),
     ...zenModelIds
       .filter((id) => !modelOnlyRunsInOpenCode("opencode", id))
       .map((id) => encodeOpenCodeRegistryId("opencode", id)),
@@ -154,6 +152,11 @@ const CATALOG_TTL_MS = 10 * 60_000;
 /** After a snapshot that can't be read, the next try. */
 const CATALOG_RETRY_MS = 60_000;
 let built: { catalogs: Record<FreeRows, CloudModelCatalog>; until: number } | null = null;
+
+/** Clears the in-isolate catalog cache (for tests). */
+export function resetCloudModelCatalogCache(): void {
+  built = null;
+}
 
 /** OpenCode Go and OpenCode Zen model ids in the newest models.dev snapshot, or null when it can't be read. */
 async function openCodeSnapshotIds(env: CloudDb): Promise<{ go: string[]; zen: string[] } | null> {

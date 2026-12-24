@@ -148,3 +148,5 @@
   .uj :is(.uj-otter > p, .uj-slots > i, .uj-wait > i::after, .uj-again > svg) { animation: none; }
   .uj :is(.uj-fold, .uj-btn, .uj-mark) { transition: none; }
 }
+html[data-motion="reduced"] .uj :is(.uj-otter > p, .uj-slots > i, .uj-wait > i::after, .uj-again > svg) { animation: none; }
+html[data-motion="reduced"] .uj :is(.uj-fold, .uj-btn, .uj-mark) { transition: none; }

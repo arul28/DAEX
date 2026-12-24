@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "about": "DAEX Scouts avatar art (bot in code). Trimmed from the art hand-off manifest; botSprites.ts reads it. The same files ship in the iPhone app (Assets.xcassets/Bots).",
+  "about": "DAEX Scouts avatar art (bot in code). Trimmed from the art hand-off manifest; botSprites.ts reads it. Scout sheets ship in the iPhone app (Assets.xcassets/Bots); the 320 px otter sheets and 384 px otter still are desktop/web-only for Upstream.",
   "stills": {
     "still192": {
       "folder": "stills-192",

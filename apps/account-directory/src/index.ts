@@ -338,8 +338,11 @@ export default Sentry.withSentry(sentryOptions, {
         ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
         // Projects that ask to join DAEX Upstream: looks for their rules files, then one email to the owner, at most once a day.
         ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", async () => {
-          await lookForRules(env, event.scheduledTime);
-          await tellOwnerAboutJoins(env, event.scheduledTime);
+          try {
+            await lookForRules(env, event.scheduledTime);
+          } finally {
+            await tellOwnerAboutJoins(env, event.scheduledTime);
+          }
         })] : []),
         settle("lane_shares", () => cleanupLaneShares(env)),
         // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
