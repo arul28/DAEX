@@ -40,7 +40,7 @@ struct CloudAlwaysAllowedRows: View {
       } else {
         CloudReadingRow(title: "Reading your list…")
       }
-      if let error = store.actionError {
+      if let error = store.alwaysAllowActionError {
         note("That didn't save. \(error)", color: ADEColor.danger)
       }
     }

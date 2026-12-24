@@ -896,10 +896,19 @@ describe("createAgentChatService", () => {
       expect(picks.onPersonMessage).not.toHaveBeenCalled();
 
       const answer = { sessionId: session.id, itemId: card.event.itemId };
+      // Restored device cards remain user-only consent cards after restart.
+      expect(restarted.isUserOnlyPendingInput({ sessionId: session.id, itemId: card.event.itemId })).toBe(true);
+      await expect(
+        restarted.approveToolUseAsAgent({ ...answer, decision: "accept" }),
+      ).rejects.toThrow(/only the user/i);
+      await expect(
+        restarted.approveToolUse({ ...answer, decision: "accept" }),
+      ).rejects.toThrow(/only the user/i);
+      expect(restarted.openDeviceCards(session.id)).toHaveLength(1);
       // The way a typed "no" answers it.
       await restarted.respondToDaexCard({ ...answer, decision: "decline" });
       await restarted.respondToInput({ ...answer, decision: "accept", answers: { apple_plan_option: ["machine:57d1000000000000"] } });
-      expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), null]]);
+      expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), "no"]]);
       expect(restarted.openDeviceCards(session.id)).toEqual([]);
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();

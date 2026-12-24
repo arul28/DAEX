@@ -517,7 +517,7 @@ type AutomationsDomainService = {
   saveRule(args: AutomationSaveDraftRequest): Promise<AutomationSaveDraftResult>;
   deleteRule(args: { id: string }): AutomationRuleSummary[];
   toggleRule(args: { id: string; enabled: boolean }): AutomationRuleSummary[];
-  setRunOn(args: { id: string; deviceId?: string | null; name?: string | null; cloud?: boolean }): Promise<AutomationRuleSummary[]>;
+  setRunOn(args: { id: string; deviceId?: string | null; name?: string | null; cloud?: boolean; savedBy?: "person" | "agent" }): Promise<AutomationRuleSummary[]>;
   triggerManually(args: AutomationManualTriggerRequest): Promise<AutomationRun>;
   planTest(args: AutomationTestRequest): Promise<AutomationTestPlan>;
   runTest(args: AutomationTestRequest): Promise<AutomationRun>;
@@ -544,7 +544,7 @@ type AutomationsDomainService = {
   webhookGetDelivery(args: { id: string }): AutomationWebhookDelivery | null;
   webhookReplayDelivery(args: { id: string; requestedBy?: AutomationRunRequester | null }): Promise<AutomationWebhookDeliverySummary | null>;
   webhookSendTest(args: AutomationWebhookTestRequest & { config?: AutomationWebhookTriggerConfig | null }): Promise<AutomationWebhookTestResult>;
-  webhookCreateAutomation(args: WebhookAutomationCreateArgs & { callerChatSessionId?: string | null }): Promise<{
+  webhookCreateAutomation(args: WebhookAutomationCreateArgs & { callerChatSessionId?: string | null; savedBy?: "person" | "agent" }): Promise<{
     rule: AutomationRuleSummary | null;
     hookId: string;
     setup: WebhookSetupGuide;
@@ -576,13 +576,23 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       return projectConfigService.get().effective.automations.find((r) => r.id === trimmed) ?? null;
     },
     saveRule: async (args) => {
-      if (args?.draft?.home === "ade-cloud") await requireAdeCloudHome(runtime);
+      if (args?.draft?.home === "ade-cloud") {
+        if (args.savedBy === "agent") {
+          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
+        }
+        await requireAdeCloudHome(runtime);
+      }
       return plannerService.saveDraft(args);
     },
     deleteRule: ({ id }) => automationService.deleteRule({ id }),
     toggleRule: ({ id, enabled }) => automationService.toggle({ id, enabled }),
     setRunOn: async (args) => {
-      if (args?.cloud) await requireAdeCloudHome(runtime);
+      if (args?.cloud) {
+        if (args.savedBy === "agent") {
+          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
+        }
+        await requireAdeCloudHome(runtime);
+      }
       return automationService.setRunOn(args);
     },
     triggerManually: (args) => automationService.triggerManually(args),
@@ -657,7 +667,7 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       });
       let saved: AutomationSaveDraftResult;
       try {
-        saved = plannerService.saveDraft({ draft, confirmations: args.confirmations ?? [] });
+        saved = plannerService.saveDraft({ draft, confirmations: args.confirmations ?? [], ...(args.savedBy ? { savedBy: args.savedBy } : {}) });
       } catch (error) {
         // Nothing saved: the URL must not linger as an orphan.
         await webhooks.retireEndpoint(endpoint.hookId).catch(() => false);
@@ -6106,7 +6116,10 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
     isAutomationRun: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
-      return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.automationRunId);
+      const runId = (await holder.chat.getSessionSummary(chatSessionId))?.automationRunId;
+      if (!runId) return false;
+      const automations = (runtime as Partial<AdeRuntime>).automationService;
+      return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
@@ -6253,7 +6266,12 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
   };
 }
 
-function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: OpaqueService; approvePhoneStart: CloudPhoneStartApprover } {
+function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
+  service: OpaqueService;
+  approvePhoneStart: CloudPhoneStartApprover;
+  status: () => Promise<CloudAccountStatus>;
+  runnerStatus: (args?: unknown) => Promise<{ runners: Array<{ os: "linux" | "mac"; state: string }> }>;
+} {
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const credentials = cloudAccessDeps(runtime);
   // ADE's account server for this account, or null when signed out.
@@ -6364,6 +6382,8 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
       access: async () => ({ enabled: await cloudAccessEnabled(credentials) }),
     },
     approvePhoneStart,
+    status: verbs.status,
+    runnerStatus: verbs.runner_status,
   };
 }
 
@@ -6958,16 +6978,18 @@ async function listAccountComputers(runtime: AdeRuntime): Promise<Array<AccountC
       sameLan: m.reachableEndpoints.some((ep) => ep.kind === "lan"),
       modelName: m.deviceType ?? m.customName ?? m.name,
     }));
-  } catch {
+  } catch (error) {
+    runtime.logger.warn("device_pick.account_computers_failed", { error: getErrorMessage(error) });
     return [];
   }
 }
 
 /** This computer's account key, or null when it can't be read. */
-function localMachineKeyOrNull(): string | null {
+function localMachineKeyOrNull(logger: AdeRuntime["logger"]): string | null {
   try {
     return getOrCreateLocalAccountMachineIdentity().machineKey;
-  } catch {
+  } catch (error) {
+    logger.warn("device_pick.local_machine_key_failed", { error: getErrorMessage(error) });
     return null;
   }
 }
@@ -6980,42 +7002,47 @@ function localMachineKeyOrNull(): string | null {
 export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
   const known = deviceWorkByRuntime.get(runtime);
   if (known) return known;
-  const cloud = buildCloudDomainBundle(runtime).service as Record<string, unknown>;
-  const cloudCall = async <T>(action: "status" | "runner_status", args?: unknown): Promise<T | null> => {
-    const run = cloud[action];
-    if (typeof run !== "function") return null;
-    try {
-      return (await (run as (args?: unknown) => Promise<T>)(args)) ?? null;
-    } catch {
-      return null;
-    }
-  };
+  const cloud = buildCloudDomainBundle(runtime);
   const ownCloud = async (chatSessionId: string) => {
-    const mine = await cloudCall<{ runners: Array<{ os: "linux" | "mac"; state: string }> }>("runner_status", { chatSessionId, approval: { by: "person" } });
+    let mine: { runners: Array<{ os: "linux" | "mac"; state: string }> } | null = null;
+    try {
+      mine = await cloud.runnerStatus({ chatSessionId, approval: { by: "person" } });
+    } catch (error) {
+      runtime.logger.warn("device_pick.cloud_runner_status_failed", { chatSessionId, error: getErrorMessage(error) });
+    }
     const stateOf = (os: "linux" | "mac") => {
       const own = mine?.runners.filter((runner) => runner.os === os) ?? [];
       return own.some((runner) => runner.state === "running") ? "running" as const : own.length ? "asleep" as const : null;
     };
     return { linux: stateOf("linux"), mac: stateOf("mac") };
   };
+  const chatService = runtime.agentChatService ?? null;
   const cloudApprovals = buildCloudChatApprovals(runtime);
   // Route cards through the cross-project owning-chat locator when available.
   const requestChatInput: CardRequestChatInput | null = cloudApprovals
     ? async (input) => ({ ...await cloudApprovals.requestChatInput(input), responseText: null })
-    : runtime.agentChatService ? (input) => runtime.agentChatService!.requestChatInput(input) : null;
+    : chatService ? (input) => chatService.requestChatInput(input) : null;
   const projectId = runtime.projectId ?? (runtime.projectRoot ? deriveProjectId(runtime.projectRoot) : "default");
   // A cloud computer's own chat has nothing to borrow: its tools run where it is.
   const onCloudComputer = Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
   const picks = createDevicePicks({
     projectId,
     db: runtime.db ?? null,
-    chats: runtime.agentChatService ?? null,
+    chats: chatService,
     session: (sessionId) => runtime.sessionService?.get(sessionId) ?? null,
     requestChatInput,
     accountSettings: runtime.accountSettingsStore ?? null,
-    selfKey: localMachineKeyOrNull,
+    selfKey: () => localMachineKeyOrNull(runtime.logger),
     computers: () => listAccountComputers(runtime),
-    cloudStatus: async () => (onCloudComputer ? null : await cloudCall<CloudAccountStatus>("status")),
+    cloudStatus: async () => {
+      if (onCloudComputer) return null;
+      try {
+        return await cloud.status();
+      } catch (error) {
+        runtime.logger.warn("device_pick.cloud_status_failed", { error: getErrorMessage(error) });
+        return null;
+      }
+    },
     ownCloud,
     androidHere: async () => {
       const status = await runtime.androidEmulatorService?.getStatus();
@@ -7024,6 +7051,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
       return status.sdk.found && has("platform-tools") && has("emulator") ? "ready" : "not_set_up";
     },
     iphonePlaces: (input) => work.plan.places(input),
+    isTrustedAutomationRun: (runId) => runtime.automationService?.isTrustedAutomationRun(runId) ?? onCloudComputer,
     analytics: runtime.productAnalyticsService ?? null,
     warn: (event, data) => runtime.logger.warn(event, data),
   });
@@ -7032,14 +7060,14 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     projectRoot: runtime.projectRoot ?? null,
     db: runtime.db ?? null,
     iosSimulatorService: runtime.iosSimulatorService ?? null,
-    agentChatService: runtime.agentChatService || cloudApprovals
+    agentChatService: chatService || cloudApprovals
       ? {
           requestChatInput,
           // A pick made after the agent moved on is told to it, in DAEX's words.
           tellAgent: cloudApprovals?.tellAgent
-            ?? (runtime.agentChatService
+            ?? (chatService
               ? async (chatSessionId: string, text: string) => {
-                  await runtime.agentChatService!.messageSession({
+                  await chatService.messageSession({
                     sessionId: chatSessionId,
                     kind: "wake",
                     text,
@@ -7076,7 +7104,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
         return null;
       }
     },
-    getCloudAccountStatus: () => cloudCall<CloudAccountStatus>("status"),
+    getCloudAccountStatus: () => cloud.status().catch(() => null),
     where: picks,
     ownCloudMacState: async (chatSessionId) => (await ownCloud(chatSessionId)).mac,
     hasHumanCloudPhoneHold: ({ chatSessionId, laneId }) => Boolean(

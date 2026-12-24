@@ -766,6 +766,9 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           turnId: turnId
         )
       case "pending_input_resolved":
+        let rawResolution = stringValue(eventDict["resolution"])
+        let answers = eventDict["answers"] as? [String: Any]
+        let resolution = (answers?["__closed"] as? String) == "replaced" ? "replaced" : rawResolution
         event = .pendingInputResolved(
           itemId: itemId ?? workFallbackItemID(
             sessionId: sessionId,
@@ -775,10 +778,10 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             seed: [
               "pending_input_resolved",
               turnId ?? "",
-              stringValue(eventDict["resolution"]),
+              rawResolution,
             ].joined(separator: "|")
           ),
-          resolution: stringValue(eventDict["resolution"]),
+          resolution: resolution,
           turnId: turnId
         )
       case "structured_question":

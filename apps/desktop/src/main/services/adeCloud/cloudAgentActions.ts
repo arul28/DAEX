@@ -585,8 +585,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         laneId: null,
         target: work.place,
         why: work.why ?? null,
-        // Its own card asks about the price: here only a pick of another place stops it.
-        ...(work.asksItself ? { approved: true } : { paid: !card.running }),
+        // Its own card asks about the price (only when starting/waking); here a pick of another place stops it.
+        ...(work.asksItself && !card.running ? { approved: true } : { paid: !card.running }),
         alwaysAllowed: async () => matchedAlwaysAllow != null && cloudUnattendedHoursBlock(await readAccount()) === null,
       }));
       if (card.running || !work.asksItself) return { maker, choice: "confirm" };

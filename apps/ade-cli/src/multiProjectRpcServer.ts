@@ -232,6 +232,7 @@ import {
 } from "../../desktop/src/shared/runtimeClientNames";
 import type { AgentMachineBridge, MachineCallRequest } from "./services/account/agentMachineBridge";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
+import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
 import { mayDeleteRemoteWorkCopy, parentSessionLookup, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
@@ -2147,8 +2148,7 @@ function forwardedToolAction(method: string, params: Record<string, unknown>): {
 function forwardedDeviceWork(method: string, params: Record<string, unknown>): { domain: string; action: string } | null {
   if (method !== "ade/actions/call" || params.name !== "run_ade_action" || !isRecord(params.arguments)) return null;
   const { domain, action } = params.arguments;
-  return typeof domain === "string" && typeof action === "string"
-    && ["ios_simulator", "android_emulator", "mac_desktop", "app_control"].includes(domain)
+  return typeof domain === "string" && typeof action === "string" && isDevicePickDomain(domain)
     ? { domain, action }
     : null;
 }
@@ -5614,9 +5614,15 @@ export function createMultiProjectRpcRequestHandler(
       }
       // Device work waits for the person's pick, kept with the chat: its project is opened to read it.
       const work = callerChat ? forwardedDeviceWork(forwardMethod, forwardParams) : null;
-      const located = callerChat
-        ? await options.crossScopeChats?.locateChat(callerChat, { boot: work !== null }).catch(() => null) ?? null
+      let located = callerChat
+        ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
+      if (work && callerChat && !located && options.crossScopeChats) {
+        const hint = await options.crossScopeChats.findChat?.(callerChat).catch(() => null) ?? null;
+        if (hint) {
+          located = await options.crossScopeChats.locateChat(callerChat, { boot: true, hint }).catch(() => null) ?? null;
+        }
+      }
       // Take over / hand back: a tool the person holds is refused to the
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
@@ -5627,14 +5633,18 @@ export function createMultiProjectRpcRequestHandler(
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
         }
       }
+      const loadDeviceWorkFor = async () => (await import("../../desktop/src/main/services/adeActions/registry")).deviceWorkFor;
       // Where iPhone, Android and Mac app work runs is the person's pick: an
       // agent's work on another computer waits for it (`services/devicePicks`).
-      const authorizeDeviceWork: MachineCallRequest["authorize"] | undefined = work && callerChat && located
+      // Fail closed when the chat's project/picks cannot be loaded.
+      const authorizeDeviceWork: MachineCallRequest["authorize"] | undefined = work && callerChat
         ? async (target) => {
-          const { devicePickKindOfAction, devicePickReasonOfAction } = await import("../../desktop/src/main/services/devicePicks/devicePickActions");
           const kind = devicePickKindOfAction(work.domain, work.action, target.onMac);
           if (!kind) return;
-          const { deviceWorkFor } = await import("../../desktop/src/main/services/adeActions/registry");
+          if (!located) {
+            throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
+          }
+          const deviceWorkFor = await loadDeviceWorkFor();
           await deviceWorkFor(located.runtime).picks.authorize({
             kind,
             chatSessionId: callerChat,
@@ -5824,10 +5834,9 @@ export function createMultiProjectRpcRequestHandler(
         // The computer the person picked is gone or off: they are asked for another one.
         const lost = isRecord(caught) && (caught.code === "machine_not_found" || caught.code === "machine_offline");
         if (work && callerChat && located && lost) {
-          const { devicePickKindOfAction, devicePickReasonOfAction } = await import("../../desktop/src/main/services/devicePicks/devicePickActions");
           const kind = devicePickKindOfAction(work.domain, work.action, true);
           if (kind) {
-            const { deviceWorkFor } = await import("../../desktop/src/main/services/adeActions/registry");
+            const deviceWorkFor = await loadDeviceWorkFor();
             error = await deviceWorkFor(located.runtime).picks.askInstead({
               kind, chatSessionId: callerChat, laneId: null, target: machinePlace(machine), named: machine, why: devicePickReasonOfAction(work.action),
             }).catch((failed: unknown) => failed) ?? caught;

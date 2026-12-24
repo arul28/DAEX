@@ -72,7 +72,7 @@ export function CloudAlwaysAllowCard() {
     const answer = await runAccountCall({ call: "limits" });
     if (!answer) return null;
     if (!answer.ok) throw accountFailure(answer);
-    if (!answer.result) return null;
+    if (!answer.result) throw new ListRouteMissing("limits route missing");
     revisionRef.current = answer.result.revision;
     return normalizeCloudAlwaysAllowRules(answer.result.limits.alwaysAllow);
   }, []);
@@ -119,7 +119,7 @@ export function CloudAlwaysAllowCard() {
       }
       throw accountFailure(answer);
     }
-    if (!answer.result) return null;
+    if (!answer.result) throw new ListRouteMissing("limits route missing");
     revisionRef.current = answer.result.revision;
     return normalizeCloudAlwaysAllowRules(answer.result.limits.alwaysAllow);
   }, [readAccount]);
@@ -141,7 +141,21 @@ export function CloudAlwaysAllowCard() {
     setBusy(true);
     setError(null);
     try {
-      const saved = await (viaAccount ? writeAccount(next) : writeComputer(next));
+      let saved: CloudAgentAlwaysAllowRule[] | null;
+      if (viaAccount) {
+        try {
+          saved = await writeAccount(next);
+        } catch (writeError) {
+          if (writeError instanceof ListRouteMissing && bridge?.setAgentLimits) {
+            setViaAccount(false);
+            saved = await writeComputer(next);
+          } else {
+            throw writeError;
+          }
+        }
+      } else {
+        saved = await writeComputer(next);
+      }
       if (saved) setRules(saved);
     } catch (saveError) {
       setError(noticeOf(saveError, "Couldn't save that."));
@@ -222,9 +236,8 @@ export function CloudAlwaysAllowCard() {
             model={{
               id: "cloud-always-allow-error",
               tone: error.text === LIST_CHANGED_SENTENCE ? "info" : error.refused ? "warning" : "error",
-              title: CARD_TITLE,
-              detail: error.text,
-              actions: [{ label: "Dismiss", onClick: () => setError(null) }],
+              title: error.text,
+              dismiss: { onDismiss: () => setError(null) },
               ...(error.refused ? { report: false as const } : {}),
             }}
           />

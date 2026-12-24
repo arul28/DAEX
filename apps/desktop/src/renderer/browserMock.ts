@@ -1,3 +1,6 @@
+import type { AdeCardDevicePick } from "../shared/adeCard";
+import type { DevicePickKind, DevicePickPlace, DevicePickScope } from "../shared/devicePicks";
+import type { AgentChatEventEnvelope } from "../shared/types";
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
 import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
@@ -5255,7 +5258,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
 };
 
 /** The places a "Where should … work run?" card and its Change panel offer in the preview. */
-const BROWSER_MOCK_DEVICE_PLACES: Record<"ios" | "android" | "mac", any[]> = {
+const BROWSER_MOCK_DEVICE_PLACES: Record<DevicePickKind, Array<DevicePickPlace & { needs?: string[]; eta?: string }>> = {
   ios: [
     { id: "machine:mock-macbook", label: "MacBook", subtitle: "Runs an iPhone simulator.", needs: ["Streams here so you can tap around.", "Just keep your MacBook on."], eta: "2–4 min", costKind: "free", costBadge: "Free", recommended: true, requiresSpendConsent: false, machineKey: "mock-macbook" },
     { id: "machine:mock-mac-studio", label: "Mac Studio", subtitle: "Runs an iPhone simulator.", needs: ["Streams here so you can tap around.", "Just keep your Mac Studio on."], eta: "2–4 min", costKind: "free", costBadge: "Free", recommended: false, requiresSpendConsent: false, machineKey: "mock-mac-studio" },
@@ -5273,16 +5276,16 @@ const BROWSER_MOCK_DEVICE_PLACES: Record<"ios" | "android" | "mac", any[]> = {
   ],
 };
 const BROWSER_MOCK_DEVICE_QUESTION = { ios: "Where should iPhone work run?", android: "Where should Android work run?", mac: "Where should Mac app work run?" };
-let browserMockDevicePick = { place: "machine:mock-macbook", label: "MacBook", scope: "lane" };
+let browserMockDevicePick: { place: string; label: string; scope: DevicePickScope } = { place: "machine:mock-macbook", label: "MacBook", scope: "lane" };
 
 /**
  * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=where|where-helper|where-android|where-mac|where-closed|where-line`:
  * the one card that asks where device work runs, what closing it leaves, and the small line with Change.
  */
-function browserMockDevicePickEvents(sessionId: string, at: string, variant: string): any[] | null {
+function browserMockDevicePickEvents(sessionId: string, at: string, variant: string): AgentChatEventEnvelope[] | null {
   if (!variant.startsWith("where")) return null;
-  const kind = variant === "where-android" ? "android" : variant === "where-mac" ? "mac" : "ios";
-  const line = (n: number, pick: any, title: string) => ({
+  const kind: DevicePickKind = variant === "where-android" ? "android" : variant === "where-mac" ? "mac" : "ios";
+  const line = (n: number, pick: AdeCardDevicePick, title: string): AgentChatEventEnvelope => ({
     sessionId, timestamp: at, sequence: 990_020 + n,
     event: { type: "ade_card", turnId: "mock-question-turn", cardId: `device_pick:ios:${n}`, variant: "device_pick", state: "terminal", title, fallbackText: title, devicePick: pick },
   });
@@ -5294,26 +5297,26 @@ function browserMockDevicePickEvents(sessionId: string, at: string, variant: str
   }
   const itemId = "mock-where-card";
   const helper = variant === "where-helper";
-  const scopes = ["chat", "lane", "project", "everywhere"];
+  const scopes = ["chat", "lane", "project", "everywhere"] as const;
   const card = {
     v: 1, planId: "where:mock", intent: "preview", question: BROWSER_MOCK_DEVICE_QUESTION[kind], options: BROWSER_MOCK_DEVICE_PLACES[kind],
     canRemember: true, rememberScopeLabel: "Use this next time", defaultSpendCapMinutes: 30,
     where: {
-      kind, scopes, defaultScope: kind === "mac" ? "chat" : "lane",
+      kind, scopes: [...scopes], defaultScope: kind === "mac" ? "chat" : "lane",
       reason: helper ? "Check the new sign-in screen on an iPhone" : "Open the Habit Tracker app",
       ...(helper ? { helper: true, askerName: "Sign-in tests", notice: `The price of ${BRAND.CLOUD_NAME} iPhone changed.` } : {}),
     },
   };
-  const request = {
+  const request: AgentChatEventEnvelope = {
     sessionId, timestamp: at, sequence: 990_001,
     event: {
-      type: "approval_request", itemId, description: card.question, turnId: "mock-question-turn",
+      type: "approval_request", kind: "tool_call", itemId, description: card.question, turnId: "mock-question-turn",
       detail: {
         request: {
           requestId: itemId, itemId, source: "ade", kind: "structured_question", title: card.question, description: card.question,
           blocking: false, allowsFreeform: false, canProceedWithoutAnswer: false, turnId: "mock-question-turn",
           providerMetadata: { applePlanChoice: card },
-          questions: [{ id: "apple_plan_option", header: "Where", question: card.question, allowsFreeform: false, options: card.options.map((o: any) => ({ label: o.label, value: o.id, description: o.subtitle })) }],
+          questions: [{ id: "apple_plan_option", header: "Where", question: card.question, allowsFreeform: false, options: card.options.map((o) => ({ label: o.label, value: o.id, description: o.subtitle })) }],
         },
       },
     },
@@ -12836,7 +12839,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: kind === "ios" ? browserMockDevicePick : null,
         places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: "lane",
       }),
-      setDevicePick: async ({ sessionId, kind, place, scope }: { sessionId: string; kind: "ios" | "android" | "mac"; place: string; scope: string }) => {
+      setDevicePick: async ({ sessionId, kind, place, scope }: { sessionId: string; kind: "ios" | "android" | "mac"; place: string; scope: DevicePickScope }) => {
         const chosen = BROWSER_MOCK_DEVICE_PLACES[kind].find((entry) => entry.id === place);
         browserMockDevicePick = { place, label: chosen?.label ?? place, scope };
         return { sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: browserMockDevicePick, places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: scope };

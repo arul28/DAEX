@@ -1215,6 +1215,12 @@ export type AutomationRule = {
   /** The sentence that created this rule, kept verbatim for the rule's detail view. */
   originRequest?: string;
   /**
+   * Host-stamped authorship of the last save (`adeRpcServer.ts`). Only a rule
+   * saved by the person (`"person"` or legacy absent) receives unattended cloud
+   * spend and device-pick trust; an agent-saved rule cannot bypass approvals.
+   */
+  savedBy?: "person" | "agent";
+  /**
    * Retire the rule once it has done its job: it is deleted after its first
    * SUCCESSFUL run, or once `runCount` reaches `maxRuns`, whichever comes
    * first. A failed run keeps the rule so the work can still happen.
@@ -1318,6 +1324,7 @@ export type ConfigAutomationRule = {
   actions?: AutomationAction[];
   enabled?: boolean;
   home?: AutomationRuleHome;
+  savedBy?: "person" | "agent";
 };
 
 export type EnvironmentMapping = {

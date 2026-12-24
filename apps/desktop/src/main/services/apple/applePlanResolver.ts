@@ -2761,7 +2761,7 @@ function placeOfOption(option: MobilePlanOption): string {
 }
 
 /** A preview or test plan's options as places the "where" card offers. */
-export function planPlaces(plan: Pick<MobilePlan, "options">): WherePlace[] {
+function planPlaces(plan: Pick<MobilePlan, "options">): WherePlace[] {
   return plan.options.map((option) => ({ place: placeOfOption(option), priceKey: applePlanPriceKey(option.cost), option: cardOption(option) }));
 }
 

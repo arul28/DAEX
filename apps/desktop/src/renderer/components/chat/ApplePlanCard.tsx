@@ -38,6 +38,7 @@ import {
 import { BRAND } from "../../../shared/brand";
 import {
   DEVICE_PICK_SCOPE_LABEL,
+  DEVICE_PICK_SCOPE_PHRASE,
   DEVICE_PLACE_CLOUD_IPHONE,
   DEVICE_PLACE_CLOUD_LINUX,
   DEVICE_PLACE_CLOUD_MAC,
@@ -106,7 +107,7 @@ function TestFlightIcon({ size }: { size: number }) {
 const TILE = 38;
 
 /** One place as a row draws it: a plan card's option, or a place of the Change panel. */
-export type PlaceRow = Pick<ApplePlanCardOption, "id" | "label" | "subtitle" | "costKind" | "costBadge" | "recommended">
+type PlaceRow = Pick<ApplePlanCardOption, "id" | "label" | "subtitle" | "costKind" | "costBadge" | "recommended">
   & Partial<ApplePlanCardOption>;
 
 /** The same icon the person sees for this place everywhere else in DAEX. */
@@ -295,12 +296,12 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
 }
 
 /** A text button with a short list under it: one pick, made in a menu. */
-export function PickMenuButton({ label, value, choices, onPick, disabled, ariaLabel, testid, children }: {
+function PickMenuButton<T extends string = string>({ label, value, choices, onPick, disabled, ariaLabel, testid, children }: {
   /** What the list is of, for a screen reader. */
   label: string;
-  value: string | null;
-  choices: readonly ApplePlanChoice[];
-  onPick: (id: string) => void;
+  value: T | null;
+  choices: readonly { id: T; label: string }[];
+  onPick: (id: T) => void;
   disabled: boolean;
   ariaLabel?: string;
   testid?: string;
@@ -396,14 +397,6 @@ function PlanPickLine({ label, value, placeholder, choices, onPick, disabled, te
   );
 }
 
-/** How far a pick of a place reaches, as the person reads it: "Remember for this lane". */
-export const SCOPE_PHRASE: Readonly<Record<DevicePickScope, string>> = {
-  chat: "for this chat",
-  lane: "for this lane",
-  project: "for this project",
-  everywhere: "everywhere",
-};
-
 /** "Remember for this lane ▾", beside the buttons of a "where should it run" card. */
 export function RememberScope({ scopes, value, onPick, disabled }: {
   scopes: readonly DevicePickScope[];
@@ -416,8 +409,8 @@ export function RememberScope({ scopes, value, onPick, disabled }: {
       <span>Remember</span>
       <PickMenuButton label="Remember this pick" value={value} disabled={disabled} testid="apple-plan-scope"
         choices={scopes.map((scope) => ({ id: scope, label: DEVICE_PICK_SCOPE_LABEL[scope] }))}
-        onPick={(id) => onPick(id as DevicePickScope)} ariaLabel={`Remember ${SCOPE_PHRASE[value]}. Change`}>
-        {SCOPE_PHRASE[value]}
+        onPick={onPick} ariaLabel={`Remember ${DEVICE_PICK_SCOPE_PHRASE[value]}. Change`}>
+        {DEVICE_PICK_SCOPE_PHRASE[value]}
         <CaretDown size={10} weight="bold" aria-hidden />
       </PickMenuButton>
     </span>

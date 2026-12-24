@@ -267,6 +267,9 @@ final class CloudPaneStore: ObservableObject {
   /// Why the always-allow rules could not be read; the card shows it in
   /// place of "Reading…". Nil once they are read.
   @Published private(set) var alwaysAllowError: String?
+  /// Why saving or removing an always-allow rule failed; shown only on the
+  /// Always allowed list, separate from computer-action errors.
+  @Published var alwaysAllowActionError: String?
   /// The account's sign-ins (`providerLogins.status`); nil before the read,
   /// on an older machine, or when it can't be read.
   @Published private(set) var signIns: ProviderLoginsPhoneStatus?
@@ -987,7 +990,7 @@ final class CloudPaneStore: ObservableObject {
   }
 
   private func saveAlwaysAllow(_ rules: [CloudAgentAlwaysAllowRule]) async {
-    actionError = nil
+    alwaysAllowActionError = nil
     if isDirect {
       await saveAlwaysAllowDirect(rules)
       return
@@ -996,14 +999,14 @@ final class CloudPaneStore: ObservableObject {
       alwaysAllow = nil
       _ = try await syncService.cloudWrite("set_limits", args: ["alwaysAllow": rules.map(\.jsonDictionary)], as: CloudPhoneAck.self)
     } catch {
-      actionError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.cloudName) couldn't do that."
+      alwaysAllowActionError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.cloudName) couldn't do that."
     }
     await readAlwaysAllowThroughComputer()
   }
 
   /// The account's own answer about its always-allow rules, and the revision
   /// the next direct write names.
-  private func showAlwaysAllow(_ state: CloudAlwaysAllowed) {
+  private func showAlwaysAllow(_ state: CloudAlwaysAllowState) {
     alwaysAllow = state.alwaysAllow
     alwaysAllowRevision = state.revision
     knowsAlwaysAllowRevision = true
@@ -1019,7 +1022,7 @@ final class CloudPaneStore: ObservableObject {
   /// reads the list again and says so.
   private func saveAlwaysAllowDirect(_ rules: [CloudAgentAlwaysAllowRule]) async {
     guard let client = await syncService.cloudServerClient() else {
-      actionError = "Sign in to \(Brand.name) again, then try again."
+      alwaysAllowActionError = "Sign in to \(Brand.name) again, then try again."
       return
     }
     alwaysAllowWrites += 1
@@ -1029,10 +1032,10 @@ final class CloudPaneStore: ObservableObject {
       showAlwaysAllow(try await client.setAlwaysAllowed(rules, ifRevision: alwaysAllowRevision))
       ADEHaptics.success()
     } catch CloudServerClient.Failure.refused(let code, _, _) where code == "limits_changed" {
-      actionError = "This list changed on another device. Check it, then try again."
+      alwaysAllowActionError = "This list changed on another device. Check it, then try again."
       if let state = try? await client.alwaysAllowed() { showAlwaysAllow(state) }
     } catch {
-      actionError = cloudServerFailureMessage(error)
+      alwaysAllowActionError = cloudServerFailureMessage(error)
       ADEHaptics.error()
     }
   }

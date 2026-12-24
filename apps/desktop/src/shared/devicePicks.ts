@@ -40,7 +40,7 @@ export const DEVICE_PICK_QUESTION: Readonly<Record<DevicePickKind, string>> = {
 };
 
 /** Nearest first: a chat's pick wins over its lane's, and so on. */
-export const DEVICE_PICK_SCOPES = ["chat", "lane", "project", "everywhere"] as const;
+const DEVICE_PICK_SCOPES = ["chat", "lane", "project", "everywhere"] as const;
 export type DevicePickScope = (typeof DEVICE_PICK_SCOPES)[number];
 
 export function isDevicePickScope(value: unknown): value is DevicePickScope {
@@ -52,6 +52,14 @@ export const DEVICE_PICK_SCOPE_LABEL: Readonly<Record<DevicePickScope, string>> 
   lane: "This lane",
   project: "This project",
   everywhere: "Everywhere",
+};
+
+/** How far a pick reaches as a sentence fragment: "for this lane", "everywhere". */
+export const DEVICE_PICK_SCOPE_PHRASE: Readonly<Record<DevicePickScope, string>> = {
+  chat: "for this chat",
+  lane: "for this lane",
+  project: "for this project",
+  everywhere: "everywhere",
 };
 
 /** How the small line says whose pick it is. */
@@ -154,8 +162,9 @@ export function normalizeChatDevicePicks(value: unknown): ChatDevicePicks | unde
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: ChatDevicePicks = {};
   for (const [kind, entry] of Object.entries(value as Record<string, unknown>)) {
-    const pick = isDevicePickKind(kind) ? readDevicePick(entry) : null;
-    if (pick) out[kind as DevicePickKind] = pick;
+    if (!isDevicePickKind(kind)) continue;
+    const pick = readDevicePick(entry);
+    if (pick) out[kind] = pick;
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -295,7 +304,7 @@ export type DevicePickAskResult = {
 /* ───────────────────────── Typed answers ───────────────────────── */
 
 export type TypedPickOption = { id: string; label: string; recommended?: boolean; unavailable?: string; machineKey?: string; paid?: boolean };
-export type TypedPickAnswer = { optionId: string; scope: DevicePickScope | null };
+type TypedPickAnswer = { optionId: string; scope: DevicePickScope | null };
 
 const plain = (text: string): string => text.trim().toLowerCase().replace(/[’']/g, "");
 const words = (text: string): string[] => plain(text).split(/[^a-z0-9]+/).filter(Boolean);
@@ -348,6 +357,8 @@ const YES = /^(?:yes|yea|yeah|yep|yup|ya|sure|ok|okay|k|go|go ahead|go for it|do
 /** "ok" and "sure" answer anything; a price needs a yes that can't be small talk. */
 const YES_TO_A_PRICE = /^(?:yes|yea|yeah|yep|yup|ya|go|do it|approved?|i approved? it|please do|lets go)\b/;
 const NEGATIVE = /\b(?:no|not|dont|do not|never|stop|cancel|instead of|without|nope|nah|wait|cant|cannot|isnt|wont|skip|ignore|later|hold|leave|maybe|unless|except|avoid|off)\b/;
+/** Conditional or withheld-approval phrasing never counts as an unconditional pick or paid spend confirmation. */
+const CONDITIONAL_OR_HOLD = /\b(?:if|provided|assuming|depending|pending|ask me|check with me|confirm|before you|for my approval|my approval|without my)\b/;
 
 const HERE_WORDS = [["here"], ["locally"]];
 /** The words that also name a place, by what kind of place it is. */
@@ -421,7 +432,7 @@ function ordersPlace(clause: readonly string[], option: TypedPickOption): boolea
 export function readTypedDevicePick(message: string, options: readonly TypedPickOption[]): TypedPickAnswer | null {
   const usable = options.filter((option) => !option.unavailable && option.id !== "check-again");
   const text = plain(message);
-  if (!text || !usable.length || text.length > 2_000 || text.includes("?")) return null;
+  if (!text || !usable.length || text.length > 2_000 || text.includes("?") || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const scope = typedScope(text);
   // "use my @mac:<key>": the mention names the computer exactly.
   if (/@mac(?:hine)?:/.test(text)) {
@@ -433,7 +444,7 @@ export function readTypedDevicePick(message: string, options: readonly TypedPick
   if (ordered.length) return ordered.length === 1 ? { optionId: ordered[0]!.id, scope } : null;
 
   const typed = words(text);
-  if (NEGATIVE.test(text) || typed.length > 16) return null;
+  if (typed.length > 16) return null;
   const has = (word: string) => typed.some((entry) => sameWord(entry, word));
   // "here you go", "here is the log": not a place.
   const here = !/\bhere (?:you|u|is|are|we|it|the|a|go|goes|i)\b/.test(text);
@@ -471,7 +482,7 @@ export function isTypedNo(message: string): boolean {
  */
 export function readTypedMachineOrder(message: string): string | null {
   const text = plain(message);
-  if (!text.includes("@mac") || text.includes("?") || NEGATIVE.test(text)) return null;
+  if (!text.includes("@mac") || text.includes("?") || NEGATIVE.test(text) || CONDITIONAL_OR_HOLD.test(text)) return null;
   const keys = new Set([...text.matchAll(/@mac(?:hine)?:([0-9a-f]{16,64})/g)].map((match) => match[1]!));
   if (keys.size !== 1) return null;
   return /\b(?:use|switch to|move to|(?:run|build|test|do)(?: \w+){0,4} on)\b(?:\s+\w+){0,3}\s*@mac(?:hine)?:/.test(text) ? [...keys][0]! : null;

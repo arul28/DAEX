@@ -8525,6 +8525,19 @@ async function runTool(args: {
         boundChatSessionId,
       });
     }
+    if (domain === "automations" && (action === "saveRule" || action === "setRunOn")) {
+      // Authorship is stamped from the authenticated caller, never taken from
+      // arguments: an agent-saved rule never inherits unattended cloud/device trust.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+      }
+      const { savedBy: _ignoredSavedBy, ...cleanArgs } = scopedObjectArgs;
+      if (action === "saveRule" && isRecord(cleanArgs.draft)) {
+        const { savedBy: _ignoredDraftSavedBy, ...cleanDraft } = cleanArgs.draft;
+        cleanArgs.draft = cleanDraft;
+      }
+      scopedObjectArgs = { ...cleanArgs, savedBy: mayUseUserOnlyActions(session) ? "person" : "agent" };
+    }
     if (domain === "automations" && action === "webhookCreateAutomation") {
       // The calling chat is derived from the caller's identity, never taken
       // from its arguments. `chatSessionId: "this"` binds the automation to
@@ -8535,7 +8548,7 @@ async function runTool(args: {
       }
       const boundChatSessionId = asOptionalTrimmedString(callerCtx.chatSessionId)
         ?? asOptionalTrimmedString(session.identity.chatSessionId);
-      const { callerChatSessionId: _ignoredCaller, chatSessionId: requestedChat, ...createArgs } = rawObjectArgs;
+      const { callerChatSessionId: _ignoredCaller, savedBy: _ignoredSavedBy, chatSessionId: requestedChat, ...createArgs } = rawObjectArgs;
       let chatSessionId = asOptionalTrimmedString(requestedChat);
       if (chatSessionId === "this") {
         if (!boundChatSessionId) {
@@ -8555,6 +8568,7 @@ async function runTool(args: {
         ...createArgs,
         ...(chatSessionId ? { chatSessionId } : {}),
         ...(boundChatSessionId ? { callerChatSessionId: boundChatSessionId } : {}),
+        savedBy: mayUseUserOnlyActions(session) ? "person" : "agent",
       };
     }
     if (domain === "analytics" && action === "capture") {

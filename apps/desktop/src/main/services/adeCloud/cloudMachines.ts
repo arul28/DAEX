@@ -9,8 +9,6 @@
  */
 
 import {
-  CLOUD_MADE_BY_AGENT_METADATA,
-  CLOUD_MADE_BY_CHAT_METADATA,
   isCloudInstanceId,
   cloudCatalogOf,
   cloudStatusAwake,

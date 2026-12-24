@@ -57,9 +57,10 @@ describe("cliApplePlan", () => {
       planId: "ap_1234",
       timeoutMs: null,
       change: false,
+      why: null,
       help: false,
     });
-    expect(parseApplePlanArgs(["preview", "--ask", "--change"]).change).toBe(true);
+    expect(parseApplePlanArgs(["preview", "--ask", "--change", "--why", "Check sign-in"])).toMatchObject({ change: true, why: "Check sign-in" });
     expect(() => parseApplePlanArgs(["preview", "--path", "--ask"])).toThrow(/requires a value/i);
     expect(() => parseApplePlanArgs(["bogus-intent"])).toThrow(/Unknown plan intent/i);
   });

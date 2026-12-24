@@ -11,6 +11,7 @@ import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devic
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { captureFeatureUsedAnalytics } from "../analytics/featureProductAnalytics";
 import { createApplePlanPrefsStore, type ApplePlanPrefsDb } from "../apple/applePlanPrefs";
+import { saveSimulatorModelPick } from "../apple/applePlanSimulatorLine";
 import type { createAgentChatService } from "../chat/agentChatService";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
 import { listDevicePlaces, type AccountComputer } from "./devicePlaces";
@@ -22,7 +23,7 @@ type ChatService = Pick<ReturnType<typeof createAgentChatService>,
   | "openDeviceCards" | "respondToDaexCard" | "tellAgentAnswer" | "queueAgentNote" | "getActiveTurnId"
   | "getSessionSummary" | "emitAdeCard" | "getDevicePickLine" | "setDevicePickHost">;
 
-export type DevicePickRuntimeHost = {
+type DevicePickRuntimeHost = {
   projectId: string;
   db: ApplePlanPrefsDb | null;
   chats: ChatService | null;
@@ -39,6 +40,8 @@ export type DevicePickRuntimeHost = {
   /** This computer has what an Android emulator needs. Null: it can't run one at all. */
   androidHere: () => Promise<"ready" | "not_set_up" | null>;
   iphonePlaces: (input: { chatSessionId: string | null; laneId: string | null; fresh: boolean }) => Promise<WherePlace[]>;
+  /** True only when the automation run belongs to a rule saved by the person, not an agent. */
+  isTrustedAutomationRun?: ((runId: string) => boolean) | null;
   analytics: Parameters<typeof captureFeatureUsedAnalytics>[0]["analytics"];
   warn: (event: string, data: Record<string, unknown>) => void;
 };
@@ -56,9 +59,10 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
   const isChatHere = (sessionId: string): boolean => Boolean(chats && isChatToolType(host.session(sessionId)?.toolType));
   const settings = host.accountSettings;
 
+  const prefs = createApplePlanPrefsStore({ db: host.db });
   const store = createDevicePickStore({
     projectId: host.projectId,
-    prefs: createApplePlanPrefsStore({ db: host.db }),
+    prefs,
     hasProjectStore: host.db != null,
     everywhere: settings
       ? {
@@ -77,6 +81,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       },
       laneOf: (sessionId) => host.session(sessionId)?.laneId?.trim() || null,
       pickOf: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getChatDevicePick(sessionId, kind) : null),
+      canSavePick: isChatHere,
       savePick: (sessionId, kind, pick) => {
         if (!isChatHere(sessionId)) throw new Error("This chat isn't on this computer.");
         chats!.setChatDevicePick(sessionId, kind, pick);
@@ -94,10 +99,26 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
     if (!fresh && known && Date.now() - known.at < PLACES_FRESH_MS) return await known.places;
     const read = (async () => {
       const [computers, cloud, ownCloud, android] = await Promise.all([
-        host.computers().catch(() => [] as AccountComputer[]),
-        host.cloudStatus().catch(() => null),
-        chatSessionId ? host.ownCloud(chatSessionId).catch(() => ({ linux: null, mac: null })) : { linux: null, mac: null },
-        kind === "android" ? host.androidHere().catch(() => "ready" as const) : null,
+        host.computers().catch((error: unknown) => {
+          host.warn("device_pick.computers_read_failed", { error: error instanceof Error ? error.message : String(error) });
+          return [] as AccountComputer[];
+        }),
+        host.cloudStatus().catch((error: unknown) => {
+          host.warn("device_pick.cloud_status_failed", { error: error instanceof Error ? error.message : String(error) });
+          return null;
+        }),
+        chatSessionId
+          ? host.ownCloud(chatSessionId).catch((error: unknown) => {
+              host.warn("device_pick.own_cloud_failed", { chatSessionId, error: error instanceof Error ? error.message : String(error) });
+              return { linux: null, mac: null };
+            })
+          : { linux: null, mac: null },
+        kind === "android"
+          ? host.androidHere().catch((error: unknown) => {
+              host.warn("device_pick.android_status_failed", { error: error instanceof Error ? error.message : String(error) });
+              return null;
+            })
+          : null,
       ]);
       const self = computers.find((entry) => entry.isSelf);
       return listDevicePlaces({
@@ -141,6 +162,13 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       turnOf: (sessionId) => chats?.getActiveTurnId(sessionId) ?? null,
       titleOf: async (sessionId) => (await summary(sessionId))?.title?.trim() || null,
       isAutomationRun: async (sessionId) => {
+        if (host.isTrustedAutomationRun) {
+          for (const id of new Set([sessionId, store.rootOf(sessionId)])) {
+            const runId = (await summary(id))?.automationRunId;
+            if (runId && host.isTrustedAutomationRun(runId)) return true;
+          }
+          return false;
+        }
         for (const id of new Set([sessionId, store.rootOf(sessionId)])) if ((await summary(id))?.automationRunId) return true;
         return false;
       },
@@ -149,15 +177,17 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       },
       lastLine: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getDevicePickLine(sessionId, kind) : null),
     },
+    saveSimulatorModel: (line, modelId) => saveSimulatorModelPick({ prefs, projectId: host.projectId, line, modelId }),
     track: (action: keyof typeof OUTCOME, kind: DevicePickKind) => captureFeatureUsedAnalytics({
       analytics: host.analytics,
       surface: "api",
       feature: "connections",
       action: action === "changed" ? "device_pick_changed" : `device_pick_${kind}`,
       outcome: OUTCOME[action],
+      automatic: action === "asked" || action === "blocked",
     }),
     warn: host.warn,
   });
-  chats?.setDevicePickHost(service.host);
+  chats?.setDevicePickHost?.(service.host);
   return service;
 }

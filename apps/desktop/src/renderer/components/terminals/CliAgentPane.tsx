@@ -351,7 +351,7 @@ function CliActionsStateProvider({
     sessionId,
     provider: session.resumeMetadata?.provider ?? null,
     account,
-    runtimePin,
+    runtimePin: pinRef.current,
     open,
     setOpen,
     childRows,
@@ -366,8 +366,8 @@ function CliActionsStateProvider({
     problem,
     clearProblem,
   }), [
-    account, answer, cards, childRows, clearProblem, problem, open, proof, proofCount, readProof, respondingIds, runningChildren,
-    runtimePin, session.resumeMetadata?.provider, sessionId, setOpen, stopChild,
+    account, answer, cards, childRows, clearProblem, problem, open, pinKey, proof, proofCount, readProof, respondingIds, runningChildren,
+    session.resumeMetadata?.provider, sessionId, setOpen, stopChild,
   ]);
   return <CliActionsContext.Provider value={value}>{children}</CliActionsContext.Provider>;
 }

@@ -16,8 +16,6 @@
 import { CLOUD_PLAN_PAST_DUE_SENTENCE, isCloudRefusalCode } from "../../../../../account-directory/src/cloud/contract";
 import { runWithConcurrency } from "../../../shared/concurrency";
 import { isCloudMacId } from "./cloudComputerRules";
-import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
-import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   CLOUD_BACKSTOP_SLEEP_MINUTES,
   CLOUD_WAKE_PORT,
@@ -30,7 +28,6 @@ import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
 import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { cloudSleepPolicyOf } from "../../../shared/cloudMachineOfInstance";
-import { BRAND } from "../../../shared/brand";
 import { cloudComputerComingUp } from "../../../shared/wokenMachine";
 
 /**

@@ -162,6 +162,7 @@ function baseFacts(overrides: Partial<MobilePlanFacts> = {}): MobilePlanFacts {
       expired: false,
       ...overrides.spendConsent,
     },
+    ...(overrides.cloudMac ? { cloudMac: overrides.cloudMac } : {}),
   };
 }
 
@@ -1133,6 +1134,29 @@ describe("applePlanResolver topologies & safety contracts", () => {
     });
     expect(plan.mode).toBe("block");
     expect(plan.block?.code).toBe("cloud_host_asleep");
+
+    // Another lane's sleeping Cloud Mac is skipped as a peer; this chat gets its own fresh DAEX Cloud Mac option.
+    const cloudMacPlan = resolveMobilePlan({
+      intent: "preview",
+      facts: baseFacts({
+        host: { ...baseFacts().host, readiness: "windows", platform: "win32", machineKey: "win-1", machineName: "PC", hasLaneSimulator: false, laneSimulatorUdid: null },
+        fleet: {
+          ageMs: 0,
+          stale: false,
+          peers: [{
+            machineKey: "other-cloud-mac", name: "Other Lane Mac", online: false, isCloudMac: true, sleeping: true,
+            asleepPersonalMac: false, wakeable: true, holdsLaneSim: false, hasWarmWorkCopy: false, hasWarmDerivedData: false,
+            xcodeVersion: "27.1", xcodeMeetsProject: true, pluggedInDesktop: true, sameLan: false,
+            daexVersion: null, ratePerMin: 4, billingNote: null, rankScore: 100,
+          }],
+        },
+        cloudMac: { ratePerMin: 4, rateLabel: "4 credits/min", outOfCredits: false, noRoom: false, ownRunning: false },
+      }),
+    });
+    expect(cloudMacPlan.options.some((opt) => opt.id === "peer-mac:other-cloud-mac")).toBe(false);
+    const freshCloudMac = cloudMacPlan.options.find((opt) => opt.id === "cloud-mac");
+    expect(freshCloudMac).toMatchObject({ cost: { requiresSpendConsent: true } });
+    expect(freshCloudMac?.steps.some((step) => step.argv.includes("--machine") && step.argv.includes("cloud") && step.argv.includes("mac"))).toBe(true);
   });
 });
 

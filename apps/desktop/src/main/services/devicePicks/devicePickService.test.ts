@@ -46,7 +46,10 @@ type Card = { chat: string; itemId: string; request: PendingInputRequest; answer
 
 let projects = 0;
 /** One project: `main` in lane `L1` with `helper` under it, `next` in the same lane, `far` in lane `L2`. */
-function setUp(options: { restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; account: Map<DevicePickKind, DevicePick> } } = {}) {
+function setUp(options: {
+  restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; account: Map<DevicePickKind, DevicePick> };
+  saveSimulatorModel?: DevicePickServiceDeps["saveSimulatorModel"];
+} = {}) {
   const old = options.restartOf;
   const projectId = old?.projectId ?? `picks-${++projects}`;
   const chatPicks = old?.chatPicks ?? new Map<string, DevicePick>();
@@ -119,7 +122,7 @@ function setUp(options: { restartOf?: { projectId: string; chatPicks: Map<string
     },
     warn: () => {},
   };
-  const service = createDevicePickService(deps);
+  const service = createDevicePickService({ ...deps, saveSimulatorModel: options.saveSimulatorModel ?? null });
   const use = (chat: string, target: string, extra: Partial<Parameters<typeof service.authorize>[0]> = {}) =>
     service.authorize({ kind: "ios", chatSessionId: chat, laneId: lane[chat] ?? null, target, paid: target === "cloud-iphone", ...extra })
       .then(() => "runs", (error: Error & { code?: string }) => error.code ?? error.message);
@@ -209,16 +212,23 @@ describe("the person's device pick", () => {
     (await at.card()).close();
     await expect(closed).resolves.toBe("device_pick_closed");
     await expect(at.use("main", "cloud-iphone")).resolves.toBe("device_pick_closed");
+    await expect(at.use("main", "here")).resolves.toBe("device_pick_closed");
     at.service.host.onPersonMessage("main", "hey what happened?");
     const declined = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
     await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
+    await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     expect(at.cards).toHaveLength(2);
     // Their next message can name the place itself, and that is the answer.
     at.service.host.onPersonMessage("main", "ok use the mac studio");
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
     expect(at.cards).toHaveLength(2);
+    // Asking to change and getting a No holds even the old saved place until the person writes again.
+    const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old" });
+    await (await at.card()).answer(null);
+    await expect(changeAsk).resolves.toMatchObject({ state: "no" });
+    await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {
@@ -243,11 +253,14 @@ describe("the person's device pick", () => {
       // About the work, not about where it runs.
       "Also check the iPhone layout on the settings page", "Skip iPhone for now", "Save the backup to the cloud",
       "the cloud iphone looks wrong", "i never said no", "Yes, go ahead and refactor auth",
+      // Conditional or withheld approval never approves spend.
+      "Use the cloud iPhone, but only if it costs no credits", "Use the cloud iPhone for tests, but wait for my approval.",
       // Small talk is no yes to a price.
       "ok", "sure",
     ]) at.service.host.onPersonMessage("main", text);
-    // A yes to the agent's own question is not a yes to the card.
+    // A yes to the agent's own question (even one mentioning iPhone) is not a yes to the card.
     at.service.host.onPersonMessage("main", "yes", "Should I also delete the old tests?");
+    at.service.host.onPersonMessage("main", "yes", "Should I also fix the iPhone layout?");
     expect(at.open("main")).toHaveLength(1);
     at.service.host.onPersonMessage("main", "use the cloud iphone for this project");
     await expect(run).resolves.toBe("runs");
@@ -325,5 +338,15 @@ describe("the person's device pick", () => {
     // Picked: the next preview runs with no card.
     await expect(resolver.plan({ intent: "preview", ask: true, laneId: "L1", chatSessionId: "next" })).resolves.toMatchObject({ mode: "auto" });
     expect(at.cards).toHaveLength(2);
+
+    // After a restart: closing is not a No, empty answers throw, and answering saves the offered simulator model.
+    const savedModels: string[] = [];
+    const afterRestart = setUp({ saveSimulatorModel: (_line, id) => { savedModels.push(id); } });
+    const restoredReq = at.cards[0]!.request;
+    await afterRestart.service.host.answerAfterRestart("main", restoredReq, "closed");
+    await expect(afterRestart.use("main", "cloud-iphone")).resolves.toBe("device_pick_closed");
+    await expect(afterRestart.service.host.answerAfterRestart("main", restoredReq, {})).rejects.toThrow(/Pick one of the places/);
+    await afterRestart.service.host.answerAfterRestart("main", restoredReq, { ...pick("local-mac", "chat"), [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: [PRO.identifier] });
+    expect(savedModels).toEqual([PRO.identifier]);
   });
 });

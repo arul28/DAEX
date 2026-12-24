@@ -14846,8 +14846,8 @@ export type DevicePickHost = {
   pickFor(sessionId: string, kind: DevicePickKind): DevicePick | null;
   /** The person wrote in this chat. `agentSaid`: the agent's last message, which a bare "yes" may answer instead. */
   onPersonMessage(sessionId: string, text: string, agentSaid?: string | null): void;
-  /** The person answered a device card whose asker a restart ended; null is their No. */
-  answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | null): Promise<void>;
+  /** The person answered a device card whose asker a restart ended; "no" is a decline and "closed" is a dismissal. */
+  answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed"): Promise<void>;
   /** What the small line's Change panel shows. */
   panel(sessionId: string, kind: DevicePickKind): Promise<DevicePickPanel>;
   /** The Change panel's save. Only a person's click reaches it. */
@@ -39428,34 +39428,44 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * The person handed a tool back to a scout and no running turn heard it: its
-   * turn starts now, not with the person's next message. A busy scout is asked
-   * again at the end of its turn, and only while the note is still unread. The
-   * person pressed the button, so the wake chain never counts or refuses it.
+   * Starts a wake turn once a chat is idle to deliver an unread note queued on
+   * `managed[noteKey]`. Shared by scout hand-backs and late card answers.
    */
-  const startHandBackWake = (managed: ManagedChatSession): void => {
-    if (!managed.handBackWakeNote) return;
+  const startQueuedNoteWake = (
+    managed: ManagedChatSession,
+    spec: {
+      noteKey: "handBackWakeNote" | "answerWakeNote";
+      prompt: string;
+      reason: "tool_hold" | "card_answer";
+      logEvent: string;
+      skipIfStopped?: boolean;
+      beforeWake?: () => void;
+    },
+  ): void => {
+    if (!managed[spec.noteKey]) return;
     const sessionId = managed.session.id;
     const timer = setTimeout(() => {
-      const note = managed.handBackWakeNote;
+      const note = managed[spec.noteKey];
       if (!note || managed.session.status === "active" || runtimeMidTurn(managed)) return;
-      managed.handBackWakeNote = null;
-      if (managedSessions.get(sessionId) !== managed || managed.deleted || managed.closed || managed.session.archivedAt
-        || !managed.pendingRestartNote?.includes(note)) return;
-      // "Buy this?" was about the page before the person took over: the scout
-      // looks at it again, and asks again if it still has to buy.
-      for (const [itemId, pending] of [...managed.localPendingInputs]) {
-        if (pending.request.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true) cancelLocalPendingInput(managed, itemId);
-      }
+      managed[spec.noteKey] = null;
+      if (
+        managedSessions.get(sessionId) !== managed
+        || managed.deleted
+        || managed.closed
+        || managed.session.archivedAt
+        || (spec.skipIfStopped && lastTurnWasStopped(managed))
+        || !managed.pendingRestartNote?.includes(note)
+      ) return;
+      spec.beforeWake?.();
       if (hasLivePendingInput(managed)) return;
       void messageSession({
         sessionId,
         kind: "wake",
-        text: HAND_BACK_WAKE_PROMPT,
-        metadata: { hostContinuation: { reason: "tool_hold" } },
+        text: spec.prompt,
+        metadata: { hostContinuation: { reason: spec.reason } },
       }, { wakeChain: "person" }).catch((error) => {
-        // The note stays: the scout reads it with the next message.
-        logger.warn("agent_chat.hand_back_wake_failed", {
+        // The note stays: the agent reads it with the next message.
+        logger.warn(spec.logEvent, {
           sessionId,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -39465,34 +39475,41 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * The person handed a tool back to a scout and no running turn heard it: its
+   * turn starts now, not with the person's next message. A busy scout is asked
+   * again at the end of its turn, and only while the note is still unread. The
+   * person pressed the button, so the wake chain never counts or refuses it.
+   */
+  const startHandBackWake = (managed: ManagedChatSession): void => {
+    startQueuedNoteWake(managed, {
+      noteKey: "handBackWakeNote",
+      prompt: HAND_BACK_WAKE_PROMPT,
+      reason: "tool_hold",
+      logEvent: "agent_chat.hand_back_wake_failed",
+      beforeWake: () => {
+        // "Buy this?" was about the page before the person took over: the scout
+        // looks at it again, and asks again if it still has to buy.
+        for (const [itemId, pending] of [...managed.localPendingInputs]) {
+          if (pending.request.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true) cancelLocalPendingInput(managed, itemId);
+        }
+      },
+    });
+  };
+
+  /**
    * The person answered a card after its agent moved on. The answer is a note
    * ahead of the agent's next turn (persisted, so Stop and a restart keep it),
    * and that turn starts once the chat is idle. After a Stop only the note is
    * left: the agent starts again when the person writes.
    */
   const startAnswerWake = (managed: ManagedChatSession): void => {
-    if (!managed.answerWakeNote) return;
-    const sessionId = managed.session.id;
-    const timer = setTimeout(() => {
-      const note = managed.answerWakeNote;
-      if (!note || managed.session.status === "active" || runtimeMidTurn(managed)) return;
-      managed.answerWakeNote = null;
-      if (managedSessions.get(sessionId) !== managed || managed.deleted || managed.closed || managed.session.archivedAt
-        || lastTurnWasStopped(managed) || !managed.pendingRestartNote?.includes(note) || hasLivePendingInput(managed)) return;
-      void messageSession({
-        sessionId,
-        kind: "wake",
-        text: CARD_ANSWER_WAKE_PROMPT,
-        metadata: { hostContinuation: { reason: "card_answer" } },
-      }, { wakeChain: "person" }).catch((error) => {
-        // The note stays: the agent reads it with the next message.
-        logger.warn("agent_chat.answer_wake_failed", {
-          sessionId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    }, 0);
-    timer.unref?.();
+    startQueuedNoteWake(managed, {
+      noteKey: "answerWakeNote",
+      prompt: CARD_ANSWER_WAKE_PROMPT,
+      reason: "card_answer",
+      logEvent: "agent_chat.answer_wake_failed",
+      skipIfStopped: true,
+    });
   };
 
   /**
@@ -99392,6 +99409,7 @@ export function createAgentChatService(args: {
     answer?: {
       answers?: Record<string, string | string[]> | undefined;
       responseText?: string | null | undefined;
+      byPerson?: boolean;
     },
   ): Promise<void> => {
     const sessionId = managed.session.id;
@@ -99400,11 +99418,16 @@ export function createAgentChatService(args: {
     // message: it is saved like any other, and the agent is told.
     const deviceCard = managed.openDeviceCards.get(itemId);
     if (deviceCard && devicePickHost) {
+      if (answer?.byPerson === false) throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
       // Taken first: the same card answered on a second device finds it gone.
       managed.openDeviceCards.delete(itemId);
       const normalizedAnswers = accepted ? normalizePendingInputAnswers(deviceCard, answer?.answers, answer?.responseText) : {};
       try {
-        if (accepted || decision === "decline") await devicePickHost.answerAfterRestart(sessionId, deviceCard, accepted ? normalizedAnswers : null);
+        await devicePickHost.answerAfterRestart(
+          sessionId,
+          deviceCard,
+          accepted ? normalizedAnswers : decision === "decline" ? "no" : "closed",
+        );
       } catch (error) {
         managed.openDeviceCards.set(itemId, deviceCard);
         throw error;
@@ -99420,6 +99443,9 @@ export function createAgentChatService(args: {
         latestWork: pendingInputIsLatestWork(history.events, itemId),
       }))
       .catch(() => ({ request: null, resolvedAs: null, latestWork: false }));
+    if (answer?.byPerson === false && (isDevicePickCard(request) || isUserOnlyConsentCard(request?.providerMetadata ?? null))) {
+      throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
+    }
     if (resolvedAs === "accepted" || isDevicePickCard(request)) {
       // One gesture can still send two responses for one card (a click racing
       // a keypress). The first one delivered; this one must not overwrite its
@@ -99762,7 +99788,7 @@ export function createAgentChatService(args: {
           itemId,
           decision: resolvedDecision,
         });
-        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
+        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
         return;
       }
       const ensureWritable = (): void => {
@@ -99883,7 +99909,7 @@ export function createAgentChatService(args: {
         itemId,
         decision: resolvedDecision,
       });
-      await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
+      await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
       return;
     }
 
@@ -99899,7 +99925,7 @@ export function createAgentChatService(args: {
           itemId,
           decision: resolvedDecision,
         });
-        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
+        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
         return;
       }
       if (pending.replying) throw new Error("This answer is already being sent.");
@@ -99965,7 +99991,7 @@ export function createAgentChatService(args: {
           itemId,
           decision: resolvedDecision,
         });
-        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
+        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
         return;
       }
       cursorRuntime.permissionWaiters.delete(itemId);
@@ -99991,7 +100017,7 @@ export function createAgentChatService(args: {
           itemId,
           decision: resolvedDecision,
         });
-        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
+        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
         return;
       }
       managed.runtime.permissionWaiters.delete(itemId);
@@ -100015,7 +100041,7 @@ export function createAgentChatService(args: {
       itemId,
       decision: resolvedDecision,
     });
-    await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
+    await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
   };
 
   const planDecisions = createCodexPlanDecisions();
@@ -100565,16 +100591,21 @@ export function createAgentChatService(args: {
       if (!child || child.deleted || child.session.orchestrationParentSessionId?.trim() !== sessionId.trim()) return false;
       return isUserOnlyPendingInput({ sessionId: mirrored.childSessionId, itemId: mirrored.childItemId });
     }
-    const managed = managedSessions.get(sessionId.trim());
+    const trimmedSessionId = sessionId.trim();
+    const managed = managedSessions.get(trimmedSessionId);
     if (!managed) {
-      // A tracked CLI's cards live in `cliCardInputs`, not in a chat; the
-      // same consent rule holds for them, so an agent cannot answer its own.
-      const card = cliCardInputs.list(sessionId.trim())
-        .find((request) => (request.itemId ?? request.requestId) === trimmedItemId);
+      // A tracked CLI's cards live in `cliCardInputs`, and a restarted chat's
+      // open device cards live in persisted state; the same consent rule holds
+      // for both so an agent cannot answer its own.
+      const card = cliCardInputs.list(trimmedSessionId)
+        .find((request) => (request.itemId ?? request.requestId) === trimmedItemId)
+        ?? readPersistedStateReadOnly(trimmedSessionId)?.openDeviceCards
+          ?.find((request) => (request.itemId ?? request.requestId) === trimmedItemId);
       return isUserOnlyConsentCard(card?.providerMetadata ?? null);
     }
     const request = managed.asyncQuestions.get(trimmedItemId)?.request
       ?? managed.localPendingInputs.get(trimmedItemId)?.request
+      ?? managed.openDeviceCards.get(trimmedItemId)
       ?? (managed.runtime?.kind === "codex"
         ? managed.runtime.approvals.get(trimmedItemId)?.request
         : undefined);
@@ -102565,6 +102596,13 @@ export function createAgentChatService(args: {
       for (const [itemId, pending] of [...archivedManaged.localPendingInputs]) {
         if (pending.accepting || !isUserOnlyConsentCard(pending.request.providerMetadata ?? null)) continue;
         cancelLocalPendingInput(archivedManaged, itemId);
+        cancelledCard = true;
+      }
+      for (const [itemId, request] of [...archivedManaged.openDeviceCards]) {
+        archivedManaged.openDeviceCards.delete(itemId);
+        emitPendingInputResolved(archivedManaged, {
+          itemId, decision: "cancel", turnId: request.turnId ?? null, answers: {}, questions: request.questions,
+        });
         cancelledCard = true;
       }
       if (cancelledCard) persistChatState(archivedManaged);

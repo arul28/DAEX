@@ -462,6 +462,16 @@ SDK. One event per outcome per installation per UTC day, under the existing
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
 
+**Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
+"device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or
+`"device_pick_changed"` (`devicePickRuntime.ts`, from the brain): outcomes
+`started` (card asked, `mode: "automatic"`), `completed` (person picked or
+changed a place), `denied` (person said no), `dismissed` (card closed without an
+answer), and `blocked` (agent aimed at another place than the pick, `mode:
+"automatic"`). Never the place, computer name, machine key, price, scope, or
+reason. Low per-conversation volume, under the existing `ade_feature_used`
+budget.
+
 **Live view of an app or a browser tab.** `ade_feature_used` with `feature:
 "work"`, `action: "app_control"` or `"browser_live_view"`, and one of
 `viewed_video`, `viewed_pictures` (this machine had no video encoder) or

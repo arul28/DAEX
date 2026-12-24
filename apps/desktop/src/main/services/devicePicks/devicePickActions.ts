@@ -28,10 +28,15 @@ const NOT_DEVICE_WORK: Readonly<Record<"ios_simulator" | "android_emulator" | "m
   app_control: new Set(["claim", "screenshot", "readTerminal", "observe", "agentWait", "settle", "windows", "captureProof"]),
 };
 
+/** True when `domain` is one of the device-work domains gated by the person's pick. */
+export function isDevicePickDomain(domain: string): domain is keyof typeof NOT_DEVICE_WORK {
+  return Object.hasOwn(NOT_DEVICE_WORK, domain);
+}
+
 /** `mac`: only when the call lands on a Mac; the same action on another computer is not Mac work. */
 export function devicePickKindOfAction(domain: string, action: string, onMac: boolean): DevicePickKind | null {
-  if (!Object.hasOwn(NOT_DEVICE_WORK, domain)) return null;
-  if (READS_AND_STOPS.test(action) || NOT_DEVICE_WORK[domain as keyof typeof NOT_DEVICE_WORK].has(action)) return null;
+  if (!isDevicePickDomain(domain)) return null;
+  if (READS_AND_STOPS.test(action) || NOT_DEVICE_WORK[domain].has(action)) return null;
   if (domain === "ios_simulator") return "ios";
   if (domain === "android_emulator") return "android";
   return onMac ? "mac" : null;

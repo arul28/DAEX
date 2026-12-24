@@ -31,7 +31,6 @@ import {
   type CloudMachine,
   type CloudMachineKind,
   type CloudMachinesResult,
-  type CloudShapeId,
 } from "../../../shared/adeCloud";
 import { cloudAdsViewOf } from "../../../shared/cloudAdPriceWords";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";

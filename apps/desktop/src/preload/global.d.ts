@@ -12,6 +12,7 @@ import type { RendererMemorySnapshot } from "../shared/types/rendererMemory";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
+import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
@@ -3259,14 +3260,14 @@ declare global {
         ) => Promise<ChatDeviceSourcesResult>;
         /** Where one kind of device work runs for a chat, and where it could. Absent on an older brain. */
         getDevicePick?: (
-          args: { sessionId: string; kind: import("../shared/devicePicks").DevicePickKind },
+          args: { sessionId: string; kind: DevicePickKind },
           pin?: OpenProjectBinding | null,
-        ) => Promise<import("../shared/devicePicks").DevicePickPanel>;
+        ) => Promise<DevicePickPanel>;
         /** The person moves it, for this chat, lane, project or everywhere. */
         setDevicePick?: (
-          args: import("../shared/devicePicks").DevicePickSetArgs,
+          args: DevicePickSetArgs,
           pin?: OpenProjectBinding | null,
-        ) => Promise<import("../shared/devicePicks").DevicePickPanel>;
+        ) => Promise<DevicePickPanel>;
         /** Whether Claude may run with Full access as root on the chat's machine. */
         getRootFullAccess?: (pin: OpenProjectBinding | null) => Promise<AgentChatRootFullAccessState>;
         /** The person allows (or stops allowing) Full access as root on the chat's machine. */

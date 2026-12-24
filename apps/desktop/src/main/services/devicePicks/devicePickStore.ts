@@ -30,7 +30,7 @@ const PICK_SLOT: Readonly<Record<DevicePickKind, ApplePlanPrefSlot>> = {
 /** A helper of a helper of a helper: far past any real chain, and it ends a broken loop. */
 const MAX_CHAIN = 8;
 
-export type DevicePickStoreDeps = {
+type DevicePickStoreDeps = {
   projectId: string;
   prefs: Pick<ReturnType<typeof createApplePlanPrefsStore>, "getPreferences" | "setPreference" | "clearPreference">;
   /** The project has a database to keep lane and project picks in. */
@@ -41,6 +41,8 @@ export type DevicePickStoreDeps = {
     parentOf(chatSessionId: string): string | null;
     laneOf(chatSessionId: string): string | null;
     pickOf(chatSessionId: string, kind: DevicePickKind): DevicePick | null;
+    /** False for tracked CLI sessions or remote chats that cannot store a chat-scoped pick here. */
+    canSavePick?: (chatSessionId: string) => boolean;
     /** Throws when this brain doesn't hold the chat. */
     savePick(chatSessionId: string, kind: DevicePickKind, pick: DevicePick | null): void;
   };
@@ -95,9 +97,12 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
 
   /** The scopes a pick from this chat can reach, nearest first. */
   const scopesFor = ({ chatSessionId, laneId }: Omit<DevicePickTarget, "kind">): DevicePickScope[] => {
-    const lanes = lanesOf(chainOf(chatSessionId), laneId);
+    const chain = chainOf(chatSessionId);
+    const root = chain.at(-1) ?? null;
+    const canSaveChat = Boolean(root && (deps.chats.canSavePick ? deps.chats.canSavePick(root) : true));
+    const lanes = lanesOf(chain, laneId);
     return [
-      ...(chatSessionId ? ["chat" as const] : []),
+      ...(canSaveChat ? ["chat" as const] : []),
       ...(deps.hasProjectStore && lanes.length ? ["lane" as const] : []),
       ...(deps.hasProjectStore ? ["project" as const] : []),
       ...(deps.everywhere ? ["everywhere" as const] : []),

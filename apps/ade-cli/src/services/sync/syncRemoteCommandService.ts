@@ -5839,7 +5839,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       sessionId: requireString((payload as { sessionId?: unknown } | null)?.sessionId, "chat.getDeviceSources requires sessionId."),
     }),
   );
-  register("chat.setDeviceSource", { viewerAllowed: true, queueable: false }, async (payload) => {
+  register("chat.setDeviceSource", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const value = (payload ?? {}) as Record<string, unknown>;
     const chats = requireService(args.agentChatService, "Chats are not available on this machine.");
     const choice: ChatSetDeviceSourceArgs = {
@@ -5853,7 +5853,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.getDevicePick", { viewerAllowed: true }, async (payload) =>
     await requireService(args.agentChatService, "Chats are not available on this machine.").getDevicePick(payload as { sessionId?: string; kind?: DevicePickKind } | null),
   );
-  register("chat.setDevicePick", { viewerAllowed: true, queueable: false }, async (payload) =>
+  register("chat.setDevicePick", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await requireService(args.agentChatService, "Chats are not available on this machine.").setDevicePick((payload ?? {}) as unknown as DevicePickSetArgs),
   );
   register("chat.handoff", { viewerAllowed: true, queueable: true }, async (payload) =>

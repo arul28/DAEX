@@ -312,7 +312,7 @@ import { IntegrationConnectReceipt } from "./IntegrationConnectCard";
 import { CloudLaneApprovalReceipt } from "./CloudLaneApprovalCard";
 import { ApplePlanReceipt } from "./ApplePlanCard";
 import { DevicePickLine, DevicePickReceipt } from "./DevicePickLine";
-import { DEVICE_PICK_CARD_VARIANT } from "../../../shared/devicePicks";
+import { DEVICE_PICK_CARD_VARIANT, isDevicePickKind } from "../../../shared/devicePicks";
 import { ComposioConnectReceipt, ConnectionApprovalReceipt } from "./ConnectionApprovalCard";
 import { McpServerRequestReceipt } from "./LazyMcpServerCard";
 import { MachineRemovalReceipt } from "./MachineRemovalCard";
@@ -5246,7 +5246,7 @@ function renderEvent(
       return <ToolHandoffCard card={event} sessionId={options?.sessionId ?? null} />;
     }
     // Where one kind of device work runs, with Change right on the line.
-    if (event.variant === DEVICE_PICK_CARD_VARIANT && event.devicePick) {
+    if (event.variant === DEVICE_PICK_CARD_VARIANT && event.devicePick && isDevicePickKind(event.devicePick.kind)) {
       return <DevicePickLine pick={event.devicePick} sessionId={options?.sessionId ?? null} />;
     }
     // An MCP App: the page a server ships with a tool, run in the scene

@@ -267,6 +267,14 @@ struct WorkDevicePickSheet: View {
                 .padding(.vertical, 1.5)
                 .background(WorkApplePlanInk.live.opacity(0.14), in: Capsule())
                 .fixedSize()
+            } else if currentId == nil, option.recommended, !off {
+              Text("Recommended")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(WorkApplePlanInk.accentInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 1.5)
+                .background(WorkApplePlanInk.accentWash, in: Capsule())
+                .fixedSize()
             }
           }
           if !line.isEmpty { Text(line).font(.footnote).foregroundStyle(WorkApplePlanInk.ink2).oneLine() }
@@ -347,19 +355,22 @@ struct WorkDevicePickSheet: View {
 
   // MARK: Brain
 
-  private func load() async {
+  private func load(keepSelectedId: String? = nil) async {
     guard let sync = SyncService.shared else { return }
-    error = nil
+    if keepSelectedId == nil { error = nil }
     do {
       let next = try await sync.fetchChatDevicePick(sessionId: sessionId, kind: kind)
       let ready = next.options.filter { $0.unavailable == nil }
       panel = next
-      scope = next.startScope
-      selectedId = (ready.first { $0.id == next.current?.place } ?? ready.first { $0.recommended } ?? ready.first)?.id
+      if keepSelectedId == nil { scope = next.startScope }
+      let kept = keepSelectedId.flatMap { id in ready.first { $0.id == id } }
+      selectedId = (kept ?? ready.first { $0.id == next.current?.place } ?? ready.first { $0.recommended } ?? ready.first)?.id
     } catch is CancellationError {
       return
     } catch {
-      self.error = "\(Brand.name) couldn't look up the places. \(SyncUserFacingError.message(for: error))"
+      if keepSelectedId == nil {
+        self.error = "\(Brand.name) couldn't look up the places. \(SyncUserFacingError.message(for: error))"
+      }
     }
   }
 
@@ -381,6 +392,7 @@ struct WorkDevicePickSheet: View {
         saving = nil
         self.error = "\(Brand.name) couldn't save that. \(SyncUserFacingError.message(for: error))"
         ADEHaptics.error()
+        await load(keepSelectedId: selected.id)
       }
     }
   }
@@ -395,8 +407,8 @@ enum WorkDevicePickFixtures {
   /// The preview screen opens with the Change sheet up.
   nonisolated(unsafe) static var opensChange = false
 
-  private static let studio = "654f9f8e6933298be41587ea2f0d657b"
-  private static let macbook = "625c203c74de93e0065074ae90a8cb2c"
+  private static let studio = "preview-studio"
+  private static let macbook = "preview-macbook"
 
   private static func place(_ fields: [String: Any]) -> [String: Any] {
     ["costKind": "free", "costBadge": "Free", "recommended": false, "requiresSpendConsent": false].merging(fields) { _, new in new }
@@ -466,7 +478,7 @@ enum WorkDevicePickFixtures {
   }
 
   static var currentLine: WorkAdeCardModel {
-    line(#"{"cardId":"device_pick:ios:2","variant":"device_pick","state":"terminal","title":"iPhone work runs on Mac Studio","fallbackText":"iPhone work runs on Mac Studio","devicePick":{"kind":"ios","place":"machine:654f9f8e6933298be41587ea2f0d657b","machineKey":"654f9f8e6933298be41587ea2f0d657b","label":"Mac Studio","scope":"lane"}}"#)
+    line("{\"cardId\":\"device_pick:ios:2\",\"variant\":\"device_pick\",\"state\":\"terminal\",\"title\":\"iPhone work runs on Mac Studio\",\"fallbackText\":\"iPhone work runs on Mac Studio\",\"devicePick\":{\"kind\":\"ios\",\"place\":\"machine:\(studio)\",\"machineKey\":\"\(studio)\",\"label\":\"Mac Studio\",\"scope\":\"lane\"}}")
   }
 }
 #endif

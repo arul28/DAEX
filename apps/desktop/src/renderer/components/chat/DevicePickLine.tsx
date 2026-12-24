@@ -29,10 +29,10 @@ import { plainErrorText } from "../../lib/plainError";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../remoteTargets/MachineIdentity";
 import { cn } from "../ui/cn";
-import { useAgentChatApi } from "./agentChatApi";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { cleanOptionTitle, costText, PlaceRows, RememberScope } from "./ApplePlanCard";
 import { ChatCard, CHAT_CARD_WIDTH_CLASS } from "./chatCardPrimitives";
-import { withChatPin } from "./chatMachinePin";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { CardError, CardReceipt } from "./composerCardParts";
 import { PromptCard, PromptCardFact } from "./PromptCard";
@@ -53,8 +53,9 @@ function PlaceIcon({ pick }: { pick: AdeCardDevicePick }) {
 /** The Change panel's data, and its save. Null where this chat's app or computer has no such panel. */
 function useDevicePick(sessionId: string | null) {
   const scope = useChatRuntimeScope();
+  const paneScope = useChatPaneScope();
   const api = useAgentChatApi();
-  const { pin } = scope;
+  const pin = chatApiPin(scope.pin, paneScope != null);
   const { getDevicePick, setDevicePick } = api ?? {};
   if (!sessionId || typeof getDevicePick !== "function" || typeof setDevicePick !== "function") return null;
   return {
