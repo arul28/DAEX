@@ -209,27 +209,32 @@ export function createAccountSettingsStore(args: {
    */
   const putLaneTemplates = async (entry: PendingWrite, joined: () => void): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
     const owner = cache.readCache().accountUserId;
-    /** The queued list (this one, or one saved since) goes on from `value`. */
-    const goOnFrom = (value: unknown, last: LastOnAccount): void => {
+    let { value, changedAt } = entry;
+    let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
+    /**
+     * From here on `next` is this write and the account holds `on`: in the queue
+     * too, before it is sent, so a lost answer never sends the older list over a
+     * joined one. A list saved since goes on from it.
+     */
+    const goOnFrom = (next: unknown, on: LastOnAccount): void => {
       const live = cache.readCache();
       const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
       const row = live.rows[cacheKey(entry.scope, entry.key)];
-      if (live.accountUserId !== owner || !queued || !row) return;
-      if (!isDeepStrictEqual(value, entry.value)) {
-        queued.value = queued.seq === entry.seq ? value : mergeLaneTemplates(value, queued.value, entry.value, true);
-        row.value = queued.value;
-        joined();
+      if (live.accountUserId === owner && queued && row) {
+        if (!isDeepStrictEqual(next, value)) {
+          if (queued.seq === entry.seq) Object.assign(queued, { value: next, changedAt });
+          else queued.value = mergeLaneTemplates(next, queued.value, value, true);
+          row.value = queued.value;
+          joined();
+        }
+        Object.assign(queued, on);
       }
-      Object.assign(queued, last);
+      value = next;
+      last = on;
     };
-    let { value, changedAt } = entry;
-    let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
     for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
-      if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) {
-        // The project keeps what doesn't fit on this computer (`projectNewLaneSettings.ts`) and saves the rest again.
-        goOnFrom(value, last);
-        return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
-      }
+      // The project keeps what doesn't fit on this computer (`projectNewLaneSettings.ts`) and saves the rest again.
+      if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
       const writtenAt = new Date(last.baseAt ? Date.parse(last.baseAt) - RELAY_CONFLICT_TOLERANCE_MS : 0).toISOString();
       const answer = await args.relay!.putAccountSettings(
         [{ scope: entry.scope, key: entry.key, value, changedAt, writtenAt }],
@@ -245,15 +250,13 @@ export function createAccountSettingsStore(args: {
       const theirs = result.current;
       if (!theirs) break;
       const theirsAt = theirs.changedAt ?? theirs.updatedAt;
-      const newer = Date.parse(entry.changedAt) > Date.parse(theirsAt);
-      if (!entry.baseAt) logger.info("account.lane_templates_joined_without_base", { scope: entry.scope });
-      value = mergeLaneTemplates(theirs.value, entry.value, theirs.deleted ? [] : entry.base, newer);
-      changedAt = newer ? entry.changedAt : theirsAt;
-      last = { base: theirs.value, baseAt: theirs.updatedAt };
-      if (!theirs.deleted && isDeepStrictEqual(value, theirs.value)) {
-        goOnFrom(value, last);
-        return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
-      }
+      const newer = Date.parse(changedAt) > Date.parse(theirsAt);
+      if (!newer) changedAt = theirsAt;
+      goOnFrom(
+        mergeLaneTemplates(theirs.value, value, theirs.deleted ? [] : last.base, newer),
+        { base: theirs.value, baseAt: theirs.updatedAt },
+      );
+      if (!theirs.deleted && isDeepStrictEqual(value, theirs.value)) return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
     }
     throw new Error("Another computer keeps changing these lane templates.");
   };
