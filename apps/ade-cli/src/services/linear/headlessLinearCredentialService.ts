@@ -219,17 +219,22 @@ export function createHeadlessLinearCredentialService(args: {
     }
   };
 
+  /**
+   * The connection in the store now. A sibling process can have renewed it, so
+   * a token in memory follows it. With none in memory, every read opens the store.
+   */
+  const syncStoredCredential = (): LinearAccountCredential | null => {
+    const stored = readStoredCredential();
+    if (stored && tokenOverride !== null) tokenOverride = stored.token;
+    return stored;
+  };
+
   const tokenRefresher = createLinearTokenRefresher({
     logger: args.logger,
     accountSync,
     store: {
-      read: readStoredCredential,
-      reload: () => {
-        const stored = readStoredCredential();
-        // A sibling process can have renewed it since this one last wrote it.
-        if (stored) tokenOverride = stored.token;
-        return stored;
-      },
+      read: syncStoredCredential,
+      reload: syncStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: () => credentialStore.waitUntilWritable(refreshTokenKey),
       lockDir: secretsDir,

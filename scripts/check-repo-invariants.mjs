@@ -861,7 +861,8 @@ const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
-const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']/gm;
+// A static import, or an `import("…")` call. `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|(?<!\btypeof\s+)\bimport\(\s*["']([^"']+)["']\s*\)(?!\s*\.\s*(?!then\b)\w)/gm;
 
 /**
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
@@ -878,7 +879,8 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const [, specifier] of fs.readFileSync(file, "utf8").matchAll(RUNTIME_IMPORT_RE)) {
+    for (const [, fixed, called] of withoutComments(fs.readFileSync(file, "utf8")).matchAll(RUNTIME_IMPORT_RE)) {
+      const specifier = fixed ?? called;
       if (specifier === "electron") {
         const chain = [];
         for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));

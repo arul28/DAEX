@@ -391,7 +391,7 @@ async function fetchGitHub(
   }
   const controller = new AbortController();
   // Tagged, so a body read cut short by the caller leaving is not a GitHub failure.
-  const onUpstreamAbort = (): void => controller.abort(admission.callerGone());
+  const onUpstreamAbort = (): void => controller.abort(admission.callerGone() ?? upstreamSignal?.reason);
   if (upstreamSignal?.aborted) onUpstreamAbort();
   else upstreamSignal?.addEventListener("abort", onUpstreamAbort, { once: true });
   const cleanupUpstreamAbort = (): void => {
@@ -1172,10 +1172,12 @@ export function createGithubService(host: GithubServiceHost) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const failure = classifyGitHubAuthFailure({ message });
+      // GitHub did not answer, so this says nothing about the token. With no
+      // failure here, the caller would record that the token has no access.
       return {
         ok: false,
         error: message,
-        authFailure: failure.authFailure.kind === "unknown" ? null : failure.authFailure,
+        authFailure: failure.authFailure,
         rateLimit: failure.rateLimit,
       };
     }

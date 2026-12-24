@@ -318,7 +318,7 @@ function createDesktopGithubStatusReader(
 ): GithubStatusReader {
   let cached: { status: GitHubStatus; at: number; inventoryKey: string } | null = null;
   let generation = 0;
-  let inFlight: { generation: number; promise: Promise<GitHubStatus> } | null = null;
+  let inFlight: { generation: number; promise: Promise<GitHubStatus>; join(): Promise<GitHubStatus> } | null = null;
   const probe = createSharedGhProbe(lookup, sharedGhAuth);
 
   return {
@@ -342,8 +342,11 @@ function createDesktopGithubStatusReader(
       const input = await lookup.readInput(forceRefresh);
       const { candidates } = input.inventory;
       const inventoryKey = githubCredentialInventoryKey(candidates);
-      const now = Date.now();
-      if (candidates.length > 0 && cached?.status.tokenStored && now - cached.at < GITHUB_STATUS_CACHE_TTL_MS) {
+      if (
+        candidates.length > 0
+        && cached?.status.tokenStored
+        && Date.now() - cached.at < GITHUB_STATUS_CACHE_TTL_MS
+      ) {
         const kept = cached.inventoryKey === inventoryKey ? lookup.refreshCached(cached.status, input) : null;
         if (kept) return kept;
         cached = null;
@@ -356,21 +359,21 @@ function createDesktopGithubStatusReader(
           error: status.repoAccessError,
         });
       }
-      if (generation === startGeneration) cached = { status, at: now, inventoryKey };
+      if (generation === startGeneration) cached = { status, at: Date.now(), inventoryKey };
       return status;
     },
     async share(options, work) {
       while (inFlight) {
-        if (!options.forceRefresh && inFlight.generation === generation) return await inFlight.promise;
+        if (!options.forceRefresh && inFlight.generation === generation) return await inFlight.join();
         await inFlight.promise.catch(() => {});
       }
-      const current = {
-        generation,
-        promise: work().then((status) => {
-          lookup.reportAuthMethod(status);
-          return status;
-        }),
-      };
+      // Shared and cached: it runs to its end whoever stopped waiting.
+      const shared = startSharedWork(async () => {
+        const status = await work();
+        lookup.reportAuthMethod(status);
+        return status;
+      });
+      const current = { ...shared, generation };
       inFlight = current;
       try {
         return await current.promise;
