@@ -4585,6 +4585,8 @@ export const CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT = `Cancelled. Someone used its
  * delete it: without it, such a computer is kept (`keptComputerId`).
  */
 export const CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER = "deleteComputer=1";
+/** Beside it, the computer the person said yes to: a Retry can have put another one in its place since. */
+export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
 /**
  * The query field a client sends on every `/cloud/launches` call when it
  * knows OpenCode Zen's free model at the sign-in step: `?zenFreeModel=1`.
