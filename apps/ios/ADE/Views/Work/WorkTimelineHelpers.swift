@@ -3103,7 +3103,7 @@ func workApplyingTurnFolds(
   // A restart notice quiets its turn-end line even when the turn does not
   // fold, so the pass still runs for the notice alone.
   guard !plans.isEmpty || !restartInterruptedTurnIds.isEmpty else {
-    return workFoldRepeatedErrorCards(workMergeFailedTurnEndMarkersIntoErrorCards(entries, toolActivity: toolActivity))
+    return workFoldRepeatedErrorCards(workMergeFailedTurnEndMarkersIntoErrorCards(entries, toolActivity: toolActivity), toolActivity: toolActivity)
   }
 
   var foldByStart: [Int: WorkTurnFoldModel] = [:]
@@ -3150,7 +3150,7 @@ func workApplyingTurnFolds(
     }
     result.append(entry)
   }
-  return workFoldRepeatedErrorCards(workMergeFailedTurnEndMarkersIntoErrorCards(result, toolActivity: toolActivity))
+  return workFoldRepeatedErrorCards(workMergeFailedTurnEndMarkersIntoErrorCards(result, toolActivity: toolActivity), toolActivity: toolActivity)
 }
 
 /// What an error card offers beyond Retry. A later error of a turn folds into
@@ -3170,7 +3170,10 @@ private func workErrorCardRecovery(_ card: WorkEventCardModel) -> String? {
 /// - A retry that sends the same message and fails the same way folds into the
 ///   newest failure, which counts them ("×2"). So does the same failure again
 ///   with no new message between. Anything else in between ends the run.
-func workFoldRepeatedErrorCards(_ entries: [WorkTimelineEntry]) -> [WorkTimelineEntry] {
+func workFoldRepeatedErrorCards(
+  _ entries: [WorkTimelineEntry],
+  toolActivity: WorkTurnToolActivityIndex? = nil
+) -> [WorkTimelineEntry] {
   let errorCount = entries.reduce(into: 0) { count, entry in
     if case .eventCard(let card) = entry.payload, card.kind == "error" { count += 1 }
   }
@@ -3269,8 +3272,7 @@ func workFoldRepeatedErrorCards(_ entries: [WorkTimelineEntry]) -> [WorkTimeline
       let markerTurnId = marker.turnId.hasPrefix("fallback-") ? nil : normalizedWorkTurnId(marker.turnId)
       guard let earlier = run else { continue }
       let otherTurn = markerTurnId != nil && earlier.turnId != nil && markerTurnId != earlier.turnId
-      // A line that still leads to proof or sources is never dropped.
-      if otherTurn || earlier.marker != nil || marker.proofCount > 0 || marker.sourceCount > 0 {
+      if otherTurn || earlier.marker != nil || workTurnEndMarkerHoldsMore(marker, toolActivity: toolActivity) {
         run = nil
       } else {
         run?.marker = index
@@ -3288,6 +3290,21 @@ func workFoldRepeatedErrorCards(_ entries: [WorkTimelineEntry]) -> [WorkTimeline
     guard let card = cards[index] else { return entry }
     return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .eventCard(card), turnId: entry.turnId)
   }
+}
+
+/// The turn-end line holds something its error card does not: proof, sources,
+/// token usage, or the turn's tools and files. Finished tools show nowhere
+/// else in the thread, so such a line is never dropped.
+private func workTurnEndMarkerHoldsMore(_ marker: WorkTurnEndMarker, toolActivity: WorkTurnToolActivityIndex?) -> Bool {
+  if marker.proofCount > 0 || marker.sourceCount > 0 { return true }
+  if !marker.workSummaryInFold {
+    if toolActivity?.completedByTurnId[marker.turnId]?.members.isEmpty == false { return true }
+    if toolActivity?.completedFilesByTurnId[marker.turnId]?.files.isEmpty == false { return true }
+  }
+  guard let usage = marker.usage else { return false }
+  return workTurnTokenCount(usage.inputTokens) != nil
+    || workTurnTokenCount(usage.outputTokens) != nil
+    || workTurnTokenCount(usage.cacheReadTokens) != nil
 }
 
 /// Folds a failed turn's end marker (`Grok 4.5 · ran 2.7s · Failed`) into its
@@ -3378,22 +3395,7 @@ func workMergeFailedTurnEndMarkersIntoErrorCards(
       turnId: errorEntry.turnId
     )
 
-    let hasProofOrSources = marker.proofCount > 0 || marker.sourceCount > 0
-    let hasUnfoldedWork: Bool = {
-      guard !marker.workSummaryInFold else { return false }
-      let toolCount = toolActivity?.completedByTurnId[marker.turnId]?.members.count ?? 0
-      let fileCount = toolActivity?.completedFilesByTurnId[marker.turnId]?.files.count ?? 0
-      return toolCount > 0 || fileCount > 0
-    }()
-
-    let hasDisplayableUsage: Bool = {
-      guard let usage = marker.usage else { return false }
-      return workTurnTokenCount(usage.inputTokens) != nil
-        || workTurnTokenCount(usage.outputTokens) != nil
-        || workTurnTokenCount(usage.cacheReadTokens) != nil
-    }()
-
-    if !hasProofOrSources && !hasUnfoldedWork && !hasDisplayableUsage {
+    if !workTurnEndMarkerHoldsMore(marker, toolActivity: toolActivity) {
       droppedMarkerIndices.insert(markerIndex)
     } else {
       // Keep the row solely for its proof/sources/tool toggles, quieted so it
