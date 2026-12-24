@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { LaneTemplate } from "../../../shared/types";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
+import { createLaneTemplateService } from "./laneTemplateService";
 import { createNewLaneSettingsStore, type NewLaneAccountStore } from "./newLaneSettingsStore";
 
 // Cross-machine contract: the account store is shared with older brains,
@@ -48,6 +49,24 @@ describe("keys in lane templates", () => {
     expect(JSON.stringify([...store.rows.values()])).not.toContain("new");
     fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+// Agents write templates by hand: one with a wrong form was saved, and the lane's setup then said "completed" with nothing run.
+it("a template with a wrong form is refused by the name of its field, and one saved before can still be deleted", () => {
+  const store = memoryStore();
+  const newLaneSettings = settings(store);
+  const templates = createLaneTemplateService({ logger: { info: () => {} } as never, newLaneSettings });
+  const save = (fields: Record<string, unknown>) => () => templates.saveTemplate({ id: "web", name: "Web", ...fields } as LaneTemplate);
+  expect(save({ setupScript: "npm install" })).toThrow(/"setupScript"/);
+  expect(save({ setupScript: { commands: "npm install" } })).toThrow(/"setupScript"/);
+  expect(save({ copyPaths: [".vscode"] })).toThrow(/"copyPaths"/);
+  expect(templates.listTemplates()).toEqual([]);
+  save({ copyPaths: [{ source: ".vscode" }], setupScript: { commands: ["npm install"], linuxCommands: [] }, portRange: { start: 3000, end: 3099 } })();
+  expect(templates.listTemplates()).toHaveLength(1);
+
+  store.set("here", "lanes.templates", [{ id: "old", name: "Old", setupScript: "npm install" }]);
+  templates.deleteTemplate("old");
+  expect(templates.listTemplates()).toEqual([]);
 });
 
 const VARS = { version: { source: "agent" as const, agentInstruction: "The release", needsTools: true } };

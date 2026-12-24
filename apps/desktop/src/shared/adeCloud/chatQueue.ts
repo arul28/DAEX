@@ -57,12 +57,14 @@ export function queuedMessageOpen(message: Pick<CloudChatQueuedMessage, "state">
 }
 
 /**
- * A refusal that no later try of a kept message changes. Any other answer (a
- * chat with no saved copy yet, a computer that moves, "wait a moment") is tried again.
+ * A refusal that no later try of a kept message changes until the person does
+ * something (the server's codes: `CLOUD_REFUSAL_CODES` in the account server's
+ * `cloud/contract.ts`). Any other answer (a chat with no saved copy yet, a
+ * computer that moves, too many computers awake, "wait a moment") is tried again.
  */
 export const FINAL_QUEUE_REFUSAL_CODES: ReadonlySet<string | null> = new Set([
-  "no_credits",
-  "too_many_awake",
+  "out_of_hours",
+  "over_plan_disk",
   "computer_unavailable",
   "plan_past_due",
   "account_blocked",

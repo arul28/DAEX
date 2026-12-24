@@ -362,13 +362,17 @@ const HELD_DELIVERED_SHOW_MS = 10 * 60_000;
  * bubble back for the brain's kept copy (its time and send id), so the pane
  * merges them into one message instead of showing it twice.
  */
-const shownHeldStarts = new Map<BotId, Array<{ text: string; at: number; envelope: AgentChatEventEnvelope }>>();
+/** `taken`: the brain answered that it has it, so it is no longer there only once it was sent on or refused. */
+const shownHeldStarts = new Map<BotId, Array<{ text: string; at: number; envelope: AgentChatEventEnvelope; taken?: boolean }>>();
+/** Open pages of a connected scout: a message handed on reaches their chat by itself, so its waiting bubble goes. */
+const handedOnListeners = new Map<BotId, Set<(messageIds: string[]) => void>>();
 /** Hosted web client (no local computer): start messages held in memory + tab-scoped sessionStorage while the scout's cloud computer boots. */
 type WebPendingStartEntry = { text: string; at: string; clientSendId: string; paneSessionId: string; envelope: AgentChatEventEnvelope };
 const webPendingStarts = new Map<BotId, WebPendingStartEntry[]>();
 const WEB_PENDING_STORAGE_KEY = "daex.webPendingBotStarts.v1";
 const WEB_PENDING_MAX_AGE_MS = 60 * 60_000;
 const WEB_PENDING_MAX_PER_BOT = 20;
+const WAITED_AN_HOUR = `${BRAND.NAME} couldn't deliver this message within an hour.`;
 
 /** Kept messages that will not be sent, each with why, until the person puts the words back or drops them. The brain keeps the desktop's; this tab keeps the web's. */
 const refusedSends = new Map<BotId, RefusedSend[]>();
@@ -398,7 +402,19 @@ async function readBrainHeld(botId: BotId): Promise<BrainHeld[]> {
   if (held.length || refused.length) brainKeeps.add(botId);
   else brainKeeps.delete(botId);
   setRefusedSends(botId, refused);
+  const pages = handedOnListeners.get(botId);
+  const shown = shownHeldStarts.get(botId) ?? [];
+  const handedOn = shown.filter((each) => each.taken && !held.some((entry) =>
+    entry.clientSendId ? entry.clientSendId === heldEnvelopeSendId(each.envelope) : entry.text === each.text));
+  if (pages?.size && handedOn.length) {
+    shownHeldStarts.set(botId, shown.filter((each) => !handedOn.includes(each)));
+    noteHandedOn(botId, handedOn.flatMap((each) => heldEnvelopeSendId(each.envelope) ?? []));
+  }
   return held;
+}
+
+function noteHandedOn(botId: BotId, messageIds: string[]): void {
+  for (const page of [...handedOnListeners.get(botId) ?? []]) page(messageIds);
 }
 
 let webPendingHydrated = false;
@@ -509,7 +525,7 @@ function hydrateWebPendingStarts(): void {
         if (!text || !clientSendId || seenIds.has(clientSendId) || !Number.isFinite(parsedAt)) continue;
         seenIds.add(clientSendId);
         if (parsedAt < cutoff) {
-          setRefusedSends(botId as BotId, [...refusedSends.get(botId as BotId) ?? [], { messageId: clientSendId, text, error: `${BRAND.NAME} couldn't deliver this message within an hour.` }]);
+          setRefusedSends(botId as BotId, [...refusedSends.get(botId as BotId) ?? [], { messageId: clientSendId, text, error: WAITED_AN_HOUR }]);
           continue;
         }
         restored.push({ text, at, clientSendId, paneSessionId, envelope: heldEnvelope(paneSessionId, text, at, clientSendId) });
@@ -687,6 +703,10 @@ async function sendWebPendingStarts(botId: BotId): Promise<void> {
     const current = webPendingStarts.get(botId);
     const next = current?.[0];
     if (!next) break;
+    if (Date.now() - Date.parse(next.at) > WEB_PENDING_MAX_AGE_MS) {
+      refuseWebPending(botId, next, WAITED_AN_HOUR);
+      continue;
+    }
     // Re-read the scout's current home & session on every iteration so a
     // mid-flush move never sends a queued message to its former computer.
     const snap = botsSnapshot();
@@ -728,21 +748,29 @@ async function sendWebPendingStarts(botId: BotId): Promise<void> {
           { text: next.text, provider: null, modelId: null },
         );
       }
-      const remaining = (webPendingStarts.get(botId) ?? []).filter((entry) => entry.clientSendId !== next.clientSendId);
-      if (remaining.length) webPendingStarts.set(botId, remaining);
-      else webPendingStarts.delete(botId);
+      dropWebPending(botId, next.clientSendId);
       persistWebPendingStarts();
+      noteHandedOn(botId, [next.clientSendId]);
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       // Anything but a refusal for good: kept, and tried again on the next bots registry update.
       if (typeof code !== "string" || !FINAL_QUEUE_REFUSAL_CODES.has(code)) break;
-      const remaining = (webPendingStarts.get(botId) ?? []).filter((entry) => entry.clientSendId !== next.clientSendId);
-      if (remaining.length) webPendingStarts.set(botId, remaining);
-      else webPendingStarts.delete(botId);
-      setRefusedSends(botId, [...refusedSends.get(botId) ?? [], { messageId: next.clientSendId, text: next.text, error: (error as Error).message }]);
-      persistWebPendingStarts();
+      refuseWebPending(botId, next, (error as Error).message);
     }
   }
+}
+
+function dropWebPending(botId: BotId, clientSendId: string): void {
+  const remaining = (webPendingStarts.get(botId) ?? []).filter((entry) => entry.clientSendId !== clientSendId);
+  if (remaining.length) webPendingStarts.set(botId, remaining);
+  else webPendingStarts.delete(botId);
+}
+
+/** This tab stops trying: the message stays with its reason and holds back no other. */
+function refuseWebPending(botId: BotId, entry: { clientSendId: string; text: string }, error: string): void {
+  dropWebPending(botId, entry.clientSendId);
+  setRefusedSends(botId, [...refusedSends.get(botId) ?? [], { messageId: entry.clientSendId, text: entry.text, error }]);
+  persistWebPendingStarts();
 }
 
 function ensureWebPendingFlushListener(): void {
@@ -1161,15 +1189,20 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     const kept = () => (isWebClientMode() ? webPendingStarts : shownHeldStarts).get(botId)
       ?.some((entry) => entry.envelope === envelope) ?? false;
     try {
-      if (!isWebClientMode()) await startOnBrain(text, clientSendId, behind);
-      else if (!behind) await startWebLaunch(clientSendId);
+      if (!isWebClientMode()) {
+        await startOnBrain(text, clientSendId, behind);
+        const shown = shownHeldStarts.get(botId)?.find((entry) => entry.envelope === envelope);
+        if (shown) shown.taken = true;
+        // Sent on at once: the chat brings the real message, so no bubble comes.
+        if (behind && !home.resting) await readBrainHeld(botId).catch(() => undefined);
+      } else if (!behind) await startWebLaunch(clientSendId);
     } catch (error) {
       heldNow.delete(clientSendId);
       forgetShownStart(botId, envelope);
       if (!wasQueued) forgetBotSendQueued(botId);
       throw error;
     }
-    // Cancelled while the call was out: no bubble comes back.
+    // Cancelled or sent on while the call was out: no bubble comes back.
     if (!kept()) return;
     noteBotSendQueued(botId);
     noteQueuedByAccount(sessionId);
@@ -1223,6 +1256,8 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
 
   /** While an earlier message is still kept for this cloud scout, a new one waits behind it. No answer (no brain, an older one): it goes on as it always did. */
   const mustWait = async (args: Record<string, unknown>): Promise<boolean> => {
+    // One that lives on a computer of the person now: nothing kept for its cloud computer goes there.
+    if (botsSnapshot().byId.get(botId)?.home?.kind !== "cloud") return false;
     if (!home.machineKey || !home.sessionId || !(await hasHeldStarts(botId).catch(() => false))) return false;
     if (hasFiles(args)) throw new Error("An earlier message still waits to be sent. Send files once it's gone, or cancel it first.");
     return true;
@@ -1457,6 +1492,8 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       const stop = home.projectPin ? subscribePushed(home.projectPin, listener) : chatPush.subscribe(listener);
       // A message kept behind an earlier one shows as its queued bubble here too.
       const stopResting = listenResting(botId, listener);
+      const pages = handedOnListeners.get(botId) ?? new Set();
+      handedOnListeners.set(botId, pages.add(dropTakenBack));
       if (options?.onResync) resyncs.set(listener, options.onResync);
       liveEventListeners += 1;
       return () => {
@@ -1464,7 +1501,10 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
         stop();
         stopResting();
         liveEventListeners = Math.max(0, liveEventListeners - 1);
-        if (liveEventListeners === 0) stopSettleQueued();
+        if (liveEventListeners === 0) {
+          pages.delete(dropTakenBack);
+          stopSettleQueued();
+        }
       };
     },
   } satisfies PartialAgentChatApi;

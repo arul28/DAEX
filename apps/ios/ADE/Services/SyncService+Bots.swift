@@ -1424,7 +1424,12 @@ extension SyncService {
   /// delivery when the scout wakes, go to the scout's own computer, so the copy
   /// would go on saying that a message was not sent. It stays here also when
   /// that copy can't be dropped now.
+  ///
+  /// Only for a scout with no chat yet: that page shows a stopped message with
+  /// its reason. A chat page has no place for one, and would send it unasked;
+  /// there the computer that kept it goes on showing it.
   func takeRefusedFirstMessages(_ bot: BotSummary) async {
+    guard nonEmptyTrimmed(bot.status?.sessionId) == nil, !botHomeView(bot).live else { return }
     for kept in await keptFirstMessages(bot) {
       for message in kept.refused {
         guard BotsStore.shared.holdFirstMessage(message.text, for: bot.id, clientSendId: message.id) else { continue }

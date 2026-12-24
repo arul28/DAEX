@@ -681,7 +681,10 @@ describe("asks kept for a resting cloud home", () => {
     answer = (text) => (text === "one" ? Object.assign(new Error("It moves."), { code: "computer_busy", status: 409 }) : null);
     await router.flushDeferred();
     expect(sent).toEqual([]);
-    answer = (text) => (text === "one" ? Object.assign(new Error("No credits left."), { code: "no_credits", status: 402 }) : null);
+    answer = (text) => (text === "one" ? Object.assign(new Error("Too many are awake."), { code: "too_many_awake", status: 429 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("No credits left."), { code: "out_of_hours", status: 402 }) : null);
     await router.flushDeferred();
     expect(sent).toEqual(["two"]);
     expect(await read()).toMatchObject({ held: [], refused: [{ id: "id-one", text: "one", reason: "No credits left." }] });
@@ -707,6 +710,14 @@ describe("asks kept for a resting cloud home", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sendChatMessage.mock.calls.length).toBe(tries + 1);
     expect(sent.at(-1)).toBe("five");
+
+    // Two that overlap: the first one fails for a moment after the second was typed.
+    answer = (text) => (text === "six" ? new Error("network") : null);
+    await Promise.all([start("six"), start("seven")]);
+    expect(sent.at(-1)).toBe("five");
+    answer = () => null;
+    await router.flushDeferred();
+    expect(sent.slice(-2)).toEqual(["six", "seven"]);
 
     for (const clientSendId of ["id-one", "id-three"]) await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId } }, person);
     expect(await read()).toEqual({ held: [] });

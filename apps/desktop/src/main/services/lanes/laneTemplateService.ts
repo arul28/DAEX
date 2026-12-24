@@ -4,8 +4,40 @@ import type {
 } from "../../../shared/types";
 
 import type { Logger } from "../logging/logger";
+import { LANE_SETUP_PLATFORM_FIELDS } from "../../../shared/laneSetupPlatform";
 import { restoreHiddenLaneTemplateSecrets } from "./laneTemplateSecrets";
 import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
+
+const isText = (value: unknown): boolean => typeof value === "string";
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const listOf = (item: (value: unknown) => boolean) => (value: unknown): boolean => Array.isArray(value) && value.every(item);
+/** An object whose named fields, when set, each pass their check. */
+const objectWith = (fields: Record<string, (value: unknown) => boolean>, required: readonly string[] = []) => (value: unknown): boolean =>
+  isObject(value) && Object.entries(fields).every(([field, ok]) => (value[field] == null ? !required.includes(field) : ok(value[field])));
+const commandLists = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map((field) => [field.commandsKey, listOf(isText)]));
+const scriptPaths = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map((field) => [field.scriptKey, isText]));
+const fromTo = listOf(objectWith({ source: isText, dest: isText }, ["source", "dest"]));
+
+/** The right form of each field: one written another way would be saved, and then run nothing or break the lane's setup. */
+const TEMPLATE_FORMS: Record<string, { ok: (value: unknown) => boolean; form: string }> = {
+  name: { ok: isText, form: '"Web"' },
+  envFiles: { ok: fromTo, form: '[{ "source": ".env.example", "dest": ".env" }]' },
+  docker: { ok: objectWith({ composePath: isText, services: listOf(isText), projectPrefix: isText }), form: '{ "composePath": "docker-compose.yml", "services": ["db"] }' },
+  dependencies: { ok: listOf(objectWith({ command: listOf(isText), cwd: isText }, ["command"])), form: '[{ "command": ["npm", "install"], "cwd": "apps/web" }]' },
+  mountPoints: { ok: fromTo, form: '[{ "source": "agent-profiles/default.json", "dest": "profile.json" }]' },
+  copyPaths: { ok: listOf(objectWith({ source: isText, dest: isText }, ["source"])), form: '[{ "source": ".vscode/settings.json" }]' },
+  portRange: { ok: objectWith({ start: Number.isFinite, end: Number.isFinite }, ["start", "end"]), form: '{ "start": 3000, "end": 3099 }' },
+  envVars: { ok: (value) => isObject(value) && Object.values(value).every(isText), form: '{ "NODE_ENV": "development" }' },
+  setupScript: { ok: objectWith({ ...commandLists, ...scriptPaths, steps: listOf(objectWith(commandLists)) }), form: '{ "commands": ["npm install"] }' },
+};
+
+function assertTemplateForm(template: LaneTemplate): void {
+  if (!isObject(template) || !isText(template.id) || !template.id.trim()) throw new Error('A lane template needs an "id", such as "web".');
+  for (const [field, { ok, form }] of Object.entries(TEMPLATE_FORMS)) {
+    const value = (template as Record<string, unknown>)[field];
+    if (value != null && !ok(value)) throw new Error(`The lane template wasn't saved: "${field}" has the wrong form. Write it like this: ${form}`);
+  }
+}
 
 /**
  * Lane templates and the default one.
@@ -56,6 +88,7 @@ export function createLaneTemplateService({
   }
 
   function saveTemplate(template: LaneTemplate): void {
+    assertTemplateForm(template);
     const own = newLaneSettings.getTemplates().filter((entry) => entry.id !== template.id);
     newLaneSettings.setTemplates([...own, restoreHiddenLaneTemplateSecrets(template, getTemplate(template.id))]);
     logger.info("lane_template.saved", { templateId: template.id });

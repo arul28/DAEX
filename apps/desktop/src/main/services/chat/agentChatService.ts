@@ -16018,10 +16018,10 @@ export function createAgentChatService(args: {
       }, call)).then(config => ({ ...servers, [DAEX_APPS_MCP_SERVER_NAME]: config }));
     };
     if (!renewable.length && !appsWarm) return attachApps();
-    const renewAll = renewMcpSignInsForLaunch(renewable, (entry) => args.resolveMcpAuthToken!(entry.url, {
+    const renewAll = renewable.length ? renewMcpSignInsForLaunch(renewable, (entry) => args.resolveMcpAuthToken!(entry.url, {
       serverName: entry.name,
       ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
-    }));
+    })) : null;
     return Promise.all([renewAll, appsWarm]).then(() => attachApps());
   };
 

@@ -54,6 +54,8 @@ describe("the user's MCP servers at launch", () => {
         await vi.advanceTimersByTimeAsync(10_000);
         return await start;
       };
+      // One that fails at once held nobody up: the next start still waits for the renewal.
+      expect(await waited(async () => { throw new Error("offline"); })).toBe(0);
       let answerLate!: (answer: { accessToken: string }) => void;
       expect(await waited(() => new Promise((resolve) => { answerLate = resolve; }))).toBe(10_000);
       const tried = vi.fn(() => new Promise<never>(() => {}));

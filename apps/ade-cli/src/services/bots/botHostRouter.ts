@@ -2016,6 +2016,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     if (!result.accepted) throw new Error(result.message);
   };
 
+  /** The last send of each scout in `queuePersonStart`: the next one waits for it. */
+  const personStartTurns = new Map<BotId, Promise<unknown>>();
+
   /**
    * The person's first message to a new scout on a resting DAEX Cloud home
    * this brain can't reach directly: the account's queue keeps it as the
@@ -2053,31 +2056,36 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
     }
     if (!(await deps.cloudApi())) throw new BotCallError(`Sign in to ${BRAND.NAME} to reach ${bot.name} on ${BRAND.CLOUD_NAME}.`, "home_offline");
-    // Messages still kept here were typed first, so they go first. While one still waits, this one waits behind it.
-    if (heldStarts(botId).length) await flushDeferred();
-    if (heldStarts(botId).length) {
-      const stored = keptForLater(entry, false);
-      if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
+    // One at a time: a message that comes while an earlier one is out waits for its answer, so it can't pass it.
+    const turn = (personStartTurns.get(botId) ?? Promise.resolve()).then(async (): Promise<{ delivery: "queued_cloud"; launchId: string | null }> => {
+      // Messages still kept here were typed first, so they go first. While one still waits, this one waits behind it.
+      if (heldStarts(botId).length) await flushDeferred();
+      if (heldStarts(botId).length) {
+        const stored = keptForLater(entry, false);
+        if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
+        return { delivery: "queued_cloud", launchId: null };
+      }
+      const sent = await sendPersonStart(bot, resolution.home, text, requestId);
+      if (sent.outcome === "gone") {
+        await clearGoneCloudHome(bot.id, resolution.home);
+        const stored = await relaunchAndDefer(entry, bot, false, { surfaceLaunchError: true, launchId: requestedLaunchId, adProofMessageId });
+        if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
+        return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
+      }
+      if (sent.outcome === "refused") {
+        throw new BotCallError(sent.message, sent.code);
+      }
+      // Sent again after a refusal: the refused copy is over.
+      if (sent.outcome === "sent") deferred.remove(botId, requestId);
+      // Not taken now: kept here and sent when the scout's home or status changes.
+      if (sent.outcome === "failed") {
+        const stored = keptForLater(entry, false);
+        if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
+      }
       return { delivery: "queued_cloud", launchId: null };
-    }
-    const sent = await sendPersonStart(bot, resolution.home, text, requestId);
-    if (sent.outcome === "gone") {
-      await clearGoneCloudHome(bot.id, resolution.home);
-      const stored = await relaunchAndDefer(entry, bot, false, { surfaceLaunchError: true, launchId: requestedLaunchId, adProofMessageId });
-      if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
-      return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
-    }
-    if (sent.outcome === "refused") {
-      throw new BotCallError(sent.message, sent.code);
-    }
-    // Sent again after a refusal: the refused copy is over.
-    if (sent.outcome === "sent") deferred.remove(botId, requestId);
-    // Not taken now: kept here and sent when the scout's home or status changes.
-    if (sent.outcome === "failed") {
-      const stored = keptForLater(entry, false);
-      if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
-    }
-    return { delivery: "queued_cloud", launchId: null };
+    });
+    personStartTurns.set(botId, turn.catch(() => undefined));
+    return await turn;
   };
 
   type PersonStartSendOutcome =
@@ -2116,7 +2124,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (code === CLOUD_BOT_COMPUTER_GONE_CODE) return { outcome: "gone" };
       const status = isRecord(error) && typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : null;
       const message = error instanceof Error && error.message.trim() ? error.message.trim() : "";
-      const permanentRefusal = FINAL_QUEUE_REFUSAL_CODES.has(code)
+      // The awake cap passes: a kept message is tried again, but the person who sends now is told.
+      const permanentRefusal = FINAL_QUEUE_REFUSAL_CODES.has(code) || code === "too_many_awake"
         || (status !== null && status >= 400 && status < 500 && !PERSON_START_TRANSIENT_STATUSES.has(status) && Boolean(message));
       if (permanentRefusal) {
         logger.warn("bots.person_start_refused", { botId: bot.id, code, status, error: message || errorText(error) });
