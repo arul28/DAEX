@@ -138,11 +138,13 @@ describe("check-test-hygiene", () => {
           await new Promise(function (resolve) {
             globalThis.setTimeout(resolve, 50);
           });
+          await new Promise((resolve, reject) => setTimeout(resolve, 50));
+          await Promise.race([work, new Promise((_, reject) => setTimeout(() => reject(new Error("late")), 50))]);
           expect(1).toBe(1);
         });
       });
     `;
-    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 5 });
+    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 6 });
   });
 
   it("flags focused and skipped parameterized tables while allowing skipIf and runIf", () => {
@@ -172,6 +174,11 @@ describe("check-test-hygiene", () => {
       "b.test.ts": { "no-over-mocked-test": 1 },
     });
     assert.equal(regressed.grown.length, 2);
+
+    // Two merged branches each grew this suite by one line and recorded 1601.
+    const suite = (lines) => ({ "big.test.ts": { "no-kitchen-sink-test": lines } });
+    assert.deepEqual(compareHygieneCounts(suite(1601), suite(1602), () => 1602).grown, []);
+    assert.equal(compareHygieneCounts(suite(1601), suite(1603), () => 1602).grown[0].before, 1602);
   });
 
   it("counts each table row as a test, and only real test calls", () => {
@@ -184,7 +191,8 @@ describe("check-test-hygiene", () => {
       ["a named table", `const CASES: Array<[number, () => string]> = [\n${rows(3)}\n];\nit.each(CASES)("case %s", () => {});`, false],
       ["a tagged table", "it.each`\n a | b\n ${1} | ${2}\n ${3} | ${4}\n ${5} | ${6}\n`('case $a', () => {});", false],
       ["one test in a three-row suite table", `describe.each([\n${rows(3)}\n])("suite %s", () => { it("one", () => {}); });`, false],
-      ["an unreadable table", `it.each(importedCases)("case %s", () => {});`, true],
+      ["a table after a comment", `it.each(// both\n[\n${rows(2)}\n])("case %s", () => {});`, true],
+      ["a table built elsewhere", `it.each(importedCases)("case %s", () => {});`, false],
       ["one call beside text that looks like tests", `it("one", () => { /a/.test(b); }); // it(1) it(2)\nconst s = "it(3)";`, true],
       ["three modified calls", `it.concurrent("a", f); it.skipIf(win)("b", f); test("c", (t) => t.test("d", f));`, false],
     ]) {

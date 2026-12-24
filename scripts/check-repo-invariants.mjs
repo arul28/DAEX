@@ -425,7 +425,7 @@ export function checkDestructiveKvDbMigrationsDiff({
   );
 }
 
-function resolveBaseRef(root, explicitBaseRef) {
+export function resolveBaseRef(root, explicitBaseRef) {
   const candidates = explicitBaseRef
     ? [explicitBaseRef]
     : [
@@ -1479,7 +1479,7 @@ const UNCALLED_UNDERSCORE_FUNCTIONS = new Set([
 /** Lines `git grep` finds in tracked and new files under `root`, whatever the person's git settings add to them. */
 function gitGrep(root, args) {
   try {
-    return execFileSync("git", ["grep", "--untracked", "--no-color", "--no-column", "--no-line-number", ...args], {
+    return execFileSync("git", ["grep", "--untracked", "--no-recurse-submodules", "--no-color", "--no-column", "--no-line-number", ...args], {
       cwd: root,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
@@ -1498,14 +1498,14 @@ function gitGrep(root, args) {
  */
 export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const declared = new Map();
-  for (const line of gitGrep(root, ["-nE", "^(export )?(async )?function[*]? *_", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
-    const [, file, lineNumber, name] = /^(.+?):(\d+):.*?function\*? *(_[\w$]*)/.exec(line);
+  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?(\\(.*\\).*=>|function))", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+    const [, file, lineNumber, name] = /^(.+?):(\d+):.*?(?:function\*?|const) *(_[\w$]*)/.exec(line);
     if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
   }
   if (declared.size === 0) return [];
   const mentions = new Map();
   const names = [...declared.keys()].flatMap((name) => ["-e", name]);
-  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].flatMap((ext) => [`apps/*.${ext}`, `packages/*.${ext}`, `scripts/*.${ext}`]);
+  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
   for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
     if (/^\s*(?:\/\/|\/?\*|import\s)/.test(line)) continue;
     for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);

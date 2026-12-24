@@ -23,14 +23,18 @@
  *      row of an `it.each` table counts as one test.
  *   8. `no-kitchen-sink-test`: tests must not exceed 1,500 lines, and a suite
  *      that already does must not grow by a single line. The recorded number is
- *      the file's exact line count.
+ *      the file's exact line count. A branch answers only for its own growth:
+ *      when main already holds more lines than the baseline, main's count is
+ *      the limit, so two merged branches that grew one suite do not fail the
+ *      next one.
  *   9. `no-ios-ui-or-sleep-test`: Swift tests must not add
  *      `UIHostingController`, `Task.sleep`, `Thread.sleep`, or `XCTSkipUnless`
  *      dormant suites.
  *
  * Every JavaScript, TypeScript and Swift test file git knows about is checked,
  * in any folder, so a new package or script folder is covered from its first
- * test.
+ * test. Honest code must not fail, so a table this script cannot read is never
+ * a splinter.
  *
  * Existing counts are recorded in `scripts/test-hygiene-baseline.json` and may
  * only stay flat or decrease. Run `--update` to rewrite the baseline; it prints
@@ -40,6 +44,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { resolveBaseRef } from "./check-repo-invariants.mjs";
 
 const DEFAULT_ROOT = process.cwd();
 const DEFAULT_BASELINE = path.join(DEFAULT_ROOT, "scripts", "test-hygiene-baseline.json");
@@ -48,6 +53,7 @@ const TS_TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const COMPONENT_TEST_FILE_RE = /\.(?:test|spec)\.[jt]sx$/;
 // Every Swift file in a test target: `apps/ios/ADETests/…`, `native/*/Tests/…`.
 const SWIFT_TEST_FILE_RE = /(?:^|\/)\w*Tests\/.*\.swift$/;
+const KITCHEN_SINK_RULE = "no-kitchen-sink-test";
 const KITCHEN_SINK_LINE_LIMIT = 1500;
 const SPLINTER_TEST_LIMIT = 2;
 
@@ -58,13 +64,18 @@ const SOURCE_READ_RE =
   /(?<!\bade\.files\.)\b(?:readFileSync|readFile)\s*\([^)\n;]{0,240}?(?:\.(?:ts|tsx|swift|css)\b|\.github[^)\n;]{0,120}?\.ya?ml\b)/g;
 
 const DOM_RENDER_RE =
-  /@vitest-environment\s+(?:jsdom|happy-dom)\b|from\s+["']@testing-library\/react["']|\brenderTo(?:StaticMarkup|String)\s*\(/;
+  /@vitest-environment\s+(?:jsdom|happy-dom)\b|["']@testing-library\/react(?:\/pure)?["']|\brenderTo(?:StaticMarkup|String)\s*\(/;
 
 const SKIPPED_TEST_RE =
   /\b(?:it|test|describe)(?:\.(?:concurrent|sequential|fails|each\s*\([^)\n]*\)))*\.(?:skip|todo|only)(?:\.(?:each|concurrent|sequential|fails))*\s*(?:\(|`)/g;
 
 const WALL_CLOCK_SLEEP_AT_RE =
   /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:(?:\(\s*\w+(?:\s*:\s*[^)\n]+)?\s*\)|\w+)\s*=>|function\s*(?:\w+\s*)?\(\s*\w+(?:\s*:\s*[^)\n]+)?\s*\))\s*(?:\{\s*(?:return\s+)?)?(?:(?:globalThis|window)\.)?setTimeout\s*\(/;
+
+// A wait that also names `reject`. One that only rejects is a time limit, not a sleep.
+const TWO_PARAMETER_SLEEP_AT_RE =
+  /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*\(\s*(\w+)\s*,[^)\n]*\)\s*=>\s*\{?\s*(?:return\s+)?(?:(?:globalThis|window)\.)?setTimeout\s*\(\s*\1\b/;
+const SLEEP_IMPORT_RE = /\bimport\s*\{[^}]*\bsetTimeout\b[^}]*\}\s*from\s*["'](?:node:)?timers\/promises["']/;
 
 const BEFORE_HOOK_BRACE_RE = /\b(?:beforeEach|beforeAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
 const AFTER_HOOK_BRACE_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
@@ -244,8 +255,8 @@ function countWallClockSleeps(source) {
     }
 
     if (ch === "n" && source.startsWith("new", i)) {
-      const match = WALL_CLOCK_SLEEP_AT_RE.exec(source.slice(i, i + 200));
-      if (match) {
+      const wait = source.slice(i, i + 200);
+      if (WALL_CLOCK_SLEEP_AT_RE.test(wait) || TWO_PARAMETER_SLEEP_AT_RE.test(wait)) {
         const fakeActive = testTimerOverride !== null ? testTimerOverride === "fake" : suiteFakeTimerDepths.size > 0;
         if (!fakeActive) {
           count += 1;
@@ -297,17 +308,17 @@ function findCallParen(source, i) {
 
 /**
  * Rows in the table argument that opens at `open`: an array literal, or the name
- * of an array literal in the same file. A table this cannot read counts as one.
+ * of an array literal in the same file. Infinity for a table this cannot read.
  */
 function countTableRows(source, open) {
-  const literal = matchAt(/\(\s*(?=\[)/y, source, open);
+  const literal = matchAt(/\((?:\s|\/\/.*|\/\*[\s\S]*?\*\/)*(?=\[)/y, source, open);
   if (literal) return readGroup(source, open + literal[0].length).items;
   const name = matchAt(/\(\s*([A-Za-z_$][\w$]*)\s*\)/y, source, open)?.[1];
   const declared = name && new RegExp(`\\bconst\\s+${name.replaceAll("$", "\\$")}(?![\\w$])`).exec(source);
-  if (!declared) return 1;
+  if (!declared) return Infinity;
   const equals = findOutsideGroups(source, declared.index + declared[0].length, "=;");
   const value = matchAt(/=\s*(?=\[)/y, source, equals);
-  return value ? readGroup(source, equals + value[0].length).items : 1;
+  return value ? readGroup(source, equals + value[0].length).items : Infinity;
 }
 
 /**
@@ -368,7 +379,7 @@ export function analyzeSwiftTestSource(source) {
   }
   const lines = countLines(source);
   if (lines > KITCHEN_SINK_LINE_LIMIT) {
-    counts["no-kitchen-sink-test"] = lines;
+    counts[KITCHEN_SINK_RULE] = lines;
   }
   const testCases = source.match(SWIFT_TEST_CASE_RE)?.length ?? 0;
   if (testCases > 0 && testCases <= SPLINTER_TEST_LIMIT) {
@@ -397,7 +408,7 @@ export function analyzeTestSource(source, filePath = "") {
     counts["no-dom-render-test"] = 1;
   }
 
-  const sleeps = countWallClockSleeps(source);
+  const sleeps = countWallClockSleeps(source) + (SLEEP_IMPORT_RE.test(source) ? 1 : 0);
   if (sleeps > 0) {
     counts["no-wall-clock-sleep"] = sleeps;
   }
@@ -413,7 +424,7 @@ export function analyzeTestSource(source, filePath = "") {
 
   const lines = countLines(source);
   if (lines > KITCHEN_SINK_LINE_LIMIT) {
-    counts["no-kitchen-sink-test"] = lines;
+    counts[KITCHEN_SINK_RULE] = lines;
   }
 
   if (filePath) {
@@ -435,7 +446,11 @@ function listTestFiles(root) {
     windowsHide: true,
   })
     .split("\0")
-    .filter((rel) => (TS_TEST_FILE_RE.test(rel) || SWIFT_TEST_FILE_RE.test(rel)) && fs.existsSync(path.join(root, rel)))
+    .filter(
+      (rel) =>
+        (TS_TEST_FILE_RE.test(rel) || SWIFT_TEST_FILE_RE.test(rel)) &&
+        fs.statSync(path.join(root, rel), { throwIfNoEntry: false })?.isFile(),
+    )
     .sort();
 }
 
@@ -451,16 +466,40 @@ export function scanTestHygiene(root = DEFAULT_ROOT) {
   return counts;
 }
 
+/** Line count of `file` at the commit this branch left main; 0 when git cannot say. */
+function readLinesOnMain(root) {
+  let base;
+  return (file) => {
+    base ??= resolveBaseRef(root) ?? "";
+    if (!base) return 0;
+    try {
+      return countLines(
+        execFileSync("git", ["show", `${base}:${file}`], {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
+        }),
+      );
+    } catch {
+      return 0;
+    }
+  };
+}
+
 /**
  * `grown` lists every file/rule above its baseline, including files the baseline
  * never saw; `dropped` is how many recorded file/rule counts are now lower.
+ * `linesOnMain(file)` raises the limit of a suite that main already grew.
  */
-export function compareHygieneCounts(baseline, current) {
+export function compareHygieneCounts(baseline, current, linesOnMain = () => 0) {
   const grown = [];
   let dropped = 0;
   for (const [file, rules] of Object.entries(current)) {
     for (const [rule, after] of Object.entries(rules)) {
-      const before = baseline[file]?.[rule] ?? 0;
+      let before = baseline[file]?.[rule] ?? 0;
+      if (after > before && rule === KITCHEN_SINK_RULE) before = Math.max(before, linesOnMain(file));
       if (after > before) grown.push({ file, rule, before, after });
     }
   }
@@ -479,7 +518,7 @@ if (isDirectRun) {
   const update = process.argv.includes("--update");
   const current = scanTestHygiene(DEFAULT_ROOT);
   const baseline = JSON.parse(fs.readFileSync(DEFAULT_BASELINE, "utf8")).files ?? {};
-  const { grown, dropped } = compareHygieneCounts(baseline, current);
+  const { grown, dropped } = compareHygieneCounts(baseline, current, update ? undefined : readLinesOnMain(DEFAULT_ROOT));
   if (update) {
     fs.writeFileSync(DEFAULT_BASELINE, `${JSON.stringify({ version: 1, files: current }, null, 2)}\n`, "utf8");
     console.log(

@@ -120,9 +120,6 @@
     "apps/ade-cli/src/services/sync/expoMetroTunnelHost.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/sync/hostInstanceGuard.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/sync/syncHostService.test.ts": {
       "no-wall-clock-sleep": 16,
       "no-kitchen-sink-test": 11985
