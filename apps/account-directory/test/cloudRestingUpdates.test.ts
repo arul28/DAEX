@@ -222,6 +222,17 @@ describe("a wake update whose computer went to rest", () => {
       expect(hand(5_000)).toEqual(["handed", true]);
       expect(hand(5 * MINUTE)).toEqual(["handed", false]);
       expect(JSON.parse(fs.readFileSync(path.join(home, "cloud", "launch-join.json"), "utf8"))).toEqual({ launchId: "launch-1", join: "code-1" });
+
+      // A sign-in again ends what sign-in is there, which can only be another account's; a signed-out computer has none to end.
+      for (const [signedIn, ended] of [[true, true], [false, false]]) {
+        const log = path.join(home, "logout");
+        fs.rmSync(log, { force: true });
+        fs.writeFileSync(path.join(home, "bin", "ade"), `#!/bin/sh\n[ "$1" = logout ] && echo x > "${log}"\necho '${JSON.stringify({ signedIn }, null, 2)}'\n`, { mode: 0o755 });
+        expect(execFileSync("/bin/sh", ["-c", handCopyJoinCommand("launch-1", "code-1", "user_1")], {
+          encoding: "utf8", env: { ADE_HOME: home, HOME: home, PATH: `${path.join(home, "bin")}:/usr/bin:/bin` },
+        }).trim()).toBe("handed");
+        expect(fs.existsSync(log)).toBe(ended);
+      }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
