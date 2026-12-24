@@ -355,8 +355,8 @@ function takeCloudLaunchEnv(env: NodeJS.ProcessEnv = process.env): { launchId: s
 /** The env launch a join file replaced (`takeCloudLaunch`), under `$ADE_HOME`: left alone at every later start. */
 const REPLACED_ENV_LAUNCH_FILE = "cloud/launch-env-replaced";
 
-/** The join file's two values; the file is gone once this returns, read or not. */
-function takeCloudLaunchJoinFile(adeDir: string, logger: Logger): { launchId: string; joinCode: string } | null {
+/** The join file's values; the file is gone once this returns, read or not. */
+function takeCloudLaunchJoinFile(adeDir: string, logger: Logger): { launchId: string; joinCode: string; signInOf?: string } | null {
   const file = path.join(adeDir, CLOUD_LAUNCH_JOIN_FILE);
   let text: string;
   try {
@@ -372,10 +372,11 @@ function takeCloudLaunchJoinFile(adeDir: string, logger: Logger): { launchId: st
     logger.warn("cloud_boot_launch.join_file_left", { error: errorText(error) });
   }
   try {
-    const parsed = JSON.parse(text) as { launchId?: unknown; join?: unknown };
+    const parsed = JSON.parse(text) as { launchId?: unknown; join?: unknown; signInOf?: unknown };
     const launchId = typeof parsed.launchId === "string" ? parsed.launchId.trim().toLowerCase() : "";
     const joinCode = typeof parsed.join === "string" ? parsed.join.trim() : "";
-    if (isUuid(launchId) && joinCode) return { launchId, joinCode };
+    const signInOf = typeof parsed.signInOf === "string" ? parsed.signInOf.trim() : "";
+    if (isUuid(launchId) && joinCode) return { launchId, joinCode, ...(signInOf ? { signInOf } : {}) };
   } catch {
     // Read as unreadable below; the text holds the code, so it is never logged.
   }
@@ -400,6 +401,17 @@ function readReplacedEnvLaunch(adeDir: string): string | null {
 const TAKEN_FILE_LAUNCH_FILE = "cloud/launch-join-taken.json";
 /** `runCloudBootLaunch`'s state, under `$ADE_HOME` (`startCloudBootLaunch`). */
 const BOOT_STATE_FILE = "cloud/boot-launch.json";
+/** The same for a "Sign in again", so the computer's own launch keeps its state. */
+const SIGN_IN_STATE_FILE = "cloud/sign-in-again.json";
+
+/** What a brain start runs: a launch, or a "Sign in again" of the account `signInOf` and then the computer's own launch. */
+export type TakenCloudLaunch = {
+  launchId: string;
+  joinCode: string | null;
+  signInOf?: string;
+  /** With `signInOf` only: the launch a plain restart would go on with. */
+  ownLaunch?: { launchId: string; joinCode: string | null } | null;
+};
 
 function noteTakenFileLaunch(adeDir: string, launchId: string, env: NodeJS.ProcessEnv, logger: Logger): void {
   const host = env[HOST_INSTANCE_ENV]?.trim();
@@ -447,10 +459,18 @@ function takenFileLaunch(adeDir: string, env: NodeJS.ProcessEnv, logger: Logger)
  * - A restart after the file was read and before its launch ended goes on
  *   with that launch, with no code: signed in, it reports the launch done;
  *   not signed in, it can't join, and the server hands the file again.
+ * - A file that names an account (`signInOf`) is a "Sign in again" of this
+ *   same computer: it replaces no launch and is not gone on with after a
+ *   restart. The computer's own launch goes on after it (`ownLaunch`).
  */
-export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.ProcessEnv = process.env): { launchId: string; joinCode: string | null } | null {
+export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.ProcessEnv = process.env): TakenCloudLaunch | null {
   const fromEnv = takeCloudLaunchEnv(env);
   const fromFile = takeCloudLaunchJoinFile(adeDir, logger);
+  if (fromFile?.signInOf) {
+    const ownLaunch = takeOwnLaunch(adeDir, logger, env, fromEnv);
+    logger.info("cloud_boot_launch.sign_in_file_read", { launchId: fromFile.launchId, ownLaunch: ownLaunch?.launchId ?? null });
+    return { ...fromFile, ownLaunch };
+  }
   if (fromFile) {
     noteTakenFileLaunch(adeDir, fromFile.launchId, env, logger);
     if (fromEnv && fromEnv.launchId !== fromFile.launchId) {
@@ -465,6 +485,11 @@ export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.Proc
     logger.info("cloud_boot_launch.join_file_read", { launchId: fromFile.launchId, replacedEnvLaunch: fromEnv?.launchId ?? null });
     return fromFile;
   }
+  return takeOwnLaunch(adeDir, logger, env, fromEnv);
+}
+
+/** The launch of a start with no join file: the env's unless a file replaced it, else one a file named that hasn't ended. */
+function takeOwnLaunch(adeDir: string, logger: Logger, env: NodeJS.ProcessEnv, fromEnv: { launchId: string; joinCode: string | null } | null): { launchId: string; joinCode: string | null } | null {
   const envLaunch = fromEnv && readReplacedEnvLaunch(adeDir) === fromEnv.launchId ? null : fromEnv;
   if (fromEnv && !envLaunch) logger.info("cloud_boot_launch.env_launch_replaced", { launchId: fromEnv.launchId });
   if (envLaunch) return envLaunch;
@@ -1384,10 +1409,22 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
  * A server launch on this cloud computer (C6): the launch the server named in
  * this computer's env, wired to the brain's own services. Runs in the
  * background; nothing awaits it, and a failure is logged.
+ *
+ * A "Sign in again" (`signInOf`) runs first, with a state file of its own;
+ * then the computer's own launch goes on as after a plain restart.
  */
-export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: string | null }, host: CloudBootLaunchHost): void {
+export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLaunchHost): void {
   const { logger } = host;
   void (async () => {
+    if (taken.signInOf) await bootCloudLaunch(taken, host, SIGN_IN_STATE_FILE);
+    const launch = taken.signInOf ? taken.ownLaunch : taken;
+    if (launch) await bootCloudLaunch(launch, host, BOOT_STATE_FILE);
+  })();
+}
+
+async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string | null; signInOf?: string }, host: CloudBootLaunchHost, stateFile: string): Promise<void> {
+  const { logger } = host;
+  await (async () => {
     const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }, { markCloudComputerCheckout }] = await Promise.all([
       import("../../../../desktop/src/shared/cloudApiClient"),
       import("./cloudHeadlessApproval"),
@@ -1400,11 +1437,24 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
     ]);
     const chromium = headless.findHeadlessChromium();
     const { account, cloudInstanceId } = host;
+    /** Signed in, and for a "Sign in again" with the computer's own account. */
+    const isSignedIn = (): boolean => {
+      const status = account.getStatus();
+      return status.signedIn && (!launchEnv.signInOf || status.userId === launchEnv.signInOf);
+    };
+    // Another account's session ends here before anything else of it is kept on this computer.
+    const endOtherAccount = (): boolean => {
+      if (!account.getStatus().signedIn || isSignedIn()) return false;
+      logger.warn("cloud_boot_launch.other_account_signed_out", { launchId: launchEnv.launchId });
+      account.signOut();
+      return true;
+    };
+    endOtherAccount();
     await runCloudBootLaunch({
       launchId: launchEnv.launchId,
       joinCode: launchEnv.joinCode,
       instanceId: cloudInstanceId,
-      stateFile: path.join(host.adeDir, BOOT_STATE_FILE),
+      stateFile: path.join(host.adeDir, stateFile),
       markCheckout: (mainCheckout) => markCloudComputerCheckout(host.adeDir, mainCheckout),
       logger,
       api: () => {
@@ -1423,11 +1473,12 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
           : null;
       },
       account: {
-        isSignedIn: () => account.getStatus().signedIn,
+        isSignedIn,
         // A computer that just booted can start its sign-in before its network is up.
         startDeviceLogin: () => account.startDeviceLogin({ retryUnreachableForMs: 60_000 }),
         pollDeviceLogin: async (sessionId) => {
           const result = await account.pollDeviceLogin(sessionId);
+          if (result.status === "signed_in" && endOtherAccount()) return { ...result, status: "error" };
           if (result.status === "signed_in") host.onAccountSignedIn?.(result.authStatus);
           return result;
         },

@@ -21815,8 +21815,9 @@ function AgentChatPaneContent({
     const text = draft.trim();
     // The chat this text belongs to, even if the pane shows another chat by
     // the time the send fails. Read before any await: a project or chat switch
-    // during a pending native-control update must not change it.
-    const draftStorageKeyAtSend = composerDraftStorageKeyRef.current;
+    // during a pending native-control update must not change it. A first
+    // message belongs to the chat it makes, from the moment that chat is there.
+    let draftStorageKeyAtSend = composerDraftStorageKeyRef.current;
     // The sending chat's machine, read with it: the pane may show another
     // chat by the time the call fails, and its arrival wait must watch the
     // machine the message went to.
@@ -22617,6 +22618,12 @@ function AgentChatPaneContent({
         }
         sendTiming.mark("sessionCreated");
         justCreatedSession = true;
+        draftStorageKeyAtSend = composerDraftStorageKey({
+          projectRoot: chatScope ? PERSONAL_COMPOSER_DRAFT_ROOT : SESSION_COMPOSER_DRAFT_ROOT,
+          companionStateKey: sessionId,
+          surfaceProfile,
+          workDraftKind: workDraftStorageKind,
+        });
         chatContextAtSend = {
           ...chatContextAtSend,
           sessionId,

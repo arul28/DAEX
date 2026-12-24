@@ -2028,11 +2028,15 @@ export function createGitOperationsService({
         metadata: { forceWithLease },
         fn: async (lane) => {
           const uploaded = await upstreamOf(lane) !== null;
-          const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", lane.branchRef];
+          // Like the "to push" count beside the button, a first upload is about the branch that is checked out, which
+          // a terminal can change. With none checked out (a rebase, a commit) it is the lane's own.
+          const head = uploaded ? null : await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
+          const branchRef = head?.exitCode === 0 ? localBranchNameForConfig(head.stdout) : lane.branchRef;
+          const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
-          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: branchRef });
           const output = await push().catch(async (error: unknown) => {
-            if (uploaded || forceWithLease || !await pushOverFirstCommit(lane)) throw error;
+            if (uploaded || forceWithLease || !await pushOverFirstCommit({ ...lane, branchRef })) throw error;
             // Nothing is left to send: this one sets what the branch follows, and says what is online.
             return await push();
           });
