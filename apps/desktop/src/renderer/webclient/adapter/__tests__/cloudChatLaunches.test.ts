@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudLaunchRecord } from "../../../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../shared/cloudApiClient";
 import type { ChatLaunchEvent, ChatLaunchSnapshot, OpenProjectBinding } from "../../../../shared/types";
 import { createCloudChatLaunches, type CloudChatLaunchDeps } from "../cloudChatLaunches";
 
@@ -19,6 +19,10 @@ function serverRecord(over: Partial<CloudLaunchRecord>): CloudLaunchRecord {
   } as unknown as CloudLaunchRecord;
 }
 
+const NEW_COMPUTER = { ...COMPUTER, key: "remote:box2:p1", targetId: "box2" };
+
+let computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
+
 function host(cloud: Partial<CloudApiClient>, brainGet: () => ChatLaunchSnapshot | null, queueMessage = vi.fn()) {
   const brain = {
     get: vi.fn(async () => brainGet()),
@@ -28,9 +32,9 @@ function host(cloud: Partial<CloudApiClient>, brainGet: () => ChatLaunchSnapshot
   };
   return createCloudChatLaunches({
     cloud: () => cloud as CloudApiClient,
-    computers: async () => [{ id: "box-1", metadata: { ade_machine_key: "k1" } }],
-    connect: async () => "box",
-    projectOn: async () => COMPUTER,
+    computers: async () => computers,
+    connect: async (machineKey: string) => (machineKey === "k1" ? COMPUTER : NEW_COMPUTER).targetId,
+    projectOn: async (targetId: string) => (targetId === COMPUTER.targetId ? COMPUTER : NEW_COMPUTER),
     brain,
     readImage: vi.fn(),
     stageFile: vi.fn(),
@@ -44,7 +48,10 @@ const START = {
 } as unknown as Parameters<ReturnType<typeof createCloudChatLaunches>["chatLaunch"]["start"]>[0];
 
 describe("cloud launches in a browser tab", () => {
-  beforeEach(() => { vi.useFakeTimers(); });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
+  });
   afterEach(() => { vi.useRealTimers(); });
 
   it("follows a launch the server calls running until its chat is there", async () => {
@@ -103,13 +110,59 @@ describe("cloud launches in a browser tab", () => {
     ]);
 
     // The server keeps this one, and its answer is lost. The computer gets only what the server doesn't send itself.
-    addLaunchMessage.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    addLaunchMessage.mockRejectedValueOnce(new CloudApiError("DAEX Cloud can't be reached.", "network", 0));
     await type("three");
     brain = { ...started, cloud: undefined, sequence: 7, laneCreated: true, sessionCreated: true } as unknown as ChatLaunchSnapshot;
     server = serverRecord({ sessionId: LAUNCH_ID, updatedAt: 2 });
     await vi.advanceTimersByTimeAsync(20_000);
     await type("four");
     expect(toComputer.mock.calls.map(([message]) => message.text)).toEqual(["four"]);
+    launches.dispose();
+  });
+
+  it.each(["was kept and still answers", "is deleted"])("sends a waiting message once to the new computer of another device's Retry, and never to the one before, which %s", async (before) => {
+    const kept = before !== "is deleted";
+    let server = serverRecord({});
+    let brain: ChatLaunchSnapshot | null = null;
+    const toComputer = vi.fn(async (_message: { text: string }, _computer: OpenProjectBinding): Promise<ChatLaunchSnapshot | null> => { throw new Error("The computer is busy."); });
+    const launches = host({
+      startLaunch: vi.fn(async () => server),
+      launchStatus: vi.fn(async () => server),
+      activeLaunches: async () => ({ launches: [server] }),
+      launchMessages: vi.fn(async () => ({ messages: [] })),
+    } as unknown as Partial<CloudApiClient>, () => brain, toComputer);
+    const started = await launches.chatLaunch.start(START, TAB);
+    const onComputer = (over: object) => ({ ...started, cloud: undefined, laneCreated: true, ...over }) as unknown as ChatLaunchSnapshot;
+    brain = onComputer({ sequence: 7, phase: kept ? "failed" : "running" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await launches.chatLaunch.queueMessage({ launchId: LAUNCH_ID, text: "more", clientSendId: "more" }, TAB);
+    expect(toComputer).toHaveBeenCalled();
+
+    // The Retry has no computer yet.
+    toComputer.mockClear();
+    toComputer.mockImplementation(async (_message, computer) => {
+      if (!kept && computer.key === COMPUTER.key) throw new Error("The computer is gone.");
+      return brain;
+    });
+    if (!kept) {
+      brain = null;
+      computers = [];
+    }
+    server = serverRecord({ state: "making", instanceId: null, stages: [], updatedAt: 2 });
+    if (kept) await launches.chatLaunch.list(TAB);
+    await vi.advanceTimersByTimeAsync(90_000);
+    // Until this app sees the Retry it tries the computer it knows, and a deleted one takes nothing.
+    if (kept) expect(toComputer).not.toHaveBeenCalled();
+    expect(launches.held(TAB)).toMatchObject([{ phase: "running", cloud: { handedOff: false, binding: null }, queuedMessages: [{ id: "more" }] }]);
+
+    // The new computer comes: it gets the message, once.
+    toComputer.mockClear();
+    computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
+    server = serverRecord({ instanceId: "box-2", updatedAt: 3 });
+    brain = onComputer({ sequence: 3, phase: "running" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(toComputer.mock.calls.map(([message, computer]) => [message.text, computer.key])).toEqual([["more", NEW_COMPUTER.key]]);
+    expect(launches.held(TAB)).toMatchObject([{ queuedMessages: [] }]);
     launches.dispose();
   });
 

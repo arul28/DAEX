@@ -1100,7 +1100,7 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(connectMachine).not.toHaveBeenCalled();
     await found.startNow({ launchId: PHONE });
-    expect(connectMachine.mock.calls).toEqual([["k1", { background: false }]]);
+    expect(connectMachine.mock.calls).toEqual([["k1", { background: false, forceWakeCheck: true }]]);
     expect(callChatAction).toHaveBeenLastCalledWith(BINDING, "startLaunchNow", { args: { launchId: PHONE } });
     expect(last()).toMatchObject({ phase: "running", cloud: { handedOff: true } });
 

@@ -250,7 +250,7 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
 });
 
 it("after the computer stopped the launch, Retry makes a new one, and Cancel keeps only a computer somebody used, however often it is sent", async () => {
-  const { exec, rows, project, provider, launch, send } = await setup();
+  const { DB, exec, rows, project, provider, launch, send } = await setup();
   provider.deletes = true;
   const stopped = async () => {
     const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
@@ -267,9 +267,20 @@ it("after the computer stopped the launch, Retry makes a new one, and Cancel kee
   expect(deletedAt(unused.instanceId)).not.toBeNull();
 
   const again = await stopped();
-  const retried = await (await send("POST", "/cloud/launches", {
+  const retry = async () => await (await send("POST", "/cloud/launches", {
     launchId: again.launchId, kind: "lane", os: "linux", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
   })).json() as CloudLaunchRecord;
+  // Somebody starts to use the computer between the Retry's check and its claim: nothing is deleted.
+  const prepare = DB.prepare.bind(DB);
+  const race = vi.spyOn(DB, "prepare").mockImplementation((sql) => {
+    if (sql.includes("set state = 'retrying'")) exec("update cloud_launches set computer_used_at = 1 where launch_id = ?", again.launchId);
+    return prepare(sql);
+  });
+  expect(await retry()).toMatchObject({ state: "failed", instanceId: again.instanceId });
+  race.mockRestore();
+  expect(deletedAt(again.instanceId)).toBeNull();
+  exec("update cloud_launches set computer_used_at = null where launch_id = ?", again.launchId);
+  const retried = await retry();
   expect(retried.instanceId).toEqual(expect.any(String));
   expect(retried.instanceId).not.toBe(again.instanceId);
   expect(deletedAt(again.instanceId)).not.toBeNull();

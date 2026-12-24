@@ -1123,7 +1123,8 @@ function agentStartedIn(row: LaunchRow): boolean {
  * it.
  *
  * The retry is claimed first, against the row this read saw: a join or a
- * report that landed since wins, and its computer is kept. The claim marks
+ * report that landed since wins, and its computer is kept, and so does a use
+ * noted since (it leaves `updated_at` alone). The claim marks
  * the launch `retrying` and keeps the old computer on it until the delete
  * finishes, so another start answers the launch instead of making or
  * adopting a computer, and the old computer's reports and joins are
@@ -1156,8 +1157,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   const claim = () => env.DB.prepare(`
     update cloud_launches set state = 'retrying', join_expires_at = null, join_used_at = null, join_rejoins = 0,
       join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, updated_at = ?, expires_at = ?
-    where launch_id = ? and user_id = ? and updated_at = ? and state = ?
-  `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state).run();
+    where launch_id = ? and user_id = ? and updated_at = ? and state = ? and (? or computer_used_at is ?)
+  `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state, keep ? 1 : 0, row.computer_used_at ?? null).run();
   let claimed: Awaited<ReturnType<typeof claim>>;
   try {
     claimed = await claim();
@@ -3691,12 +3692,14 @@ export async function failUnjoinedLaunches(
   // here) but never made it, so every later send would go to a computer
   // without the lane or its chat. Its computer goes, and the lane is kept
   // without one again, so the next send starts a new computer as before.
+  // Not after a stop on the computer (`skipped`): use after that was not
+  // always noted, so only a person's Retry or Cancel deletes that one.
   const continued = (await env.DB.prepare(`
     select l.* from cloud_launches l join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
     where l.state = 'failed' and l.continue_chat_id is not null and l.lane_id is not null and l.computer_used_at is null and l.sign_in_used_at is null and c.deleted_at is null
       and not exists (
         select 1 from json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end)
-        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
+        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') <> 'pending'
       )
     limit ?
   `).bind(AGENT_STAGE, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];

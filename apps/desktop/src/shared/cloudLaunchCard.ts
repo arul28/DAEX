@@ -126,11 +126,9 @@ export function setChatLaunchStage(
   Object.assign(stage, patch);
 }
 
-/** The row a failure shows on: the first step not done, else the brain's first step. */
-export function failingChatLaunchStage(snapshot: ChatLaunchSnapshot): ChatLaunchStageId {
-  return snapshot.stages.find((stage) => !isFinishedStage(stage))?.id
-    ?? snapshot.stages.find((stage) => !isChatLaunchCloudStageId(stage.id))?.id
-    ?? "agent";
+/** The row a failure shows on: the first step not done. Null when none is left: then the card shows the reason under its rows. */
+export function failingChatLaunchStage(snapshot: ChatLaunchSnapshot): ChatLaunchStageId | null {
+  return snapshot.stages.find((stage) => !isFinishedStage(stage))?.id ?? null;
 }
 
 /** Cancelled: rows not done are skipped, and messages queued for the chat go with it. */
