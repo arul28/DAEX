@@ -50,13 +50,13 @@ const collect = async (code: { device_code: string }) => {
   return await (await post("/device/token", { device_code: code.device_code, device_secret: SECRET })).json() as { access_token?: string; error?: string };
 };
 /** A person confirms the page in a browser that is signed in as `sub`. */
-const approve = async (code: { user_code: string }, sub: string, beforeCallback?: () => void) => {
-  const confirm = deviceConfirmationRequest(code.user_code);
+const approve = async (code: { user_code: string }, sub: string, { beforeCallback, fields }: { beforeCallback?: () => void; fields?: Record<string, string> } = {}) => {
+  const confirm = deviceConfirmationRequest(code.user_code, {}, fields);
   const page = await handleDeviceAuthorizationRequest(confirm, env, { now: () => now });
-  const state = (await signInUrlFrom(page!)).searchParams.get("state")!;
+  const signIn = (await signInUrlFrom(page!)).searchParams;
   beforeCallback?.();
-  const answer = await device(`/device/callback?code=c&state=${state}`, {}, sub);
-  return { status: answer.status, text: await answer.text() };
+  const answer = await device(`/device/callback?code=c&state=${signIn.get("state")}`, {}, sub);
+  return { status: answer.status, text: await answer.text(), prompt: signIn.get("prompt") };
 };
 const join = async (body: Record<string, unknown>) => {
   const path = `/cloud/launches/${handed.launchId}/join`;
@@ -87,17 +87,19 @@ beforeEach(async () => {
 });
 
 describe("the approval page of a cloud computer's sign-in", () => {
-  it("takes only the account that owns the computer, and the same page works after a switch", async () => {
+  it("takes only the account that owns the computer, and the same page then takes another account", async () => {
     const code = await waitForApproval();
     const other = await approve(code, "user_2");
     expect(other.status).toBe(403);
-    expect(other.text).toContain("Switch to that account, then try again.");
+    expect(other.prompt).toBeNull();
     expect(other.text).not.toMatch(/user_[12]/);
     expect(revoked).toEqual(["refresh-user_2"]);
     expect((await collect(code)).error).toBe("authorization_pending");
     expect(await askSignIn()).toMatchObject({ state: "needs_approval" });
 
-    expect((await approve(code, "user_1")).status).toBe(200);
+    // The page's own button: what it sends is what the sign-in must be asked with.
+    const fields = Object.fromEntries([...other.text.matchAll(/type="hidden" name="([^"]+)" value="([^"]+)"/g)].map((field) => [field[1]!, field[2]!]));
+    expect(await approve(code, "user_1", { fields })).toMatchObject({ status: 200, prompt: "login" });
     expect((await collect(code)).access_token).toBeTruthy();
     expect(handed.signInOf).toBe("user_1");
   });
@@ -105,19 +107,19 @@ describe("the approval page of a cloud computer's sign-in", () => {
   it("approves nothing while the owner can't be read, and a later try works", async () => {
     const code = await waitForApproval();
     const { DB } = env;
-    const failed = await approve(code, "user_1", () => {
+    const failed = await approve(code, "user_1", { beforeCallback: () => {
       env.DB = { prepare: (sql: string) => { if (sql.includes("cloud_computer_sign_ins")) throw new Error("D1_ERROR"); return DB.prepare(sql); } } as never;
-    });
+    } });
     env.DB = DB;
     expect(failed.status).toBe(503);
     expect((await collect(code)).error).toBe("authorization_pending");
     expect((await approve(code, "user_1")).status).toBe(200);
   });
 
-  it("asks again when the computer collects its sign-in: its join can name the code after the approval", async () => {
+  it("asks again when the computer collects its sign-in", async () => {
     await waitForApproval();
     const late = await newCode();
-    // No computer's code yet, so any account may approve it.
+    // The join names its code after the approval here.
     expect((await approve(late, "user_2")).status).toBe(200);
     expect((await join({ needsApproval: true, userCode: late.user_code })).status).toBe(200);
     expect(await collect(late)).toMatchObject({ error: "access_denied" });

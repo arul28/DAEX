@@ -295,6 +295,25 @@ function approvalMessage(title: string, message: string, status = 200): Response
 }
 
 /**
+ * The answer to an account that does not own the cloud computer of this code.
+ * Opened again, the page would sign in with the same account at once: the
+ * browser is still signed in. The button asks for another one.
+ */
+function otherAccountPage(userCode: string): Response {
+  return page({
+    title: "Switch accounts",
+    status: 403,
+    body: `<p class="sub">${OTHER_ACCOUNTS_COMPUTER}</p>
+      <form method="post" action="/device">
+        <input type="hidden" name="user_code" value="${escapeHtml(userCode)}">
+        <input type="hidden" name="switch_account" value="1">
+        <button class="primary" type="submit">Use another account</button>
+      </form>`,
+    foot: "This signs this browser out of the account it uses now.",
+  });
+}
+
+/**
  * Every device-flow body is a handful of short fields. The cap is read as a
  * stream, so an anonymous caller cannot make the isolate buffer and parse a
  * body of any size; an over-cap body reads as an invalid one.
@@ -544,6 +563,7 @@ async function handleDeviceApproval(
   }
 
   let rawUserCode: string | null = null;
+  let switchAccount = false;
   try {
     // The same 8 KB streamed cap as the JSON device routes: request.formData()
     // would buffer and parse an anonymous body of any size before this check.
@@ -551,6 +571,7 @@ async function handleDeviceApproval(
     if (form) {
       const value = form.get("user_code");
       rawUserCode = typeof value === "string" ? value : null;
+      switchAccount = form.get("switch_account") === "1";
     }
   } catch {
     // Invalid form submissions fall through to the blank confirmation form.
@@ -584,7 +605,7 @@ async function handleDeviceApproval(
 
   const oauth = clerkOAuthConfig(env);
   if (!oauth) return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
-  const authorizeUrl = await claimForClerkSignIn(env, oauth, row.device_code, url.origin, options);
+  const authorizeUrl = await claimForClerkSignIn(env, oauth, row.device_code, url.origin, options, switchAccount);
   if (!authorizeUrl) return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   return continueToSignIn(authorizeUrl);
 }
@@ -606,7 +627,8 @@ export function clerkOAuthConfig(env: DeviceAuthorizationEnv): ClerkOAuthConfig 
  * Claim a pending device authorization for one Clerk sign-in and return its
  * authorize URL, or `null` when the code cannot be claimed any more. The claim
  * is atomic, so a code confirmed twice (two tabs, or the browser page and the
- * app) starts exactly one sign-in.
+ * app) starts exactly one sign-in. `switchAccount`: Clerk ends the browser's
+ * session and asks who signs in (`prompt=login`; it has no `select_account`).
  */
 export async function claimForClerkSignIn(
   env: DeviceAuthorizationEnv,
@@ -614,6 +636,7 @@ export async function claimForClerkSignIn(
   deviceCode: string,
   origin: string,
   options: Required<Pick<DeviceAuthorizationRequestOptions, "now" | "randomBytes">>,
+  switchAccount = false,
 ): Promise<string | null> {
   const codeVerifier = bytesToBase64Url(options.randomBytes(32));
   const codeChallenge = await sha256(codeVerifier);
@@ -635,10 +658,11 @@ export async function claimForClerkSignIn(
     ["code_challenge_method", "S256"],
     ["state", oauthState],
     ["scope", "openid profile email offline_access"],
+    ...(switchAccount ? [["prompt", "login"] as [string, string]] : []),
   ])}`;
 }
 
-const OTHER_ACCOUNTS_COMPUTER = "This cloud computer belongs to another DAEX account. Switch to that account, then try again.";
+const OTHER_ACCOUNTS_COMPUTER = "This cloud computer belongs to another DAEX account. Use that account to approve it.";
 
 /**
  * Whether the account of `accessToken` may approve the sign-in with this code.
@@ -819,7 +843,7 @@ async function handleDeviceCallback(
       .bind(row.device_code)
       .run();
     return approval === "other_account"
-      ? approvalMessage("Switch accounts", OTHER_ACCOUNTS_COMPUTER, 403)
+      ? otherAccountPage(row.user_code)
       : approvalMessage("Try again shortly", "DAEX couldn't check this computer's account right now.", 503);
   }
 
