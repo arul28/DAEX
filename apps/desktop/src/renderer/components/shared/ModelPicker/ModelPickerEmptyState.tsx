@@ -17,6 +17,8 @@ export type ModelPickerEmptyStateProps = {
   searchActive: boolean;
   opencodeBinaryInstalled: boolean;
   opencodeBinaryKnown: boolean;
+  /** OpenCode is always there where the chat runs (DAEX Cloud): never "OpenCode needed", nor its download on this machine. */
+  openCodeAssumed?: boolean;
   refreshingProvider?: AgentChatModelCatalogRefreshProvider | null;
   refreshErrorProvider?: AgentChatModelCatalogRefreshProvider | null;
   onRetryRefresh?: () => void;
@@ -39,6 +41,7 @@ export function ModelPickerEmptyState({
   searchActive,
   opencodeBinaryInstalled,
   opencodeBinaryKnown,
+  openCodeAssumed = false,
   refreshingProvider,
   refreshErrorProvider,
   onRetryRefresh,
@@ -77,9 +80,10 @@ export function ModelPickerEmptyState({
         />
       );
     }
+    const runsInOpenCode = family === "opencode" || family === "ollama" || family === "lmstudio";
     // An empty provider page may only lack its agent on this machine: the
     // page offers the download first, and its usual words otherwise.
-    const toolGate = (fallback: ReactNode) => (
+    const toolGate = (fallback: ReactNode) => (openCodeAssumed && runsInOpenCode ? fallback : (
       <ProviderToolGate
         key={`${family}:${runtimePin?.key ?? "tab"}`}
         family={family}
@@ -90,12 +94,8 @@ export function ModelPickerEmptyState({
       >
         {fallback}
       </ProviderToolGate>
-    );
-    if (
-      opencodeBinaryKnown
-      && !opencodeBinaryInstalled
-      && (family === "opencode" || family === "ollama" || family === "lmstudio")
-    ) {
+    ));
+    if (runsInOpenCode && !openCodeAssumed && opencodeBinaryKnown && !opencodeBinaryInstalled) {
       return toolGate(
         <ProviderEmptyState
           mode="opencode-required"

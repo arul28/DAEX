@@ -217,12 +217,15 @@ struct WorkModelPickerSheet: View {
   /// The main machine wins exact-ID duplicates from a separate Free machine.
   private struct PickerCatalog {
     let groups: [WorkModelCatalogGroup]
+    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`).
+    let railGroups: [WorkModelCatalogGroup]
     let freeGroups: [WorkFreeModelGroup]
     private(set) var models: [WorkModelOption] = []
     private var indices: [String: Int] = [:]
 
     init(groups: [WorkModelCatalogGroup], freeGroups: [WorkFreeModelGroup]) {
       self.groups = groups
+      railGroups = groups.compactMap(\.withoutAdeFreeModels)
       self.freeGroups = freeGroups
       for group in groups {
         for provider in group.providers { append(provider.models) }
@@ -243,6 +246,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private var catalog: [WorkModelCatalogGroup] { scoped.groups }
+  private var railGroups: [WorkModelCatalogGroup] { scoped.railGroups }
   private var scopedFreeGroups: [WorkFreeModelGroup] { scoped.freeGroups }
 
   /// The only writer of the catalog pair.
@@ -428,7 +432,7 @@ struct WorkModelPickerSheet: View {
       entries.append(.custom)
     }
     entries.append(contentsOf: [.favorites, .recents])
-    for group in catalog {
+    for group in railGroups {
       entries.append(.providerGroup(key: group.key, label: groupLabel(group)))
     }
     return entries
@@ -601,9 +605,10 @@ struct WorkModelPickerSheet: View {
       // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
       // has read them. A group that is not listed has no tile to tap, so its
       // per-group refresh never runs: ask for each missing one here. One at a
-      // time, so the last catalog applied is the most complete.
+      // time, so the last catalog applied is the most complete. An OpenCode
+      // group with only the chat's own DAEX Free Model has no tile either.
       if cloudCatalog == nil {
-        for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key }) != true {
+        for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key && $0.withoutAdeFreeModels != nil }) != true {
           guard !Task.isCancelled else { return }
           await refreshCatalog(for: key)
         }
@@ -672,7 +677,7 @@ struct WorkModelPickerSheet: View {
     case .custom:
       return customHarnessesAvailable ? selection : (firstProviderSelection() ?? .favorites)
     case .providerGroup(let key, _):
-      if catalog.contains(where: { $0.key == key }) {
+      if railGroups.contains(where: { $0.key == key }) {
         return selection
       }
       return firstProviderSelection() ?? .favorites
@@ -680,7 +685,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func firstProviderSelection() -> ModelPickerRailSelection? {
-    guard let first = catalog.first else { return nil }
+    guard let first = railGroups.first else { return nil }
     return .providerGroup(key: first.key, label: groupLabel(first))
   }
 
@@ -759,7 +764,7 @@ struct WorkModelPickerSheet: View {
       return
     }
     if let activeGroupKey = catalogGroupContaining(modelId: currentModelId) {
-      let label = catalog.first(where: { $0.key == activeGroupKey }).map(groupLabel) ?? activeGroupKey
+      let label = railGroups.first(where: { $0.key == activeGroupKey }).map(groupLabel) ?? activeGroupKey
       selection = .providerGroup(key: activeGroupKey, label: label)
       return
     }
@@ -786,7 +791,7 @@ struct WorkModelPickerSheet: View {
         let lookup = scoped
         pool = picker.recents.compactMap { lookup[$0] }
       case .providerGroup(let key, _):
-        let group = catalog.first(where: { $0.key == key })
+        let group = railGroups.first(where: { $0.key == key })
         let providers = filteredProviders(for: group)
         pool = providers.flatMap { $0.models }
       case .free:
@@ -814,7 +819,7 @@ struct WorkModelPickerSheet: View {
       return scopedFreeGroups.map { WorkModelProvider(key: $0.source, displayName: $0.label, models: $0.models) }
     }
     guard case .providerGroup(let key, _) = effectiveSelection else { return [] }
-    return catalog.first(where: { $0.key == key })?.providers.filter { !$0.models.isEmpty } ?? []
+    return railGroups.first(where: { $0.key == key })?.providers.filter { !$0.models.isEmpty } ?? []
   }
 
   private func filteredProviders(for group: WorkModelCatalogGroup?) -> [WorkModelProvider] {
@@ -830,7 +835,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func catalogGroupContaining(modelId: String) -> String? {
-    for group in catalog {
+    for group in railGroups {
       for provider in group.providers {
         if provider.models.contains(where: { workModelIdsEquivalent($0.id, modelId) }) {
           return group.key
@@ -841,6 +846,9 @@ struct WorkModelPickerSheet: View {
   }
 
   private func runtimeProvider(for model: WorkModelOption) -> String {
+    if workIsAdeFreeModel(model.id) {
+      return "opencode"
+    }
     if let group = catalog.first(where: { group in
       group.providers.contains { provider in
         provider.models.contains { $0.id == model.id }
