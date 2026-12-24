@@ -55,15 +55,10 @@ export function readableLaneTemplate(saved: LaneTemplate, forRun = false): LaneT
     label: optional(value.label, text),
     group: optional(value.group, text),
   } : bare(value));
-  const steps = (value: unknown) => {
-    const read = value ? list(value, step) : undefined;
-    // Not a list, and nothing in it to run: that always broke a lane's setup, so it counts as unreadable.
-    return forRun && read && !Array.isArray(value) && !read.some(hasSetupCommands) ? [{ commands: [CANT_READ] }] : read;
-  };
   const script = (value: unknown) => (isObject(value) ? {
     ...commands(value),
     ...Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map(({ scriptKey }) => [scriptKey, optional(value[scriptKey], textOnly)])),
-    steps: steps(value.steps),
+    steps: value.steps ? list(value.steps, step) : undefined,
   } : bare(value));
   const { docker, envVars } = saved as Loose;
   return {
@@ -97,6 +92,9 @@ export function runnableLaneTemplate(saved: LaneTemplate): { template: LaneTempl
     if (kept && kept.length < entries!.length) unreadable.push(field);
     return kept;
   };
+  // Steps that aren't a list, and hold nothing to run, always broke a lane's setup.
+  const savedSteps = isObject(saved.setupScript) ? saved.setupScript.steps : undefined;
+  if (savedSteps && !Array.isArray(savedSteps) && !shown.setupScript?.steps?.some(hasSetupCommands)) unreadable.push("setupScript.steps");
   const template = {
     ...shown,
     envFiles: keep("envFiles", shown.envFiles),

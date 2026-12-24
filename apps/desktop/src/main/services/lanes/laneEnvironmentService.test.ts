@@ -72,6 +72,9 @@ describePosix("laneEnvironmentService setup steps", () => {
     expect(statuses(old)).toEqual(["setup-script:completed", "template-unreadable:failed"]);
     expect(old.steps[1]!.error).toContain("setupScript.unixCommands");
     expect(fs.existsSync(path.join(f.worktreePath, "c.txt"))).toBe(true);
+    // A source outside the project is refused by the copy step, before anything looks at it.
+    const outside = await f.make().initLaneEnvironment(f.lane, { envFiles: [{ source: "..", dest: "" }] }, {});
+    expect(statuses(outside)).toEqual(["env-files:failed"]);
   });
 
   it("detaches at the blocking boundary, runs a group together, and finishes the background steps in the queue", async () => {
