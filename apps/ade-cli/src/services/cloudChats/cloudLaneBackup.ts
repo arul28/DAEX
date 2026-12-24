@@ -758,8 +758,9 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       // A save of the branch alone would replace the only copy of files that were never committed.
       if (onlyBranchLeft && backup?.snapshotSha) throw new LaneBackupRefused(FOLDER_GONE_FILES_SAVED_SENTENCE, "failed");
       if (read.clean) {
-        // All on GitHub: its backup, and any backup of the lane it restored, go. One that stays
-        // could bring back edits the person undid, so the lane is not clean until it is gone.
+        // All on GitHub: its backup, and any backup of the lane it restored, go at the end of a round that saved
+        // everything. After any other round they stay, and a restore can bring back edits the person undid:
+        // that is better than the loss of an only copy.
         counted("clean");
         if (!lane.folderGone && (backup || restoredHere.has(lane.laneId))) leaving.push({ lane, report });
         return;
