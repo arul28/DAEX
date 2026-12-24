@@ -68,7 +68,7 @@ path), stored by migration `0011` and returned on every row. A register that
 omits them keeps the stored values.
 
 Shown client text (`adeHome`, the device flow's `machine_name`) goes through
-`boundedDisplayText` (`src/displayText.ts`): it replaces control and format
+`boundedDisplayText` (`apps/worker-common/src/displayText.ts`): it replaces control and format
 characters, folds whitespace and cuts the length. It cleans, never refuses.
 
 ## A resting ADE Cloud computer in the machine list
