@@ -22,7 +22,7 @@ export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, 
 import { isCliMainArgv } from "./lib/cliDelegation";
 import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
 import { focusedSubcommandHelp } from "./cliFocusedHelp";
-import { readShellStartScript } from "./cliShellScript";
+import { readShellStartScript, refuseTypedControlCharacters, shellEscapeToken, shellStartLine } from "./cliShellScript";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -1034,7 +1034,7 @@ import {
   startBrainCleanIdleExitMonitor,
   writeBrainIdleExitRecord,
 } from "./services/runtime/brainCleanIdleExit";
-import { type CliGlobalValueFlag, isCliGlobalValueFlag, looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
+import { type CliGlobalValueFlag, isCliGlobalValueFlag, looksLikeSocketPathOverride, restoreNamedPipePath } from "./lib/cliGlobalArgs";
 import { helpFlagBeforeTerminator, terminatorIndex } from "./cliHelpFlag";
 import { ADE_BANNER } from "./help/banner";
 import { IOS_SIMULATOR_HELP_ALIASES, IOS_SIMULATOR_SUBCOMMAND_HELP } from "./help/appleHelp";
@@ -1142,6 +1142,8 @@ export type GlobalOptions = {
    * (`--no-sync` → "none", `--discard`), or null for a normal sync.
    */
   machineWorkCopy?: MachineWorkCopy | null;
+  /** The words after `--` of a `--machine` shell start in a lane (`--lane`), quoted again when that machine runs Windows. */
+  machineShellArgv?: string[] | null;
 };
 
 async function withAdeDefaultRole<T>(
@@ -1227,6 +1229,8 @@ export type InvocationStep = {
    * (`commandStartsComputer`) with no answer in hand.
    */
   calls?: InvocationStepCall;
+  /** Steps to run right after this one, known only from its answer (one per row of a list). */
+  followUps?: (values: JsonObject) => InvocationStep[];
 };
 
 /** A step's call without its arguments: a tool by name, or `run_ade_action`'s domain and action. */
@@ -3373,7 +3377,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                              Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
-    $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL
+    $ daex prs unwatch [<pr>] [--chat <id>]  Stop watching. <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL; without it, all of the chat's watches stop
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a ${BRAND.NAME} PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
@@ -3394,6 +3398,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell start --lane <lane> -- npm test    Start a tracked shell session
     $ daex shell start -- npm test                  Without --lane: your own lane, else the project's main checkout
     $ daex shell start --lane <lane> -c "npm test"  Start with a command string
+                                                    Shell syntax ($name, |, >) needs this: after --, every
+                                                    word is a plain argument.
     $ daex shell start --lane <lane> --script-file <path>  Run the script in a file, as -c would
     $ cat build.ps1 | daex shell start --lane <lane> --stdin  Run a piped script
                                                     On Windows use these for a command with double quotes or
@@ -8409,7 +8415,7 @@ function parseCliArgs(argv: string[]): ParsedCli {
       options.headless = false;
       const maybeSocketPath = argv[index + 1] ?? "";
       if (looksLikeSocketPathOverride(maybeSocketPath)) {
-        options.socketPath = maybeSocketPath;
+        options.socketPath = restoreNamedPipePath(maybeSocketPath);
         index += 1;
       }
       continue;
@@ -8417,7 +8423,7 @@ function parseCliArgs(argv: string[]): ParsedCli {
     if (inGlobalPrefix && token.startsWith("--socket=")) {
       options.requireSocket = true;
       options.headless = false;
-      options.socketPath = requireValue(token.slice("--socket=".length), "--socket");
+      options.socketPath = restoreNamedPipePath(requireValue(token.slice("--socket=".length), "--socket"));
       continue;
     }
     if (token === "--compact") {
@@ -8593,12 +8599,6 @@ function parseRole(value: string): GlobalOptions["role"] {
   throw new CliUsageError(
     "--role must be one of cto, agent, external, or evaluator.",
   );
-}
-
-function shellEscapeToken(value: string): string {
-  if (!value.length) return "''";
-  if (/^[a-zA-Z0-9_./:=@%+-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
 function actionCallStep(
@@ -12445,6 +12445,65 @@ function eventWaitStep(args: string[], sessionId: string, event: string, targets
   return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
 }
 
+/**
+ * `ade prs unwatch` with no PR: stop every watch the chat has, as
+ * `ade terminal unwatch` does. The chat's own list names them, so a machine
+ * of any version runs it.
+ */
+function unwatchAllChatPrsPlan(sessionId: string): CliPlan {
+  const listed = (values: JsonObject): JsonObject[] => {
+    const watches = unwrapActionEnvelope(values.watches);
+    if (!Array.isArray(watches)) throw new CliToolError("Could not read this chat's pull request watches, so nothing was stopped.", watches);
+    return watches.filter(isRecord);
+  };
+  const stopKey = (watch: JsonObject): string => `stop:${asString(watch.prId)}`;
+  return {
+    kind: "execute",
+    label: "PR unwatch",
+    steps: [{
+      ...actionStep("watches", "pr", "getChatWatches", { sessionId }),
+      followUps: (values) => {
+        const watches = listed(values);
+        if (watches.length === 0) {
+          throw new CliToolError("This chat is not watching any pull request, so nothing was stopped.", undefined);
+        }
+        return watches.map((watch) => ({
+          ...actionStep(stopKey(watch), "pr", "setChatWatch", { prId: watch.prId, sessionId, mode: null }),
+          optional: true,
+        }));
+      },
+    }],
+    shapeResult: (values) => {
+      const stopped: unknown[] = [];
+      const failed: JsonObject[] = [];
+      for (const watch of listed(values)) {
+        const answer = values[stopKey(watch)];
+        const summary = unwrapActionEnvelope(answer);
+        if (isRecord(summary) && summary.status === "stopped") {
+          stopped.push(summary);
+          continue;
+        }
+        failed.push({
+          prId: watch.prId,
+          githubPrNumber: watch.githubPrNumber ?? null,
+          error: (isRecord(answer) ? asString(answer.error) : null) ?? "The watch is still running.",
+        });
+      }
+      return failed.length > 0 ? { stopped, failed } : { stopped };
+    },
+    exitCodeFromResult: (result) => isRecord(result) && Array.isArray(result.failed) ? 1 : 0,
+    formatText: (result) => {
+      const name = (watch: JsonObject): string => watch.githubPrNumber != null ? `PR #${watch.githubPrNumber}` : `PR ${watch.prId}`;
+      const rows = isRecord(result) ? result : {};
+      const stopped = firstArray(rows, ["stopped"]);
+      return [
+        ...(stopped.length > 0 ? [`Stopped watching ${stopped.map(name).join(", ")}.`] : []),
+        ...firstArray(rows, ["failed"]).map((watch) => `Could not stop watching ${name(watch)}: ${watch.error}`),
+      ].join("\n");
+    },
+  };
+}
+
 function buildPrPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions")
@@ -12771,8 +12830,13 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         steps: [actionStep("result", "pr", "getChatWatches", input)],
       };
     }
+    const named = prId ?? firstPositional(args);
+    // A leftover flag may be a mistyped PR selector, so it never means "all".
+    if (sub === "unwatch" && named == null && args.length === 0) {
+      return unwatchAllChatPrsPlan(requireValue(sessionId, "sessionId (--chat, or run from a tracked agent shell)"));
+    }
     const target = requireValue(
-      prId ?? firstPositional(args),
+      named,
       `prId (a ${BRAND.NAME} PR id, a PR number, or a PR URL)`,
     );
     return {
@@ -13402,8 +13466,11 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
       ]) ?? process.env.ADE_CHAT_SESSION_ID,
     );
     const script = readShellStartScript(args, startupCommandArgs != null);
+    // A work copy's command starts from its words, with no typed line.
+    if (startupCommandArgs && !inWorkCopy) refuseTypedControlCharacters(startupCommandArgs);
     const startupCommand = startupCommandArgs
-      ? startupCommandArgs.map(shellEscapeToken).join(" ")
+      // Another machine's system is known once it is reached (`withRemoteShellArgs`).
+      ? shellStartLine(startupCommandArgs, { windows: !remote && process.platform === "win32" })
       : script;
     // Only with --machine (cliMachineTargeting.ts checks): follow the command to its end.
     const wait = readFlag(args, ["--wait"]);
@@ -32769,7 +32836,7 @@ async function createConnection(
     process.env.ADE_RPC_URL?.trim() ||
     process.env.ADE_RPC_SOCKET_PATH?.trim() ||
     null;
-  const legacySocketPath = explicitEndpoint || layout.socketPath;
+  const legacySocketPath = explicitEndpoint ? restoreNamedPipePath(explicitEndpoint) : layout.socketPath;
   const namesSocket = Boolean(socketPathOverride) && !options.headless;
   const conflict = autoRegisterProject ? inheritedProjectRootConflict(options, namesSocket) : null;
   // Refuse before opening either socket, including the legacy fallback.
@@ -33041,10 +33108,10 @@ function parseOptionalPort(value: string | null, label: string): number | null {
 }
 
 function normalizeRuntimeSocketPath(rawSocketPath: string): string {
-  return rawSocketPath.startsWith("tcp://") ||
-    isAdeRuntimeNamedPipePath(rawSocketPath)
-    ? rawSocketPath
-    : path.resolve(rawSocketPath);
+  const socketPath = restoreNamedPipePath(rawSocketPath);
+  return socketPath.startsWith("tcp://") || isAdeRuntimeNamedPipePath(socketPath)
+    ? socketPath
+    : path.resolve(socketPath);
 }
 
 /**
@@ -50850,7 +50917,8 @@ async function executePlan(
   try {
     const values: JsonObject = {};
     let createdProvider: string | null = null;
-    for (const step of plan.steps) {
+    const steps = [...plan.steps];
+    for (const [index, step] of steps.entries()) {
       if (step.skipWhen?.(values)) continue;
       try {
         if (await step.prepare?.(values) === "skip") continue;
@@ -50885,6 +50953,7 @@ async function executePlan(
         } finally {
           stopLaneSetupProgress?.();
         }
+        if (step.followUps) steps.splice(index + 1, 0, ...step.followUps(values));
       } catch (error) {
         if (!step.optional) {
           // A move holds the chat's ADE Cloud computer (`cloudMoveMark.ts`):

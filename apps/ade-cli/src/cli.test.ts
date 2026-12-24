@@ -38,6 +38,8 @@ import { EncryptedFileCredentialStore } from "./services/credentials/credentialS
 import { readBrainHeartbeat } from "./services/runtime/brainHeartbeat";
 import { resolveTrustedWindowsTool } from "./lib/trustedWindowsTools";
 import { localIpcListenOptions } from "./services/runtime/localIpcListenOptions";
+import { restoreNamedPipePath } from "./lib/cliGlobalArgs";
+import { resolveCanonicalCommandLineLaunch } from "../../desktop/src/shared/shell";
 
 process.env.ADE_ENABLE_AUTOMATIONS = "1";
 process.env.ADE_ENABLE_MACOS_VM = "1";
@@ -100,43 +102,91 @@ async function withEnvAsync<T>(
   updates: Record<string, string | undefined>,
   run: () => Promise<T>,
 ): Promise<T> {
-  const previous = new Map<string, string | undefined>();
-  for (const key of Object.keys(updates)) {
-    previous.set(key, process.env[key]);
-    const value = updates[key];
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
+  const restore = applyEnv(updates);
   try {
     return await run();
   } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    restore();
   }
 }
 
 function withEnv<T>(updates: Record<string, string | undefined>, run: () => T): T {
-  const previous = new Map<string, string | undefined>();
-  for (const key of Object.keys(updates)) {
-    previous.set(key, process.env[key]);
-    const value = updates[key];
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
+  const restore = applyEnv(updates);
   try {
     return run();
   } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
+    restore();
+  }
+}
+
+/** Sets the variables, `undefined` removes one, and returns what puts them back. */
+function applyEnv(updates: Record<string, string | undefined>): () => void {
+  const previous = Object.fromEntries(Object.keys(updates).map((key) => [key, process.env[key]]));
+  const set = (values: Record<string, string | undefined>): void => {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  set(updates);
+  return () => set(previous);
+}
+
+/**
+ * Runs commands the way an agent with a bare `--socket` does: it demands a
+ * socket without naming one, so the machine runtime is tried first. That
+ * runtime answers but will not serve this caller's role, and the CLI rejects it
+ * WITHOUT trying to spawn a replacement (spawning is gated on `--socket` not
+ * being required). It then falls back to the desktop socket, which `answer` plays.
+ */
+async function withDesktopSocketFallback(
+  answer: (request: { method: string; params: any }) => unknown,
+  use: (
+    cli: (...args: string[]) => ReturnType<typeof runCli>,
+    context: { root: string; seen: Array<{ method: string; params: any }> },
+  ) => Promise<void>,
+): Promise<void> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-desktop-socket-"));
+  const projectRoot = path.join(root, "project");
+  fs.mkdirSync(projectRoot, { recursive: true });
+  const runtimeSocketPath = path.join(root, "runtime.sock");
+  const desktopSocketPath = path.join(root, "desktop.sock");
+  const seen: Array<{ method: string; params: any }> = [];
+  const runtimeInfo = { version: process.env.ADE_CLI_VERSION?.trim() || "0.0.0", defaultRole: "evaluator", projectRoot: null, pid: process.pid };
+  const stopRuntime = await startHeadlessRpcSocketServer({
+    socketPath: runtimeSocketPath,
+    createHandler: () => (async (request: any) => {
+      if (request.method === "ade/initialize") return { runtimeInfo };
+      throw new Error(`Unexpected runtime method: ${request.method}`);
+    }) as any,
+  });
+  const stopDesktop = await startHeadlessRpcSocketServer({
+    socketPath: desktopSocketPath,
+    createHandler: () => (async (request: any) => {
+      seen.push({ method: request.method, params: request.params });
+      const result = request.method === "ade/initialize" ? {} : answer(request);
+      if (result === undefined) throw new Error(`Unexpected method: ${request.method}`);
+      return result;
+    }) as any,
+  });
+  const env = {
+    ADE_RUNTIME_SOCKET_PATH: runtimeSocketPath,
+    ADE_RPC_SOCKET_PATH: desktopSocketPath,
+    ADE_RPC_URL: undefined,
+    ADE_PROJECT_ROOT: projectRoot,
+    ADE_WORKSPACE_ROOT: projectRoot,
+    ADE_DEFAULT_ROLE: "agent",
+  };
+  try {
+    await use((...args) => withEnvAsync(env, () => runCli(["--socket", ...args])), { root, seen });
+  } finally {
+    stopDesktop?.();
+    stopRuntime?.();
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Unix sockets can outlive the server handle on macOS; the temp dir is
+      // disposable either way.
     }
   }
 }
@@ -334,9 +384,7 @@ describe("ADE CLI", () => {
   });
 
   it("defaults ordinary CLI calls to the agent runtime role", () => {
-    const previousRole = process.env.ADE_DEFAULT_ROLE;
-    delete process.env.ADE_DEFAULT_ROLE;
-    try {
+    withEnv({ ADE_DEFAULT_ROLE: undefined }, () => {
       const parsed = parseCliArgs(["lanes", "list"]);
       expect(parsed.options.role).toBe("agent");
       expect(parsed.options.roleExplicit).toBeUndefined();
@@ -349,10 +397,7 @@ describe("ADE CLI", () => {
       const explicit = parseCliArgs(["--role", "agent", "serve"]);
       expect(explicit.options.role).toBe("agent");
       expect(explicit.options.roleExplicit).toBe(true);
-    } finally {
-      if (previousRole === undefined) delete process.env.ADE_DEFAULT_ROLE;
-      else process.env.ADE_DEFAULT_ROLE = previousRole;
-    }
+    });
   });
 
   // Spawns a real owner process, writes a lock, then boots `serve`. The
@@ -1215,69 +1260,16 @@ describe("ADE CLI", () => {
     // A bare pass-through there made every `ade/actions/call` fail with
     // "requires params.projectId", which is what an ADE-launched agent hit
     // when it ran `ade --socket browser status`.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-desktop-socket-project-"));
-    const projectRoot = path.join(root, "project");
-    fs.mkdirSync(projectRoot, { recursive: true });
-    const runtimeSocketPath = path.join(root, "runtime.sock");
-    const desktopSocketPath = path.join(root, "desktop.sock");
-    const seen: Array<{ method: string; params: any }> = [];
-    // A runtime that answers but will not serve this caller's role: the CLI
-    // rejects it WITHOUT trying to spawn a replacement (spawning is gated on
-    // `--socket` not being required), which is the fallback shape we want.
-    const stopRuntime = await startHeadlessRpcSocketServer({
-      socketPath: runtimeSocketPath,
-      createHandler: () => (async (request: any) => {
-        if (request.method === "ade/initialize") {
-          return {
-            runtimeInfo: {
-              version: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-              defaultRole: "evaluator",
-              projectRoot: null,
-              pid: process.pid,
-            },
-          };
-        }
-        throw new Error(`Unexpected runtime method: ${request.method}`);
-      }) as any,
-    });
-    const stopDesktop = await startHeadlessRpcSocketServer({
-      socketPath: desktopSocketPath,
-      createHandler: () => (async (request: any) => {
-        seen.push({ method: request.method, params: request.params });
-        if (request.method === "ade/initialize") return {};
-        if (request.method === "projects.add") {
-          return { projectId: "project-42", rootPath: request.params?.rootPath };
-        }
-        if (request.method === "ade/actions/call") {
-          const projectId = request.params?.projectId;
-          if (typeof projectId !== "string" || !projectId.trim()) {
-            throw new Error("Method ade/actions/call requires params.projectId.");
-          }
-          return {
-            domain: "built_in_browser",
-            action: "getStatus",
-            result: { visible: true, tabs: [] },
-          };
-        }
-        throw new Error(`Unexpected method: ${request.method}`);
-      }) as any,
-    });
-
-    try {
-      // A bare `--socket` is exactly what the failing agent used: it demands a
-      // socket without naming one, so the override is empty and the
-      // machine-runtime branch is the one that gets tried first.
-      const result = await withEnvAsync(
-        {
-          ADE_RUNTIME_SOCKET_PATH: runtimeSocketPath,
-          ADE_RPC_SOCKET_PATH: desktopSocketPath,
-          ADE_RPC_URL: undefined,
-          ADE_PROJECT_ROOT: projectRoot,
-          ADE_WORKSPACE_ROOT: projectRoot,
-          ADE_DEFAULT_ROLE: "agent",
-        },
-        () => runCli(["--socket", "browser", "status", "--json"]),
-      );
+    await withDesktopSocketFallback((request) => {
+      if (request.method === "projects.add") return { projectId: "project-42", rootPath: request.params?.rootPath };
+      if (request.method !== "ade/actions/call") return undefined;
+      const projectId = request.params?.projectId;
+      if (typeof projectId !== "string" || !projectId.trim()) {
+        throw new Error("Method ade/actions/call requires params.projectId.");
+      }
+      return { domain: "built_in_browser", action: "getStatus", result: { visible: true, tabs: [] } };
+    }, async (cli, { seen }) => {
+      const result = await cli("browser", "status", "--json");
 
       expect(result.exitCode).toBe(0);
       expect(JSON.parse(result.output)).toMatchObject({ visible: true, tabs: [] });
@@ -1288,187 +1280,50 @@ describe("ADE CLI", () => {
       // Machine-scoped methods must stay unscoped, exactly as on runtime-socket.
       const initialize = seen.find((entry) => entry.method === "ade/initialize");
       expect(initialize?.params?.projectId).toBeUndefined();
-    } finally {
-      stopDesktop?.();
-      stopRuntime?.();
-      try {
-        fs.rmSync(root, { recursive: true, force: true });
-      } catch {
-        // Unix sockets can outlive the server handle on macOS; the temp dir is
-        // disposable either way.
-      }
-    }
+    });
   });
 
   posixIt("stays a bare pass-through on a desktop socket with no project registry", async () => {
     // A genuinely legacy single-project desktop socket has no `projects.add`.
     // Failing to register must not fail the command.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-desktop-socket-legacy-"));
-    const projectRoot = path.join(root, "project");
-    fs.mkdirSync(projectRoot, { recursive: true });
-    const runtimeSocketPath = path.join(root, "runtime.sock");
-    const desktopSocketPath = path.join(root, "desktop.sock");
-    const seen: Array<{ method: string; params: any }> = [];
-    // A runtime that answers but will not serve this caller's role: the CLI
-    // rejects it WITHOUT trying to spawn a replacement (spawning is gated on
-    // `--socket` not being required), which is the fallback shape we want.
-    const stopRuntime = await startHeadlessRpcSocketServer({
-      socketPath: runtimeSocketPath,
-      createHandler: () => (async (request: any) => {
-        if (request.method === "ade/initialize") {
-          return {
-            runtimeInfo: {
-              version: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-              defaultRole: "evaluator",
-              projectRoot: null,
-              pid: process.pid,
-            },
-          };
-        }
-        throw new Error(`Unexpected runtime method: ${request.method}`);
-      }) as any,
-    });
-    const stopDesktop = await startHeadlessRpcSocketServer({
-      socketPath: desktopSocketPath,
-      createHandler: () => (async (request: any) => {
-        seen.push({ method: request.method, params: request.params });
-        if (request.method === "ade/initialize") return {};
-        if (request.method === "projects.add") {
-          throw new Error("Method not found: projects.add");
-        }
-        if (request.method === "ade/actions/call") {
-          return {
-            domain: "built_in_browser",
-            action: "getStatus",
-            result: { visible: false, tabs: [] },
-          };
-        }
-        throw new Error(`Unexpected method: ${request.method}`);
-      }) as any,
-    });
-
-    try {
-      const result = await withEnvAsync(
-        {
-          ADE_RUNTIME_SOCKET_PATH: runtimeSocketPath,
-          ADE_RPC_SOCKET_PATH: desktopSocketPath,
-          ADE_RPC_URL: undefined,
-          ADE_PROJECT_ROOT: projectRoot,
-          ADE_WORKSPACE_ROOT: projectRoot,
-          ADE_DEFAULT_ROLE: "agent",
-        },
-        () => runCli(["--socket", "browser", "status", "--json"]),
-      );
-
-      expect(result.exitCode).toBe(0);
+    await withDesktopSocketFallback((request) => {
+      if (request.method === "projects.add") throw new Error("Method not found: projects.add");
+      if (request.method !== "ade/actions/call") return undefined;
+      return { domain: "built_in_browser", action: "getStatus", result: { visible: false, tabs: [] } };
+    }, async (cli, { seen }) => {
+      expect((await cli("browser", "status", "--json")).exitCode).toBe(0);
       const actionCalls = seen.filter((entry) => entry.method === "ade/actions/call");
       expect(actionCalls).toHaveLength(1);
       expect(actionCalls[0]?.params?.projectId).toBeUndefined();
-    } finally {
-      stopDesktop?.();
-      stopRuntime?.();
-      try {
-        fs.rmSync(root, { recursive: true, force: true });
-      } catch {
-        // Unix sockets can outlive the server handle on macOS; the temp dir is
-        // disposable either way.
-      }
-    }
+    });
   });
 
   posixIt("writes the captured screenshot to --out and reports where it landed", async () => {
     // Regression: `browser screenshot --out shot.png` exited 0 and wrote
     // nothing, because the CLI dropped the flag and never copied the daemon's
     // dataUrl to the caller's machine.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-browser-shot-"));
-    const projectRoot = path.join(root, "project");
-    fs.mkdirSync(projectRoot, { recursive: true });
-    const runtimeSocketPath = path.join(root, "runtime.sock");
-    const desktopSocketPath = path.join(root, "desktop.sock");
-    const outPath = path.join(root, "shot.png");
     const image = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-    const stopRuntime = await startHeadlessRpcSocketServer({
-      socketPath: runtimeSocketPath,
-      createHandler: () => (async (request: any) => {
-        if (request.method === "ade/initialize") {
-          return {
-            runtimeInfo: {
-              version: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-              defaultRole: "evaluator",
-              projectRoot: null,
-              pid: process.pid,
-            },
-          };
-        }
-        throw new Error(`Unexpected runtime method: ${request.method}`);
-      }) as any,
-    });
-    const stopDesktop = await startHeadlessRpcSocketServer({
-      socketPath: desktopSocketPath,
-      createHandler: () => (async (request: any) => {
-        if (request.method === "ade/initialize") return {};
-        if (request.method === "projects.add") {
-          return { projectId: "project-42", rootPath: request.params?.rootPath };
-        }
-        if (request.method === "ade/actions/call") {
-          return {
-            domain: "built_in_browser",
-            action: "captureScreenshot",
-            result: {
-              dataUrl: `data:image/png;base64,${image.toString("base64")}`,
-              width: 2,
-              height: 3,
-            },
-          };
-        }
-        throw new Error(`Unexpected method: ${request.method}`);
-      }) as any,
-    });
-
-    try {
-      const result = await withEnvAsync(
-        {
-          ADE_RUNTIME_SOCKET_PATH: runtimeSocketPath,
-          ADE_RPC_SOCKET_PATH: desktopSocketPath,
-          ADE_RPC_URL: undefined,
-          ADE_PROJECT_ROOT: projectRoot,
-          ADE_WORKSPACE_ROOT: projectRoot,
-          ADE_DEFAULT_ROLE: "agent",
-        },
-        () => runCli(["--socket", "browser", "screenshot", "--tab", "t1", "--out", outPath, "--text"]),
-      );
-
+    await withDesktopSocketFallback((request) => {
+      if (request.method === "projects.add") return { projectId: "project-42", rootPath: request.params?.rootPath };
+      if (request.method !== "ade/actions/call") return undefined;
+      const dataUrl = `data:image/png;base64,${image.toString("base64")}`;
+      return { domain: "built_in_browser", action: "captureScreenshot", result: { dataUrl, width: 2, height: 3 } };
+    }, async (cli, { root }) => {
+      const outPath = path.join(root, "shot.png");
+      const result = await cli("browser", "screenshot", "--tab", "t1", "--out", outPath, "--text");
       expect(result.exitCode).toBe(0);
       expect(result.output).toContain(outPath);
       expect(fs.readFileSync(outPath)).toEqual(image);
 
       // Text mode without --out saves a private temp file instead of writing to
       // the caller's cwd.
-      const textResult = await withEnvAsync(
-        {
-          ADE_RUNTIME_SOCKET_PATH: runtimeSocketPath,
-          ADE_RPC_SOCKET_PATH: desktopSocketPath,
-          ADE_RPC_URL: undefined,
-          ADE_PROJECT_ROOT: projectRoot,
-          ADE_WORKSPACE_ROOT: projectRoot,
-          ADE_DEFAULT_ROLE: "agent",
-        },
-        () => runCli(["--socket", "browser", "screenshot", "--tab", "t1", "--text"]),
-      );
+      const textResult = await cli("browser", "screenshot", "--tab", "t1", "--text");
       expect(textResult.exitCode).toBe(0);
       const savedMatch = /saved[ \t]+(.+screenshot\.png)[ \t]*$/m.exec(textResult.output);
       expect(savedMatch).toBeTruthy();
       // The test harness cleans the mkdtemp directory. Never delete a path parsed from output.
       expect(fs.readFileSync(savedMatch![1]!)).toEqual(image);
-    } finally {
-      stopDesktop?.();
-      stopRuntime?.();
-      try {
-        fs.rmSync(root, { recursive: true, force: true });
-      } catch {
-        // Unix sockets can outlive the server handle on macOS.
-      }
-    }
+    });
   });
 
   posixIt("chat wait falls back to turn status for a completed CLI child", async () => {
@@ -2508,11 +2363,23 @@ describe("ADE CLI", () => {
     }
   });
 
-  it("attempts Windows named-pipe desktop sockets without filesystem existence checks", () => {
+  it("reaches a Windows named pipe with no file check, also when Git Bash removed its backslashes", () => {
     expect(shouldAttemptDesktopSocketConnection("\\\\.\\pipe\\ade-123")).toBe(
       true,
     );
     expect(shouldAttemptDesktopSocketConnection("//./pipe/ade-123")).toBe(true);
+    const pipe = "\\\\.\\pipe\\ade-123";
+    // As typed, then as Git Bash hands on the double-quoted, unquoted and mixed forms.
+    for (const typed of [pipe, "\\.\\pipe\\ade-123", "\\.pipeade-123", "\\./pipe/ade-123", "\\.pipe/ade-123"]) {
+      expect(parseCliArgs(["--socket", typed, "status"])).toMatchObject({ options: { socketPath: pipe }, command: ["status"] });
+      expect(parseCliArgs([`--socket=${typed}`, "status"]).options.socketPath).toBe(pipe);
+    }
+    // `//./pipe/x` with a slash lost is a real path off Windows.
+    expect(restoreNamedPipePath("/./pipe/ade-123", "win32")).toBe(pipe);
+    expect(restoreNamedPipePath("/./pipe/ade-123", "linux")).toBe("/./pipe/ade-123");
+    for (const other of ["/tmp/ade.sock", "tcp://127.0.0.1:9", "C:\\pipe\\ade-123", "\\pipe\\ade-123", ".\\pipe\\ade-123"]) {
+      expect(restoreNamedPipePath(other, "win32")).toBe(other);
+    }
   });
 
   it("shell-escapes argv tokens after -- when building shell start commands", () => {
@@ -2535,7 +2402,9 @@ describe("ADE CLI", () => {
         action: "create",
         args: expect.objectContaining({
           laneId: "lane-1",
-          startupCommand: "cat 'file with spaces.txt' 'literal&name'",
+          startupCommand: process.platform === "win32"
+            ? 'cat "file with spaces.txt" "literal&name"'
+            : "cat 'file with spaces.txt' 'literal&name'",
           toolType: "shell",
           cols: 120,
           rows: 36,
@@ -2543,6 +2412,129 @@ describe("ADE CLI", () => {
         }),
       },
     });
+  });
+
+  it("writes the words after -- so a Windows brain can read them back, and only there", async () => {
+    const words = ["C:\\Program Files\\x.exe", "it's", "say \"hi\"", "$(calc)", "$env:X", "`calc`", "a;b", "a&b|c", "%PATH%", "@scope/pkg", "\\\\host\\dir\\", "a\nb", ""];
+    const startLine = (argv: string[]): string => {
+      const plan = buildCliPlan(["shell", "start", "--lane", "lane-1", "--", ...argv]);
+      if (plan.kind !== "execute") throw new Error("Expected an execute plan.");
+      return (plan.steps[0]!.params as { arguments: { args: { startupCommand: string } } }).arguments.args.startupCommand;
+    };
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const onPlatform = (name: NodeJS.Platform, argv: string[]): string => {
+      Object.defineProperty(process, "platform", { ...platform, value: name });
+      try {
+        return startLine(argv);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
+    };
+    expect(resolveCanonicalCommandLineLaunch(onPlatform("win32", words))).toEqual({ command: words[0], args: words.slice(1) });
+    // A line it cannot read back is typed as it is: single quotes keep `$(…)` inert in PowerShell.
+    expect(onPlatform("win32", ["NAME=value", "$(calc)"])).toBe("NAME=value '$(calc)'");
+    // PowerShell ends that quote at a curly one, and a terminal acts on Ctrl-U in any quote.
+    expect(() => onPlatform("win32", ["NAME=value", "a\u2019; calc; \u2018b"])).toThrow("curly quote");
+    expect(() => onPlatform("linux", ["echo", "safe\u0015calc"])).toThrow("control character");
+    const posix = onPlatform("linux", words);
+    expect(posix).toContain(` 'it'"'"'s' 'say "hi"' '$(calc)' `);
+    expect(resolveCanonicalCommandLineLaunch(posix)).toBeNull();
+
+    // Another machine's system is known only once its row is read.
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\ade-shell-quoting-${process.pid}-${Date.now()}`
+      : path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-quoting-")), "ade.sock");
+    const sent: string[] = [];
+    const stop = await startHeadlessRpcSocketServer({
+      socketPath,
+      createHandler: () => (async (request: any) => {
+        if (request.method === "ade/initialize") return { runtimeInfo: { defaultRole: "agent" } };
+        if (request.method === "machines.list") {
+          return {
+            state: "ok",
+            machines: [
+              { machineKey: "k-win", name: "PC", platform: "win32", online: true, isThisMachine: false },
+              { machineKey: "k-mac", name: "Mac", platform: "darwin", online: true, isThisMachine: false },
+            ],
+          };
+        }
+        if (request.method === "cloud.call") return { result: { state: "not_connected" } };
+        if (request.method === "machines.call") {
+          const args = request.params?.request?.params?.arguments;
+          if (args?.action === "create") sent.push(args.args.startupCommand);
+          return { machine: { name: "PC" }, result: { ptyId: "pty-1", sessionId: "s-1" } };
+        }
+        return {};
+      }) as any,
+    });
+    try {
+      for (const machine of ["k-win", "k-mac"]) {
+        await runCli(["--socket", socketPath, "shell", "start", "--machine", machine, "--machine-project", "demo", "--lane", "lane-1", "--", ...words]);
+      }
+    } finally {
+      stop?.();
+    }
+    expect(sent).toEqual([onPlatform("win32", words), posix]);
+  });
+
+  it("prs unwatch without a PR stops every watch of the chat, and names what it could not stop", async () => {
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\ade-unwatch-${process.pid}-${Date.now()}`
+      : path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-unwatch-")), "ade.sock");
+    let watches = [
+      { prId: "pr-1", githubPrNumber: 11, status: "active" },
+      { prId: "gh:o/r#12", githubPrNumber: 12, status: "active" },
+      { prId: "pr-gone", githubPrNumber: 13, status: "active" },
+      { prId: "pr-refused", githubPrNumber: 14, status: "active" },
+    ];
+    let listed: unknown;
+    const calls: Array<{ action: string; args: unknown }> = [];
+    const stop = await startHeadlessRpcSocketServer({
+      socketPath,
+      createHandler: () => (async (request: any) => {
+        if (request.method === "ade/initialize") return { runtimeInfo: { defaultRole: "agent" } };
+        if (request.method === "projects.add") return { project: { projectId: "p-1" } };
+        if (request.method !== "ade/actions/call") return {};
+        const { domain, action, args } = request.params.arguments;
+        calls.push({ action, args });
+        const watch = watches.find((row) => row.prId === args.prId);
+        if (args.prId === "pr-refused") throw new Error("the project is closed");
+        const result = action === "getChatWatches"
+          ? listed === undefined ? watches : listed
+          : watch && watch.prId !== "pr-gone" ? { ...watch, status: "stopped" } : null;
+        return { structuredContent: { domain, action, result } };
+      }) as any,
+    });
+    const unwatch = (...rest: string[]) => runCli(["--socket", socketPath, "prs", "unwatch", "--chat", "chat-1", ...rest]);
+    try {
+      const mixed = await unwatch();
+      expect(calls).toEqual([
+        { action: "getChatWatches", args: { sessionId: "chat-1" } },
+        ...watches.map(({ prId }) => ({ action: "setChatWatch", args: { prId, sessionId: "chat-1", mode: null } })),
+      ]);
+      expect(mixed.exitCode).toBe(1);
+      expect(JSON.parse(mixed.output)).toMatchObject({
+        stopped: [{ githubPrNumber: 11 }, { githubPrNumber: 12 }],
+        failed: [{ prId: "pr-gone", githubPrNumber: 13 }, { prId: "pr-refused", error: expect.stringContaining("the project is closed") }],
+      });
+
+      watches = watches.slice(0, 2);
+      expect(await unwatch("--text")).toEqual({ output: "Stopped watching PR #11, PR #12.\n", exitCode: 0 });
+      watches = [];
+      await expect(unwatch()).rejects.toThrow("not watching any pull request");
+      listed = null;
+      await expect(unwatch()).rejects.toThrow("Could not read");
+
+      // A named PR is the one call it always was, and a mistyped name never means "all".
+      calls.length = 0;
+      await unwatch("11");
+      expect(calls).toEqual([{ action: "setChatWatch", args: { prId: "11", sessionId: "chat-1", mode: null, armedBy: "user" } }]);
+      await expect(unwatch("")).rejects.toThrow("prId");
+      await expect(unwatch("--number=11")).rejects.toThrow("prId");
+      expect(calls).toHaveLength(1);
+    } finally {
+      stop?.();
+    }
   });
 
 });

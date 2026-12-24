@@ -411,7 +411,7 @@ ade chat wait --background --job <id>                        # wake me when my b
 ade chat events <id> --since <cursor> --json                 # turn starts/ends, input needed, errors since a cursor; answers at once
 ade chat notify <id> --url https://… --token-stdin           # POST there when it goes idle, needs input or fails (--list, --cancel)
 ade chat send <B> --after <A> "start the review"             # send B this once A is idle
-ade prs watch <pr> | ade prs ship <pr> | ade prs unwatch <pr>  # PR Watch / Ship for the calling chat
+ade prs watch <pr> | ade prs ship <pr> | ade prs unwatch [<pr>]  # PR Watch / Ship for the calling chat
 ade chat actions --personal --text
 ade chat action --personal modelCatalog --input-json '{"mode":"cached"}' --json
 ade issue list --tracker jira --scope PROJ --text     # tracker-neutral issue reads and writes for Linear, GitHub, or Jira

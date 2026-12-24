@@ -1917,50 +1917,20 @@ describe("ptyService", () => {
       }
     });
 
-    it("honors cmd.exe for native Windows shell sessions", async () => {
+    it.each([
+      { shell: "cmd.exe", args: [], env: {} },
+      // Git Bash starts clean, and never through WSL.
+      { shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["--noprofile", "--norc"], env: { BASH_ENV: "" }, startupCommand: "npm test" },
+    ])("starts the configured native Windows shell itself: $shell", async ({ shell, args, env, startupCommand }) => {
       const previousShell = process.env.SHELL;
       setPlatform("win32");
-      process.env.SHELL = "cmd.exe";
+      process.env.SHELL = shell;
       try {
         const { service, loadPty } = createHarness();
-        await service.create({
-          laneId: "lane-1",
-          title: "Command Prompt",
-          cols: 80,
-          rows: 24,
-          toolType: "shell",
-        });
+        await service.create({ laneId: "lane-1", title: "Shell", cols: 80, rows: 24, toolType: "shell", startupCommand });
 
         const ptyLib = loadPty.mock.results.at(-1)?.value as { spawn: ReturnType<typeof vi.fn> };
-        expect(ptyLib.spawn).toHaveBeenCalledWith("cmd.exe", [], expect.any(Object));
-      } finally {
-        setPlatform(originalPlatform);
-        if (previousShell == null) delete process.env.SHELL;
-        else process.env.SHELL = previousShell;
-      }
-    });
-
-    it("starts configured Git Bash cleanly without routing through WSL", async () => {
-      const previousShell = process.env.SHELL;
-      setPlatform("win32");
-      process.env.SHELL = "C:\\Program Files\\Git\\bin\\bash.exe";
-      try {
-        const { service, loadPty } = createHarness();
-        await service.create({
-          laneId: "lane-1",
-          title: "Git Bash command",
-          cols: 80,
-          rows: 24,
-          toolType: "shell",
-          startupCommand: "npm test",
-        });
-
-        const ptyLib = loadPty.mock.results.at(-1)?.value as { spawn: ReturnType<typeof vi.fn> };
-        expect(ptyLib.spawn).toHaveBeenCalledWith(
-          "C:\\Program Files\\Git\\bin\\bash.exe",
-          ["--noprofile", "--norc"],
-          expect.objectContaining({ env: expect.objectContaining({ BASH_ENV: "" }) }),
-        );
+        expect(ptyLib.spawn).toHaveBeenCalledWith(shell, args, expect.objectContaining({ env: expect.objectContaining(env) }));
         expect(ptyLib.spawn).not.toHaveBeenCalledWith("wsl.exe", expect.anything(), expect.anything());
       } finally {
         setPlatform(originalPlatform);
@@ -4352,10 +4322,10 @@ describe("ptyService", () => {
     });
 
     it.each([
-      ["powershell.exe", "powershell-command"],
-      ["cmd.exe", "cmd-command"],
-      [["C:", "Program Files", "Git", "bin", "bash.exe"].join(String.fromCharCode(92)), "git-bash-command"],
-    ])("types the startup command for the selected Windows shell: %s", async (shell, expectedCommand) => {
+      ["powershell.exe", "powershell-command", 'node "a & claude `$(calc)"'],
+      ["cmd.exe", "cmd-command", 'node "a & claude $(calc)"'],
+      [["C:", "Program Files", "Git", "bin", "bash.exe"].join(String.fromCharCode(92)), "git-bash-command", 'node "a & claude \\$(calc)"'],
+    ])("types the startup command for the selected Windows shell: %s", async (shell, expectedCommand, expectedWords) => {
       setPlatform("win32");
       process.env.SHELL = shell;
       const { service, mockPty, loadPty } = createHarness();
@@ -4378,6 +4348,10 @@ describe("ptyService", () => {
       const ptyLib = loadPty.mock.results.at(-1)?.value as { spawn: ReturnType<typeof vi.fn> };
       expect(ptyLib.spawn.mock.calls[0]?.[0]).toBe(shell);
       expect(mockPty.write).toHaveBeenCalledWith(`${expectedCommand}\r`);
+
+      // A CLI's name inside an argument is text: the words still get this shell's own quotes.
+      await service.create({ laneId: "lane-1", title: "Words", cols: 80, rows: 24, toolType: "shell", startupDelayMs: 0, startupCommand: 'node "a & claude \\$(calc)"' });
+      expect(mockPty.write).toHaveBeenLastCalledWith(`${expectedWords}\r`);
     });
 
     it("rejects terminal launches when the lane worktree does not exist", async () => {
@@ -10907,7 +10881,14 @@ describe("a command another machine runs here once (remoteRunOnceShellLaunch)", 
       const echoed = run(["ADE_RUN_PROBE=it's $HOME", process.execPath, "-e", echo, ...words], shell);
       expect(echoed.status, `${shell ?? "powershell"}: ${echoed.stderr}`).toBe(0);
       expect(JSON.parse(echoed.stdout), shell ?? "powershell").toEqual(["it's $HOME", ...words]);
+      // Apart: PowerShell 5.1 passes the words above by another route.
+      expect(JSON.parse(run([process.execPath, "-e", echo, "x", "-Force", "--save-dev", "-Dry_Run", "-Level:3"], shell).stdout), shell ?? "powershell")
+        .toEqual([null, "x", "-Force", "--save-dev", "-Dry_Run", "-Level:3"]);
       expect(run([process.execPath, "-e", "process.exit(3)"], shell).status, shell ?? "powershell").toBe(3);
+    }
+    // A cmdlet reads a quoted parameter name as a value, and keeps what a program's own parser would remove.
+    for (const cmdlet of process.platform === "win32" ? [["Write-Output", "-InputObject"], ["echo"]] : []) {
+      expect(run([...cmdlet, "x=\"c d\""], null).stdout.trim(), cmdlet[0]).toBe("x=\"c d\"");
     }
   });
 });
