@@ -684,23 +684,30 @@ describe("a project drive that does not answer", () => {
 });
 
 describe("Codex still starts the first message", () => {
-  const JOINS = ["turn/start first", "turn/steer second"];
+  const QUEUES = ["turn/start first", "thread/queue/add second"];
   it.each([
-    { first: "desktop", later: ["desktop"], start: "goes on", asked: JOINS, ends: [] },
-    { first: "desktop", later: ["phone"], start: "goes on", asked: JOINS, ends: [] },
-    { first: "desktop", later: ["steer"], start: "goes on", asked: JOINS, ends: [] },
-    { first: "phone", later: ["desktop"], start: "goes on", asked: JOINS, ends: [] },
-    { first: "desktop", later: ["desktop"], start: "ends at that moment", asked: JOINS, ends: [] },
+    { first: "desktop", later: ["desktop"], start: "goes on", asked: QUEUES, ends: [] },
+    { first: "desktop", later: ["phone"], start: "goes on", asked: QUEUES, ends: [] },
+    { first: "desktop", later: ["steer"], start: "goes on", asked: ["turn/start first", "turn/steer second"], ends: [] },
+    { first: "phone", later: ["desktop"], start: "goes on", asked: QUEUES, ends: [] },
+    { first: "desktop", text: "!first", later: ["desktop"], start: "goes on", asked: ["thread/shellCommand first", "thread/queue/add second"], ends: [] },
+    { first: "desktop", text: "/review prompt first", later: ["desktop"], start: "goes on", asked: ["review/start first", "thread/queue/add second"], ends: [] },
+    { first: "desktop", later: ["desktop"], start: "begins at that moment", asked: QUEUES, ends: [] },
+    { first: "desktop", later: ["desktop"], start: "ends at that moment", asked: QUEUES, ends: [] },
     { first: "desktop", later: ["handoff"], start: "goes on", asked: ["turn/start first"], ends: [], refused: /already active/ },
-    { first: "desktop", later: ["desktop", "desktop"], start: "fails", asked: ["turn/start first", "turn/start second", "turn/steer third"], ends: ["failed"] },
+    { first: "desktop", later: ["desktop", "desktop"], start: "fails", asked: ["turn/start first", "turn/start second", "thread/queue/add third"], ends: ["failed"] },
     { first: "desktop", later: ["desktop", "steer"], start: "is stopped", asked: [], ends: ["interrupted"], refused: /stopped before/ },
-  ])("from $first, and a message from $later comes: the start $start", async ({ first, later, start, asked, ends, refused }) => {
+    { first: "desktop", later: ["desktop", "steer"], start: "loses its chat, which the person closes", asked: [], ends: ["interrupted"], refused: /was closed/ },
+  ])("$text from $first, and a message from $later comes: the start $start", async ({ first, text = "first", later, start, asked, ends, refused }) => {
+    mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.177.4" });
+    // A real Codex answers a shell command with nothing, and names its turn some seconds later.
+    mockState.codexResponseOverrides.set("thread/shellCommand", {});
     const events: AgentChatEventEnvelope["event"][] = [];
     const { service } = createService({ onEvent: ({ event }: AgentChatEventEnvelope) => events.push(event) });
     const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
     const send = (from: string, text: string): Promise<unknown> => {
       const args = { sessionId, text, sentByUser: true };
-      if (from === "steer") return service.steer(args);
+      if (from === "steer") return service.steer({ ...args, dispatchMode: "inline" });
       if (from === "phone") return service.sendMessage(args, { routeActiveToSteer: true });
       return service.sendMessage(args, from === "handoff" ? { awaitDispatch: true } : undefined);
     };
@@ -711,7 +718,8 @@ describe("Codex still starts the first message", () => {
         : { turn: { id: `turn-${starts}`, status: "inProgress" } });
     }
     const gate = holdTurnsAtSignInGate();
-    await send(first, "first");
+    const opened = send(first, text);
+    if (start !== "begins at that moment") await opened;
     if (start === "ends at that moment") {
       mockState.delayedCodexMethods.add("turn/start");
       gate.release();
@@ -721,25 +729,33 @@ describe("Codex still starts the first message", () => {
     const sent = Promise.allSettled(later.map((from, i) => send(from, ["second", "third"][i]!)));
     if (start === "goes on") mockState.delayedCodexMethods.add("thread/start");
     if (start === "is stopped") await service.interrupt({ sessionId });
+    if (start.includes("closes")) await service.dispose({ sessionId });
+    // The stopped start still waits for its sign-in here, and nobody waits with it.
+    if (asked.length === 0) await sent;
     gate.release();
     if (start === "goes on") {
       await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
       mockState.delayedCodexMethods.clear();
       mockState.flushCodexResponses();
     }
+    if (text.startsWith("!")) {
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.map(({ method }) => method)).toContain("thread/shellCommand"));
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: "shell-1", status: "inProgress" } } });
+    }
 
-    const texts = ["first", ...later.map((_, i) => ["second", "third"][i])];
+    const texts = [text, ...later.map((_, i) => ["second", "third"][i])];
     for (const result of await sent) {
       if (refused) expect(result).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(refused) } });
       else expect(result.status).toBe("fulfilled");
     }
     await vi.waitFor(() => expect(mockState.codexRequestPayloads
-      .filter(({ method }) => method === "turn/start" || method === "turn/steer")
-      .map(({ method, params }) => `${method} ${texts.find((text) => JSON.stringify(params).includes(text!))}`)).toEqual(asked));
+      .filter(({ method }) => ["turn/start", "thread/shellCommand", "review/start", "turn/steer", "thread/queue/add"].includes(String(method)))
+      .map(({ method, params }) => `${method} ${["first", "second", "third"].find((word) => JSON.stringify(params).includes(word))}`)).toEqual(asked));
     // A refused message never shows, so its sender still has it; no message shows twice or gets a card.
-    expect(events.flatMap((event) => event.type === "user_message" ? [event.text] : [])).toEqual(refused ? ["first"] : texts);
+    expect(events.flatMap((event) => event.type === "user_message" ? [event.text] : [])).toEqual(refused ? [text] : texts);
     expect(events.flatMap((event) => event.type === "error" ? [event.message] : [])).toEqual(start === "fails" ? ["input rejected"] : []);
     expect(events.flatMap((event) => event.type === "done" ? [event.status] : [])).toEqual(ends);
+    if (start.includes("closes")) expect((await service.getSessionSummary(sessionId))?.status).toBe("ended");
   });
 });
 
@@ -843,14 +859,26 @@ describe("a Stop, and the next message at once", () => {
     expect(written("error").map((event) => event.message)).toEqual(codex === "goes" ? [expect.stringContaining("exited")] : []);
   });
 
-  it("an automation that waits for a Stop does not open a chat that the person closes meanwhile", async () => {
+  it.each([
+    { from: "an automation", ended: "chat" },
+    { from: "another agent", ended: "chat" },
+    { from: "the composer", ended: "lane" },
+  ])("a message from $from that waits for a Stop does not open its chat when the $ended goes meanwhile", async ({ from, ended }) => {
     const { service, sessionId } = await stopChat({ provider: "codex", model: "gpt-5.4" });
     mockState.codexResponseOverrides.set("turn/interrupt", {});
     await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
     await service.interrupt({ sessionId });
-    const automation = service.runSessionTurn({ sessionId, text: "second" }).catch((error: Error) => error.message);
-    await service.dispose({ sessionId });
-    expect(await automation).toContain("was closed");
+    const message = { sessionId, text: "second" };
+    const refusal = (from === "an automation" ? service.runSessionTurn(message)
+      : from === "another agent" ? service.messageSession(message) : service.steer(message)).then(() => "taken", (error: Error) => error.message);
+    // The stopped turn ends while Codex still files the thread away, so the wait ends before the close does.
+    mockState.delayedCodexMethods.add("thread/archive");
+    const closing = ended === "chat" ? service.dispose({ sessionId }) : service.disposeForLane("lane-1", { deleting: true });
+    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn-1", status: "interrupted" } } });
+    expect(await refusal).toMatch(/was closed/);
+    mockState.flushCodexResponses();
+    await closing;
     expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
     expect((await service.getSessionSummary(sessionId))?.status).toBe("ended");
   });

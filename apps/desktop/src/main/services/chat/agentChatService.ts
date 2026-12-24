@@ -7202,6 +7202,8 @@ type ManagedChatSession = {
   previewWriteTimer?: NodeJS.Timeout | null;
   closed: boolean;
   endedNotified: boolean;
+  /** True while a close runs; `closed` follows once the agent has stopped. */
+  closing?: boolean;
   /** Set when deleteSession begins — persistence paths bail to avoid re-creating deleted files. */
   deleted: boolean;
   /**
@@ -30141,21 +30143,35 @@ export function createAgentChatService(args: {
     return Boolean(pending && pending.token !== excludeToken);
   };
 
-  const waitForTurnStartInFlight = async (sessionId: string, excludeToken?: symbol): Promise<void> => {
-    for (;;) {
-      const shown = turnsShownBeforeRuntime.get(sessionId);
-      if (shown) {
-        logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: shown.turnId });
-        await shown.settled;
-        continue;
+  /**
+   * For a message that waits: the returned check, called after the wait,
+   * refuses it when its chat was closed or deleted since. The message would
+   * open that chat again. A message to a chat that had ended before opens it.
+   */
+  const chatEndCheck = (managed: ManagedChatSession | undefined): (() => void) => {
+    const { closing, closed } = managed ?? {};
+    return () => {
+      if (managed?.deleted) throw new Error("This chat was deleted.");
+      if ((managed?.closing && !closing) || (managed?.closed && !closed)) {
+        throw new AdeExpectedError("The chat was closed before it got this message.", "user");
       }
-      const pending = pendingTurnStarts.get(sessionId);
-      if (pending && pending.token !== excludeToken) {
-        logger.info("agent_chat.send_waits_for_turn_start", { sessionId });
-        await pending.settled;
-        continue;
+    };
+  };
+
+  /**
+   * Waits for the turn that still starts. The end of the chat or, with
+   * `queueClearsAtStart`, a Stop since then ends the wait at once: the start
+   * itself can need its whole sign-in limit to end.
+   */
+  const waitForTurnStartInFlight = async (sessionId: string, excludeToken?: symbol, queueClearsAtStart?: number): Promise<void> => {
+    const refuseIfChatEnded = chatEndCheck(managedSessions.get(sessionId));
+    logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: turnsShownBeforeRuntime.get(sessionId)?.turnId });
+    while (hasTurnStartInFlight(sessionId, excludeToken)) {
+      await Promise.race([(turnsShownBeforeRuntime.get(sessionId) ?? pendingTurnStarts.get(sessionId))?.settled, sleepMs(100)]);
+      refuseIfChatEnded();
+      if (queueClearsAtStart !== undefined && queueClearsOf(sessionId) !== queueClearsAtStart) {
+        throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
       }
-      return;
     }
   };
 
@@ -41271,7 +41287,7 @@ export function createAgentChatService(args: {
             runtime.awaitingTurnStart = false;
             completeInlineCodexSlash(runtime.stopRequestedDuringTurnStart
               ? "Codex did not say which turn runs this command, so Stop could not end it. It can still be running."
-              : undefined);
+              : "Codex did not confirm that this command started. It can still be running.");
             return;
           }
           markDispatched();
@@ -85794,6 +85810,7 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(args.sessionId);
     const freeModelDispatchRefusal = adeFreeModelDispatchRefusal(managed, args.metadata);
     if (freeModelDispatchRefusal) throw new AdeExpectedError(freeModelDispatchRefusal, "user");
+    const refuseIfChatEnded = chatEndCheck(managed);
     // A send during an account switch runs on the account the chat lands on.
     await accountSwitchesInFlight.get(args.sessionId)?.catch(() => undefined);
     // A removed account: the chat moves to the default with its conversation
@@ -85810,28 +85827,27 @@ export function createAgentChatService(args: {
     // it and any other queues behind it in the provider's runner. Neither
     // opens a start of its own (Pi's start is not shared). Only routed sends
     // (`routeActiveToSteer`) wait on `pendingTurnStarts`. Codex has no such
-    // runner, so a plain send during a Codex start is routed too. One that
-    // awaits its dispatch is refused before it shows: its caller keeps it, and
-    // it cannot race replay restoration.
+    // runner, so a plain send during a Codex start is routed too, unless it
+    // awaits its own dispatch: that one is refused before it shows, so its
+    // caller keeps it and it cannot race replay restoration.
     const callerTurnStart = options?.pendingTurnStart ?? null;
     if (stopStillRuns(managed.session.id)) await waitForRunningStop(managed.session.id);
     const isCodex = managed.session.provider === "codex";
-    const joinsCodexStart = isCodex && !callerTurnStart && !options?.routeActiveToSteer
-      && (cameDuringStart || pendingTurnStarts.has(managed.session.id));
-    if (joinsCodexStart && (options?.awaitDispatch || options?.awaitBackendDispatch)
-      && pendingTurnStarts.has(managed.session.id) && !turnsShownBeforeRuntime.has(managed.session.id)) {
-      throw turnInFlightError("A turn is already active. Use steer or interrupt.");
-    }
-    const routeActiveToSteer = joinsCodexStart || options?.routeActiveToSteer === true;
+    const followsCodexStart = isCodex && !callerTurnStart && !options?.awaitDispatch && !options?.awaitBackendDispatch;
+    const routeActiveToSteer = options?.routeActiveToSteer === true
+      || (followsCodexStart && (cameDuringStart || hasTurnStartInFlight(managed.session.id)));
     if (routeActiveToSteer) {
       // Again after each wait: another send that waited may have claimed the next start.
       while (hasTurnStartInFlight(managed.session.id, callerTurnStart?.token)) {
-        await waitForTurnStartInFlight(managed.session.id, callerTurnStart?.token);
+        await waitForTurnStartInFlight(managed.session.id, callerTurnStart?.token, options?.queueClearsAtStart);
       }
-    } else {
+    } else if (!followsCodexStart) {
       await waitForTurnShownBeforeRuntime(managed.session.id);
+      if (isCodex && !callerTurnStart && pendingTurnStarts.has(managed.session.id)) {
+        throw turnInFlightError("A turn is already active. Use steer or interrupt.");
+      }
     }
-    if (managed.deleted) throw new Error("This chat was deleted.");
+    refuseIfChatEnded();
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     // Empty sends fall through to prepareSendMessage's no-op path instead of
     // steering, so they don't report queued:false as a delivered message.
@@ -86851,6 +86867,7 @@ export function createAgentChatService(args: {
     assertChatNotMovedAway(steerArgs.sessionId, "steer");
     assertNoRerunInFlight(managedSessions.get(steerArgs.sessionId));
     assertPlainPromptText(steerArgs);
+    const refuseIfChatEnded = chatEndCheck(managedSessions.get(steerArgs.sessionId));
     await assertCtoHomeHere(steerArgs.sessionId);
     const expandedArgs = await materializePastedTextPrompt(await applyChatMentionExpansion(steerArgs));
     const {
@@ -86884,7 +86901,8 @@ export function createAgentChatService(args: {
 
     if (stopStillRuns(sessionId)) await waitForRunningStop(sessionId);
     // A turn still starting has no busy runtime to steer: wait for it.
-    if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId);
+    if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId, undefined, sentByUser ? queueClearsAtStart : undefined);
+    refuseIfChatEnded();
     const managed = ensureManagedSession(sessionId);
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
@@ -88288,7 +88306,7 @@ export function createAgentChatService(args: {
     // Read once the shown turn's start settles (`steerWithOptions` waits for
     // it too), so `waitsForProviderDispatch` sees the turn that will take it.
     const queueClearsAtStart = queueClearsOf(args.sessionId);
-    if (hasTurnStartInFlight(args.sessionId)) await waitForTurnStartInFlight(args.sessionId);
+    if (hasTurnStartInFlight(args.sessionId)) await waitForTurnStartInFlight(args.sessionId, undefined, args.sentByUser ? queueClearsAtStart : undefined);
     const managed = ensureManagedSession(args.sessionId);
     const routableMessage = args.text.trim().length > 0
       || (args.attachments?.length ?? 0) > 0
@@ -101679,6 +101697,7 @@ export function createAgentChatService(args: {
     terminalStatus: "disposed" | "detached" | "completed",
   ): Promise<void> => {
     const managed = ensureManagedSession(sessionId);
+    managed.closing = true;
     heldSends.stop(sessionId);
     // A turn whose agent still starts ends here, as with Stop, not with that start's error.
     stopTurnShownBeforeRuntime(managed);
@@ -101796,6 +101815,7 @@ export function createAgentChatService(args: {
     await finishSession(managed, terminalStatus, {
       summary: managed.preview ? `Session closed: ${managed.preview}` : "Session closed."
     });
+    managed.closing = false;
   };
 
   const dispose = async (args: AgentChatDisposeArgs): Promise<void> => {
@@ -108833,12 +108853,12 @@ export function createAgentChatService(args: {
     const moveDue = removedAccountMoveDue(managed);
     const stopping = stopStillRuns(sessionId);
     if (switching || moveDue || stopping) {
+      const refuseIfChatEnded = chatEndCheck(managed);
       await switching?.catch(() => undefined);
       const moveRefusal = moveDue ? await moveChatOffRemovedAccount(managed) : null;
       if (stopping) await waitForRunningStop(sessionId);
       if (serviceDisposed) throw new Error(`Chat session '${sessionId}' was closed during shutdown.`);
-      // Closed during the wait: this turn must not open it again.
-      if (stopping && managed.closed) throw new AdeExpectedError(`Chat session '${sessionId}' was closed.`, "user");
+      refuseIfChatEnded();
       if (moveRefusal) throw new AdeExpectedError(moveRefusal, "user");
     }
     if (sessionTurnCollectors.has(sessionId)) {

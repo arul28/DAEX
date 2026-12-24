@@ -828,11 +828,15 @@ armed for restart.
   Codex accepts an interrupt a moment before the turn ends, so its Stop counts as
   running until that end (`stopStillRuns`). If Codex does not end the turn in 10 s,
   DAEX ends it (`endStoppedCodexTurn`), and the message runs in a new process.
-  With no Stop, a second message waits until Codex has the first one
-  (`pendingTurnStarts`), then joins that turn by the steer path, also when its
-  sender did not ask for a steer. If the first one fails, the second starts its
-  own turn. A sender that awaits the start (`awaitDispatch`,
-  `awaitBackendDispatch`) is refused before its message shows.
+  With no Stop, a second message waits until Codex has the first one (for a `!`
+  command: until Codex names its turn; `pendingTurnStarts`), then goes the way of any message to a running turn: into
+  that turn with `dispatchMode: "inline"` (the composer's default), else on
+  Codex's queue for the next turn. If the first one fails, the second starts its
+  own turn. A sender that awaits its start (`awaitDispatch`,
+  `awaitBackendDispatch`) never waits here: it is refused before its message shows.
+  A Stop, a close or a delete ends this wait at once. A message that waits, for a
+  start or for a running Stop, never opens a chat that was closed or deleted
+  meanwhile (`chatEndCheck`); a message to a chat that had ended before opens it.
   After a Stop, Claude still sends the rest of the stopped message and one
   `result`, which names the message Claude worked on: the first one or a steer.
   `claudeMessageOwner` keeps both out of the next turn. It holds text with no
