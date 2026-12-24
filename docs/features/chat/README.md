@@ -1464,7 +1464,12 @@ modes per provider are in
   provider's first non-queue mode; the CTO runs only on
   `CTO_LIVE_REDIRECT_PROVIDERS` (`shared/types/chat.ts`).
 - `sendMessage({ routeActiveToSteer })` turns a phone's mid-turn `chat.send` into
-  a steer ([remote commands](../sync-and-multi-device/remote-commands.md)).
+  a steer ([remote commands](../sync-and-multi-device/remote-commands.md)). Any
+  send of a person (`sentByUser`) goes the same way with no option, and so does a
+  message of the account's queue: the window may not know the turn, because the
+  phone or a second window began it. `/compact` is refused there, and the window
+  steers it. A sender that awaits its own turn is refused as before. A send of an
+  automation, a wake or a handoff keeps its own way.
 - `ade.agentChat.stopTask({ sessionId, taskId })` stops one task, and
   `messageSubagent` messages one helper; both are pinned to the chat's machine.
   The Subagents panel shows Stop where the profile's `stop.perTask` is offered
