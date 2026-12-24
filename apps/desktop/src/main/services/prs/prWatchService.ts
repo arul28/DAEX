@@ -164,10 +164,14 @@ type WatchMemory = {
   deliveryFailures: number;
   /** Since when GitHub left every pass with the chat idle incomplete; null after a full one. */
   incompleteSinceMs: number | null;
+  /** Since when every read of the comment threads failed; null after one that worked, or with none to read. */
+  threadsUnreadSinceMs: number | null;
 };
 
-const waitedOutAt = (mem: WatchMemory | undefined, nowMs: number): boolean =>
-  mem?.incompleteSinceMs != null && nowMs - mem.incompleteSinceMs >= PR_WATCH_INCOMPLETE_LIMIT_MS;
+const waitIsOver = (sinceMs: number | null | undefined, nowMs: number): boolean =>
+  sinceMs != null && nowMs - sinceMs >= PR_WATCH_INCOMPLETE_LIMIT_MS;
+
+const waitedOutAt = (mem: WatchMemory | undefined, nowMs: number): boolean => waitIsOver(mem?.incompleteSinceMs, nowMs);
 
 /**
  * A chat is "mid-turn" while its live turn is running. Liveness that cannot be
@@ -389,8 +393,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   /**
    * Marks the inline comments this pass could tell with their thread's state.
    * GitHub's comment list does not carry it, so it is read only when such a
-   * comment exists. After a failed read they wait, until `waitedOut`: then they
-   * are told rather than lost.
+   * comment exists. After a failed read they wait, until `waitedOut` or until
+   * these reads alone failed for that long: then they are told rather than
+   * lost, in every pass until a read works again.
    */
   const readThreadStates = async (
     record: PrChatWatchRecord,
@@ -398,15 +403,21 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     remarks: PrWatchRemark[] | null,
     ignored: ReadonlySet<string>,
     waitedOut: boolean,
+    nowMs: number,
   ): Promise<void> => {
+    const mem = memoryOf(record);
     const heldIds = new Set(record.state.held.flatMap((change) =>
       change.kind === "remarks" ? change.remarks.map((remark) => remark.id) : []));
     const tellable = (remarks ?? []).filter((remark) =>
       remark.kind === "review_comment" && (heldIds.has(remark.id) || !ignored.has(remark.id)));
-    if (tellable.length === 0) return;
+    if (tellable.length === 0) {
+      mem.threadsUnreadSinceMs = null;
+      return;
+    }
     try {
       const byCommentId = new Map<string, PrReviewThreadState>((await prService.getReviewThreadStates(prId))
         .flatMap((thread) => thread.commentNodeIds.map((id) => [`review:${id}`, thread] as const)));
+      mem.threadsUnreadSinceMs = null;
       for (const remark of tellable) {
         const thread = byCommentId.get(remark.id);
         if (!thread) continue;
@@ -414,14 +425,16 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         remark.isOutdated = thread.isOutdated;
       }
     } catch (error) {
-      for (const remark of tellable) remark.threadUnread = !waitedOut;
+      mem.threadsUnreadSinceMs ??= nowMs;
+      const tell = waitedOut || waitIsOver(mem.threadsUnreadSinceMs, nowMs);
+      for (const remark of tellable) remark.threadUnread = !tell;
       logger.debug("prs.watch_thread_state_read_failed", { prId, error: getErrorMessage(error) });
     }
   };
 
   const memoryOf = (record: PrChatWatchRecord): WatchMemory => {
     const mem = memory.get(record.id)
-      ?? { lastDetailAtMs: 0, lastPrUpdatedAt: null, lastHeadSha: null, deliveryFailures: 0, incompleteSinceMs: null };
+      ?? { lastDetailAtMs: 0, lastPrUpdatedAt: null, lastHeadSha: null, deliveryFailures: 0, incompleteSinceMs: null, threadsUnreadSinceMs: null };
     memory.set(record.id, mem);
     return mem;
   };
@@ -552,7 +565,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       inlineDigests[remark.id] = digest;
     }
     const waitedOut = waitedOutAt(mem, nowMs);
-    await readThreadStates(record, pr.id, remarks, ignored, waitedOut);
+    await readThreadStates(record, pr.id, remarks, ignored, waitedOut, nowMs);
     const botSummaryDigests: Record<string, string> = {};
     if (headSha && comments !== null) {
       for (const remark of remarks ?? []) {
