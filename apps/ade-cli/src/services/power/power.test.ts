@@ -2372,7 +2372,7 @@ describe("cloud prepare-stop before a delete", () => {
 
   // After a move the app deletes the computer on this answer, with no save in between.
   it("a move's last read refuses new work from before it until the delete, and only while the computer goes", async () => {
-    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, stashes: [], lanes: [] };
     let refusedDuringRead: string | null = null;
     const readWork = async () => {
       refusedDuringRead = cloudDeleteFreezeRefusal();

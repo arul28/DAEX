@@ -791,6 +791,16 @@ for the current branch tips.
   DAEX never pushes it: the work check names it, and a free puts it on that
   branch before it commits the files. A deleted lane's save keeps it too, and a
   move keeps the old computer.
+- **A stash** is one more entry, `branch:stash-<hash>`, and comes back in the list
+  of stashes; one the person popped or dropped stays out. One that can never be
+  stored (too large, Git LFS, a submodule) is left out with a log line and keeps
+  no computer; any other failure counts as not saved. No push carries a stash,
+  so `push-work` ends with a save of them (a free deletes the computer next) and
+  `work-state` names their number as one line. The free's second look leaves that
+  line out only when its id says that this save had the same stashes
+  (`SAVED_STASHES_LINE_ID`). A lane kept without a computer tells its next one
+  where its work was saved (`CLOUD_KEPT_LANE_MACHINE_KEY_METADATA`), so they come
+  back also for a lane with no saved chat. A move does not carry or name them yet.
 - **A save never lets go of the only copy** of work that a local branch has: a
   commit, or a file with the same content. When an upload would replace it, the
   save first stores it as `branch:kept-<hash>`, which comes back as

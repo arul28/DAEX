@@ -40046,11 +40046,16 @@ async function runServe(
             return await holdCloudWork(
               "push_work",
               10 * 60_000,
-              () => pushEveryProject({
-                check,
-                message,
-                ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-              }),
+              async () => {
+                const startedAt = Date.now();
+                const tally = await pushEveryProject({
+                  check,
+                  message,
+                  ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
+                });
+                const { saveStashesAfterPush, withStashLine } = await import("./services/power/cloudPushWork");
+                return check ? withStashLine(tally) : await saveStashesAfterPush(tally, startedAt, cloudRest?.saveBeforeStop ?? null, headlessProjectLogger);
+              },
               { noteUse: !check },
             );
           }

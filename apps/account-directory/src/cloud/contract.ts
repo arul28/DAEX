@@ -474,6 +474,12 @@ export const CLOUD_LANE_METADATA = {
 } as const;
 
 /**
+ * The machine key a lane's work was saved under when it was kept without a computer: its next computer finds the saved
+ * branches and stashes with it. Not a former key: that machine may hold other lanes' chats, which a lane's delete must not take.
+ */
+export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
+
+/**
  * A lane whose computer is gone while the lane stays: freed by the person
  * ("Keep the lane on a fresh computer") or removed after 30 days unused. Its
  * chats stay readable from the saved copy. The next send to it makes a new
@@ -2964,6 +2970,8 @@ export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
+/** The `work-state` line of stashes that the computer's last push saved. Stashes made since have another id. */
+export const SAVED_STASHES_LINE_ID = "saved-stashes";
 /** Most lanes one backup report names; the server refuses a longer one. */
 export const CLOUD_BACKUP_MAX_REPORT_LANES = 200;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */

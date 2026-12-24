@@ -75,6 +75,8 @@ import {
   CLOUD_BACKUP_SUBMODULE_SENTENCE,
   CLOUD_BACKUP_TOO_LARGE_SENTENCE,
   CLOUD_BACKUP_UNTIL_THEN_SUFFIX,
+  CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
+  CLOUD_LANE_METADATA,
   type CloudBackupLaneReport,
   type CloudBackupSaveSummary,
   type CloudLaneBackup,
@@ -355,7 +357,7 @@ const savedFilesOf = (cwd: string, save: DeletedLaneSnapshot): Promise<string> =
   save.baseCommit ? readSavedTreeSha({ repoPath: cwd, commit: save.commit, base: save.baseCommit }) : git(cwd, ["rev-parse", `${save.commit}^{tree}`]);
 
 /** The repository's stashes, the newest first, each with git's own words for it. */
-async function readStashes(cwd: string): Promise<Array<{ tip: string; words: string }>> {
+export async function readStashes(cwd: string): Promise<Array<{ tip: string; words: string }>> {
   const listed = (await git(cwd, ["stash", "list", "--format=%H %gs"], GIT_NO_LAZY_FETCH_ENV)).split("\n")
     .map((line) => ({ tip: line.split(" ", 1)[0]!, words: line.slice(line.indexOf(" ") + 1) })).filter(({ tip }) => SHA.test(tip));
   return [...new Map(listed.map((stash) => [stash.tip, stash])).values()];
@@ -1304,13 +1306,17 @@ export async function restoreUnownedBranches(args: {
 }): Promise<void> {
   const { api, laneId, projectRoot: cwd, logger } = args;
   try {
-    // A lane with nothing off GitHub has no backup that names its old computer; its saved chats and CLIs do, once no computer has their key.
+    // A lane with nothing off GitHub has no backup that names its old computer; this computer's own record does when the
+    // lane was kept without one, and its saved chats and CLIs do, each once no computer has that key.
     const [laneCopies, stagedCopies, sessionKeys] = await Promise.all([
       api.laneBackups(laneId),
       api.laneBackups(stagedVersionId(laneId)),
       Promise.all([api.savedChats({ laneId, notMachineKey: args.machineKey, limit: 100 }), api.savedSessions({ laneId, notMachineKey: args.machineKey }), api.listComputers()]).then(([chats, clis, computers]) => {
         const live = new Set(computers.map((computer) => computer.metadata[CLOUD_MACHINE_KEY_METADATA]?.trim().toLowerCase()));
-        return [...chats.chats, ...(clis?.sessions ?? [])].filter((row) => row.laneId === laneId && !live.has(row.machineKey.toLowerCase())).map((row) => row.machineKey);
+        const keptOn = computers.find((computer) => computer.id === args.instanceId)?.metadata;
+        return [...chats.chats, ...(clis?.sessions ?? [])].filter((row) => row.laneId === laneId).map((row) => row.machineKey)
+          .concat(keptOn?.[CLOUD_LANE_METADATA.laneId] === laneId ? keptOn[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] ?? [] : [])
+          .filter((key) => !live.has(key.toLowerCase()));
       }).catch((error: unknown): string[] => {
         logger.warn("cloud.branch_restore_computers_unread", { laneId, error: errorText(error).slice(0, 200) });
         return [];

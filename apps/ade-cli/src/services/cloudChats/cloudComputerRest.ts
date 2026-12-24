@@ -74,8 +74,8 @@ export type CloudComputerRest = {
    * computer's sleep request names it, so it rests with those backups.
    */
   saveAtIdle: (stillIdle: () => boolean) => Promise<string | null>;
-  /** The save in `prepare-stop`, in the time left after the chats. */
-  saveBeforeStop: ((budgetMs: number) => Promise<{ sessions: number; git: number; backups: CloudBackupSaveSummary | null }>) | null;
+  /** The save in `prepare-stop`, in the time left after the chats. `backupsOnly`: the one at a push's end. */
+  saveBeforeStop: ((budgetMs: number, backupsOnly?: boolean) => Promise<{ sessions: number; git: number; backups: CloudBackupSaveSummary | null }>) | null;
   /** `ade cloud save-for-rest [--capsules]`: the server's idle cleanup. Every save makes capsules; the flag names the cleanup. */
   saveForCleanup: (capsules: boolean) => Promise<CloudSaveForRestReport>;
   /** One drain round, started and left to run (start, wake). */
@@ -197,8 +197,8 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     get saveBeforeStop() {
       const current = save;
       if (!current) return null;
-      return async (budgetMs: number) => {
-        const saved = await current.save({ budgetMs, reason: "prepare_stop" });
+      return async (budgetMs: number, backupsOnly = false) => {
+        const saved = await current.save({ budgetMs, reason: backupsOnly ? "push" : "prepare_stop", backupsOnly });
         return { sessions: saved.sessions, git: saved.git, backups: saved.backups ?? null };
       };
     },
