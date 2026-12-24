@@ -718,12 +718,12 @@ async function wakeBlocker(
   now: number,
   multiplierMilli = computer.multiplier_milli,
 ): Promise<{ blocked: Refused | null; account: AccountRow; noAdRoom: (which: NoAdRoomKind, instanceId: string | null) => Promise<Refused>; adDayFull: (which: NoAdRoomKind) => Refused }> {
-  const { account, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
+  const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
   // Pricing v3: the computer wakes at the price it has now (a Small on Free with a live proof at the
   // price with ads, 0; a paid plan's Small, 0), not its size's rule. A resize keeps the size's rule.
   const v3Rate = multiplierMilli === computer.multiplier_milli ? await wakeRateMilli(env as GravityEnv, account, computer, now) : null;
   const mac = isMacRow(computer);
-  const upstream = Boolean(computer.upstream);
+  const upstream = computer.upstream ?? Boolean(computers.find((entry) => entry.instance_id === computer.instance_id)?.upstream);
   return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac, upstream) : outOfHoursFor(multiplierMilli, mac, upstream) };
 }
 

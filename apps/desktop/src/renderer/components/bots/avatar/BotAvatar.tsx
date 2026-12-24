@@ -376,9 +376,11 @@ function BotAvatarLive({
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        // Keep `activeKeyRef.current` set so a failed decode does not spin in a loop.
+        // Keep `activeKeyRef.current` set so a failed decode does not spin in a loop,
+        // and clear any failed one-shot so the avatar can resume normal animation / hovers.
         captureError(error, { tags: { area: "bot-avatar", action: "sheet-decode", animal: look.animal, clip: activeClip ?? "", tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-decode"], handled: true });
         setActive((current) => (current && current.id === activeId ? null : current));
+        setOneShot(null);
       });
     return () => {
       cancelled = true;
