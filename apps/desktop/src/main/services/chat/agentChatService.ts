@@ -35120,6 +35120,7 @@ export function createAgentChatService(args: {
   });
 
   const voiceLiveTrace = createVoiceLiveTraceStore();
+  const voiceStartSeqBySession = new Map<string, number>();
   const geminiVoice = createGeminiVoiceSessions<ManagedChatSession>({
     logger,
     analytics: args.analytics,
@@ -102607,6 +102608,7 @@ export function createAgentChatService(args: {
     unregisterProviderAccountChatLoad();
     beginDispose();
     disposeModelManifestListener();
+    voiceStartSeqBySession.clear();
     codexVoice.endAll((sessionId) => managedSessions.get(sessionId));
     geminiVoice.endAll((sessionId) => managedSessions.get(sessionId));
     for (const sessionId of [...sessionTurnCollectors.keys()]) {
@@ -111761,19 +111763,34 @@ ${schedule.prompt}`
     pauseGoal,
     resumeGoal,
     clearGoal,
-    // One call per chat: starting one engine ends the other's only after the
-    // new start succeeds, so a failed start never drops the running call.
+    // One call per chat: track start order across both engines so an older
+    // overlapping start never cancels a newer one, and only replace the other
+    // engine after the new start succeeds so a failed start keeps the live call.
     startCodexRealtime: async (voiceArgs: AgentChatCodexRealtimeStartArgs) => {
+      const sessionId = voiceArgs.sessionId.trim();
+      const seq = (voiceStartSeqBySession.get(sessionId) ?? 0) + 1;
+      voiceStartSeqBySession.set(sessionId, seq);
       const result = await codexVoice.start(voiceArgs);
-      const managed = managedSessions.get(voiceArgs.sessionId.trim());
+      if (voiceStartSeqBySession.get(sessionId) !== seq) {
+        await Promise.resolve(codexVoice.stop({ sessionId, token: result.token, endReason: "user", error: null })).catch(() => {});
+        throw new Error("A newer voice call replaced this one.");
+      }
+      const managed = managedSessions.get(sessionId);
       if (managed) geminiVoice.endReplaced(managed);
       return result;
     },
     stopCodexRealtime: codexVoice.stop,
     getCodexRealtimeState: codexVoice.getState,
     startGeminiVoice: async (voiceArgs: AgentChatGeminiVoiceStartArgs) => {
+      const sessionId = voiceArgs.sessionId.trim();
+      const seq = (voiceStartSeqBySession.get(sessionId) ?? 0) + 1;
+      voiceStartSeqBySession.set(sessionId, seq);
       const result = await geminiVoice.start(voiceArgs);
-      const managed = managedSessions.get(voiceArgs.sessionId.trim());
+      if (voiceStartSeqBySession.get(sessionId) !== seq) {
+        await Promise.resolve(geminiVoice.stop({ sessionId, token: result.token, endReason: "user", error: null })).catch(() => {});
+        throw new Error("A newer voice call replaced this one.");
+      }
+      const managed = managedSessions.get(sessionId);
       if (managed) codexVoice.endReplaced(managed);
       return result;
     },
