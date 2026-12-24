@@ -819,6 +819,14 @@ armed for restart.
   turn in the runner (ACP, Muse and Pi on DAEX's queue, Copilot on its own),
   or is refused back to its sender where an active chat refuses it (Copilot,
   Muse). It never runs alongside the first turn or loses its text.
+- **A Stop ends its own message, and the next message is answered once.** A
+  Codex start is a shown turn too: a Stop before Codex has the message ends the
+  turn and `turn/start` is never sent; a Stop while Codex takes it interrupts
+  that turn, and the next message waits until it has ended. After a Stop, Claude
+  still sends the rest of the stopped message and one `result` that names it.
+  `claudeMessageOwner` keeps both out of the next turn, and it holds text with
+  no name until Claude says whose it is. A new message waits for a Stop that
+  still runs (`waitForRunningStop`, 10 s at most).
 - Every unattended turn starts with a `Woke on schedule` divider.
 
 ### Auto-resume after a usage limit

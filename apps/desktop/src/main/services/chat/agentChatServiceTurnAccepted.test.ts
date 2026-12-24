@@ -681,3 +681,99 @@ describe("a project drive that does not answer", () => {
     },
   );
 });
+
+// Mac Studio, 2026-12-23: after a Stop in the first second, the agent still
+// answered the stopped message, or the next message got no answer.
+describe("a Stop, and the next message at once", () => {
+  const stopChat = async (agent: { provider: "claude" | "codex"; model: string; modelId?: string }) => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", ...agent });
+    const written = <T extends AgentChatEventEnvelope["event"]["type"]>(type: T) => events
+      .flatMap(({ event }) => event.type === type ? [event as Extract<AgentChatEventEnvelope["event"], { type: T }>] : []);
+    return { service, sessionId, written, ends: () => written("done").map((event) => event.status) };
+  };
+
+  it.each([
+    { moment: "before the thread exists", waitsIn: "thread/start", reaches: ["second"] },
+    { moment: "while Codex takes the message", waitsIn: "turn/start", reaches: ["first", "second"] },
+  ])("Codex, stopped $moment: only the next message is answered", async ({ waitsIn, reaches }) => {
+    const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
+    const requests = (method: string) => mockState.codexRequestPayloads.filter((payload) => payload.method === method);
+    const order: string[] = [];
+    mockState.codexResponseOverrides.set("turn/interrupt", (payload) => {
+      const { turnId } = payload.params as { turnId: string };
+      setTimeout(() => {
+        order.push(`${turnId} ended after ${requests("turn/start").length} start`);
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "interrupted" } } });
+      }, 20);
+      return {};
+    });
+    mockState.delayedCodexMethods.add(waitsIn);
+    await service.sendMessage({ sessionId, text: "first" });
+    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+    const stopping = service.interrupt({ sessionId });
+    const next = service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
+    await stopping;
+    mockState.delayedCodexMethods.clear();
+    mockState.flushCodexResponses();
+    await next;
+
+    expect(requests("turn/start").map((payload) => reaches.find((text) => JSON.stringify(payload.params).includes(text)))).toEqual(reaches);
+    // The stopped turn has ended before the next one starts, on the same thread.
+    expect(order).toEqual(waitsIn === "turn/start" ? ["turn-1 ended after 1 start"] : []);
+    expect(requests("thread/start")).toHaveLength(1);
+    expect(ends()).toEqual(["interrupted"]);
+    expect(written("error")).toEqual([]);
+  });
+
+  it.each(["comes late", "never comes", "comes without a name"])("Claude: the next answer is whole when the stopped message's result %s", async (result) => {
+    const queue: object[] = [];
+    let wake = () => {};
+    const emit = (...messages: object[]) => { queue.push(...messages); wake(); };
+    let streams = 0;
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      send: vi.fn().mockResolvedValue(undefined),
+      stream: vi.fn(() => (async function* () {
+        streams += 1;
+        yield { type: "system", subtype: "init", session_id: "sdk-stop", slash_commands: [] };
+        while (streams > 1) {
+          while (queue.length) yield queue.shift();
+          await new Promise<void>((resolve) => { wake = resolve; });
+        }
+      })()),
+      close: vi.fn(),
+      interrupt: vi.fn(async () => ({ still_queued: [] })),
+      sessionId: "sdk-stop",
+      setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service, sessionId, written, ends } = await stopChat({ provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    const idOf = (text: string) => written("user_message").find((event) => event.text === text)?.messageId;
+    const says = (text: string, owner?: string) => ({
+      type: "stream_event", ...(owner ? { user_message_uuid: owner } : {}),
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    });
+    const shown = () => written("text").map((event) => event.text).join("");
+    const ended = (owner?: string, stopped = false) => ({
+      type: "result", ...(owner ? { user_message_uuid: owner } : {}), usage: { input_tokens: 1, output_tokens: 1 },
+      ...(stopped ? { subtype: "error_during_execution", is_error: true, errors: [], terminal_reason: "aborted_streaming" } : { subtype: "success", is_error: false }),
+    });
+
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+    emit(says("one. ", idOf("first")));
+    await vi.waitFor(() => expect(shown()).toBe("one. "));
+    // The stopped turn still waits for Claude's next message when the new one starts.
+    await service.interrupt({ sessionId });
+    await service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
+    const second = idOf("second");
+    if (result === "comes late") emit(says("one, again", idOf("first")), says("more of one"), ended(idOf("first"), true));
+    else emit({ type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } });
+    if (result === "comes without a name") emit(says("two"), says(" and more"), ended());
+    else emit(says("two"), says(" and more", second), ended(second));
+
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(shown()).toBe("one. two and more");
+    expect(written("error")).toEqual([]);
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
+  });
+});
