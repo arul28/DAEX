@@ -138,6 +138,7 @@ export function createLaneBranchNaming(deps: {
   normalizeBranchKey: (ref: string) => string;
   /** One branch mutation per lane at a time; shared with the lane service. */
   autoLaneIdentityInFlight: Set<string>;
+  isLaneBeingDeleted: (laneId: string) => boolean;
   renameLane: (args: { laneId: string; name: string }) => void;
   /** Waits for a new lane's background upstream push, so "never pushed" is read after it. */
   settleUpstreamPush: (laneId: string) => Promise<void>;
@@ -421,6 +422,8 @@ export function createLaneBranchNaming(deps: {
    * the row is forced to match git, so the two never disagree.
    */
   const moveLaneBranch = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> => {
+    // The delete removes the branch by its name: under a new one it would stay, with no lane.
+    if (deps.isLaneBeingDeleted(lane.id)) return "git_rename_failed";
     // A rename that only changes case (`foo` → `Foo`): on a case-insensitive
     // file system `-m` sees `Foo` as already there and refuses. `-M` only then.
     const moveFlag = from !== to && from.toLowerCase() === to.toLowerCase() ? "-M" : "-m";
