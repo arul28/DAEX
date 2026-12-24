@@ -257,6 +257,51 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
   });
 
+  // The computer can stay the person's own: an agent that starts there works on their plan.
+  it.each([
+    { name: "cancelled while the project was copied", last: "cancelled", starts: 0 },
+    { name: "whose last status can't be read", last: null, starts: 1 },
+  ])("a launch $name starts its agent $starts times", async ({ last, starts }) => {
+    const request = { launchId: LAUNCH, kind: "lane", sizeId: "small", project: { origin: "github.com/acme/app" }, lane: { id: "lane-cloud-1", name: "Fix it" } };
+    let copied = false;
+    let started = 0;
+    const api = {
+      launchStatus: async () => {
+        if (copied && !last) throw new CloudApiError("DAEX Cloud is busy.", "unavailable", 503);
+        return { launchId: LAUNCH, kind: "lane", state: copied ? last : "joined", request, stages: [] };
+      },
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatnew12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => {
+        copied = true;
+        return { projectId: "project-1", rootPath: dir };
+      },
+      launches: async () => ({
+        start: async () => {
+          started += 1;
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect(started).toBe(starts);
+  });
+
   it("a launch with no app args takes the server's word", async () => {
     const request = {
       launchId: LAUNCH,

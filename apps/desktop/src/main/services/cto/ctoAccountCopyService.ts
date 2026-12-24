@@ -655,7 +655,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     const home = readHome();
     if (!homeIsHere(home)) return;
     let existing = readCopyRow();
-    if (!existing.copy && !existing.unreadable && fs.existsSync(carriedRoutinesPath)) {
+    const routinesWaited = !existing.copy && !existing.unreadable && fs.existsSync(carriedRoutinesPath);
+    if (routinesWaited) {
       // Routines wait for a CTO thread, and the copy that lists them is not on
       // this computer now. A save would write a copy without them: ask the
       // account first. When it holds no copy, nothing waits.
@@ -689,6 +690,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         lastWrittenHash = null;
       }
     }
+    // The copy that lists them came with this save, after the thread had opened without them.
+    if (routinesWaited) await applyCarriedRoutines();
     const local = await build();
     if (!local || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope) return;
     if (local.openWork != null) {
@@ -1093,7 +1096,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       ...(imported.sourceMachineKey ? { sourceMachineKey: imported.sourceMachineKey } : {}),
       ...(imported.sourceSessionId ? { sourceSessionId: imported.sourceSessionId } : {}),
     });
-    if (!progress) await applyCarriedRoutines();
+    if (!progress) {
+      // A whole copy from another machine landed: a recovery this machine broke off before has nothing left to do.
+      fs.rmSync(recoveryPath, { force: true });
+      if (reportedHold) args.onRecovery?.("completed");
+      recoveryHeld = reportedHold = false;
+      await applyCarriedRoutines();
+    }
     await args.startFreshThread?.().catch((error: unknown) => {
       logger.warn("cto.account_copy_fresh_thread_failed", { error: error instanceof Error ? error.message : String(error) });
     });

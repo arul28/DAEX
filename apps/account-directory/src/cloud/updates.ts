@@ -511,7 +511,7 @@ function updateStateOf(computer: Pick<ComputerRow, "update_state">): CloudUpdate
 /** ADE's own update facts on a provider answer, and a lost sign-in, for the client. */
 export function withUpdateFacts(
   instance: CloudInstance,
-  computer: Pick<ComputerRow, "channel" | "template_version" | "update_state" | "updated_at" | "update_error" | "provider" | "signed_out_at" | "mac_start_failed"> | null | undefined,
+  computer: Pick<ComputerRow, "channel" | "template_version" | "update_state" | "update_reason" | "update_started_at" | "updated_at" | "update_error" | "provider" | "signed_out_at" | "mac_start_failed"> | null | undefined,
   targets: CloudUpdateTargets,
 ): CloudInstance {
   if (!computer) return instance;
@@ -526,7 +526,8 @@ export function withUpdateFacts(
     templateVersion: computer.template_version,
     targetTemplate: channelTemplate(targets, channel),
     autoUpdate: automaticUpdatesOn(targets, channel),
-    updateState: updateStateOf(computer),
+    // Going back to the version before restarts it too: an update to the client, not a size or disk change.
+    updateState: instance.status === "updating" && isRollbackInFlight(computer) ? "updating" : updateStateOf(computer),
     updatedAt: computer.updated_at ?? null,
     updateError: computer.update_state === "failed" ? computer.update_error ?? null : null,
   };

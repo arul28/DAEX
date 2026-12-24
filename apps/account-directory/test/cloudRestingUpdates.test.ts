@@ -310,7 +310,8 @@ describe("a wake update whose computer went to rest", () => {
           if (!second || !sql.includes("insert into cloud_computer_update_meta")) return statement;
           return { bind: (...params: unknown[]) => ({ run: async () => {
             second = false;
-            await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+            // The first wake can still fail: "awake" would drop the pull request's change.
+            expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW)).toBe("refused:computer_updating");
             expect(asked).toEqual([]);
             if (failsAfterClaim) throw new Error("database");
             return await statement.bind(...params).run();

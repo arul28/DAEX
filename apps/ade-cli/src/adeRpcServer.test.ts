@@ -908,6 +908,20 @@ describe("adeRpcServer", () => {
     expect(runtime.fileService.stopWatching).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    ["head", "passing", { status: "in_progress", conclusion: null }, "pending"],
+    ["head", "passing", { status: "completed", conclusion: "failure" }, "failing"],
+    ["earlier", "passing", { status: "completed", conclusion: "success" }, "pending"],
+    ["head", "not_run", { status: "completed", conclusion: "success" }, "not_run"],
+  ])("pr_get_checks: %s commit saved as %s, check now %o, answers %s", async (savedFor, saved, check, expected) => {
+    const { runtime } = createRuntime();
+    runtime.prService.getHeadChecks = vi.fn(async () => ({ headSha: "head", checks: [{ name: "ci / unit", appSlug: "github-actions", ...check }] }));
+    runtime.prService.listAll = vi.fn(() => [{ id: "pr-1", headSha: savedFor, checksStatus: saved }]);
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(handler, { role: "cto" });
+    expect((await callTool(handler, "pr_get_checks", { prId: "pr-1" })).checksStatus).toBe(expected);
+  });
+
   it("never reports unreadable review threads as none, and lists outdated open threads", async () => {
     const { runtime } = createRuntime();
     const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });

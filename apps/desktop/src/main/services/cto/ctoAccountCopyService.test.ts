@@ -166,7 +166,13 @@ describe("ctoAccountCopyService across machines", () => {
     let thread = false;
     const landed: unknown[] = [];
     const next = createMachine("device-b", account, undefined, {
-      replaceRoutines: async (list) => { if (thread) landed.push(list); return thread; },
+      replaceRoutines: async (list) => {
+        if (thread) {
+          landed.push(list);
+          next.sources.routines = list;
+        }
+        return thread;
+      },
     });
     await next.service.adopt({ home: homeOn(next.deviceId) });
     const waiting = path.join(next.adeDir, "cto", "carried-routines.json");
@@ -187,7 +193,7 @@ describe("ctoAccountCopyService across machines", () => {
     next.reach.synced = "ready";
     await next.service.save("session_ready");
     expect(account.copy()).toMatchObject({ routines });
-    await next.service.applyCarriedRoutines();
+    // The copy came with this save, after the thread had opened: nothing opens it again to bring them.
     expect(landed).toEqual([routines]);
     expect(fs.existsSync(waiting)).toBe(false);
 
@@ -258,6 +264,44 @@ describe("ctoAccountCopyService across machines", () => {
     expect(rebuilt.service.takenRecord()?.transcript).toBe("none");
     expect(rebuilt.memory.readNotes("project")).toContain("Edited during outage");
     expect(rebuilt.service.isTakenForCurrentHome()).toBe(true);
+    expect(outcomes).toEqual(["failed", "completed"]);
+  });
+
+  it("a recovery broken off before the scout moved away and back holds no save", async () => {
+    const account = createAccount();
+    const original = createMachine("device-a", account);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(original.deviceId));
+    original.memory.writeNotes("project", "- Original note");
+    original.sources.sourceChat = { sessionId: "old" };
+    original.sources.tail = "Original tail";
+    await original.service.save("turn_ended");
+
+    let ready = false;
+    const outcomes: string[] = [];
+    const rebuilt = createMachine(original.deviceId, account, undefined, {
+      importConversation: async () => {
+        if (!ready) throw new Error("offline");
+        return { outcome: "full", imported: 1, totalEvents: 1 };
+      },
+      onRecovery: (outcome) => { outcomes.push(outcome); },
+    });
+    await rebuilt.service.save("session_ready");
+    expect(rebuilt.service.routineHoldReason()).toBeTruthy();
+    ready = true;
+
+    const other = createMachine("device-b", account);
+    await other.service.adopt({ home: homeOn(other.deviceId) });
+    other.memory.writeNotes("project", "- Note from B");
+    tick();
+    await other.service.save("turn_ended");
+    expect(account.copy()?.ownerDeviceId).toBe(other.deviceId);
+
+    await rebuilt.service.adopt({ home: homeOn(rebuilt.deviceId) });
+    rebuilt.memory.writeNotes("project", "- Note from B\n- New note on A");
+    tick();
+    await rebuilt.service.save("turn_ended");
+    expect(account.copy()).toMatchObject({ ownerDeviceId: rebuilt.deviceId, projectNotes: expect.stringContaining("New note on A") });
+    expect(rebuilt.service.routineHoldReason()).toBeNull();
     expect(outcomes).toEqual(["failed", "completed"]);
   });
 
