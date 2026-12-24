@@ -113,7 +113,7 @@ export async function staticFile(request: Request, path: string, assets: Assets)
   const response = new Response(asset.body, asset);
   if (/^\/(?:demo\/)?assets\/.+-[\w-]{8}\.[a-z0-9]+$/.test(path)) {
     response.headers.set("Cache-Control", "public, max-age=31536000, immutable");
-  } else if (/^\/(?:film|videos)\//.test(path)) {
+  } else if (/^\/film\//.test(path)) {
     response.headers.set("Cache-Control", "public, max-age=86400, s-maxage=31536000");
   }
   return path.endsWith(".mp4") ? video(request, response) : response;

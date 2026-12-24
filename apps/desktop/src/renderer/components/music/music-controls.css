@@ -69,47 +69,6 @@
 }
 .ade-music-empty-title { color: var(--color-fg); font-size: 14px; font-weight: 620; }
 .ade-music-empty-hint { max-width: 420px; color: var(--kit-text-3); font-size: 12px; }
-
-.ade-music-connect-hero {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  margin: 0 auto;
-  max-width: 460px;
-  padding: 56px 24px 24px;
-  text-align: center;
-}
-.ade-music-connect-hero > :not(.ade-music-connect-glow) { position: relative; }
-.ade-music-connect-glow {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  width: 360px;
-  height: 220px;
-  margin-left: -180px;
-  border-radius: 999px;
-  background: radial-gradient(closest-side, rgb(250 45 72 / 0.32), rgb(250 45 72 / 0) 100%);
-  filter: blur(18px);
-  pointer-events: none;
-}
-[data-theme="light"] .ade-music-connect-glow { background: radial-gradient(closest-side, rgb(250 45 72 / 0.18), rgb(250 45 72 / 0) 100%); }
-.ade-music-connect-hero h1 { margin: 10px 0 0; font-size: 26px; font-weight: 750; letter-spacing: -0.03em; }
-.ade-music-connect-hero p { margin: 0 0 10px; color: var(--kit-text-2); font-size: 13px; line-height: 1.55; }
-.ade-music-connect-hero .ade-music-connect-note { margin-top: 6px; color: var(--kit-text-3); font-size: 11.5px; }
-.ade-music-connect-points {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px 16px;
-  margin: 18px 0 0;
-  padding: 0;
-  list-style: none;
-  color: var(--kit-text-3);
-  font-size: 11.5px;
-}
-.ade-music-connect-points > li { display: inline-flex; align-items: center; gap: 6px; }
 .ade-music-connect-glyph,
 .ade-music-gate-glyph {
   display: inline-flex;

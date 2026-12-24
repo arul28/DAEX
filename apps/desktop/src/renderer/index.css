@@ -448,12 +448,6 @@ h6 {
   color: var(--color-accent);
 }
 
-.ade-shell-control-kbd {
-  color: var(--shell-control-kbd-fg);
-  background: var(--shell-control-kbd-bg);
-  border: 1px solid var(--shell-control-border);
-}
-
 /* ═══════════════════════════════════════════════════════════
    Project Sidebar
    One fixed-width column per project: a tab strip, the body that
@@ -742,28 +736,6 @@ h6 {
   color: var(--color-fg);
 }
 
-/* Over CTO or History the footer is one full-width Back button. */
-.ade-project-sidebar-footer-back {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  height: 30px;
-  font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--shell-sidebar-item-fg);
-  background: transparent;
-  outline: none;
-  transition: color 120ms ease;
-}
-
-.ade-project-sidebar-footer-back:hover,
-.ade-project-sidebar-footer-back:focus-visible {
-  color: var(--color-fg);
-}
-
 .ade-project-sidebar-footer-item:focus-visible {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--shell-sidebar-item-active-rail) 55%, transparent);
 }
@@ -943,14 +915,6 @@ body.ade-project-sidebar-resizing {
    Floating Pane System
    ═══════════════════════════════════════════════════════════ */
 
-.ade-pane-container {
-  display: flex;
-  gap: var(--pane-gap);
-  padding: var(--pane-gap);
-  height: 100%;
-  min-height: 0;
-}
-
 .ade-floating-pane {
   background: var(--pane-bg);
   backdrop-filter: none;
@@ -1097,23 +1061,6 @@ body.ade-project-sidebar-resizing {
 
 /* Hide the view pane header entirely — no title, no chrome */
 .ade-work-surface [data-pane-id="view"] > .ade-floating-pane-header {
-  display: none;
-}
-
-/* Unified work chrome: one full-width header above the sessions/view split */
-.ade-work-unified-chrome {
-  min-height: 0;
-}
-
-.ade-work-unified-top-chrome:empty {
-  display: none;
-}
-
-.ade-work-unified-top-chrome .ade-work-glass-header {
-  border-bottom: 1px solid var(--work-pane-border);
-}
-
-.ade-work-unified-chrome .ade-work-surface [data-pane-id="sessions"] > .ade-floating-pane-header {
   display: none;
 }
 
@@ -1345,22 +1292,6 @@ body.ade-project-sidebar-resizing {
 
 [data-orchestrator-lead-frame][data-orchestrator-lead-frame-glow="true"] {
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 0 32px 0 color-mix(in srgb, var(--color-accent, #a566ff) 14%, transparent);
-}
-
-.ade-lane-popover-branch-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: 18px;
-  margin-top: 3px;
-  min-width: 0;
-}
-
-.ade-lane-popover-branch-label {
-  font-size: 10px;
-  line-height: 1.2;
-  color: var(--color-muted-fg);
-  opacity: 0.92;
 }
 
 /* A popover with row definitions: the highlight follows the pointer and the
@@ -2100,43 +2031,9 @@ body.ade-project-sidebar-resizing {
   padding: var(--pane-gap);
 }
 
-.ade-panel-header {
-  background: linear-gradient(180deg, var(--color-surface-raised) 0%, var(--color-surface) 100%);
-  border-bottom: 1px solid rgba(var(--tab-tint-rgb, 113, 113, 122), 0.08);
-}
-
 /* ═══════════════════════════════════════════════════════════
    Multi-Lane Grid — Dense Mode
    ═══════════════════════════════════════════════════════════ */
-
-/* Lane column container — colored top accent bar */
-.ade-lane-column {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-  height: 100%;
-  border-top: 2.5px solid var(--lane-accent, var(--color-accent));
-}
-
-/* Tighter padding inside multi-lane columns */
-.ade-lane-column .ade-tiling-surface {
-  padding: 2px;
-}
-
-/* Smaller radii + thinner borders for density */
-.ade-lane-column .ade-floating-pane {
-  border-radius: var(--radius-md);
-}
-
-/* Narrower pane gutters in dense mode */
-.ade-lane-column .ade-pane-gutter.vertical {
-  width: 5px;
-}
-.ade-lane-column .ade-pane-gutter.horizontal {
-  height: 5px;
-}
 
 /* --lane-accent is set inline per lane column from JSX */
 
@@ -2195,49 +2092,6 @@ body.ade-project-sidebar-resizing {
   background-color: transparent;
 }
 
-/* ═══════════════════════════════════════════════════════════
-   Conflict Markers
-   ═══════════════════════════════════════════════════════════ */
-
-.ade-conflict-ours-line {
-  background: rgba(0, 200, 0, 0.1);
-}
-
-.ade-conflict-theirs-line {
-  background: rgba(200, 0, 0, 0.1);
-}
-
-.ade-conflict-marker-line {
-  background: rgba(220, 38, 38, 0.2);
-  font-weight: 700;
-}
-
-.ade-conflict-marker-glyph {
-  background: rgba(220, 38, 38, 0.55);
-}
-
-/* ═══════════════════════════════════════════════════════════
-   Refined Pane Treatment
-   ═══════════════════════════════════════════════════════════ */
-
-.ade-pane {
-  background: rgba(var(--color-card-rgb, 24, 20, 35), 0.8);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border: 1px solid rgba(var(--tab-tint-rgb, 113, 113, 122), 0.15);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-card);
-  transition: border-color 150ms ease, box-shadow 200ms ease, transform 150ms ease;
-}
-.ade-pane:hover {
-  border-color: rgba(var(--tab-tint-rgb, 113, 113, 122), 0.22);
-  box-shadow: var(--shadow-card-hover);
-}
-.ade-pane:focus-within {
-  border-color: rgba(var(--tab-tint-rgb, 113, 113, 122), 0.3);
-  box-shadow: var(--shadow-card-hover), 0 0 0 1px rgba(var(--tab-tint-rgb, 113, 113, 122), 0.1), 0 0 20px -8px rgba(var(--tab-tint-rgb, 113, 113, 122), 0.12);
-}
-
 /* Global input focus ring (ensures all inputs get consistent treatment).
    A field drawn inside its own focusable frame (the PR filter search, the
    Settings → Voice picker search) rings the frame instead. */
@@ -2273,11 +2127,6 @@ input.ade-palette-search:focus-visible {
 @keyframes ade-overlay-in {
   from { opacity: 0; }
   to { opacity: 1; }
-}
-
-@keyframes ade-chat-dock-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes ade-dialog-in {
@@ -2487,18 +2336,6 @@ button, [role="button"] {
   }
 }
 
-@keyframes ade-gradient-shift {
-  0% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
-}
-
 @keyframes ade-particle-drift {
   0% {
     transform: translate(0, 0);
@@ -2520,44 +2357,6 @@ button, [role="button"] {
   50% {
     transform: scale(1.03);
     opacity: 0.85;
-  }
-}
-
-@keyframes ade-slide-up {
-  0% {
-    transform: translateY(8px);
-    opacity: 0;
-  }
-  100% {
-    transform: translateY(0);
-    opacity: 1;
-  }
-}
-
-@keyframes ade-radar-sweep {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes ade-code-rain {
-  0% {
-    transform: translateY(-100%);
-  }
-  100% {
-    transform: translateY(100%);
-  }
-}
-
-@keyframes ade-shimmer-sweep {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(200%);
   }
 }
 
@@ -3093,18 +2892,13 @@ button, [role="button"] {
   .ade-tab-bg::after {
     animation: none !important;
   }
-  .ade-streaming-shimmer,
-  .ade-streaming-shimmer::after,
   .ade-tool-skeleton::after,
   .ade-tool-bounce,
   .ade-title-landed,
   .ade-naming-pending,
   .ade-fade-in,
   .ade-glow-pulse,
-  .ade-glow-pulse-blue,
-  .ade-glow-pulse-amber,
-  .ade-float,
-  .pull-btn-flash {
+  .ade-float {
     animation: none !important;
   }
   .ade-title-landed,
@@ -3136,27 +2930,6 @@ button, [role="button"] {
 [data-theme="dark"] .ade-tab-bg,
 :root .ade-tab-bg { opacity: 0.55; }
 [data-theme="light"] .ade-tab-bg { opacity: 0.3; }
-
-/* 1. Project — Organic Depth Field (purple #A78BFA) */
-.ade-tab-bg-project {
-  background:
-    radial-gradient(ellipse 130% 80% at 15% 50%, rgba(167, 139, 250, 0.06) 0%, transparent 70%),
-    radial-gradient(ellipse 100% 60% at 85% 25%, rgba(167, 139, 250, 0.04) 0%, transparent 60%),
-    radial-gradient(ellipse 90% 110% at 50% 85%, rgba(167, 139, 250, 0.035) 0%, transparent 50%);
-  background-size: 200% 200%;
-  animation: ade-gradient-shift 25s ease-in-out infinite;
-}
-
-.ade-tab-bg-project::before {
-  content: "";
-  position: absolute;
-  inset: -10%;
-  background:
-    radial-gradient(ellipse at 35% 40%, rgba(167, 139, 250, 0.05) 0%, transparent 35%),
-    radial-gradient(ellipse at 65% 65%, rgba(167, 139, 250, 0.035) 0%, transparent 30%);
-  animation: ade-float 16s ease-in-out infinite;
-  filter: blur(30px);
-}
 
 /* 2. Lanes — Horizontal Flow / Three-Layer Parallax (amber #f59e0b) */
 .ade-tab-bg-lanes {
@@ -3230,26 +3003,6 @@ button, [role="button"] {
     radial-gradient(ellipse 60% 50% at 20% 50%, rgba(113, 113, 122, 0.05) 0%, transparent 70%),
     radial-gradient(ellipse 40% 60% at 80% 40%, rgba(113, 113, 122, 0.035) 0%, transparent 70%);
   opacity: 1;
-}
-
-/* 5. Conflicts — Battlefield / Diagonal Tension Lines (red #ef4444) */
-.ade-tab-bg-conflicts::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background:
-    repeating-linear-gradient(45deg,
-      transparent,
-      transparent 29px,
-      rgba(239, 68, 68, 0.03) 29px,
-      rgba(239, 68, 68, 0.03) 30px),
-    repeating-linear-gradient(135deg,
-      transparent,
-      transparent 29px,
-      rgba(239, 68, 68, 0.03) 29px,
-      rgba(239, 68, 68, 0.03) 30px);
-  animation: ade-breathe 6s ease-in-out infinite;
-  opacity: 0.5;
 }
 
 
@@ -3414,21 +3167,6 @@ button, [role="button"] {
    Utility Classes
    ═══════════════════════════════════════════════════════════ */
 
-/* Primary button — flat, no shimmer */
-.ade-btn-shimmer {
-  position: relative;
-}
-
-/* Slide-up entrance for chips */
-.ade-chip-enter {
-  animation: ade-slide-up 200ms ease-out;
-}
-
-/* Status dot breathe */
-.ade-status-breathe {
-  animation: ade-duty-pulse 2s infinite;
-}
-
 /* Float animation utility */
 .ade-float {
   animation: ade-float 6s ease-in-out infinite;
@@ -3437,27 +3175,6 @@ button, [role="button"] {
 /* Static glow utility */
 .ade-glow-pulse {
   box-shadow: 0 0 8px 1px rgba(167, 139, 250, 0.16);
-}
-
-
-/* Blue glow for active work */
-.ade-glow-pulse-blue {
-  box-shadow: 0 0 8px 2px rgba(59, 130, 246, 0.22);
-}
-
-/* Amber glow for lanes tint */
-.ade-glow-pulse-amber {
-  box-shadow: 0 0 8px 2px rgba(245, 158, 11, 0.18);
-}
-
-/* Emerald glow for commit HEAD node */
-.ade-glow-emerald {
-  box-shadow: 0 0 8px 2px rgba(16, 185, 129, 0.35), 0 0 3px 1px rgba(16, 185, 129, 0.2);
-}
-
-/* Sky glow for merge commit nodes */
-.ade-glow-sky {
-  box-shadow: 0 0 6px 2px rgba(56, 189, 248, 0.3), 0 0 2px 1px rgba(56, 189, 248, 0.15);
 }
 
 /*
@@ -3874,15 +3591,6 @@ button, [role="button"] {
   display: none;
 }
 
-.ade-chat-message-card-assistant {
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--chat-panel-bg-strong) 96%, transparent) 0%, color-mix(in srgb, var(--chat-panel-bg) 94%, transparent) 100%);
-  border-color: color-mix(in srgb, var(--chat-glass-border) 100%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 72%, transparent),
-    0 16px 32px -26px rgba(0, 0, 0, 0.5);
-}
-
 /* Work-log rows (tool calls, subagents). They sit on the flat chat canvas, so
    the frost showed nothing and only cost a full-window redraw on macOS. */
 .ade-chat-work-card {
@@ -3928,140 +3636,6 @@ button, [role="button"] {
    — follow Apple HIG: content leads, glass recedes, concentric radii
    ═══════════════════════════════════════════════════════════ */
 
-/* Work view tab strip — shares one chrome surface with the chat header below */
-.ade-work-glass-header {
-  --ade-work-header-side-h: 28px;
-  --ade-work-tab-h: var(--ade-work-header-side-h);
-  --ade-work-band-gap: 4px;
-  --ade-work-band-expanded-h: var(--ade-work-tab-h);
-  position: relative;
-  height: fit-content;
-  background: var(--work-chrome-surface);
-  border-bottom: none;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
-.ade-work-glass-header-flex {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-  height: var(--ade-work-header-side-h);
-  min-height: var(--ade-work-header-side-h);
-  max-height: var(--ade-work-header-side-h);
-  box-sizing: border-box;
-}
-
-.ade-work-glass-header-left,
-.ade-work-glass-header-center {
-  display: flex;
-  align-items: stretch;
-  min-height: var(--ade-work-header-side-h);
-}
-
-.ade-work-tab-strip-scroll {
-  height: 100%;
-  min-height: var(--ade-work-header-side-h);
-  align-items: stretch;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.ade-work-tab-strip-scroll::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
-}
-
-.ade-work-glass-header-left {
-  flex-shrink: 0;
-  min-width: 0;
-  width: var(--ade-sessions-pane-w, auto);
-  min-width: var(--ade-sessions-pane-w, 0);
-  box-sizing: border-box;
-}
-
-.ade-work-glass-header-left > * {
-  flex-shrink: 0;
-}
-
-.ade-work-glass-header-center {
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.ade-work-glass-header-center--tools-dock {
-  --ade-work-tools-scroll-spacer: calc(var(--ade-work-header-side-h, 28px) + 80px);
-}
-
-.ade-work-tab-strip-scroll--tools-dock {
-  scroll-padding-inline-end: var(--ade-work-tools-scroll-spacer, 108px);
-}
-
-.ade-work-tab-strip-scroll-inner {
-  display: inline-flex;
-  align-items: stretch;
-  gap: 4px;
-  height: 100%;
-  min-height: var(--ade-work-header-side-h, 28px);
-  vertical-align: top;
-}
-
-.ade-work-tab-strip-scroll-spacer {
-  flex: 0 0 var(--ade-work-tools-scroll-spacer, 108px);
-  width: var(--ade-work-tools-scroll-spacer, 108px);
-  min-width: var(--ade-work-tools-scroll-spacer, 108px);
-  height: 1px;
-  align-self: stretch;
-  pointer-events: none;
-}
-
-.ade-work-header-tools-dock {
-  position: absolute;
-  right: 0;
-  top: 50%;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  transform: translateY(-50%);
-  padding-left: 24px;
-  background: linear-gradient(
-    to right,
-    transparent 0%,
-    color-mix(in srgb, var(--work-chrome-surface) 50%, transparent) 45%,
-    var(--work-chrome-surface) 100%
-  );
-  pointer-events: none;
-}
-
-.ade-work-header-tools-dock > * {
-  pointer-events: auto;
-}
-
-.ade-work-header-side-control {
-  height: var(--ade-work-header-side-h);
-  min-height: var(--ade-work-header-side-h);
-}
-
-.ade-work-tools-toggle {
-  height: var(--ade-work-header-side-h);
-  min-height: var(--ade-work-header-side-h);
-  background: color-mix(in srgb, white 3.5%, var(--work-chrome-surface));
-  border-color: var(--work-popover-border, var(--shell-control-border));
-}
-
-.ade-work-tools-toggle:hover {
-  background: color-mix(in srgb, white 7%, var(--work-chrome-surface));
-  border-color: var(--shell-control-hover-border);
-}
-
-.ade-work-tools-toggle[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--color-accent) 14%, var(--work-chrome-surface) 86%);
-  border-color: color-mix(in srgb, var(--color-accent) 35%, var(--shell-control-border));
-}
-
 .ade-chat-shell-header {
   box-sizing: border-box;
   background: var(--work-chrome-surface, var(--color-card));
@@ -4078,141 +3652,6 @@ button, [role="button"] {
   height: var(--ade-work-chrome-rail-h);
   min-height: var(--ade-work-chrome-rail-h);
   max-height: var(--ade-work-chrome-rail-h);
-}
-
-/* Grid arrange preset slide-out — same height as header controls */
-.ade-work-arrange-menu-root {
-  height: var(--ade-work-header-side-h);
-  max-height: var(--ade-work-header-side-h);
-}
-
-.ade-work-arrange-menu {
-  height: var(--ade-work-header-side-h);
-  max-height: var(--ade-work-header-side-h);
-  align-items: center;
-}
-
-.ade-work-arrange-menu-item {
-  height: 100%;
-  max-height: var(--ade-work-header-side-h);
-  padding-inline: 8px;
-  font-size: 10px;
-  line-height: 1;
-}
-
-/* Origin UI–style grouped buttons (flat segmented control, no liquid glass) */
-.ade-work-view-mode-toggle {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: stretch;
-  width: calc(var(--ade-work-header-side-h, 28px) * 2);
-  min-width: calc(var(--ade-work-header-side-h, 28px) * 2);
-  height: var(--ade-work-header-side-h, 28px);
-  min-height: var(--ade-work-header-side-h, 28px);
-  border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, white 8%, transparent);
-  background: transparent;
-  box-shadow: 0 1px 2px -1px rgba(0, 0, 0, 0.14);
-  overflow: hidden;
-}
-
-.ade-work-view-mode-toggle-slot {
-  display: flex !important;
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  height: 100%;
-}
-
-.ade-work-view-mode-toggle-slot + .ade-work-view-mode-toggle-slot {
-  border-top: none;
-  border-left: 1px solid color-mix(in srgb, white 8%, transparent);
-}
-
-.ade-work-view-mode-toggle-btn {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-  color: var(--color-muted-fg);
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  box-shadow: inset 0 1px 0 transparent;
-  transition: color 120ms ease, background 120ms ease, box-shadow 120ms ease;
-}
-
-.ade-work-view-mode-toggle-btn:hover:not([aria-pressed="true"]) {
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
-}
-
-.ade-work-view-mode-toggle-btn[aria-pressed="true"] {
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, white 6%, transparent);
-}
-
-.ade-work-view-mode-toggle-btn:focus-visible {
-  position: relative;
-  z-index: 1;
-  outline: none;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-fg) 24%, transparent);
-}
-
-/* Session tile shell — very subtle so content stays primary */
-.ade-work-glass-tile {
-  position: relative;
-  overflow: hidden;
-  border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--chat-glass-border) 75%, transparent);
-  background: linear-gradient(180deg,
-    color-mix(in srgb, var(--chat-panel-bg) 18%, transparent) 0%,
-    color-mix(in srgb, var(--chat-panel-bg-strong) 10%, transparent) 100%);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 40%, transparent),
-    0 8px 24px -20px rgba(0, 0, 0, 0.5);
-  transition: border-color 160ms ease, box-shadow 220ms ease;
-}
-
-.ade-work-glass-tile:hover {
-  border-color: color-mix(in srgb, var(--color-fg) 10%, var(--chat-glass-border));
-}
-
-/* Active tile — neutral lift + soft ring */
-.ade-work-glass-tile-active {
-  border-color: color-mix(in srgb, var(--color-fg) 14%, var(--chat-glass-border));
-  background: linear-gradient(180deg,
-    color-mix(in srgb, var(--chat-panel-bg-strong) 40%, transparent) 0%,
-    color-mix(in srgb, var(--chat-panel-bg) 26%, transparent) 100%);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 80%, transparent),
-    0 0 0 1px color-mix(in srgb, var(--color-fg) 12%, transparent),
-    0 22px 46px -28px rgba(0, 0, 0, 0.5),
-    0 10px 24px -22px rgba(0, 0, 0, 0.55);
-}
-
-.ade-work-glass-tile-active::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(
-    circle at top left,
-    color-mix(in srgb, var(--color-fg) 6%, transparent) 0%,
-    transparent 40%
-  );
-  opacity: 0.85;
-}
-
-.ade-work-glass-tile > *,
-.ade-work-glass-tile-active > * {
-  position: relative;
-  z-index: 1;
 }
 
 /* Work grid tiling: lane-colored chrome (--lane-accent on pane root; WorkViewArea only) */
@@ -4246,18 +3685,6 @@ button, [role="button"] {
     inset 0 1px 0 color-mix(in srgb, var(--lane-accent) 18%, transparent),
     0 0 0 1px color-mix(in srgb, var(--lane-accent) 14%, transparent),
     0 12px 28px -18px rgba(0, 0, 0, 0.52);
-}
-
-.ade-work-grid-tiling .ade-floating-pane.ade-work-glass-tile-active.ade-floating-pane--lane-accent {
-  border-color: color-mix(
-    in srgb,
-    var(--lane-accent) 14%,
-    color-mix(in srgb, var(--color-fg) 14%, var(--chat-glass-border))
-  );
-}
-
-.ade-work-grid-tiling .ade-floating-pane.ade-work-glass-tile-active.ade-floating-pane--lane-accent .ade-floating-pane-header {
-  background: color-mix(in srgb, var(--lane-accent) 11%, transparent);
 }
 
 .ade-work-grid-tiling .ade-floating-pane.ade-floating-pane--lane-accent.dragging,
@@ -4361,34 +3788,6 @@ button, [role="button"] {
   box-shadow: inset 0 0 0 1px var(--color-accent);
 }
 
-/* Thin header strip inside a tile */
-.ade-work-glass-tile-header {
-  background: linear-gradient(180deg,
-    color-mix(in srgb, var(--chat-panel-bg-strong) 55%, transparent) 0%,
-    color-mix(in srgb, var(--chat-panel-bg) 30%, transparent) 100%);
-  border-bottom: 1px solid color-mix(in srgb, var(--chat-glass-border) 90%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 60%, transparent);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
-}
-
-/* Tab-group container — no framed box; tabs carry their own affordance */
-.ade-work-glass-group {
-  border-radius: 0;
-  border: none;
-  background: transparent;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  transition: none;
-}
-
-.ade-work-glass-group-active {
-  border: none;
-  background: transparent;
-  box-shadow: none;
-}
-
 /* Active tab / pill in work chrome.
  * When --lane-tab-tint is set on the element, the lane color drives the active
  * state. Otherwise we fall back to a neutral fg tint. */
@@ -4402,262 +3801,6 @@ button, [role="button"] {
     0 0 0 1px var(--lane-tab-active-ring, color-mix(in srgb, var(--color-fg) 12%, transparent));
 }
 
-/* Work tab — roomier flat/grouped tabs with full lane tint. */
-.ade-work-tab {
-  position: relative;
-  display: inline-grid;
-  grid-template-columns: auto minmax(3.5rem, 1fr) 6px;
-  align-items: center;
-  column-gap: 6px;
-  padding: 0 8px;
-  min-width: 124px;
-  min-height: var(--ade-work-tab-h, 28px);
-  height: 100%;
-  max-height: var(--ade-work-header-side-h, 28px);
-  align-self: stretch;
-  font-size: 10px;
-  font-weight: 400;
-  background: var(--lane-tab-tint, transparent);
-  color: var(--color-muted-fg);
-  border: none;
-  border-radius: 7px;
-  cursor: pointer;
-  box-shadow: none;
-  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
-  opacity: 0.92;
-}
-
-.ade-work-tab-select {
-  display: contents;
-  cursor: pointer;
-  border: none;
-  background: none;
-  padding: 0;
-  margin: 0;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-}
-
-.ade-work-tab-logo {
-  grid-column: 1;
-  align-self: center;
-}
-
-.ade-work-tab-label {
-  grid-column: 2;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  line-height: 1;
-}
-
-.ade-work-tab-status {
-  grid-column: 3;
-  grid-row: 1;
-  width: 6px;
-  height: 6px;
-  justify-self: center;
-  align-self: center;
-  transition: opacity 120ms ease;
-}
-
-.ade-work-tab-close {
-  position: absolute;
-  top: 50%;
-  right: 1px;
-  z-index: 1;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  transform: translateY(-50%);
-}
-
-.ade-work-tab:hover .ade-work-tab-status {
-  opacity: 0;
-}
-
-.ade-work-tab:hover:not(.ade-work-tab--active) {
-  opacity: 1;
-  color: var(--color-fg);
-}
-
-.ade-work-tab--grouped {
-  padding: 0 6px;
-  min-width: 118px;
-  font-size: 9.5px;
-  border-radius: 4px;
-}
-
-.ade-work-tab--grouped .ade-work-tab-close {
-  right: 4px;
-}
-
-.ade-work-tab--active {
-  opacity: 1;
-  color: var(--color-fg);
-  font-weight: 500;
-  box-shadow: inset 0 0 0 1px var(--lane-tab-active-ring,
-    color-mix(in srgb, var(--color-fg) 24%, transparent));
-}
-
-.ade-work-tab--awaiting,
-.ade-work-lane-band--awaiting,
-.ade-work-lane-band-header--awaiting {
-  --awaiting-color: #F5A524;
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--awaiting-color) 70%, transparent),
-    0 0 0 2px color-mix(in srgb, var(--awaiting-color) 35%, transparent),
-    0 0 14px color-mix(in srgb, var(--awaiting-color) 22%, transparent);
-}
-
-.ade-work-tab--drop-before::before,
-.ade-work-tab--drop-after::after {
-  content: "";
-  position: absolute;
-  top: 3px;
-  bottom: 3px;
-  width: 2px;
-  background: var(--lane-drop-indicator, color-mix(in srgb, var(--color-fg) 60%, transparent));
-  border-radius: 1px;
-  pointer-events: none;
-}
-
-.ade-work-tab--drop-before::before { left: -3px; }
-.ade-work-tab--drop-after::after { right: -3px; }
-
-/* Swim-lane band per lane (grouped-by-lane mode) — label + tabs on one row */
-.ade-work-lane-band {
-  position: relative;
-  display: flex;
-  flex-direction: row;
-  align-items: stretch;
-  min-width: 0;
-  flex-shrink: 0;
-  gap: 0;
-  height: 100%;
-  min-height: var(--ade-work-band-expanded-h, 28px);
-  max-height: var(--ade-work-header-side-h, 28px);
-  background: var(--lane-tab-tint, color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 6%, transparent));
-  border-radius: 7px;
-  padding-right: 2px;
-}
-
-.ade-work-lane-band-header {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0 4px 0 2px;
-  height: 100%;
-  min-height: var(--ade-work-tab-h, 28px);
-  max-height: var(--ade-work-header-side-h, 28px);
-  font-size: 7.5px;
-  line-height: 1;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--lane-band-label-color, var(--color-fg));
-  cursor: pointer;
-  user-select: none;
-  flex-shrink: 0;
-}
-
-.ade-work-lane-band-collapse {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  min-width: 18px;
-  height: 100%;
-  min-height: var(--ade-work-tab-h, 28px);
-  max-height: var(--ade-work-header-side-h, 28px);
-  padding: 0;
-  border: none;
-  border-radius: 5px 0 0 5px;
-  color: var(--lane-band-label-color, color-mix(in srgb, var(--color-fg) 55%, transparent));
-  background: transparent;
-  cursor: pointer;
-  opacity: 0.65;
-  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
-}
-
-.ade-work-lane-band-collapse:hover {
-  opacity: 1;
-  background: color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 12%, transparent);
-}
-
-.ade-work-lane-band-collapse.ade-work-lane-band--active {
-  opacity: 0.85;
-  color: var(--lane-band-label-color, var(--color-fg));
-}
-
-.ade-work-lane-band-collapse:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 28%, transparent);
-}
-
-.ade-work-lane-band-tabs {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: stretch;
-  gap: 2px;
-  padding: 2px 0;
-  min-width: 0;
-  height: 100%;
-  box-sizing: border-box;
-}
-
-.ade-work-lane-band--collapsed {
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 4px;
-  height: var(--ade-work-tab-h, 28px);
-  min-height: var(--ade-work-tab-h, 28px);
-  max-height: var(--ade-work-header-side-h, 28px);
-  min-width: 0;
-  max-width: 180px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: none;
-  background: color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 10%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 18%, transparent);
-  color: var(--lane-band-label-color, var(--color-fg));
-  font-size: 10.5px;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 120ms ease, box-shadow 120ms ease;
-}
-
-.ade-work-lane-band--collapsed:hover {
-  background: color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 16%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 28%, transparent);
-}
-
-.ade-work-lane-band--collapsed.ade-work-lane-band--active {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lane-band-color, var(--color-fg)) 40%, transparent);
-}
-
-.ade-work-lane-band-collapsed-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 9.5px;
-  line-height: 1;
-  text-align: left;
-}
-
-.ade-work-lane-band-collapsed-count {
-  flex-shrink: 0;
-  font-size: 9px;
-  line-height: 1;
-  opacity: 0.55;
-  font-variant-numeric: tabular-nums;
-}
-
 /* Pulse used when navigating to a lane row from the Work-tab context menu. */
 @keyframes ade-lane-row-pulse {
   0%   { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-fg) 36%, transparent); }
@@ -4669,41 +3812,11 @@ button, [role="button"] {
   animation: ade-lane-row-pulse 600ms ease-out;
 }
 
-.ade-work-tab-strip-scroll {
-  height: 100%;
-}
-
-.ade-work-tab-strip-scroll > .flex,
-.ade-work-tab-strip-scroll-inner {
-  height: 100%;
-  align-items: stretch;
-}
-
-.ade-work-tab-strip-scroll .ade-work-tab {
-  height: 100%;
-}
-
-.ade-work-tab-strip-roomy {
-  display: flex;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-  align-items: stretch;
-  gap: 6px;
-  height: 100%;
-  min-height: var(--ade-work-header-side-h);
-}
-
 /* Work surface header: in a narrow grid tile, labelled header links collapse
    to their icon (the tooltip keeps the words), so the chat title keeps room. */
 .ade-work-surface-header {
   container-type: inline-size;
   container-name: work-surface-header;
-}
-
-@container work-surface-header (max-width: 640px) {
-  .ade-header-collapsible-label {
-    display: none;
-  }
 }
 
 /* Session list sidebar toolbar — search hides when pane is narrow; New Chat + Filter stay visible */
@@ -5066,67 +4179,6 @@ button, [role="button"] {
   }
 }
 
-.ade-work-new-chat-btn {
-  position: relative;
-  width: var(--ade-work-header-side-h, 36px);
-  height: var(--ade-work-header-side-h, 36px);
-  margin-left: 4px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-muted-fg);
-  cursor: pointer;
-  box-shadow: none;
-  transition: color 120ms ease, background 120ms ease;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
-.ade-work-new-chat-btn:hover {
-  transform: none;
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  box-shadow: none;
-}
-
-/* Unified hero shell for the "start new conversation" surface */
-.ade-work-glass-hero {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  border-radius: 22px;
-  border: 1px solid color-mix(in srgb, var(--chat-glass-border) 120%, transparent);
-  background: linear-gradient(180deg,
-    color-mix(in srgb, var(--chat-panel-bg-strong) 70%, transparent) 0%,
-    color-mix(in srgb, var(--chat-panel-bg) 58%, transparent) 100%);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 110%, transparent),
-    0 32px 72px -32px rgba(0, 0, 0, 0.58),
-    0 0 0 1px color-mix(in srgb, var(--chat-glass-border) 95%, transparent);
-  backdrop-filter: blur(30px) saturate(160%);
-  -webkit-backdrop-filter: blur(30px) saturate(160%);
-}
-
-.ade-work-glass-hero::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(circle at 22% 0%,
-      color-mix(in srgb, var(--color-fg) 5%, transparent) 0%,
-      transparent 45%),
-    linear-gradient(160deg,
-      color-mix(in srgb, var(--chat-glass-highlight) 110%, transparent) 0%,
-      transparent 35%);
-  opacity: 0.9;
-}
-
-.ade-work-glass-hero > * {
-  position: relative;
-  z-index: 1;
-}
-
 /* Inline chat popovers / drawers — shared by attachment tray, slash menu, etc. */
 .ade-chat-drawer-glass {
   position: relative;
@@ -5221,50 +4273,6 @@ button, [role="button"] {
    — thinking, subagents, task rows
    ═══════════════════════════════════════════════════════════ */
 
-/* Subagent card — idle tint, subtle border. It sits on the flat chat canvas, so
-   the frost showed nothing and only cost a full-window redraw on macOS. */
-.ade-chat-subagent-card {
-  position: relative;
-  border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--chat-glass-border) 100%, transparent);
-  background: linear-gradient(180deg,
-    color-mix(in srgb, var(--chat-panel-bg-strong) 60%, transparent) 0%,
-    color-mix(in srgb, var(--chat-panel-bg) 46%, transparent) 100%);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 50%, transparent);
-  transition: border-color 160ms ease, box-shadow 200ms ease;
-}
-
-.ade-chat-subagent-card:hover {
-  border-color: color-mix(in srgb, var(--color-accent) 22%, var(--chat-glass-border));
-}
-
-/* Active subagent card — purple accent ring, no heavy fill */
-.ade-chat-subagent-card-active {
-  border-color: color-mix(in srgb, var(--color-accent) 36%, var(--chat-glass-border));
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--chat-glass-highlight) 75%, transparent),
-    0 0 0 1px color-mix(in srgb, var(--color-accent) 22%, transparent),
-    0 14px 30px -22px color-mix(in srgb, var(--color-accent) 34%, transparent);
-}
-
-/* Task row — flat base, accent fill only when in-progress */
-.ade-chat-task-row {
-  position: relative;
-  border-radius: var(--radius-md);
-  transition: background 140ms ease, color 140ms ease;
-}
-
-.ade-chat-task-row:hover {
-  background: color-mix(in srgb, var(--color-accent) 8%, transparent);
-}
-
-.ade-chat-task-row-active {
-  background: linear-gradient(90deg,
-    color-mix(in srgb, var(--color-accent) 14%, transparent) 0%,
-    color-mix(in srgb, var(--color-accent) 4%, transparent) 100%);
-  box-shadow: inset 2px 0 0 var(--color-accent);
-}
-
 /* Tonal status pill — glass chip that tints with its semantic color */
 .ade-chat-status-pill {
   position: relative;
@@ -5299,14 +4307,6 @@ button, [role="button"] {
   }
 }
 
-/* Animated timeline connector */
-.ade-timeline-line {
-  background: linear-gradient(180deg,
-    rgba(245, 158, 11, 0.15) 0%,
-    rgba(245, 158, 11, 0.25) 50%,
-    rgba(16, 185, 129, 0.3) 100%);
-}
-
 /* ── Timeline Graph Redesign ─────────────────────────────────── */
 
 /* Pulsing animation for running operation nodes */
@@ -5314,159 +4314,9 @@ button, [role="button"] {
   animation: ade-duty-pulse 2s infinite;
 }
 
-/* Running status indicator spin */
-.ade-timeline-running-spin {
-  animation: ade-running-spin 1.2s steps(36) infinite;
-}
-
-@keyframes ade-running-spin {
-  0% { transform: rotate(0deg); }
-  100% { transform: rotate(360deg); }
-}
-
-/* Lane track hover glow */
-.ade-timeline-track-hover {
-  filter: drop-shadow(0 0 3px var(--track-color, rgba(167, 139, 250, 0.3)));
-}
-
-/* Event node hover scale */
-.ade-timeline-node-hover {
-  transition: transform 0.1s ease-out;
-}
-.ade-timeline-node-hover:hover {
-  transform: scale(1.3);
-}
-
-/* Selected event glow */
-.ade-timeline-node-selected {
-  filter: drop-shadow(0 0 6px var(--node-color, rgba(167, 139, 250, 0.35)));
-}
-
-/* Graph time separator fade */
-.ade-timeline-separator {
-  opacity: 0;
-  animation: ade-separator-fade 0.3s ease-out forwards;
-}
-
-@keyframes ade-separator-fade {
-  to { opacity: 1; }
-}
-
-/* Compact view row stripe */
-.ade-timeline-compact-row:nth-child(even) {
-  background: rgba(24, 20, 35, 0.3);
-}
-
-/* Static CI status glows */
-.ade-ci-passing {
-  box-shadow: 0 0 7px 2px rgba(34, 197, 94, 0.24);
-}
-
-.ade-ci-failing {
-  box-shadow: 0 0 6px 2px rgba(239, 68, 68, 0.24);
-}
-
-/* ═══════════════════════════════════════════════════════════
-   Celebration & Micro-Interaction Animations
-   ═══════════════════════════════════════════════════════════ */
-
-@keyframes ade-flash-cyan {
-  0% { background-color: rgba(167, 139, 250, 0.25); }
-  100% { background-color: transparent; }
-}
-
-@keyframes ade-sweep-fill {
-  0% { transform: scaleX(0); }
-  100% { transform: scaleX(1); }
-}
-
-@keyframes ade-dissolve-up {
-  0% { opacity: 1; transform: translateY(0); }
-  100% { opacity: 0; transform: translateY(-20px); }
-}
-
-@keyframes ade-ripple-out {
-  0% { transform: scale(0); opacity: 0.5; }
-  100% { transform: scale(2.5); opacity: 0; }
-}
-
-@keyframes ade-confetti-dot {
-  0% { transform: translate(0, 0) scale(1); opacity: 1; }
-  100% { transform: translate(var(--dx, 20px), var(--dy, -30px)) scale(0); opacity: 0; }
-}
-
-@keyframes ade-terminal-pulse {
-  0%, 100% { box-shadow: 0 0 4px 1px rgba(34, 197, 94, 0.08); }
-  50% { box-shadow: 0 0 10px 3px rgba(34, 197, 94, 0.18); }
-}
-
-/* Celebration utility classes */
-.ade-flash-cyan { animation: ade-flash-cyan 300ms ease-out; }
-.ade-sweep-fill { transform-origin: left; animation: ade-sweep-fill 500ms ease-out forwards; }
-.ade-dissolve-up { animation: ade-dissolve-up 800ms ease-out forwards; }
-.ade-ripple-out { animation: ade-ripple-out 1.5s ease-out forwards; }
-
 /* Active terminal green glow border */
 .ade-terminal-active-glow {
   animation: none;
-}
-
-/* Tab icon breathing glow for active work */
-.ade-tab-icon-active {
-  position: relative;
-}
-.ade-tab-icon-active::after {
-  content: "";
-  position: absolute;
-  inset: -2px;
-  border-radius: var(--radius-sm);
-  box-shadow: 0 0 8px 2px rgba(59, 130, 246, 0.22);
-  pointer-events: none;
-}
-
-/* ═══════════════════════════════════════════════════════════
-   DAG Mutation Animations
-   ═══════════════════════════════════════════════════════════ */
-
-@keyframes ade-dag-node-enter {
-  from { opacity: 0; transform: scale(0.8); }
-  to { opacity: 1; transform: scale(1); }
-}
-
-@keyframes ade-dag-node-glow {
-  0%, 100% { filter: drop-shadow(0 0 0 transparent); }
-  50% { filter: drop-shadow(0 0 8px rgba(34, 197, 94, 0.6)); }
-}
-
-@keyframes ade-dag-node-exit {
-  from { opacity: 1; }
-  to { opacity: 0.35; }
-}
-
-@keyframes ade-dag-node-split {
-  0%, 100% { filter: drop-shadow(0 0 0 transparent); }
-  50% { filter: drop-shadow(0 0 6px rgba(168, 85, 247, 0.5)); }
-}
-
-@keyframes ade-dag-edge-flash {
-  0% { stroke-opacity: 1; stroke-width: 3; }
-  100% { stroke-opacity: 0.4; stroke-width: 1.5; }
-}
-
-.ade-dag-entering {
-  animation: ade-dag-node-enter 400ms ease-out, ade-dag-node-glow 1s ease-in-out 400ms 2;
-}
-
-.ade-dag-exiting {
-  animation: ade-dag-node-exit 500ms ease-out forwards;
-}
-
-.ade-dag-splitting {
-  animation: ade-dag-node-split 800ms ease-in-out 2;
-}
-
-.ade-dag-edge-changed {
-  animation: ade-dag-edge-flash 600ms ease-out;
 }
 
 /* Spring-based status dot (replaces linear CSS pulse) */
@@ -5483,10 +4333,6 @@ button, [role="button"] {
 .ade-status-dot-warning {
   background: var(--shell-status-attention);
   box-shadow: 0 0 6px 1px color-mix(in srgb, var(--shell-status-attention) 30%, transparent);
-}
-.ade-status-dot-error {
-  background: var(--color-error);
-  box-shadow: 0 0 6px 1px rgba(239, 68, 68, 0.3);
 }
 
 /* Each ramp is 200 ms in 4 steps, starting on a 50 ms multiple of the loop,
@@ -5737,10 +4583,6 @@ button, [role="button"] {
   }
 }
 
-.pull-btn-flash {
-  animation: ade-duty-pulse 2s infinite;
-}
-
 @keyframes animate-fade-in-up {
   0% { opacity: 0; transform: translateY(10px); }
   100% { opacity: 1; transform: translateY(0); }
@@ -5749,20 +4591,9 @@ button, [role="button"] {
   animation: animate-fade-in-up 0.5s ease-out forwards;
 }
 
-@keyframes pulse-glow {
-  0%, 100% { filter: drop-shadow(0 0 18px var(--color-accent)) drop-shadow(0 0 40px var(--color-accent)); }
-  50% { filter: drop-shadow(0 0 40px var(--color-accent)) drop-shadow(0 0 80px var(--color-accent)); }
-}
-
 /* ═══════════════════════════════════════════════════════════
    Enhanced Animations
    ═══════════════════════════════════════════════════════════ */
-
-/* Streaming shimmer - moves across AI response while streaming */
-@keyframes ade-streaming-shimmer {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(100%); }
-}
 
 /* Tool call icon bounce - subtle bounce when tool is called */
 @keyframes ade-tool-bounce {
@@ -5791,29 +4622,6 @@ button, [role="button"] {
 }
 @media (prefers-reduced-motion: reduce) {
   .ade-icon-spin { animation: none; }
-}
-
-/* Progress bar indeterminate */
-@keyframes ade-progress-indeterminate {
-  0% { transform: translateX(-100%); }
-  50% { transform: translateX(0%); }
-  100% { transform: translateX(100%); }
-}
-
-/* ═══ Enhanced Animation Utility Classes ═══ */
-
-.ade-streaming-shimmer {
-  position: relative;
-  overflow: hidden;
-}
-
-.ade-streaming-shimmer::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(90deg, transparent, rgba(167, 139, 250, 0.06), transparent);
-  animation: ade-streaming-shimmer 900ms ease-out 1;
-  pointer-events: none;
 }
 
 .ade-tool-bounce {
@@ -6111,25 +4919,6 @@ button, [role="button"] {
   background: #fff;
 }
 
-/* Workflow activity card: one restrained sweep keeps a live orchestration
-   run discoverable without turning the whole Work pane into a dashboard. */
-@keyframes ade-workflow-card-sheen {
-  0%, 34% { transform: translateX(-135%) rotate(16deg); opacity: 0; }
-  48% { opacity: 0.42; }
-  68%, 100% { transform: translateX(135%) rotate(16deg); opacity: 0; }
-}
-
-.ade-workflow-active-card__sheen {
-  position: absolute;
-  inset: -55% auto -55% -28%;
-  width: 34%;
-  pointer-events: none;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.12), transparent);
-  filter: blur(4px);
-  /* steps = 3.8s x 30; see the note on `ade-launch-rail-sheen`. */
-  animation: ade-workflow-card-sheen 3.8s steps(114) infinite;
-}
-
 .ade-reasoning-slider-track[data-dragging="true"] .ade-reasoning-slider-thumb {
   transition: none;
 }
@@ -6137,8 +4926,7 @@ button, [role="button"] {
 @media (prefers-reduced-motion: reduce) {
   .ade-reasoning-effort-word,
   .ade-reasoning-effort-word[data-direction="up"],
-  .ade-reasoning-effort-word[data-direction="down"],
-  .ade-workflow-active-card__sheen {
+  .ade-reasoning-effort-word[data-direction="down"] {
     animation: none;
   }
   .ade-reasoning-slider-thumb,
@@ -6642,58 +5430,6 @@ button, [role="button"] {
   }
 }
 
-/* Settings → Chat preview: one thread on a stage, capped in height and faded
-   at the foot so it reads as a window onto the chat, not a wall. */
-.ade-chat-preview-stage {
-  position: relative;
-  padding: 22px 22px 0;
-  border-radius: var(--radius-xl);
-  border: 1px solid color-mix(in srgb, var(--color-border) 70%, transparent);
-  background:
-    radial-gradient(90% 70% at 50% 0%, color-mix(in srgb, var(--color-accent) 14%, transparent), transparent 70%),
-    color-mix(in srgb, var(--color-card) 40%, var(--color-bg) 60%);
-  overflow: hidden;
-}
-
-.ade-chat-preview-frame {
-  max-height: 460px;
-  overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent);
-  mask-image: linear-gradient(to bottom, #000 78%, transparent);
-}
-
-/* The small menu settings pickers open. */
-.ade-settings-menu {
-  min-width: 180px;
-  padding: 4px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--color-border) 80%, transparent);
-  background: var(--color-popup-bg);
-  box-shadow: var(--shadow-popup);
-}
-
-.ade-settings-menu-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 30px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-fg);
-  font-size: 12.5px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.ade-settings-menu-item:hover,
-.ade-settings-menu-item:focus-visible {
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
-  outline: none;
-}
-
 /* The settings slider: a thin track filled to the value in the accent, and a
    round thumb. `--fill` comes from the component. */
 .ade-settings-slider {
@@ -6730,96 +5466,12 @@ button, [role="button"] {
   outline-offset: 4px;
 }
 
-/* Appearance: the theme stage and the swatches stack, and sit side by side on
-   a wide column. */
-.ade-theme-layout {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-
 @container settings-column (min-width: 1000px) {
-  .ade-theme-layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 24px;
-  }
   /* The gallery is long, so the stage stays in view while you browse it. */
   .ade-theme-stage {
     position: sticky;
     top: 8px;
   }
-  /* Beside the stage the preview gets the height the page has. */
-  .ade-chat-preview-frame {
-    max-height: calc(100vh - 230px);
-  }
-}
-
-/* A group of rows that shares one search anchor (a machine list, a job list). */
-.ade-settings-row-group {
-  display: flex;
-  flex-direction: column;
-}
-
-.ade-settings-row-group + .ade-settings-row,
-.ade-settings-row + .ade-settings-row-group {
-  border-top: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
-}
-
-/* A small square icon button beside a row's control (preview, cancel). */
-.ade-settings-icon-button {
-  display: inline-grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--color-border) 80%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
-  color: var(--color-fg);
-  cursor: pointer;
-  transition: background-color 120ms ease;
-}
-
-.ade-settings-icon-button:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
-}
-
-.ade-settings-icon-button:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.ade-settings-icon-button:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-
-/* A quiet inline note at the top of a page (signed out, load errors). */
-.ade-settings-note {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--color-border) 70%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
-  color: var(--color-muted-fg);
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-}
-
-/* A status chip in a section's toolbar ("6 of 11 notify", "Saved"). */
-.ade-settings-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  color: var(--color-muted-fg);
-  font-family: var(--font-sans);
-  font-size: 12px;
-  white-space: nowrap;
 }
 
 .ade-settings-time {
@@ -6832,78 +5484,6 @@ button, [role="button"] {
   font-family: var(--font-sans);
   font-size: 12px;
   color-scheme: inherit;
-}
-
-/* Usage → live limits: one card per window, several to a row. */
-.ade-limit-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 10px;
-}
-
-.ade-limit-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 12px 14px;
-  border-radius: var(--radius-lg);
-  border: 1px solid color-mix(in srgb, var(--color-border) 70%, transparent);
-  background: color-mix(in srgb, var(--color-card) 55%, var(--color-bg) 45%);
-  min-width: 0;
-}
-
-/* Usage → the spend stage: the total and its split beside the daily chart. */
-.ade-usage-stage {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 24px;
-  padding: 22px;
-  border-radius: var(--radius-xl);
-  border: 1px solid color-mix(in srgb, var(--color-border) 70%, transparent);
-  background: color-mix(in srgb, var(--color-card) 55%, var(--color-bg) 45%);
-}
-
-@container settings-column (min-width: 760px) {
-  .ade-usage-stage {
-    grid-template-columns: minmax(0, 19rem) minmax(0, 1fr);
-  }
-}
-
-/* Usage → totals: figures in a row, divided by hairlines, no boxes. */
-.ade-usage-totals {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  border-radius: var(--radius-lg);
-  border: 1px solid color-mix(in srgb, var(--color-border) 70%, transparent);
-  background: color-mix(in srgb, var(--color-card) 55%, var(--color-bg) 45%);
-  overflow: hidden;
-}
-
-.ade-usage-total {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 14px 16px;
-  min-width: 0;
-  box-shadow: -1px 0 0 color-mix(in srgb, var(--color-border) 60%, transparent);
-}
-
-/* A section action that is its own control (a segmented switch, a note) and
-   needs no toolbar frame around it. */
-.ade-settings-toolbar:has(> .ade-settings-toolbar-plain) {
-  border: none;
-  background: transparent;
-}
-
-/* A label row at the top of a panel, naming the rows beneath it. */
-.ade-settings-panel-head {
-  padding: 10px 16px;
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-muted-fg);
-  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
 }
 
 /* The page wrapper for tabs built on the centred column: the same measure as
@@ -6990,59 +5570,7 @@ button, [role="button"] {
   color: #fff;
 }
 
-/* A borderless icon button for row actions. */
-.ade-settings-ghost-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-muted-fg);
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.ade-settings-ghost-icon:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
-  color: var(--color-fg);
-}
-
-.ade-settings-ghost-icon[data-tone="danger"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-error) 14%, transparent);
-  color: var(--color-error);
-}
-
-.ade-settings-ghost-icon[data-tone="success"] {
-  color: var(--color-success);
-}
-
-.ade-settings-ghost-icon:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.ade-settings-ghost-icon:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
-}
-
-/* A labelled form field inside a settings panel. */
-.ade-settings-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.ade-settings-field > span {
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-muted-fg);
-}
-
+/* A text field inside a settings panel. */
 .ade-settings-input {
   height: 32px;
   padding: 0 10px;
@@ -7064,20 +5592,6 @@ button, [role="button"] {
 .ade-settings-input[data-mono] {
   font-family: var(--font-mono);
   font-size: 12px;
-}
-
-/* A small quiet chip in a row ("Account", "This device"). */
-.ade-settings-chip {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  color: var(--color-muted-fg);
-  font-family: var(--font-sans);
-  font-size: 11px;
-  white-space: nowrap;
 }
 
 .ade-settings-button[data-variant="ghost"] {
