@@ -5895,7 +5895,9 @@ private struct WorkChatComposerDraftInput: View {
           settingsMutationInFlight: settingsMutationInFlight,
           codexFastModeOverride: codexFastModeOverride,
           onOpenModelPicker: canOpenModelPicker ? { [actions] in actions.openModelPicker?() } : nil,
-          onSelectRuntimeMode: canSelectRuntimeMode ? { [actions] mode in actions.selectRuntimeMode?(mode) } : nil
+          onSelectRuntimeMode: canSelectRuntimeMode ? { [actions] mode in actions.selectRuntimeMode?(mode) } : nil,
+          // The computer button's icon stays when the model name is cut.
+          roomAfter: machineName == nil ? 0 : 16
         )
 
         DictationRawUndoChip(coordinator: dictationCoordinator, draft: $draftState.text)

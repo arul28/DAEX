@@ -524,6 +524,7 @@ struct WorkComposerControlsRow: View {
           // Beside Stop, Send and the context ring a name can be left with room
           // for a letter: it goes whole then, and after it the effort.
           ViewThatFits(in: .horizontal) {
+            modelPillContent()
             modelPillContent(nameRoom: 44)
             modelPillContent(showsName: false)
             modelPillContent(tight: true, showsName: false)
@@ -822,6 +823,23 @@ struct WorkComposerTabEdge: Shape {
   }
 }
 
+/// Offers its one view `room` less than there is.
+private struct WorkLeavesRoom: Layout {
+  let room: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    subviews.first?.sizeThatFits(less(proposal)) ?? .zero
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(at: bounds.origin, proposal: less(proposal))
+  }
+
+  private func less(_ proposal: ProposedViewSize) -> ProposedViewSize {
+    ProposedViewSize(width: proposal.width.map { max(0, $0 - room) }, height: proposal.height)
+  }
+}
+
 /// Compact horizontal strip matching the desktop composer toolbar: small
 /// single-line pills for access, model, pending status chips,
 /// and nothing else. Reasoning is summarized in the model chip and changed
@@ -832,15 +850,19 @@ struct WorkComposerChipStrip: View {
   let codexFastModeOverride: Bool?
   let onOpenModelPicker: (() -> Void)?
   let onSelectRuntimeMode: ((String) -> Void)?
+  /// Left free for the control after it, which gives way first.
+  var roomAfter: CGFloat = 0
 
   var body: some View {
     // Its own width when it fits, so the controls after it (the computer
     // tag) get the free room on a wide composer. When narrow (or at a large
     // text size) the model name ends in "…" or goes, and what that frees is
     // for the controls after it too.
-    ViewThatFits(in: .horizontal) {
-      chips.fixedSize(horizontal: true, vertical: false)
-      chips
+    WorkLeavesRoom(room: roomAfter) {
+      ViewThatFits(in: .horizontal) {
+        chips.fixedSize(horizontal: true, vertical: false)
+        chips
+      }
     }
     .disabled(settingsMutationInFlight)
     .opacity(settingsMutationInFlight ? 0.72 : 1)
