@@ -537,7 +537,9 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
     const text = stage.status === "warning" && stage.error && stage.detail
       ? `${stage.detail} — ${stage.error}`
       : stage.error ?? (copyText ? null : stage.detail);
-    const detail = [text, stage.status === "running" ? null : duration || null]
+    // The card keeps no steps, so what they left out goes here.
+    const notes = stage.steps?.map((step) => step.note) ?? [];
+    const detail = [...notes, text, stage.status === "running" ? null : duration || null]
       .filter((part): part is string => Boolean(part))
       .join(" · ");
     return {
