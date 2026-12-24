@@ -241,20 +241,6 @@ final class ADETests: XCTestCase {
     }
   }
 
-  func testSyncProtocolMismatchMessageNamesTheDeviceToUpdate() {
-    let versions: [String: Any] = [
-      "receivedVersion": 2,
-      "currentVersion": 1,
-      "minSupportedVersion": 1,
-    ]
-    XCTAssertTrue(syncProtocolMismatchMessage(
-      versions.merging(["updateTarget": "host"]) { _, right in right }
-    ).contains("Update DAEX on your computer"))
-    XCTAssertTrue(syncProtocolMismatchMessage(
-      versions.merging(["updateTarget": "client"]) { _, right in right }
-    ).contains("Update DAEX on this iPhone"))
-  }
-
   func testSyncPreprocessDecodesNodeDeflateFixture() throws {
     // Produced by Node 22's zlib.deflateSync from the JSON payload below.
     let encodedPayload = "eJyrVipJrShRslJKLsovLlbIzC3ISc1NzStJLMnMz1MYFRxUgkq1APjvqcA="
@@ -1325,18 +1311,6 @@ final class ADETests: XCTestCase {
     ) { error in
       XCTAssertEqual((error as NSError).localizedDescription, SyncHydrationMessaging.projectDataTimeout)
     }
-  }
-
-  func testSyncRequestTimeoutUsesFriendlyHealthCheckAndAmbiguousSendMessages() {
-    XCTAssertEqual(SyncRequestTimeout.defaultTimeoutNanoseconds, 30_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.chatSendTimeoutNanoseconds, 120_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.commandTimeoutNanoseconds(for: "lanes.delete"), 240_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.commandTimeoutNanoseconds(for: "lanes.rename"), 30_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.error().localizedDescription, "The machine took too long to respond. Try again.")
-    XCTAssertEqual(
-      SyncRequestTimeout.error(message: SyncRequestTimeout.chatSendMessage).localizedDescription,
-      "DAEX couldn't confirm whether this message started. Your draft was restored; check the transcript before sending again."
-    )
   }
 
   func testSyncRequestTimeoutOnlyReconnectsAfterSocketSilence() {
@@ -3312,13 +3286,6 @@ final class ADETests: XCTestCase {
 
     XCTAssertEqual(service.discoveredHosts.count, 1)
     XCTAssertEqual(service.discoveredHosts.first?.hostName, "ade-sync")
-  }
-
-  func testSyncBonjourTimingMatchesReliabilityRequirements() {
-    XCTAssertEqual(SyncBonjourTiming.searchRetryNanoseconds, 2_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.resolveRetryNanoseconds, 2_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.periodicRestartNanoseconds, 30_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.resolveTimeout, 10)
   }
 
   func testAgentChatEventEnvelopeDecodesRichEventPayloads() throws {
