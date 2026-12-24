@@ -130,6 +130,9 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     const root = chain.at(-1) ?? null;
     const lane = (root ? deps.chats.laneOf(root) : null) ?? laneId?.trim() ?? null;
     const reach = scopesFor(target);
+    if (scope === "chat" && !reach.includes("chat")) {
+      throw new Error("This session can’t keep a chat-only pick.");
+    }
     const to = reach.includes(scope) ? scope : reach.find((entry) => entry === "project" || entry === "chat") ?? scope;
 
     if (to === "chat") {

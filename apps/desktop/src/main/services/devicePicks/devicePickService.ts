@@ -358,7 +358,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     try {
       return store.save(target, pick, scope, "plan-ask-card");
     } catch (error) {
-      if (scope === "chat") throw error;
+      if (scope === "chat" || !store.scopesFor(target).includes("chat")) throw error;
       // The answer still holds for this chat when its wider home can't be written.
       deps.warn("device_pick.save_failed", { scope, error: error instanceof Error ? error.message : String(error) });
       return store.save(target, pick, "chat", "plan-ask-card");
@@ -680,7 +680,12 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const before = store.resolve(target) ?? lastUsed(args.sessionId, args.kind);
     if (args.when === "next" && args.scope !== "chat") {
       // This chat stays where it is; what starts next follows the new pick.
-      if (before) store.save(target, { place: before.place, label: before.label, price: "price" in before && typeof before.price === "string" ? before.price : null }, "chat", "device-picker");
+      if (before) {
+        if (!store.scopesFor(target).includes("chat")) {
+          throw new AdeExpectedError("This session can’t keep a separate pick from its lane or project. Choose Switch now instead.", "user");
+        }
+        store.save(target, { place: before.place, label: before.label, price: "price" in before && typeof before.price === "string" ? before.price : null }, "chat", "device-picker");
+      }
       store.save(target, pick, args.scope, "device-picker", { keepNearer: true });
       const stays = store.resolve(target);
       if (stays) noteUse(target, stays, { inPlace: true, ...(before ? { next: { label: pick.label, scope: args.scope } } : {}) });

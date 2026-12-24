@@ -49,6 +49,8 @@ let projects = 0;
 function setUp(options: {
   restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; account: Map<DevicePickKind, DevicePick> };
   saveSimulatorModel?: DevicePickServiceDeps["saveSimulatorModel"];
+  canSavePick?: (id: string) => boolean;
+  failEverywhereWrite?: boolean;
 } = {}) {
   const old = options.restartOf;
   const projectId = old?.projectId ?? `picks-${++projects}`;
@@ -93,11 +95,18 @@ function setUp(options: {
     projectId,
     prefs: createApplePlanPrefsStore({ db }),
     hasProjectStore: true,
-    everywhere: { read: (kind) => account.get(kind), write: (kind, pick) => { if (pick) account.set(kind, pick); else account.delete(kind); } },
+    everywhere: {
+      read: (kind) => account.get(kind),
+      write: (kind, pick) => {
+        if (options.failEverywhereWrite) throw new Error("Couldn’t save the account-wide pick.");
+        if (pick) account.set(kind, pick); else account.delete(kind);
+      },
+    },
     chats: {
       parentOf: (id) => (id === "helper" ? "main" : null),
       laneOf: (id) => lane[id] ?? null,
       pickOf: (id, kind) => chatPicks.get(`${id}:${kind}`) ?? null,
+      ...(options.canSavePick ? { canSavePick: options.canSavePick } : {}),
       savePick: (id, kind, pick) => { if (pick) chatPicks.set(`${id}:${kind}`, pick); else chatPicks.delete(`${id}:${kind}`); },
     },
     selfKey: () => SELF,
@@ -310,6 +319,17 @@ describe("the person's device pick", () => {
     await expect(at.use("helper", `machine:${STUDIO}`)).resolves.toBe("device_pick_elsewhere");
     expect(at.notes.filter((entry) => entry.startsWith("main:"))).toHaveLength(1);
     expect(at.cards).toHaveLength(1);
+
+    // A failed account-wide save keeps existing lane/chat picks intact; sessions without chat-scoped storage reject "next".
+    const failing = setUp({ failEverywhereWrite: true });
+    failing.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+    await expect(failing.service.host.set({ sessionId: "main", kind: "ios", place: `machine:${STUDIO}`, scope: "everywhere", when: "now" })).rejects.toThrow(/account-wide/);
+    expect(failing.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
+
+    const trackedCli = setUp({ canSavePick: () => false });
+    trackedCli.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+    await expect(trackedCli.service.host.set({ sessionId: "main", kind: "ios", place: "cloud-iphone", scope: "project", when: "next", confirmedPrice: await shown() })).rejects.toThrow(/Switch now/);
+    expect(trackedCli.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
   });
 
   it("a preview asks through the same card, and saves a simulator model only when the card offered it", async () => {

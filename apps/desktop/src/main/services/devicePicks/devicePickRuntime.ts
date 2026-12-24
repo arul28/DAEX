@@ -68,8 +68,10 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       ? {
         read: (kind) => settings.get(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind)),
         write: (kind, pick) => {
-          if (pick) settings.set(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind), pick);
-          else settings.remove(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind));
+          const ok = pick
+            ? settings.set(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind), pick)
+            : settings.remove(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind));
+          if (!ok) throw new Error("Couldn’t save the account-wide pick.");
         },
       }
       : null,
