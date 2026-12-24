@@ -536,10 +536,6 @@ struct BotScreen: View {
     if heldPending == nil, let sessionId = nonEmptyTrimmed(bot.status?.sessionId) {
       show(botRegistrySummary(bot, sessionId: sessionId, resting: !syncService.botHomeView(bot).live), bot: bot, fleetKey: fleetKey)
     } else if heldPending != nil {
-      // Out again: no longer failed, and not to be put back meanwhile.
-      for held in store.heldFirstMessages(for: bot.id) where held.failureMessage != nil {
-        store.noteFirstMessageFailure(nil, for: bot.id, messageId: held.id)
-      }
       phase = .starting
     } else {
       phase = .loading
@@ -548,6 +544,10 @@ struct BotScreen: View {
       let summary = try await store.openChat(bot, fleetKey: fleetKey, sync: syncService)
       guard !Task.isCancelled else { return }
       if store.hasHeldFirstMessage(for: bot.id) {
+        // Out again: no longer failed, and not to be put back meanwhile.
+        for held in store.heldFirstMessages(for: bot.id) where held.failureMessage != nil {
+          store.noteFirstMessageFailure(nil, for: bot.id, messageId: held.id)
+        }
         switch await cloudStart.deliverHeldMessages(bot: bot, summary: summary, sync: syncService, store: store) {
         case .delivered:
           break
