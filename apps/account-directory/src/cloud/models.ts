@@ -4,6 +4,7 @@ import { modelOnlyRunsInOpenCode } from "../../../desktop/src/shared/harnessRout
 import {
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   MODEL_PROVIDER_GROUPS,
+  createDynamicOpenCodeModelDescriptor,
   encodeOpenCodeRegistryId,
   getDefaultModelDescriptor,
   getModelById,
@@ -32,7 +33,9 @@ import { reportCloudFailure, type CloudDb } from "./store";
  * OpenCode's group also lists the free models (`free` names their Free page
  * group and tag): the ADE Free Models, and OpenCode Zen's free tier as the
  * newest models.dev snapshot has it (Zen's free models come and go, so the
- * bundled list can't hold them). Only a client that asks with
+ * bundled list can't hold them). A model OpenCode stopped selling is in
+ * neither: the snapshot's `listings` hold only the live ones, with the names
+ * and effort levels a running OpenCode shows. Only a client that asks with
  * `?freeModels=1` (`CLOUD_MODELS_FREE_QUERY`) gets free rows: an app released
  * before them gets the list it always had, with nothing it can't run. Of
  * those, the DAEX Free Models rows come only while their switch reaches the
@@ -68,40 +71,57 @@ function versionOf(providers: CloudCatalogProvider[]): string {
   return hash.toString(16).padStart(8, "0");
 }
 
+/** An OpenCode model of the snapshot. `name` and `efforts` are missing when the snapshot is from before `listings`. */
+type OpenCodeModel = { id: string; name?: string; efforts?: string[] };
+type OpenCodeModels = { go: OpenCodeModel[]; zen: OpenCodeModel[] };
+
+/** One source's models as rows. A snapshot from before `listings` gives only ids: their names are then made from the ids. */
+function openCodeDescriptors(source: "opencode-go" | "opencode", models: readonly OpenCodeModel[]): ModelDescriptor[] {
+  return models.flatMap((model) => {
+    const known = getModelById(encodeOpenCodeRegistryId(source, model.id));
+    if (!known || known.deprecated) return [];
+    return [model.name
+      ? createDynamicOpenCodeModelDescriptor("", {
+        openCodeProviderId: source,
+        openCodeModelId: model.id,
+        displayName: model.name,
+        reasoningTiers: model.efforts ?? [],
+      })
+      : known];
+  });
+}
+
+const isFreeZenModel = (model: OpenCodeModel): boolean => modelOnlyRunsInOpenCode("opencode", model.id);
+
 /**
  * Paid / subscription OpenCode models from the newest models.dev snapshot:
  * OpenCode Go (`opencode-go/*`) and paid OpenCode Zen (`opencode/*`, non-free).
  * Carried `opencode.ai` logins run both on DAEX Cloud computers, so web,
- * desktop and iPhone pickers can offer them before any computer exists.
+ * desktop and iPhone pickers can offer them before any computer exists. A
+ * `-fast` model stays a row of its own, as a running OpenCode lists it.
  */
-function openCodePaidDescriptors(openCodeGoIds: readonly string[], zenModelIds: readonly string[]): ModelDescriptor[] {
-  const ids = [
-    ...openCodeGoIds.map((id) => encodeOpenCodeRegistryId("opencode-go", id)),
-    ...zenModelIds
-      .filter((id) => !modelOnlyRunsInOpenCode("opencode", id))
-      .map((id) => encodeOpenCodeRegistryId("opencode", id)),
+function openCodePaidDescriptors({ go, zen }: OpenCodeModels): ModelDescriptor[] {
+  return [
+    ...openCodeDescriptors("opencode-go", go),
+    ...openCodeDescriptors("opencode", zen.filter((model) => !isFreeZenModel(model))),
   ];
-  return [...new Set(ids)].flatMap((id) => {
-    const descriptor = getModelById(id);
-    return descriptor && !descriptor.deprecated && !isLocal(descriptor) ? [descriptor] : [];
-  });
 }
 
 /**
  * The free models OpenCode's group adds: the ADE Free Models first, then
- * Zen's free ones from the snapshot's OpenCode Zen prices, and ADE's own
- * fallback free model when the snapshot has none of them.
+ * Zen's free ones from the snapshot, or ADE's own fallback free model when the
+ * snapshot has none of them.
  */
-function freeDescriptors(zenModelIds: readonly string[], withAdeFree: boolean): ModelDescriptor[] {
-  const ids = [
-    ...(withAdeFree ? ADE_FREE_MODELS.map((model) => model.id) : []),
-    ...zenModelIds.filter((id) => modelOnlyRunsInOpenCode("opencode", id)).map((id) => encodeOpenCodeRegistryId("opencode", id)),
-    FREE_MODEL_FALLBACK_DEFAULT_ID,
-  ];
-  return [...new Set(ids)].flatMap((id) => {
+function freeDescriptors({ zen }: OpenCodeModels, withAdeFree: boolean): ModelDescriptor[] {
+  const byId = (id: string): ModelDescriptor[] => {
     const descriptor = getModelById(id);
     return descriptor && !descriptor.deprecated ? [descriptor] : [];
-  });
+  };
+  const zenFree = openCodeDescriptors("opencode", zen.filter(isFreeZenModel));
+  return [
+    ...(withAdeFree ? ADE_FREE_MODELS.flatMap((model) => byId(model.id)) : []),
+    ...(zenFree.length ? zenFree : byId(FREE_MODEL_FALLBACK_DEFAULT_ID)),
+  ];
 }
 
 /**
@@ -111,7 +131,7 @@ function freeDescriptors(zenModelIds: readonly string[], withAdeFree: boolean): 
  */
 type FreeRows = "none" | "zen" | "all";
 
-function buildCatalog(openCodeGoIds: readonly string[], zenModelIds: readonly string[], freeRows: FreeRows): CloudModelCatalog {
+function buildCatalog(openCode: OpenCodeModels, freeRows: FreeRows): CloudModelCatalog {
   const providers: CloudCatalogProvider[] = [];
   for (const provider of MODEL_PROVIDER_GROUPS) {
     const row = CLOUD_REMOTE_SIGN_IN.find((entry) => entry.provider === provider);
@@ -122,11 +142,11 @@ function buildCatalog(openCodeGoIds: readonly string[], zenModelIds: readonly st
     // A provider whose list is its CLI's (Cursor, Droid) still offers the model a chat there starts with.
     if (usableFallback && !descriptors.some((descriptor) => descriptor.id === usableFallback.id)) descriptors.unshift(usableFallback);
     if (provider === "opencode") {
-      for (const descriptor of openCodePaidDescriptors(openCodeGoIds, zenModelIds)) {
+      for (const descriptor of openCodePaidDescriptors(openCode)) {
         if (!descriptors.some((entry) => entry.id === descriptor.id)) descriptors.push(descriptor);
       }
       if (freeRows !== "none") {
-        for (const descriptor of freeDescriptors(zenModelIds, freeRows === "all")) {
+        for (const descriptor of freeDescriptors(openCode, freeRows === "all")) {
           if (!descriptors.some((entry) => entry.id === descriptor.id)) descriptors.push(descriptor);
         }
       }
@@ -158,16 +178,18 @@ export function resetCloudModelCatalogCache(): void {
   built = null;
 }
 
-/** OpenCode Go and OpenCode Zen model ids in the newest models.dev snapshot, or null when it can't be read. */
-async function openCodeSnapshotIds(env: CloudDb): Promise<{ go: string[]; zen: string[] } | null> {
+/** OpenCode Go's and OpenCode Zen's live models in the newest models.dev snapshot, or null when it can't be read. */
+async function openCodeSnapshotModels(env: CloudDb): Promise<OpenCodeModels | null> {
   try {
     const snapshot = await readNewestSnapshot(env.DB);
-    return snapshot
-      ? {
-          go: Object.keys(snapshot.prices["opencode-go"] ?? {}),
-          zen: Object.keys(snapshot.prices.opencode ?? {}),
-        }
-      : { go: [], zen: [] };
+    const modelsOf = (channel: "opencode-go" | "opencode"): OpenCodeModel[] => {
+      const listing = snapshot?.listings?.[channel];
+      return listing
+        ? Object.entries(listing).map(([id, { name, efforts }]) => ({ id, name, efforts }))
+        // A snapshot from before `listings`: every model with a price, also the ones OpenCode stopped selling.
+        : Object.keys(snapshot?.prices[channel] ?? {}).map((id) => ({ id }));
+    };
+    return { go: modelsOf("opencode-go"), zen: modelsOf("opencode") };
   } catch (error) {
     reportCloudFailure("cloud.models.snapshot_unreadable", { message: error instanceof Error ? error.message : "unknown" });
     return null;
@@ -176,12 +198,11 @@ async function openCodeSnapshotIds(env: CloudDb): Promise<{ go: string[]; zen: s
 
 export async function cloudModelCatalog(env: CloudDb, freeRows: FreeRows, now = Date.now()): Promise<CloudModelCatalog> {
   if (!built || now >= built.until) {
-    const snap = await openCodeSnapshotIds(env);
-    const go = snap?.go ?? [];
-    const zen = snap?.zen ?? [];
+    const snapshot = await openCodeSnapshotModels(env);
+    const openCode = snapshot ?? { go: [], zen: [] };
     built = {
-      catalogs: { none: buildCatalog(go, zen, "none"), zen: buildCatalog(go, zen, "zen"), all: buildCatalog(go, zen, "all") },
-      until: now + (snap ? CATALOG_TTL_MS : CATALOG_RETRY_MS),
+      catalogs: { none: buildCatalog(openCode, "none"), zen: buildCatalog(openCode, "zen"), all: buildCatalog(openCode, "all") },
+      until: now + (snapshot ? CATALOG_TTL_MS : CATALOG_RETRY_MS),
     };
   }
   return built.catalogs[freeRows];

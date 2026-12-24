@@ -701,7 +701,9 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getOpenCodeRuntimeDiagnostics: async () => ({ installed: false, available: false, diagnostics: [] }),
     isOpenCodeInstalled: async (pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.isOpenCodeInstalled", pin, infra);
-      return { installed: false, source: "missing" };
+      // The host has no such check to ask: only its full status says it
+      // (`getStatus`). "Not installed" here would win over that status.
+      throw new Error("DAEX Web can't check for OpenCode on its own.");
     },
     // Like the tools cache below: the pinned Muse binary belongs to a desktop
     // install, and the provider settings page that downloads it is hidden on

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -611,6 +612,202 @@ struct CloudMentionSnapshotAnswer: Decodable, Equatable {
   }
 }
 
+/// The models a DAEX Cloud computer could run when it rested, as it saved them
+/// with its `@` menu, in the server's compact form (`cloudSavedModels.ts`).
+/// The phone keeps this form in Caches too.
+struct CloudSavedModelsCompact: Codable, Equatable {
+  static let version = 1
+
+  /// One model on the wire: only its id when DAEX's own list describes it,
+  /// else `[id, name, efforts]`, the efforts joined with commas.
+  struct Entry: Codable, Equatable {
+    let id: String
+    let displayName: String?
+    let efforts: String
+
+    init(id: String, displayName: String?, efforts: String) {
+      self.id = id
+      self.displayName = displayName
+      self.efforts = efforts
+    }
+
+    init(from decoder: Decoder) throws {
+      if let id = try? decoder.singleValueContainer().decode(String.self) {
+        self.init(id: id, displayName: nil, efforts: "")
+        return
+      }
+      var row = try decoder.unkeyedContainer()
+      let id = try row.decode(String.self)
+      let name = try? row.decode(String.self)
+      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: (try? row.decode(String.self)) ?? "")
+    }
+
+    func encode(to encoder: Encoder) throws {
+      guard let displayName else {
+        var only = encoder.singleValueContainer()
+        try only.encode(id)
+        return
+      }
+      var row = encoder.unkeyedContainer()
+      try row.encode(contentsOf: [id, displayName, efforts])
+    }
+  }
+
+  /// One saved model with its whole id.
+  struct Model: Equatable {
+    let id: String
+    /// The provider group: `claude`, `opencode`.
+    let provider: String
+    /// OpenCode's own provider (`opencode-go`, `openrouter`); nil for a model that is not one of its own.
+    let source: String?
+    /// The name and efforts; nil when the wire named only the id.
+    let displayName: String?
+    let reasoningTiers: [String]?
+  }
+
+  /// When the computer saved the list, by its own clock (ms). 0: not known.
+  let savedAt: Double
+  /// The computer may run more models than these.
+  let truncated: Bool
+  /// The providers it asked for their models. Nil from an older computer.
+  let asked: [String]?
+  /// By provider, then by OpenCode's own provider, where an id is OpenCode's
+  /// own model id. Every other provider's models are under "", with whole ids.
+  let p: [String: [String: [Entry]]]
+
+  private enum CodingKeys: String, CodingKey { case v, savedAt, truncated, asked, p }
+
+  /// A provider's models as the wire has them: a list, or one list per OpenCode provider.
+  private struct WireModels: Decodable {
+    let bySource: [String: [Entry]]
+
+    init(from decoder: Decoder) throws {
+      if let list = try? ADELossyArray<Entry>(from: decoder) {
+        bySource = ["": list.wrappedValue]
+      } else {
+        bySource = (try? [String: ADELossyArray<Entry>](from: decoder))?.mapValues(\.wrappedValue) ?? [:]
+      }
+    }
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    guard c.lenient(Int.self, forKey: .v) == Self.version, let providers = c.lenient([String: WireModels].self, forKey: .p) else {
+      throw DecodingError.dataCorruptedError(forKey: .v, in: c, debugDescription: "unknown saved models")
+    }
+    savedAt = c.lenient(Double.self, forKey: .savedAt) ?? 0
+    truncated = c.lenient(Bool.self, forKey: .truncated) ?? false
+    asked = c.lenient(ADELossyArray<String>.self, forKey: .asked)?.wrappedValue
+    p = providers.mapValues(\.bySource)
+  }
+
+  /// The same from the full catalog rows of a whole saved copy
+  /// (`compactCloudSavedModels`). Nil when it has none.
+  init?(savedAt: Double, groups: [AgentChatModelCatalogGroup], truncated: Bool, asked: [String]?) {
+    guard !groups.isEmpty else { return nil }
+    var providers: [String: [String: [Entry]]] = [:]
+    var seen = Set<String>()
+    for group in groups {
+      for model in group.providers.flatMap(\.subsections).flatMap(\.models) {
+        // A chat can't run a model that only Cursor's CLI has.
+        guard model.cursorAvailability?.sdk != false, seen.insert(model.id).inserted else { continue }
+        let own = group.key == "opencode" ? openCodeRegistryParts(model.id) : nil
+        let efforts = (model.reasoningEfforts ?? []).map(\.effort).joined(separator: ",")
+        providers[group.key, default: [:]][own?.source ?? "", default: []]
+          .append(Entry(id: own?.modelId ?? model.id, displayName: model.displayName, efforts: efforts))
+      }
+    }
+    self.savedAt = savedAt
+    self.truncated = truncated
+    self.asked = asked
+    p = providers
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(Self.version, forKey: .v)
+    try c.encode(savedAt, forKey: .savedAt)
+    try c.encode(truncated, forKey: .truncated)
+    try c.encodeIfPresent(asked, forKey: .asked)
+    try c.encode(p, forKey: .p)
+  }
+
+  /// Every saved model, by provider and then by OpenCode's own provider.
+  var models: [Model] {
+    var out: [Model] = []
+    for (provider, sources) in p.sorted(by: { $0.key < $1.key }) {
+      for (source, entries) in sources.sorted(by: { $0.key < $1.key }) {
+        for entry in entries where !entry.id.isEmpty {
+          out.append(Model(
+            id: source.isEmpty ? entry.id : openCodeRegistryId(source: source, modelId: entry.id),
+            provider: provider,
+            source: source.isEmpty ? nil : source,
+            displayName: entry.displayName,
+            reasoningTiers: entry.displayName == nil ? nil : entry.efforts.split(separator: ",").map(String.init)
+          ))
+        }
+      }
+    }
+    return out
+  }
+}
+
+/// `encodeURIComponent`'s own unescaped characters.
+private let openCodeModelIdCharacters = CharacterSet(
+  charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
+)
+
+/// DAEX's id for one of OpenCode's models (`encodeOpenCodeRegistryId`):
+/// `qwen/qwen4-max` of `openrouter` is `opencode/openrouter/qwen%2Fqwen4-max`.
+func openCodeRegistryId(source: String, modelId: String) -> String {
+  "opencode/\(source)/\(modelId.addingPercentEncoding(withAllowedCharacters: openCodeModelIdCharacters) ?? modelId)"
+}
+
+/// The two parts of such an id. Nil for any other id, also a key's own model
+/// (`opencode:<key>:<model>`), and for one that does not encode back to itself.
+func openCodeRegistryParts(_ id: String) -> (source: String, modelId: String)? {
+  let parts = id.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+  guard parts.count == 3, parts[0] == "opencode", !parts[1].isEmpty,
+        let modelId = parts[2].removingPercentEncoding, !modelId.isEmpty,
+        openCodeRegistryId(source: parts[1], modelId: modelId) == id else { return nil }
+  return (parts[1], modelId)
+}
+
+/// `GET /cloud/mentions/:machine?part=models` (`CloudMentionModelsAnswer`). A
+/// server from before `part` answers the whole copy: its models read the same.
+struct CloudSavedModelsAnswer: Decodable, Equatable {
+  let unchanged: Bool
+  /// Nil when the computer saved no list (an older DAEX).
+  let models: CloudSavedModelsCompact?
+
+  private enum CodingKeys: String, CodingKey { case unchanged, models, snapshot }
+
+  private struct WholeCopy: Decodable {
+    struct Models: Decodable {
+      let groups: ADELossyArray<AgentChatModelCatalogGroup>
+      let truncated: Bool?
+      let asked: [String]?
+    }
+
+    let savedAt: Double?
+    let models: Models?
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    unchanged = c.lenient(Bool.self, forKey: .unchanged) ?? false
+    if let compact = c.lenient(CloudSavedModelsCompact.self, forKey: .models) {
+      models = compact
+    } else if let copy = c.lenient(WholeCopy.self, forKey: .snapshot), let whole = copy.models {
+      models = CloudSavedModelsCompact(
+        savedAt: copy.savedAt ?? 0, groups: whole.groups.wrappedValue, truncated: whole.truncated ?? false, asked: whole.asked
+      )
+    } else {
+      models = nil
+    }
+  }
+}
+
 /// A saved `@` menu answering one query, ranked as the computer ranks its own
 /// menu awake: rows by `WorkChatMentionMenuRanker` (the twin of
 /// `rankChatMentionMenu`), files by `scoreQuickOpenPath`
@@ -728,6 +925,14 @@ extension CloudServerClient {
     return try decode(CloudMentionSnapshotAnswer.self, from: try await send("GET", "cloud/mentions/\(segment(machineKey))", query: query))
   }
 
+  /// Only the models of that saved copy, a few KB; `since` as above. Throws
+  /// `.noAccess` when none is saved, or the computer was deleted. Never wakes.
+  func savedModels(machineKey: String, projectKey: String, since: Double?) async throws -> CloudSavedModelsAnswer {
+    var query = [URLQueryItem(name: "project", value: projectKey), URLQueryItem(name: "part", value: "models")]
+    if let since, since > 0 { query.append(URLQueryItem(name: "since", value: String(format: "%.0f", since))) }
+    return try decode(CloudSavedModelsAnswer.self, from: try await send("GET", "cloud/mentions/\(segment(machineKey))", query: query))
+  }
+
   /// The copy of one CLI or shell session.
   func sessionCopy(machineKey: String, sessionId: String) async throws -> CloudSessionCopy {
     try decode(
@@ -761,6 +966,60 @@ extension CloudServerClient {
     let object = try jsonObject(try await send("POST", "cloud/integrations/linear/query", body: body, timeout: 20))
     guard let data = object["data"] as? [String: Any] else { throw Failure.unreadable }
     return CloudLinearAnswer(data: data, authMode: object["authMode"] as? String)
+  }
+}
+
+// MARK: - Saved models on the phone
+
+/// The model lists of the resting computers this phone read last, in one small
+/// file per account in Caches: the picker opens on them at once, also offline.
+struct CloudSavedModelsFile {
+  struct Computer: Codable, Equatable {
+    let key: String
+    let models: CloudSavedModelsCompact
+  }
+
+  static let maxComputers = 20
+  /// One at a time and in order, so a save never comes after the sign-out that removes the files.
+  private static let queue = DispatchQueue(label: "com.ade.ios.cloud-saved-models", qos: .userInitiated)
+
+  let directory: URL
+
+  init(directory: URL = URL.cachesDirectory.appending(path: "cloud-saved-models", directoryHint: .isDirectory)) {
+    self.directory = directory
+  }
+
+  private func file(account: String) -> URL {
+    let name = SHA256.hash(data: Data(account.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    return directory.appending(path: "\(name).json", directoryHint: .notDirectory)
+  }
+
+  /// The account's computers, the newest list last. Empty when there is no readable file.
+  func load(account: String) async -> [Computer] {
+    let file = file(account: account)
+    return await withCheckedContinuation { continuation in
+      Self.queue.async {
+        let data = try? Data(contentsOf: file)
+        continuation.resume(returning: data.flatMap { try? JSONDecoder().decode([Computer].self, from: $0) } ?? [])
+      }
+    }
+  }
+
+  func save(_ computers: [Computer], account: String) {
+    let file = file(account: account)
+    Self.queue.async {
+      do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(computers).write(to: file, options: .atomic)
+      } catch {
+        cloudAtRestLog.error("cloud_at_rest save=models failed error=\(String(describing: error), privacy: .public)")
+      }
+    }
+  }
+
+  /// Every account's file, before this returns.
+  func removeAll() {
+    Self.queue.sync { try? FileManager.default.removeItem(at: directory) }
   }
 }
 
@@ -798,6 +1057,11 @@ final class CloudAtRestStore: ObservableObject {
   private var mentionMenus: [String: (snapshot: CloudMentionSnapshot?, checkedAt: Date)] = [:]
   private var mentionReads: [String: Task<CloudMentionSnapshot?, Never>] = [:]
   private static let mentionRecheck: TimeInterval = 30
+  /// The resting computers' saved models, the newest list last. Nil until this account's file is read.
+  private var modelComputers: [CloudSavedModelsFile.Computer]?
+  private var modelsCheckedAt: [String: Date] = [:]
+  private var modelReads: [String: Task<CloudSavedModelsCompact?, Never>] = [:]
+  private let modelsFile = CloudSavedModelsFile()
   /// Bumped on an account change: an answer for the last account drops,
   /// also in a caller that awaited it (it compares the value it started with).
   private(set) var generation = 0
@@ -813,6 +1077,10 @@ final class CloudAtRestStore: ObservableObject {
     summaryReadAt = [:]
     mentionMenus = [:]
     mentionReads = [:]
+    modelComputers = nil
+    modelsCheckedAt = [:]
+    modelReads = [:]
+    modelsFile.removeAll()
   }
 
   private static func mentionKey(machineKey: String, projectKey: String, laneId: String?) -> String {
@@ -863,6 +1131,72 @@ final class CloudAtRestStore: ObservableObject {
     let snapshot = await read.value
     if started == generation { mentionReads[key] = nil }
     return snapshot
+  }
+
+  /// The models a resting computer saved, as this phone holds them, with no request.
+  func heldSavedModels(machineKey: String, projectKey: String) async -> CloudSavedModelsCompact? {
+    if modelComputers == nil {
+      guard let account = AccountService.shared.identity?.userId else { return nil }
+      let started = generation
+      let saved = await modelsFile.load(account: account)
+      guard started == generation else { return nil }
+      if modelComputers == nil { modelComputers = saved }
+    }
+    let key = Self.mentionKey(machineKey: machineKey, projectKey: projectKey, laneId: nil)
+    return modelComputers?.first { $0.key == key }?.models
+  }
+
+  /// The models a resting computer saved (`part=models`), asked at most every
+  /// 30 s while a picker opens. One download per sleep, as the menu's. A
+  /// failed read keeps the held list. Nil when none is saved: the caller
+  /// lists DAEX Cloud's own models. Never wakes the computer.
+  func savedModels(machineKey: String, projectKey: String, using sync: SyncService) async -> CloudSavedModelsCompact? {
+    let key = Self.mentionKey(machineKey: machineKey, projectKey: projectKey, laneId: nil)
+    let started = generation
+    let held = await heldSavedModels(machineKey: machineKey, projectKey: projectKey)
+    guard started == generation else { return nil }
+    if let at = modelsCheckedAt[key], Date().timeIntervalSince(at) < Self.mentionRecheck { return held }
+    if let read = modelReads[key] { return await read.value }
+    #if DEBUG
+    if isFixture { return held }
+    #endif
+    let read = Task { () -> CloudSavedModelsCompact? in
+      guard let client = await sync.cloudServerClient() else { return held }
+      var models = held
+      do {
+        let answer = try await client.savedModels(machineKey: machineKey, projectKey: projectKey, since: held?.savedAt)
+        if !answer.unchanged { models = answer.models }
+      } catch CloudServerClient.Failure.noAccess {
+        models = nil
+      } catch {
+        cloudAtRestLog.error("cloud_at_rest read=saved_models failed error=\(String(describing: error), privacy: .public)")
+        return held
+      }
+      // An answer for the last account (a sign-out meanwhile) is not kept.
+      guard started == generation else { return nil }
+      modelsCheckedAt[key] = Date()
+      keepSavedModels(models, key: key)
+      return models
+    }
+    modelReads[key] = read
+    let models = await read.value
+    guard started == generation else { return nil }
+    modelReads[key] = nil
+    return models
+  }
+
+  /// Keeps one computer's list, or forgets it, and writes the file only when that changed it.
+  private func keepSavedModels(_ models: CloudSavedModelsCompact?, key: String) {
+    guard let account = AccountService.shared.identity?.userId else { return }
+    var computers = modelComputers ?? []
+    guard computers.first(where: { $0.key == key })?.models != models else { return }
+    computers.removeAll { $0.key == key }
+    if let models { computers.append(CloudSavedModelsFile.Computer(key: key, models: models)) }
+    computers = computers.suffix(CloudSavedModelsFile.maxComputers)
+    modelComputers = computers
+    modelsFile.save(computers, account: account)
+    // An open chat's newer-version offer follows what its computer runs.
+    WorkModelCatalogRevision.shared.bump()
   }
 
   static func summaryKey(machineKey: String, laneId: String) -> String {

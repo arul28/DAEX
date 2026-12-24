@@ -82,7 +82,7 @@ export async function savedMentionSnapshot(
       const result = answer.result;
       // None saved (an older computer, an older server): the window's own rows answer meanwhile.
       if (!result) entry.snapshot = null;
-      else if (!("unchanged" in result && result.unchanged)) entry.snapshot = result.snapshot;
+      else if ("snapshot" in result) entry.snapshot = result.snapshot;
       return entry.snapshot;
     }, () => entry.snapshot).finally(() => {
       entry.inFlight = null;

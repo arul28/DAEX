@@ -736,7 +736,7 @@ import {
 import { useOutgoingMessages, useShownOutgoingMessages, useSlowSendNote } from "./useOutgoingMessages";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
-import { useRestingMentionModels } from "./useRestingMentionModels";
+import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
 import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
@@ -5053,6 +5053,9 @@ function stripComposerDraftScreenshots(snapshot: ComposerDraftStorageSnapshot): 
     )),
   };
 }
+
+const sameOptionalKeyList = (previous: string[] | null, next: string[] | null): boolean =>
+  previous === next || (previous != null && next != null && sameKeyList(previous, next));
 
 function resolveCliRegistryModelId(
   provider: "codex" | "claude" | "cursor" | "droid" | "muse",
@@ -10745,7 +10748,24 @@ function AgentChatPaneContent({
     ?? (selectedSession?.devinSessionId ? "cloud" : "local");
   const composerCloudRuntime: "local" | "cloud" =
     cursorRuntime === "cloud" || devinRuntime === "cloud" ? "cloud" : "local";
+  // The chat's DAEX Cloud computer is asleep or deleted: what it last said it
+  // runs, with DAEX Cloud's own list. Every model control of the chat reads it.
+  const { models: restingModels, source: restingModelsSource } = useRestingChatModels({
+    sessionId: selectedSessionId,
+    away: chatComputerAway != null,
+    visible: isTileVisible,
+    scopeKey: modelCatalogScopeKey,
+    pin: chatRuntimePin,
+    currentModelId: selectedSessionModelId,
+    pickedModelId: modelId || null,
+    presetModelId: activeLaunchTarget ? reasoningModelIdForLaunchTarget(activeLaunchTarget) : null,
+  });
+  const restingModelIds = useStableIdentity(useMemo(
+    () => restingModels?.map((model) => model.id) ?? null,
+    [restingModels],
+  ), sameOptionalKeyList);
   const handoffAvailableModelIds = useMemo(() => {
+    if (restingModelIds) return restingModelIds;
     const merged = new Set<string>(availableModelIds);
     for (const id of runtimeCatalogModelIds(modelCatalogScopeKey)) merged.add(id);
     if (selectedSessionModelId) {
@@ -10762,14 +10782,7 @@ function AgentChatPaneContent({
       return compareTextInsensitive(leftLabel, rightLabel);
     });
     return [...ordered, ...extras];
-  }, [availableModelIds, modelCatalogScopeKey, runtimeCatalogVersion, selectedSessionModelId]);
-  const mentionModels = useRestingMentionModels({
-    sessionId: selectedSessionId,
-    away: chatComputerAway != null,
-    scopeKey: modelCatalogScopeKey,
-    pin: chatRuntimePin,
-    knownIds: handoffAvailableModelIds,
-  });
+  }, [availableModelIds, modelCatalogScopeKey, restingModelIds, runtimeCatalogVersion, selectedSessionModelId]);
   const canShowHandoff = Boolean(
     lockSessionId
       && selectedSessionId
@@ -11039,7 +11052,8 @@ function AgentChatPaneContent({
     // send live AI status or 6-provider model probes until the computer wakes.
     // Clear the previous machine's auth/model state so a signed-out chat on
     // another machine cannot block Send on a sleeping cloud chat.
-    if (isAccountAnsweredPin(scope.statusPin) || isAccountAnsweredPin(runtimePin)) {
+    if (isAccountAnsweredPin(scope.statusPin) || isAccountAnsweredPin(runtimePin)
+      || (selectedSessionIdRef.current && chatComputerAwayRef.current)) {
       setAiStatus(null);
       setProviderConnections(null);
       setAvailableModelIds(keepEmptyArray);
@@ -11160,6 +11174,15 @@ function AgentChatPaneContent({
     modelCatalogScopeKey,
   ]);
 
+  // The chat's computer woke up while the pane was open: nothing above asked
+  // it while it slept, so its sign-ins and models are read now.
+  const awaySessionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sleptFor = awaySessionIdRef.current;
+    awaySessionIdRef.current = chatComputerAway ? selectedSessionId : null;
+    if (sleptFor && sleptFor === selectedSessionId && !chatComputerAway) void refreshAvailableModels();
+  }, [chatComputerAway, refreshAvailableModels, selectedSessionId]);
+
   useEffect(() => {
     let active = true;
     let settleTimer: number | null = null;
@@ -11202,7 +11225,8 @@ function AgentChatPaneContent({
         settleTimer = null;
         if (!active || !stale || !isTileActive || generation !== settleGeneration) return;
         const settledScope = resolveAiStatusRuntimeScope();
-        if (!settledScope) return;
+        if (!settledScope || isAccountAnsweredPin(settledScope.statusPin)
+          || (selectedSessionIdRef.current && chatComputerAwayRef.current)) return;
         const shouldRefreshOpenCodeInventory = shouldRefreshOpenCodeInventoryForStatus();
         void getAiStatusCached({
           projectRoot: settledScope.runtimeProjectRoot,
@@ -13049,7 +13073,7 @@ function AgentChatPaneContent({
       // put a config round trip in front of the session list AND the model
       // catalog on every single boot.
       // With no project open or while a cloud computer rests, the default holds.
-      if (projectRoot && !isAccountAnsweredPin(chatRuntimePinRef.current)) {
+      if (projectRoot && !isAccountAnsweredPin(chatRuntimePinRef.current) && !chatComputerAwayRef.current) {
         void getProjectConfigCached({ projectRoot, pin: chatRuntimePinRef.current })
           .then((snapshot) => {
             if (cancelled) return;
@@ -13094,6 +13118,7 @@ function AgentChatPaneContent({
     if (!projectRoot) return undefined;
     let cancelled = false;
     const off = onProjectConfigChanged(() => {
+      if (isAccountAnsweredPin(chatRuntimePinRef.current) || chatComputerAwayRef.current) return;
       void getProjectConfigCached({ projectRoot, pin: chatRuntimePinRef.current })
         .then((snapshot) => {
           if (!cancelled) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
@@ -25806,24 +25831,38 @@ function AgentChatPaneContent({
   }, [accountSwitchShown, resendLastUserMessage, selectedSessionId]);
   const cursorCloudSessionActive = cursorCloudMode || cursorRuntime === "cloud";
   const devinCloudSessionActive = devinCloudMode || devinRuntime === "cloud";
-  // A resting ADE Cloud computer cannot say which models it can run: its
-  // sign-ins are unknown, not missing. The picker then lists every model as
-  // one to pick (the send wakes the computer, which names a real sign-in
-  // problem), instead of "Sign in" rows that lead to a settings page for a
-  // computer that is asleep.
-  const restingModelPicker = chatComputerResting && !cursorCloudSessionActive;
+  // The composer's models come from the account, and its picker asks no
+  // computer: a new chat on DAEX Cloud has none yet, and an asleep or deleted
+  // one can't answer. Its sign-ins are unknown then, not missing, so every
+  // listed model is one to pick (the send wakes the computer, which names a
+  // real sign-in problem).
+  const composerModelsFromAccount = !cursorCloudSessionActive
+    && (selectedSessionId ? chatComputerAway != null : adeCloudMode);
+  // A side chat stays on its main chat's provider (`modelProviderLock`).
+  const restingPickerModelIds = useStableIdentity(useMemo(() => (modelProviderLock
+    ? restingModels?.filter((model) => model.provider === modelProviderLock).map((model) => model.id) ?? null
+    : restingModelIds), [modelProviderLock, restingModelIds, restingModels]), sameOptionalKeyList);
+  const accountModelIds = !composerModelsFromAccount
+    ? null
+    : !selectedSessionId
+      ? adeCloudModelIds
+      // A caller's own list stays (`availableModelIdsOverride`).
+      : modelSelectionConstrained ? null : restingPickerModelIds;
   const composerAvailableModelIds = cursorCloudSessionActive
     ? cursorCloudModelIds
-    : adeCloudMode && !selectedSessionId && adeCloudModelIds
-      ? adeCloudModelIds
-      : effectiveAvailableModelIds;
+    : accountModelIds ?? effectiveAvailableModelIds;
   // A new chat on ADE Cloud offers only the models ADE Cloud runs, each one to
   // pick (see `adeCloudProviderAuthStatus`), as Cursor Cloud narrows to its own.
-  const adeCloudDraftAuthStatus = adeCloudMode && !selectedSessionId && !cursorCloudSessionActive && adeCloudModelIds
-    ? adeCloudProviderAuthStatus
-    : null;
+  const adeCloudDraftAuthStatus = accountModelIds && !selectedSessionId ? adeCloudProviderAuthStatus : null;
+  // The handoff's pickers offer the same models for the same reason.
+  const restingHandoffPickerProps = restingModelsSource ? {
+    modelsFromAccount: true,
+    accountModels: restingModelsSource,
+    catalogScopeKey: modelCatalogScopeKey,
+    ...(restingModelIds ? { constrainToAvailableModelIds: true, skipRuntimeCatalogFilter: true, cursorAvailabilityMode: "all" as const } : {}),
+  } : {};
   // A side chat's picker lists only its provider's models (`modelProviderLock`).
-  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || adeCloudDraftAuthStatus != null
+  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || accountModelIds != null
     || modelProviderLock != null;
   // The composer's model controls are locked (the same rule its picker uses).
   // A side chat keeps the model when it asks the main chat's session or runs
@@ -27408,6 +27447,7 @@ function AgentChatPaneContent({
                 filter={handoffForkModelFilter}
                 onOpenSignIn={openProviderSignIn}
                 runtimePin={activeComposerRuntimeBinding}
+                {...restingHandoffPickerProps}
                 compact
               />
             ) : (
@@ -27417,6 +27457,7 @@ function AgentChatPaneContent({
                 availableModelIds={handoffAvailableModelIds}
                 onOpenSignIn={openProviderSignIn}
                 runtimePin={activeComposerRuntimeBinding}
+                {...restingHandoffPickerProps}
                 compact
               />
             )}
@@ -28345,9 +28386,6 @@ function AgentChatPaneContent({
     && !cursorCloudSessionActive
     && !isPersistentIdentitySurface
     && !isUpstreamChat;
-  // A new chat on ADE Cloud runs OpenCode on its new computer, not on the
-  // tab's machine: the picker never says OpenCode is needed there.
-  const composerOpenCodeAssumed = adeCloudMode && !selectedSessionId;
 
   const compactionIdleMode = selectedSession?.compactionIdleMode;
   const selectedProvider = selectedSession?.provider ?? "";
@@ -28695,24 +28733,25 @@ function AgentChatPaneContent({
             onModelPickerOpenRequestHandled={handleModelPickerOpenRequestHandled}
             // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
             // it (or picking a non-cursor model another way) restores the full list.
-            {...(restingModelPicker ? {} : { availableModelIds: composerAvailableModelIds })}
-            mentionModelIds={mentionModels.ids}
-            {...(mentionModels.readSaved ? { readSavedMentionModels: mentionModels.readSaved } : {})}
+            // With no list from the account yet, the picker shows every model this build knows.
+            {...(composerModelsFromAccount && !accountModelIds && !composerConstrainModelSelection ? {} : { availableModelIds: composerAvailableModelIds })}
+            mentionModelIds={handoffAvailableModelIds}
             catalogScopeKey={modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
-            skipRuntimeCatalogFilter={cursorCloudSessionActive || adeCloudDraftAuthStatus != null}
-            {...(adeCloudDraftAuthStatus ? { cursorAvailabilityMode: "all" as const } : {})}
+            skipRuntimeCatalogFilter={cursorCloudSessionActive || accountModelIds != null}
+            {...(accountModelIds ? { cursorAvailabilityMode: "all" as const } : {})}
             modelUnavailableMessage={cursorCloudSessionActive ? undefined : constrainedModelSelectionError ?? undefined}
             {...(adeCloudDraftAuthStatus
               ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: {} }
               : {
-                ...(restingModelPicker || !modelPickerProviderAuthStatus ? {} : { providerAuthStatus: modelPickerProviderAuthStatus }),
-                ...(modelPickerProviderRuntimeMissing && !restingModelPicker ? { providerRuntimeMissing: modelPickerProviderRuntimeMissing } : {}),
+                ...(modelPickerProviderAuthStatus && !composerModelsFromAccount ? { providerAuthStatus: modelPickerProviderAuthStatus } : {}),
+                ...(modelPickerProviderRuntimeMissing && !composerModelsFromAccount ? { providerRuntimeMissing: modelPickerProviderRuntimeMissing } : {}),
               })}
             allowCliOnlyModels={workDraftKind === "cli" && !cursorCloudSessionActive}
             offersAdeFreeModels={offersAdeFreeModels}
             adeFreeModelsBlockedInChat={reportsToParent}
-            openCodeAssumed={composerOpenCodeAssumed}
+            modelsFromAccount={composerModelsFromAccount}
+            accountModels={restingModelsSource}
             reasoningEffort={subagentComposerModel ? subagentComposerModel.effort : reasoningEffort}
             effectiveReasoningEffort={subagentComposerModel ? subagentComposerModel.effort : effectiveReasoningEffort}
             fastMode={subagentComposerModel ? false : fastMode}

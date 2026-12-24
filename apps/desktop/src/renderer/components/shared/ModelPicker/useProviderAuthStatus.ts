@@ -92,6 +92,7 @@ const UNKNOWN_BINARY: ProviderBinarySnapshot = {
   opencodeBinaryInstalled: false,
   binaryProbed: false,
 };
+const NOTHING_READ = { status: EMPTY_AUTH_STATUS, runtimeMissing: EMPTY_RUNTIME_MISSING, loaded: false, ...UNKNOWN_BINARY };
 const binaryProbeRequests = new Map<string, Promise<boolean | null>>();
 
 function authStatusMapsEqual(left: AuthStatusMap, right: AuthStatusMap): boolean {
@@ -245,6 +246,8 @@ export function revalidateProviderAuthStatus(
 }
 
 export function useProviderAuthStatus(options?: {
+  /** False asks no machine and reads no cache: every family is unknown, and so is OpenCode. */
+  enabled?: boolean;
   loadStatus?: boolean;
   allowCliOnlyModels?: boolean;
   runtimePin?: OpenProjectBinding | null;
@@ -269,7 +272,8 @@ export function useProviderAuthStatus(options?: {
   const tabBindingKey = projectBindingKey ?? "local";
   const projectRoot = authPin?.rootPath ?? activeProjectRoot;
   const binaryScopeKey = `${authPin?.key ?? tabBindingKey}::${projectRoot ?? "<no-project>"}`;
-  const cachedStatus = peekAiStatusCached(projectRoot, authPin);
+  const enabled = options?.enabled !== false;
+  const cachedStatus = enabled ? peekAiStatusCached(projectRoot, authPin) : null;
   const [status, setStatus] = useState<AuthStatusMap>(() => (
     cachedStatus ? familiesFromStatus(cachedStatus, options) : EMPTY_AUTH_STATUS
   ));
@@ -277,7 +281,7 @@ export function useProviderAuthStatus(options?: {
     cachedStatus ? familiesWithoutRuntime(cachedStatus) : EMPTY_RUNTIME_MISSING
   ));
   const [loaded, setLoaded] = useState(cachedStatus != null);
-  const statusEffectOff = options?.loadStatus === false;
+  const statusEffectOff = !enabled || options?.loadStatus === false;
   const [binary, setBinary] = useState<ProviderBinarySnapshot>(() => (
     typeof cachedStatus?.opencodeBinaryInstalled === "boolean"
       ? {
@@ -294,6 +298,7 @@ export function useProviderAuthStatus(options?: {
   const binaryFromStatusRef = useRef(0);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     const pin = runtimePinRef.current;
     const cached = peekAiStatusCached(projectRoot, pin);
@@ -333,7 +338,7 @@ export function useProviderAuthStatus(options?: {
       active = false;
       if (onUpdated) window.removeEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onUpdated);
     };
-  }, [binaryScopeKey, projectRoot, runtimePinKey, statusEffectOff]);
+  }, [binaryScopeKey, enabled, projectRoot, runtimePinKey, statusEffectOff]);
 
   useEffect(() => {
     if (statusEffectOff) return;
@@ -411,6 +416,8 @@ export function useProviderAuthStatus(options?: {
     };
   }, [options?.allowCliOnlyModels, statusEffectOff, projectBindingKey, projectRoot, runtimePinKey]);
 
+  // A picker can turn off while it is mounted (its computer went to sleep): what it read before is not shown.
+  if (!enabled) return NOTHING_READ;
   return {
     status,
     runtimeMissing,

@@ -30,6 +30,8 @@ const MAX_ID = 300;
 const MAX_LABEL = 300;
 const MAX_PATH = 1_000;
 const MAX_LANES = 20;
+/** Providers a copy says were asked for their models: far more than DAEX has. */
+const MAX_ASKED = 64;
 /** The models' share of a copy. A real list of 320 models takes about 200 KB. */
 const MODELS_MAX_BYTES = 250_000;
 const MAX_MODELS = 2_000;
@@ -46,6 +48,12 @@ export type CloudMentionSnapshotModels = {
   groups: AgentChatModelCatalogGroup[];
   /** It has more models than were saved, or may have. */
   truncated: boolean;
+  /**
+   * The providers (group keys, sorted) that the computer asked for their
+   * models since it started. Another provider's rows are only what it knew
+   * before that. Left out by an older computer.
+   */
+  asked?: string[];
 };
 
 export type CloudMentionSnapshot = {
@@ -152,7 +160,8 @@ function modelGroups(value: unknown, keep: (model: AgentChatModelCatalogModel, g
   });
 }
 
-function readModels(value: unknown): CloudMentionSnapshotModels | null {
+/** A copy's models as stored or received, or null when it has none. Unknown fields and bad rows are dropped. */
+export function readCloudMentionSnapshotModels(value: unknown): CloudMentionSnapshotModels | null {
   const input = record(value);
   if (!input) return null;
   let count = 0;
@@ -162,7 +171,11 @@ function readModels(value: unknown): CloudMentionSnapshotModels | null {
     if (count > MAX_MODELS) truncated = true;
     return count <= MAX_MODELS;
   });
-  return groups.length ? { groups, truncated } : null;
+  if (!groups.length) return null;
+  const asked = Array.isArray(input.asked)
+    ? [...new Set(input.asked.filter((provider): provider is string => label(provider, MAX_ID) === provider))].sort().slice(0, MAX_ASKED)
+    : null;
+  return { groups, truncated, ...(asked ? { asked } : {}) };
 }
 
 /** A saved copy as stored or received, or null when it isn't one. Unknown fields and bad rows are dropped. */
@@ -187,7 +200,7 @@ export function readCloudMentionSnapshot(value: unknown): CloudMentionSnapshot |
     if (!lane || !isChatMentionId(laneId)) continue;
     files[laneId] = { files: readPaths(lane.files), directories: readPaths(lane.directories), truncated: lane.truncated === true };
   }
-  const models = readModels(input.models);
+  const models = readCloudMentionSnapshotModels(input.models);
   return { version: CLOUD_MENTION_SNAPSHOT_VERSION, savedAt, rows, files, ...(models ? { models } : {}) };
 }
 
@@ -242,19 +255,22 @@ function fitRows<T>(rows: T[], kindOf: (row: T) => string, budget: number): T[] 
  * many as fit their share, each agent's first ones first. Null: it can run
  * none now (its agents did not start yet), so there is nothing to keep.
  */
-export function savedMentionModels({ groups, mayLackSome }: {
+export function savedMentionModels({ groups, mayLackSome, asked }: {
   /** `AgentChatModelCatalog.groups`. */
   groups: AgentChatModelCatalogGroup[];
   /** The computer did not ask its agents yet. */
   mayLackSome: boolean;
+  /** The providers it asked (`CloudMentionSnapshotModels.asked`). */
+  asked?: string[];
 }): CloudMentionSnapshotModels | null {
   const all: Array<{ group: string; model: AgentChatModelCatalogModel }> = [];
   modelGroups(groups, (model, group) => all.push({ group, model }) > 0);
   const fitted = fitRows(all, (entry) => entry.group, MODELS_MAX_BYTES);
   const kept = new Set(fitted.map(({ group, model }) => `${group}\n${model.id}`));
-  return readModels({
+  return readCloudMentionSnapshotModels({
     groups: modelGroups(groups, (model, group) => kept.has(`${group}\n${model.id}`)),
     truncated: mayLackSome || fitted.length < all.length,
+    asked,
   });
 }
 

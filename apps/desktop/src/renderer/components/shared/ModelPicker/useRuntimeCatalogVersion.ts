@@ -9,7 +9,7 @@ import { runtimeCatalogScopeVersion, subscribeRuntimeCatalog } from "./runtimeCa
 export function useRuntimeCatalogVersion(scopeKey: string): number {
   const subscribe = useCallback(
     (onChange: () => void) => subscribeRuntimeCatalog((changed) => {
-      if (changed === scopeKey) onChange();
+      if (changed === null || changed === scopeKey) onChange();
     }),
     [scopeKey],
   );

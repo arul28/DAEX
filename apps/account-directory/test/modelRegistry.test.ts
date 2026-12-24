@@ -6,11 +6,13 @@ import {
   AA_MEDIA_URLS,
   AA_MODELS_URL,
   handleModelRegistryRequest,
+  LISTINGS_SINCE_MS,
   MIN_AA_MODELS,
   MODEL_REGISTRY_KEEP_SNAPSHOTS,
   MODELS_DEV_URL,
   parseArtificialAnalysisAgents,
   parseArtificialAnalysisModels,
+  parseModelsDevListings,
   parseModelsDevPrices,
   refreshModelRegistry,
   runModelRegistryCron,
@@ -176,6 +178,19 @@ describe("models.dev prices", () => {
       tiers: [{ aboveContextTokens: 272_000, input: 5, output: 22.5, cacheRead: 0.5, cacheWrite: null }],
     });
   });
+
+  it("lists only the models OpenCode sells now, and still prices the ones it stopped selling", () => {
+    const apiJson = { ...(JSON.parse(MODELS_DEV) as object), ...OPENCODE_MODELS_DEV };
+    expect(parseModelsDevListings(apiJson)).toEqual({
+      opencode: { "big-pickle": { name: "Big Pickle" } },
+      "opencode-go": {
+        "glm-5.4": { name: "GLM-5.4", efforts: ["low", "high", "max"] },
+        "glm-5.4-fast": { name: "GLM-5.4 Fast", efforts: ["low", "high", "max"] },
+        "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true },
+      },
+    });
+    expect(parseModelsDevPrices(apiJson)["opencode-go"]).toHaveProperty("kimi-k2");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -195,6 +210,24 @@ function syntheticModelsPage(count: number, tag = "a"): string {
   }));
   return `<script>self.__next_f.push([1,${JSON.stringify(`3:${JSON.stringify(records)}\n`)}])</script>`;
 }
+
+/** Two channels as models.dev writes them: one model of each status, a `toggle` beside the efforts, and a `-fast` model. */
+const OPENCODE_MODELS_DEV = (() => {
+  const model = (name: string, extra: object = {}) => ({ name, cost: { input: 1, output: 3 }, ...extra });
+  const efforts = { reasoning_options: [{ type: "toggle" }, { type: "effort", values: ["low", " High", "max", "max"] }] };
+  return {
+    opencode: { models: { "big-pickle": model("Big Pickle", { reasoning_options: [] }), "gpt-5": model("GPT-5", { status: "deprecated" }) } },
+    "opencode-go": {
+      models: {
+        "glm-5.4": model("GLM-5.4", efforts),
+        "glm-5.4-fast": model("GLM-5.4 Fast", efforts),
+        "kimi-k2": model("Kimi K2", { status: "deprecated", ...efforts }),
+        "next-model": model("Next Model", { status: "alpha" }),
+        "subq-savant-1.5": model("SubQ Savant 1.5", { status: "beta" }),
+      },
+    },
+  };
+})();
 
 type Source = string | number | Error;
 
@@ -284,14 +317,17 @@ describe("refreshModelRegistry", () => {
     expect(after.sources.artificialAnalysis).toMatchObject({ ok: false, error: "agents: agents_none" });
   });
 
-  it("keeps the previous prices when models.dev fails", async () => {
+  it("keeps the previous prices and listings when models.dev fails", async () => {
     const env = makeEnv();
-    await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources().fetchImpl });
+    const modelsDev = JSON.stringify({ ...(JSON.parse(MODELS_DEV) as object), ...OPENCODE_MODELS_DEV });
+    await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources({ modelsDev }).fetchImpl });
     const before = newest(env);
+    expect(Object.keys(before.listings ?? {})).toEqual(["opencode", "opencode-go"]);
 
     await refreshModelRegistry(env, { now: () => NOW + HOUR_MS, fetchImpl: sources({ modelsDev: "{not json" }).fetchImpl });
     const after = newest(env);
     expect(after.prices).toEqual(before.prices);
+    expect(after.listings).toEqual(before.listings);
     expect(after.sources.modelsDev).toMatchObject({ fetchedAt: before.sources.modelsDev.fetchedAt, ok: false });
   });
 
@@ -333,6 +369,17 @@ describe("runModelRegistryCron", () => {
 
     expect(await runModelRegistryCron(env, { now: () => NOW + 24 * HOUR_MS, fetchImpl: sources().fetchImpl }))
       .toMatchObject({ ran: true, result: { stored: true } });
+  });
+
+  it("refreshes a snapshot from before the listings once, however fresh it is", async () => {
+    quiet();
+    const env = makeEnv();
+    await refreshModelRegistry(env, { now: () => LISTINGS_SINCE_MS - HOUR_MS, fetchImpl: sources().fetchImpl });
+    const tick = (at: number) => runModelRegistryCron(env, { now: () => at, fetchImpl: sources().fetchImpl });
+    expect(await tick(LISTINGS_SINCE_MS + 60_000)).toMatchObject({ ran: true, result: { stored: true } });
+    expect(await tick(LISTINGS_SINCE_MS + 120_000)).toEqual({ ran: false, reason: "fresh" });
+    // A time in the future would hold the refresh back until then.
+    expect(LISTINGS_SINCE_MS).toBeLessThan(Date.now());
   });
 
   it("runs one refresh when two ticks race", async () => {

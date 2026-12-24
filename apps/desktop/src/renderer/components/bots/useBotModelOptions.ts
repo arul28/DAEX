@@ -3,7 +3,7 @@ import type { AgentChatModelCatalog } from "../../../shared/types";
 import type { BotSummary } from "../../../shared/types/bots";
 import { descriptorsFromAgentChatModelCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
-import { getModelById, resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
+import { resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { botMayRunOnProvider } from "../../../shared/botBrain";
 import { botCopyCall, type BotHomeView } from "./botHome";
@@ -47,10 +47,10 @@ export function useBotModelOptions(bot: BotSummary, home: BotHomeView): {
   const cloudCatalog = useCloudModelCatalog(needsCloudList);
   const cloudIds = useMemo(() => (needsCloudList
     ? resolveAdeCloudDraftModelIds(cloudCatalog.catalog).filter((id) => {
-        const descriptor = getModelById(id);
+        const descriptor = resolveScopedModelDescriptor(id, catalogScopeKey);
         return descriptor ? botMayRunOnProvider(resolveChatProviderForDescriptor(descriptor).provider) : false;
       })
-    : null), [cloudCatalog.catalog, needsCloudList]);
+    : null), [catalogScopeKey, cloudCatalog.catalog, needsCloudList]);
   const cloudLoading = needsCloudList && !cloudCatalog.catalog && !cloudCatalog.error;
   useEffect(() => {
     if (!target) {

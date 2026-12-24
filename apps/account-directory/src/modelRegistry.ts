@@ -7,6 +7,7 @@ import {
   MODEL_REGISTRY_PRICE_CHANNELS,
   MODEL_REGISTRY_SCHEMA_VERSION,
   type ModelRegistryAgentRow,
+  type ModelRegistryListing,
   type ModelRegistryMediaKind,
   type ModelRegistryMediaRow,
   type ModelRegistryModality,
@@ -36,7 +37,7 @@ import { sha256Hex } from "./sinkUtils";
  *   page's own payload, so a redesign of the site can break it. A broken parse
  *   is caught by the count checks below, never stored.
  * - models.dev `api.json`: per-token prices for each channel ADE bills
- *   through.
+ *   through, and the models OpenCode Go and OpenCode Zen sell now.
  *
  * Failure isolation: a source that fails (HTTP error, too few records, a shape
  * the parser does not know) keeps the previous snapshot's data for that
@@ -87,6 +88,11 @@ export const MIN_AA_MODELS = 100;
 export const MODEL_REGISTRY_KEEP_SNAPSHOTS = 7;
 /** A refresh runs when the newest snapshot is at least this old. */
 export const MODEL_REGISTRY_REFRESH_INTERVAL_MS = 24 * 60 * 60_000;
+/**
+ * When snapshots began to hold `listings`. The newest snapshot from before it
+ * is refreshed at once, not when it is a day old. Always a time in the past.
+ */
+export const LISTINGS_SINCE_MS = Date.parse("2026-12-24T20:00:00Z");
 /** After a refresh that stored nothing, the next attempt waits this long. */
 export const MODEL_REGISTRY_RETRY_AFTER_MS = 10 * 60_000;
 /**
@@ -777,6 +783,43 @@ export function parseModelsDevPrices(apiJson: unknown): Record<string, Record<st
   return prices;
 }
 
+/** The channels whose live models the snapshot lists: `GET /cloud/models` offers them before a computer exists. */
+const LISTING_CHANNELS = ["opencode", "opencode-go"] as const;
+/** Models that a live OpenCode does not list either. A `beta` model it does. */
+const UNLISTED_STATUSES: ReadonlySet<string | null> = new Set(["deprecated", "alpha"]);
+
+/** The effort levels of a model's `reasoning_options`: OpenCode builds its variants from the same values. */
+function modelsDevEfforts(model: JsonObject): string[] {
+  const values = (Array.isArray(model.reasoning_options) ? model.reasoning_options : [])
+    .filter((option) => field(option, "type") === "effort")
+    .flatMap((option) => field(option, "values"))
+    .flatMap((value) => (typeof value === "string" ? [value.trim().toLowerCase()] : []));
+  return [...new Set(values)].filter(Boolean);
+}
+
+/**
+ * The models OpenCode Go and OpenCode Zen sell now, by channel, then by the
+ * channel's own model id. A channel models.dev dropped is absent from the
+ * result; the caller keeps its previous list.
+ */
+export function parseModelsDevListings(apiJson: unknown): Record<string, Record<string, ModelRegistryListing>> {
+  const listings: Record<string, Record<string, ModelRegistryListing>> = {};
+  if (!isObject(apiJson)) return listings;
+  for (const channel of LISTING_CHANNELS) {
+    const models = field(apiJson[channel], "models");
+    if (!isObject(models)) continue;
+    const live: Record<string, ModelRegistryListing> = {};
+    for (const id of Object.keys(models).sort()) {
+      const model = models[id];
+      if (!isObject(model) || UNLISTED_STATUSES.has(str(model.status))) continue;
+      const efforts = modelsDevEfforts(model);
+      live[id] = { name: str(model.name)?.trim() || id, ...(efforts.length ? { efforts } : {}), ...(model.status === "beta" ? { beta: true } : {}) };
+    }
+    if (Object.keys(live).length) listings[channel] = live;
+  }
+  return listings;
+}
+
 // ---------------------------------------------------------------------------
 // Refresh
 // ---------------------------------------------------------------------------
@@ -925,12 +968,15 @@ export async function refreshModelRegistry(
   media = linkMediaRows(media, models);
 
   let prices = previous?.prices ?? {};
+  let listings = previous?.listings;
   let modelsDev: ModelRegistrySourceStatus;
   try {
-    const parsed = parseModelsDevPrices(JSON.parse(await fetchText(fetchImpl, MODELS_DEV_URL, "application/json")));
+    const apiJson: unknown = JSON.parse(await fetchText(fetchImpl, MODELS_DEV_URL, "application/json"));
+    const parsed = parseModelsDevPrices(apiJson);
     if (!Object.keys(parsed).length) throw new SourceError("prices_none");
-    // A channel models.dev stopped listing keeps its previous prices.
+    // A channel models.dev stopped listing keeps its previous prices and models.
     prices = { ...prices, ...parsed };
+    listings = { ...listings, ...parseModelsDevListings(apiJson) };
     modelsDev = { fetchedAt: new Date(now()).toISOString(), ok: true };
   } catch (error) {
     modelsDev = failedStatus(previous?.sources.modelsDev, error);
@@ -950,6 +996,7 @@ export async function refreshModelRegistry(
     agents,
     media,
     prices,
+    listings,
   };
   const body = JSON.stringify(snapshot);
   const bytes = encoder.encode(body).byteLength;
@@ -972,10 +1019,10 @@ export type ModelRegistryCronResult =
 
 /**
  * The cron's entry point, called every minute. Refreshes only when the newest
- * snapshot is a day old, never while another tick holds the claim, and not
- * again for a growing retry wait after a refresh that stored nothing (ten
- * minutes, doubling up to the daily interval). A tick that has nothing to do
- * costs one indexed read.
+ * snapshot is a day old (or from before `LISTINGS_SINCE_MS`), never while
+ * another tick holds the claim, and not again for a growing retry wait after a
+ * refresh that stored nothing (ten minutes, doubling up to the daily
+ * interval). A tick that has nothing to do costs one indexed read.
  *
  * The claim row doubles as the retry wait: a failed refresh leaves its claim in
  * place until the wait is over, a stored one releases it at once and resets the
@@ -993,7 +1040,9 @@ export async function runModelRegistryCron(
   const newest = await db
     .prepare("select generated_at from model_registry_snapshots order by id desc limit 1")
     .first<{ generated_at: number }>();
-  if (newest && nowMs - Number(newest.generated_at) < MODEL_REGISTRY_REFRESH_INTERVAL_MS) {
+  // Only once `LISTINGS_SINCE_MS` is past: the refresh it asks for is then newer than it, so it never asks twice.
+  const beforeListings = nowMs >= LISTINGS_SINCE_MS && Number(newest?.generated_at) < LISTINGS_SINCE_MS;
+  if (newest && !beforeListings && nowMs - Number(newest.generated_at) < MODEL_REGISTRY_REFRESH_INTERVAL_MS) {
     return { ran: false, reason: "fresh" };
   }
   // Check and take in one statement: the upsert only overwrites a claim that

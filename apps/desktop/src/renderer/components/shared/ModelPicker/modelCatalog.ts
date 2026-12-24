@@ -23,6 +23,8 @@ import type {
 } from "../../../../shared/types";
 import { PROVIDER_BADGE_COLORS } from "../providerModelSelectorGrouping";
 import {
+  accountModelDescriptor,
+  accountModelsAreFrom,
   DEFAULT_RUNTIME_CATALOG_SCOPE,
   getSharedRuntimeCatalog,
   isPersonalChatCatalogScopeKey,
@@ -31,6 +33,7 @@ import {
   peekRuntimeCatalogScopeParse,
   rememberRuntimeCatalogScopeParse,
   runtimeCatalogScopeDescriptors,
+  setAccountModelDescriptors,
 } from "./runtimeCatalogCache";
 import { BRAND } from "../../../../shared/brand";
 
@@ -171,7 +174,41 @@ export function resolveModelDescriptorWithRuntimeCatalog(
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
-  return getRuntimeCatalogModelDescriptor(id, scopeKey) ?? resolveModelDescriptor(id);
+  return getRuntimeCatalogModelDescriptor(id, scopeKey)
+    ?? accountModelDescriptor(scopeKey, id)
+    ?? accountModelDescriptor(null, id)
+    ?? resolveModelDescriptor(id);
+}
+
+/**
+ * Keep the names and effort levels of models the account server listed, for
+ * `resolveModelDescriptorWithRuntimeCatalog`. With a scope: what that DAEX
+ * Cloud computer saved. With none: DAEX Cloud's list for every computer, which
+ * only names the models this build's registry lacks (an OpenCode model there
+ * reads as a guess from its id).
+ */
+export function rememberAccountModels(
+  scopeKey: string | null,
+  models: ReadonlyArray<{ id: string; provider: string; displayName: string; reasoningTiers: readonly string[] }>,
+): void {
+  if (accountModelsAreFrom(scopeKey, models)) return;
+  const registry = scopeKey === null ? new Set(MODEL_REGISTRY.map((model) => model.id)) : null;
+  const descriptors = new Map<string, ModelDescriptor>();
+  for (const { id, provider, displayName, reasoningTiers } of models) {
+    if (registry?.has(id)) continue;
+    const { defaultReasoningEffort, ...base } = resolveModelDescriptor(id) ?? createUnknownModelPlaceholder(id);
+    descriptors.set(id, {
+      ...rebucketOpenCodeFamily(base),
+      id,
+      displayName,
+      family: pickerFamilyForCatalogGroup(provider, base.family),
+      reasoningTiers: [...reasoningTiers],
+      ...(defaultReasoningEffort && reasoningTiers.includes(defaultReasoningEffort) ? { defaultReasoningEffort } : {}),
+      // The server lists only the Cursor models that a chat can run.
+      ...(provider === "cursor" ? { cursorAvailability: { cli: base.cursorAvailability?.cli === true, sdk: true } } : {}),
+    });
+  }
+  setAccountModelDescriptors(scopeKey, models, descriptors);
 }
 
 /** `resolveModelDescriptorWithRuntimeCatalog`, then the registry by exact id (a model the catalog and its aliases don't name). */

@@ -4811,6 +4811,7 @@ struct WorkChatSessionView: View, Equatable {
             copilotAutoTierPending: chatSummaryContext.copilotAutoTierPending,
             onSelectCopilotTiers: { context, auto in pickedCopilotTiers = (context, auto) },
             cloudCatalog: modelPickerCloudCatalog,
+            restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
             // The chat's own machine: a chat elsewhere never downloads here.
             freeModelsMachine: isPersonalChat ? .automatic : (providerSignInHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable),
             adeFreeModelsBlockedInChat: workChatReportsToParent(

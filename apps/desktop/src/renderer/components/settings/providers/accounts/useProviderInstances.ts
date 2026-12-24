@@ -287,11 +287,13 @@ export function useDefaultProviderInstance(provider: ProviderInstanceProvider): 
  *
  * Read once per mount and never polled: the picker is a transient surface, and
  * the setting only changes from Settings, which is not open at the same time.
+ * `active` false reads nothing (a picker whose models come from the account).
  */
-export function useSmartBalanceProviders(): ReadonlySet<ProviderInstanceProvider> {
+export function useSmartBalanceProviders(active = true): ReadonlySet<ProviderInstanceProvider> {
   const [enabled, setEnabled] = useState<ProviderInstanceProvider[]>([]);
 
   useEffect(() => {
+    if (!active) return;
     // Outside Settings (the chat picker) there is no machine scope, so this is
     // the tab's own binding.
     const api = pinnedProviderInstances(null);
@@ -314,7 +316,7 @@ export function useSmartBalanceProviders(): ReadonlySet<ProviderInstanceProvider
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [active]);
 
-  return useMemo(() => new Set(enabled), [enabled]);
+  return useMemo(() => new Set(active ? enabled : []), [active, enabled]);
 }
