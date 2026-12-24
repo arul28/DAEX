@@ -1366,6 +1366,8 @@ extension SyncService {
 
   /// A plain send for a resting cloud scout, through the account's queue.
   /// Nil when the queue can't carry it (attachments, options, no chat yet).
+  /// `heldForNewComputer`: its computer was deleted, so this phone holds the
+  /// message until the new one is up; nothing else has it.
   private func queueBotCloudSend(_ bot: BotSummary, view: BotHomeView, args: [String: Any]) async throws -> Any? {
     guard let accountKey = view.accountMachineKey,
           let chatId = nonEmptyTrimmed(bot.status?.sessionId),
@@ -1380,7 +1382,7 @@ extension SyncService {
     case .botComputerGone:
       try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
       let launchValue: Any = BotsStore.shared.heldFirstMessage(for: bot.id)?.launchId ?? NSNull()
-      return ["queued": true, "messageId": messageId, "wake": ["state": "launching", "launchId": launchValue]]
+      return ["queued": true, "messageId": messageId, "heldForNewComputer": true, "wake": ["state": "launching", "launchId": launchValue]]
     case .refused(let message), .failed(let message):
       throw BotRegistryRefusal(message: message)
     case .routeMissing:

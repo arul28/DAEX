@@ -1939,6 +1939,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           const sessionId = await scoutSessionId(entry.ask.botId, host, { create: true }) as string;
           const sendId = entry.clientSendId || entry.ask.requestId;
           if (await hasStoredClientSendId(entry.ask.botId, host, sessionId, sendId)) return true;
+          // Taken back while the scout's chat opened.
+          if (!deferred.holds(entry)) return true;
           assertSendTaken(await host.chat.sendMessage(
             { sessionId, text: entry.ask.text.slice(0, BOT_ASK_MAX_TEXT_CHARS), clientSendId: sendId } as never,
             { routeActiveToSteer: true, awaitDispatch: false } as never,
@@ -1955,7 +1957,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         if (sent.outcome === "sent") return "taken";
         if (sent.outcome === "gone") {
           await clearGoneCloudHome(resolution.bot.id, resolution.home);
-          await relaunchAndDefer(entry, resolution.bot, true);
+          if (deferred.holds(entry)) await relaunchAndDefer(entry, resolution.bot, true);
         }
         return "kept";
       }

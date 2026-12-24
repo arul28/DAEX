@@ -4,6 +4,8 @@ import SwiftUI
 enum BotHeldDeliveryOutcome {
   case delivered
   case failed
+  /// Its computer was deleted meanwhile: the rest waits here for the new one.
+  case restarting
 }
 
 /// First-message and cloud-start state and lifecycle for `BotScreen`.
@@ -96,20 +98,14 @@ final class BotCloudStartController: ObservableObject {
       let sendId = nonEmptyTrimmed(pending.clientSendId) ?? UUID().uuidString.lowercased()
       do {
         if hasHistory {
-          let raw = try await sync.botsCall(bot, method: "chat.send", args: ["sessionId": targetSessionId, "text": pending.text, "clientSendId": sendId])
-          if case .dropped = syncChatMessageDelivery(from: raw) {
-            throw BotRegistryRefusal(message: "Message not sent — the queue is full. Wait for the current turn to finish, then try again.")
-          }
+          guard try await sendHeld(pending.text, sendId: sendId, to: targetSessionId, bot: bot, sync: sync) else { return restarting(after: pending, store: store) }
         } else {
           let raw = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": pending.text, "clientSendId": sendId])
           // A scout moved from another home already has history once its transcript
           // imports, so `chat.startScout` answers `{ started: false }` without sending.
           if let dict = raw as? [String: Any], dict["started"] as? Bool == false {
             targetSessionId = (dict["sessionId"] as? String).flatMap(nonEmptyTrimmed) ?? targetSessionId
-            let sendRaw = try await sync.botsCall(bot, method: "chat.send", args: ["sessionId": targetSessionId, "text": pending.text, "clientSendId": sendId])
-            if case .dropped = syncChatMessageDelivery(from: sendRaw) {
-              throw BotRegistryRefusal(message: "Message not sent — the queue is full. Wait for the current turn to finish, then try again.")
-            }
+            guard try await sendHeld(pending.text, sendId: sendId, to: targetSessionId, bot: bot, sync: sync) else { return restarting(after: pending, store: store) }
           } else if let dict = raw as? [String: Any], let sid = (dict["sessionId"] as? String).flatMap(nonEmptyTrimmed) {
             targetSessionId = sid
           }
@@ -125,6 +121,26 @@ final class BotCloudStartController: ObservableObject {
 
     activeLaunchRecord = nil
     return .delivered
+  }
+
+  /// Sends one held message to the scout's chat. False when its computer was
+  /// deleted: a new one starts, and this phone still holds the message for it.
+  private func sendHeld(_ text: String, sendId: String, to sessionId: String, bot: BotSummary, sync: SyncService) async throws -> Bool {
+    let raw = try await sync.botsCall(bot, method: "chat.send", args: ["sessionId": sessionId, "text": text, "clientSendId": sendId])
+    if case .dropped = syncChatMessageDelivery(from: raw) {
+      throw BotRegistryRefusal(message: "Message not sent — the queue is full. Wait for the current turn to finish, then try again.")
+    }
+    return (raw as? [String: Any])?["heldForNewComputer"] as? Bool != true
+  }
+
+  /// The page follows the new computer's start from the beginning. A message
+  /// the person took back while it was out does not wait for it.
+  private func restarting(after pending: HeldFirstMessage, store: BotsStore) -> BotHeldDeliveryOutcome {
+    if withdrawnIds.contains(pending.id) { store.clearFirstMessage(for: pending.botId, messageId: pending.id) }
+    activeLaunchRecord = nil
+    activePollSeconds = 0
+    startPollEpoch += 1
+    return .restarting
   }
 
   /// Sends a new cloud scout's first (or follow-up) message while its computer

@@ -633,14 +633,19 @@ describe("asks kept for a resting cloud home", () => {
 
     // Once the new computer publishes its status row, the held message goes to the new chat.
     // One that fails for a moment keeps its place: the message typed after it never goes first.
+    const start = async (text: string, clientSendId: string) =>
+      await router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId } }, person);
+    await start("Not this", "send-back");
     bots.get(SCOUT)!.status = { sessionId: "new-chat", homeDeviceId: "device-new" };
     sendChatMessage.mockRejectedValueOnce(new Error("network"));
     await router.flushDeferred();
     expect(sent).toEqual([]);
-    await router.call(
-      { botId: SCOUT, method: "chat.startScout", args: { text: "And then this", clientSendId: "send-2" } },
-      person,
-    );
+    // One the person takes back while an earlier one is out never goes.
+    sendChatMessage.mockImplementationOnce(async (machineKey, sessionId, body) => {
+      await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "send-back" } }, person);
+      sent.push({ machineKey, sessionId, text: body.text });
+    });
+    await start("And then this", "send-2");
     expect(sent).toEqual([
       { machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" },
       { machineKey: "machine-new", sessionId: "new-chat", text: "And then this" },

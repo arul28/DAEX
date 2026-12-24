@@ -30,12 +30,15 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const sameRequest = (left: DeferredAsk, right: DeferredAsk): boolean =>
   left.ask.botId === right.ask.botId && left.ask.requestId === right.ask.requestId;
+const sameEntry = (left: DeferredAsk, right: DeferredAsk): boolean => sameRequest(left, right) && left.at === right.at;
 
 export type BotDeferredQueue = {
   /** The entries kept now (younger than a day). */
   read(): DeferredAsk[];
   /** Keeps one entry, in place of any for the same scout and request. False when it could not be written. */
   keep(entry: DeferredAsk): boolean;
+  /** True while this very entry (same request, same time) is kept: false once the person took it back. */
+  holds(entry: DeferredAsk): boolean;
   /** Removes one entry (e.g. a first-start launch that failed immediately and reported back to the user). */
   remove(botId: string, requestId: string): boolean;
   /** Removes one or all queued person-start entries for one scout, returning how many were removed and how many remain for that scout. */
@@ -133,6 +136,8 @@ export function createBotDeferredQueue(args: {
     return { ok: true, removed, left };
   };
 
+  const holds = (entry: DeferredAsk): boolean => read().some((existing) => sameEntry(existing, entry));
+
   const flushOnce = async (): Promise<void> => {
     const entries = read();
     if (!entries.length) return;
@@ -140,6 +145,8 @@ export function createBotDeferredQueue(args: {
     const startWaits = new Set<string>();
     for (const entry of entries) {
       if (entry.personStart && startWaits.has(entry.ask.botId)) continue;
+      // Taken back while an earlier one was out.
+      if (!holds(entry)) continue;
       const outcome = await args.attempt(entry).catch((): DeferredAttempt => "kept");
       if (outcome !== "kept") gone.push(entry);
       else if (entry.personStart) startWaits.add(entry.ask.botId);
@@ -147,7 +154,7 @@ export function createBotDeferredQueue(args: {
     if (!gone.length) return;
     // Read again: asks kept meanwhile stay. Only the very entries tried
     // leave (same request and same time), never a newer keep of the request.
-    const left = read().filter((entry) => !gone.some((done) => sameRequest(done, entry) && done.at === entry.at));
+    const left = read().filter((entry) => !gone.some((done) => sameEntry(done, entry)));
     write(left);
   };
 
@@ -158,5 +165,5 @@ export function createBotDeferredQueue(args: {
     return flushing;
   };
 
-  return { read, keep, remove, removePersonStarts, flush };
+  return { read, keep, holds, remove, removePersonStarts, flush };
 }

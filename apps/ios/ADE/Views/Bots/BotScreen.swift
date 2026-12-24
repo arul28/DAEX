@@ -483,6 +483,9 @@ struct BotScreen: View {
         case .failed:
           if !Task.isCancelled { phase = .firstMessage }
           return
+        case .restarting:
+          if !Task.isCancelled { phase = store.firstMessagesStopped(for: bot.id) == false ? .starting : .firstMessage }
+          return
         }
       }
       guard !Task.isCancelled else { return }
