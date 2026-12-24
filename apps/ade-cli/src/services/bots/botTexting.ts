@@ -49,7 +49,7 @@ import { attachmentMimeTypeForPath } from "../fileAttachment";
 import { textBubbles } from "./botTextFormat";
 
 type TextEvent = Extract<CloudScoutTextEvent, { type: "text" }>;
-type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
+type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "isPendingInputLeftByRestart" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
 /** The texted scout's chat, on this computer. */
 export type BotTextingHost = { chat: Chat; sessionId: string; attachmentsDir: string };
 
@@ -351,8 +351,15 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── Questions ── */
 
+  /**
+   * The question the scout's chat waits on. Not a card a restart left open
+   * that a text can't answer: the chat takes the text itself, and waiting for
+   * that card in the app could hold it for good.
+   */
   const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
-    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests[0] ?? null;
+    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests.find((request) =>
+      !((mustBeInApp(request) || request.kind === "plan_approval")
+        && host.chat.isPendingInputLeftByRestart({ sessionId: host.sessionId, itemId: pendingInputItemId(request) }))) ?? null;
 
   const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
     const itemId = pendingInputItemId(request);

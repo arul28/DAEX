@@ -23,6 +23,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   const chat = {
     sendMessage: vi.fn(async (_args: Record<string, unknown>) => ({})),
     listPendingInputs: () => ({ requests: open }),
+    isPendingInputLeftByRestart: () => false,
     respondToInput: vi.fn(async (_args: Record<string, unknown>) => ({})),
     requestChatInput: vi.fn(async (_args: Record<string, any>): Promise<unknown> => ({ decision: "cancel" })),
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),

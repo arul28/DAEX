@@ -26,6 +26,7 @@ import {
   settleSteppingTimeouts,
 } from "./agentChatService.testHarness";
 import { BACKGROUND_WORK_LOST_RESUME_PROMPT, RESTART_RESUME_PROMPT } from "../../../shared/chatAutoResume";
+import { resolvePendingInputResponse } from "../../../shared/pendingInputCommand";
 import { recordCliSessionsToReopen } from "../pty/cliReopenAfterRestart";
 import { TIMER_NOTES_COMPLETE_FILE } from "./timersStartedHere";
 import { computerBootedAtMs } from "../processes/processStartTime";
@@ -3716,7 +3717,7 @@ describe("createAgentChatService", () => {
       const itemId = "asked-before-update";
       const request = {
         requestId: itemId, itemId, source: "ade", kind: "structured_question", description: "Which route?", turnId: "turn-1",
-        questions: [{ id: "q1", header: "Route", question: "Which route?", allowsFreeform: true }],
+        questions: [{ id: "q1", header: "Route", question: "Which route?", options: [{ label: "Route A", value: "route-a" }], allowsFreeform: true }],
         allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
       };
       // As v1.2.152 wrote it: a turn started by itself while the question was
@@ -3770,9 +3771,13 @@ describe("createAgentChatService", () => {
       expect(afterEvents.some((entry) => entry.event.type === "pending_input_resolved")).toBe(false);
       await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject(stillOpen);
 
-      await restarted.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { q1: "Route A" } });
+      // The agent that was refused above answers it as `daex chat respond --option` does.
+      const listed = restarted.listPendingInputs({ sessionId: session.id }).requests;
+      const answer = resolvePendingInputResponse(listed, true, { sessionId: session.id, options: ["1"] });
+      await restarted.respondToInput({ sessionId: session.id, ...answer });
+      expect(restarted.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
       expect(afterEvents).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "pending_input_resolved", itemId, resolution: "accepted" }),
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId, resolution: "accepted", answers: { q1: ["route-a"] } }),
       }));
       await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
 

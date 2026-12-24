@@ -210,9 +210,11 @@ failure remains inspectable in the work log.
   `hasOpenQuestion` first (a live waiter or a restart-preserved card). Only what is
   kept and tried again waits for the answer: a timer, an event wait, a held
   background completion, the automatic idle `/compact`; another agent's message
-  is refused with the reason. Every other wake still runs (a subagent's report, a
+  is refused with the reason. That agent can see and answer the card as if it
+  were live: `listPendingInputs` returns it with its request, kept from the read
+  that found it (`awaitingInputAtLoadRequests`). Every other wake still runs (a subagent's report, a
   `chat send --after`, stamped `leavesQuestionsOpen` when it reads as the
-  person's), and its turn start names the card, which stays open. So does the
+  person's; with a live card that message waits for the answer), and its turn start names the card, which stays open. So does the
   automatic continue after a usage limit (`hostContinuation` `usage_limit_move`).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
   it never sets `awaitingInput`, or the composer would lock on an ignorable
