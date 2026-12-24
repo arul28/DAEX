@@ -13284,7 +13284,7 @@ function remoteWorkCopyDeletePlan(laneId: string, force: boolean): CliPlan {
         isRecord(value) && Array.isArray(value[key]) ? value[key].filter(isRecord) : [];
       const kept = rows("kept");
       const lines = [
-        ...rows("removed").map((entry) => `Deleted ${asString(entry.path) ?? laneId}`),
+        ...rows("removed").map((entry) => `Deleted ${asString(entry.path) ?? laneId}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`),
         ...kept.map((entry) => `Kept ${asString(entry.path) ?? laneId}: ${asString(entry.reason) ?? "it holds work nobody pushed, or a command still runs in it"}.`),
         ...(kept.length && !force ? ["Work nobody pushed is deleted too with --force. A command that still runs there has to end first."] : []),
       ];
@@ -13348,7 +13348,8 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
         if (!isRecord(value) || value.released !== true) return keptText || "This chat had no code on that machine, so nothing was deleted.";
         // A machine with two checkouts of the repository may have held a copy in each.
         const removed = Array.isArray(value.removed)
-          ? value.removed.filter(isRecord).map((entry) => asString(entry.path)).filter((entry): entry is string => entry != null)
+          ? value.removed.filter(isRecord).filter((entry) => asString(entry.path) != null)
+            .map((entry) => `${asString(entry.path)}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`)
           : [];
         return [
           removed.length

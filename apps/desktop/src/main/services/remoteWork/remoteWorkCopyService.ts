@@ -32,10 +32,12 @@ import os from "node:os";
 import path from "node:path";
 import { runGit, type GitRunResult } from "../git/git";
 import {
+  findOwnWorktreeRecord,
   LaneFolderBusyError,
   moveLaneFolderAsideWhenReleased,
   removeLaneTrashInBackground,
   removeWorktreeDirectoryWithRecovery,
+  removeWorktreeRecord,
   sweepLaneDeletingTrash,
 } from "../lanes/laneFolderRemoval";
 import { DELETING_TRASH_NAME } from "../shared/deletingTrash";
@@ -855,8 +857,12 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
    */
   const moveCopyAside = async (copyPath: string): Promise<string> => {
     try {
+      const record = findOwnWorktreeRecord(copyPath, projectRoot);
       const trashPath = await moveLaneFolderAsideWhenReleased(copyPath, { waitMs: process.platform === "win32" ? COPY_RELEASE_WAIT_MS : 0 });
       await dropCopyRecord(copyPath);
+      // Git could not: a record that stays would name a folder that is gone.
+      const recordKept = record && fs.existsSync(record) ? await removeWorktreeRecord(record) : null;
+      if (recordKept) logger?.warn("remote_work.git_record_kept", { path: copyPath, error: recordKept });
       return trashPath;
     } catch (error) {
       if (!(error instanceof LaneFolderBusyError)) throw error;
@@ -1318,7 +1324,10 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
 
 export type RemoteWorkCopyService = ReturnType<typeof createRemoteWorkCopyService>;
 
-/** A work copy a release removed or kept: its checkout here and its folder, and why it was kept when that is known. */
+/**
+ * A work copy a release removed or kept: its checkout here and its folder.
+ * `reason`: why it was kept, when that is known, or which files of a removed one still wait for their delete.
+ */
 export type RemoteWorkReleasedCopy = { projectRoot: string; path: string; reason?: string };
 
 /**
@@ -1376,6 +1385,11 @@ export async function releaseChatRemoteWork(args: {
       if (released) removed.push({ projectRoot: root, path: copyPath });
       else if (service.get(owner)) kept.push({ projectRoot: root, path: copyPath, ...(reason ? { reason } : {}) });
     } catch (error) {
+      // The copy is gone and off the list: a second try would find nothing, so this is the answer.
+      if (error instanceof RemoteWorkError && error.code === "copy_left_files") {
+        removed.push({ projectRoot: root, path: copyPath, reason: error.message });
+        return;
+      }
       const keptReason = copyKeptReason(error);
       if (!everyProject || !keptReason) throw error;
       kept.push({ projectRoot: root, path: copyPath, reason: keptReason });
