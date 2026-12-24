@@ -271,11 +271,6 @@ struct BotScreen: View {
         wireLive(bot)
         await load(bot, view: view)
       }
-      // Again when a computer's link comes up: after a return to the app none is up yet.
-      .task(id: [loadKey(bot, view: view)] + syncService.botsBrainsWithLink) {
-        guard fixture == nil else { return }
-        await syncService.takeRefusedFirstMessages(bot)
-      }
       .activeSceneTask(id: cloudStart.startPollKey(bot: bot, view: view, phase: phase, isActive: true, store: store)) {
         guard fixture == nil else { return }
         await cloudStart.followBotStart(

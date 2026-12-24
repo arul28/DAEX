@@ -1386,91 +1386,6 @@ extension SyncService {
     return machineFleet?.liveMachineKeys.first { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
   }
 
-  /// What one connected computer keeps for a scout (`chat.heldStart`).
-  private struct KeptFirstMessages: Sendable {
-    struct Refused: Sendable {
-      let id: String
-      let text: String
-      let reason: String?
-    }
-
-    let brainKey: String
-    /// A first message still waits there.
-    let waits: Bool
-    /// Those that will not be sent; an older computer names none.
-    let refused: [Refused]
-  }
-
-  /// The computers whose link is up now, so one can say what it keeps. Not one
-  /// that is only dialed again after a return to the app: it may be off, and
-  /// each send would wait for it.
-  var botsBrainsWithLink: [String] {
-    var brains = (machineFleet?.liveMachineKeys ?? []).filter {
-      machineFleet?.hasLink($0) == true && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
-    }
-    if let focused = focusedMachineKey, canSendLiveRequests(), supportsRemoteAction("bots.call"), !brains.contains(focused) { brains.append(focused) }
-    return brains
-  }
-
-  /// Asks them all at the same time what they keep for a cloud scout. One that
-  /// gives no answer in 3 seconds counts as keeping nothing, so a send goes on
-  /// as it always did. The phone hears nothing when a computer keeps a message,
-  /// so it has to ask.
-  private func keptFirstMessages(_ bot: BotSummary) async -> [KeptFirstMessages] {
-    guard botHomeView(bot).kind == .cloud else { return [] }
-    let botId = bot.id
-    let looks = botsBrainsWithLink.map { brainKey in
-      Task { @MainActor () -> KeptFirstMessages? in
-        let payload: [String: Any] = ["botId": botId, "method": "chat.heldStart", "args": [String: Any]()]
-        let raw = try? await self.sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
-        guard let answer = raw as? [String: Any] else { return nil }
-        let refused = (answer["refused"] as? [[String: Any]] ?? []).compactMap { row -> KeptFirstMessages.Refused? in
-          guard let id = row["id"] as? String, let text = row["text"] as? String else { return nil }
-          return KeptFirstMessages.Refused(id: id, text: text, reason: row["reason"] as? String)
-        }
-        return KeptFirstMessages(brainKey: brainKey, waits: !((answer["held"] as? [Any]) ?? []).isEmpty, refused: refused)
-      }
-    }
-    var kept: [KeptFirstMessages] = []
-    for look in looks {
-      if let answer = await look.value { kept.append(answer) }
-    }
-    return kept
-  }
-
-  /// While a connected computer still keeps an earlier message for this scout,
-  /// a new one waits behind it there. False: none does, so it goes its own way.
-  func sendBehindKeptMessage(botId: String, text: String, messageId: String, hasFiles: Bool) async throws -> Bool {
-    guard let bot = BotsStore.shared.bot(botId) else { return false }
-    guard let brainKey = await keptFirstMessages(bot).first(where: { $0.waits })?.brainKey else { return false }
-    guard !hasFiles else { throw BotRegistryRefusal(message: "An earlier message still waits to be sent. Send files once it's gone.") }
-    let payload: [String: Any] = ["botId": botId, "method": "chat.startScout", "args": ["text": text, "clientSendId": messageId]]
-    _ = try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: Self.startScoutTimeoutNanoseconds, disconnectOnTimeout: false)
-    return true
-  }
-
-  /// A message a connected computer kept and will not send: this phone holds
-  /// it from here, with its reason, so the page shows it with Retry. The
-  /// computer's copy goes at once, not at Retry or Dismiss: those, and the
-  /// delivery when the scout wakes, go to the scout's own computer, so the copy
-  /// would go on saying that a message was not sent. It stays here also when
-  /// that copy can't be dropped now.
-  ///
-  /// Only for a scout with no chat yet: that page shows a stopped message with
-  /// its reason. A chat page has no place for one, and would send it unasked;
-  /// there the computer that kept it goes on showing it.
-  func takeRefusedFirstMessages(_ bot: BotSummary) async {
-    guard nonEmptyTrimmed(bot.status?.sessionId) == nil, !botHomeView(bot).live else { return }
-    for kept in await keptFirstMessages(bot) {
-      for message in kept.refused {
-        guard BotsStore.shared.holdFirstMessage(message.text, for: bot.id, clientSendId: message.id) else { continue }
-        BotsStore.shared.noteFirstMessageFailure(message.reason ?? "\(Brand.name) couldn't send this message.", for: bot.id, messageId: message.id)
-        let payload: [String: Any] = ["botId": bot.id, "method": "chat.cancelStart", "args": ["clientSendId": message.id]]
-        _ = try? await sendBotsCall(payload, fleetKey: kept.brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
-      }
-    }
-  }
-
   /// A plain send for a resting cloud scout, through the account's queue.
   /// Nil when the queue can't carry it (attachments, options, no chat yet).
   /// `heldForNewComputer`: its computer was deleted, so this phone holds the
@@ -2586,9 +2501,8 @@ final class BotsStore: ObservableObject {
     return heldFirstMessage(for: botId)?.failureMessage != nil || pending.allSatisfy { $0.failureMessage != nil }
   }
 
-  /// One that failed stays until the person sends it again or drops it.
   private static func isFromLastDay(_ entry: HeldFirstMessage) -> Bool {
-    entry.failureMessage != nil || heldDate(entry.heldAt).map { $0 > Date().addingTimeInterval(-24 * 60 * 60) } ?? false
+    heldDate(entry.heldAt).map { $0 > Date().addingTimeInterval(-24 * 60 * 60) } ?? false
   }
 
   /// `BotRegistry.nowISO()` writes fractional seconds.

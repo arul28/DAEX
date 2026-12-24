@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { LaneTemplate } from "../../../shared/types";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
+import { setupScriptFormFrom, setupScriptToSave } from "../../../renderer/components/settings/LaneTemplatesSection";
 import { createLaneTemplateService } from "./laneTemplateService";
 import { createNewLaneSettingsStore, type NewLaneAccountStore } from "./newLaneSettingsStore";
 
@@ -70,6 +71,17 @@ it("a template with a wrong form is refused by the name of its field, and one sa
   save({ id: "old", name: "Older", setupScript: "npm install" })();
   expect(templates.listTemplates()).toEqual([{ id: "old", name: "Older", setupScript: "npm install" }]);
   expect(save({ id: "old", setupScript: "npm ci" })).toThrow(/"setupScript"/);
+  // Settings writes the whole template again: a setup that was not changed there goes back as it was.
+  for (const saved of [
+    { commands: "npm install" },
+    { commands: ["npm install"], windowsCommands: "npm ci", injectPrimaryPath: false },
+    { steps: [{ id: 123, commands: "npm install", windowsCommands: "npm ci", timeoutMs: "5" }] },
+  ] as never[]) {
+    store.set("here", "lanes.templates", [{ id: "old", name: "Old", setupScript: saved }]);
+    save({ id: "old", name: "Older", setupScript: setupScriptToSave(setupScriptFormFrom(saved), saved) })();
+    expect(templates.listTemplates()).toEqual([{ id: "old", name: "Older", setupScript: saved }]);
+    expect(setupScriptToSave({ ...setupScriptFormFrom(saved), scriptPath: "setup.sh" }, saved)).toMatchObject({ scriptPath: "setup.sh" });
+  }
   templates.deleteTemplate("old");
   expect(templates.listTemplates()).toEqual([]);
 });

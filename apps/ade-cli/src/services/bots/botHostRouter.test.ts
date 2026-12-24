@@ -668,7 +668,7 @@ describe("asks kept for a resting cloud home", () => {
     });
     const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
     const cloud: { cloudApi: unknown } = { cloudApi: { sendChatMessage } };
-    const { router, stateDir } = setup(rows, null, cloud);
+    const { router, stateDir, bots } = setup(rows, null, cloud);
     const start = (text: string) => router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId: `id-${text}` } }, person);
     const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
 
@@ -701,6 +701,22 @@ describe("asks kept for a resting cloud home", () => {
     await start("four");
     expect(sent).toEqual(["two", "four"]);
     expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+
+    // Its day can also end while the scout can take nothing and nothing else happens: windows hear of it.
+    answer = () => new Error("network");
+    await start("later");
+    const status = bots.get(SCOUT)!.status;
+    bots.get(SCOUT)!.status = null;
+    await vi.advanceTimersByTimeAsync(23 * 60 * 60_000);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["later"]);
+    const heard: string[] = [];
+    const stop = router.subscribe((event) => heard.push(event.kind));
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    stop();
+    expect(heard).toEqual(["registry"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three", "later"]);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "id-later" } }, person);
+    bots.get(SCOUT)!.status = status;
 
     // One that keeps failing for a moment is still tried when nothing else happens: once a minute, after the fast tries.
     answer = () => new Error("network");

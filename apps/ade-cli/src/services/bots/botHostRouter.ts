@@ -1759,7 +1759,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const elapsed = now() - deferredSyncStartedAt;
     if (elapsed <= DEFERRED_FAST_SYNC_MAX_MS
       || (elapsed <= DEFERRED_START_FAST_SYNC_MAX_MS && await hasLiveStartLaunch(entries))) return DEFERRED_FAST_SYNC_MS;
-    return entries.some((entry) => entry.personStart && canTakeStart(entry.ask.botId)) ? DEFERRED_SLOW_RETRY_MS : null;
+    return entries.some((entry) => entry.personStart) ? DEFERRED_SLOW_RETRY_MS : null;
   };
 
   const ensureDeferredFastSync = (refreshWindow = false): void => {
@@ -1769,14 +1769,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     if (deferredSyncTimer || deferredSyncRunning) return;
     const tick = async () => {
       deferredSyncTimer = null;
-      if (await nextDeferredSyncIn(deferred.read()) === null) {
+      const kept = deferred.read();
+      if (await nextDeferredSyncIn(kept) === null) {
         stopDeferredFastSync();
         return;
       }
       deferredSyncRunning = true;
       try {
-        if (typeof registry.synced === "function") await registry.synced().catch(() => false);
-        await deferred.flush().catch(() => undefined);
+        // While no scout can take its message yet, a slow look only ends those that waited a day.
+        if (!deferredSyncSlow || kept.some((entry) => entry.personStart && canTakeStart(entry.ask.botId))) {
+          if (typeof registry.synced === "function") await registry.synced().catch(() => false);
+          await deferred.flush().catch(() => undefined);
+        }
       } finally {
         deferredSyncRunning = false;
       }

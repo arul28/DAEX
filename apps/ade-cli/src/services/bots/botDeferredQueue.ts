@@ -81,13 +81,19 @@ export function createBotDeferredQueue(args: {
     } catch {
       return [];
     }
+    let entries: DeferredAsk[];
+    let ended = false;
     try {
       const raw = JSON.parse(text) as unknown;
       if (!Array.isArray(raw)) throw new Error("not a list");
-      return raw
+      entries = raw
         .filter((entry): entry is DeferredAsk => isRecord(entry) && isRecord(entry.ask) && typeof entry.at === "number"
           && isBotId((entry.ask as BotAskArgs).botId) && (entry.personStart === true || now() - entry.at < DEFERRED_MAX_AGE_MS))
-        .map((entry) => (entry.refused || now() - entry.at < DEFERRED_MAX_AGE_MS ? entry : { ...entry, refused: WAITED_A_DAY }));
+        .map((entry) => {
+          if (entry.refused || now() - entry.at < DEFERRED_MAX_AGE_MS) return entry;
+          ended = true;
+          return { ...entry, refused: WAITED_A_DAY };
+        });
     } catch (error) {
       // Kept aside rather than written over with the next keep.
       let movedTo: string | null = `${file}.corrupt-${now()}`;
@@ -100,6 +106,9 @@ export function createBotDeferredQueue(args: {
       logger.warn("bots.deferred_asks_unreadable", { error: errorText(error), movedTo });
       return [];
     }
+    // Saved first, so windows hear of it once.
+    if (ended && write(entries)) args.onRefused?.();
+    return entries;
   };
 
   const read = (): DeferredAsk[] => readAll().filter((entry) => !entry.refused);

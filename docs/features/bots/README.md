@@ -167,8 +167,8 @@ composer stays open for follow-up messages. Only the person's own Cancel, Put
 back or Dismiss takes a waiting message back; one whose start failed goes again
 in its place with the next start, and on the iPhone, words that never went move
 to the chat's composer when it opens. While one message is kept, a newer one
-waits behind it, whether it is typed on that computer, in that browser tab or on
-a phone connected to it. One that the account refuses for good (no credits, a
+waits behind it on that computer or in that browser tab (the iPhone does not
+look at what a computer keeps). One that the account refuses for good (no credits, a
 plan limit), or that waited a day, holds up no other: it shows with its reason
 until the person puts it back, sends it again or dismisses it (`refused` in the
 answer of `chat.heldStart`). A page opened again finds the start by

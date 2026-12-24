@@ -22736,15 +22736,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // is actually deleted.
       return cloudServerInstance(fleetKey: fleetKey).map { !$0.isGone } ?? false
     }()
-    if let botId = botChatId(for: sessionId), !includeThreadComments,
-       try await sendBehindKeptMessage(
-         botId: botId,
-         text: text,
-         messageId: (args["clientSendId"] as? String) ?? UUID().uuidString,
-         hasFiles: !(attachments ?? []).isEmpty || !cloudFiles.isEmpty
-       ) {
-      return .queued(steerId: nil)
-    }
     if (attachments ?? []).isEmpty,
        !threadCommentsNeedComputer,
        let key = chatThreadKey(for: sessionId),
@@ -23361,10 +23352,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     dispatchMode: String? = nil,
     includeThreadComments: Bool = false
   ) async throws -> SyncChatMessageDelivery {
-    if let botId = botChatId(for: sessionId), !includeThreadComments,
-       try await sendBehindKeptMessage(botId: botId, text: text, messageId: UUID().uuidString, hasFiles: !(attachments ?? []).isEmpty) {
-      return .queued(steerId: nil)
-    }
     let scope = chatCommandScope(for: sessionId)
     let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let response = try await sendChatCommand(
