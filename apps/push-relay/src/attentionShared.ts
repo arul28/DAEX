@@ -185,29 +185,6 @@ export async function readJsonBodyWithinLimit(
   }
 }
 
-const textEncoder = new TextEncoder();
-
-export function toHex(bytes: ArrayBuffer): string {
-  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-/** Compares two secrets without stopping at the first different byte. */
-export function constantTimeEqual(left: string, right: string): boolean {
-  const a = textEncoder.encode(left);
-  const b = textEncoder.encode(right);
-  let diff = a.length ^ b.length;
-  const length = Math.max(a.length, b.length);
-  for (let index = 0; index < length; index += 1) {
-    diff |= (a[index] ?? 0) ^ (b[index] ?? 0);
-  }
-  return diff === 0;
-}
-
-export async function sha256Hex(value: string | ArrayBuffer): Promise<string> {
-  const data = typeof value === "string" ? textEncoder.encode(value) : value;
-  return toHex(await crypto.subtle.digest("SHA-256", data));
-}
-
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
@@ -235,32 +212,6 @@ export function boundedText(value: unknown, maxLength: number): string | null {
     .replace(/\s+/g, " ")
     .trim();
   return sanitized.slice(0, maxLength);
-}
-
-/**
- * Client-supplied text that a page or a list shows to a person: a phone's
- * custom name.
- *
- * A copy of `boundedDisplayText` in `apps/account-directory/src/displayText.ts`
- * (this Worker does not import from that one: each Worker's sources stay
- * self-contained); keep the two function bodies identical, so a phone's name
- * and a computer's name are cleaned by the same rule.
- *
- * Control characters and format characters go. Format characters include the
- * bidi overrides and zero-width marks that can make a name read as something
- * else. The zero-width joiner and non-joiner stay: emoji sequences (woman,
- * U+200D, laptop) and Persian or Indic names need them, and they can't
- * reorder text; a value of only joiners reads as nothing, so it's null. Runs
- * of whitespace fold to one space, and the result is cut to `max` code
- * points. The value is cleaned rather than refused, so an odd name never
- * blocks the request that carried it.
- */
-export function boundedDisplayText(value: unknown, max: number): string | null {
-  if (typeof value !== "string") return null;
-  const cleaned = value.replace(/(?![\u200C\u200D])[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim();
-  const bounded = Array.from(cleaned).slice(0, max).join("").trim();
-  // Only joiners left: nothing a person could read.
-  return bounded.replace(/[\u200C\u200D\s]/gu, "") ? bounded : null;
 }
 
 export function apnsConfig(env: AttentionRelayEnv): ApnsKeyConfig | null {

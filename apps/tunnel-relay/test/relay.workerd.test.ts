@@ -14,7 +14,7 @@ import {
   handleRequest,
   hmacSha256Hex,
 } from "../src/relay";
-import { sealGuestRelayToken } from "../src/guestToken";
+import { sealGuestRelayToken } from "../../worker-common/src/guestRelayToken";
 import {
   CLOSE_BRIDGE_REJECTED,
   CLOSE_CLIENT_GONE,

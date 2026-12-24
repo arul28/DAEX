@@ -11,7 +11,7 @@ import {
   type McpAccountState,
   type TunnelRelayEnv,
 } from "./relayShared";
-import { fetchDurableObject } from "./cloudflareTransient";
+import { fetchDurableObject } from "../../worker-common/src/cloudflareTransient";
 
 /**
  * ADE MCP account membership. Two halves live in the same Durable Object

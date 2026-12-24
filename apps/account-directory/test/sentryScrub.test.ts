@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { admitEvent } from "../src/sentryScrub";
+import { admitEvent } from "../../worker-common/src/sentryScrub";
 
 /**
  * The Worker's hourly Sentry budget, and what it does with Cloudflare's own
- * storage failures. The four Workers carry the same file
- * (`scripts/check-worker-sentry-scrub.mjs`), so this covers all of them.
+ * storage failures. The four Workers share the file, so this covers all of them.
  */
 describe("admitEvent", () => {
   const exception = (value: string, type = "Error") => ({ exception: { values: [{ type, value }] } });

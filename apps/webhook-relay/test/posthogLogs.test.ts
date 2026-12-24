@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reportRequest } from "../src/posthogLogs";
+import { reportRequest } from "../../worker-common/src/posthogLogs";
 
-// `posthogLogs.ts` is byte-identical in all four Workers; this pins the
-// privacy contract of what one request record may carry.
+// The four Workers share `posthogLogs.ts`; this pins the privacy contract of
+// what one request record may carry.
 describe("PostHog Logs request records", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
