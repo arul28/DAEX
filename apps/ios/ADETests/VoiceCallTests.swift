@@ -63,6 +63,41 @@ final class VoiceCallTests: XCTestCase {
     XCTAssertEqual(events[3], .reconnect)
   }
 
+  /// A server-opened `"events"` data channel must still be tracked and preferred
+  /// even when the client-created channel is already open (Gemini Live WebRTC),
+  /// and closing one open channel must fall back to the other without dropping.
+  func testVoicePeerChannelsKeepServerOpenedChannelAndFallBack() {
+    final class FakeChannel {
+      var state: VoicePeerChannels<FakeChannel>.State
+      init(_ state: VoicePeerChannels<FakeChannel>.State) { self.state = state }
+    }
+    let offerChannel = FakeChannel(.connecting)
+    let serverChannel = FakeChannel(.open)
+    var book = VoicePeerChannels<FakeChannel>()
+    XCTAssertFalse(book.attach(offerChannel, state: \.state))
+    offerChannel.state = .open
+    XCTAssertEqual(book.changed(offerChannel, state: \.state), .opened)
+    XCTAssertTrue(book.activeOpen(state: \.state) === offerChannel)
+
+    // Google opens its own `"events"` channel after the offer channel is already open.
+    XCTAssertTrue(book.attach(serverChannel, state: \.state))
+    XCTAssertTrue(book.contains(offerChannel))
+    XCTAssertTrue(book.contains(serverChannel))
+    XCTAssertTrue(book.activeOpen(state: \.state) === serverChannel)
+
+    // Closing the server channel falls back to the still-open offer channel.
+    serverChannel.state = .closed
+    XCTAssertEqual(book.changed(serverChannel, state: \.state), .unchanged)
+    XCTAssertTrue(book.activeOpen(state: \.state) === offerChannel)
+
+    // Closing the last open channel signals `.down`, even if another channel is stuck connecting.
+    let stuckChannel = FakeChannel(.connecting)
+    XCTAssertFalse(book.attach(stuckChannel, state: \.state))
+    offerChannel.state = .closed
+    XCTAssertEqual(book.changed(offerChannel, state: \.state), .down)
+    XCTAssertNil(book.activeOpen(state: \.state))
+  }
+
   /// Google waits for an answer to every call, so one too long to send must not be dropped.
   func testLookupTooLongToSendStillAnswers() throws {
     let data = try XCTUnwrap(GeminiVoiceWire.functionResult(
