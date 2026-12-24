@@ -30,10 +30,11 @@ export type UnsentReason = "timeout" | "stopped";
 type HeldLine = {
   /** Settles once every message before the next one has settled. */
   tail: Promise<void>;
-  waiting: number;
+  unsettled: number;
+  /** One per message that still waits, in order; its abort is the Stop of that message. */
+  waiting: AbortController[];
   /** Clients were told that a message waits. */
   announced: boolean;
-  stop: AbortController;
   /** Waiting messages by client send id: a client's retry joins its first copy. */
   byId: Map<string, Promise<unknown>>;
 };
@@ -49,11 +50,13 @@ export type StorageSendHold = {
     clientSendId?: unknown;
     /** The folders the send reads. */
     roots: readonly string[];
+    /** The time at which this message gives up, for a caller whose own wait is already part of the limit. */
+    until?: number;
     send: (held: boolean) => Promise<T>;
     unsent: (reason: UnsentReason) => Promise<T>;
   }): Promise<T>;
-  /** Stop: no waiting message of the chat is sent any more. Answers how many waited. */
-  stop(sessionId: string): number;
+  /** Stop: no waiting message of the chat is sent any more, or only the first one is not. Answers how many it stopped. */
+  stop(sessionId: string, which?: "all" | "first"): number;
   stopAll(): void;
 };
 
@@ -71,10 +74,10 @@ export function createStorageSendHold(options: {
   // left behind (a provider's reader) is not taken for it later.
   const scopes = new AsyncLocalStorage<{ sessionId: string; active: boolean }>();
 
-  const endAnnounce = (sessionId: string, line: HeldLine): void => {
-    if (!line.announced) return;
-    line.announced = false;
-    options.onHeldChange?.(sessionId, false);
+  const announce = (sessionId: string, line: HeldLine, held: boolean): void => {
+    if (line.announced === held) return;
+    line.announced = held;
+    options.onHeldChange?.(sessionId, held);
   };
 
   /** Waits for the messages before this one, but never past its own limit or a Stop. */
@@ -110,18 +113,21 @@ export function createStorageSendHold(options: {
     }
   };
 
-  const stop = (sessionId: string): number => {
+  const stop = (sessionId: string, which: "all" | "first" = "all"): number => {
     const line = lines.get(sessionId);
     if (!line) return 0;
-    // A message sent after the Stop starts a line of its own.
-    lines.delete(sessionId);
-    endAnnounce(sessionId, line);
-    line.stop.abort();
-    return line.waiting;
+    if (which === "all") {
+      // A message sent after the Stop starts a line of its own.
+      lines.delete(sessionId);
+      announce(sessionId, line, false);
+    }
+    const stopped = line.waiting.splice(0, which === "all" ? line.waiting.length : 1);
+    for (const message of stopped) message.abort();
+    return stopped.length;
   };
 
   return {
-    run({ sessionId, clientSendId, roots, send, unsent }) {
+    run({ sessionId, clientSendId, roots, until, send, unsent }) {
       const scope = scopes.getStore();
       if (scope?.active && scope.sessionId === sessionId) return send(false);
       let line = lines.get(sessionId);
@@ -130,26 +136,37 @@ export function createStorageSendHold(options: {
       const first = id ? line?.byId.get(id) : undefined;
       if (first) return first as ReturnType<typeof send>;
       if (!line) {
-        line = { tail: Promise.resolve(), waiting: 0, announced: true, stop: new AbortController(), byId: new Map() };
+        line = { tail: Promise.resolve(), unsettled: 0, waiting: [], announced: false, byId: new Map() };
         lines.set(sessionId, line);
-        options.onHeldChange?.(sessionId, true);
+        announce(sessionId, line, true);
       }
       const held = line;
       const before = held.tail;
-      const deadline = Date.now() + limitMs;
+      const deadline = Math.min(Date.now() + limitMs, until ?? Infinity);
       const own = { sessionId, active: true };
-      held.waiting += 1;
+      const message = new AbortController();
+      const { signal } = message;
+      held.waiting.push(message);
+      held.unsettled += 1;
       const result = scopes.run(own, async () => {
         try {
-          const reason = await waitForTurn(before, deadline, held.stop.signal)
-            ?? await waitForDrive(sessionId, roots, deadline, held.stop.signal);
-          endAnnounce(sessionId, held);
-          return await (reason ? unsent(reason) : send(true));
+          const ended = await waitForTurn(before, deadline, signal) ?? await waitForDrive(sessionId, roots, deadline, signal);
+          // A Stop in the moment the wait ended still counted this message.
+          const reason = signal.aborted ? "stopped" : ended;
+          if (!signal.aborted) held.waiting.splice(held.waiting.indexOf(message), 1);
+          announce(sessionId, held, false);
+          if (!reason) return await send(true);
+          try {
+            return await unsent(reason);
+          } finally {
+            // The end of a refused turn cleared the sign, and the next ones still wait.
+            if (held.waiting.length && lines.get(sessionId) === held) announce(sessionId, held, true);
+          }
         } finally {
           own.active = false;
           if (id) held.byId.delete(id);
-          held.waiting -= 1;
-          if (held.waiting === 0 && lines.get(sessionId) === held) lines.delete(sessionId);
+          held.unsettled -= 1;
+          if (held.unsettled === 0 && lines.get(sessionId) === held) lines.delete(sessionId);
         }
       });
       if (id) held.byId.set(id, result);
@@ -167,6 +184,8 @@ export function createStorageSendHold(options: {
 export type StorageOwedWork = {
   /** Whether the drive does not answer now, so work on it has to be owed. */
   isMarked(): boolean;
+  /** Whether work given to `run` now would wait. */
+  isOwing(): boolean;
   /** Runs `work` now, or once when the drive answers. Owed work runs in order, before any waiting message. */
   run(work: () => void): void;
   dispose(): void;
@@ -179,6 +198,7 @@ export function createStorageOwedWork(options: {
 }): StorageOwedWork {
   const owed: Array<() => void> = [];
   const isMarked = (): boolean => unansweringRootOf(options.root) !== null;
+  const isOwing = (): boolean => isMarked() || owed.length > 0;
   const settle = (): void => {
     while (owed.length && !isMarked()) {
       const work = owed.shift()!;
@@ -192,8 +212,9 @@ export function createStorageOwedWork(options: {
   const stopListening = onUnansweringRootsChange(settle);
   return {
     isMarked,
+    isOwing,
     run(work) {
-      if (isMarked() || owed.length) owed.push(work);
+      if (isOwing()) owed.push(work);
       else work();
     },
     dispose() {
@@ -202,6 +223,9 @@ export function createStorageOwedWork(options: {
     },
   };
 }
+
+/** The longest wait a timer can hold (24 days): work nobody waits for is retried whenever the drive answers. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * Watches the drive while work that reads it runs, to tell a failure that the
@@ -224,8 +248,8 @@ export function watchStorageDuring(roots: () => readonly string[]): {
       if (!failed || (!marked && !isStorageNotAnsweringFailure(error))) return false;
       if (retry) {
         const stillMarked = roots().find((root) => unansweringRootOf(root) !== null);
-        void Promise.resolve(stillMarked === undefined ? "answered" : whenStorageAnswers(stillMarked))
-          .then((outcome) => { if (outcome !== "timeout") retry(); });
+        void Promise.resolve(stillMarked === undefined ? null : whenStorageAnswers(stillMarked, { timeoutMs: LONGEST_TIMER_MS }))
+          .then(retry);
       }
       return true;
     },

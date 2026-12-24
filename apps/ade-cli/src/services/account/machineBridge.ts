@@ -123,8 +123,6 @@ export type MachineConnectionPoolOptions = {
   /** `ade/initialize` params every connection in this pool sends. */
   initializeParams: (appVersion: string) => Record<string, unknown>;
   appVersion: string;
-  /** Project roots whose account config resolves the signed-in session. */
-  projectRoots: () => string[];
   /** Who is asking, in user-facing errors: "the CTO", "agents". */
   who: string;
   /** What the target is too old to take: "CTO requests". */
@@ -392,7 +390,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   };
 
   const account = (): Pick<AccountAuthService, "getStatus" | "getAccessToken"> =>
-    getSharedAccountAuthService({ projectRoots: options.projectRoots });
+    getSharedAccountAuthService();
 
   /** A local read of the stored session; no network. */
   const isSignedIn = (): boolean => {
@@ -409,7 +407,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   const directory = (): AccountDirectory =>
     new AccountMachineDirectoryService(account(), {
       appVersion: options.appVersion,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: options.projectRoots }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       pairedStore: pairedStore(),
       onMachinesDropped: (dropped) => {
         const lowerKeys = new Set(dropped.map((entry) => entry.machineKey.trim().toLowerCase()).filter(Boolean));

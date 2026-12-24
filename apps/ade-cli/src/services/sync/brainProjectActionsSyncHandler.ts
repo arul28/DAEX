@@ -634,11 +634,10 @@ export function createBrainProjectActionsSyncHandler(
   const accountSecretsDir = args.secretsDir;
   const accountAuthService = args.accountAuthService ?? getSharedAccountAuthService({
     secretsDir: accountSecretsDir,
-    projectRoots: () => [],
     logger: args.logger,
   });
   const getAccountAttestationConfig = args.getAccountAttestationConfig ?? (() =>
-    getSharedAccountAttestationConfig({ secretsDir: accountSecretsDir }));
+    getSharedAccountAttestationConfig());
   const verifyAccountAttestation = args.verifyAccountAttestation
     ?? verifyClerkAccountAttestation;
   let accountAuthorizationUserId: string | null = null;

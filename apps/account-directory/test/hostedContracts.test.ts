@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
 import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
 import { afterEach, expect, it, vi } from "vitest";
+import worker from "../src/index";
 import { ProjectChanges } from "../src/accountProjects/changes";
 import { handleAccountProjectRequest } from "../src/accountProjects/routes";
 import { meter } from "../src/artifacts/usage";
@@ -94,7 +95,7 @@ it("isolates project credentials, freezes writes and keeps the original project 
   // The two runtime pieces that Node does not have: a socket pair, and an answer with status 101.
   const sockets = new Set<unknown>();
   let ready!: () => void;
-  const listening = new Promise<void>((resolve) => { ready = resolve; });
+  const listening = () => new Promise<void>((resolve) => { ready = resolve; });
   vi.stubGlobal("WebSocketPair", function () {
     const client = Object.assign(new EventTarget(), { accept: () => ready(), close: () => sockets.delete(server) });
     const server = { send: (data: string) => client.dispatchEvent(new MessageEvent("message", { data })) };
@@ -119,11 +120,31 @@ it("isolates project credentials, freezes writes and keeps the original project 
     }),
   } });
   const before = await (await call("projects?hosted=1")).json() as { cursor: number };
+  let open = listening();
   const wake = call("projects/changes?since=" + before.cursor);
-  await listening;
+  await open;
   expect(await (await metadata(detected)).json()).toMatchObject({ project: detected });
   expect(await (await wake).json()).toEqual({ cursor: before.cursor + 1 });
   expect(sockets.size).toBe(0);
+  // A computer that leaves the account takes its folders along: the other clients hear of it at once.
+  exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,'old-key','Old',0,0)", user);
+  exec("insert into account_project_copies values(?,'old-key','checkout',?,'/old',1,0)", user, project.id);
+  const authorization = "Bearer " + await mintToken({ sub: user });
+  const web = (path: string, method = "GET") => worker.fetch(new Request("https://directory.test/account/" + path, {
+    method, headers: { authorization, origin: site },
+  }), env as unknown as Parameters<typeof worker.fetch>[1]);
+  open = listening();
+  const removal = web("projects/changes?since=" + (before.cursor + 1));
+  await open;
+  await web("machines/old-key", "DELETE");
+  expect(await (await removal).json()).toEqual({ cursor: before.cursor + 2 });
+  // A removal ends every sign-in from an earlier second: the one of `call` too, on a slow computer.
+  exec("delete from revoked_machines");
+  // Past the limit on open waits (Cloudflare's own is 32,768), the web app can read a 503: a 200 makes it ask again at once.
+  for (let i = 0; i < 32_768; i++) sockets.add({});
+  const refused = await web("projects/changes?since=" + (before.cursor + 2));
+  expect([refused.status, refused.headers.get("access-control-allow-origin")]).toEqual([503, site]);
+  sockets.clear();
   const cleared = await (await metadata({ iconSource: "none" })).json() as { cursor: number };
   expect(await (await metadata(detected)).json()).toMatchObject({
     cursor: cleared.cursor, project: { iconSource: "none", iconDataUrl: null },

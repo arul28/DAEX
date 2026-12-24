@@ -1,5 +1,6 @@
 import {
   type AgentChatEventEnvelope,
+  claudeSdkCreateSessionCompat,
   createService,
   mockState,
   tmpRoot,
@@ -212,10 +213,14 @@ describe("a cold send whose provider is still starting", () => {
 // Mac Studio, 2026-12-22: a drive that stalled for a second ended agents, lost
 // messages, and gave one failed turn two cards.
 describe("a project drive that does not answer", () => {
-  const openCodeChat = () => chatOn({ provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" });
-  const chatOn = async (agent: { provider: "opencode" | "codex"; model: string; modelId?: string }) => {
+  const openCodeChat = (overrides: Record<string, unknown> = {}) =>
+    chatOn({ provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" }, overrides);
+  const chatOn = async (
+    agent: { provider: "opencode" | "codex"; model: string; modelId?: string },
+    overrides: Record<string, unknown> = {},
+  ) => {
     const events: AgentChatEventEnvelope[] = [];
-    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event), ...overrides });
     // The database is on the drive, so each read of it fails at once.
     const { get } = harness.sessionService;
     const readRow = vi.mocked(get).getMockImplementation()!;
@@ -237,8 +242,177 @@ describe("a project drive that does not answer", () => {
     });
     const written = <T extends AgentChatEventEnvelope["event"]["type"]>(type: T) => events
       .flatMap(({ event }) => event.type === type ? [event as Extract<AgentChatEventEnvelope["event"], { type: T }>] : []);
-    return { ...harness, sessionId: session.id, setDrive, written };
+    return { ...harness, events, sessionId: session.id, setDrive, written };
   };
+
+  type StopChat = Awaited<ReturnType<typeof openCodeChat>> & {
+    pressed: ReturnType<typeof vi.fn>;
+    /** A message that waits for the drive, and what became of it. */
+    waits: (text: string, to?: string) => { text: string; end: string | null };
+  };
+  const answered = async ({ setDrive }: StopChat, ...messages: Array<{ end: string | null }>) => {
+    setDrive(true);
+    await vi.waitFor(() => expect(messages.map((message) => message.end)).not.toContain(null));
+    return messages.map((message) => message.end);
+  };
+  /** Sends a message whose turn runs until its start fails, and waits until that start is past its own reads of the drive. */
+  const startsATurn = async ({ service }: StopChat, sessionId: string) => {
+    let failSetup!: (error: Error) => void;
+    const setup = new Promise<void>((_resolve, reject) => { failSetup = reject; });
+    await new Promise<void>((reached, refused) => {
+      const barrier: Pick<Promise<void>, "then"> = {
+        then: (...then) => {
+          reached();
+          return setup.then(...then);
+        },
+      };
+      mockState.openCodeSessionCreateBarrier = barrier as Promise<void>;
+      service.sendMessage({ sessionId, text: "work" }).catch(refused);
+    });
+    return failSetup;
+  };
+  /** A Claude turn with a message on DAEX's own queue behind it. */
+  const claudeWithQueue = async ({ service, events }: StopChat) => {
+    let releaseTurn!: () => void;
+    const turn = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    let streams = 0;
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      send: vi.fn().mockResolvedValue(undefined),
+      stream: vi.fn(() => (async function* () {
+        streams += 1;
+        if (streams === 1) {
+          yield { type: "system", subtype: "init", session_id: "sdk-queue", slash_commands: [] };
+          return;
+        }
+        yield { type: "assistant", message: { id: "m", content: [{ type: "text", text: "Working." }], usage: { input_tokens: 1, output_tokens: 1 } } };
+        await turn;
+      })()),
+      close: vi.fn(() => releaseTurn()),
+      interrupt: vi.fn(async () => {
+        releaseTurn();
+        return { still_queued: [] };
+      }),
+      sessionId: "sdk-queue",
+      setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    void service.runSessionTurn({ sessionId: id, text: "work" }).catch(() => undefined);
+    await vi.waitFor(() => expect(events.some((entry) => entry.sessionId === id && entry.event.type === "text")).toBe(true));
+    await service.steer({ sessionId: id, text: "queued" });
+    const delivered = () => events.filter(({ event }) => event.type === "system_notice" && /Delivering your queued/.test(event.message)).length;
+    return { id, delivered };
+  };
+  const stopRows: Array<[string, (chat: StopChat) => Promise<void>]> = [
+    ["an idle chat: nothing to stop, and no read of the drive", async ({ service, sessionId, setDrive }) => {
+      setDrive(false);
+      await expect(service.interrupt({ sessionId })).resolves.toMatchObject({ cancelledQueuedCount: 0 });
+    }],
+    ["a running turn ends now", async (chat) => {
+      await startsATurn(chat, chat.sessionId);
+      chat.setDrive(false);
+      await chat.service.interrupt({ sessionId: chat.sessionId, mode: "stop_only" });
+      expect(chat.written("done")).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    }],
+    ["a CLI that runs here gets its key now, and its waiting message is not typed", async (chat) => {
+      chat.setDrive(false);
+      const message = chat.waits("typed", "cli-1");
+      await chat.service.interrupt({ sessionId: "cli-1" });
+      expect(chat.pressed).toHaveBeenCalledWith("cli-1");
+      expect(await answered(chat, message)).toEqual(["stopped"]);
+    }],
+    ["a chat that is not loaded: its waiting messages, and an honest error when there are none", async (chat) => {
+      chat.setDrive(false);
+      const message = chat.waits("cold", "not-loaded");
+      await expect(chat.service.interrupt({ sessionId: "not-loaded" })).resolves.toMatchObject({ cancelledQueuedCount: 1 });
+      await expect(chat.service.interrupt({ sessionId: "not-loaded" })).rejects.toThrow(StorageNotAnsweringError);
+      expect(await answered(chat, message)).toEqual(["stopped"]);
+    }],
+    ["a clearing Stop takes all, an agent's message too, and not one sent after it", async (chat) => {
+      chat.setDrive(false);
+      const messages = [chat.waits("one"), chat.waits("two")];
+      const agents = expect(chat.service.waitForStorage(chat.sessionId)).rejects.toThrow(/stopped before/);
+      const stop = chat.service.interrupt({ sessionId: chat.sessionId });
+      const after = chat.waits("after");
+      await stop;
+      await agents;
+      expect(await answered(chat, ...messages, after)).toEqual(["stopped", "stopped", "sent"]);
+    }],
+    ["a Stop that keeps the queue takes none while a turn runs", async (chat) => {
+      const failSetup = await startsATurn(chat, chat.sessionId);
+      chat.setDrive(false);
+      const message = chat.waits("next");
+      await chat.service.interrupt({ sessionId: chat.sessionId, mode: "stop_only" });
+      mockState.openCodeSessionCreateBarrier = null;
+      failSetup(new Error("Stopped."));
+      expect(await answered(chat, message)).toEqual(["sent"]);
+    }],
+    ["a Stop that keeps the queue takes only the first one of an idle chat", async (chat) => {
+      chat.setDrive(false);
+      const messages = [chat.waits("shown"), chat.waits("kept")];
+      await chat.service.interrupt({ sessionId: chat.sessionId, mode: "stop_only" });
+      expect(await answered(chat, ...messages)).toEqual(["stopped", "sent"]);
+    }],
+    ["a Stop for a turn that is over takes none", async (chat) => {
+      chat.setDrive(false);
+      const message = chat.waits("kept");
+      await expect(chat.service.interrupt({ sessionId: chat.sessionId, expectedTurnId: "over" })).rejects.toThrow();
+      expect(await answered(chat, message)).toEqual(["sent"]);
+    }],
+    ["a message whose delivery waits for the drive is not sent after a clearing Stop", async (chat) => {
+      const { id, delivered } = await claudeWithQueue(chat);
+      chat.setDrive(false);
+      await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+      await vi.waitFor(() => expect(chat.logger.info).toHaveBeenCalledWith("agent_chat.turn_end_waits_for_drive", expect.objectContaining({ sessionId: id })));
+      await expect(chat.service.interrupt({ sessionId: id })).resolves.toMatchObject({ cancelledQueuedCount: 1 });
+      chat.setDrive(true);
+      await chat.service.waitForStorage(id);
+      expect(delivered()).toBe(0);
+    }],
+    ["and is sent after one that keeps the queue", async (chat) => {
+      const { id, delivered } = await claudeWithQueue(chat);
+      chat.setDrive(false);
+      await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+      await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+      chat.setDrive(true);
+      await vi.waitFor(() => expect(delivered()).toBe(1));
+    }],
+    ["a child's report does not wake the parent that was stopped after the child ended", async (chat) => {
+      const { service, sessionId, setDrive, events } = chat;
+      const child = await service.createSession({
+        laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5",
+        orchestrationParentSessionId: sessionId, spawnKind: "subagent",
+      });
+      const failSetup = await startsATurn(chat, child.id);
+      setDrive(false);
+      failSetup(new Error("Setup failed."));
+      await vi.waitFor(() => expect(chat.written("done")).toHaveLength(1));
+      await service.interrupt({ sessionId });
+      mockState.openCodeSessionCreateBarrier = null;
+      setDrive(true);
+      const ofParent = () => events.filter((entry) => entry.sessionId === sessionId).map((entry) => entry.event);
+      await vi.waitFor(() => expect(ofParent().some((event) => event.type === "subagent_result")).toBe(true));
+      expect(ofParent().filter((event) => event.type === "user_message" || event.type === "status")).toEqual([]);
+    }],
+  ];
+
+  it.each(stopRows)("Stop: %s", async (_name, act) => {
+    const pressed = vi.fn(async () => ({ live: true, interrupted: true, key: "Esc" }));
+    const chat = await openCodeChat({
+      ptyService: { hasLivePty: (id: string) => id === "cli-1", interruptAgentCli: pressed },
+    });
+    await act({
+      ...chat,
+      pressed,
+      waits: (text, to = chat.sessionId) => {
+        const message: { text: string; end: string | null } = { text, end: null };
+        void chat.service.sendMessage({ sessionId: to, text }).then(
+          () => { message.end = "sent"; },
+          (error: Error) => { message.end = /stopped before/.test(error.message) ? "stopped" : error.message; },
+        );
+        return message;
+      },
+    });
+  });
 
   it("holds messages in order, sends each once, and sends none after a Stop or the limit", async () => {
     const { service, sessionId, setDrive, written } = await openCodeChat();

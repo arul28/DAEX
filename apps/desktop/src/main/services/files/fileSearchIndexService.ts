@@ -700,6 +700,7 @@ export function createFileSearchIndexService() {
     listed: VisibleFilesList,
   ): Promise<void> => {
     let visitedFiles = 0;
+    let checkedPaths = 0;
     const nestedRepositories: string[] = [];
     const verifiedRegularFiles = Array.isArray(listed) ? [] : listed.verifiedRegularFiles;
     const unverifiedPaths = Array.isArray(listed) ? listed : listed.unverifiedPaths;
@@ -722,6 +723,10 @@ export function createFileSearchIndexService() {
       // `--cached` / `--others` / `--modified` can include files deleted from
       // the working tree or symlinks; like the walk (`Dirent.isFile()`), index
       // only regular files on disk and never follow a link out of the workspace.
+      // Each look counts, also one that finds no file: git can list a whole
+      // deleted folder, and 100,000 of those held the event loop for 3.6 s.
+      checkedPaths += 1;
+      if (checkedPaths % YIELD_EVERY_FILES === 0) await cooperativeYield();
       let stat: fs.Stats;
       try {
         stat = nonAsarFs.lstatSync(toAbsolute(index.rootPath, relPath));
@@ -733,9 +738,6 @@ export function createFileSearchIndexService() {
       addAncestorDirectories(index, relPath, false);
       visitedFiles += 1;
       if (visitedFiles >= MAX_INDEXED_FILES) return;
-      if (visitedFiles % YIELD_EVERY_FILES === 0) {
-        await cooperativeYield();
-      }
     }
 
     for (const raw of verifiedRegularFiles) {

@@ -1533,6 +1533,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       } = message;
       // A new chat is written before its message: both wait for a drive that
       // does not answer, for less than the desktop's 60 s for this call.
+      const until = Date.now() + 45_000;
       await whenStorageAnswers(runtime.projectRoot, { timeoutMs: 45_000 });
       const session = await agentChatService.createSession(create as never);
       const sessionId = session.id;
@@ -1549,7 +1550,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ...withoutHostOnlyChatMetadata(record),
           sessionId,
           text: readSendText(record),
-        } as never);
+        } as never, { holdUntil: until });
       } catch (sendError) {
         await agentChatService.deleteSession({ sessionId }).catch((cleanupError: unknown) => {
           runtime.logger.warn("agent_chat.create_and_send_cleanup_failed", {
@@ -3094,7 +3095,7 @@ function projectNameSetting(
   const metadata = createAccountProjectMetadata({
     adeDir: resolveMachineAdeLayout().adeDir,
     userId: accountUserId,
-    baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [root] }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
     token: async () => await runtime.accountAuthService?.getAccessToken() ?? null,
     warn: (event) => runtime.logger.warn(event),
   });
@@ -3151,7 +3152,7 @@ function buildSettingsDomainService(runtime: AdeRuntime) {
       }
       const result = await new AccountMachineDirectoryService(runtime.accountAuthService, {
         appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       }).listMachines();
       if (result.state !== "ok") throw new AdeExpectedError(result.message ?? "Your computers can't be listed right now. Try again soon.", "environment");
       return result.machines;
@@ -5192,7 +5193,7 @@ function cloudSignInVaults(runtime: AccountDomainRuntime): CloudSignInVaults | n
 function cloudAccessDeps(runtime: AccountDomainRuntime): CloudAccessDeps {
   return cloudAccessDepsFor({
     account: () => runtime.accountAuthService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     deviceName: () => os.hostname(),
     logger: runtime.logger,
   });
@@ -5244,7 +5245,7 @@ function cloudLaneLaunchHostFor(runtime: AccountDomainRuntime, machines: ReturnT
         : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
-        baseUrl: getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }) || null,
+        baseUrl: getSharedAccountDirectoryBaseUrl() || null,
         accessToken: async (options) => (runtime.accountAuthService?.getStatus().signedIn === true
           ? await runtime.accountAuthService.getAccessToken(options).catch(() => null)
           : null),
@@ -5983,7 +5984,7 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
   const credentials = cloudAccessDeps(runtime);
   const directoryBaseUrl = () => {
     try {
-      return getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }) || null;
+      return getSharedAccountDirectoryBaseUrl() || null;
     } catch {
       return null;
     }
@@ -6017,7 +6018,7 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
         binary: chromium,
         // The link must be on this brain's own Clerk hosts and account directory.
         trust: () => ({
-          clerkIssuer: getSharedAccountAttestationConfig({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }).issuer,
+          clerkIssuer: getSharedAccountAttestationConfig().issuer,
           directoryBaseUrl: directoryBaseUrl(),
         }),
         logger: runtime.logger,
@@ -6278,7 +6279,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
   const credentials = cloudAccessDeps(runtime);
   // ADE's account server for this account, or null when signed out.
   const accountApi = () => {
-    const baseUrl = signedIn() ? getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }) : null;
+    const baseUrl = signedIn() ? getSharedAccountDirectoryBaseUrl() : null;
     return baseUrl
       ? createCloudApiClient({
           baseUrl,
@@ -6306,7 +6307,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
       if (!runtime.accountAuthService) throw new Error(`This ${BRAND.NAME} isn't signed in to your account.`);
       return await new AccountMachineDirectoryService(runtime.accountAuthService, {
         appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       }).deleteMachine(machineKey);
     },
     logger: runtime.logger,
@@ -6554,9 +6555,7 @@ function composioAccountParts(runtime: AccountDomainRuntime) {
   const layout = resolveMachineAdeLayout();
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const client = createComposioAccountClient({
-    getBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-      projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []),
-    }),
+    getBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAccessToken: async () => (signedIn() ? await runtime.accountAuthService!.getAccessToken().catch(() => null) : null),
     getMachineKey: () => {
       try {
@@ -7026,7 +7025,7 @@ function buildIosSimulatorDomainService(
         try {
           const result = await new AccountMachineDirectoryService(runtime.accountAuthService, {
             appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
           }).listMachines();
           if (result.state !== "ok") return [];
           const selfId = getOrCreateLocalAccountMachineIdentity().machineKey;
