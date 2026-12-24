@@ -138,6 +138,8 @@ writes its row; a file's value is never moved up.
 - **Save**: a changed value goes to the account; a cleared value removes the
   row. If the account store refuses, the whole save fails and rows already
   written get their earlier values back.
+  A value cleared while signed out is removed from the account that was in use
+  before, at its next sign-in, unless another computer changed it since.
 - **Held on this computer**: a credential-shaped key (for example `API_TOKEN`
   in a suite's `env`), an absolute path in a path key (`cwd`, `source`, `dest`,
   `composePath`, the setup script paths), or a value over 16,000 characters
