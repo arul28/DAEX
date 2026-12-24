@@ -649,7 +649,7 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
     defer { UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1") }
     try await withService { service, database in
       func shown() async throws -> TerminalSessionSummary? { try await service.fetchSession(id: "session-1") }
-      func accountSays(_ fields: String, live: Bool = false) throws {
+      @MainActor func accountSays(_ fields: String, live: Bool = false) throws {
         let json = #"{"machineKey":"M1","chatId":"session-1"\#(fields)}"#
         let row = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(json.utf8))
         service.showAccountChanges(in: [row], openMachineKey: "m1", live: live, resting: !live)
