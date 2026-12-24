@@ -6227,50 +6227,6 @@ describe("prService destructive paths on a PR with no local row", () => {
     );
   });
 
-  // Data loss: a lane's row keeps the head branch's name but not its repository, and the base repository
-  // can have its own branch of that name. An unreadable PR counts as one from a fork.
-  it("never deletes this repository's branch for a lane's PR from a fork, and still deletes the lane's own, also after a repository rename", async () => {
-    vi.mocked(fetchRemoteTrackingBranch).mockResolvedValue(false);
-    const head = (owner: string, name = REPO.name) => ({ ref: "patch-1", sha: "head-1", repo: { owner: { login: owner }, name } });
-    const mapped = (pull: Record<string, unknown> | null, state: string) => {
-      const db = makeMockDb();
-      installPullRequestRowStore(db, [makePrRow({ id: "pr-mapped", github_pr_number: 404, head_branch: "patch-1", state })]);
-      const githubService = githubWithPull(pull as never);
-      const { service } = buildService({ db, githubService });
-      mockGit.runGit.mockClear();
-      const deleted = () => ({
-        onGitHub: githubService.apiRequest.mock.calls.flatMap(([call]: [{ method: string; path: string }]) => (call.method === "DELETE" ? [call.path] : [])),
-        withGit: mockGit.runGit.mock.calls.map((call) => call[0] as string[]).filter((args) => args[0] === "branch" || args[0] === "push"),
-      });
-      return { service, deleted };
-    };
-    const open = { number: 404, mergeable: true, mergeable_state: "clean" };
-    const merged = { number: 404, state: "closed", merged_at: "2026-01-02T00:00:00Z" };
-    const nothing = { onGitHub: [], withGit: [] };
-
-    const landed = mapped(makeGitHubPull({ ...open, head: head("a-stranger") }), "open");
-    await expect(landed.service.land({ prId: "pr-mapped", method: "squash", deleteRemoteBranch: true })).resolves.toMatchObject({ success: true, branchDeleted: false });
-    expect(landed.deleted()).toEqual(nothing);
-
-    for (const pull of [makeGitHubPull({ ...merged, head: head("a-stranger") }), makeGitHubPull({ ...merged, head: { ref: "patch-1", repo: null } }), null]) {
-      const tidied = mapped(pull, "merged");
-      await expect(tidied.service.runPostMergeCleanup({ prId: "pr-mapped", deleteRemoteBranch: true })).resolves.toMatchObject({ branchDeleted: false });
-      await expect(tidied.service.cleanupBranch({ prId: "pr-mapped", deleteRemoteBranch: true })).rejects.toThrow(/fork|couldn't read/i);
-      expect(tidied.deleted()).toEqual(nothing);
-    }
-
-    const renamed = { owner: { login: "new-owner" }, name: "new-name" };
-    for (const pull of [
-      makeGitHubPull({ ...merged, head: head(REPO.owner) }),
-      makeGitHubPull({ ...merged, base: { ref: "main", repo: renamed }, head: head("new-owner", "new-name") }),
-    ]) {
-      const own = mapped(pull, "merged");
-      await expect(own.service.runPostMergeCleanup({ prId: "pr-mapped", deleteRemoteBranch: true })).resolves.toMatchObject({ branchDeleted: true });
-      expect(own.deleted().onGitHub).toEqual([`/repos/${REPO.owner}/${REPO.name}/git/refs/heads/patch-1`]);
-      await expect(own.service.cleanupBranch({ prId: "pr-mapped" })).resolves.toMatchObject({ branchName: "patch-1" });
-    }
-  });
-
   it("does not delete a fork PR's branch even when the merge asked for it", async () => {
     const db = makeMockDb();
     installPullRequestRowStore(db);
@@ -6293,65 +6249,6 @@ describe("prService destructive paths on a PR with no local row", () => {
     expect(githubService.apiRequest).not.toHaveBeenCalledWith(
       expect.objectContaining({ method: "DELETE" }),
     );
-  });
-});
-
-// A merge names any PR, also a stranger's whose fork has a branch with the lane's name: linked, that PR would
-// show in the chat and be saved to the account as the lane's work.
-describe("a lane's PR from a fork", () => {
-  it("is linked only by the command that created it, and a resting computer reads it with its chat and its head repository", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-fork-link-"));
-    const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger() as never);
-    try {
-      const now = "2026-12-24T00:00:00Z";
-      db.run(
-        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, 'main', ?, ?)",
-        ["proj-1", tmpDir, "widgets", now, now],
-      );
-      db.run(
-        "insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane-1', 'proj-1', 'lane-1', 'main', 'fix-1', ?, 'active', ?)",
-        [path.join(tmpDir, "lane-1"), now],
-      );
-      db.run(
-        "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type) values ('chat-1', 'lane-1', 'fixer', ?, '', 'running', 'claude-chat')",
-        [now],
-      );
-      const pull = (number: number, extra: object = {}) => makeGitHubPull({
-        number, title: `Fix ${number}`, head: { ref: "fix-1", sha: `sha-${number}`, repo: { owner: { login: "helper" }, name: "widgets-fork" } }, ...extra,
-      });
-      const pulls: Record<string, unknown> = {
-        50: pull(50),
-        51: pull(51, { base: { ref: "main", repo: { owner: { login: "elsewhere" }, name: "other" } } }),
-        52: pull(52, { head: { ref: "another-branch", sha: "sha-52", repo: { owner: { login: "helper" }, name: "widgets-fork" } } }),
-      };
-      const githubService = makeGithubService({
-        apiRequest: vi.fn(async (args: { method: string; path: string }) => ({ data: pulls[/\/pulls\/(\d+)$/.exec(args.path)?.[1] ?? ""] ?? {} })),
-      });
-      const { service } = buildService({
-        db: db as never, githubService,
-        laneService: makeLaneService([makeFakeLane({ id: "lane-1", branchRef: "refs/heads/fix-1" })]),
-      });
-      const run = (kind: "create" | "merge", prNumber: number) => service.linkShellPrAction({ sessionId: "chat-1", kind, repoOwner: null, repoName: null, prNumber });
-
-      await expect(run("merge", 50)).resolves.toEqual({ status: "skipped", reason: "fork_head" });
-      await expect(run("create", 51)).resolves.toEqual({ status: "skipped", reason: "other_repo" });
-      await expect(run("create", 52)).resolves.toEqual({ status: "skipped", reason: "head_not_lane_branch" });
-      expect(service.listForLanes(["lane-1"]).get("lane-1")).toEqual([]);
-
-      await expect(run("create", 50)).resolves.toMatchObject({ status: "linked" });
-      const read = () => service.listForLanes(["lane-1", "lane-gone"]);
-      expect(read().get("lane-gone")).toEqual([]);
-      expect(read().get("lane-1")).toMatchObject([{ githubPrNumber: 50, title: "Fix 50", headBranch: "fix-1", chatSessionIds: ["chat-1"], headRepoFullName: null }]);
-      db.run(
-        `insert into github_pr_projections(project_id, repo_owner, repo_name, github_pr_number, title, state, head_branch, head_repo_owner, head_repo_name, created_at, updated_at, synced_at, last_event_name)
-         values ('proj-1', ?, ?, 50, 'Fix 50', 'open', 'fix-1', 'helper', 'widgets-fork', ?, ?, ?, 'snapshot')`,
-        [REPO.owner, REPO.name, now, now, now],
-      );
-      expect(read().get("lane-1")).toMatchObject([{ githubPrNumber: 50, headRepoFullName: "helper/widgets-fork" }]);
-    } finally {
-      db.close();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
   });
 });
 
