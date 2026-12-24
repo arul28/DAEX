@@ -169,6 +169,7 @@ const PROBES = {
     "// eslint-disable-next-line @typescript-eslint/no-unused-vars -- reason\nconst dead = 1;\nexport function useThing(id: string) {\n  // eslint-disable-next-line react-hooks/exhaustive-deps\n  useEffect(() => { console.log(id); }, []);\n  // eslint-disable-next-line ade-ui/no-fixed-overlay, ade-ui/no-raw-z-index\n  return cn(\"fixed z-50\");\n}",
   [`${UI}/blanket.tsx`]: `/* eslint-disable */\nconst dead = 1;\n${FIXED}`,
   [`${CHAT}/comments.ts`]: `// eslint-disable-next-line chat-scope/no-tab-store-read -- reason\n${TAB_READ}\n// eslint-disable-next-line no-restricted-imports\n${TAB_ROOT}`,
+  "src/shared/text.ts": 'export const example = "oxlint-disable";',
   "src/renderer/generated/skipped.tsx": FIXED,
 };
 
@@ -221,6 +222,15 @@ describe("oxlint on lint.config.mjs", () => {
     assert.deepEqual(edited.found.filter((line) => !first.found.includes(line)), [
       `${sort}:2 ade-ui/no-locale-compare-with-options 1`,
     ]);
+    write(sort, PROBES[sort]);
+
+    // A file that changes during the run is linted again by the next one.
+    const during = lintDesktop({ root: dir, cacheFile: path.join(dir, "cache2", "lint.json") });
+    write(sort, "export const s = 1;");
+    await during;
+    const next = await lintDesktop({ root: dir, cacheFile: path.join(dir, "cache2", "lint.json") });
+    assert.equal(next.lintedCount, 1);
+    assert.deepEqual(next.results.find((r) => r.filePath.endsWith("sort.ts")).messages, []);
     write(sort, PROBES[sort]);
 
     const cache = JSON.parse(fs.readFileSync(cacheFile, "utf8"));

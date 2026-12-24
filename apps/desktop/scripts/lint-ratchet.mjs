@@ -306,7 +306,7 @@ async function runOxlint(config, root, paths) {
 function findOxlintComment(bytes) {
   if (!bytes.includes("oxlint-")) return null;
   const text = bytes.toString("utf8");
-  const index = text.search(/oxlint-(?:disable|enable)/);
+  const index = text.search(/(?:\/\/|\/\*)[\s/*]*oxlint-(?:disable|enable)/);
   if (index < 0) return null;
   return {
     ruleId: null,
@@ -334,6 +334,13 @@ export async function lintDesktop({ root = desktopDir, cacheFile = null, onCache
   const cached = cacheFile ? loadLintCache(cacheFile, fingerprint) : {};
   const relative = (filePath) => path.relative(root, filePath).split(path.sep).join("/");
   const entries = {};
+  // To spot a file that changes while this runs: its messages and its hash may
+  // then come from different contents, so they must not go into the cache.
+  const version = (filePath) => {
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    return stat ? `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : null;
+  };
+  const versions = new Map(cacheFile ? files.map((filePath) => [relative(filePath), version(filePath)]) : []);
   const readSources = async () => {
     for (const filePath of files) {
       const bytes = await fs.promises.readFile(filePath);
@@ -391,8 +398,10 @@ export async function lintDesktop({ root = desktopDir, cacheFile = null, onCache
     entries[rel].messages.sort((a, b) => a.line - b.line || a.column - b.column);
   }
   if (cacheFile && (stale.length > 0 || Object.keys(cached).length !== files.length)) {
+    const changed = new Set(stale.filter((rel) => version(path.join(root, rel)) !== versions.get(rel)));
+    const settled = Object.fromEntries(Object.entries(entries).filter(([rel]) => !changed.has(rel)));
     try {
-      saveLintCache(cacheFile, entries, fingerprint);
+      saveLintCache(cacheFile, settled, fingerprint);
     } catch (error) {
       if (!onCacheWriteError) throw error;
       onCacheWriteError(error);
