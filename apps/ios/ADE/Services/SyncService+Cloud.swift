@@ -1173,6 +1173,7 @@ extension SyncService {
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
     cloudSavedChatChanges = []
+    accountSettles = [:]
     cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
