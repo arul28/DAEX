@@ -1060,7 +1060,8 @@ callers must keep the path inside the project.
   (`MOBILE_SYNC_HEARTBEAT_MISS_LIMIT`).
 - **Cursors** are per host database (`remoteDbVersionBySite` keyed by
   `serverDbSiteId`), so switching hosted projects neither replays nor skips. A
-  batch never splits rows of one `db_version`.
+  batch never splits rows of one `db_version`, except a step over 1 MB: that
+  goes out in parts of whole rows, and only the last part moves the cursor.
 - **Acks.** Batches stay pending until `changeset_ack`; after six failures the
   sender rebuilds from the same `fromDbVersion` with smaller windows (host down
   to 16 rows / 16 KB; iOS down to one row / 4 KB). A phone more than 5,000
