@@ -1,12 +1,18 @@
 {
   "schemaVersion": 1,
-  "about": "DAEX Scouts avatar art (bot in code). Trimmed from the art hand-off manifest; botSprites.ts reads it. The same files ship in the iPhone app (Assets.xcassets/Bots).",
+  "about": "DAEX Scouts avatar art (bot in code). Trimmed from the art hand-off manifest; botSprites.ts reads it. Scout sheets ship in the iPhone app (Assets.xcassets/Bots); the 320 px otter sheets and 384 px otter still are desktop/web-only for Upstream.",
   "stills": {
     "still192": {
       "folder": "stills-192",
       "size": 192,
       "decodedRgbaBytes": 147456,
       "note": "Frame 0 of every sheet, aligned: the rest picture above 24 px."
+    },
+    "still384": {
+      "folder": "stills-384",
+      "size": 384,
+      "decodedRgbaBytes": 589824,
+      "note": "The still192 picture for a face drawn large. Only the otter has it."
     },
     "still48": {
       "folder": "stills-48",
@@ -37,6 +43,17 @@
       "atlasWidth": 960,
       "atlasHeight": 960,
       "decodedRgbaBytes": 3686400
+    },
+    "320": {
+      "folder": "sheets-320",
+      "frameSize": 320,
+      "frameCount": 36,
+      "cols": 6,
+      "rows": 6,
+      "fps": 18,
+      "atlasWidth": 1920,
+      "atlasHeight": 1920,
+      "decodedRgbaBytes": 14745600
     }
   },
   "states": {

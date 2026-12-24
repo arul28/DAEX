@@ -13,7 +13,7 @@ import { findMoveInProgress, findMoveInto, listMoveRecords, resolveMovedProjectR
 import { previousProjectRoots } from "./projectMove/movePreviousRoots";
 import { rewriteAdeJsonFiles, rewriteSimulatorMarkers } from "./projectMove/projectMoveEngine";
 import { readProjectFolderStates } from "./projectFolderPresence";
-import { deriveProjectId, ProjectRegistry } from "./projectRegistry";
+import { deriveProjectId, ProjectRegistry, type ProjectRecord, type ProjectRegistrationIntent } from "./projectRegistry";
 
 /**
  * A project folder renamed or moved by hand (Finder, Explorer, `mv`).
@@ -146,6 +146,20 @@ export async function followRenamedProject(folder: string): Promise<ProjectMoveR
   writeMoveRecord(record);
   registry.relocate(spellingsOf(from), to);
   return record;
+}
+
+/**
+ * Adds a folder that a person or an agent names to the project list. One that
+ * they renamed by hand is no new project: it keeps its registration, and with
+ * it the settings that DAEX has for it.
+ */
+export async function addProjectFolder(
+  registry: ProjectRegistry,
+  folder: string,
+  registration: ProjectRegistrationIntent,
+): Promise<ProjectRecord> {
+  if (!registry.findByRootPath(folder)) await followRenamedProject(folder).catch(() => null);
+  return registry.add(folder, registration);
 }
 
 /**

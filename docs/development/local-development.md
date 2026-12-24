@@ -295,6 +295,15 @@ npm run dev:desktop -- --socket /tmp/my-ade-dev.sock
 ADE_DEV_RUNTIME_SOCKET_PATH=/tmp/my-ade-dev.sock npm run dev:runtime
 ```
 
+A dev app signs in to the production service, like the installed app. For the
+development service, set `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID` and
+`CLERK_JWKS_URL` (`<issuer>/.well-known/jwks.json`) in the environment of the
+command that starts it; the values are `DEVELOPMENT_ADE_CLERK_*` in
+`apps/desktop/src/shared/accountDirectory.ts`, and the account server follows
+from the issuer. Do this only in a [dev test
+machine](#test-what-other-machines-call-into-a-dev-test-machine): the dev app
+shares `~/.ade`, so it would replace the installed app's sign-in.
+
 The launchers set the built-in browser's bridge endpoint
 (`ADE_DESKTOP_BRIDGE_SOCKET_PATH`) themselves, next to the runtime socket:
 `/tmp/my-ade-dev-bridge.sock`, or `<pipe>-bridge` on Windows

@@ -68,9 +68,11 @@ const SAFE_ASCII_SESSION_ID_RE = /^[A-Za-z0-9_.:-]+$/;
 export function parseTranscriptLineEnvelope(
   trimmed: string,
   sessionIdFilter?: string,
+  onMalformedLine?: () => void,
 ): AgentChatEventEnvelope | null {
   if (
-    sessionIdFilter !== undefined
+    !onMalformedLine
+    && sessionIdFilter !== undefined
     && sessionIdFilter.length > 0
     && SAFE_ASCII_SESSION_ID_RE.test(sessionIdFilter)
     && !trimmed.includes(sessionIdFilter)
@@ -100,7 +102,8 @@ export function parseTranscriptLineEnvelope(
           : undefined,
     };
   } catch {
-    // Ignore malformed transcript lines.
+    // Ignore malformed transcript lines; notify caller when completeness matters.
+    onMalformedLine?.();
     return null;
   }
 }
@@ -110,6 +113,8 @@ export type ParseAgentChatTranscriptOptions = {
   startOffset?: number;
   outStartOffsets?: number[];
   byteLength?: (rawLine: string) => number;
+  /** Called for each non-empty line that fails `JSON.parse` (e.g. crash-truncated tail). */
+  onMalformedLine?: () => void;
 };
 
 export type ParseAgentChatTranscriptAsyncOptions = ParseAgentChatTranscriptOptions & {
@@ -160,13 +165,14 @@ function parseNextTranscriptLine(
   startOffset: number,
   outStartOffsets: number[] | undefined,
   byteLength: ((rawLine: string) => number) | undefined,
+  onMalformedLine?: () => void,
 ): number {
   const lineStart = cursor.lineStart;
   const nl = raw.indexOf("\n", lineStart);
   const lineEndWithNl = nl >= 0 ? nl + 1 : len;
   const trimmed = sliceTrimmedLine(raw, lineStart, nl >= 0 ? nl : len);
   if (trimmed.length > 0) {
-    const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter);
+    const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter, onMalformedLine);
     if (envelope) {
       events.push(envelope);
       if (outStartOffsets && byteLength) outStartOffsets.push(startOffset + cursor.rawByteOffset);
@@ -188,10 +194,11 @@ export function parseAgentChatTranscript(
   const outStartOffsets = options?.outStartOffsets;
   const byteLength = options?.byteLength;
   const startOffset = options?.startOffset ?? 0;
+  const onMalformedLine = options?.onMalformedLine;
   const cursor: TranscriptParseCursor = { lineStart: 0, rawByteOffset: 0 };
   const len = raw.length;
   while (cursor.lineStart < len) {
-    parseNextTranscriptLine(raw, len, cursor, events, sessionIdFilter, startOffset, outStartOffsets, byteLength);
+    parseNextTranscriptLine(raw, len, cursor, events, sessionIdFilter, startOffset, outStartOffsets, byteLength, onMalformedLine);
   }
   return events;
 }

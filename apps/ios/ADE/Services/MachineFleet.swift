@@ -19,9 +19,10 @@ private let machineFleetLog = Logger(subsystem: "com.ade.ios", category: "fleet"
 ///   no pick (`setProjectMachines`). Those come first; a machine the user
 ///   disconnected in Settings stays off.
 /// - At most 8 machines live at once, the focused ("primary") one included.
-///   A wanted machine past the limit is parked: its rows show, dimmed.
+///   A wanted machine past the limit is parked: its rows do not show.
 /// - All roster connections close when the app goes to the background, and
-///   open again on foreground.
+///   open again on foreground. The screens keep a machine that was live as
+///   live until that dial ends (`MachineConnection.presentedLink`).
 /// - A roster connection never runs to the focused machine (the host keeps one
 ///   socket per phone per machine).
 @MainActor
@@ -37,15 +38,15 @@ final class MachineFleet: ObservableObject {
   private static let connectedSetMigratedKey = "ade.fleet.connectedSetMigrated.v2"
   private static let needsUpdateRetryInterval: TimeInterval = 30 * 60
 
+  /// What the screens show for a machine.
   enum MachineState: Equatable {
+    /// Connected, or dialing again after a return to the app (`SyncPresentedLink`).
     case live
     case connecting
     case offline(message: String?)
     /// Not in the user's connected set: listed as available, shows its last
     /// roster, connects on demand.
     case paused
-    /// The app is in the background (all roster connections closed).
-    case inactive
     case needsUpdate
     case needsAttention(message: String)
   }
@@ -66,6 +67,12 @@ final class MachineFleet: ObservableObject {
     let machineKey: String
     var name: String
     var state: MachineState
+    /// The link is up now. `state` also reads live while it is dialed again
+    /// after a return to the app; whatever sends or streams goes by this.
+    var hasLink: Bool = false
+    /// `hasLink`, and its roster came over this link: `projects` are its rows
+    /// of now, not the last link's.
+    var rosterAnswered: Bool = false
     var projects: [RemoteRosterProject]
     var rosterRevision: Int
     var lastUpdateAt: Date?
@@ -93,6 +100,10 @@ final class MachineFleet: ObservableObject {
     /// Its chats, sessions and lanes show in the project's lists
     /// (`fleetMachineListsWork`).
     var listsWork: Bool = false
+    /// How Work and Lanes draw its rows (`machineRowState`).
+    var rowState: MachineRowState = .connected
+    /// "Updating Studio…" while `rowState` is `.updating`.
+    var updatingLine: String?
     /// Monotonic counter for live-meta-only streaming updates (preview /
     /// `lastActivityAt` that did not change structure or order). Excluded from
     /// structural `Equatable` so live streaming never triggers fleet-wide
@@ -115,6 +126,8 @@ final class MachineFleet: ObservableObject {
       guard lhs.machineKey == rhs.machineKey,
             lhs.name == rhs.name,
             lhs.state == rhs.state,
+            lhs.hasLink == rhs.hasLink,
+            lhs.rosterAnswered == rhs.rosterAnswered,
             lhs.connectionIncarnation == rhs.connectionIncarnation,
             lhs.rosterRevision == rhs.rosterRevision,
             lhs.usesSavedProjects == rhs.usesSavedProjects,
@@ -129,6 +142,8 @@ final class MachineFleet: ObservableObject {
             lhs.hostLiveUpdating == rhs.hostLiveUpdating,
             lhs.isCloud == rhs.isCloud,
             lhs.listsWork == rhs.listsWork,
+            lhs.rowState == rhs.rowState,
+            lhs.updatingLine == rhs.updatingLine,
             lhs.projects.count == rhs.projects.count
       else { return false }
       // Saved cloud fallback rosters (and synthetic zero-revision fixtures) do
@@ -237,6 +252,9 @@ final class MachineFleet: ObservableObject {
   /// The machines whose work the project's lists show: live ones, ones inside
   /// the reconnect window, and ADE Cloud computers the user did not disconnect.
   var listedMachines: [Machine] { (machines + restingCloudMachines).filter(\.listsWork) }
+  /// The machines whose rows Work and Lanes show. Longer than `listsWork`: a
+  /// computer that dropped stays, dimmed, while the phone dials it.
+  var shownMachines: [Machine] { (machines + restingCloudMachines).filter { $0.rowState != .off } }
 
   /// ADE Cloud computers this phone holds no link to (it never paired them):
   /// their rows come from the saved copies on the account server, and
@@ -276,11 +294,12 @@ final class MachineFleet: ObservableObject {
 
   /// Every paired machine except the focused one, in display order.
   @Published private(set) var machines: [Machine] = []
-  /// Paired machines in total, the focused one included.
-  @Published private(set) var pairedMachineCount = 0
+  /// The phone's pairings were read, so a computer that is not listed is gone.
+  /// The machines load just after the first frame.
+  @Published private(set) var hasReadPairings = false
 
-  /// The machines with a live link, by key, sorted: a stable key for work
-  /// that reruns when a machine's link comes or goes.
+  /// The machines the screens show live, by key, sorted: a stable key for work
+  /// that reruns when a machine comes or goes.
   var liveMachineKeys: [String] {
     machines.filter { $0.state == .live }.map(\.machineKey).sorted()
   }
@@ -288,6 +307,8 @@ final class MachineFleet: ObservableObject {
   private weak var syncService: SyncService?
   private var connections: [String: MachineConnection] = [:]
   private var appActive = false
+  /// The app is away: live links may last a few seconds, but nothing dials.
+  var isInBackground: Bool { backgroundedAt != nil }
   private var reconcileScheduled = false
   private var publishScheduled = false
   private var needsUpdateSince: [String: Date] = [:]
@@ -307,6 +328,9 @@ final class MachineFleet: ObservableObject {
   /// the user's open project or pinned machines permanently.
   private var demandedKeys: [String] = []
   private static let demandedKeyLimit = 2
+  /// The computer of the running voice call: live before all others, whatever
+  /// the person opens during the call. Not saved.
+  private var callKey: String?
   /// Machine keys whose connection phase changed since the last `publish()`,
   /// delivered to `SyncService` after `machines` updates so observers reading
   /// `liveMachineKeys` never capture the previous turn's state.
@@ -318,14 +342,25 @@ final class MachineFleet: ObservableObject {
   private var projectCancellables: Set<AnyCancellable> = []
   private var lastOrder: [String] = []
   private var lastPublishedPhase: [String: MachineConnection.Phase] = [:]
-  /// When each machine stopped being live (or the app came back to the
-  /// front): the start of its reconnect window.
-  private var notLiveSince: [String: Date] = [:]
+  /// When the link of each machine that is not live dropped, or the app came
+  /// back to the front: the start of its reconnect window.
+  private var droppedAt: [String: Date] = [:]
+  /// When a computer that was the focused one last sent anything over that link.
+  private var lastFocusedUpdate: [String: Date] = [:]
+  /// Machines that answered since the app started.
+  private var liveThisRun: Set<String> = []
   /// The computers whose work was listed when the app went to the background
   /// (and whether the focused one's was). Only these get a new reconnect
   /// window back in front: a computer that was already offline before that
   /// stays out of the lists and the counts.
   private var listedWhenBackgrounded: Set<String> = []
+  /// Those of them whose rows no longer opened: back in front they stay so
+  /// until the computer answers.
+  private var blockedWhenBackgrounded: Set<String> = []
+  /// When the app left the front. Links close only after
+  /// `syncSuspendedSessionBackgroundGapSeconds`, as the focused one is replaced.
+  private var backgroundedAt: ContinuousClock.Instant?
+  private var backgroundCloseTask: Task<Void, Never>?
   private var focusedListedWhenBackgrounded = true
   private var reconnectWindowTask: Task<Void, Never>?
   private var reconnectWindowEnd: Date?
@@ -344,7 +379,11 @@ final class MachineFleet: ObservableObject {
   private var presenceRefreshTask: Task<Void, Never>?
   static let presenceRefreshInterval: Duration = .seconds(30)
 
+  /// The app's fleet, for a push that starts the app with no screen to attach it.
+  private(set) static weak var current: MachineFleet?
+
   init() {
+    defer { Self.current = self }
     pinnedKeys = UserDefaults.standard.stringArray(forKey: Self.pinnedKeysDefaultsKey) ?? []
     userDisconnectedKeys = Set(UserDefaults.standard.stringArray(forKey: Self.userDisconnectedKeysDefaultsKey) ?? [])
     hiddenMachines = HiddenMachineStore.shared
@@ -392,6 +431,7 @@ final class MachineFleet: ObservableObject {
     // A copy's computer maps to a paired machine, and comes online, through
     // the account's machine list, which can load after the project opens.
     AccountService.shared.$machines
+      .merge(with: AccountService.shared.machinesRead)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         MainActor.assumeIsolated {
@@ -462,9 +502,10 @@ final class MachineFleet: ObservableObject {
         MainActor.assumeIsolated { self?.hiddenMachines.setAccountScope(userId) }
       }
       .store(in: &hiddenCancellables)
-    Publishers.CombineLatest(account.$machines, account.$machinesState)
+    // `machinesRead`: a read that found nothing new still counts as one here.
+    Publishers.CombineLatest3(account.$machines, account.$machinesState, account.machinesRead.map { _ in () }.prepend(()))
       .receive(on: DispatchQueue.main)
-      .sink { [weak self] machines, state in
+      .sink { [weak self] machines, state, _ in
         // Only a loaded list says anything about presence. An empty list while
         // loading would read as "every hidden machine left the account" and
         // bring them all back on the next load.
@@ -524,22 +565,49 @@ final class MachineFleet: ObservableObject {
     guard appActive != active else { return }
     appActive = active
     if !active {
-      listedWhenBackgrounded = Set(machines.filter(\.listsWork).map(\.machineKey))
+      listedWhenBackgrounded = Set(shownMachines.map(\.machineKey))
+      blockedWhenBackgrounded = Set(shownMachines.filter { !$0.rowState.countsOnline }.map(\.machineKey))
       focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
-      for connection in connections.values {
-        connection.stop(reason: "App in background.")
+      // A glance at another app keeps the live links; only dials stop.
+      stopConnectionsForBackground(keepLive: true, keepReading: true)
+      backgroundedAt = ContinuousClock.now
+      backgroundCloseTask?.cancel()
+      backgroundCloseTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(syncSuspendedSessionBackgroundGapSeconds))
+        guard !Task.isCancelled, let self, !self.appActive else { return }
+        self.backgroundCloseTask = nil
+        self.stopConnectionsForBackground(keepLive: false, keepReading: true)
+        self.publish()
       }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
       resetCellularDialSlots()
       publish()
     } else {
+      backgroundCloseTask?.cancel()
+      backgroundCloseTask = nil
+      let gap = backgroundedAt.map { ContinuousClock.now - $0 }
+      backgroundedAt = nil
+      if let gap, gap < .seconds(syncSuspendedSessionBackgroundGapSeconds) {
+        // Probably still real: check, do not rebuild.
+        for connection in connections.values { connection.probeLink(trigger: "foreground_resume") }
+      } else {
+        // iOS suspends a socket without a close, so a link from before a long
+        // absence proves nothing.
+        stopConnectionsForBackground(keepLive: false, keepReading: false)
+      }
       // Back in front: every machine reconnects, and the rows of one that was
       // listed when the app left stay listed while it does. One that was
       // offline before that keeps its old time, so it is not counted again.
       let now = Date()
-      for key in notLiveSince.keys where listedWhenBackgrounded.contains(key) { notLiveSince[key] = now }
+      for key in droppedAt.keys where listedWhenBackgrounded.contains(key) {
+        // Past both windows: its rows stay blocked, and its agents uncounted.
+        let blocked = max(MachineRowState.holdingWindow, effectiveWorkListReconnectWindow)
+        let start = blockedWhenBackgrounded.contains(key) ? now.addingTimeInterval(-blocked) : now
+        droppedAt[key] = start
+      }
       listedWhenBackgrounded = []
+      blockedWhenBackgrounded = []
       syncService?.restartFocusedReconnectWindow(wasListed: focusedListedWhenBackgrounded)
       focusedListedWhenBackgrounded = true
       resumeGivenUpConnections()
@@ -548,6 +616,14 @@ final class MachineFleet: ObservableObject {
       // Which computers came back or moved while the app was away (debounced
       // against active in-flight loads and the last completed read timestamp).
       Task { await AccountService.shared.loadMachines(debounced: true) }
+    }
+  }
+
+  /// `keepReading`: the last read of a pushed chat ends its link itself.
+  private func stopConnectionsForBackground(keepLive: Bool, keepReading: Bool) {
+    for connection in connections.values
+    where !(keepLive && connection.isLive) && !(keepReading && connection.readsPushedChat) {
+      connection.stopForBackground()
     }
   }
 
@@ -662,10 +738,11 @@ final class MachineFleet: ObservableObject {
     needsUpdateRetryTask = nil
     needsUpdateRetryDue = nil
     machines = []
-    pairedMachineCount = 0
+    hasReadPairings = false
     projectMachineKeys = []
     requestedKey = nil
     demandedKeys = []
+    callKey = nil
     pendingPhaseChangedKeys = []
     // The last account's asleep ADE Cloud rows and the saved chats behind them.
     syncService?.clearCloudServerCache()
@@ -688,14 +765,21 @@ final class MachineFleet: ObservableObject {
     accountAwakeKeys.contains(machineKey)
   }
 
-  /// The machine has a live roster link now.
+  /// The screens show this machine live. What is asked of it while its link is
+  /// dialed again waits for that dial (`MachineConnection.waitForResumingLink`).
   func isLive(_ machineKey: String) -> Bool {
     machine(for: machineKey)?.state == .live
   }
 
+  /// The machine has a live roster link now: for a choice that needs a machine
+  /// that surely answers (a wake, a failover).
+  func hasLink(_ machineKey: String) -> Bool {
+    machine(for: machineKey)?.hasLink == true
+  }
+
   /// The machine answers now: a live roster link, or the phone's primary link.
   private func isServing(_ machineKey: String) -> Bool {
-    if isLive(machineKey) { return true }
+    if hasLink(machineKey) { return true }
     guard let syncService else { return false }
     return syncService.focusedMachineKey == machineKey && syncService.connectionState == .connected
   }
@@ -713,7 +797,7 @@ final class MachineFleet: ObservableObject {
     wake: Bool = false,
     wakeReason: CloudWakeReason? = nil
   ) async -> Bool {
-    if isLive(machineKey) { return true }
+    if hasLink(machineKey) { return true }
     if !wake, isRestingCloudKey(machineKey) { return false }
     // An asleep ADE Cloud computer is woken first and given the time it
     // needs to start. A Connect or Disconnect the user chose meanwhile wins:
@@ -721,7 +805,7 @@ final class MachineFleet: ObservableObject {
     let choiceBeforeWake = keepLiveChoices
     let waking = wake ? (await syncService?.beginCloudWakeIfAsleep(fleetKey: machineKey, reason: wakeReason ?? .userCommand) ?? false) : false
     defer { if waking { syncService?.endCloudWake(fleetKey: machineKey) } }
-    if isLive(machineKey) { return true }
+    if hasLink(machineKey) { return true }
     guard choiceBeforeWake == keepLiveChoices else { return false }
     // The wake was refused (the screen says why): nothing comes up to wait for.
     if !waking, syncService?.cloudWakeFailure(fleetKey: machineKey) != nil { return false }
@@ -734,7 +818,7 @@ final class MachineFleet: ObservableObject {
       guard choiceBeforeWake == keepLiveChoices else { return false }
       switch paired {
       case .started: break
-      case .failed(let message):
+      case .failed(let message), .unreachable(let message):
         syncService?.recordCloudWakeFailure(fleetKey: machineKey, message: message)
         return false
       case .skipped: return false
@@ -773,7 +857,7 @@ final class MachineFleet: ObservableObject {
         try? await Task.sleep(for: .milliseconds(250))
         continue
       }
-      if machine.state == .live { return true }
+      if machine.hasLink { return true }
       if case .needsAttention = machine.state { break }
       if machine.gaveUp {
         // A computer that is still starting runs through the short retries
@@ -883,12 +967,20 @@ final class MachineFleet: ObservableObject {
     reconcile()
   }
 
+  /// Keeps a voice call's computer connected until the call is settled. Nil: no call.
+  func holdForCall(_ machineKey: String?) {
+    guard callKey != machineKey else { return }
+    callKey = machineKey
+    reconcile()
+  }
+
   func stopKeepingLive(machineKey: String) {
     // A user choice: an older connect still waiting must not undo it.
     keepLiveChoices += 1
     pinnedKeys.removeAll { $0 == machineKey }
     if requestedKey == machineKey { requestedKey = nil }
     demandedKeys.removeAll { $0 == machineKey }
+    if callKey == machineKey { callKey = nil }
     persistPins()
     // The open project does not connect it again behind the user's back.
     if userDisconnectedKeys.insert(machineKey).inserted { persistUserDisconnected() }
@@ -988,7 +1080,6 @@ final class MachineFleet: ObservableObject {
     }
     let blocked = syncService.fleetBlockedMachineKeys
     let profileKeys = Set(profiles.map(\.machineKey))
-    pairedMachineCount = profileKeys.union(focusedKey.map { [$0] } ?? []).count
 
     // Machines that are no longer paired: close and drop.
     for key in connections.keys where !profileKeys.contains(key) {
@@ -1024,7 +1115,7 @@ final class MachineFleet: ObservableObject {
     // this phone never connected to) subscribes on the new link.
     for key in added { syncService.subscribeOpenRemoteChats(onMachine: key) }
     // The focused machine keeps its full connection in SyncService.
-    if let focusedKey, let focused = connections[focusedKey], focused.isRunning || focused.isLive {
+    if let focusedKey, let focused = connections[focusedKey], holdsLink(focused) {
       focused.stop(reason: "Machine focused.")
     }
 
@@ -1033,7 +1124,7 @@ final class MachineFleet: ObservableObject {
     // limit parks; the one the user asked for never does.
     let order = liveOrder(
       candidates: others.map(\.machineKey),
-      pinnedFirst: (requestedKey.map { [$0] } ?? []) + demandedKeys + projectMachineKeys + pinnedKeys
+      pinnedFirst: [callKey, requestedKey].compactMap { $0 } + demandedKeys + projectMachineKeys + pinnedKeys
     )
     if !UserDefaults.standard.bool(forKey: Self.connectedSetMigratedKey), !others.isEmpty {
       pinnedKeys = Array(order.prefix(liveOtherMachineLimit))
@@ -1057,11 +1148,24 @@ final class MachineFleet: ObservableObject {
           }
         }
         connection.start()
-      } else if connection.isRunning || connection.isLive {
+      } else if !appActive, backgroundCloseTask != nil, connection.isLive, liveKeys.contains(key) {
+        // A short app switch keeps this link (`setAppActive`).
+        continue
+      } else if connection.readsPushedChat {
+        // Up for one read in the background, which also ends it.
+        continue
+      } else if holdsLink(connection) {
         connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
       }
     }
     publish(order: order, liveKeys: liveKeys)
+    if !hasReadPairings { hasReadPairings = true }
+  }
+
+  /// Running, live, or (with the app in front) shown live for a dial that a
+  /// machine that is no longer wanted does not get.
+  private func holdsLink(_ connection: MachineConnection) -> Bool {
+    connection.isRunning || connection.isLive || (appActive && connection.presentedLink == .resuming)
   }
 
   /// Pinned machines first (in the user's order), then the rest in the order
@@ -1123,8 +1227,8 @@ final class MachineFleet: ObservableObject {
       let state: MachineState
       if !liveKeys.contains(key) {
         state = .paused
-      } else if !appActive {
-        state = .inactive
+      } else if connection.presentedLink.showsLive {
+        state = .live
       } else {
         switch connection.phase {
         case .live: state = .live
@@ -1135,31 +1239,48 @@ final class MachineFleet: ObservableObject {
         }
       }
       if state == .live {
-        notLiveSince.removeValue(forKey: key)
-      } else if notLiveSince[key] == nil {
-        notLiveSince[key] = now
+        droppedAt.removeValue(forKey: key)
+        liveThisRun.insert(key)
+      } else if droppedAt[key] == nil {
+        droppedAt[key] = connection.linkDroppedAt ?? now
       }
       let isParked = !liveKeys.contains(key) && wanted.contains(key)
       let isCloud = cloudMachineKeys.contains(key)
       let resolvedProjects = cloudMachineProjects(key: key, connection: connection, isCloud: isCloud, isLive: state == .live)
+      // The account's name for the machine, as Settings lists it.
+      let name = accountMachinePresentationName(
+        hostIdentity: HiddenMachineStore.identity(fromFleetKey: key),
+        fallback: connection.hostName ?? nonEmptyTrimmed(connection.profile.hostName),
+        machines: AccountService.shared.machines
+      ) ?? "Machine"
+      let updating = state == .live ? nil : updatingVerdict(for: key, connection: connection, now: now)
+      let rowState = machineRowState(MachineRowInput(
+        isLive: state == .live,
+        cloud: isCloud ? cloudRowState(of: key, saidGoingAway: connection.hostLiveGoingAway) : nil,
+        isDisconnectedByUser: userDisconnectedKeys.contains(key),
+        isKeptLive: wanted.contains(key) && !isParked,
+        wasLiveThisRun: liveThisRun.contains(key),
+        redials: connection.redials,
+        isUpdating: updating != nil,
+        droppedAt: droppedAt[key],
+        firstDialWindow: effectiveWorkListReconnectWindow
+      ), now: now)
       return Machine(
         machineKey: key,
-        // The account's name for the machine, as Settings lists it.
-        name: accountMachinePresentationName(
-          hostIdentity: HiddenMachineStore.identity(fromFleetKey: key),
-          fallback: connection.hostName ?? nonEmptyTrimmed(connection.profile.hostName),
-          machines: AccountService.shared.machines
-        ) ?? "Machine",
+        name: name,
         state: state,
+        hasLink: connection.isLive && liveKeys.contains(key),
+        rosterAnswered: connection.isLive && connection.rosterAnswered && liveKeys.contains(key),
         projects: resolvedProjects.projects,
         rosterRevision: connection.rosterRevision,
-        lastUpdateAt: connection.lastUpdateAt,
+        // One that was the focused machine until now sent its last over that link.
+        lastUpdateAt: connection.lastUpdateAt ?? lastFocusedUpdate[key],
         isPinned: pinned.contains(key),
         isWanted: wanted.contains(key),
         isParked: isParked,
         isDisconnectedByUser: userDisconnectedKeys.contains(key),
         gaveUp: connection.gaveUp,
-        routeKind: state == .live ? connection.liveRouteKind : nil,
+        routeKind: state == .live ? connection.presentedRouteKind : nil,
         appVersion: connection.hostAppVersion,
         updateFacts: connection.hostUpdateFacts,
         hostLiveUpdating: connection.hostLiveUpdating,
@@ -1170,10 +1291,12 @@ final class MachineFleet: ObservableObject {
           isWanted: wanted.contains(key),
           isParked: isParked,
           isDisconnectedByUser: userDisconnectedKeys.contains(key),
-          notLiveSince: notLiveSince[key],
+          notLiveSince: droppedAt[key],
           now: now,
           window: effectiveWorkListReconnectWindow
         ),
+        rowState: rowState,
+        updatingLine: rowState == .updating ? updating?.shortLine(machineName: name) : nil,
         liveMetaRevision: connection.liveMetaRevision,
         usesSavedProjects: resolvedProjects.usesSavedProjects,
         connectionIncarnation: connection.incarnation
@@ -1204,7 +1327,7 @@ final class MachineFleet: ObservableObject {
       // and a fleet machine just came live (or published its matching roster),
       // trigger automatic failover without any polling timer.
       if let syncService, !syncService.focusedMachineListsWork,
-         next.contains(where: { $0.state == .live }) {
+         next.contains(where: \.hasLink) {
         syncService.attemptOfflineFailoverIfNeeded(now: now)
       }
     }
@@ -1333,20 +1456,77 @@ final class MachineFleet: ObservableObject {
         isDisconnectedByUser: userDisconnectedKeys.contains(row.fleetKey),
         isCloud: true,
         listsWork: !userDisconnectedKeys.contains(row.fleetKey),
+        rowState: userDisconnectedKeys.contains(row.fleetKey) ? .off : .connected,
         usesSavedProjects: true
       )
     }
     if next != restingCloudMachines { restingCloudMachines = next }
   }
 
-  /// Republishes when the first reconnect window among the listed machines
-  /// ends, so their rows leave the lists then.
+  /// The computer installs an update right now, so it is not merely gone.
+  private func updatingVerdict(for key: String, connection: MachineConnection, now: Date) -> SyncMachineUpdatingVerdict? {
+    guard let syncService else { return nil }
+    return syncMachineUpdatingVerdict(
+      machineKey: key,
+      account: AccountService.shared.machine(forFleetKey: key),
+      connected: false,
+      currentVersion: connection.hostAppVersion,
+      facts: connection.hostUpdateFacts,
+      manuallyDisconnected: userDisconnectedKeys.contains(key),
+      syncService: syncService,
+      fleet: self,
+      now: now
+    )
+  }
+
+  /// The focus leaves a computer that is off: its rows go on from its real
+  /// drop, not from this moment. `answered`: it was live as the focused one.
+  /// One that never answered there keeps the older time it had here.
+  func adoptDrop(machineKey: String, droppedAt drop: Date, answered: Bool) {
+    guard answered else {
+      droppedAt[machineKey] = min(drop, droppedAt[machineKey] ?? drop)
+      return
+    }
+    droppedAt[machineKey] = drop
+    lastFocusedUpdate[machineKey] = drop
+    liveThisRun.insert(machineKey)
+  }
+
+  /// When a computer that was live since the app started dropped. A connection
+  /// dials it as often as its rows say "Reconnecting…", also when it does not
+  /// know the drop itself: after a return to the app, or a change of focus.
+  func dropTime(of machineKey: String) -> Date? {
+    liveThisRun.contains(machineKey) ? droppedAt[machineKey] : nil
+  }
+
+  /// A computer that said it goes to rest is at rest, before the account's
+  /// next read says so. Each hello says it anew.
+  func cloudRowState(of machineKey: String, saidGoingAway: SyncHostLiveGoingAway?) -> MachineRowInput.Cloud {
+    guard saidGoingAway?.reason != .cloudRest else { return .atRest }
+    return syncService?.cloudServerInstance(fleetKey: machineKey)?.isAwake == true ? .awake : .atRest
+  }
+
+  /// The focus leaves a computer that is live: a drop from before it had the
+  /// focus says nothing about it now.
+  func forgetDrop(machineKey: String) {
+    droppedAt[machineKey] = nil
+    liveThisRun.remove(machineKey)
+    connections[machineKey]?.forgetDrop()
+    scheduleReconcile()
+  }
+
+  /// Republishes when the next of the listed machines changes how it is
+  /// listed by time alone.
   private func scheduleReconnectWindowEnd(machines next: [Machine], now: Date) {
     let window = effectiveWorkListReconnectWindow
     let end = next.compactMap { machine -> Date? in
-      guard machine.listsWork, machine.state != .live, !machine.isCloud,
-            let since = notLiveSince[machine.machineKey] else { return nil }
-      return since.addingTimeInterval(window)
+      guard machine.state != .live else { return nil }
+      var ends: [Date] = []
+      if machine.listsWork, !machine.isCloud, let drop = droppedAt[machine.machineKey] {
+        ends.append(drop.addingTimeInterval(window))
+      }
+      if let next = machine.rowState.nextChange(droppedAt: droppedAt[machine.machineKey], now: now) { ends.append(next) }
+      return ends.filter { $0 > now }.min()
     }.min()
     // Roster deltas publish often; the timer stays while its end stays.
     if end == reconnectWindowEnd, reconnectWindowTask != nil || end == nil { return }
@@ -1381,10 +1561,10 @@ final class MachineFleet: ObservableObject {
     return syncService?.isCloudFleetMachineResting(key) ?? false
   }
 
-  /// The machines that should be live: the user's connected set and the open
-  /// project's machines, excluding resting DAEX Cloud computers.
+  /// The machines that should be live: the user's connected set, the open
+  /// project's machines and a voice call's, excluding resting DAEX Cloud computers.
   private var wantedKeys: Set<String> {
-    Set(pinnedKeys).union(projectMachineKeys).union(demandedKeys).filter { !isRestingCloudKey($0) }
+    Set(pinnedKeys + projectMachineKeys + demandedKeys + [callKey].compactMap { $0 }).filter { !isRestingCloudKey($0) }
   }
 
   /// An account left the phone: its computers leave the connected set and
@@ -1552,6 +1732,73 @@ func fleetMachineListsWork(
   if isParked || !isWanted { return false }
   guard let notLiveSince else { return true }
   return now.timeIntervalSince(notLiveSince) < window
+}
+
+/// How Work and Lanes show the rows of a computer. The same steps as the
+/// desktop's (`crossMachineLanes.ts`), which decide by time alone.
+enum MachineRowState: Equatable {
+  /// Plain rows: the computer answers, or it is a DAEX Cloud computer at rest.
+  case connected
+  /// Dropped a moment ago: dimmed, and everything still opens.
+  case holding
+  /// Still being dialed: dimmed more, and nothing opens or runs.
+  case redialing
+  /// Installs an update: as `redialing`, with its own words.
+  case updating
+  /// Not listed.
+  case off
+
+  /// The desktop's `UNREACHABLE_FLOOR_MS`, from the drop.
+  static let holdingWindow: TimeInterval = 40
+  /// The desktop's `REMOTE_FAST_REDIAL_WINDOW_MS`, from the drop.
+  static let redialingWindow: TimeInterval = 180
+
+  /// Counts as online: its rows open and act.
+  var countsOnline: Bool { self == .connected || self == .holding }
+
+  /// When this state can end by time alone.
+  func nextChange(droppedAt: Date?, now: Date) -> Date? {
+    switch self {
+    case .connected, .off: return nil
+    case .holding: return droppedAt?.addingTimeInterval(Self.holdingWindow)
+    case .redialing: return droppedAt?.addingTimeInterval(Self.redialingWindow)
+    // Its text and its end follow the platform's own limits.
+    case .updating: return now.addingTimeInterval(5)
+    }
+  }
+}
+
+struct MachineRowInput {
+  enum Cloud { case awake, atRest }
+
+  var isLive: Bool
+  /// Nil for the person's own computers.
+  var cloud: Cloud?
+  var isDisconnectedByUser: Bool
+  /// The phone keeps a link to it: wanted, and not parked past the limit.
+  var isKeptLive: Bool
+  var wasLiveThisRun: Bool
+  /// False once dialing stopped: it gave up, or needs the person.
+  var redials: Bool
+  var isUpdating: Bool
+  var droppedAt: Date?
+  /// How long the saved rows of a computer that has not answered since the app
+  /// started show while it is dialed.
+  var firstDialWindow: TimeInterval
+  var redialingWindow: TimeInterval = MachineRowState.redialingWindow
+}
+
+func machineRowState(_ input: MachineRowInput, now: Date) -> MachineRowState {
+  if input.isDisconnectedByUser { return .off }
+  if input.isLive || input.cloud == .atRest { return .connected }
+  let gone: MachineRowState = input.cloud == nil ? .off : .connected
+  guard input.isKeptLive, let droppedAt = input.droppedAt else { return gone }
+  guard input.wasLiveThisRun else {
+    return now.timeIntervalSince(droppedAt) < input.firstDialWindow ? .connected : gone
+  }
+  if now.timeIntervalSince(droppedAt) < MachineRowState.holdingWindow { return .holding }
+  if input.isUpdating { return .updating }
+  return input.redials && now.timeIntervalSince(droppedAt) < input.redialingWindow ? .redialing : gone
 }
 
 // MARK: - Account presence

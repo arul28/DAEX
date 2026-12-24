@@ -12,11 +12,14 @@
  * primitives) and docs/brand/README.md (the product name).
  *
  * Flags: --update (write the baseline), --baseline <path> (read/write a
- * different baseline file), --warnings (also print every warning).
+ * different baseline file), --warnings (also print every warning),
+ * --cache-file <path> (custom content-hashed cache file), --no-cache (disable
+ * the default local cache at .ade/cache/desktop-lint-ratchet.json).
  *
  * The files are the ones `npm run lint` lints (see LINT_DIR). They are split
- * across worker threads by size (one per CPU, up to MAX_WORKERS; one CPU lints
- * in this process), and the results are merged and sorted by path
+ * across worker threads by size (scaled by CPU, memory, live load, and batch
+ * size up to DEFAULT_MAX_WORKERS, or ADE_LINT_WORKERS up to MAX_WORKERS; one
+ * worker lints in this process), and the results are merged and sorted by path
  * before the ratchet compares them, so the output does not depend on the
  * number of workers. No rule keeps state across files, so the split cannot
  * change a result.
@@ -30,7 +33,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { effectiveTotalMemMb, readLinuxSwapTotalMb } from "../../../scripts/run-node-sized.mjs";
+import {
+  effectiveTotalMemMb,
+  readLinuxCgroupMemoryLimitMb,
+  readLinuxSwapTotalMb,
+} from "../../../scripts/run-node-sized.mjs";
 
 export const RATCHET_RULE_PREFIX = "ade-ui/";
 // The same files as `eslint "src/**/*.{ts,tsx}"`: every .ts/.tsx under src
@@ -39,8 +46,13 @@ const LINT_DIR = "src";
 const LINT_FILE = /\.tsx?$/;
 // Each worker loads ESLint, the plugins and the TypeScript parser once and
 // holds about 1 GB. Measured on a 14-core Mac: 1 worker 36 s, 4 workers 14 s,
-// 8 workers 12 s. More workers add memory for little gain. CI has 4 CPUs.
-const MAX_WORKERS = 8;
+// 8 workers 12 s. Default to 4 workers (half the RAM for ~2 s difference);
+// ADE_LINT_WORKERS can still override up to MAX_WORKERS. CI has 4 CPUs.
+export const DEFAULT_MAX_WORKERS = 4;
+export const MAX_WORKERS = 8;
+// Small batches (e.g. cached incremental reruns) lint faster in the main thread
+// without paying ~1 GB RAM + V8/ESLint startup overhead per extra worker.
+export const SMALL_BATCH_FILE_THRESHOLD = 60;
 const WORKER_MARKER = "adeLintRatchetWorker";
 
 const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -116,19 +128,213 @@ export function compareCounts(baseline, current) {
   return { grown, dropped };
 }
 
-function parseArgs(argv) {
-  const args = { update: false, baseline: DEFAULT_BASELINE, warnings: false, cacheFile: null };
+export function parseArgs(argv) {
+  const args = { update: false, baseline: DEFAULT_BASELINE, warnings: false, cacheFile: null, noCache: false };
+  const readPathFlag = (flag, arg, index) => {
+    if (arg === flag) {
+      const value = argv[index + 1];
+      if (!value) throw new Error(`${flag} requires a path`);
+      return { value: path.resolve(value), nextIndex: index + 1 };
+    }
+    const prefix = `${flag}=`;
+    if (arg.startsWith(prefix)) {
+      const value = arg.slice(prefix.length);
+      if (!value) throw new Error(`${flag} requires a path`);
+      return { value: path.resolve(value), nextIndex: index };
+    }
+    return null;
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--update") args.update = true;
     else if (arg === "--warnings") args.warnings = true;
-    else if (arg === "--baseline") args.baseline = path.resolve(argv[++i] ?? "");
-    else if (arg.startsWith("--baseline=")) args.baseline = path.resolve(arg.slice("--baseline=".length));
-    else if (arg === "--cache-file") args.cacheFile = path.resolve(argv[++i] ?? "");
-    else if (arg.startsWith("--cache-file=")) args.cacheFile = path.resolve(arg.slice("--cache-file=".length));
-    else throw new Error(`Unknown argument: ${arg}`);
+    else if (arg === "--no-cache") args.noCache = true;
+    else {
+      const baseline = readPathFlag("--baseline", arg, i);
+      if (baseline) {
+        args.baseline = baseline.value;
+        i = baseline.nextIndex;
+        continue;
+      }
+      const cacheFile = readPathFlag("--cache-file", arg, i);
+      if (cacheFile) {
+        args.cacheFile = cacheFile.value;
+        i = cacheFile.nextIndex;
+        continue;
+      }
+      throw new Error(`Unknown argument: ${arg}`);
+    }
   }
   return args;
+}
+
+function isTruthyCiEnv(env) {
+  const value = env?.CI;
+  if (!value) return false;
+  const normalized = String(value).trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
+/**
+ * Resolves the active lint cache path.
+ * - `--no-cache` disables caching.
+ * - `--cache-file <path>` always uses that explicit path (non-default).
+ * - In CI without `--cache-file`, caching stays off so CI never writes `.ade/cache`.
+ * - Locally, defaults to `<repoRoot>/.ade/cache/desktop-lint-ratchet.json` (gitignored).
+ */
+export function resolveCacheConfig(args, env = process.env, root = repoRoot) {
+  if (args.noCache) return { cacheFile: null, isDefault: false };
+  if (args.cacheFile) return { cacheFile: args.cacheFile, isDefault: false };
+  if (isTruthyCiEnv(env)) return { cacheFile: null, isDefault: false };
+  return {
+    cacheFile: path.join(root, ".ade", "cache", "desktop-lint-ratchet.json"),
+    isDefault: true,
+  };
+}
+
+/** Parses `MemAvailable` in MB from Linux `/proc/meminfo` text, or null if absent. */
+export function parseLinuxMemAvailableMb(meminfoText) {
+  if (typeof meminfoText !== "string") return null;
+  const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfoText);
+  return match ? Math.floor(Number(match[1]) / 1024) : null;
+}
+
+const CGROUP_MEMORY_SOURCES = [
+  {
+    usageFile: "/sys/fs/cgroup/memory.current",
+    statFile: "/sys/fs/cgroup/memory.stat",
+    reclaimablePattern: /^inactive_file\s+(\d+)$/m,
+  },
+  {
+    usageFile: "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    statFile: "/sys/fs/cgroup/memory/memory.stat",
+    reclaimablePattern: /^total_inactive_file\s+(\d+)$/m,
+  },
+];
+
+function readLinuxCgroupAvailableMemMb(cgroupLimitMb) {
+  if (cgroupLimitMb == null || cgroupLimitMb <= 0) return null;
+  for (const source of CGROUP_MEMORY_SOURCES) {
+    try {
+      const currentBytes = Number(fs.readFileSync(source.usageFile, "utf8").trim());
+      if (!Number.isFinite(currentBytes) || currentBytes < 0) continue;
+      let reclaimableBytes = 0;
+      try {
+        const stat = fs.readFileSync(source.statFile, "utf8");
+        const match = source.reclaimablePattern.exec(stat);
+        if (match) reclaimableBytes = Number(match[1]);
+      } catch {
+        // memory.stat absent; fall back to raw current usage.
+      }
+      const usedMb = Math.floor(Math.max(0, currentBytes - reclaimableBytes) / (1024 * 1024));
+      return Math.max(0, cgroupLimitMb - usedMb);
+    } catch {
+      // Try next cgroup version.
+    }
+  }
+  return cgroupLimitMb;
+}
+
+/**
+ * Reads available physical memory in MB for worker sizing:
+ * - Linux: `/proc/meminfo` `MemAvailable`, bounded by cgroup headroom when containerized.
+ * - Windows: `os.freemem()` (`GlobalMemoryStatusEx` available physical RAM).
+ * - macOS: returns `null` because `os.freemem()` excludes inactive/purgeable pages.
+ */
+export function readAvailableMemMb(platform = process.platform) {
+  if (platform === "win32") {
+    return Math.floor(os.freemem() / (1024 * 1024));
+  }
+  if (platform === "linux") {
+    let hostAvailMb = null;
+    try {
+      hostAvailMb = parseLinuxMemAvailableMb(fs.readFileSync("/proc/meminfo", "utf8"));
+    } catch {
+      hostAvailMb = null;
+    }
+    const cgroupLimitMb = readLinuxCgroupMemoryLimitMb();
+    const cgroupAvailMb = readLinuxCgroupAvailableMemMb(cgroupLimitMb);
+    if (hostAvailMb != null && cgroupAvailMb != null) return Math.min(hostAvailMb, cgroupAvailMb);
+    return cgroupAvailMb ?? hostAvailMb;
+  }
+  return null;
+}
+
+function parsePositiveInt(raw) {
+  if (raw == null) return null;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 1 ? value : null;
+}
+
+/**
+ * Chooses a machine-friendly ESLint worker count across macOS, Linux, Windows,
+ * CI runners, and low-RAM Cloud boxes.
+ */
+export function computeLintWorkerCount({
+  fileCount,
+  platform = process.platform,
+  cpuCount = os.availableParallelism(),
+  totalMemMb = effectiveTotalMemMb(),
+  swapMemMb = readLinuxSwapTotalMb(),
+  availableMemMb = readAvailableMemMb(platform),
+  loadAvg1m = platform === "win32" ? 0 : os.loadavg()[0],
+  envWorkers = process.env.ADE_LINT_WORKERS,
+} = {}) {
+  const safeFileCount = Math.max(0, Math.floor(Number(fileCount) || 0));
+  if (safeFileCount === 0) return 0;
+
+  const safeCpuCount = Math.max(1, Math.floor(Number(cpuCount) || 1));
+
+  // Explicit ADE_LINT_WORKERS override, clamped to [1, min(cpuCount, MAX_WORKERS, fileCount)].
+  const override = parsePositiveInt(envWorkers);
+  if (override != null) {
+    return Math.max(1, Math.min(override, safeCpuCount, MAX_WORKERS, safeFileCount));
+  }
+
+  // Small batches lint faster in-process without paying ~1 GB RAM per worker.
+  if (safeFileCount <= SMALL_BATCH_FILE_THRESHOLD) {
+    return 1;
+  }
+
+  const maxWorkersByBatch = Math.max(1, Math.ceil(safeFileCount / SMALL_BATCH_FILE_THRESHOLD));
+
+  // Total-RAM ceiling protects 4–8 GB Cloud machines (each worker ~2.2 GB on top
+  // of ~3.5 GB base headroom for main thread, brain, agent CLI, and OS).
+  const totalMemGb = Math.max(0, Number(totalMemMb) || 0) / 1024;
+  const swapGb = Math.max(0, Number(swapMemMb) || 0) / 1024;
+  const maxWorkersByTotalMem = Math.max(1, Math.floor((totalMemGb + swapGb * 0.5 - 3.5) / 2.2));
+
+  // Live available-RAM ceiling on Linux (`MemAvailable` / cgroup) and Windows (`os.freemem()`).
+  // Never applied on macOS where `os.freemem()` excludes inactive/purgeable pages.
+  let maxWorkersByAvailMem = DEFAULT_MAX_WORKERS;
+  if (platform !== "darwin" && availableMemMb != null && Number.isFinite(availableMemMb)) {
+    const availMemGb = Math.max(0, availableMemMb) / 1024;
+    maxWorkersByAvailMem = Math.max(1, Math.floor((availMemGb - 1.5) / 1.8));
+  }
+
+  // Live CPU load scaling on macOS/Linux. Ignored on Windows where `os.loadavg()`
+  // always returns `[0, 0, 0]`.
+  let maxWorkersByLoad = DEFAULT_MAX_WORKERS;
+  if (platform !== "win32" && Number.isFinite(loadAvg1m) && loadAvg1m > 0) {
+    const loadRatio = loadAvg1m / safeCpuCount;
+    if (loadRatio >= 1.5) maxWorkersByLoad = 1;
+    else if (loadRatio >= 1.0) maxWorkersByLoad = 2;
+    else if (loadRatio >= 0.75) maxWorkersByLoad = Math.min(DEFAULT_MAX_WORKERS, 3);
+  }
+
+  return Math.max(
+    1,
+    Math.min(
+      safeCpuCount,
+      DEFAULT_MAX_WORKERS,
+      maxWorkersByBatch,
+      maxWorkersByTotalMem,
+      maxWorkersByAvailMem,
+      maxWorkersByLoad,
+    ),
+  );
 }
 
 const CACHE_VERSION = 1;
@@ -239,7 +445,32 @@ export function saveLintCache(cacheFile, results, hashes, root = repoRoot, confi
     };
   }
   fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-  fs.writeFileSync(cacheFile, JSON.stringify({ version: CACHE_VERSION, configFingerprint, files }));
+  const payload = JSON.stringify({ version: CACHE_VERSION, configFingerprint, files });
+  const tmpFile = `${cacheFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let moved = false;
+  try {
+    fs.writeFileSync(tmpFile, payload);
+    try {
+      fs.renameSync(tmpFile, cacheFile);
+      moved = true;
+    } catch (error) {
+      // On Windows, concurrent readers/writers or antivirus scans can briefly lock
+      // the target file during rename; fall back to copy + cleanup when that happens.
+      if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY")) {
+        fs.copyFileSync(tmpFile, cacheFile);
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    if (!moved) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        // Best-effort cleanup of temp file.
+      }
+    }
+  }
 }
 
 function plural(n, word) {
@@ -332,29 +563,35 @@ async function main() {
   const started = Date.now();
   const { ESLint, eslint } = await createESLint();
   const files = await listLintFiles(eslint);
-  const totalMemGb = effectiveTotalMemMb() / 1024;
-  const swapGb = readLinuxSwapTotalMb() / 1024;
-  // Each ESLint worker thread creates its own V8 isolate + TS parser (~2.2 GB),
-  // on top of the main thread, brain, agent CLI, and OS (~3.5 GB base headroom).
-  const maxWorkersByMem = Math.max(1, Math.floor((totalMemGb + swapGb * 0.5 - 3.5) / 2.2));
+  const cacheConfig = resolveCacheConfig(args);
   let results;
   let workers = 0;
   let cacheNote = "";
-  if (args.cacheFile) {
+  if (cacheConfig.cacheFile) {
     const configFingerprint = computeLintConfigFingerprint();
-    const cacheEntries = loadLintCache(args.cacheFile, configFingerprint);
+    const cacheEntries = loadLintCache(cacheConfig.cacheFile, configFingerprint);
     const { hashes, cachedResults, uncachedFiles } = partitionCachedFiles(files, cacheEntries);
     if (uncachedFiles.length > 0) {
-      workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, uncachedFiles.length));
+      workers = computeLintWorkerCount({ fileCount: uncachedFiles.length });
       const freshResults = await lintAll(uncachedFiles, workers, eslint);
       results = [...cachedResults, ...freshResults].sort((a, b) => comparePaths(a.filePath, b.filePath));
     } else {
       results = cachedResults.sort((a, b) => comparePaths(a.filePath, b.filePath));
     }
-    saveLintCache(args.cacheFile, results, hashes, repoRoot, configFingerprint);
+    const cacheUnchanged = uncachedFiles.length === 0 && files.length > 0 && Object.keys(cacheEntries).length === hashes.size;
+    if (!cacheUnchanged) {
+      try {
+        saveLintCache(cacheConfig.cacheFile, results, hashes, repoRoot, configFingerprint);
+      } catch (error) {
+        if (!cacheConfig.isDefault) throw error;
+        // Best-effort for the implicit local cache: warn on stderr without
+        // failing a lint run if `.ade/cache` is read-only or locked.
+        console.warn(`[lint-ratchet] Warning: failed to write local lint cache (${cacheConfig.cacheFile}): ${error?.message ?? error}`);
+      }
+    }
     cacheNote = `, ${cachedResults.length} cached / ${uncachedFiles.length} linted`;
   } else {
-    workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, files.length));
+    workers = computeLintWorkerCount({ fileCount: files.length });
     results = await lintAll(files, workers, eslint);
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);

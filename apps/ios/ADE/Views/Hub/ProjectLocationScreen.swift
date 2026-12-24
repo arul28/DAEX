@@ -64,7 +64,7 @@ func projectLocationMainFolder(_ computer: ProjectLocationComputer, justChosen: 
 }
 
 struct ProjectLocationScreen: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let projectId: String
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared

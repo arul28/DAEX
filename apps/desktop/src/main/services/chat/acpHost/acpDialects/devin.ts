@@ -295,6 +295,7 @@ export const devinRewind: AcpRewind = {
  */
 export function createDevinSubagentTracker(): AcpSubagentTracker {
   const open = new Set<string>();
+  const ended = new Set<string>();
   return (update) => {
     const meta = devinRecord((update as { _meta?: unknown })._meta);
     if (!meta) return [];
@@ -303,6 +304,7 @@ export function createDevinSubagentTracker(): AcpSubagentTracker {
     const startedId = devinText(started?.agentId);
     if (started && startedId && !open.has(startedId)) {
       open.add(startedId);
+      ended.delete(startedId);
       const description = devinText(started.title, started.task);
       const agentType = devinText(started.profile);
       const model = devinText(started.model);
@@ -316,7 +318,10 @@ export function createDevinSubagentTracker(): AcpSubagentTracker {
     }
     const completed = devinRecord(meta["cognition.ai/subagent_completed"]);
     const completedId = devinText(completed?.agentId);
-    if (completed && completedId && open.delete(completedId)) {
+    // Also one an earlier process saw start: a Devin Cloud helper outlives this computer's restart.
+    if (completed && completedId && !ended.has(completedId)) {
+      open.delete(completedId);
+      ended.add(completedId);
       const summary = devinText(completed.summary);
       signals.push({
         kind: "subagent_finished",

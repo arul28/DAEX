@@ -410,7 +410,7 @@ const ANDROID_ERROR_HINTS: Record<AndroidErrorCode, string> = {
 const CLOUD_BOX_ANDROID_HINT =
   "hint: tell the user the message above in plain words. Push this lane's branch, then start a lane on a full computer on it: "
   + "`daex lanes create --machine cloud --size large --existing-branch <branch> --name <name>` "
-  + `(${BRAND.NAME} asks the user, or the agent limits answer), then start a chat there: `
+  + `(${BRAND.NAME} asks the user first), then start a chat there: `
   + "`daex chat create --machine <its computer> --lane <its lane id> --provider <p> --model <id> --prompt \"<the task>\"`. "
   + "The `daex-cloud` skill has the steps.";
 

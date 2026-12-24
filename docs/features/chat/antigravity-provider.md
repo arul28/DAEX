@@ -395,6 +395,14 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   linkage via `parent_conversation_id` / `source_metadata`, as for `run_workflow`
   agents); the newest steps up to 4 MB are read, and a longer log says its start
   is cut.
+- **Silent model stream.** agy gives up on a model stream after 5 silent
+  minutes and tries again within seconds, up to three times. Nothing of it
+  comes over ACP; each failed try is an error step in the conversation's own
+  log ("API error (attempt 1): … stream idle timeout (5m0s)…", 1.5.32).
+  `quietEvidence` reads that step (`readAntigravityRetry`) and the newest step
+  of each helper when the quiet watch fires, so the quiet card says "Antigravity
+  is retrying" only when agy's log does: a failed try of this turn, with no
+  words after it. DAEX retries nothing itself.
 - **Dynamic workflows (`run_workflow`).** `antigravityWorkflowWork.ts` reads
   `run_workflow` `CortexStepGeneric` (`step_type` 132) steps from the parent
   conversation log (waking its 2 s poll during an open turn as soon as ACP
@@ -421,12 +429,26 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   `<cliDir>/brain/<sessionId>/.system_generated/swarm/members.json` (read-only)
   for native `/swarm` workers, surfacing each non-coordinator worker as a
   subagent card (`@<name>`, `agentType: "swarm"`) with full transcripts
-  authorized via `parentSessionId` in `antigravitySubagentTranscript.ts`. Live
-  roster state in `members.json` takes precedence over coordinator inbox (`101`)
-  board notices: `working` workers keep `hasOpenWork()` true so DAEX never
-  idle-kills an active swarm, `parked` (`wake_mode: mentions|anything`) workers
-  show as standing by without pinning idle processes open, and `killed`/`stopped`
-  workers settle as stopped. `readChild` also discovers nested `invoke_subagent`
+  authorized via `parentSessionId` in `antigravitySubagentTranscript.ts`.
+  - **Whether a worker works comes from its own log, not from the roster.** agy
+    keeps `phase: "RUNNING"` on a worker parked in `swarm_wait` (seen 1.5.32).
+    `antigravitySwarmWorkerState` is the one rule, for the cards, the counts,
+    keep-awake and the Team panel: a log that ends in `swarm_wait` or a closing
+    reply waits; one that ends mid-work works only when its newest step is from
+    this process and under 30 min old (3 hours inside a tool, which can be a long
+    command). While the chat's agent runs, the Team
+    panel asks it (`swarmWorkerState`), which also leaves out the time the
+    computer slept. The roster only says who is on the swarm
+    and who was taken off (and `wake_mode` while a worker has no log yet).
+  - Working workers keep `hasOpenWork()` true, so DAEX never idle-kills an
+    active swarm; parked ones show as standing by and hold nothing open.
+  - Steps written before this process opened are history: they are never fresh
+    activity (a step's own time counts, `5.6.1`), and a roster found at open is
+    watched without a word. A worker that goes back to work gets a
+    `subagent_started` with `resumed: true`.
+  - A worker's board notices in the coordinator's inbox (`101`) settle nothing.
+
+  `readChild` also discovers nested `invoke_subagent`
   grandchildren (bounded to depth 4 / 64 children) so `/boost` and `/teamwork`
   nested workers appear as live subagent cards.
 - `steps.status`: 3 done, 6 cancelled (also a command stopped by
@@ -454,9 +476,8 @@ sidecar) reads the same files (verified 1.5.22 and 1.5.27):
 (`antigravitySwarmBoard.ts`). The first read returns the newest 256 KB of the
 board; each later read passes the cursor back and gets only the bytes the board
 gained (`teamBoard/teamBoardTail.ts`). A member is retired when `killed` (or a
-remote board's `desired_state`/`phase` says KILLED). Otherwise its own log's
-newest steps say whether its run stopped (a closing reply, or a turn that ended
-in `swarm_wait`); with no log, `wake_mode` `mentions`/`anything` means it waits.
+remote board's `desired_state`/`phase` says KILLED). Otherwise the rule the
+cards use decides (`antigravitySwarmWorkerState`, above).
 Mentions follow agy's `board/mentions.go`. A plan task counts as done once its
 owner posted agy's `[done]` tag on the board; the reader keeps who posted it per
 board file, read on from where it stopped, so a `[done]` older than the posts a

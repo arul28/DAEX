@@ -161,8 +161,6 @@ private struct WorkLaneSetupCompactCard: View {
   let rows: [WorkLaneSetupCompactRow]
   let rail: [ChatLaunchRailSegment]
 
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
   private var isWarningTone: Bool { phaseStatus == .failed || phaseStatus == .warning }
 
   var body: some View {
@@ -225,7 +223,6 @@ private struct WorkLaneSetupCompactCard: View {
       RoundedRectangle(cornerRadius: 14, style: .continuous)
         .strokeBorder(isWarningTone ? ADEColor.warning.opacity(0.3) : ADEColor.glassBorder, lineWidth: 1)
     )
-    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: rows)
     .accessibilityElement(children: .combine)
   }
 }
@@ -247,7 +244,6 @@ struct WorkLaneSetupDoneFixture: View {
               turnId: nil,
               itemId: nil
             ),
-            maxUserBubbleWidth: 320,
             onOpenFullOutput: {}
           )
           .frame(maxWidth: .infinity, alignment: .trailing)

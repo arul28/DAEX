@@ -6,7 +6,11 @@ import type { DaexVoiceStatusResult } from "../../shared/types";
 export type DaexVoiceByoVerification = "none" | "live" | "gemini_only";
 
 const CACHE_TTL_MS = 30_000;
+/** A failed check asks again a few times by itself; after that, when the person comes back to the window. */
+const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
 
+let failedChecks = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let cached: { value: DaexVoiceStatusResult; fetchedAt: number } | null = null;
 let inflight: Promise<DaexVoiceStatusResult | null> | null = null;
 let requestSeq = 0;
@@ -79,6 +83,30 @@ function ensureAccountChangeSubscription(): void {
   subscribedToAccountChanges = true;
   // Refresh voice eligibility immediately when the user signs in/out or upgrades plan.
   window.ade?.cloud?.onStatusChanged?.(() => invalidateDaexVoiceStatus());
+  window.addEventListener("focus", recheckIfUnsettled);
+  window.addEventListener("online", recheckIfUnsettled);
+}
+
+/** Asks again after a failed check, or when a daily limit may be over. A good answer is left alone. */
+function recheckIfUnsettled(): void {
+  if (!listeners.size || (cached && cached.fetchedAt > 0 && !cached.value.capped)) return;
+  failedChecks = 0;
+  void refreshDaexVoiceStatus(false);
+}
+
+function clearRetry(): void {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function retryAfterFailedCheck(): void {
+  const delay = RETRY_DELAYS_MS[failedChecks];
+  if (retryTimer || delay === undefined || !listeners.size) return;
+  failedChecks += 1;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (listeners.size) void refreshDaexVoiceStatus(true);
+  }, delay);
 }
 
 export function peekDaexVoiceStatus(): DaexVoiceStatusResult | null {
@@ -102,13 +130,26 @@ export async function refreshDaexVoiceStatus(force = false): Promise<DaexVoiceSt
   const task = api({ forceRefresh: force })
     .then((result) => {
       if (seq !== requestSeq) return cached?.value ?? null;
-      const prevKeyHint = cached?.value.byoKeyHint ?? null;
-      cached = { value: result, fetchedAt: Date.now() };
-      reconcileByoVerificationWithStatus(result, prevKeyHint);
-      notify(result);
-      return result;
+      const previous = cached?.value ?? null;
+      // A failed check keeps the last plan this account was told. The Gemini key is local, so it is always current.
+      const value = result.unknown && previous?.signedIn && !previous.unknown
+        ? { ...previous, hasByoKey: result.hasByoKey, byoKeyHint: result.byoKeyHint }
+        : result;
+      cached = { value, fetchedAt: result.unknown ? 0 : Date.now() };
+      if (result.unknown) {
+        retryAfterFailedCheck();
+      } else {
+        failedChecks = 0;
+        clearRetry();
+      }
+      reconcileByoVerificationWithStatus(value, previous?.byoKeyHint ?? null);
+      notify(value);
+      return value;
     })
-    .catch(() => cached?.value ?? null)
+    .catch(() => {
+      if (seq === requestSeq) retryAfterFailedCheck();
+      return cached?.value ?? null;
+    })
     .finally(() => {
       if (inflight === task) inflight = null;
     });
@@ -120,12 +161,14 @@ registerAccountOwnedCache("daexVoice", () => {
   requestSeq += 1;
   cached = null;
   inflight = null;
+  failedChecks = 0;
+  clearRetry();
   notify(null);
   if (listeners.size) void refreshDaexVoiceStatus(true);
 });
 
 export function invalidateDaexVoiceStatus(): void {
-  cached = null;
+  if (cached) cached.fetchedAt = 0;
   void refreshDaexVoiceStatus(true);
 }
 

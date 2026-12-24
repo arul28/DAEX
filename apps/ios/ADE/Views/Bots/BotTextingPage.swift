@@ -255,19 +255,29 @@ enum ScoutContact {
     return data
   }
 
+  /// The scout's card. Its address and link are its own, so an old card still
+  /// calls the same scout; the number is the one texting line and moves.
   @MainActor
-  static func contact(_ bot: BotSummary, number: String) -> CNContact {
+  static func contact(_ bot: BotSummary, number: String?) -> CNContact {
     let contact = CNMutableContact()
     contact.givenName = bot.name
     contact.organizationName = Brand.name
-    contact.phoneNumbers = [CNLabeledValue(label: CNLabelPhoneNumberiPhone, value: CNPhoneNumber(stringValue: number))]
+    if let number {
+      contact.phoneNumbers = [CNLabeledValue(label: CNLabelPhoneNumberiPhone, value: CNPhoneNumber(stringValue: number))]
+    }
+    contact.emailAddresses = [
+      CNLabeledValue(label: Brand.name, value: VoiceCallAddress.address(scoutId: bot.id, name: bot.name) as NSString),
+    ]
+    contact.urlAddresses = [
+      CNLabeledValue(label: "Call in \(Brand.name)", value: VoiceCallTarget.scout(botId: bot.id).webLink.absoluteString as NSString),
+    ]
     contact.imageData = photo(bot.look)
     return contact
   }
 }
 
 /// Apple's own New Contact card, filled in.
-private struct NewContactSheet: UIViewControllerRepresentable {
+struct NewContactSheet: UIViewControllerRepresentable {
   let contact: CNContact
   let onDone: () -> Void
 
@@ -437,7 +447,7 @@ struct BotTextingNote: View {
   let texts: ScoutTexts?
   @Environment(\.scoutTextingAsk) private var ask
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @AppStorage(Self.dismissedKey) private var dismissed = false
+  @SavedSetting(Self.dismissedKey) private var dismissed = false
   @State private var arrived = false
 
   var body: some View {

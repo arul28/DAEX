@@ -17,7 +17,7 @@ const connect = (provider: string, more: Record<string, unknown> = {}) => ({
 const cloud = (os: string, question: string, specsLine: string, confirmLabel: string, more: Record<string, unknown> = {}) => ({
   metadata: { [CLOUD_LANE_APPROVAL_METADATA_KEY]: {
     v: 1, os, question, specsLine, confirmLabel,
-    alwaysAllowNote: os === "linux" ? "Macs and iPhone still ask. Limits still apply." : "Uses credits every time. Limits still apply.",
+    alwaysAllowNote: os === "linux" ? "Macs and iPhone still ask." : "Uses credits every time.",
     alwaysAllowOptions: [
       option("Release Scout", "always_agent", { hint: "On all machines" }),
       option("Any agent in acme/web", "always_project", { hint: "On all machines" }),
@@ -69,6 +69,97 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     ] },
     { id: "second", header: "Notes", question: "Anything to say in the release notes?" },
   ] },
+  // An agent's own ask-user tool, with the filler title and line its provider sends.
+  "question-agent": {
+    request: { source: "claude", title: "Questions from Claude", description: "Waiting on your answers." },
+    questions: [
+      { id: "release", header: "Release order", question: "Which one should ship first on Friday?", options: [
+        option("New checkout", "checkout", { description: "Ready now, and every test passes.", recommended: true }),
+        option("Dark mode", "dark", { description: "One bug left on the settings page." }),
+        option("Both together", "both", { description: "One release to watch, but a longer day if something breaks." }),
+      ] },
+      { id: "fixes", header: "Code fixes", question: "I found two small bugs on the way. Fix them in this pull request?", options: [
+        option("Fix both here", "here"), option("Open a separate one", "separate"), option("Leave them", "leave"),
+      ] },
+      { id: "notes", header: "Release notes", question: "Anything you want in the release notes?" },
+    ],
+  },
+  // What each agent really sends: Claude a page or a sketch for a choice, Codex a line of text.
+  "question-mockups": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "layout", header: "Layout", question: "Which layout should the billing settings page use?", options: [
+      option("Stacked cards (Recommended)", "cards", { description: "One scrolling column with plan, payment method, and invoices as separate cards. Simple and works well on mobile.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222\"><div style=\"font-weight:bold;margin-bottom:10px\">Billing</div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px\"><b>Pro plan</b><br>$20 / month <span style=\"float:right;color:#2563eb\">Change plan</span></div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px\"><b>Payment method</b><br>Visa •••• 4242 <span style=\"float:right;color:#2563eb\">Update</span></div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Invoices</b><br>Dec 2026 · $20 · Paid<br>Nov 2026 · $20 · Paid</div></div>", previewFormat: "html" }),
+      option("Sidebar sections", "sidebar", { description: "Left navigation switches between billing sections. Leaves room to add more settings later.", preview: "<div style=\"font-family:sans-serif;width:360px;display:flex;border:1px solid #ddd;background:#fff;color:#222\"><div style=\"width:110px;background:#f4f5f7;padding:10px;line-height:2\"><b>Billing</b><br><span style=\"color:#2563eb;font-weight:bold\">Plan</span><br>Payment<br>Invoices<br>Tax info</div><div style=\"flex:1;padding:12px\"><b>Your plan</b><p>Pro, $20 / month<br>Renews Jan 1, 2027</p><div style=\"display:inline-block;background:#2563eb;color:#fff;border-radius:4px;padding:5px 10px\">Change plan</div></div></div>", previewFormat: "html" }),
+      option("Summary + history", "summary", { description: "Plan and payment sit side by side on top, with a full-width invoice table below. Shows everything at a glance.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222\"><div style=\"font-weight:bold;margin-bottom:10px\">Billing</div><div style=\"display:flex;gap:8px;margin-bottom:8px\"><div style=\"flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Pro</b><br>$20 / month<br><span style=\"color:#2563eb\">Change</span></div><div style=\"flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Card</b><br>Visa •••• 4242<br><span style=\"color:#2563eb\">Update</span></div></div><table style=\"width:100%;background:#fff;border:1px solid #ddd;border-collapse:collapse;text-align:left\"><tr style=\"border-bottom:1px solid #ddd\"><th style=\"padding:6px\">Date</th><th>Amount</th><th>Status</th></tr><tr><td style=\"padding:6px\">Dec 2026</td><td>$20</td><td>Paid</td></tr><tr><td style=\"padding:6px\">Nov 2026</td><td>$20</td><td>Paid</td></tr></table></div>", previewFormat: "html" }),
+    ] },
+  ] },
+  "question-mockups-many": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "layout", header: "Layout", question: "Which layout should the billing settings page use?", options: [
+      option("Stacked cards (Recommended)", "cards", { description: "One scrolling column with plan, payment method, and invoices as separate cards. Simple and works well on mobile.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222\"><div style=\"font-weight:bold;margin-bottom:10px\">Billing</div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px\"><b>Pro plan</b><br>$20 / month <span style=\"float:right;color:#2563eb\">Change plan</span></div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px\"><b>Payment method</b><br>Visa •••• 4242 <span style=\"float:right;color:#2563eb\">Update</span></div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Invoices</b><br>Dec 2026 · $20 · Paid<br>Nov 2026 · $20 · Paid</div></div>", previewFormat: "html" }),
+      option("Sidebar sections", "sidebar", { description: "Left navigation switches between billing sections. Leaves room to add more settings later.", preview: "<div style=\"font-family:sans-serif;width:360px;display:flex;border:1px solid #ddd;background:#fff;color:#222\"><div style=\"width:110px;background:#f4f5f7;padding:10px;line-height:2\"><b>Billing</b><br><span style=\"color:#2563eb;font-weight:bold\">Plan</span><br>Payment<br>Invoices<br>Tax info</div><div style=\"flex:1;padding:12px\"><b>Your plan</b><p>Pro, $20 / month<br>Renews Jan 1, 2027</p><div style=\"display:inline-block;background:#2563eb;color:#fff;border-radius:4px;padding:5px 10px\">Change plan</div></div></div>", previewFormat: "html" }),
+      option("Summary + history", "summary", { description: "Plan and payment sit side by side on top, with a full-width invoice table below. Shows everything at a glance.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222\"><div style=\"font-weight:bold;margin-bottom:10px\">Billing</div><div style=\"display:flex;gap:8px;margin-bottom:8px\"><div style=\"flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Pro</b><br>$20 / month<br><span style=\"color:#2563eb\">Change</span></div><div style=\"flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Card</b><br>Visa •••• 4242<br><span style=\"color:#2563eb\">Update</span></div></div><table style=\"width:100%;background:#fff;border:1px solid #ddd;border-collapse:collapse;text-align:left\"><tr style=\"border-bottom:1px solid #ddd\"><th style=\"padding:6px\">Date</th><th>Amount</th><th>Status</th></tr><tr><td style=\"padding:6px\">Dec 2026</td><td>$20</td><td>Paid</td></tr><tr><td style=\"padding:6px\">Nov 2026</td><td>$20</td><td>Paid</td></tr></table></div>", previewFormat: "html" }),
+      option("One long form", "form", { description: "Every setting on one page with a single Save button.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:14px;background:#fff;box-sizing:border-box\"><b>Billing</b><p>Name on card</p><div style=\"height:26px;border:1px solid #ccc;border-radius:4px\"></div><p>Address</p><div style=\"height:26px;border:1px solid #ccc;border-radius:4px\"></div><p>Tax number</p><div style=\"height:26px;border:1px solid #ccc;border-radius:4px\"></div><p><span style=\"background:#2563eb;color:#fff;padding:7px 14px;border-radius:4px\">Save</span></p></div>" }),
+      option("A step at a time", "steps", { description: "Plan, then card, then review.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:14px;background:#fff;box-sizing:border-box\"><div style=\"display:flex;gap:8px\"><b style=\"color:#2563eb\">1 Plan</b><span>2 Card</span><span>3 Review</span></div><p>Pick a plan</p><div style=\"border:1px solid #2563eb;border-radius:6px;padding:10px\">Pro, $20 / month</div></div>" }),
+    ] },
+  ] },
+  // Most agents describe a choice in Markdown, and past three choices the answers fold into a list.
+  "question-markdown": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "store", header: "Storage", question: "How should the app keep its saved searches?", options: [
+      option("New table (Recommended)", "table", { description: "One small table in the database the project already has.", preview: "## New table\n\nA `saved_searches` table, one row a search.\n\n- Follows people to every device\n- Can be shared later\n  - with a team\n  - by link\n\n| | |\n|---|---|\n| **Work** | 1 day |\n| **Risk** | Low |\n\n```sql\ncreate table saved_searches (\n  id uuid primary key,\n  user_id uuid not null,\n  query text not null\n);\n```" }),
+      option("User settings", "settings", { description: "A list inside the settings everyone already has.", preview: "## User settings\n\nAdds one field to [the settings](src/settings.ts) we already [sync](https://example.com/sync).\n\n1. No migration\n2. Gets slow past **about 200** searches\n\n> Good for a first version." }),
+      option("Search service", "service", { description: "Its own small service with an API other apps can call.", preview: "| Part | What changes |\n|:--|:--|\n| API | 4 new routes |\n| Database | Its own |\n| Deploy | A new job |\n\n**About a week**, and one more thing to keep running." }),
+      option("In the browser", "browser", { description: "Fast, works offline, and stays on one device.", preview: "```ts\nconst KEY = \"searches\";\n\nexport function save(list: Search[]) {\n  localStorage.setItem(KEY, JSON.stringify(list));\n}\n```" }),
+      option("A file in the project", "file", { description: "People can read it, edit it and check it in.", preview: "```\n.app/\n├── settings.json\n└── searches/\n    ├── open-bugs.json\n    └── my-reviews.json\n```" }),
+      option("Don't save them", "none", { description: "Keep only the last ten in memory." }),
+    ] },
+  ] },
+  "question-markdown-few": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "store", header: "Storage", question: "How should the app keep its saved searches?", options: [
+      option("New table (Recommended)", "table", { description: "One small table in the database the project already has.", preview: "## New table\n\nA `saved_searches` table, one row a search.\n\n- Follows people to every device\n- Can be shared later\n  - with a team\n  - by link\n\n| | |\n|---|---|\n| **Work** | 1 day |\n| **Risk** | Low |" }),
+      option("User settings", "settings", { description: "A list inside the settings everyone already has.", preview: "## User settings\n\nAdds one field to the settings we already sync.\n\n1. No migration\n2. Gets slow past **about 200** searches\n\n> Good for a first version." }),
+      option("Search service", "service", { description: "Its own small service with an API other apps can call.", preview: "| Part | What changes |\n|:--|:--|\n| API | 4 new routes |\n| Database | Its own |\n| Deploy | A new job |\n\n**About a week**, and one more thing to keep running." }),
+    ] },
+  ] },
+  "question-sketch": { request: { source: "claude" }, questions: [
+    { id: "layout", header: "Layout", question: "Which layout should the billing settings page use?", options: [
+      option("Stacked cards (Recommended)", "cards", { description: "One scrolling column with plan, payment method and invoices as separate cards. Simple and works well on mobile.", preview: "```\n+------------------------------------+\n| Billing                            |\n+------------------------------------+\n| +--------------------------------+ |\n| | Plan: Pro   $20/mo    [Change] | |\n| +--------------------------------+ |\n| +--------------------------------+ |\n| | Visa •••• 4242        [Update] | |\n| +--------------------------------+ |\n| +--------------------------------+ |\n| | Invoices                       | |\n| | Dec 2026     $20.00      [PDF] | |\n| | Nov 2026     $20.00      [PDF] | |\n| +--------------------------------+ |\n+------------------------------------+\n```" }),
+      option("Tabbed sections", "tabs", { description: "Tabs for Plan, Payment and Invoices. Keeps each view focused, but only one section is visible at a time.", preview: "```\n+------------------------------------+\n| Billing                            |\n+------------------------------------+\n| [Plan]   Payment    Invoices       |\n| ------                             |\n|                                    |\n|  Current plan: Pro                 |\n|  $20 per month                     |\n|  Renews Jan 1, 2027                |\n|                                    |\n|  [Change plan]   [Cancel]          |\n|                                    |\n+------------------------------------+\n```" }),
+      option("Two columns", "columns", { description: "Invoice history in the main column, plan and payment in a sidebar. Shows everything at once on wide screens.", preview: "```\n+------------------------------------------+\n| Billing                                  |\n+---------------------------+--------------+\n| Invoices                  | Plan: Pro    |\n|                           | $20/mo       |\n| Dec 2026  $20.00   [PDF]  | [Change]     |\n| Nov 2026  $20.00   [PDF]  +--------------+\n| Oct 2026  $20.00   [PDF]  | Visa         |\n| Sep 2026  $20.00   [PDF]  | •••• 4242    |\n|                           | [Update]     |\n+---------------------------+--------------+\n```" }),
+    ] },
+  ] },
+  "question-code": { request: { source: "claude" }, questions: [
+    { id: "retry", header: "Retry helper", question: "How should the retry helper be written?", options: [
+      option("Async loop (Recommended)", "loop", { description: "A plain function. Simple to read and debug.", preview: "```ts\nexport async function retry<T>(\n  fn: () => Promise<T>,\n  attempts = 3,\n): Promise<T> {\n  for (let i = 1; ; i++) {\n    try {\n      return await fn();\n    } catch (err) {\n      if (i >= attempts) throw err;\n      await sleep(200 * 2 ** (i - 1));\n    }\n  }\n}\n```" }),
+      option("Wrapper", "wrapper", { description: "Wraps a function once and returns a retrying version.", preview: "```ts\nexport const withRetry =\n  <A extends unknown[], T>(\n    fn: (...args: A) => Promise<T>,\n    attempts = 3,\n  ) =>\n  (...args: A) =>\n    retry(() => fn(...args), attempts);\n\nconst getUser = withRetry(fetchUser);\n```" }),
+    ] },
+  ] },
+  "question-tools": { request: { source: "claude" }, questions: [
+    { id: "store", header: "Database", question: "Where should the saved searches live?", options: [
+      option("Postgres (Recommended)", "Postgres (Recommended)", { description: "Already in the project. One new table and a small migration." }),
+      option("Redis", "Redis", { description: "Fast to read, but it needs its own server and a backup plan." }),
+      option("SQLite in the app", "SQLite in the app", { description: "Works offline. Searches stay on that one computer." }),
+    ] },
+    { id: "model", header: "Model", question: "Which model should answer the search box?", options: [
+      option("Claude Haiku 5.5", "haiku"), option("GPT-6 Luna", "luna"), option("Gemini 4 Flash", "flash"),
+    ] },
+  ] },
+  "question-codex": { request: { source: "codex", blocking: false }, metadata: { dismissible: true }, questions: [
+    { id: "q0", header: "Question", question: "Which accent color should the dashboard use?", options: [
+      option("Indigo #4F46E5", "Indigo #4F46E5"), option("Teal #0D9488", "Teal #0D9488"), option("Amber #D97706", "Amber #D97706"),
+    ] },
+    { id: "q1", header: "Question", question: "Should the sidebar start open?", options: [option("Yes", "Yes"), option("No", "No")] },
+    { id: "q2", header: "Question", question: "What should the empty state say?" },
+  ] },
+  "question-yesno": { request: { source: "claude" }, questions: [
+    { id: "fix", header: "Tests", question: "The checkout test is flaky. Fix it in this pull request?", options: [option("Yes, fix it here", "yes"), option("No, leave it", "no")] },
+  ] },
+  "question-long": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "store", header: "Storage", question: "Where should the saved searches live?", options: [
+      option("In the browser", "browser", { description: "Fastest to build. They don't follow a person to another device.", preview: "localStorage.setItem('searches', JSON.stringify(list))" }),
+      option("In the account", "account", { description: "Follows them everywhere. Needs one new table and a small migration.", recommended: true, preview: "create table saved_searches (\n  user_id text,\n  query text\n);" }),
+      option("Both, account wins", "both", { description: "Works offline and syncs later." }),
+      option("Skip it for now", "skip"),
+    ] },
+  ] },
   "question-crowded": {
     request: { subagent: { name: "release-notes-writer-for-the-launch" } },
     metadata: { mcpElicitation: true, serverName: "acme-warehouse-reporting" },
@@ -77,6 +168,9 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
       { id: "second", header: "Notes", question: "Anything to say in the release notes?" },
     ],
   },
+  "question-many": { questions: ["Release order", "Code fixes", "Release notes", "Payment tests", "Price rules", "Dark mode", "Launch time", "Who to tell", "Rollback plan", "Screenshots", "Store listing", "Follow-ups"].map((header, index) => ({
+    id: `q${index}`, header, question: `Is this one right: ${header.toLowerCase()}?`, options: [option("Yes", "yes"), option("No", "no")],
+  })) },
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
@@ -84,7 +178,7 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   publish: { metadata: { [PROJECT_PUBLISH_METADATA_KEY]: { reason: "So the tests can run on every change.", suggestedName: "launch-site", suggestedOwner: "acme", defaultPrivate: true, githubConnected: true, currentStorageKind: "daex" } } },
   "cloud-linux": cloud("linux", "Start a lane on DAEX Cloud?", "Small computer (2 CPU, 4 GB). Small computers never use your credits.", "Start it", { detailLine: "If this repository's setup needs more than 4 GB, DAEX uses Medium (it uses 1 credit an hour) instead." }),
   "cloud-mac": cloud("mac", "Start a lane on a DAEX Cloud Mac?", "6 CPU, 8 GB, 20 GB drive · 5 credits a minute · 4 with ads", "Start the Mac"),
-  "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "Your agents reached today's limit of 20 new computers a day.", alwaysAllowOptions: [] }),
+  "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "DAEX couldn't verify your DAEX Cloud credits right now, so it asked first.", alwaysAllowOptions: [] }),
   "app-connect": { metadata: { [COMPOSIO_CONNECT_METADATA_KEY]: { toolkitSlug: "slack", appName: "Slack", reason: "To post the release notes in #launch.", redirectUrl: "https://example.com/connect", connectionId: "mock" } } },
   "app-mail": appAction([action("gmail", "Send email", "write", {
     To: "sam@example.com",
@@ -147,15 +241,22 @@ const HAND_OFFS: Record<string, Record<string, unknown>> = {
  * Preview only: `window.adeMockCard("connect-github")` raises that card in the
  * example scout's chat, so every card can be looked at without its real cause.
  */
-export function installBrowserMockCards(raise: (kind: string, event: Record<string, unknown>) => void): void {
-  (window as unknown as { adeMockCard?: (kind: string) => string[] }).adeMockCard = (kind) => {
+/** `adeMockCard("question-agent", { sessionId, source: "codex" })` raises it in an ordinary chat, asked by that agent. */
+export function installBrowserMockCards(raise: (kind: string, event: Record<string, unknown>, sessionId?: string) => void): void {
+  (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string; source?: string }) => string[] }).adeMockCard = (kind, at) => {
     const card = CARDS[kind];
     if (HAND_OFFS[kind]) {
-      raise(kind, HAND_OFFS[kind]);
+      raise(kind, HAND_OFFS[kind], at?.sessionId);
       return [];
     }
     if (!card) return [...Object.keys(CARDS), ...Object.keys(HAND_OFFS)];
     const itemId = `mock-card-${kind}`;
+    if (at?.sessionId) {
+      // An agent asks in the middle of its turn, through its own tool.
+      raise(kind, { type: "status", turnStatus: "started", turnId: `${itemId}-turn` }, at.sessionId);
+      raise(kind, { type: "tool_call", tool: "AskUserQuestion", args: {}, turnId: `${itemId}-turn`, itemId: `${itemId}-tool` }, at.sessionId);
+      raise(kind, { type: "activity", activity: "tool_calling", detail: "AskUserQuestion", turnId: `${itemId}-turn` }, at.sessionId);
+    }
     const questions = card.questions ?? [{ id: "decision", question: "Example card", allowsFreeform: false, options: [option("OK", "yes")] }];
     raise(kind, {
       type: "approval_request",
@@ -165,8 +266,9 @@ export function installBrowserMockCards(raise: (kind: string, event: Record<stri
         requestId: itemId, itemId, turnId: `${itemId}-turn`, source: "ade", kind: "structured_question",
         title: null, description: null, blocking: true, allowsFreeform: true, canProceedWithoutAnswer: false,
         providerMetadata: card.metadata ?? {}, questions, ...card.request,
+        ...(at?.source ? { source: at.source } : {}),
       } },
-    });
+    }, at?.sessionId);
     return [];
   };
 }

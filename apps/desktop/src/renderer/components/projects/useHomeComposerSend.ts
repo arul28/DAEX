@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { askBeforeLeaving } from "../../lib/askBeforeLeaving";
 import { notePendingHomeOperation, peekHomePromptHandoff, queueHomePromptHandoff, readPendingHomeOperation, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
 import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
 import type { HomePickerNewItem, HomePickerSelection } from "../home/homeProjectPickerModel";
@@ -155,6 +156,8 @@ export function useHomeComposerSend(args: {
       ...(onLaunchRejected ? { onLaunchRejected } : {}),
     };
 
+    // DAEX Web: only this tab has the message while its computer or project opens. The handoff asks from then on.
+    const stopAsking = webMode && (text.trim() || attachments.length) ? askBeforeLeaving(() => true) : null;
     try {
       if (target.kind === "personal") {
         try {
@@ -404,6 +407,7 @@ export function useHomeComposerSend(args: {
         return false;
       }
     } finally {
+      stopAsking?.();
       submittingRef.current = false;
       setSubmitting(false);
     }

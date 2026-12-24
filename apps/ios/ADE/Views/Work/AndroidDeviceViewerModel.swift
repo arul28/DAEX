@@ -201,7 +201,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
       endControl()
       return
     }
-    Task { await reconnect() }
+    Task { await stream.resume() }
   }
 
   func tick() {

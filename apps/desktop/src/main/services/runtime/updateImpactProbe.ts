@@ -40,6 +40,8 @@ export type UpdateImpactProbeDeps = {
   getUnsavedEditorCount?: () => number;
   /** True while voice dictation is recording in a desktop window. */
   isVoiceDictationActive?: () => boolean;
+  /** True while a desktop window is on a voice call. */
+  isVoiceCallActive?: () => boolean;
 };
 
 export type UpdateImpactProbe = {
@@ -178,10 +180,17 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
       } catch {
         voiceDictationActive = false;
       }
+      let voiceCallActive = false;
+      try {
+        voiceCallActive = deps.isVoiceCallActive?.() === true;
+      } catch {
+        voiceCallActive = false;
+      }
       return {
         ...impact,
         ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
         ...(voiceDictationActive ? { voiceDictationActive: true } : {}),
+        ...(voiceCallActive ? { voiceCallActive: true } : {}),
         ...(continueAfterRestart !== undefined ? { continueAfterRestart } : {}),
         connectedPhones,
       };

@@ -46,6 +46,20 @@ Ruled out:
   handing off, so the loop finds nothing.
 - **The download.** `update_downloaded` lands hours before any install.
 
+## After the relaunch
+
+The relaunched app reinstalls the background service, restarts it and checks the
+databases before anything can open a project. On one fast PC that took a median
+of 18 s over 36 full installs (47 s at most, about 11 s before 2026-12-14);
+slower PCs often need 30 to 60 s, and some have needed minutes. Two thirds of it
+passes before the new brain starts. What the windows show meanwhile is in
+[the update transaction](../features/onboarding-and-settings/desktop-auto-update.md#applying-an-update-is-one-transaction).
+
+- `autoUpdate.post_update_transaction_wait_timeout` in `ade-update.jsonl`: the
+  update took longer than 30 s, so the launch left its opens to the windows.
+- `project.open.refused_during_update` in `project-open.jsonl`: an open that had
+  to wait. `project.open.done` for the same folder follows when it opened.
+
 ## The relaunch depends on a silent install
 
 The NSIS target is the assisted installer (`oneClick: false`,
@@ -76,4 +90,6 @@ changed nothing.
 
 ## Open
 
+- Why the relaunch's service install got about 6 s slower on 2026-12-14
+  (between 1.2.145-beta.9 and 1.2.145-beta.11).
 - Why extraction of about 800 MB takes most of the 42-44 s on a fast disk.

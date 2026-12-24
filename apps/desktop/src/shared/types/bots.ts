@@ -480,6 +480,13 @@ export type BotQueuedSend = {
   wake: { state: "awake" | "waking" | "launching" | "moving"; launchId: string | null };
 };
 
+/** A send to a scout whose DAEX Cloud computer was deleted: nothing took it, and it needs a new computer first. */
+export type BotComputerGoneSend = { queued: false; computerGone: true };
+
+export function isBotComputerGoneSend(value: unknown): value is BotComputerGoneSend {
+  return Boolean(value) && typeof value === "object" && (value as { computerGone?: unknown }).computerGone === true;
+}
+
 /** The account's queue took it. A message that joined a running turn answers `queued` too, with a `steerId` and no `messageId`. */
 export function isBotQueuedSend(value: unknown): value is BotQueuedSend {
   return Boolean(value) && typeof value === "object" && (value as { queued?: unknown }).queued === true
@@ -514,7 +521,8 @@ export type BotAskArgs = {
  * - `hops`: passed on more than `BOT_ASK_MAX_HOPS` times.
  * - `unknown_bot` / `deleted`: no such bot on the account (or it was deleted).
  * - `home_offline`: its home is one of the person's computers and it is off.
- *   A cloud home never answers this: the account's queue keeps the ask and wakes it.
+ *   A cloud home answers it only when nothing can wake its computer (it is
+ *   signed out, say): else the account's queue keeps the ask and wakes it.
  * - `rate_limited`: `BOT_ASKS_PER_BOT_PER_DAY`.
  * - `self`: a bot asked itself.
  */

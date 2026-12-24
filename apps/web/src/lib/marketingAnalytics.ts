@@ -33,6 +33,7 @@ export const MARKETING_SCREENS = {
   PRODUCT_SCOUTS: "product_scouts",
   PRODUCT_TESTING: "product_testing",
   PRODUCT_PRS: "product_prs",
+  PRODUCT_UPSTREAM: "product_upstream",
   NOT_FOUND: "not_found",
 } as const;
 
@@ -83,6 +84,9 @@ export const MARKETING_FEATURES = {
   CHOOSE_AD_PRICES: "choose_ad_prices",
   // The home feature wall's "See every feature" button.
   VIEW_ALL_FEATURES: "view_all_features",
+  // `/upstream`: a maintainer's steps. The project itself is never sent.
+  UPSTREAM_CREATE_RULES: "upstream_create_rules",
+  UPSTREAM_SUBMIT_PROJECT: "upstream_submit_project",
   // Install dialog. The dialog captures its own open event so every trigger
   // (hero, back cover, header, footer) reports the same feature regardless of
   // which CTA label it also carries.
@@ -150,6 +154,11 @@ export const MARKETING_CTA_LABELS = {
   IOS_SPOTLIGHT: "ios_spotlight",
   // A link to `/pricing` that is a call to action (the home page's last band).
   VIEW_PRICING: "view_pricing",
+  // `/upstream`: to the open issues, one issue in the web app, any free issue, and the form for a project.
+  UPSTREAM_SEE_ISSUES: "upstream_see_issues",
+  UPSTREAM_START_ISSUE: "upstream_start_issue",
+  UPSTREAM_RANDOM_ISSUE: "upstream_random_issue",
+  UPSTREAM_ADD_PROJECT: "upstream_add_project",
 } as const;
 
 export type MarketingCtaLabel = (typeof MARKETING_CTA_LABELS)[keyof typeof MARKETING_CTA_LABELS];
@@ -238,6 +247,7 @@ const SCREEN_BY_PATH: Readonly<Record<string, MarketingScreen | null>> = Object.
   "/scouts": MARKETING_SCREENS.PRODUCT_SCOUTS,
   "/testing": MARKETING_SCREENS.PRODUCT_TESTING,
   "/prs": MARKETING_SCREENS.PRODUCT_PRS,
+  "/upstream": MARKETING_SCREENS.PRODUCT_UPSTREAM,
 });
 
 const ALLOWED_FEATURES = new Set<string>(Object.values(MARKETING_FEATURES));

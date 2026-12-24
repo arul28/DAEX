@@ -65,7 +65,7 @@ func workChatAccountRoomLeft(_ account: ProviderAccount, quota: MobileUsageQuota
 }
 
 struct WorkChatAccountNote: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let provider: String
   let instanceId: String?
   let presetId: String?

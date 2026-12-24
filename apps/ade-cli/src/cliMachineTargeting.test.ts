@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMultiProjectRpcRequestHandler } from "./multiProjectRpcServer";
 import { buildCliPlan, parseCliArgs, runCli } from "./cli";
 import { runMachineHealth } from "./cliCloudHealth";
 import { cloudDeleteFreezeRefusal, freezeCloudComputerForSleep, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
@@ -673,5 +674,113 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     } finally {
       liftCloudSleepFreeze();
     }
+  });
+
+  it("retries a remote machine call while the first work copy is preparing", async () => {
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}-copy-retry` : path.join(dir, "copy-retry.sock");
+    let calls = 0;
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string };
+          if (message.id === undefined) continue;
+          if (message.method === "ade/initialize") {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } } })}\n`);
+          } else if (message.method === "machines.call") {
+            calls += 1;
+            if (calls === 1) {
+              socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Still copying files", data: { code: "work_copy_preparing" } } })}\n`);
+            } else {
+              socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { machine: { name: "Cloud Mac" }, result: { ok: true, lanes: [] } } })}\n`);
+            }
+          } else {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} })}\n`);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    const origSetTimeout = globalThis.setTimeout;
+    let shortenedRetrySleep = false;
+    const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      if (calls === 1 && !shortenedRetrySleep && ms === 5_000) {
+        shortenedRetrySleep = true;
+        return origSetTimeout(fn, 1, ...rest);
+      }
+      return origSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout);
+    try {
+      const result = await runCli(["--socket", socketPath, "lanes", "list", "--machine", "Cloud Mac", "--json"]);
+      expect(result.exitCode).toBe(0);
+      expect(calls).toBe(2);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it("enforces the person's device pick across machines: runs on the picked computer, refuses another, and fails closed if the chat cannot be located", async () => {
+    const MACHINE_B = "bbbbbbbbbbbbbbbb";
+    const MACHINE_C = "cccccccccccccccc";
+    const reached: string[] = [];
+    const bridgeCall = vi.fn(async (req: { machine: string; authorize?: (t: { machineKey: string; onMac: boolean; ownRunner: boolean }) => Promise<void> }) => {
+      const key = req.machine === "Linux Box B" ? MACHINE_B : MACHINE_C;
+      await req.authorize?.({ machineKey: key, onMac: false, ownRunner: false });
+      reached.push(key);
+      return { machine: { machineKey: key, name: req.machine }, project: null, result: { ok: true, ranOn: key } };
+    });
+    const callAndroid = (handler: ReturnType<typeof createMultiProjectRpcRequestHandler>, machine: string, id: number) => handler({
+      jsonrpc: "2.0",
+      id,
+      method: "machines.call",
+      params: {
+        machine,
+        scope: { kind: "anyProject" },
+        request: { method: "ade/actions/call", params: { name: "run_ade_action", arguments: { domain: "android_emulator", action: "boot", args: {} } } },
+      },
+    });
+    const makeHandler = (chatSessionId: string, locateChat: (id: string) => Promise<{ scope: { kind: "project"; projectId: string }; runtime: never } | null>) => {
+      const handler = createMultiProjectRpcRequestHandler({
+        serverVersion: "test",
+        agentMachineBridge: { call: bridgeCall as never, listMachines: vi.fn() },
+        crossScopeChats: { rememberLocalCaller: vi.fn(), recordRemoteChild: vi.fn(), acceptRemoteWake: vi.fn(), locateChat: locateChat as never, findChat: vi.fn(async () => null) },
+        getAccountUserId: () => "user-1",
+      });
+      return { handler, init: handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId } } }) };
+    };
+
+    // 1. Fail closed when the chat's project/picks cannot be located.
+    const unlocated = makeHandler("chat-missing", async () => null);
+    await unlocated.init;
+    await expect(callAndroid(unlocated.handler, "Linux Box B", 1)).rejects.toThrow(/couldn't verify where this chat's device work is allowed to run/i);
+    expect(reached).toEqual([]);
+    unlocated.handler.dispose();
+
+    // 2. Picked computer runs; any other computer is refused before anything leaves Brain A.
+    const pick = { place: `machine:${MACHINE_B}`, label: "Linux Box B", price: null, at: Date.now() };
+    const runtime = {
+      projectId: "proj-1",
+      projectRoot: dir,
+      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      sessionService: { get: vi.fn((id: string) => (id === "chat-1" ? { id, toolType: "claude-chat", laneId: "lane-1" } : null)) },
+      agentChatService: {
+        getSessionOrchestrationParentId: vi.fn(() => null),
+        getChatDevicePick: vi.fn((id: string, kind: string) => (id === "chat-1" && kind === "android" ? pick : null)),
+        setChatDevicePick: vi.fn(), getChatDevicePickHold: vi.fn(() => null), setChatDevicePickHold: vi.fn(), closeStaleDeviceCards: vi.fn(), openDeviceCards: vi.fn(() => []),
+        respondToDaexCard: vi.fn(), tellAgentAnswer: vi.fn(), queueAgentNote: vi.fn(), getActiveTurnId: vi.fn(() => null),
+        getSessionSummary: vi.fn(async () => null), emitAdeCard: vi.fn(async () => {}), getDevicePickLine: vi.fn(() => null),
+        setDevicePickHost: vi.fn(), permissionLevelOf: vi.fn(() => null), remoteTurnIdOf: vi.fn(() => null),
+      },
+    };
+    const home = makeHandler("chat-1", async () => ({ scope: { kind: "project", projectId: "proj-1" }, runtime: runtime as never }));
+    await home.init;
+    await expect(callAndroid(home.handler, "Linux Box B", 2)).resolves.toMatchObject({ result: { ok: true, ranOn: MACHINE_B } });
+    await expect(callAndroid(home.handler, "Linux Box C", 3)).rejects.toThrow(/Linux Box B/);
+    expect(reached).toEqual([MACHINE_B]);
+    home.handler.dispose();
   });
 });

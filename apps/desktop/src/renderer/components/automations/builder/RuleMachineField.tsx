@@ -147,8 +147,8 @@ export function RuleMachineField({
       {onCloud ? (
         <div className="space-y-1 text-[10.5px] text-muted-fg/60" data-testid="automation-machine-cloud">
           <p>
-            {BRAND.CLOUD_NAME} watches its schedule or webhook and starts each run on a new computer of its own, as an unattended
-            agent under your agent limits. After the run its work is pushed and the computer is freed; its lane stays.
+            {BRAND.CLOUD_NAME} watches its schedule or webhook and starts each run on a new computer of its own. After the run
+            its work is pushed and the computer is freed; its lane stays.
           </p>
           {cloudHome?.problem ? (
             <div data-testid="automation-cloud-home-problem">

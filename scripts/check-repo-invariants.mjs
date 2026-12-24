@@ -35,6 +35,9 @@
  *  11. Desktop code never reads a bare `app.getVersion()`: after a fast layer
  *      update it still answers the shell binary's version. Each read says which
  *      version it means with `effectiveAppVersion(...)` or `shellAppVersion(...)`.
+ *  12. The account server's address and the sign-in service come from this
+ *      computer's environment, else DAEX's own, in one place
+ *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -709,6 +712,27 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const SETTINGS_FILES = String.raw`(?:local(?:\.secret)?\.yaml|ade\.yaml|new-lane-settings\.json|project-record\.json|automation-rules\.state\.json|(?:secrets(?:\/|"\s*,\s*"))?lane-template-secrets\.json)`;
+// `path.join(adeDir, "local.yaml")`, `".ade/local.yaml"` and `${root}/.daex/local.yaml`.
+const SETTINGS_IN_PROJECT_FOLDER = new RegExp(
+  String.raw`(?:adeDir|AdeDir\([^()]*\)|"\.(?:ade|daex)")\s*,\s*"${SETTINGS_FILES}"|(?:"[^"\n]*|\}\/)\.(?:ade|daex)\/${SETTINGS_FILES}["\x60]`, "g");
+
+/** A project's settings are in DAEX's home (`projectHome.ts`). A reader of the project folder would take them from a repository. */
+export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of ["apps/desktop/src/main", "apps/ade-cli/src"]) {
+    const srcDir = path.join(root, rel);
+    if (!fs.existsSync(srcDir)) continue;
+    for (const { file, text } of readSources(srcDir)) {
+      for (const match of text.matchAll(SETTINGS_IN_PROJECT_FOLDER)) {
+        const line = text.slice(0, match.index).split("\n").length;
+        errors.push(`${path.relative(root, file).split(path.sep).join("/")}:${line}: read a project's settings from \`openLocalProjectHome\` or \`findProjectHome\` (projectHome.ts), never from the project folder.`);
+      }
+    }
+  }
+  return errors;
+}
+
 const RENDERER_SRC_REL = "apps/desktop/src/renderer";
 const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
@@ -793,6 +817,35 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
           `${rel}: \`${line}\` reads a bare app.getVersion(). Use effectiveAppVersion(app.getVersion()) for the version that runs, ` +
             "or shellAppVersion(app.getVersion()) for the installed shell binary.",
         );
+      }
+    }
+  }
+  return errors;
+}
+
+const ACCOUNT_ADDRESS_REL = "apps/ade-cli/src/services/account/sharedAccountAuthService.ts";
+/** Each of these reads the environment itself and checks the address the same way. */
+const ACCOUNT_ADDRESS_READERS = new Set([
+  ACCOUNT_ADDRESS_REL,
+  "apps/ade-cli/src/services/account/accountAuthService.ts",
+  "apps/ade-cli/src/services/account/accountMachineDirectoryService.ts",
+  "apps/desktop/src/main/services/diagnostics/autoDiagnosticsService.ts",
+  "apps/desktop/src/main/services/usage/usageResearchUploader.ts",
+]);
+
+/** A client asks `getSharedAccountDirectoryBaseUrl()` where to send the account token; it never works it out. */
+export function checkAccountAddressSource(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const top of ["apps/ade-cli/src", "apps/desktop/src/main"]) {
+    if (!fs.existsSync(path.join(root, top))) continue;
+    for (const { file, text } of readSources(path.join(root, top))) {
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (rel === ACCOUNT_ADDRESS_REL && /project(?:Root|Secret)/i.test(withoutComments(text))) {
+        errors.push(`${rel}: the account server's address must not depend on a project (found projectRoot or projectSecret).`);
+      }
+      if (ACCOUNT_ADDRESS_READERS.has(rel)) continue;
+      if (/\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/.test(withoutComments(text))) {
+        errors.push(`${rel}: reads the account server's address itself. Use getSharedAccountDirectoryBaseUrl().`);
       }
     }
   }
@@ -1162,15 +1215,77 @@ const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEW
  * pointing at nothing, with no Cancel, and long text in it is cut off.
  */
 export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
-  const errors = [];
+  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/)
+    .map((file) => `${file}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+}
+
+/**
+ * SwiftUI can't watch one key with a dot in its name, and ours all have one:
+ * every `UserDefaults` write then redraws every view with an `@AppStorage`,
+ * hidden tabs too. `@SavedSetting` redraws a view for its own value only.
+ */
+export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
+  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/)
+    .map((file) => `${file}: use @SavedSetting instead of @AppStorage.`);
+}
+
+function iosSourcesUsing(root, word, pattern) {
+  const files = [];
   const walk = (folder) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith(".swift")) {
         const text = fs.readFileSync(full, "utf8");
-        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\s*\(/.test(withoutComments(text))) continue;
-        errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+        if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, full));
+      }
+    }
+  };
+  for (const rel of IOS_APP_SOURCES_RELS) {
+    const dir = path.join(root, rel);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return files;
+}
+
+/**
+ * iOS draws part of an SVG wrong when three or more arcs share one command and
+ * a flag touches what follows it ("a1 1 0 012-3 1 1 0 012-3 1 1 0 012-3").
+ * One or two arcs are read right, and so is every form with the flags apart.
+ * Browsers read them all, so nobody notices on desktop.
+ */
+export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
+  const errors = [];
+  const NUMBER = "[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?";
+  const SEP = "[\\s,]*";
+  // One arc: radii, rotation, the two flags, the end point.
+  const arc = new RegExp(
+    `^${SEP}${NUMBER}${SEP}${NUMBER}${SEP}${NUMBER}${SEP}[01](?<gap>${SEP})[01](?=(?<next>.))${SEP}${NUMBER}${SEP}${NUMBER}`,
+  );
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".svg")) continue;
+      const text = fs.readFileSync(full, "utf8");
+      const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
+        [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
+          let arcs = 0;
+          let touching = false;
+          let rest = args;
+          for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
+            arcs += 1;
+            // "0 1-3" is fine: the sign starts the next number.
+            touching ||= !hit.groups.gap || /[\d.]/.test(hit.groups.next);
+            rest = rest.slice(hit[0].length);
+          }
+          return arcs > 2 && touching;
+        }));
+      if (squeezed) {
+        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws chained arcs wrong without it.`);
       }
     }
   };
@@ -1321,8 +1436,10 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkKvDbSchemaFingerprintCoverage(root),
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
+    ...checkNoSettingsFromProjectFolder(root),
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
+    ...checkAccountAddressSource(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
@@ -1331,6 +1448,8 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkIosNoAppStorage(root),
+    ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
     ...checkSettingsMap(root),

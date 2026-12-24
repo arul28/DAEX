@@ -142,6 +142,12 @@ export type IosSimulatorStatus = {
 export type IosSimulatorStatusArgs = {
   laneId?: string | null;
   chatSessionId?: string | null;
+  /**
+   * For what shows with a chat (cards, pills, the tool's place in a menu): a
+   * lane that uses no simulator is answered with no `simctl` run, and with no
+   * `activeDevice`. An older brain ignores it and answers in full.
+   */
+  known?: boolean | null;
 };
 
 /**
@@ -2902,6 +2908,8 @@ export type AppleDeviceListArgs = {
   laneId?: string | null;
   chatSessionId?: string | null;
   installed?: boolean | null;
+  /** The caller wants this lane's device only: `installed` stays empty for a lane that uses none (`IosSimulatorStatusArgs.known`). */
+  known?: boolean | null;
   /**
    * Also measure what CoreSimulator's device store costs on disk.
    *

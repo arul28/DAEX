@@ -123,6 +123,8 @@ type ChatCommandMenuProps = {
   modelOptions?: ComposerModelSuggestion[];
   /** This machine's model list is being read; the @ menu says so in a quiet row. */
   modelsLoading?: boolean;
+  /** Why the model list may lack some of the computer's models; the @ menu says it in a quiet row. */
+  modelsPartialNote?: string | null;
   /** Model ids picked recently, newest first; matching ones lead the Models section. */
   recentModelIds?: readonly string[];
   /** Present when DAEX Cloud is available: adds one `DAEX Cloud` row to Machines that inserts a segmented `@cloud:` chip. */
@@ -476,7 +478,7 @@ function getViewportMenuStyle(anchor: NonNullable<ChatCommandMenuProps["anchor"]
 
 export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenuProps>(
   function ChatCommandMenu(
-    { trigger, slashCommands, onFileSearch, onMentionSearch, onPrSearch, modelOptions, modelsLoading = false, recentModelIds, cloudOption = null, anchor, onSelect, onClose, onNoMatches },
+    { trigger, slashCommands, onFileSearch, onMentionSearch, onPrSearch, modelOptions, modelsLoading = false, modelsPartialNote = null, recentModelIds, cloudOption = null, anchor, onSelect, onClose, onNoMatches },
     ref,
   ) {
     const [selectedIndex, setSelectedIndex] = useState(0);
@@ -750,6 +752,8 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
     const loading = fileLoading || mentionLoading || prLoading;
     // Models are part of a plain @ search only (a kind word narrows them out).
     const atModelsLoading = isAtTrigger && !atFilter.kind && modelsLoading;
+    // One word can be the name of a model that this list lacks. More words are a sentence.
+    const atModelsNote = isAtTrigger && !atFilter.kind && !modelsLoading && query.length > 0 && !/\s/.test(query) ? modelsPartialNote : null;
 
     // ---- Dead-query dismissal ----
     // An @ query that settles with zero rows is reported once so the owner can
@@ -769,11 +773,12 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
       }
       // A failed file search shows its sentence; it is not a dead query.
       // A model list still being read can still match: not a dead query yet.
-      if (!trigger.query.trim() || loading || atModelsLoading || items.length > 0 || (trigger.type === "at" && fileError)) return;
+      // A list that may lack models says so.
+      if (!trigger.query.trim() || loading || atModelsLoading || atModelsNote || items.length > 0 || (trigger.type === "at" && fileError)) return;
       if (reportedEmptyQueryRef.current === trigger.query) return;
       reportedEmptyQueryRef.current = trigger.query;
       onNoMatches?.(trigger);
-    }, [trigger, canSearchAt, loading, atModelsLoading, items.length, onNoMatches, onPrSearch, fileError]);
+    }, [trigger, canSearchAt, loading, atModelsLoading, atModelsNote, items.length, onNoMatches, onPrSearch, fileError]);
 
     // One empty-state message; the branches are mutually exclusive by construction.
     const emptyMessage = !trigger || loading || (atModelsLoading && items.length === 0)
@@ -862,6 +867,9 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                   <span className="text-[11px] text-fg/30">Loading models…</span>
                 </div>
               )}
+
+              {/* The computer can't be asked, and its last known list may be short */}
+              {atModelsNote && <div role="note" className="px-3 py-2 text-[11px] text-fg/40">{atModelsNote}</div>}
 
               {/* Empty state */}
               {emptyMessage && <div className="px-3 py-2 text-[11px] text-fg/30">{emptyMessage}</div>}

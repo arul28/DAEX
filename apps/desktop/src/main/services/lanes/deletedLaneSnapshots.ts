@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { GitTimeoutError, runGit, runGitOrThrow } from "../git/git";
+import { gitStdoutOrThrow, GitTimeoutError, runGit, runGitOrThrow } from "../git/git";
 import { GIT_TREE_WRITE_TIMEOUT_MS } from "../git/gitTimeouts";
+import { copyGitIndex } from "../git/privateIndex";
 import { describeUnsavedNestedRepoWork, describeWorkInOtherRepos } from "../git/worktreeState";
+import { readStagedVersionCommit, stagedBranchName } from "../chat/handoffGitBundle";
 import type { Logger } from "../logging/logger";
 import { DELETED_LANE_KEEP_DAYS } from "../../../shared/laneCleanup";
 import { DEFAULT_LANE_BRANCH_PREFIX, laneBranchSlug } from "../../../shared/laneBranchName";
@@ -17,7 +19,8 @@ import { BRAND } from "../../../shared/brand";
  * deleting the branch drops commits no other branch or remote holds. Before
  * either happens the delete writes one commit holding everything (the branch
  * tip as its parent, the working tree, staged or not, untracked included, as
- * its tree) under `refs/ade/deleted-lanes/<epochMs>-<laneId>`. Git keeps the
+ * its tree) under `refs/ade/deleted-lanes/<epochMs>-<laneId>`. A staged version
+ * that the files no longer hold is one more parent. Git keeps the
  * commits alive through that ref; Recently deleted lists it and restores it
  * as a new lane. Refs older than DELETED_LANE_KEEP_DAYS are pruned.
  */
@@ -27,6 +30,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SNAPSHOT_TIMEOUT_MS = 120_000;
 const READ_TIMEOUT_MS = 15_000;
 const RAW_DIFF_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+const LIST_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 
 /** Commits are written as DAEX, so a machine with no git identity can still save. */
 const SNAPSHOT_IDENTITY_ENV: NodeJS.ProcessEnv = {
@@ -158,7 +162,7 @@ async function writeWorkingTree(worktreePath: string): Promise<string> {
       const absolute = path.isAbsolute(indexPath) ? indexPath : path.join(worktreePath, indexPath);
       // A copy keeps git's stat cache, so only changed files are hashed again.
       try {
-        await fs.promises.copyFile(absolute, tempIndex);
+        copyGitIndex(absolute, tempIndex);
       } catch {
         // No index yet (a fresh checkout): `add -A` builds one from scratch.
       }
@@ -239,6 +243,9 @@ export async function saveDeletedLaneSnapshot(args: {
     extraTips.push({ label: "previous", commit: branchTip });
   }
   if (!uncommitted && !tipAtRisk && extraTips.length === 0) return null;
+  // The files as they are on disk do not hold a version that was staged and then edited further.
+  const staged = uncommitted && args.worktreePath ? await readStagedVersionCommit({ worktreePath: args.worktreePath }) : null;
+  if (staged) extraTips.push({ label: "staged", commit: staged });
 
   const tree = uncommitted && args.worktreePath
     ? await writeWorkingTree(args.worktreePath).catch((error: unknown) => {
@@ -300,7 +307,7 @@ function readTrailer(body: string, key: string): string | null {
 
 function readExtraTips(body: string): DeletedLaneTip[] {
   const tips: DeletedLaneTip[] = [];
-  for (const match of body.matchAll(new RegExp(`^${trailerKeyPattern(TRAILER.extraTip)}: (remote|previous) ([0-9a-f]+)$`, "gm"))) {
+  for (const match of body.matchAll(new RegExp(`^${trailerKeyPattern(TRAILER.extraTip)}: (remote|previous|staged) ([0-9a-f]+)$`, "gm"))) {
     tips.push({ label: match[1] as DeletedLaneTip["label"], commit: match[2]! });
   }
   return tips;
@@ -308,10 +315,12 @@ function readExtraTips(body: string): DeletedLaneTip[] {
 
 /** Every saved lane, newest first. Refs ADE did not write are skipped. */
 export async function listDeletedLaneSnapshots(projectRoot: string): Promise<DeletedLaneSnapshot[]> {
-  const stdout = await runGitOrThrow(
-    ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(contents)%1e", DELETED_LANE_REF_PREFIX],
-    { cwd: projectRoot, timeoutMs: READ_TIMEOUT_MS },
-  );
+  const args = ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(contents)%1e", DELETED_LANE_REF_PREFIX];
+  const opts = { cwd: projectRoot, timeoutMs: READ_TIMEOUT_MS, maxOutputBytes: LIST_MAX_OUTPUT_BYTES };
+  const listed = await runGit(args, opts);
+  const stdout = gitStdoutOrThrow(listed, args, opts);
+  // A saved lane missing from the list would read as no work left behind.
+  if (listed.stdoutTruncated) throw new Error(`There are too many saved lanes for ${BRAND.NAME} to list.`);
   const snapshots: DeletedLaneSnapshot[] = [];
   for (const record of stdout.split("\x1e")) {
     const [refname, commit, body] = record.replace(/^\s+/, "").split("\0");
@@ -336,6 +345,15 @@ export async function listDeletedLaneSnapshots(projectRoot: string): Promise<Del
     });
   }
   return snapshots.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+}
+
+/**
+ * What a reclaim set aside of a lane that still exists, newest first: the
+ * uncommitted files of its folder (and commits of a folder off its branch).
+ * Nothing else holds them until `putBackFreedLaneWork` brought them back.
+ */
+export async function listFreedLaneSaves(projectRoot: string, laneId: string): Promise<DeletedLaneSnapshot[]> {
+  return (await listDeletedLaneSnapshots(projectRoot)).filter((entry) => entry.laneId === laneId && entry.kind === "freed");
 }
 
 export async function findDeletedLaneSnapshot(projectRoot: string, id: string): Promise<DeletedLaneSnapshot | null> {
@@ -414,6 +432,16 @@ export async function applySavedLaneFiles(
   });
 }
 
+/** The staged version a save kept, on a branch of its own unless a branch has it. */
+async function makeStagedBranch(projectRoot: string, snapshot: DeletedLaneSnapshot): Promise<void> {
+  const staged = snapshot.extraTips.find((tip) => tip.label === "staged");
+  if (!staged) return;
+  const holding = await runGitOrThrow(["for-each-ref", "--count=1", `--contains=${staged.commit}`, "refs/heads"], { cwd: projectRoot, timeoutMs: READ_TIMEOUT_MS });
+  if (holding.trim()) return;
+  const name = await freeBranchName(projectRoot, stagedBranchName(snapshot.branchName));
+  await runGitOrThrow(["branch", "--no-track", name, staged.commit], { cwd: projectRoot, timeoutMs: READ_TIMEOUT_MS });
+}
+
 /** Drops the save once everything came back; otherwise it stays to try again. */
 export async function finishLaneRestore(
   projectRoot: string,
@@ -423,7 +451,7 @@ export async function finishLaneRestore(
   result: RestoredLaneFiles,
 ): Promise<void> {
   if (result.restored) {
-    await removeDeletedLaneSnapshot(projectRoot, snapshot.id).catch((error) => {
+    await makeStagedBranch(projectRoot, snapshot).then(() => removeDeletedLaneSnapshot(projectRoot, snapshot.id)).catch((error) => {
       logger.warn("lane.deleted_snapshot.remove_after_restore_failed", { id: snapshot.id, error: error instanceof Error ? error.message : String(error) });
     });
   } else {
@@ -444,7 +472,7 @@ export async function putBackFreedLaneWork(
 ): Promise<RestoredLaneFiles | null> {
   let saved: DeletedLaneSnapshot | undefined;
   try {
-    saved = (await listDeletedLaneSnapshots(projectRoot)).find((entry) => entry.laneId === laneId && entry.kind === "freed");
+    [saved] = await listFreedLaneSaves(projectRoot, laneId);
   } catch (error) {
     logger.warn("lane.deleted_snapshot.list_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     return null;

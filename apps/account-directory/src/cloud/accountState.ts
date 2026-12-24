@@ -9,7 +9,7 @@ import { adsCountryHas } from "./gravity";
 import { CREDIT_SCALE, PHONE_MILLI_PER_MINUTE_V3 } from "./plans";
 import { sponsoredRequester } from "./sponsoredConsent";
 import { timedWakesCancelledOf } from "./accountNotices";
-import type { CloudAccountState } from "./contract";
+import type { CloudAccountState, CloudUpstreamCredits } from "./contract";
 import { knowsPricingV3 } from "./http";
 import { RECENT_USE_DAYS, recentUsedMilli } from "./diskUsage";
 import { freePlanOf } from "./freePlan";
@@ -41,6 +41,7 @@ import {
   shownPlanIdOf,
   shownRulesOf,
   stripeRules,
+  upstreamCreditsOf,
   withBotLinks,
   type AccountRow,
   type CloudEnv,
@@ -81,7 +82,7 @@ async function recentlyDeletedInstanceIds(env: CloudEnv, userId: string, now: nu
 
 export type AccountStatePreloaded = {
   account?: AccountRow;
-  snapshot?: { shownComputers: ComputerRow[]; liveUsedMilli: number };
+  snapshot?: { shownComputers: ComputerRow[]; liveUsedMilli: number; upstreamCredits?: CloudUpstreamCredits | null };
   settings?: CloudSettings;
   macShown?: boolean;
 };
@@ -108,11 +109,16 @@ export async function buildAccountState(
     phoneAccessRead,
   ] = await Promise.all([
     preloadedSnapshot
-      ? Promise.resolve({ computers: preloadedSnapshot.shownComputers, live: preloadedSnapshot.liveUsedMilli })
+      ? Promise.resolve({
+          computers: preloadedSnapshot.shownComputers,
+          live: preloadedSnapshot.liveUsedMilli,
+          upstreamCredits: preloadedSnapshot.upstreamCredits ?? upstreamCreditsOf(account, preloadedSnapshot.shownComputers, now),
+        })
       : accountWithUnsettledPhones(env, userId, now).then(async (read) => {
           const shown = await withBotLinks(env, read.computers.filter((computer) => computer.mac_delete_after_save_at == null));
           const live = read.liveUsedMilli ?? liveUsedMilli(account, [], now);
-          return { computers: shown, live };
+          const upstreamCredits = read.upstreamCredits ?? upstreamCreditsOf(account, read.computers, now);
+          return { computers: shown, live, upstreamCredits };
         }),
     recentlyDeletedInstanceIds(env, userId, now),
     recentUsedMilli(env, userId, now),
@@ -134,7 +140,7 @@ export async function buildAccountState(
       return null;
     }),
   ]);
-  const { computers, live } = snapshot;
+  const { computers, live, upstreamCredits } = snapshot;
   // What the person sees follows the account test tool's plan (`ownerAccounts.ts`); billing below stays the real plan.
   const rules = shownRulesOf(account);
   const shownPlan = shownPlanIdOf(account);
@@ -221,7 +227,7 @@ export async function buildAccountState(
       )
     : undefined;
   return {
-    ...(upstream ? { upstream } : {}),
+    ...(upstream ? { upstream: { ...upstream, credits: upstreamCredits } } : {}),
     freeGithubGate: settings?.free_github_gate ?? "on",
     ...(pricing && knowsV3 ? { pricing } : {}),
     ...(sponsored ? { sponsored } : {}),

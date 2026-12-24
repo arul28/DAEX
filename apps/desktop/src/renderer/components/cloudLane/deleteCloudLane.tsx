@@ -418,15 +418,20 @@ function KeepChatsChoice({ initial, onChange }: { initial: boolean; onChange: (v
   return <KeepChatsCheckbox checked={checked} onChange={(value) => { setChecked(value); onChange(value); }} />;
 }
 
+/** A computer can hold many branches that no lane names, so the list says how many there are and names the first. */
+const UNPUSHED_SHOWN = 8;
+
 function UnpushedList({ lanes }: { lanes: readonly CloudLaneWorkLane[] }) {
+  const more = lanes.length - UNPUSHED_SHOWN;
   return (
     <ul className="adecl-unpushed">
-      {lanes.map((lane) => (
+      {lanes.slice(0, UNPUSHED_SHOWN).map((lane) => (
         <li key={lane.laneId}>
           <b>{cloudWorkLaneName(lane)}</b>
           <span>{unpushedText(lane)}</span>
         </li>
       ))}
+      {more > 0 ? <li><span>and {more} more ({lanes.length} in all)</span></li> : null}
     </ul>
   );
 }

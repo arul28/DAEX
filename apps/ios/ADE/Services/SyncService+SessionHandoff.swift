@@ -61,7 +61,7 @@ extension SyncService {
       try requireInvokableRemoteAction(chatActionName(projectAction, sessionId: sessionId))
       return
     }
-    guard connection.isLive, connection.supportsAction(projectAction) else {
+    guard connection.presentedLink.showsLive, connection.supportsAction(projectAction) else {
       throw NSError(
         domain: "ADE",
         code: 15,
@@ -303,7 +303,13 @@ extension SyncService {
        laneMoveActionAvailable("chat.getCrossMachineBatchMove", route: route) {
       return nil
     }
-    let raw = try await sendLaneMoveCommand(action, args: ["batchId": batchId], route: route)
+    // It fetches, then reads every lane of every project on that computer.
+    let raw = try await sendLaneMoveCommand(
+      action,
+      args: ["batchId": batchId],
+      route: route,
+      timeoutNanoseconds: 180_000_000_000
+    )
     return try decode(raw, as: LaneMoveSourceChange.self)
   }
 
@@ -378,7 +384,7 @@ extension SyncService {
     if let projectId = activeProjectId, !isCloudFleetKey(focusedMachineKey) {
       let route = LaneMoveRoute(machineKey: focusedMachineKey, projectId: projectId, rootPath: activeProject?.rootPath)
       let name = focusedMachineDisplayName
-      let why = reason(online: connectionState == .connected, name: name, route: route)
+      let why = reason(online: presentedLink.showsLive, name: name, route: route)
       focused = LaneMoveTarget(
         id: focusedMachineKey ?? "focused",
         machineKey: focusedMachineKey ?? "",

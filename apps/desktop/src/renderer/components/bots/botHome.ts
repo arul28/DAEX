@@ -8,6 +8,7 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { connectMachine } from "../../lib/machineConnect";
+import { useAdeCloudFactsForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 
@@ -124,6 +125,14 @@ export function awakeHomeMachine(
   return machines.find((machine) => machine.online && machine.deviceId?.trim() === deviceId) ?? null;
 }
 
+/** The scout's cloud computer when it lost its DAEX sign-in, by instance id; null when its home answers live. */
+export function useBotSignedOutComputer(home: BotHomeView): string | null {
+  const { cloudComputers } = useAdeCloudLaneComputers();
+  if (home.live) return null;
+  return cloudComputers.find((computer) => computer.signedOut
+    && (computer.instanceId === home.target?.cloudInstanceId || sameMachineKey(computer.machineKey, home.machineKey)))?.instanceId ?? null;
+}
+
 /** Waits between tries to join a cloud home on its way up; the last one repeats while the scout is at work. */
 const JOIN_HOME_WAITS_MS = [3_000, 5_000, 8_000, 15_000, 30_000, 60_000];
 
@@ -136,7 +145,10 @@ const JOIN_HOME_WAITS_MS = [3_000, 5_000, 8_000, 15_000, 30_000, 60_000];
  * its next status (`statusAt`) starts them again.
  */
 export function useJoinBusyCloudHome(home: BotHomeView, { busy, waiting, statusAt }: { busy: boolean; waiting: boolean; statusAt: string | null }): void {
-  const machineKey = home.resting && (busy || waiting) ? home.machineKey : null;
+  const facts = useAdeCloudFactsForMachine(home.resting && home.machineKey ? { machineKey: home.machineKey, targetId: null, hostname: null } : null);
+  // A question can wait for days while its computer sleeps: nothing answers there until someone wakes it.
+  const asleep = facts?.state === "asleep" || facts?.state === "stopped";
+  const machineKey = home.resting && (busy || (waiting && !asleep)) ? home.machineKey : null;
   const againAt = busy ? null : statusAt;
   useEffect(() => {
     if (!machineKey) return undefined;

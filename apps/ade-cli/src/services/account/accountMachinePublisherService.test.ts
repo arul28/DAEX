@@ -1680,7 +1680,6 @@ describe("brain account machine publisher directory policy", () => {
     }));
     const service = createBrainAccountMachinePublisherService({
       secretsDir: "/tmp/ade-account-publisher-policy",
-      projectRoots: () => [],
       isSyncEnabled: () => true,
       getSnapshot: async () => snapshot(),
       getMachineKey: () => "machine-studio",
@@ -1713,7 +1712,6 @@ describe("brain account machine publisher directory policy", () => {
     sharedAccountAuthService.getAccessToken.mockRejectedValueOnce(new TypeError("fetch failed"));
     const service = createBrainAccountMachinePublisherService({
       secretsDir: "/tmp/ade-account-publisher-token-refresh",
-      projectRoots: () => [],
       isSyncEnabled: () => true,
       getSnapshot: async () => snapshot(),
       getMachineKey: () => "machine-studio",
@@ -1749,7 +1747,6 @@ describe("brain account machine publisher directory policy", () => {
     try {
       const service = createBrainAccountMachinePublisherService({
         secretsDir: "/tmp/ade-account-publisher-shared-power",
-        projectRoots: () => [],
         isSyncEnabled: () => true,
         getSnapshot: async () => snapshot(),
         getMachineKey: () => "machine-studio",

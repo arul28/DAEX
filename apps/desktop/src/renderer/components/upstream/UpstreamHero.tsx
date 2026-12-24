@@ -5,10 +5,11 @@ import type { CloudUpstreamHome, CloudUpstreamIssue } from "../../../../../accou
 import type { BotAvatarState } from "../../../shared/types/bots";
 import { UPSTREAM_TASKS_ROUTE, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
 import { BotAvatar } from "../bots/avatar/BotAvatar";
-import { botMotionReduced } from "../bots/avatar/botSprites";
+import { botMotionReduced, warmBotSheet } from "../bots/avatar/botSprites";
 import { UPSTREAM_OTTER } from "./upstreamParts";
 import { randomUpstreamIssue, upstreamTaskRoute, type UpstreamTaskState, type UpstreamTaskView } from "./upstreamTaskState";
 
+const OTTER_SIZE = 184;
 const TYPING_MS = 700;
 /** Longer than each of the otter's one-time moves. */
 const ACT_MS = 3_500;
@@ -17,6 +18,8 @@ const ACT_MS = 3_500;
 const TOLD_KEY = "ade.upstream.toldAt.v1";
 /** Older news is no news: a new computer does not start with last month's. */
 const NEWS_MS = 7 * 86_400_000;
+/** A pull request that waits longer than this is no news: the otter talks about the next task. */
+const FRESH_PULL_MS = 2 * 86_400_000;
 /** The words of this window's last visit: the otter does not type the same thing again. */
 let lastWords: string | null = null;
 
@@ -56,7 +59,7 @@ function upstreamSay(home: CloudUpstreamHome, tasks: UpstreamTaskView[], issues:
   const [starting] = inState("starting");
   if (starting) return { words: `Getting ready for ${name(starting)}…`, mood: "thinking" };
   if (news) return { words: `${name(news)} was closed. Next one?`, mood: "idle" };
-  const review = inState("review");
+  const review = inState("review").filter(({ task }) => Date.now() - task.startedAt < FRESH_PULL_MS);
   if (review.length === 1) return { words: `${name(review[0]!)} is up for review. Fingers crossed!`, mood: "idle" };
   if (review.length) return { words: `${review.length} are up for review. Fingers crossed!`, mood: "idle" };
   const [draft] = inState("draft");
@@ -139,10 +142,17 @@ export function UpstreamHero({ home, tasks, issues }: { home: CloudUpstreamHome;
   };
   return (
     <header className="up-hero">
-      <button type="button" className="up-otter" tabIndex={-1} aria-hidden onClick={() => play("signature")}>
+      <button
+        type="button"
+        className="up-otter"
+        tabIndex={-1}
+        aria-hidden
+        onPointerEnter={() => void warmBotSheet(UPSTREAM_OTTER.animal, "signature", OTTER_SIZE)}
+        onClick={() => play("signature")}
+      >
         <BotAvatar
           look={UPSTREAM_OTTER}
-          size={184}
+          size={OTTER_SIZE}
           state={said === null ? "thinking" : act?.state ?? mood}
           playKey={act?.key}
           playbackGroup="upstream-otter"
@@ -152,8 +162,8 @@ export function UpstreamHero({ home, tasks, issues }: { home: CloudUpstreamHome;
       <div className="up-talk">
         <h1 key={said ?? "typing"} className="up-says" aria-label={words}>
           {said === null ? <span className="up-dots" aria-hidden><i /><i /><i /></span> : <span ref={wordsRef}>{said}</span>}
-          <svg className="up-tail" viewBox="0 0 20 20" aria-hidden>
-            <path d="M6 0V8C6 13.5 4.6 17 0.6 18.9C0.1 19.1 0.2 19.6 0.8 19.7C5 20.2 8.7 19.3 11.6 17.4C14.2 19.1 17.1 20 20 20V0Z" fill="currentColor" />
+          <svg className="up-tail" viewBox="0 0 40 27" aria-hidden>
+            <path d="M8 0V9C8 17.6 6 23.2 0.9 26C0.3 26.4 0.4 26.9 1.1 27C6.6 27.4 12 26.2 16.2 23.6C21.4 26 28.4 27 38 27V0Z" fill="currentColor" />
           </svg>
         </h1>
         <div className="up-replies">

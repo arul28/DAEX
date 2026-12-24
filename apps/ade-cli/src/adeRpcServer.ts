@@ -1,6 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { runCuaAction } from "./services/cuaActions";
 import {
   clampCliNativePermissionModes,
@@ -13,6 +14,7 @@ import {
   type AgentLaneCreateReservation,
 } from "../../desktop/src/main/services/chat/agentSpawnGuard";
 import { BUILT_IN_BROWSER_MESSAGES_METHODS } from "../../desktop/src/shared/types/builtInBrowserRemote";
+import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../desktop/src/shared/questionOptions";
 import { CHAT_HAS_NO_PROOF_YET } from "../../desktop/src/shared/proofProvenance";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { DEMO_STEP_MAX_CHARS, RECORDING_MAX_MS, parseDemoStepFocus } from "../../desktop/src/shared/demoVideo/demoContract";
@@ -126,6 +128,8 @@ import {
   ADE_ACTION_DOMAIN_NAMES,
   type AdeActionDomain,
   callerHasRoleAtLeast,
+  devicePicksOfChat,
+  deviceWorkFor,
   getAdeActionInputContract,
   getAdeActionDomainServices,
   pushAndRefreshPulls,
@@ -139,6 +143,9 @@ import {
   scopeAccountStatusForRole,
 } from "../../desktop/src/main/services/adeActions/registry";
 import { adeActionCallerRefusal } from "../../desktop/src/main/services/adeActions/actionPolicy";
+import { devicePickKindOfAction } from "../../desktop/src/main/services/devicePicks/devicePickActions";
+import { DEVICE_PLACE_HERE } from "../../desktop/src/shared/devicePicks";
+import type { ChatSetDeviceSourceArgs } from "../../desktop/src/shared/types/deviceSources";
 import { runLaneEnvironmentSetup } from "../../desktop/src/main/services/lanes/laneEnvironmentSetup";
 import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desktop/src/main/services/adeActions/actionArgs";
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
@@ -148,6 +155,8 @@ import { BOTS_SCOPE_PROJECT_ID, chatSeatOwnerId } from "./services/bots/botsScop
 import { guardScoutPress } from "./services/bots/purchaseQuestions";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
 import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../../desktop/src/shared/crossMachineHandoff";
 import { runGit } from "../../desktop/src/main/services/git/git";
@@ -560,7 +569,7 @@ const RESOURCE_MIME_JSON = "application/json";
 
 /** `create_lane` / `import_lane` inputs that choose how the new lane is set up. */
 const NEW_LANE_SETUP_TOOL_PROPERTIES = {
-  templateId: { type: "string", minLength: 1, description: "Lane template to set the lane up with. Default: the project's default template on this machine." },
+  templateId: { type: "string", minLength: 1, description: "Lane template to set the lane up with. Default: the project's default template." },
   skipSetup: { type: "boolean", description: "Leave the lane a plain git worktree: no template, no environment setup." },
 } as const;
 
@@ -848,7 +857,7 @@ const TOOL_SPECS: ToolSpec[] = [
                     value: { type: "string", minLength: 1 },
                     description: { type: "string" },
                     recommended: { type: "boolean" },
-                    preview: { type: "string" },
+                    preview: { type: "string", description: OPTION_PREVIEW_TOOL_DESCRIPTION },
                     previewFormat: { type: "string", enum: ["markdown", "html"] }
                   }
                 }
@@ -5088,6 +5097,9 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   // `ade devices use|current`: a chat picks and reads its own device sources.
   ["getDeviceSources", "self"],
   ["setDeviceSource", "self"],
+  // `daex devices ask`: where the caller's own device work runs. Setting it is the person's.
+  ["getDevicePick", "self"],
+  ["askDevicePick", "self"],
   ["setSessionActivity", "self"],
   // A CLI's hook reports its own turn; another session's would be a forged status.
   ["reportCliTurnSignal", "self"],
@@ -5358,7 +5370,8 @@ function withTrustedAgentProvenance(
   // and for how long. Never trust the caller's copy; derive it from the bound
   // session and the target's persisted direct-parent relationship.
   stripHostAuthoredMessageProvenance(existingMetadata);
-  const targetParentSessionId = targetSessionId ? directParentSessionId(runtime, targetSessionId) : null;
+  // Only for an agent: it reads the project's database, and a person's message must reach the chat's own wait for a slow drive.
+  const targetParentSessionId = callerSessionId && targetSessionId ? directParentSessionId(runtime, targetSessionId) : null;
   if (callerSessionId && targetParentSessionId === callerSessionId) {
     existingMetadata.spawnDispatch = {
       parentSessionId: callerSessionId,
@@ -8169,6 +8182,17 @@ async function runTool(args: {
     if (domain === "chat" && agentCaller && USER_ONLY_CHAT_ACTIONS.has(action)) {
       scopeAccessDenied(`chat.${action} is limited to user clients`, `run_ade_action:chat.${action}`);
     }
+    // The checks on an agent's message read the project's database, before the
+    // chat service's own wait for a drive that does not answer. Nothing is sent
+    // yet, so a drive that never answers refuses the call and loses nothing.
+    const callerChat = asOptionalTrimmedString(session.identity.chatSessionId);
+    if ((stampedChatAction || stampedOpeningMessageAction) && callerChat) {
+      // A message that names no chat goes to the caller's own, as the scoping below says.
+      const target = stampedChatAction ? asOptionalTrimmedString(safeObject(toolArgs.args).sessionId) ?? callerChat : null;
+      // In the target chat's own line, so a Stop there takes it back too.
+      if (target && runtime.agentChatService?.waitForStorage) await runtime.agentChatService.waitForStorage(target);
+      else await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
+    }
     // Stripped here, at the source, because the chat scoping below rebuilds
     // its arguments from these raw ones.
     const providedObjectArgs = stampedChatAction
@@ -8403,8 +8427,8 @@ async function runTool(args: {
       // Who may say yes to spending or deleting: only a person's own desktop
       // client counts as the person here (web and phone reach cloud.write over
       // sync as the person). A scout, CTO thread, agent, automation, or DAEX
-      // MCP app goes through the cloud approval gate (saved always-allow rules,
-      // limits, or a card in its chat). Exception: machine-local cloud actions
+      // MCP app goes through the cloud approval gate (saved always-allow rules
+      // or a card in its chat). Exception: machine-local cloud actions
       // (`cloud.clear_caches`, and file-based `cloud_phone` `installApp`/
       // `launch`/`runTests`) must run on the selected computer, so a
       // cross-machine scout asks once via `confirmDestructive` on its home
@@ -8419,7 +8443,7 @@ async function runTool(args: {
       const callerIsPerson = mayUseUserOnlyActions(session) || remoteApprovedByScout;
       // An outside app on an ADE MCP connection with write access (the runner
       // gives it the operator role) has no chat: it is an unattended agent,
-      // held to the agent limits. Read only runs as `agent` and stays a
+      // which asks the person on a native card. Read only runs as `agent` and stays a
       // chatless agent, which is refused. The connection id is only an
       // environment claim, so the caller's process must also be one the
       // runner started and still runs; otherwise it stays a chatless agent.
@@ -8501,6 +8525,19 @@ async function runTool(args: {
         boundChatSessionId,
       });
     }
+    if (domain === "automations" && (action === "saveRule" || action === "setRunOn")) {
+      // Authorship is stamped from the authenticated caller, never taken from
+      // arguments: an agent-saved rule never inherits unattended cloud/device trust.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+      }
+      const { savedBy: _ignoredSavedBy, ...cleanArgs } = scopedObjectArgs;
+      if (action === "saveRule" && isRecord(cleanArgs.draft)) {
+        const { savedBy: _ignoredDraftSavedBy, ...cleanDraft } = cleanArgs.draft;
+        cleanArgs.draft = cleanDraft;
+      }
+      scopedObjectArgs = { ...cleanArgs, savedBy: mayUseUserOnlyActions(session) ? "person" : "agent" };
+    }
     if (domain === "automations" && action === "webhookCreateAutomation") {
       // The calling chat is derived from the caller's identity, never taken
       // from its arguments. `chatSessionId: "this"` binds the automation to
@@ -8511,7 +8548,7 @@ async function runTool(args: {
       }
       const boundChatSessionId = asOptionalTrimmedString(callerCtx.chatSessionId)
         ?? asOptionalTrimmedString(session.identity.chatSessionId);
-      const { callerChatSessionId: _ignoredCaller, chatSessionId: requestedChat, ...createArgs } = rawObjectArgs;
+      const { callerChatSessionId: _ignoredCaller, savedBy: _ignoredSavedBy, chatSessionId: requestedChat, ...createArgs } = rawObjectArgs;
       let chatSessionId = asOptionalTrimmedString(requestedChat);
       if (chatSessionId === "this") {
         if (!boundChatSessionId) {
@@ -8531,6 +8568,7 @@ async function runTool(args: {
         ...createArgs,
         ...(chatSessionId ? { chatSessionId } : {}),
         ...(boundChatSessionId ? { callerChatSessionId: boundChatSessionId } : {}),
+        savedBy: mayUseUserOnlyActions(session) ? "person" : "agent",
       };
     }
     if (domain === "analytics" && action === "capture") {
@@ -9303,6 +9341,20 @@ async function runTool(args: {
       const hold = blocking(ownChat ?? namedChat, ownLane ?? namedLane)
         ?? (namedChat || namedLane ? blocking(namedChat ?? ownChat, namedLane ?? ownLane) : null);
       if (hold) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
+    }
+    // The person's own switch in the app is their pick for this chat too.
+    if (domain === "chat" && action === "setDeviceSource" && mayUseUserOnlyActions(session) && !dispatchArgsList && !hasScalarArg) {
+      runtime.agentChatService?.notePersonDeviceChoice(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
+    }
+    // The person picked another computer for this kind of work: it doesn't run
+    // here. A call from another computer's chat was checked by its own brain.
+    const workChat = !mayUseUserOnlyActions(session) && !isRemoteBrainCallerClientName(session.clientName)
+      ? asOptionalTrimmedString(session.identity.chatSessionId)
+      : null;
+    const workKind = workChat ? devicePickKindOfAction(domain, action, process.platform === "darwin") : null;
+    if (workChat && workKind) {
+      // The picks of the chat's own project, also when the command names another one.
+      await (await devicePicksOfChat(runtime, workChat) ?? deviceWorkFor(runtime).picks).authorize({ kind: workKind, chatSessionId: workChat, laneId: null, target: DEVICE_PLACE_HERE });
     }
     if (domain === "work_tools" && (action === "handoff" || action === "waitForHandBack")) {
       // Set here, never taken from the caller: a killed `daex ui wait` stops waiting.
@@ -11631,32 +11683,31 @@ async function runTool(args: {
   if (name === "pr_get_checks") {
     const prId = assertNonEmptyString(toolArgs.prId, "prId");
     const prSvc = requirePrService(runtime);
-    const checks = await prSvc.getChecks(prId);
+    const { checks, headSha } = await prSvc.getHeadChecks(prId);
     // The aggregate travels with the rows so an agent does not have to
     // re-derive "was this verified?" and get it wrong, which is the bug this
     // ticket exists to fix.
     //
-    // The PERSISTED verdict wins when we have it. A row-level rollup only sees
-    // the flattened checks: it cannot see required contexts that never
-    // reported, the merge-state corroboration, or the grace window, all of
-    // which live in `computeStatus`. Reporting the row tally here would let
-    // this tool say "passing" while every human surface says "not run" — on
-    // precisely the surface an autonomous agent reads before merging.
+    // Rows that fail or still run decide. Anything else needs the full verdict
+    // (`computeStatus`): a row-level rollup only sees the flattened checks,
+    // not required contexts that never reported, the merge-state
+    // corroboration, or the grace window. Reporting the row tally here would
+    // let this tool say "passing" while every human surface says "not run" —
+    // on precisely the surface an autonomous agent reads before merging.
+    // It is computed now: a refresh can move the stored row to a new commit
+    // and leave the verdict of the one before.
     const { overall, counts } = summarizePrChecks(checks);
-    // Best-effort: `listAll` is a local DB read, but a degraded runtime may not
-    // expose it. Falling back to the row tally is still better than throwing.
-    let summary: { checksStatus?: string; checksReason?: string | null; checksMissingRequired?: string[] | null } | null = null;
-    try {
-      summary = prSvc.listAll?.().find((entry) => entry.id === prId) ?? null;
-    } catch {
-      summary = null;
-    }
+    const decided = overall === "failing" || overall === "pending";
+    const status = decided ? null : await prSvc.getStatus(prId).catch(() => null);
+    const verdict = decided ? { checksStatus: overall }
+      : status && !status.checksUnread && (status.headSha ?? null) === (headSha || null) ? status
+      : { checksStatus: "pending", checksReason: "No failed check is listed, but the full result for the current commit couldn't be read. Try again in a moment." };
     return {
       success: true,
       prId,
-      checksStatus: summary?.checksStatus ?? overall,
-      checksReason: summary?.checksReason ?? null,
-      checksMissingRequired: summary?.checksMissingRequired ?? [],
+      checksStatus: verdict.checksStatus,
+      checksReason: "checksReason" in verdict ? verdict.checksReason ?? null : null,
+      checksMissingRequired: "checksMissingRequired" in verdict ? verdict.checksMissingRequired ?? [] : [],
       checksCounts: counts,
       checks: checks.map(mapCheckToSummary),
     };

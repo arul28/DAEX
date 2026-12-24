@@ -68,12 +68,13 @@ function impactNote(impact: UpdateImpact): string | null {
   return [cliReopen ? "CLI sessions reopen after the update." : null, closeLine].filter(Boolean).join(" ");
 }
 
-/** What the update discards or cuts off in the desktop windows: unsaved edits, dictation. */
+/** What the update discards or cuts off in the desktop windows: unsaved edits, dictation, a voice call. */
 function windowLossLines(impact: UpdateImpact): string[] {
   const unsaved = impact.unsavedEditors ?? 0;
   return [
     ...(unsaved > 0 ? [`${counted(unsaved, "file has", "files have")} unsaved edits that may be lost`] : []),
     ...(impact.voiceDictationActive ? ["Voice dictation stops"] : []),
+    ...(impact.voiceCallActive ? ["Your voice call ends"] : []),
   ];
 }
 
@@ -84,6 +85,7 @@ export function hasNoActiveWork(impact: UpdateImpact): boolean {
     && impact.cliSessions + impact.terminals === 0
     && (impact.unsavedEditors ?? 0) === 0
     && impact.voiceDictationActive !== true
+    && impact.voiceCallActive !== true
     && impact.busyWithoutDetail !== true;
 }
 

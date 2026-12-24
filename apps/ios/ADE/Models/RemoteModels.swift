@@ -264,6 +264,43 @@ struct MobileProjectSummary: Codable, Equatable, Identifiable {
   var accountProjectId: String? = nil
   /// The GitHub repository id, when the host knows it.
   var githubRepoId: Int? = nil
+  /// A computer said this project is not on GitHub: it sent `repoOwner` as
+  /// null, or its roster names an address elsewhere. A row without the field
+  /// (an older computer, this phone's saved list) says nothing. Never on the
+  /// wire itself.
+  var saidNotOnGitHub = false
+
+  /// Known not to be on GitHub. False while that is only unknown.
+  var isKnownNotOnGitHub: Bool {
+    if githubRepoId != nil || (repoOwner?.isEmpty == false && repoName?.isEmpty == false) { return false }
+    if let repoScopeKey, !repoScopeKey.isEmpty { return gitHubRepo(fromOrigin: repoScopeKey) == nil }
+    return saidNotOnGitHub
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, displayName, rootPath, repoOwner, repoName, repoScopeKey, defaultBaseRef, lastOpenedAt
+    case iconDataUrl, laneCount, isAvailable, isCached, isOpen, accountProjectId, githubRepoId
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(String.self, forKey: .id)
+    displayName = try container.decode(String.self, forKey: .displayName)
+    rootPath = try container.decodeIfPresent(String.self, forKey: .rootPath)
+    repoOwner = try container.decodeIfPresent(String.self, forKey: .repoOwner)
+    repoName = try container.decodeIfPresent(String.self, forKey: .repoName)
+    repoScopeKey = try container.decodeIfPresent(String.self, forKey: .repoScopeKey)
+    defaultBaseRef = try container.decodeIfPresent(String.self, forKey: .defaultBaseRef)
+    lastOpenedAt = try container.decodeIfPresent(String.self, forKey: .lastOpenedAt)
+    iconDataUrl = try container.decodeIfPresent(String.self, forKey: .iconDataUrl)
+    laneCount = try container.decode(Int.self, forKey: .laneCount)
+    isAvailable = try container.decode(Bool.self, forKey: .isAvailable)
+    isCached = try container.decode(Bool.self, forKey: .isCached)
+    isOpen = try container.decodeIfPresent(Bool.self, forKey: .isOpen)
+    accountProjectId = try container.decodeIfPresent(String.self, forKey: .accountProjectId)
+    githubRepoId = try container.decodeIfPresent(Int.self, forKey: .githubRepoId)
+    saidNotOnGitHub = container.contains(.repoOwner) && repoOwner == nil
+  }
 
   init(
     id: String,
@@ -621,10 +658,11 @@ enum SyncDomainPhase: String, Codable, Equatable {
   case failed
 }
 
+/// `.syncingInitialData` and `.hydrating` are for a first load: a list whose
+/// rows already loaded for this project stays `.ready` while it is read again.
 struct SyncDomainStatus: Equatable {
   var phase: SyncDomainPhase
   var lastError: String?
-  var lastHydratedAt: Date?
 
   static let disconnected = SyncDomainStatus(phase: .disconnected)
 }
@@ -4951,6 +4989,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Preserved raw so the Work timeline can reopen the existing card without
   /// widening the shared lifecycle event enum.
   var subagentResumed: Bool?
+  /// A progress event's own word that its helper is parked, waiting for a message.
+  var subagentStandby: Bool?
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  var subagentChildMachineName: String?
   /// A spawned chat that started read-only (`permissionMode "plan"`): a background helper.
   var subagentReadOnly: Bool?
   /// HTTP status the host attached to a terminal SDK API error on a `done`
@@ -5011,6 +5053,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   var userMessageAdeReasonLabel: String?
   /// True on a `status` event for a silent background wake (e.g. reaction) before visible work starts.
   var statusSilentTurn: Bool?
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]?
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet: Bool = false
   /// The name of the other person who wrote a `user_message` on a shared lane
@@ -5085,6 +5129,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     subagentSpawnDepth: Int? = nil,
     subagentResourceLinks: [AgentChatResourceLink]? = nil,
     subagentResumed: Bool? = nil,
+    subagentStandby: Bool? = nil,
+    subagentChildMachineName: String? = nil,
     subagentReadOnly: Bool? = nil,
     apiErrorStatus: Int? = nil,
     isLegacySubagentCompletedFrame: Bool = false,
@@ -5105,6 +5151,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     self.subagentSpawnDepth = subagentSpawnDepth
     self.subagentResourceLinks = subagentResourceLinks
     self.subagentResumed = subagentResumed
+    self.subagentStandby = subagentStandby
+    self.subagentChildMachineName = subagentChildMachineName
     self.subagentReadOnly = subagentReadOnly
     self.apiErrorStatus = apiErrorStatus
     self.isLegacySubagentCompletedFrame = isLegacySubagentCompletedFrame
@@ -5133,6 +5181,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var resultTruncatedForMobile: Bool?
     var resultOriginalBytes: Int?
     var resumed: Bool?
+    var standby: Bool?
+    var childMachineName: String?
     var readOnly: Bool?
     var accountLabel: String?
     var failDetail: String?
@@ -5155,6 +5205,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var steerId: String?
     var turnId: String?
     var silentTurn: Bool?
+    var openPendingInputItemIds: [String]?
     var quiet: Bool?
 
     private struct MessageAuthor: Decodable {
@@ -5215,6 +5266,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case resultTruncatedForMobile
       case resultOriginalBytes
       case resumed
+      case standby
+      case childMachineName
       case readOnly
       case failDetail
       case failReason
@@ -5225,6 +5278,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case steerId
       case turnId
       case silentTurn
+      case openPendingInputItemIds
       case quiet
     }
 
@@ -5245,6 +5299,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       resultTruncatedForMobile = try? container.decodeIfPresent(Bool.self, forKey: .resultTruncatedForMobile)
       resultOriginalBytes = try? container.decodeIfPresent(Int.self, forKey: .resultOriginalBytes)
       resumed = try? container.decodeIfPresent(Bool.self, forKey: .resumed)
+      standby = try? container.decodeIfPresent(Bool.self, forKey: .standby)
+      childMachineName = try? container.decodeIfPresent(String.self, forKey: .childMachineName)
       readOnly = try? container.decodeIfPresent(Bool.self, forKey: .readOnly)
       accountLabel = try? container.decodeIfPresent(String.self, forKey: .accountLabel)
       failDetail = try? container.decodeIfPresent(String.self, forKey: .failDetail)
@@ -5254,6 +5310,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
       steerId = (try? container.decodeIfPresent(String.self, forKey: .steerId)).flatMap { $0 }
       silentTurn = try? container.decodeIfPresent(Bool.self, forKey: .silentTurn)
+      if let rawOpenIds = (try? container.decodeIfPresent([String].self, forKey: .openPendingInputItemIds)) ?? nil {
+        let trimmed = rawOpenIds.compactMap { nonEmptyTrimmed($0) }
+        openPendingInputItemIds = trimmed.isEmpty ? nil : trimmed
+      }
       quiet = try? container.decodeIfPresent(Bool.self, forKey: .quiet)
       turnId = (try? container.decodeIfPresent(String.self, forKey: .turnId)).flatMap { $0 }
       if let metadata = try? container.nestedContainer(keyedBy: MetadataKey.self, forKey: .metadata) {
@@ -5357,6 +5417,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     subagentResourceLinks = metadata?.resourceLinks
     let rawEvent = try? container.decode(EventRawFields.self, forKey: .event)
     subagentResumed = rawEvent?.resumed
+    subagentStandby = rawEvent?.standby
+    subagentChildMachineName = rawEvent?.childMachineName
     subagentReadOnly = rawEvent?.readOnly
     apiErrorStatus = rawEvent?.apiErrorStatus
     compactionAccountLabel = rawEvent?.accountLabel
@@ -5371,6 +5433,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageAdeReason = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationReason : nil
     userMessageAdeReasonLabel = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationLabel : nil
     statusSilentTurn = rawEvent?.type == "status" ? rawEvent?.silentTurn : nil
+    statusOpenPendingInputItemIds = rawEvent?.type == "status" ? rawEvent?.openPendingInputItemIds : nil
     doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
@@ -6092,6 +6155,11 @@ private struct AgentChatPrWatchWakeContainer: Decodable {
   var terminalWatchWake: Wake?
 }
 
+/// `turn_health.providerRetry`: the provider's own record of a retry.
+private struct TurnHealthProviderRetry: Decodable {
+  let cause: String?
+}
+
 enum AgentChatEvent: Decodable, Equatable {
   case userMessage(text: String, attachments: [AgentChatFileRef]?, turnId: String?, steerId: String?, deliveryState: String?, processed: Bool?)
   case userMessageResolution(
@@ -6200,7 +6268,8 @@ enum AgentChatEvent: Decodable, Equatable {
     recoveryCount: Int,
     supportedActions: [String],
     automaticRecoveryAttempted: Bool,
-    sourceSessionId: String?
+    sourceSessionId: String?,
+    providerRetryCause: String?
   )
   /// An interrupted turn the host can resume (`turn_resumable`, ADE-350);
   /// empty `supportedActions` withdraws the offer.
@@ -6276,6 +6345,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var toolHold: AgentChatAdeCardToolHold? = nil
   /// `apple_phone_link`: the link the phone opens ("Open on this iPhone").
   var phoneLink: AgentChatAdeCardPhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in the chat.
+  var devicePick: AgentChatAdeCardDevicePick? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -6283,7 +6354,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink, devicePick
   }
 
   init() {}
@@ -6308,6 +6379,39 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
     toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
     phoneLink = try? container.decodeIfPresent(AgentChatAdeCardPhoneLink.self, forKey: .phoneLink)
+    devicePick = try? container.decodeIfPresent(AgentChatAdeCardDevicePick.self, forKey: .devicePick)
+  }
+}
+
+/// `device_pick`'s place, raw (`AdeCardDevicePick`). `WorkDevicePickFacts` checks it before use.
+struct AgentChatAdeCardDevicePick: Decodable, Equatable {
+  struct Next: Decodable, Equatable {
+    var label: String?
+  }
+
+  var kind: String?
+  var place: String?
+  var label: String?
+  var machineKey: String?
+  var platform: String?
+  var scope: String?
+  var price: String?
+  var next: Next?
+  var past: Bool?
+
+  private enum CodingKeys: String, CodingKey { case kind, place, label, machineKey, platform, scope, price, next, past }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    place = try? c.decodeIfPresent(String.self, forKey: .place)
+    label = try? c.decodeIfPresent(String.self, forKey: .label)
+    machineKey = try? c.decodeIfPresent(String.self, forKey: .machineKey)
+    platform = try? c.decodeIfPresent(String.self, forKey: .platform)
+    scope = try? c.decodeIfPresent(String.self, forKey: .scope)
+    price = try? c.decodeIfPresent(String.self, forKey: .price)
+    next = try? c.decodeIfPresent(Next.self, forKey: .next)
+    past = try? c.decodeIfPresent(Bool.self, forKey: .past)
   }
 }
 
@@ -6442,6 +6546,12 @@ struct AgentChatAdeCardNavTarget: Decodable, Equatable {
   var issueIdentifier: String?
 }
 
+/// DAEX closed this card for a newer one that asks the same (`APPLE_PLAN_REPLACED`),
+/// which is not the person closing it.
+private func agentChatCardWasReplaced(_ answers: [String: RemoteJSONValue]?) -> Bool {
+  answers?["__closed"] == .string("replaced")
+}
+
 extension AgentChatEvent {
   private enum CodingKeys: String, CodingKey {
     case type
@@ -6565,6 +6675,7 @@ extension AgentChatEvent {
     case turnStartedAt
     case lastProgressAt
     case automaticRecoveryAttempted
+    case providerRetry
     case automatic
     case at
     case recoveryCount
@@ -6589,6 +6700,7 @@ extension AgentChatEvent {
     case suggestion
     case targetItemId
     case resolution
+    case answers
     case revisedPrompt
     case savedPath
     case url
@@ -6790,7 +6902,8 @@ extension AgentChatEvent {
     case "pending_input_resolved":
       self = .pendingInputResolved(
         itemId: try container.decode(String.self, forKey: .itemId),
-        resolution: try container.decode(String.self, forKey: .resolution),
+        resolution: agentChatCardWasReplaced(try? container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .answers))
+          ? "replaced" : try container.decode(String.self, forKey: .resolution),
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "status":
@@ -7164,7 +7277,8 @@ extension AgentChatEvent {
         recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0,
         supportedActions: try container.decodeIfPresent([String].self, forKey: .supportedActions) ?? [],
         automaticRecoveryAttempted: try container.decodeIfPresent(Bool.self, forKey: .automaticRecoveryAttempted) ?? false,
-        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId),
+        providerRetryCause: nonEmptyTrimmed((try? container.decodeIfPresent(TurnHealthProviderRetry.self, forKey: .providerRetry))?.cause)
       )
     case "turn_resumable":
       self = .turnResumable(

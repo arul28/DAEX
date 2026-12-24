@@ -35,6 +35,7 @@ import type {
   LaneEnvInitStep,
 } from "../../../../shared/types";
 import {
+  CHAT_LAUNCH_CANCELLED_TITLE,
   CHAT_LAUNCH_REFUSED_TITLE,
   CLOUD_LAUNCH_IN_USE_CANCEL_NOTE,
   LANE_SETUP_CARD_TEMPLATE_METRIC,
@@ -179,7 +180,7 @@ export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now())
       if (snapshot.stages.some((stage) => stage.error?.includes("Needs you")) || snapshot.error?.includes("Needs you")) return "Needs you";
       return isChatLaunchRefused(snapshot) ? CHAT_LAUNCH_REFUSED_TITLE : "Lane setup failed";
     case "cancelled":
-      return "Lane setup cancelled";
+      return CHAT_LAUNCH_CANCELLED_TITLE;
     case "completed": {
       const duration = formatChatLaunchDuration(launchDurationMs(snapshot, nowMs));
       const warned = chatLaunchHasWarnings(snapshot);
@@ -260,7 +261,7 @@ const EnvironmentSteps = React.memo(function EnvironmentSteps({ steps, compact }
                       : "text-fg/25",
               )}
             />
-            <span className={cn("min-w-0 flex-1 truncate", status === "pending" || status === "skipped" ? "text-fg/35" : status === "running" ? "text-fg/78" : "text-fg/55")}>
+            <span className={cn("min-w-0 flex-1 truncate", status === "pending" || status === "skipped" ? "text-fg/35" : status === "running" ? "text-fg/78" : "text-fg/55")} title={step.label}>
               {step.label}
             </span>
             {status === "failed" && step.error ? (

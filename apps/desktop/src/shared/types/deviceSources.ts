@@ -120,16 +120,17 @@ export function formatDeviceId(id: DeviceId): string {
 }
 
 /** `ade devices` subcommands, by the words that name them. */
-const DEVICES_SUBCOMMANDS: Readonly<Record<string, "list" | "use" | "current">> = {
+const DEVICES_SUBCOMMANDS: Readonly<Record<string, "list" | "use" | "current" | "ask">> = {
   list: "list",
   ls: "list",
   use: "use",
   current: "current",
+  ask: "ask",
 };
 
 export type DevicesSubcommand = {
   /** The subcommand: `list` when no word names one; null when the first word is not one. */
-  sub: "list" | "use" | "current" | null;
+  sub: "list" | "use" | "current" | "ask" | null;
   /** The first word as typed (lower case), or null. */
   first: string | null;
   /** The words after the subcommand (all of them for a list with no `list` word). */
@@ -140,6 +141,10 @@ export type DevicesSubcommand = {
   os: string | null;
   /** `--size`'s value for `@cloud` runner selection (`auto`, `small`, `medium`, `large`, `xlarge`), or null. */
   size: string | null;
+  /** `--why`'s text for `ask`, or null. */
+  why: string | null;
+  /** `--change` on `ask`: the saved pick can't do it. */
+  change: boolean;
   /** Every other flag, as typed. */
   otherFlags: string[];
 };
@@ -155,9 +160,18 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
   let kind: string | null = null;
   let os: string | null = null;
   let size: string | null = null;
+  let why: string | null = null;
+  let change = false;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
-    if (token === "--kind") {
+    if (token === "--change") {
+      change = true;
+    } else if (token === "--why") {
+      why = args[index + 1] ?? "";
+      index += 1;
+    } else if (token.startsWith("--why=")) {
+      why = token.slice("--why=".length);
+    } else if (token === "--kind") {
       kind = args[index + 1] ?? "";
       index += 1;
     } else if (token.startsWith("--kind=")) {
@@ -189,9 +203,9 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
     }
   }
   const first = words[0]?.toLowerCase() ?? null;
-  if (first === null) return { sub: "list", first, rest: [], kind, os, size, otherFlags };
+  if (first === null) return { sub: "list", first, rest: [], kind, os, size, why, change, otherFlags };
   const sub = Object.hasOwn(DEVICES_SUBCOMMANDS, first) ? DEVICES_SUBCOMMANDS[first]! : null;
-  return { sub, first, rest: words.slice(1), kind, os, size, otherFlags };
+  return { sub, first, rest: words.slice(1), kind, os, size, why, change, otherFlags };
 }
 
 export type CloudDeviceRunnerOs = "linux" | "mac";

@@ -283,7 +283,7 @@ export function createCloudDiskUsageReporter(deps: {
   stateFile: string;
   projectRoots: () => string[];
   send: (report: CloudDiskUsageReport) => Promise<void>;
-  /** Its lanes' work now (git status and the pull request, no network); null when it can't say. */
+  /** Its lanes' work now (git status and the pull request; GitHub is asked only about a branch no lane names); null when it can't say. */
   readWork?: () => Promise<CloudLaneWork | null>;
   /** The files git ignores that a delete would lose (the idle cleanup lists them); null when it can't say. */
   readIgnored?: () => Promise<CloudIgnoredFiles | null>;

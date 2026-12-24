@@ -3,6 +3,39 @@ import PostHog
 import SwiftUI
 import UIKit
 
+/// Which screen recorder, if any, this launch runs. Both draw the masked window
+/// on the main thread again and again while the person scrolls and types
+/// (Sentry's about once a second, waiting for an error; PostHog's after layout,
+/// through a hook on every view's `layoutSublayers`). So most launches run
+/// neither. It is one draw, made before either SDK installs its recorder, and
+/// no launch runs both. Crash, hang and error reports do not depend on it.
+enum LaunchRecorder: String {
+  case none
+  /// Sentry keeps the last seconds in memory and sends them with an error.
+  case sentryOnError = "sentry"
+  /// PostHog replay, for people its flags allow.
+  case postHogReplay = "posthog"
+
+  static let sentryOnErrorFraction = 0.05
+  static let postHogReplayFraction = 0.10
+
+  /// `draw` is uniform in 0..<1.
+  static func chosen(for draw: Double) -> LaunchRecorder {
+    if draw < sentryOnErrorFraction { return .sentryOnError }
+    if draw < sentryOnErrorFraction + postHogReplayFraction { return .postHogReplay }
+    return .none
+  }
+
+  /// `ADE_POSTHOG_REPLAY_DEV=1` or `ADE_SENTRY_REPLAY_DEV=1` picks the recorder
+  /// for a developer run.
+  static let thisLaunch: LaunchRecorder = {
+    let environment = ProcessInfo.processInfo.environment
+    if ProductAnalytics.isTruthyFlag(environment["ADE_POSTHOG_REPLAY_DEV"]) { return .postHogReplay }
+    if ProductAnalytics.isTruthyFlag(environment["ADE_SENTRY_REPLAY_DEV"]) { return .sentryOnError }
+    return chosen(for: .random(in: 0..<1))
+  }()
+}
+
 /// PostHog mobile session replay. App target only: keep PostHog out of
 /// `ADE/Shared`, `ADEWidgets` and `ADEClip`.
 ///
@@ -16,6 +49,8 @@ import UIKit
 ///
 /// Recording follows analytics: no configuration or `DO_NOT_TRACK=1` means
 /// no replay. Developer builds stay silent unless `ADE_POSTHOG_REPLAY_DEV=1`.
+/// Only launches `LaunchRecorder` picked get this far; in the others the SDK is
+/// never set up, so its layout hook is never installed and no flags are asked.
 /// Who is recorded is the project's call: recording is linked to the
 /// `session-replay-real-users` flag, false for ADE team accounts. The SDK is
 /// set up with replay off and recording starts only after a `/flags` answer
@@ -56,6 +91,7 @@ enum SessionReplay {
   /// has been reconciled, so the first `/flags` request names the right person.
   @MainActor
   static func scheduleStart() {
+    guard LaunchRecorder.thisLaunch == .postHogReplay else { return }
     let shouldSchedule = lock.withLock { () -> Bool in
       guard !didSchedule else { return false }
       didSchedule = true

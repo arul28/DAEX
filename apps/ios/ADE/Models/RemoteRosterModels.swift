@@ -142,9 +142,6 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   var sideChatTurnsBehind: Int? = nil
   /// That side chat is answering now. Omitted otherwise.
   var sideChatAnswering: Bool? = nil
-  /// `chatLogV2` hosts: newest durable envelope `sequence` in this chat's log,
-  /// so the phone can tell which cached threads are current without asking.
-  var maxSequence: Int? = nil
   /// `chatLogV2` hosts: bumped whenever the host rewrites this chat's history
   /// in place; a cached thread with another generation must be dropped.
   var historyGeneration: Int? = nil
@@ -542,6 +539,66 @@ struct RosterOlderChats: Equatable {
   var next: RemoteRosterChatsCursor? = nil
   var reachedEnd = false
   var loading = false
+  /// Kept over a full roster snapshot and not read again since.
+  var isStale = false
+}
+
+/// The older chats after a full snapshot. The computer may have changed or
+/// deleted some of them, so they are stale, but they stay on the screen until
+/// `rosterOlderChatsReadAgain` answers. The rows the snapshot's head no longer
+/// carries stay with them.
+func rosterOlderChatsAfterSnapshot(
+  _ older: [String: RosterOlderChats],
+  previous: [RemoteRosterProject],
+  next: [RemoteRosterProject]
+) -> [String: RosterOlderChats] {
+  guard !older.isEmpty else { return [:] }
+  var kept: [String: RosterOlderChats] = [:]
+  // With no chat left to load, the head has them all.
+  for project in next where project.unloadedChatCount > 0 {
+    guard var rows = older[project.projectId] else { continue }
+    let known = Set(project.chats.map(\.id)).union(rows.chats.map(\.id))
+    let previousHead = previous.first { $0.projectId == project.projectId }?.chats ?? []
+    rows.chats += previousHead.filter { !known.contains($0.id) }
+    rows.isStale = true
+    kept[project.projectId] = rows
+  }
+  return kept
+}
+
+/// Reads as many older chats of a project again as `stale` holds, then the
+/// ones among them that lie deeper, by id. A chat the computer no longer has is
+/// in neither answer. Nil when a read failed.
+@MainActor
+func rosterOlderChatsReadAgain(
+  _ stale: RosterOlderChats,
+  project: RemoteRosterProject,
+  request: @MainActor ([String: Any]) async -> RemoteRosterChatsPayload?
+) async -> RosterOlderChats? {
+  let headIds = Set(project.chats.map(\.id))
+  let staleIds = stale.chats.map(\.id).filter { !headIds.contains($0) }
+  // A page was on its way when the snapshot came: it is part of this read.
+  let wanted = staleIds.count + (stale.loading ? 100 : 0)
+  var fresh = RosterOlderChats()
+  while fresh.chats.count < wanted, !fresh.reachedEnd {
+    var payload: [String: Any] = [
+      "projectId": project.projectId,
+      "limit": min(500, max(100, wanted - fresh.chats.count)),
+    ]
+    if let next = fresh.next { payload["before"] = next.payload }
+    guard let page = await request(payload), page.projectId == project.projectId else { return nil }
+    fresh = fresh.adding(page, isIdRequest: false)
+  }
+  guard !fresh.reachedEnd else { return fresh }
+  let freshIds = Set(fresh.chats.map(\.id))
+  let deeper = staleIds.filter { !freshIds.contains($0) }
+  for start in stride(from: 0, to: deeper.count, by: 500) {
+    let ids = Array(deeper[start..<min(start + 500, deeper.count)])
+    guard let page = await request(["projectId": project.projectId, "ids": ids]),
+          page.projectId == project.projectId else { return nil }
+    fresh = fresh.adding(page, isIdRequest: true)
+  }
+  return fresh
 }
 
 extension RemoteRosterProject {
@@ -1395,12 +1452,13 @@ struct RosterSessionToolUse: Codable, Equatable {
 
 // MARK: - Live meta (streaming preview and activity time)
 
-/// The two roster fields a streaming chat changes several times a second:
-/// its preview line and its activity time. A roster update that changes only
-/// these (`rosterChangeIsLiveMetaOnly`) lands here, not in the published
-/// roster, so the app's roster observers (every screen behind `SyncService`
-/// and `MachineFleet`) stay still while a chat streams. The rows that draw
-/// these fields read them from here.
+/// What a row shows of the fields a streaming chat changes several times a
+/// second: its preview line and its activity time. A roster update that
+/// changes nothing else a row or a list order depends on
+/// (`rosterChangeIsLiveMetaOnly`) lands here, not in the published roster, so
+/// the app's roster observers (every screen behind `SyncService` and
+/// `MachineFleet`) stay still while a chat streams. The rows that draw these
+/// fields read them from here.
 struct RosterChatLiveMeta: Equatable {
   var preview: String?
   var lastActivityAt: String?
@@ -1506,232 +1564,209 @@ final class RosterChatLiveMetaStore {
 }
 
 extension RemoteRosterChat {
-  /// This chat without its live meta. `lastActivityAt` is live meta only when
-  /// `lifecycleUpdatedAt` is set: without it the Work row's times and order
-  /// read `lastActivityAt` (`lifecycleFreshness`), which makes it structural.
+  /// This chat without what a working chat moves all the time. Older hosts
+  /// send no `lifecycleUpdatedAt`: then the Work row's times and order read
+  /// `lastActivityAt` (`lifecycleFreshness`), which makes it structural.
   fileprivate var withoutLiveMeta: RemoteRosterChat {
     var copy = self
     copy.preview = nil
-    if lifecycleUpdatedAt != nil { copy.lastActivityAt = nil }
+    if lifecycleUpdatedAt != nil {
+      copy.lastActivityAt = nil
+      // The host moves this one with every message too. An ended, stopped or
+      // archived row shows it as its end time; for the rest it only orders the
+      // Work list, and `rosterTimeOrderHolds` checks that.
+      if status != .ended, stoppedForRest != true, archived != true { copy.lifecycleUpdatedAt = "" }
+    }
+    if let toolUse {
+      copy.toolUse = RosterSessionToolUse(
+        uses: rosterDrawnToolUse(toolUse.uses, currentTurnStartedAt: currentTurnStartedAt)
+      )
+    }
     return copy
   }
 }
 
-private struct RosterActivityMutation {
-  let globalOffset: Int
-  let oldAt: String
-  let newAt: String
-  let id: String
+/// The marks a row can draw for `uses`, without their times: a tool used once
+/// more moves only those, and no row shows them.
+func rosterDrawnToolUse(_ uses: [SessionToolUse]?, currentTurnStartedAt: String?) -> [SessionToolUse] {
+  liveSessionToolUse(uses, runtimeState: "running", currentTurnStartedAt: currentTurnStartedAt).map { use in
+    var mark = use
+    mark.since = ""
+    mark.lastUsedAt = ""
+    return mark
+  }
+}
+
+/// A chat that differs between two rosters, at its place in the older one.
+private struct RosterChatChange {
+  let offset: Int
+  let old: RemoteRosterChat
+  let new: RemoteRosterChat
 }
 
 /// True when `next` differs from `previous` at most in its chats' live meta
-/// (`RosterChatLiveMeta`): the same projects in the same order, the same
-/// project heads, the same chats in the same order with the same structural
-/// fields, and every project's chats (and the cross-project stream) still in
-/// the exact same activity order (the Hub sorts lanes' chats by
-/// `lastActivityAt`). When `changedProjectIds` is given only those projects are
-/// compared structurally: a delta leaves the rest as they were.
+/// (`RosterChatLiveMeta`), their lifecycle times, and the order of chats that
+/// work now: the same projects with the same heads, the same chats with the
+/// same structural fields, and every list that sorts them (the Hub and the Duo
+/// by `lastActivityAt`, Work by lifecycle time) still in the same order.
+///
+/// Two working chats that pass each other are not a new order. Each message
+/// makes its chat the newest, so with two of them at work every delta would
+/// be one, and rows that swap places several times a second are noise. The
+/// rows take their order from the next structural change.
+///
+/// When `changedProjectIds` is given only those projects are compared
+/// structurally: a delta leaves the rest as they were.
 func rosterChangeIsLiveMetaOnly(
   previous: [RemoteRosterProject],
   next: [RemoteRosterProject],
   changedProjectIds: Set<String>? = nil
 ) -> Bool {
-  guard previous.count == next.count else { return false }
+  guard let projects = rosterPairsInOrder(
+    previous, next, isWorking: { $0.chats.contains { $0.status == .running } }
+  ) else { return false }
 
-  var crossMutations: [RosterActivityMutation] = []
-  var globalBase = 0
-
-  for (old, new) in zip(previous, next) {
-    guard old.projectId == new.projectId else { return false }
-    let projectChatCount = old.chats.count
-    defer { globalBase += projectChatCount }
+  var changes: [RosterChatChange] = []
+  var chatCount = 0
+  for (old, new) in projects {
+    let base = chatCount
+    chatCount += old.chats.count
     if let changedProjectIds, !changedProjectIds.contains(new.projectId) { continue }
     guard old != new else { continue }
-    guard old.chats.count == new.chats.count else { return false }
     var oldHead = old
     var newHead = new
     oldHead.chats = []
     newHead.chats = []
-    guard oldHead == newHead else { return false }
-
-    var localMutations: [RosterActivityMutation] = []
-    for index in 0..<projectChatCount {
-      let oldChat = old.chats[index]
-      let newChat = new.chats[index]
-      guard oldChat.id == newChat.id, oldChat.withoutLiveMeta == newChat.withoutLiveMeta else { return false }
-      let oldAt = oldChat.lastActivityAt ?? ""
-      let newAt = newChat.lastActivityAt ?? ""
-      if oldAt != newAt {
-        let mutation = RosterActivityMutation(
-          globalOffset: globalBase + index,
-          oldAt: oldAt,
-          newAt: newAt,
-          id: newChat.id
-        )
-        localMutations.append(mutation)
-      }
-    }
-
-    if !localMutations.isEmpty {
-      // Exact zero-sort order-invariance check for typical small deltas; fall
-      // back to O(N log N) sorted comparison when projected pairwise work
-      // (both changed-vs-changed and changed-vs-unchanged) is high.
-      let k = localMutations.count
-      let projectedPairs = (k * (k - 1)) / 2 + k * max(0, projectChatCount - k)
-      let usePairwise = k <= 4 || (k <= rosterActivityPairwiseLimit && projectedPairs <= max(projectChatCount * 4, 1_024))
-      let invariant = usePairwise
-        ? rosterActivityOrderInvariant(chats: old.chats, globalBase: globalBase, mutations: localMutations)
-        : rosterActivityOrder(old.chats) == rosterActivityOrder(new.chats)
-      if !invariant {
-        return false
-      }
-      crossMutations.append(contentsOf: localMutations)
+    guard oldHead == newHead,
+          let chats = rosterPairsInOrder(old.chats, new.chats, isWorking: { $0.status == .running })
+    else { return false }
+    for (index, pair) in chats.enumerated() where pair.old != pair.new {
+      guard pair.old.withoutLiveMeta == pair.new.withoutLiveMeta else { return false }
+      changes.append(RosterChatChange(offset: base + index, old: pair.old, new: pair.new))
     }
   }
 
-  // Duo and Hub merge chats across projects and sort by `lastActivityAt`, so a
-  // chat advancing past another project's chat is structural even when neither
-  // project's own order changed. Check exact rank invariance without O(N log N)
-  // double-sorting on normal small deltas, falling back to O(N log N) when a
-  // multi-agent burst mutates many chats at once.
-  if !crossMutations.isEmpty, previous.count > 1 {
-    let k = crossMutations.count
-    let projectedPairs = (k * (k - 1)) / 2 + k * max(0, globalBase - k)
-    let usePairwise = k <= 4 || (k <= rosterActivityPairwiseLimit && projectedPairs <= max(globalBase * 4, 1_024))
-    let invariant = usePairwise
-      ? rosterCrossProjectActivityOrderInvariant(previous: previous, mutations: crossMutations)
-      : rosterCrossProjectActivityOrder(previous) == rosterCrossProjectActivityOrder(next)
-    if !invariant {
-      return false
-    }
+  return rosterTimeOrderHolds(previous: previous, next: next, chatCount: chatCount, changes: changes) {
+    $0.lastActivityAt ?? ""
+  } && rosterTimeOrderHolds(previous: previous, next: next, chatCount: chatCount, changes: changes) {
+    $0.lifecycleUpdatedAt ?? $0.lastActivityAt ?? ""
   }
-  return true
 }
 
-private let rosterActivityPairwiseLimit = 24
-
-/// All chat ids across `projects`, newest activity first, ties in roster order.
-private func rosterCrossProjectActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
-  var all: [RemoteRosterChat] = []
-  for project in projects { all.append(contentsOf: project.chats) }
-  return rosterActivityOrder(all)
-}
-
-/// Chat ids newest activity first, ties in roster order.
-private func rosterActivityOrder(_ chats: [RemoteRosterChat]) -> [String] {
-  chats.enumerated()
-    .sorted { lhs, rhs in
-      let left = lhs.element.lastActivityAt ?? ""
-      let right = rhs.element.lastActivityAt ?? ""
-      if left != right { return left > right }
-      return lhs.offset < rhs.offset
-    }
-    .map(\.element.id)
-}
-
-@inline(__always)
-private func rosterActivityComesBefore(_ lhsAt: String, _ lhsOffset: Int, _ rhsAt: String, _ rhsOffset: Int) -> Bool {
-  if lhsAt != rhsAt { return lhsAt > rhsAt }
-  return lhsOffset < rhsOffset
-}
-
-private func rosterActivityOrderInvariant(
-  chats: [RemoteRosterChat],
-  globalBase: Int,
-  mutations: [RosterActivityMutation]
-) -> Bool {
-  // Check pairwise order invariance among mutated chats.
-  if mutations.count > 1 {
-    for i in 0..<(mutations.count - 1) {
-      let a = mutations[i]
-      for j in (i + 1)..<mutations.count {
-        let b = mutations[j]
-        guard a.id != b.id else { continue }
-        let before = rosterActivityComesBefore(a.oldAt, a.globalOffset, b.oldAt, b.globalOffset)
-        let after = rosterActivityComesBefore(a.newAt, a.globalOffset, b.newAt, b.globalOffset)
-        if before != after { return false }
-      }
-    }
+/// The items of both lists paired by id, in the order of `previous`. Nil when
+/// an item came or went, or moved past one that is not working.
+private func rosterPairsInOrder<Item: Identifiable>(
+  _ previous: [Item],
+  _ next: [Item],
+  isWorking: (Item) -> Bool
+) -> [(old: Item, new: Item)]? where Item.ID == String {
+  guard previous.count == next.count else { return nil }
+  if zip(previous, next).allSatisfy({ $0.id == $1.id }) {
+    return zip(previous, next).map { (old: $0, new: $1) }
   }
-
-  var globalMin = min(mutations[0].oldAt, mutations[0].newAt)
-  var globalMax = max(mutations[0].oldAt, mutations[0].newAt)
-  for idx in 1..<mutations.count {
-    let low = min(mutations[idx].oldAt, mutations[idx].newAt)
-    let high = max(mutations[idx].oldAt, mutations[idx].newAt)
-    if low < globalMin { globalMin = low }
-    if high > globalMax { globalMax = high }
+  // The order holds when each item keeps its number of resting items before it.
+  var places: [String: (index: Int, restingBefore: Int)] = [:]
+  var resting = 0
+  for (index, item) in next.enumerated() {
+    guard places.updateValue((index, resting), forKey: item.id) == nil else { return nil }
+    if !isWorking(item) { resting += 1 }
   }
-
-  // `mutations` is sorted by ascending `globalOffset`.
-  var mutationCursor = 0
-  for index in 0..<chats.count {
-    let offset = globalBase + index
-    if mutationCursor < mutations.count && mutations[mutationCursor].globalOffset == offset {
-      mutationCursor += 1
-      continue
-    }
-    let other = chats[index]
-    let otherAt = other.lastActivityAt ?? ""
-    if otherAt < globalMin || otherAt > globalMax { continue }
-    for m in mutations {
-      guard m.id != other.id else { continue }
-      let before = rosterActivityComesBefore(m.oldAt, m.globalOffset, otherAt, offset)
-      let after = rosterActivityComesBefore(m.newAt, m.globalOffset, otherAt, offset)
-      if before != after { return false }
-    }
+  var pairs: [(old: Item, new: Item)] = []
+  pairs.reserveCapacity(previous.count)
+  resting = 0
+  for item in previous {
+    guard let place = places.removeValue(forKey: item.id), place.restingBefore == resting else { return nil }
+    pairs.append((old: item, new: next[place.index]))
+    if !isWorking(item) { resting += 1 }
   }
-  return true
+  return pairs
 }
 
-private func rosterCrossProjectActivityOrderInvariant(
+private struct RosterTimeMove {
+  let offset: Int
+  let working: Bool
+  let from: String
+  let to: String
+}
+
+private let rosterTimePairwiseLimit = 24
+
+/// True when all chats of `previous`, newest first by `time` with ties in
+/// roster order, keep that order after `changes`. Working chats that pass each
+/// other do not count.
+private func rosterTimeOrderHolds(
   previous: [RemoteRosterProject],
-  mutations: [RosterActivityMutation]
+  next: [RemoteRosterProject],
+  chatCount: Int,
+  changes: [RosterChatChange],
+  time: (RemoteRosterChat) -> String
 ) -> Bool {
-  // Pairwise check among all mutated chats across projects.
-  if mutations.count > 1 {
-    for i in 0..<(mutations.count - 1) {
-      let a = mutations[i]
-      for j in (i + 1)..<mutations.count {
-        let b = mutations[j]
-        guard a.id != b.id else { continue }
-        let before = rosterActivityComesBefore(a.oldAt, a.globalOffset, b.oldAt, b.globalOffset)
-        let after = rosterActivityComesBefore(a.newAt, a.globalOffset, b.newAt, b.globalOffset)
-        if before != after { return false }
-      }
+  let moves = changes.compactMap { change -> RosterTimeMove? in
+    let from = time(change.old)
+    let to = time(change.new)
+    guard from != to else { return nil }
+    return RosterTimeMove(offset: change.offset, working: change.new.status == .running, from: from, to: to)
+  }
+  guard let first = moves.first else { return true }
+
+  // Comparing pairs costs no sort for the usual one or two moved chats. A
+  // burst that moves many at once is cheaper to sort.
+  let projectedPairs = (moves.count * (moves.count - 1)) / 2 + moves.count * max(0, chatCount - moves.count)
+  guard moves.count <= 4
+    || (moves.count <= rosterTimePairwiseLimit && projectedPairs <= max(chatCount * 4, 1_024))
+  else {
+    return rosterPairsInOrder(
+      rosterChatsNewestFirst(previous, time: time),
+      rosterChatsNewestFirst(next, time: time),
+      isWorking: { $0.status == .running }
+    ) != nil
+  }
+
+  func isBefore(_ lhs: String, _ lhsOffset: Int, _ rhs: String, _ rhsOffset: Int) -> Bool {
+    lhs != rhs ? lhs > rhs : lhsOffset < rhsOffset
+  }
+
+  var oldest = first.from
+  var newest = first.from
+  for (index, move) in moves.enumerated() {
+    oldest = min(oldest, move.from, move.to)
+    newest = max(newest, move.from, move.to)
+    for other in moves[(index + 1)...] where !(move.working && other.working) {
+      guard isBefore(move.from, move.offset, other.from, other.offset)
+        == isBefore(move.to, move.offset, other.to, other.offset)
+      else { return false }
     }
   }
 
-  var globalMin = min(mutations[0].oldAt, mutations[0].newAt)
-  var globalMax = max(mutations[0].oldAt, mutations[0].newAt)
-  for idx in 1..<mutations.count {
-    let low = min(mutations[idx].oldAt, mutations[idx].newAt)
-    let high = max(mutations[idx].oldAt, mutations[idx].newAt)
-    if low < globalMin { globalMin = low }
-    if high > globalMax { globalMax = high }
-  }
-
-  // `mutations` is already sorted by ascending `globalOffset` because we walk
-  // projects and chats in order.
-  var mutationCursor = 0
-  var globalOffset = 0
+  // `moves` has ascending offsets, as `changes` has.
+  var cursor = 0
+  var offset = -1
   for project in previous {
     for chat in project.chats {
-      let offset = globalOffset
-      globalOffset += 1
-      if mutationCursor < mutations.count && mutations[mutationCursor].globalOffset == offset {
-        mutationCursor += 1
+      offset += 1
+      if cursor < moves.count, moves[cursor].offset == offset {
+        cursor += 1
         continue
       }
-      let otherAt = chat.lastActivityAt ?? ""
-      if otherAt < globalMin || otherAt > globalMax { continue }
-      for m in mutations {
-        guard m.id != chat.id else { continue }
-        let before = rosterActivityComesBefore(m.oldAt, m.globalOffset, otherAt, offset)
-        let after = rosterActivityComesBefore(m.newAt, m.globalOffset, otherAt, offset)
-        if before != after { return false }
+      let at = time(chat)
+      guard at >= oldest, at <= newest else { continue }
+      let working = chat.status == .running
+      for move in moves where !(move.working && working) {
+        guard isBefore(move.from, move.offset, at, offset) == isBefore(move.to, move.offset, at, offset) else {
+          return false
+        }
       }
     }
   }
   return true
+}
+
+private func rosterChatsNewestFirst(
+  _ projects: [RemoteRosterProject],
+  time: (RemoteRosterChat) -> String
+) -> [RemoteRosterChat] {
+  projects.flatMap(\.chats).enumerated()
+    .map { (offset: $0.offset, at: time($0.element), chat: $0.element) }
+    .sorted { $0.at != $1.at ? $0.at > $1.at : $0.offset < $1.offset }
+    .map(\.chat)
 }

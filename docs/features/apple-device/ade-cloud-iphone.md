@@ -151,9 +151,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
   nobody pays for.
 - **Free-use cap:** a free-plan start is refused (503, unexplained) once the
   month's free use reaches the owner's cap.
-- **Agents:** people and attended chats use it freely within credits. Unattended
-  agents (full-auto chat, automation, DAEX MCP app) only when the agent limits
-  allow spending (`unattendedSpend`); plan-mode chats never. The RPC server
+- **Agents:** a person starts it freely within credits. An agent's start asks the
+  person on a card, a full-auto chat's too, unless a saved always-allow rule for
+  the iPhone covers it. An automation starts it without asking; plan-mode chats never. The RPC server
   stamps the caller on `CLOUD_PHONE_SPEND_ACTIONS`; `cloudPhoneAgentGuard` in
   `registry.ts` checks it.
 - **What agents read:** `daex cloud status` carries `credits`, `iphone` (access,

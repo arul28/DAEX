@@ -59,6 +59,8 @@ struct CloudMachineScreen: View {
     .navigationTitle(store.machine(shownId)?.displayName ?? "Computer")
     .navigationBarTitleDisplayMode(.inline)
     .onChange(of: instanceId) { _, _ in movedTo = nil }
+    // Which computers are a scout's: opened from a link, nothing read the scouts yet.
+    .task { await BotsStore.shared.loadOnce() }
     // A Mac on its way up or down (queued, starting, stopping) says when it
     // settles only to a new read: read again while the page is open, a few
     // seconds apart at first, then slower, never past the bound.
@@ -180,14 +182,19 @@ struct CloudMoveCard: View {
 /// moves it shows why (a move needs ADE on a computer) and stays off.
 struct CloudMachineSizeCard: View {
   @ObservedObject var store: CloudPaneStore
+  @ObservedObject private var botsStore = BotsStore.shared
   let machine: CloudPhoneMachine
   @State private var ask: CloudPhoneTier?
 
   var body: some View {
-    let tiers = store.tiers
-    if store.canManage, machine.allows("resize"), !machine.isMac, let current = cloudPhoneTier(of: machine, in: tiers) {
+    let allTiers = store.tiers
+    if store.canManage, machine.allows("resize"), !machine.isMac, let current = cloudPhoneTier(of: machine, in: allTiers) {
+      // Until the scouts are read, a computer with no lane can be a scout's: its size keeps its kind.
+      let isScout = botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey) != nil
+        || (machine.noLane && !botsStore.loaded)
+      let tiers = isScout ? allTiers.filter { $0.type == current.type } : allTiers
       let busy = store.busy.contains(machine.instanceId) || machine.isMoving || store.isMoving(machine.instanceId)
-      let otherKind = store.movesUnsupported ? tiers.first { $0.type != current.type } : nil
+      let otherKind = (!isScout && store.movesUnsupported) ? tiers.first { $0.type != current.type } : nil
       ADEKitCard(title: "Size", symbol: "cpu", hint: "More CPU and memory use \(store.words.unit) faster.", flush: true) {
         VStack(alignment: .leading, spacing: 0) {
           ForEach(Array(tiers.enumerated()), id: \.element.id) { index, tier in
@@ -308,6 +315,7 @@ struct CloudMachineControls: View {
   /// The phone's own account read: a connected machine's copy (`store.account`)
   /// carries that machine's country, so ads are never read from it.
   @ObservedObject private var accountStore = AccountCloudStore.shared
+  @ObservedObject private var botsStore = BotsStore.shared
   let machine: CloudPhoneMachine
   /// False when this page was opened from the lane's own at-rest screen.
   var showsOpenWork = true
@@ -323,6 +331,10 @@ struct CloudMachineControls: View {
   @State private var macScreenOpen = false
 
   @ObservedObject private var computerActions = CloudComputerActions.shared
+
+  private var scout: BotSummary? {
+    botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey)
+  }
 
   /// An action runs on it now, from this page or from the lane's status sheet.
   private var working: Bool { store.busy.contains(machine.instanceId) || computerActions.isRunning(machine.instanceId) }
@@ -392,13 +404,20 @@ struct CloudMachineControls: View {
           }
           // A Mac starts and stops (its stop keeps only the drive); one the server
           // can't wake now, or whose drive is gone, offers no start.
+          if machine.signedOut, machine.unavailable == nil {
+            Button { ADEHaptics.light(); Task { await store.signIn(machine) } } label: {
+              Label(computerActions.isSigningIn(machine.instanceId) ? "Signing in…" : CloudMacWords.signInLabel, systemImage: "person.crop.circle.badge.checkmark")
+            }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(busy)
+          }
           if machine.isAwake {
             Button { ADEHaptics.light(); Task { await askSleep() } } label: {
               Label(machine.isMac ? "Stop now" : "Sleep now", systemImage: machine.isMac ? "stop.circle" : "moon")
             }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(busy || checkingSleep)
-          } else if machine.isAsleep, machine.unavailable == nil, machine.macPhase != .driveLost, machine.macPhase != .stopping {
+          } else if machine.isAsleep, !machine.signedOut, machine.unavailable == nil, machine.macPhase != .driveLost, machine.macPhase != .stopping {
             Button { ADEHaptics.light(); Task { await store.wake(machine) } } label: {
               Label(machine.isMac ? "Start" : "Wake", systemImage: machine.isMac ? "play.circle" : "sun.max")
             }
@@ -422,7 +441,8 @@ struct CloudMachineControls: View {
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
           }
-          if machine.noLane {
+          // A scout's computer goes with the scout, in its settings.
+          if machine.noLane, scout == nil, botsStore.loaded {
             Button(role: .destructive) { confirmDelete = true } label: { Label("Delete computer", systemImage: "trash") }
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
@@ -456,8 +476,15 @@ struct CloudMachineControls: View {
       if let lane = machine.lane {
         CloudSavedWorkRow(syncService: store.syncService, laneId: lane.laneId, machineKey: machine.machineKey)
       }
-      // The note explains Free computer, so it shows only with that button.
-      if machine.noLane || store.canManage {
+      // The note explains Free computer or Delete computer, so it shows only with that button.
+      if let scout {
+        if store.canManage {
+          Text("To remove \(scout.name)'s computer, move or delete \(scout.name) in its settings.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else if machine.noLane ? botsStore.loaded : store.canManage {
         Text(machine.noLane
           ? "Deleting it removes everything on its disk for good."
           : machine.isMac
@@ -1208,13 +1235,14 @@ struct CloudLaneDeleteSheet: View {
 
 struct CloudMachineChips: View {
   @ObservedObject var store: CloudPaneStore
+  let onOpenComputer: (String) -> Void
 
   var body: some View {
     CloudFlowRow {
       ForEach(store.machines) { machine in
         Button {
           ADEHaptics.light()
-          store.selectedId = machine.instanceId
+          onOpenComputer(machine.instanceId)
         } label: {
           HStack(spacing: 6) {
             ADEKitDot(tone: cloudStateTone(machine))

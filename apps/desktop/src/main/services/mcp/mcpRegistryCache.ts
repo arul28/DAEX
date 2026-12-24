@@ -7,6 +7,7 @@
 import path from "node:path";
 
 import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey, accountRepoScopeKey } from "../../../shared/accountSettingsScope";
+import { botSettingKey } from "../../../shared/botRegistry";
 import {
   MCP_OFF_SETTING_KEY,
   MCP_SERVERS_SETTING_KEY,
@@ -14,6 +15,7 @@ import {
   normalizeMcpRegistry,
 } from "../../../shared/mcpRegistry";
 import { normalizeLocalProjectKey } from "../../../shared/whereScope";
+import type { BotId } from "../../../shared/types/bots";
 import type { McpRegistryContext } from "../../../shared/types/mcpRegistry";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { accountSettingsCacheValue, readAccountSettingsCache } from "../account/accountSettingsCacheFile";
@@ -91,4 +93,51 @@ export function readCachedMcpRegistry(adeHome: string, projectRoot: string | nul
       },
     } : null,
   };
+}
+
+/**
+ * The project side of a scout's MCP servers, from its account note: the scouts
+ * space has no checkout to read it from. No project (or a local-only note with
+ * no proved repository key): "Personal chats & Scouts", still honoring any
+ * project off-list found under the note's addresses. Unproved `addresses` narrow
+ * access via off-lists only and never enter `projectKeys`. Who may write a
+ * scout's project note is intentionally not restricted because a scout may
+ * already work across other projects of its person.
+ */
+export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
+  isPersonalChat: boolean;
+  projectKeys: string[];
+  projectOff: string[];
+} {
+  const cache = readAccountSettingsCache(adeHome);
+  const rows = cache?.rows ?? null;
+  const raw = rows ? accountSettingsCacheValue(rows, ACCOUNT_SCOPE_ALL, botSettingKey("project", scoutBotId)) : undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { isPersonalChat: true, projectKeys: [], projectOff: [] };
+  }
+  const project = raw as { origin?: unknown; addresses?: unknown };
+  const origin = typeof project.origin === "string" && project.origin.trim() ? project.origin.trim() : null;
+  const addresses = Array.isArray(project.addresses)
+    ? project.addresses.filter((a): a is string => typeof a === "string" && a.trim().toLowerCase().startsWith("repo:")).map((a) => a.trim().toLowerCase())
+    : [];
+  const own = origin ? accountRepoScopeKey(origin) : null;
+  const keys = own ? repositoryKeysOnThisComputer(own, cache?.accountUserId ?? null) : null;
+  const projectKeys = [...new Set(
+    (keys ? keys.read : own ? [own] : []).map((k) => k.trim().toLowerCase()).filter(Boolean),
+  )];
+  const offScopes = [...new Set([...(keys?.read ?? []), ...(keys?.unproven ?? []), ...(own ? [own] : []), ...addresses])];
+  let projectOff: string[] = [];
+  if (rows) {
+    for (const scope of offScopes) {
+      const value = accountSettingsCacheValue(rows, scope, MCP_OFF_SETTING_KEY);
+      if (value !== undefined) {
+        projectOff = normalizeMcpOffList(value);
+        break;
+      }
+    }
+  }
+  if (projectKeys.length === 0) {
+    return { isPersonalChat: true, projectKeys: [], projectOff };
+  }
+  return { isPersonalChat: false, projectKeys, projectOff };
 }

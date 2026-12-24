@@ -13,6 +13,8 @@ import type {
   DaexVoiceMintSessionArgs,
   DaexVoiceMintSessionResult,
   DaexVoiceSampleResult,
+  VoiceHangUpReason,
+  VoiceWindowCall,
   DaexVoiceStatusResult,
   DaexVoiceUsageReportArgs,
 } from "../shared/types/chat";
@@ -59,6 +61,7 @@ import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/laneComputer";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
+import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type {
   LaneShareAcceptResult,
   LaneShareApproveResult,
@@ -245,7 +248,7 @@ import type {
   CtoCloudHomeEvent,
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
@@ -1363,6 +1366,7 @@ import type {
   AppleRecordStopArgs,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   MacDesktopActionResult,
   MacDesktopClaimArgs,
   MacDesktopClickArgs,
@@ -1591,6 +1595,7 @@ import type { DatabaseCopiesBridge } from "../shared/types/startupRecovery";
 import type { ProductSurveyBridge } from "../shared/types/productSurveys";
 import { HOME_WIDGETS_IPC, type HomeClipboardState, type HomeNowPlayingCommand, type HomeNowPlayingState, type HomeWidgetsBridge } from "../shared/types/homeWidgets";
 import { BRAND } from "../shared/brand";
+import { assertSendTaken } from "../shared/chatQueueFull";
 import type { PromoOffer } from "../shared/promoReward";
 
 // Renderer errors reach Sentry through main over this bridge, so the
@@ -2015,10 +2020,12 @@ const agentChatSummaryCache =
   );
 
 const iosSimulatorStatusCache = createKeyedShortIpcCache<IosSimulatorStatus>(
-  () =>
-    callProjectRuntimeActionOr("ios_simulator", "getStatus", {}, () =>
-      iosSimulatorLocalFallback("getStatus", () => ipcRenderer.invoke(IPC.iosSimulatorGetStatus)),
-    ),
+  (key) => {
+    const args = parseBoundReadCacheArgs<Pick<IosSimulatorStatusArgs, "known">>(key, {});
+    return callProjectRuntimeActionOr("ios_simulator", "getStatus", { args }, () =>
+      iosSimulatorLocalFallback("getStatus", () => ipcRenderer.invoke(IPC.iosSimulatorGetStatus, args)),
+    );
+  },
   2_000,
 );
 
@@ -2275,11 +2282,11 @@ let lastProjectRuntimeBindingKind: OpenProjectBinding["kind"] | null = null;
  * new window still lands on its chat or lane.
  */
 const MAX_EARLY_APP_NAVIGATIONS = 8;
-const earlyAppNavigations: AppNavigationRequest[] = [];
+const earlyAppNavigations: { request: AppNavigationRequest; at: number }[] = [];
 const appNavigateCallbacks = new Set<(request: AppNavigationRequest) => void>();
 ipcRenderer.on(IPC.appNavigate, (_event: Electron.IpcRendererEvent, payload: AppNavigationRequest) => {
   if (appNavigateCallbacks.size === 0) {
-    earlyAppNavigations.push(payload);
+    earlyAppNavigations.push({ request: payload, at: Date.now() });
     if (earlyAppNavigations.length > MAX_EARLY_APP_NAVIGATIONS) earlyAppNavigations.shift();
     return;
   }
@@ -2700,11 +2707,14 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
     },
     // ADE Cloud as a machine and resting cloud targets have no live link: their event pumps park.
     isDisconnected: (targetId) => (isAdeCloudTargetId(targetId) ? Promise.resolve(true) : gate.isDisconnected(targetId)),
-    isOffline: (targetId) => (
-      isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null || restingCloudTargets.has(targetId)
-        ? Promise.resolve(true)
-        : gate.isOffline(targetId)
-    ),
+    // The resting list comes from the window's rows, which follow a new link a
+    // moment later: an open link decides over it.
+    async isOffline(targetId) {
+      if (isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null) return true;
+      if (await gate.isConnected(targetId)) return gate.isOffline(targetId);
+      return restingCloudTargets.has(targetId) || gate.isOffline(targetId);
+    },
+    isConnected: (targetId) => gate.isConnected(targetId),
   };
 }
 
@@ -2716,6 +2726,7 @@ const adeCloudBridge: AdeCloudBridge = {
   savedSessions: (args) => ipcRenderer.invoke(IPC.adeCloudSavedSessions, args),
   accountCall: ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
   setRestingTargets: (targets) => {
+    const wasResting = [...restingCloudTargets.keys()];
     restingCloudTargets.clear();
     for (const target of Array.isArray(targets) ? targets : []) {
       if (restingCloudTargets.size >= MAX_RESTING_CLOUD_TARGETS) break;
@@ -2725,6 +2736,11 @@ const adeCloudBridge: AdeCloudBridge = {
       if (!targetId || !machineKey || isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null) continue;
       const origin = typeof target.origin === "string" && target.origin.trim() ? target.origin.trim().slice(0, 500) : null;
       restingCloudTargets.set(targetId, { machineKey: machineKey.slice(0, 200), origin });
+    }
+    // A pump parked by this list hears nothing from the machine gate, which
+    // may have ended the rest long before (a wake request ends it at once).
+    for (const targetId of wasResting) {
+      if (!restingCloudTargets.has(targetId)) pinnedRuntimeEvents.resumePinnedRuntimeEventPumps(targetId);
     }
   },
 };
@@ -2742,6 +2758,13 @@ const remoteTargetGate = withAdeCloudAccountReads(createRemoteTargetGate({
   },
   // The pinned pumps parked while the machine was offline poll again at once.
   onBackOnline: (targetId) => pinnedRuntimeEvents.resumePinnedRuntimeEventPumps(targetId),
+  onConnected: (targetId) => {
+    pinnedRuntimeEvents.repollPinnedRuntimeEventPumps(targetId);
+    const binding = currentProjectBinding;
+    if (binding?.kind === "remote" && binding.targetId === targetId && hasRemoteRuntimeEventSubscribers()) {
+      repollActiveRemoteRuntimeEventsNow();
+    }
+  },
 }));
 
 function isValidPreviewTargetPort(value: unknown): value is number {
@@ -4936,7 +4959,10 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     remoteRuntimeEventInFlight = false;
     if (remoteRuntimeEventRepollWhenDone) {
       remoteRuntimeEventRepollWhenDone = false;
-      if (nextDelayMs != null) nextDelayMs = 0;
+      // Also for a poll that just parked: the news that asked for this re-read
+      // may be the link it parked for. A machine still offline parks it again.
+      remoteRuntimeEventPollParked = false;
+      nextDelayMs = 0;
     }
     if (
       nextDelayMs != null &&
@@ -5421,6 +5447,8 @@ function subscribeAgentChatEvents(
     forcePinned?: boolean;
     mode?: "full" | "lifecycle";
     sessionIds?: readonly string[];
+    /** The feed may have missed events (a gap, a restarted brain, a new link): read the chat again. */
+    onResync?: () => void;
   },
 ): () => void {
   const releaseScope = registerChatEventSubscriptionScope(options);
@@ -5433,6 +5461,7 @@ function subscribeAgentChatEvents(
       pin,
       label: "chat",
       suppressReplay: pin.kind === "remote",
+      ...(options?.onResync ? { onResync: options.onResync } : {}),
       dispatch: (event) => {
         if (isPinnedRuntimeEventStale(startedAtMs, event.timestamp)) return;
         const envelope = toAgentChatEventEnvelope(event.payload);
@@ -5448,9 +5477,11 @@ function subscribeAgentChatEvents(
     };
   }
   const removeRemote = subscribeRemoteAgentChatEvents(cb);
+  const removeResync = options?.onResync ? subscribeActiveRuntimeEventResync(options.onResync) : null;
   return () => {
     releaseScope();
     removeRemote();
+    removeResync?.();
     removeLocal();
   };
 }
@@ -6855,7 +6886,7 @@ const adeBridge = {
       Boolean(await ipcRenderer.invoke(IPC.appOpenOwnedDeeplink, url)),
     onNavigate: (cb: (request: AppNavigationRequest) => void) => {
       appNavigateCallbacks.add(cb);
-      for (const request of earlyAppNavigations.splice(0)) cb(request);
+      for (const { request, at } of earlyAppNavigations.splice(0)) cb({ ...request, heldMs: Date.now() - at });
       return () => {
         appNavigateCallbacks.delete(cb);
       };
@@ -6968,6 +6999,8 @@ const adeBridge = {
       ipcRenderer.send(IPC.appReportDirtyBufferCount, count),
     reportVoiceDictationActive: (active: boolean): void =>
       ipcRenderer.send(IPC.appReportVoiceDictationActive, active),
+    reportVoiceCallActive: (active: boolean, call?: VoiceWindowCall): void =>
+      ipcRenderer.send(IPC.appReportVoiceCallActive, active, call),
   },
   storage: {
     getPressure: bindInvoke<DiskPressureSnapshot>(IPC.storageGetPressure),
@@ -10086,24 +10119,29 @@ const adeBridge = {
       callChatLaunchById<ChatLaunchSnapshot | null>("get", "getLaunch", args, pin),
     /** The runtime's launches and this project's ADE Cloud launches, one row per launch id. */
     list: async (pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot[]> => {
-      const [runtime, cloud] = await Promise.all([
-        callChatLaunchAction<ChatLaunchSnapshot[]>(pin, "listLaunches", { args: {} }),
-        callCloudLaneLaunch("list", {}, cloudLaneLaunchSource(pin))
-          .then((answer) => {
-            noteCloudSourceIdentity(pin, answer);
-            const project = cloudLaunchProjectFor(pin);
-            const snapshots = Array.isArray(answer.result) ? answer.result as ChatLaunchSnapshot[] : [];
-            return project ? snapshots.filter((snapshot) => snapshot.cloud?.projectOrigin === project) : [];
-          })
-          .catch((error: unknown) => {
-            // The runtime's launches still show; this app's cloud ones come back with the next read.
-            console.warn("ADE Cloud lane launches could not be read", error);
-            return [] as ChatLaunchSnapshot[];
-          }),
-      ]);
+      const runtime = await callChatLaunchAction<ChatLaunchSnapshot[]>(pin, "listLaunches", { args: {} })
+        .then((launches) => ({ launches }), (error: unknown) => ({ error }));
+      // After the runtime, which can be slow: a cloud launch removed meanwhile (a sign-out) would come back with an earlier answer.
+      const cloud = await callCloudLaneLaunch("list", {}, cloudLaneLaunchSource(pin))
+        .then((answer) => {
+          noteCloudSourceIdentity(pin, answer);
+          const project = cloudLaunchProjectFor(pin);
+          const snapshots = Array.isArray(answer.result) ? answer.result as ChatLaunchSnapshot[] : [];
+          return project ? snapshots.filter((snapshot) => snapshot.cloud?.projectOrigin === project) : [];
+        })
+        .catch((error: unknown) => {
+          // The runtime's launches still show; this app's cloud ones come back with the next read.
+          console.warn("ADE Cloud lane launches could not be read", error);
+          return [] as ChatLaunchSnapshot[];
+        });
+      if ("error" in runtime) {
+        // The window puts a list in place of what it shows, and the runtime's launches are unknown: the cloud ones reach it as updates.
+        for (const launch of cloud) ipcRenderer.emit(IPC.cloudLaneLaunchEvent, {}, { type: "launch-updated", launch } satisfies ChatLaunchEvent);
+        throw runtime.error;
+      }
       for (const snapshot of cloud) rememberCloudLaunch(snapshot);
       const cloudIds = new Set(cloud.map((snapshot) => snapshot.launchId));
-      return [...runtime.filter((snapshot) => !cloudIds.has(snapshot.launchId)), ...cloud];
+      return [...runtime.launches.filter((snapshot) => !cloudIds.has(snapshot.launchId)), ...cloud];
     },
     cancel: (args: ChatLaunchCancelArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("cancel", "cancelLaunch", args, pin),
@@ -10377,6 +10415,23 @@ const adeBridge = {
       if (!answer.handled) throw new Error(`This window has no ${BRAND.NAME} brain that keeps this chat's device choice.`);
       return answer.result;
     },
+    // The small line's Change panel: where one kind of device work runs.
+    getDevicePick: async (
+      args: { sessionId: string; kind: DevicePickKind },
+      pin?: OpenProjectBinding | null,
+    ): Promise<DevicePickPanel> => {
+      const answer = await callPinnedOrBoundRuntimeActionIfBound<DevicePickPanel>(pin, "chat", "getDevicePick", { args });
+      if (!answer.handled) throw new Error(`This window has no ${BRAND.NAME} brain that keeps this chat's device pick.`);
+      return answer.result;
+    },
+    setDevicePick: async (
+      args: DevicePickSetArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<DevicePickPanel> => {
+      const answer = await callPinnedOrBoundRuntimeActionIfBound<DevicePickPanel>(pin, "chat", "setDevicePick", { args });
+      if (!answer.handled) throw new Error(`This window has no ${BRAND.NAME} brain that keeps this chat's device pick.`);
+      return answer.result;
+    },
     prepareCrossMachineHandoff: bindScopedInvoke<AgentChatPrepareCrossMachineHandoffArgs, AgentChatPrepareCrossMachineHandoffResult>("chat", "prepareCrossMachineHandoff", IPC.agentChatPrepareCrossMachineHandoff),
     validateCrossMachineSource: bindScopedInvoke<AgentChatValidateCrossMachineSourceArgs, void>("chat", "validateCrossMachineSource", IPC.agentChatValidateCrossMachineSource),
     markCrossMachineHandoff: bindScopedInvoke<AgentChatMarkCrossMachineHandoffArgs, void>("chat", "markCrossMachineHandoff", IPC.agentChatMarkCrossMachineHandoff),
@@ -10406,16 +10461,9 @@ const adeBridge = {
       agentChatSummaryCache.clear();
       // `clientSendId`: a send retried after the machine slept mid-call is recognized there, not run twice.
       const stamped = { ...args, inputOrigin: await sessionInputOriginFor(pin), clientSendId: args.clientSendId ?? randomClientId() };
-      if (pin) {
-        await callPinnedRuntimeAction<void>(pin, "chat", "sendMessage", { args: stamped });
-      } else {
-        const runtime = await callProjectRuntimeActionIfBound<void>(
-          "chat",
-          "sendMessage",
-          { args: stamped },
-        );
-        if (!runtime.handled) await ipcRenderer.invoke(IPC.agentChatSend, args);
-      }
+      assertSendTaken(await callPinnedOrBoundRuntimeActionOr<unknown>(pin, "chat", "sendMessage", { args: stamped }, () =>
+        ipcRenderer.invoke(IPC.agentChatSend, args),
+      ));
       agentChatSummaryCache.clear();
     },
     // Text for a running agent CLI from the Work input box, on the CLI's own
@@ -11468,8 +11516,11 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.voiceReportUsage, args),
     sample: (voice: string): Promise<DaexVoiceSampleResult> =>
       ipcRenderer.invoke(IPC.voiceSample, { voice }),
-    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void): (() => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" }) => {
+    // Both are about this app's own windows, whichever computer their chats are on.
+    callInOtherWindow: (): Promise<VoiceWindowCall | null> => ipcRenderer.invoke(IPC.voiceCallInOtherWindow),
+    endCallsInOtherWindows: (): void => ipcRenderer.send(IPC.voiceEndCallsInOtherWindows),
+    onSystemSuspend: (listener: (payload: { reason: VoiceHangUpReason }) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: VoiceHangUpReason }) => {
         listener(payload);
       };
       ipcRenderer.on(IPC.voiceSystemSuspend, handler);
@@ -11644,15 +11695,16 @@ const adeBridge = {
   iosSimulator: {
     getStatus: async (
       pin?: OpenProjectBinding | null,
+      args: Pick<IosSimulatorStatusArgs, "known"> = {},
     ): Promise<IosSimulatorStatus> =>
       pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
-            {},
+            { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus")),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
     listDevices: async (
       pin?: OpenProjectBinding | null,
     ): Promise<IosSimulatorDevice[]> =>
@@ -15447,8 +15499,9 @@ const adeBridge = {
     onLaneMoved: bindEvent<LaneMovedEvent>(IPC.cloudLaneMoved),
     machineAction: (args: CloudMachineActionArgs): Promise<CloudMachineActionResult | null> =>
       ipcRenderer.invoke(IPC.cloudMachineAction, args),
-    getAgentLimits: (): Promise<CloudAgentLimits | null> => ipcRenderer.invoke(IPC.cloudGetAgentLimits),
-    setAgentLimits: (limits: Partial<CloudAgentLimits>): Promise<CloudAgentLimits | null> =>
+    /** The account's always-allow rules (the names date from when agent limits sat beside them). */
+    getAgentLimits: (): Promise<CloudAlwaysAllow | null> => ipcRenderer.invoke(IPC.cloudGetAgentLimits),
+    setAgentLimits: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">): Promise<CloudAlwaysAllow | null> =>
       ipcRenderer.invoke(IPC.cloudSetAgentLimits, { limits }),
     setExtraHours: (enabled: boolean): Promise<CloudAccountState | null> => ipcRenderer.invoke(IPC.cloudSetExtraHours, { enabled }),
     setSponsoredConsent: (consent: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean): Promise<CloudSponsoredState | CloudSponsoredRefusal | null> =>

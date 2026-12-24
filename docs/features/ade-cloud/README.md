@@ -36,6 +36,10 @@ Local-only folders have no cloud clone source.
   and 25 GB on Max.
   Retained copies count until deleted. Files are limited to 32 MiB and
   `gitProxy.ts` caps each push at 64 MiB.
+- A creation goes on when the app stops listening, and a retry with the same
+  request id waits a few seconds for it, so it gets the same project.
+- A project with `initialSeed` starts with one empty commit, `FIRST_COMMIT`
+  (`artifacts/contract.ts`): the same bytes and id wherever it is made.
 - Automatic saves can include uncommitted work under
   `refs/daex/save/<laneId>/<machineKey>`. The save service skips files
   of 31 MiB or more and suspected secrets. A failed push can leave a
@@ -47,6 +51,12 @@ Local-only folders have no cloud clone source.
   `cleanup.ts` runs hourly for expired copies and defers a published copy
   if the GitHub check returns 404. Account erasure revokes access and
   deletes repositories without a grace period.
+- A computer gets a Git token (`git-token`) only once it is on the account.
+  A new cloud computer copies its project beside its own registration, so
+  the first copy asks again for up to a minute (`cloudBootLaunch.ts`). No
+  other Git command waits. A refusal keeps its reason: a copy without a
+  token stops before Git runs and says why, and a push or fetch adds the
+  reason to Git's own output (`gitTransportAuth.ts`).
 
 ## Source file map
 
@@ -60,11 +70,14 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `cloudPendingCreates.ts`, `cloudMachineCopy.ts`,
   `cloudInstanceOps.ts` — the machine list, lane create/join, tier move.
 - `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` — sleep, wake for
-  use, agent limits.
+  use.
+- `cloudAlwaysAllow.ts`, `cloudAgentActions.ts` (`approve`) - who may start a
+  computer without asking.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
   `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
-  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer.
+  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer;
+  `foundCloudLaunches.ts` - the ones other devices sent.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
@@ -117,7 +130,8 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `forkCapsules.ts`, `prProof.ts`,
 `projectOverview.ts`, `seal.ts`, `launches.ts`, `launchMessages.ts`,
 `launchFiles.ts`, `moves.ts`, `laneBackups.ts`, `repoSnapshots.ts`, `repoSnapshotJob.ts`, `repoSnapshotScrub.ts`, `computerDeleteAfter.ts`, `idleCleanup.ts`,
-`planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
+`planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `computerSignIn.ts`,
+`computerCommands.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
 `gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, and the `sponsored*.ts` files.
@@ -130,7 +144,8 @@ account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
 
 UI: `renderer/components/settings/cloudDashboard/*`,
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
-`CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `CloudLaneSavedWork.tsx`),
+`CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `cloudSignInAgain.ts`,
+`CloudLaneSavedWork.tsx`),
 `renderer/components/chat/composerCloudChip.ts`, `CloudChipSegmentMenu.tsx`,
 `renderer/components/chat/sponsored/*` (`SponsoredReplySlot.tsx`,
 `SponsoredRoutedSlot.tsx`, `SponsoredSidebarCard.tsx`, `SponsoredCards.tsx`,
@@ -387,8 +402,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   the saved `cloudDefaultOs` (synced account setting) applies only to a
   person's own picks on desktop and web. Agents, DAEX MCP, automations and
   `daex` without `--os mac` start Linux, and an agent's Mac start needs the
-  person's yes, unless the person said yes to "May they start a Mac?"
-  (`CloudAgentLimits.allowMacStart`, below). A kept Mac lane continues on a Mac. Settings' Mac pieces are
+  person's yes or a saved always-allow rule for Macs (below). A kept Mac lane continues on a Mac. Settings' Mac pieces are
   their own components (`CloudMacRowNote`, `CloudMacExplainer`,
   `CloudMacSizeCard`, `CloudMacRateRow`), each fact in one of them.
 - **Known limit.** The phone doesn't read the synced `cloudDefaultOs`: its
@@ -408,7 +422,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
   every lane (city or list) with What uses the disk / Change size / Grow disk /
   Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
-  invites, sign-ins, agent limits, Free up space, saved lane work. Disk and
+  invites, sign-ins, the always-allowed list, Free up space, saved lane work. Disk and
   "work not on GitHub" come from each computer's idle report, so the dashboard
   wakes nothing.
 - **Web**: the same page; with no computer online it reads `GET /cloud/account`
@@ -511,7 +525,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
   `/edits/applied`; an edit made meanwhile stays for the next read. A delete
   there is a normal delete: the chat and its subagents go to that computer's
-  Recently deleted for 30 days. An undo works until the computer has read the
+  Recently deleted for 30 days. A subagent that can be in another project of that
+  computer (another repository or lane) keeps a delete of its own, which that project
+  does when it next opens (`finishEdit`). An undo works until the computer has read the
   delete (`taken_at`). Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
@@ -584,6 +600,12 @@ Codex CLIs restore a native capsule (`forkCapsules.ts`); other providers replay
 the saved transcript. The new computer moves the saved copy to its machine key
 (`POST /cloud/chats/:m/:c/move`, `/cloud/sessions/:m/:s/move`). One continue
 launch per lane and chat (`cloud_launches_continue`); a second send joins it.
+When a live computer already has the lane (a cancelled continue whose computer
+the person used), a chat's message goes to that computer instead (`laneTargetOf`
+in `chatMessages.ts`), and it restores the chat into the lane before it sends
+(`restoreChat` in `cloudChatMessageQueue.ts`). Only a computer that reported
+`chat_restore` and has the lane, or whose launch still makes it (the message
+waits there until the lane's setup ended); else, and for a CLI, a new computer.
 Brain side: [cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md#continue-on-a-new-daex-cloud-computer).
 
 ### A new chat with nothing signed in
@@ -736,14 +758,81 @@ a private index) is saved as a `git bundle` (exact restore) and a binary patch
 (download). Nothing is pushed. `readGithubBase` asks `git ls-remote --heads origin`
 for the current branch tips.
 
-- After each save, `POST /cloud/backups/report` names every lane; it is `current`
-  only when every lane is clean or saved. The sleep request names the report,
+- **What counts as work.** Everything git would show, in `.ade` and `.daex`
+  too: only DAEX's live files there (databases, sockets, secrets, chats) are left
+  out. An edit to a file the repository tracks in a live folder is saved
+  (`readHandoffWorkingTreeSha`).
+  DAEX itself never edits a file there that the repository tracks when it opens
+  a project (`trackedDataFiles.ts`), so a change there is a person's. The one
+  exception is a data folder `.gitignore` whose rules would show the person's
+  keys to git: DAEX puts its own in its place. The lean
+  main folder is read with its hidden files revealed (`revealLeanPrimaryWork`),
+  and a lane whose folder is gone is saved from its branch.
+- **A failed call is tried once more after 2 s**, except a refusal: the backup
+  list, the look at GitHub, an upload, a prune and the report. A lane that still
+  fails keeps the computer, with its reason, and the next rest saves again.
+- **A lane whose folder is gone keeps a saved copy that holds uncommitted
+  files.** Newer commits on its branch don't replace that copy: the lane is
+  refused until the branch is pushed.
+- **Archive & Reclaim** removes the folder and sets its uncommitted files aside
+  in the repository (`listFreedLaneSaves`). They are the lane's work: the
+  backup saves them, and they count as not on GitHub (`readUnsavedWork`,
+  `setAside`) until the lane gets them back or the 30 days end.
+- **A local branch that no lane names** (made by hand, or kept when its lane was
+  deleted) is work too, while it has commits that no branch or pull request on
+  GitHub, no lane's own branch and no squash merge holds (`unownedBranches.ts`,
+  a fixed number of git calls a round). The save makes one more entry for it,
+  `branch:<hash>`, after the lanes: the time can end during a long list of old
+  branches. The work check (`cloudPushWork.ts`) and the
+  dashboard name it; a free never pushes it. When GitHub doesn't say which pull
+  requests it has, or git can't tell, the branch counts as not saved.
+- **A staged version that was edited further** (`git add`, then another edit) is
+  in neither the last commit nor the files. It is one more entry,
+  `staged:<hash>`: one commit on the lane's last commit, the same one in each
+  round (`readStagedVersionCommit`). The lane's own backup does not change, so
+  an older DAEX restores it. The lane is saved only when this entry is. It comes
+  back with its own lane only, as the branch `<branch>-staged` (`-staged-2` when
+  that name is taken), and never moves a branch that exists. Files with a merge
+  conflict have no staged version; the others beside them do. When the person
+  deletes the lane, its staged copy goes too; a `branch:` copy stays in Settings.
+  DAEX never pushes it: the work check names it, and a free puts it on that
+  branch before it commits the files. A deleted lane's save keeps it too, and a
+  move keeps the old computer.
+- **A stash** is one more entry, `branch:stash-<hash>`, and comes back in the list
+  of stashes; one the person popped or dropped stays out. One that can never be
+  stored (too large, Git LFS, a submodule) is left out with a log line and keeps
+  no computer; any other failure counts as not saved. No push carries a stash,
+  so `push-work` ends with a save of them (a free deletes the computer next) and
+  `work-state` names their number as one line. The free's second look leaves that
+  line out only when its id says that this save had the same stashes
+  (`SAVED_STASHES_LINE_ID`). A lane kept without a computer tells its next one
+  where its work was saved (`CLOUD_KEPT_LANE_MACHINE_KEY_METADATA`), so they come
+  back also for a lane with no saved chat. A move does not carry or name them yet.
+- **A save never lets go of the only copy** of work that a local branch has: a
+  commit, or a file with the same content. When an upload would replace it, the
+  save first stores it as `branch:kept-<hash>`, which comes back as
+  `<branch>-kept` and goes once GitHub or another backup has the work. In a round
+  that didn't read or save everything, only backups that pass the same check are
+  deleted, so an edit the person undid doesn't come back.
+- **A lane whose folder left its branch** is clean only when the branch and the
+  folder's commit are both on GitHub.
+- **A new file staged past the ignore rules** (`git add -f`) stays staged after a
+  restore, so the next save still sees it.
+
+- After each save, `POST /cloud/backups/report` names every lane and those branches; it is
+  `current` only when each is clean or saved. A report holds 200 lines: above
+  that, saved branches are left out first, then clean lanes. The sleep request names the report,
   then `backup_rest_at` is set; any start clears it.
 - Every cleanup uses `saveBeforeDelete`. Non-idle cleanups first run
   `prepare-stop --for-delete`, which freezes new turns and terminals
   (`cloudDeleteFreeze.ts`) so nothing is written after the save.
 - **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
-  unless the lane has its own diverging work.
+  unless the lane has its own diverging work. After that,
+  `restoreUnownedBranches` makes the old computer's other branches again from
+  its backups of the same project. A branch that exists is never touched, a
+  failure never stops the lane, and such a backup goes as a lane's does: marked
+  restored, then deleted once the new computer's own copy is stored. A lane
+  moved to the person's own computer deletes it as soon as the branch is there.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
   desktop open it as a new `ade-saved/...` branch.
 - **What people are told**: backups are always on, with no switch. The **Saved
@@ -755,7 +844,9 @@ for the current branch tips.
   with the code they describe.
 - Sealed with the account key (encryption at rest, not end to end). Git LFS and
   submodule changes can't travel (that lane fails its backup and the computer is
-  kept). Caps: 50 MB a lane, 1 GB an account.
+  kept). A main folder with no commit yet is read against `FIRST_COMMIT`: with no
+  file in it, it holds no work; with files, they are saved. A commit on any other
+  local branch keeps the computer (`hasNoCommitYet`). Caps: 50 MB a lane, 1 GB an account.
 
 ### Disk grows
 
@@ -791,6 +882,17 @@ at the size it has, in the steps `tierChangeDiskChoices` allows, sent as
 Linux computer the server lets grow (`disk_grow`; a Mac's drive can't), never
 while a change runs or the computer is failed, deleting or out of reach. At the
 size's maximum it points to a bigger size instead.
+
+**What the screen says meanwhile.** A disk grow, a size change, a move and an
+image update all take their words from `shared/cloudComputerChange.ts`. The chat
+finds the change (`useCloudComputerChange`) in its own open grow card, then the
+lane's job, then the account's list: `status: "updating"` with no image update is a
+restart for a size or disk change (`cloudComputerRestartOf`, `restart` on the lane
+computer). While one runs, no surface calls the computer asleep or gives a number of
+seconds. Only a disk grow promises "This chat continues by itself", because only its
+restart always continues what it stopped. After 10 minutes the strip says it takes
+longer than usual and, while the chat has no connection, offers **Connect now**. For a minute after the change, nothing
+asks for a message: DAEX on the computer still has to continue the turn.
 
 ### Sponsored cards and the Index (Free, behind a switch)
 
@@ -2035,7 +2137,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 
 ### Sign-ins in the account vault
 
-- Kind `integration`, scope `all`: `cloud-budget` (agent limits),
+- Kind `integration`, scope `all`: `cloud-budget` (always-allow rules),
   `cloud-key-<provider>` (saved DAEX Cloud keys). Kind `provider_login`:
   `<provider>/<origin>.<slot>` and Claude passes `claude-pass/<12 hex>`. The
   setting `providerLogins.cloud` says which sign-in DAEX Cloud uses per provider.
@@ -2242,8 +2344,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 `cloud.status` (`daex cloud status`) answers from one computer list and one
 account read, wakes nothing and never throws for "no DAEX Cloud": `canStartLane`,
 plan, credits, disk, computers, lanes (with `deletesAt`), sizes and
-`defaultSize`, agent limits, `lanesComputerDeleted`. `list`, `hours` and
-`limits` are narrow views. DAEX MCP read access, the phone and a projectless
+`defaultSize`, `lanesComputerDeleted`. `list` and `hours` are narrow views. DAEX MCP read access, the phone and a projectless
 brain can read it.
 
 ### Health and a wake that waits
@@ -2270,6 +2371,14 @@ timeout (default 5 min, at most 30) starts after the wake. It prints short
 phase lines on stderr, reports the brain before and after, maps a refused wake
 into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
+
+A computer that lost its DAEX sign-in reads as `signed_out` in both reports. It
+cannot answer, so `--wait` stops at once, before it wakes one at rest, and names
+the next command.
+`daex cloud sign-in <machine>` signs in a cloud computer that `daex cloud status`
+shows as "signed out"
+([A computer that lost its sign-in](#a-computer-that-lost-its-sign-in)). It
+refuses one that is not signed out, because the sign-in restarts DAEX there.
 
 ### Borrowed DAEX Cloud runners (local agent + cloud tools)
 
@@ -2298,52 +2407,50 @@ A local chat can keep its agent running on the person's own machine while offloa
 
 - **Scouts and the CTO** (`createLane`, `spawnChat` with `machine: "cloud"`,
   `runMachineAction`, or `daex cloud` / `daex apple` in their shell) go through
-  the same cloud approval gate as any other agent (saved always-allow rules,
-  limits, or a single approval card in their chat - never skipping approval and
+  the same cloud approval gate as any other agent (saved always-allow rules
+  or a single approval card in their chat - never skipping approval and
   never asking twice via `confirmDestructive`).
-- **Automations** with `execution.cloud` run each run as a launch under the agent
-  limits.
-- **Asking first**: `lane_launch`, `wake` (when the computer is asleep/stopped),
-  and `cloud_phone` (once per session start) ask with the same `approve()` gate:
-  a card in an attended chat, the agent limits (daily count,
-  largest size, credits) in a full-auto chat or automation. When a full-auto
-  chat (or scout) hits a limit or has unattended spending off, DAEX shows the
-  approval card in that chat; when nobody is watching (an automation run, a
-  DAEX MCP app, or a chatless caller), DAEX declines cleanly with no card. On a
-  cloud approval card (Linux lane, Mac lane, wake, or DAEX Cloud iPhone), the
-  one-time start stays the default action beside `Not now`, with the three
-  always-allow choices tucked behind one compact menu control: this agent (a
-  scout on every machine, or this chat; child chats do not inherit), any agent
-  in this project (by git repository, on all machines), or all agents in DAEX.
-  Only a person's own click on the card can save an always-allow (agents,
-  automations, DAEX MCP apps and CLI callers can never grant or widen one).
-  Saved rules live on the account in `CloudAgentLimits.alwaysAllow` (`GET/PUT
-  /cloud/limits`), keep Linux, Mac, and Cloud iPhone separate (both Mac and
-  Cloud iPhone use 5 credits a minute, 4 with ads, and both ask even in
-  full-auto chats unless explicitly allowed), never apply to outside DAEX MCP
-  apps, and still enforce credits, the daily count, largest size (Linux) and
-  plan limits (when a limit blocks an always-allowed start in a chat, DAEX asks
-  on a card instead of silently failing). The DAEX Cloud iPhone asks once when
-  starting a new session and never per tap, screenshot, or follow-up action
-  while that session is running. Every cloud approval card links directly to
-  Settings > DAEX Cloud > What agents may do (`#cloud-agent-limits` on
-  desktop/web, `CloudLimitsScreen` on iPhone), where every saved rule can be
-  viewed and removed. Older apps that don't know `adeCloudLaneApproval` still
+- **Automations** with `execution.cloud` start each run's own Linux computer
+  with no card. An automation never stops to ask: saving it was the yes, also
+  to a Mac, the DAEX Cloud iPhone or one more computer that the run's agent
+  starts. Credits and the plan's computers are its caps. It is still refused a
+  size change and a delete of a computer it didn't make. Agents are told to
+  save an automation only when the person asks for one.
+- **Asking first**: every new computer (`lane_launch`), a Mac's `wake` and
+  `cloud_phone` (once per session start) ask the person through one `approve()`
+  gate, in a full-auto chat too (an automation excepted). A Linux computer's `wake` asks in an attended
+  chat and goes ahead alone in a full-auto chat or an automation. There are no
+  agent limits: credits and the plan's computers are the only caps. When nobody
+  is watching (a chatless caller), DAEX declines with no card. On a cloud approval card (Linux lane, Mac lane, wake, or DAEX Cloud
+  iPhone), the one-time start stays the default action beside `Not now`, with
+  the three always-allow choices tucked behind one compact menu control: this
+  agent (a scout on every machine, or this chat; child chats do not inherit),
+  any agent in this project (by git repository, on all machines; a renamed
+  repository keeps its rule once this computer proved the old address,
+  `repositoryKeys`), or all agents
+  in DAEX. Only a person's own click on the card can save an always-allow
+  (agents, automations, DAEX MCP apps and CLI callers can never grant or widen
+  one). Saved rules live on the account (`GET/PUT /cloud/limits`, the vault item
+  `cloud-budget`; both names date from the agent limits DAEX dropped), keep
+  Linux, Mac, and Cloud iPhone separate (both Mac and Cloud iPhone use 5 credits
+  a minute, 4 with ads), and never apply to outside DAEX MCP apps or to a Mac
+  started from a terminal. With no credits an always-allowed start is refused;
+  when DAEX can't read the credits it asks on a card. The DAEX Cloud iPhone asks
+  once when starting a new session and never per tap, screenshot, or follow-up
+  action while that session is running. Every cloud approval card links directly
+  to Settings > DAEX Cloud > Always allowed to start (`#cloud-agent-limits` on
+  desktop/web, `CloudAlwaysAllowedScreen` on iPhone), where every saved rule can
+  be viewed and removed. Older apps that don't know `adeCloudLaneApproval` still
   render the one-time start and Decline via standard question options.
-- **"May they start a Mac?"** (`CloudAgentLimits.allowMacStart`, default
-  false in every preset): with "make or change computers" also on, a
-  full-auto chat or an automation may start a DAEX Cloud Mac with no card,
-  within the daily count; otherwise a Mac start shows the card unless a saved
-  Mac always-allow rule covers the caller. Turning `allowMacStart` on is
-  loosening the limits, so it needs the person. Desktop and web Settings show it
-  under Largest size (`CloudAgentLimitsCard`), the phone in `CloudLimitsScreen`,
-  the CLI as `daex cloud limits --allow-mac-start on|off`. `PUT /cloud/limits`
-  keeps both `allowMacStart` and `alwaysAllow` through a save of any other
-  field, and the `saveLimits` account call passes them on.
+- **Older apps** still show and apply their own agent limits. `/cloud/limits`
+  passes those fields through (`OLD_APP_FIELDS` in `alwaysAllow.ts`), and a
+  computer sends them to the phone (`OLD_PHONE_LIMITS_FIELDS` in
+  `syncRemoteCommandService.ts`), because those apps can't read the answer
+  without them.
 - **A chatless terminal** is refused (it cannot prove a person;
   `mayUseUserOnlyActions`).
-- **DAEX MCP** with write access is an unattended agent; resize, delete, move,
-  cancel and loosening limits always need the person; read-only connections can
+- **DAEX MCP** with write access is an unattended agent; a new computer, resize,
+  delete, move and cancel always need the person; read-only connections can
   read the account (`remoteMcpCommandPolicy.ts`, `isCloudAccountRead`).
 - **The card**: one question, an impact line, one line per yes; no "No" option
   (Decline says no); no answer in 5 minutes is no; a card closed by a stopped turn
@@ -2359,10 +2466,35 @@ chat and as a push to the person's phones.
 ### The setup card is one code on the desktop and the web
 
 Both open the thread at once with `LaneSetupCard`, fed by `chatLaunchStore`
-through `window.ade.chatLaunch`. Only the host behind it differs: the desktop's
-main process (`cloudLaneLaunchService.ts`), or the browser tab
-(`renderer/webclient/adapter/cloudChatLaunches.ts`). The words, the rows and the
-hand-off to the computer's brain are shared (`shared/cloudLaunchCard.ts`).
+through `window.ade.chatLaunch`. Only the host behind it differs:
+
+| Launch | Host |
+| --- | --- |
+| Sent from the desktop app | Its main process, `cloudLaneLaunchService.ts` |
+| Sent from a browser tab, or found by one | The tab, `shared/cloudChatLaunchHost.ts` (its browser parts: `renderer/webclient/adapter/cloudChatLaunches.ts`) |
+| Found by the desktop app: sent on the web, a phone, by an agent or on another computer | Its main process, `foundCloudLaunches.ts`, with the same `shared/cloudChatLaunchHost.ts` |
+
+The words, the rows and the hand-off to the computer's brain are shared
+(`shared/cloudLaunchCard.ts`).
+
+- **The desktop looks for other devices' launches** when a window lists a
+  project's launches, when the app gets the focus again, and when the account's
+  project list changes (the new computer adds its copy there), at most every
+  10 s. Known limit: with the app in front all the time, a launch shows once its
+  computer has the repository, and one that failed before that shows at the next
+  focus. The list itself never waits for the account server: what is found comes
+  as events. A found launch connects in the background, so it wakes no computer.
+- **A failed setup can be skipped.** The server's record says that the lane is
+  there and only its setup failed (`cloudLaunchSetupFailed`), so the web, and
+  the desktop for a found launch, offer **Start anyway**. Nothing reaches the
+  computer until that press: it wakes the computer, takes its launch and starts
+  the agent. **Retry** before a hand-off begins again on a new computer.
+- **Nothing of one account stays for the next.** The desktop compares the
+  signed-in user before each list, call and read of found launches, so a
+  sign-out in a terminal counts too.
+- **A saved connection goes only with its computer.** A cancel or a Retry can
+  keep a computer someone used. The desktop forgets its connection after it read
+  that the account no longer has that computer.
 
 - **`running` is not "over".** The server's record says it from the moment the
   computer starts the lane, some time before it names the chat (`sessionId`).
@@ -2467,7 +2599,8 @@ and cloud automations send it with no computer. Routes:
   list too). A cancel keeps such a computer as well: the launch ends, and the
   answer names the kept computer (`keptComputerId`) and says so in its error.
   It deletes the computer only with `?deleteComputer=1`, which a client sends
-  after the person saw that warning and said yes: the setup card,
+  after the person saw that warning and said yes (`&computer=` names the
+  computer they saw; another one is kept): the setup card,
   `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server
@@ -2480,6 +2613,21 @@ and cloud automations send it with no computer. Routes:
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
+  On the computer itself, a refused stage report makes its brain read the
+  launch once; only a clear `cancelled` stops the start there. A finished lane
+  stays with its branch and files, and so does its chat; its first message is
+  not sent. A saved chat to continue is not restored after a cancel.
+  The first message waits (3 seconds at most) for the server's answer to the
+  report that the agent starts. The server takes that report or a cancel, never
+  both, so a cancel in the middle of a long stage stops the agent too.
+- **A Mac counts as used from its first report** (it is signed in then), in that
+  report's own write: its screen and apps go past its brain, so nothing could
+  say later that nobody used it. No sweep and no Retry deletes it. One that
+  nobody needs stops by itself (no credits) and goes with the idle cleanup. A
+  Mac that never signed in is deleted, as before.
+- A Mac's brain also sends `/use` every few minutes while it is busy, so NoMac
+  does not stop it. That says `busy`, and is no use of the computer: a sign-in
+  wait stays free until a chat, a terminal or a person at its live screen.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see
   [Continue a chat whose computer is gone](#continue-a-chat-whose-computer-is-gone-fork-continue).
@@ -2488,7 +2636,7 @@ and cloud automations send it with no computer. Routes:
 
 The server keeps the rule (`cloud_automations`, `automations.ts`) and watches its
 trigger: schedules in the rule's IANA zone, webhooks forwarded by the relay and
-signed per hook. Each run is a server launch under the agent limits; one at a
+signed per hook. Each run is a server launch; one at a
 time per rule; a storm pauses the rule. When the chat ends, the cron saves chats
 and backups and deletes the computer, keeping the lane. A run that cannot start
 fails before anything is made and the person hears by push (and at most one
@@ -2518,7 +2666,8 @@ before scouts is read as that project's CTO scout from its metadata.
   ([Event filters before a wake](../automations/README.md#event-filters-before-a-wake)).
   A cloud scout takes no signed webhooks.
 
-Other account routes: `POST /cloud/instances/:id/sign-ins` (remote provider
+Other account routes: `POST /cloud/instances/:id/sign-in` (the computer's own
+DAEX sign-in, again), `POST /cloud/instances/:id/sign-ins` (remote provider
 sign-in, `CLOUD_REMOTE_SIGN_IN`), `POST /cloud/projects/computers/delete` (a
 project's computers, `saveBeforeDelete`). The typed client is
 `apps/desktop/src/shared/cloudApiClient.ts`; `/cloud/*` answers a browser only on
@@ -2564,7 +2713,18 @@ never a pin.
   with the row selected).
 - **Move this lane to** one of the person's computers (`components/laneMove/`,
   iOS `LaneMoveSheet`): awake -> a batch move, then the computer is deleted after
-  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`);
+  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`:
+  every lane of every project, and no agent at work; new work is refused from
+  before that read until the delete, `readComputerWorkForDelete`). Which busy
+  reasons count as work there is one table, `MOVE_DELETE_WAITS_FOR`
+  (`cloudKeepAwake.ts`): a new hold's name picks its side, and an unknown one
+  counts as work. The moved lane counts too: a file edited inside a submodule,
+  a commit on its branch, files set aside, or a lane that could not be read.
+  The computer takes work again 5 minutes after the check
+  (`CLOUD_MOVE_DELETE_FREEZE_MS`), so the app deletes only on an answer under
+  4 minutes old and else asks again (`checkSource`, `onlyBefore`; iOS
+  `LaneMoveRuns.checkSource`). Only the saved copies of the chats that moved
+  are deleted (`onlyChats`), on the desktop and on the web;
   asleep with every lane saved -> no wake: the destination deletes the computer
   with `keepLane: { onlyIfSaved: true }` and restores from the backup and saved
   copies (`keptLaneRestore.ts`); not saved -> **Wake and move**; deleted -> the
@@ -2648,7 +2808,10 @@ Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
 Each brain start posts `POST /cloud/instances/:id/booted` directly via
 `cloudServerFor` (bypassing `/cloud/access` failure backoff) and retries
 failures on a dedicated exponential backoff timer starting at 5 s (capped at
-30 min); no report in 15 minutes rolls back once to `previous_template`. A wake update whose
+30 min); no report in 15 minutes rolls back once to `previous_template`. Before
+the rollback the server asks an awake computer whether it is signed in: one that
+runs but is signed out has not failed its update
+([A computer that lost its sign-in](#a-computer-that-lost-its-sign-in)). A wake update whose
 computer is put to sleep before it could report has not failed: it is put off
 (`update_state = 'deferred'`, shown to no client), and the next wake tries it
 again or any healthy boot settles it. It fails, with an alert, once the computer
@@ -2659,13 +2822,92 @@ auto-sleep kept resetting the running rollback clock), the next wake
 (`wakeOrUpdateComputer` → `rollbackFailedRestingUpdate`, `reason: "wake_rollback"`)
 automatically rolls it back to `previous_template` when `db_compat_level` still
 allows it, keeps `update_failed_template` excluded from automatic retries, and
-leaves the recovered computer awake (`sleepWhenIdle: false`).
+leaves the recovered computer awake (`sleepWhenIdle: false`). When going back
+did not work (the version before gave no report either, or the provider refused
+it), a later wake first tries the channel's checked image, if its build is newer
+than the one that failed (`triesNewerImage`). If the provider refuses that, the
+same wake goes back instead. A computer still on its failed image never gets an
+older channel image. A timed wake of a computer whose update failed takes the
+same path as every other wake (`linuxTimedWakeCheck`), not the wake URL.
+A rollback left asleep for 20 minutes with no report ends, so later versions can
+still come.
 Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
 real use and stay awake after boot (`sleepWhenIdle: false`). Clients show
 "Updates itself when idle", "Updating..." (or "Updating and waking the computer..."),
 or "Update failed" with Retry.
+
+### A computer that lost its sign-in
+
+A cloud computer can run and still be signed out of DAEX. The server then
+refuses everything it sends: its check-ins and its boot report. Without a
+special case it reads as "offline", and its update as one that did not start.
+
+- **How the server knows** (`computerSignIn.ts`). It runs `daex auth status
+  --json` on the computer through the provider and reads `signedIn`
+  (`computerCommands.ts`). Only a running brain answers, so no answer says
+  nothing about the sign-in. The command wakes a computer at rest, so the server
+  first reads its live status from the provider and asks only one that runs:
+  when it has said nothing for 2 minutes, because the provider puts an idle one
+  to sleep after 4 to 5, and before its sleep for no check-in (`cron.ts`); before an
+  update is rolled back (`updates.ts`); and when the person chooses "Sign in
+  again". A `sessionState` of `unreadable` says nothing: a file that can't be
+  read for a moment reads so too, with the sign-in still good. When a store
+  stays broken, the brain sets the file aside the next time it saves any key,
+  and then reads as signed out. A damaged sign-in record in a good store stays
+  `unreadable`, so that computer reads as offline.
+- **When an answer counts.** The person sees "Signed out" at the first answer.
+  For an update, only an answer from 3 minutes or more after its start is about
+  its new image (`foundSignedOut`). A command
+  that fails says nothing about the version, so the rollback waits at most 5
+  more minutes. A sign-in that is open, or ended in the last 5 minutes, holds
+  the rollback too: its boot report is on its way. An older answer never
+  replaces a newer sign-in.
+- **What it does with the answer.** An update of a signed-out computer is put
+  off (`deferred`), not rolled back: the sign-in restarts the brain, and that
+  boot report settles the update or, when the database does not open, rolls it
+  back. A rollback that is found signed out ends as it is. Both happen at once
+  when the computer already rests, and nothing starts it to finish them. The
+  fact is `signed_out_at` in the side table
+  `cloud_computer_sign_ins` (migration `0146_cloud_computer_sign_ins.sql`), and
+  clients read it as `signedOut` on the instance. The next accepted check-in or
+  a finished "Sign in again" clears it.
+- **What the person sees.** "Signed out" in place of "offline", with **Sign in
+  again**: the lane header menu, the resting lane, the chat's banner, the tool
+  panes, a scout's page and its settings, the CTO page, the computer list in
+  Settings, the phone's lane and computer screens, and `daex cloud status`. An
+  agent uses `daex cloud sign-in <machine>` (`cloud.computer_sign_in`). Only the
+  person can say yes, each time: no saved rule covers it.
+- **A wake of a signed-out computer.** A wake alone never brings the sign-in
+  back, and it uses credits. So the server refuses a wake that only brings DAEX
+  up on a computer at rest that is signed out (`wakesForNothing` in
+  `routes.ts`): a person's start, a timer, a webhook, an agent.
+  `POST /cloud/instances/:id/start` answers `computer_unavailable` with a
+  sentence that names **Sign in again**, which an older app shows as it is.
+  `daex chat message` and an outside agent (DAEX MCP) wake first, so they get
+  that sentence and send nothing. A person's message stays queued, with the
+  banner on the chat, and goes out when its brain starts after the sign-in;
+  after 24 hours it fails and says so. A scout's or an agent's ask
+  (`origin: "bot"`) is refused with the same code before it is stored, because
+  nobody would see it wait. What works without the sign-in still wakes it: a resize, an update, a
+  command, Free computer. The apps stop a connect early with the same reason
+  (`machineConnect.ts`, `wakeCloudMachineIfNeeded` on the phone).
+- **Sign in again** is `POST /cloud/instances/:id/sign-in`. It wakes a resting
+  computer first. Then it hands the computer a one-time code through the
+  provider, as a copy gets its first sign-in, removes a lock that a dead brain
+  left on the sign-in file (`handCopyJoinCommand`: a DAEX from before 1.2.153
+  can wait for it for ever), and restarts its brain, which ends
+  the work that runs there. The brain joins with that code
+  (`POST /cloud/launches/:id/join`), and then goes on with the launch that the
+  computer was made for, as after any restart (`takeCloudLaunch`). The answer is `waking`, `signing_in`,
+  `needs_approval` (with an approval link) or `done`, which needs a sign-in of the
+  computer's own account; a client asks again every
+  4 s for at most 8 minutes. Only the first request wakes the computer. The
+  later ones carry `started`, so one that the person put to sleep meanwhile
+  stays asleep and the request answers `computer_asleep`. The code is never
+  logged or stored, only its hash. It is never a `cloud_launches` row, because a launch that does not join
+  deletes its computer.
 
 ### The status menu
 
@@ -2755,7 +2997,12 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   work-counting calls from the single wake policy (`actionWakesCloudComputer`).
 - Three minutes after the last work the brain calls
   `POST /cloud/instances/:id/idle` (with its backup report id); the provider's
-  5-minute timer is the backstop. DAEX's own background writes
+  5-minute timer is the backstop. The steps before that ask (update check, disk
+  grow, rest save, use report) ping the wake URL each minute, so the provider
+  does not end them, but only up to 10 minutes after the last work
+  (`CLOUD_REST_STEPS_PING_MS`): a sleep the server keeps refusing still ends at
+  the provider's timer. A sleep that cuts them anyway counts as a wake, and the
+  computer gets its full three minutes again. DAEX's own background writes
   (`isBackgroundAdeWrite`) and non-waking actions (`actionWakesCloudComputer(...) === null`)
   never wake or keep awake. No-op internal holds (`holdCloudWork` on empty
   message drains, read-only `pushCloudWork({ check: true })`, and cleanup saves)
@@ -2858,7 +3105,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`rankChatMentionMenu`, `rankQuickOpenPaths`); machines come live from the
   account. Desktop and DAEX Web read it through the account call
   `mentionSnapshot` (`cloudMentionSnapshotCache.ts`), the phone through
-  `CloudAtRestStore.mentionSnapshot` with Swift rankers. A client downloads it
+  `CloudAtRestStore.mentionSnapshot` with Swift rankers. The copy also holds the
+  models the computer can run (`models`, <=250 KB, from the model list it last
+  built): opening the menu puts them where the computer's live list would go
+  (`useRestingMentionModels.ts`), so `@neon` works on a device that never saw
+  the computer awake. With no saved models the menu offers DAEX Cloud's own
+  list. It says that some may be missing then, and when the saved list says so
+  (`truncated`: it was cut to fit, or built before any agent was asked). The phone does not read `models` yet. A client downloads it
   once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
@@ -2899,7 +3152,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
   own `typecheck` / `lint` / `lint:ci` scripts launch via
   `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
-  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM.
+  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
+  and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
+  atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`
+  outside CI (`--no-cache` disables it).
 - **A Mac's drive** is a fixed 20 GB and never grows. Its refusal says how to
   make room (caches and build output a build makes again; a shell on the lane
   still works). The agent's prompt names the drive, `df -h ~/drive` and what is
@@ -3175,13 +3431,30 @@ migration `0106_cloud_repo_snapshots.sql`):
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.
-- **Fast delta catch-up:** Snapshot-born computers detect `ADE_REPO_SNAPSHOT=1`,
-  re-record the cloud git credential helper, fast-forward onto `origin/<default>`
-  for both lean primary (`daex.leanPrimary=true`) and full checkouts while keeping
-  `node_modules/` intact, seed `node_modules` into the lane worktree, skip redundant
-  JS installs when the lockfile SHA-256 matches, fall back to a clean clone on any
-  inconsistency, and request a background refresh (`POST /cloud/snapshots/refresh`)
-  when lockfiles change or the snapshot is >=20 commits behind.
+- **Newest code before the start:** a computer made from a snapshot
+  (`ADE_REPO_SNAPSHOT=1`) brings its main folder to the newest code of the
+  origin's default branch (`setUpRepositoryOnThisMachine` -> `projectCopyService`
+  `refresh` -> `syncSnapshotCheckout`). It holds for a new lane, the main folder and
+  a runner, for lean (`daex.leanPrimary=true`) and full checkouts. It records the
+  cloud git credential helper (a snapshot has none) and keeps `node_modules/`.
+- **Once, before the folder is a project there:** after that, a chat or a person can
+  work in it, so nothing moves it (`refresh` runs for a folder that is found, never
+  for a registered one, and the outcome is kept in the launch's boot state). A
+  computer that stopped inside the update does it again: the lean index it left
+  (`index.daex-lean`) says so. Changed files, commits and other branches stay as they
+  are all the same.
+- **An old copy says so:** when the update fails (no network, no Git sign-in,
+  somebody's work in the folder), the launch goes on. A new lane asks the origin again
+  in its own Fetch step and warns there. For the main folder and a lane on an existing
+  branch, the copy step ends with a warning; the server's record has the same words on a
+  step that is done, because the apps wait there at any other state. A runner works on
+  the code its chat sends with each command. The log line
+  `cloud_boot_launch.clone_done` has `snapshotUsed` (the folder came from a
+  snapshot) and `snapshotUpdated` (it got the newest code).
+- **Warm installs and refresh:** the lane worktree gets the snapshot's
+  `node_modules` and skips redundant JS installs when the lockfile SHA-256 matches.
+  The computer asks for a new snapshot (`POST /cloud/snapshots/refresh`) when lockfiles
+  changed or the snapshot is >=20 commits behind.
 - **First-launch notice & CLI:** Cold eligible first launches surface
   `CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` across desktop, web, and iOS (never shown on
   warm snapshot-born launches). Users can list or delete their own snapshots with

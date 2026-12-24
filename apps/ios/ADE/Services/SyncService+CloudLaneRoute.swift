@@ -42,7 +42,7 @@ extension SyncService {
     origin: String?
   ) -> CloudLaneChatRoute? {
     // Live and listing the project already: nothing to wake.
-    if let fleetKey, machineFleet?.isLive(fleetKey) == true, let repo = remoteLaneRepo(machineKey: fleetKey) {
+    if let fleetKey, machineFleet?.isLive(fleetKey) == true, !isCloudFleetMachineResting(fleetKey), let repo = remoteLaneRepo(machineKey: fleetKey) {
       return .computer(repo)
     }
     guard let instance = cloudLaneInstance(fleetKey: fleetKey, laneId: laneId, origin: origin) else {

@@ -693,10 +693,11 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(service.rosterRevision, revision + 1)
   }
 
-  /// A streaming chat's roster deltas change only its preview and activity
-  /// time. They reach the rows through `RosterChatLiveMetaStore` and must not
-  /// publish or move `rosterRevision`: either one redraws every screen and
-  /// rebuilds Work and the Hub several times a second while a chat streams.
+  /// Each message of a working chat moves its preview, activity time and
+  /// lifecycle time together (`rosterBuilder.ts`), and puts the chat first in
+  /// its project. That reaches the rows through `RosterChatLiveMetaStore` and
+  /// must not publish or move `rosterRevision`: either one redraws every
+  /// screen and rebuilds Work and the Hub several times a second.
   @MainActor
   func testStreamingPreviewOnlyRosterDeltaUpdatesLiveMetaWithoutRosterRevision() {
     let database = DatabaseService(baseURL: makeTemporaryDirectory())
@@ -710,6 +711,10 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     chat.lifecycleUpdatedAt = "2026-12-14T10:00:00.000Z"
     chat.lastActivityAt = "2026-12-14T10:00:01.000Z"
     chat.preview = "Reading the"
+    var second = makeRosterChat(id: "chat-second", laneId: "lane-a")
+    second.status = .running
+    second.lifecycleUpdatedAt = "2026-12-14T10:00:00.500Z"
+    second.lastActivityAt = "2026-12-14T10:00:00.500Z"
     var quiet = makeRosterChat(id: "chat-quiet", laneId: "lane-a")
     quiet.lifecycleUpdatedAt = "2026-12-14T09:00:00.000Z"
     quiet.lastActivityAt = "2026-12-14T09:00:00.000Z"
@@ -717,7 +722,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
       projectId: "p",
       name: "P",
       lanes: [makeRosterLane(id: "lane-a", name: "A", branch: "main")],
-      chats: [chat, quiet]
+      chats: [chat, second, quiet]
     )
     service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [roster]))
     let revision = service.rosterRevision
@@ -730,6 +735,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     var streamed = roster
     streamed.chats[0].preview = "Reading the sync service"
     streamed.chats[0].lastActivityAt = "2026-12-14T10:00:02.000Z"
+    streamed.chats[0].lifecycleUpdatedAt = "2026-12-14T10:00:02.000Z"
     service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 2, changed: [streamed], removed: nil))
     XCTAssertEqual(publishes, 0)
     XCTAssertEqual(service.rosterRevision, revision)
@@ -738,17 +744,30 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     // The rows are kept, so the next structural publish carries them.
     XCTAssertEqual(service.rosterProjects.first?.chats.first?.preview, "Reading the sync service")
 
+    // The other working chat answers and passes the first one.
+    var passed = streamed
+    passed.chats[1].preview = "Running the tests"
+    passed.chats[1].lastActivityAt = "2026-12-14T10:00:03.000Z"
+    passed.chats[1].lifecycleUpdatedAt = "2026-12-14T10:00:03.000Z"
+    passed.chats.swapAt(0, 1)
+    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 3, changed: [passed], removed: nil))
+    XCTAssertEqual(publishes, 0)
+    XCTAssertEqual(service.rosterProjects.first?.chats.map(\.id), ["chat-second", "chat-streaming", "chat-quiet"])
+
     // A structural change (the turn ends) still publishes and moves the revision.
-    var ended = streamed
+    var ended = passed
     ended.chats[0].status = .idle
-    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 3, changed: [ended], removed: nil))
+    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 4, changed: [ended], removed: nil))
     XCTAssertGreaterThan(publishes, 0)
     XCTAssertEqual(service.rosterRevision, revision + 1)
 
-    // A time that reorders the project's chats is structural: the Hub sorts by it.
-    var reordered = ended
-    reordered.chats[1].lastActivityAt = "2026-12-14T11:00:00.000Z"
-    XCTAssertFalse(rosterChangeIsLiveMetaOnly(previous: [ended], next: [reordered]))
+    // A time that moves a chat past a resting one is structural: the lists
+    // sort by it.
+    for time in [\RemoteRosterChat.lastActivityAt, \RemoteRosterChat.lifecycleUpdatedAt] {
+      var reordered = ended
+      reordered.chats[2][keyPath: time] = "2026-12-14T11:00:00.000Z"
+      XCTAssertFalse(rosterChangeIsLiveMetaOnly(previous: [ended], next: [reordered]))
+    }
   }
 
   @MainActor
@@ -770,7 +789,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     )
     var cacheKeys: [String] = []
     defer {
-      cacheKeys.forEach(UserDefaults.standard.removeObject(forKey:))
+      cacheKeys.forEach(RosterCacheStore.shared.remove(_:))
       service.clearSavedProfilesForTesting()
       database.close()
     }
@@ -956,8 +975,8 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
   }
 
   // After the app comes back, computers reconnecting one by one would each
-  // re-sort the Hub's chat rows. The settle window holds those reorders, but a
-  // chat that newly needs the person must never wait behind it.
+  // re-sort the Hub. The cards wait until every computer has answered or
+  // failed, but a chat that newly needs the person must never wait.
   func testResumeSettleHoldsReordersButNeverANewApproval() {
     let project = makeProject(id: "project-1", name: "App")
     let lane = makeRosterLane(id: "lane-1", name: "Main", branch: "main")
@@ -981,18 +1000,17 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     asking.status = .awaiting
     asking.awaitingInput = true
 
-    let now = Date()
     var settle = HubResumeSettle()
-    settle.begin(now: now)
-    let during = now.addingTimeInterval(1)
-    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered]), now: during))
-    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, asking]), now: during))
-    XCTAssertFalse(settle.holds(shown: [], next: cards([older, reordered]), now: during))
-    XCTAssertFalse(settle.holds(
-      shown: shown,
-      next: cards([older, reordered]),
-      now: now.addingTimeInterval(HubResumeSettle.window + 0.1)
-    ))
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, reordered])))
+    settle.begin(waitingFor: ["machine:one", "machine:two"])
+    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered])))
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, asking])))
+    XCTAssertFalse(settle.holds(shown: [], next: cards([older, reordered])))
+    settle.settle { $0 == "machine:one" }
+    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered])))
+    // One that answered and dropped again is not waited for twice.
+    settle.settle { $0 == "machine:two" }
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, reordered])))
   }
 
   private func makeProject(id: String, name: String, owner: String? = nil, repoName: String? = nil) -> MobileProjectSummary {

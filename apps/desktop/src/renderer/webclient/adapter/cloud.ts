@@ -3,7 +3,7 @@ import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
 import type {
-  CloudAgentLimits,
+  CloudAlwaysAllow,
   CloudMachineActionArgs,
   CloudMachineActionResult,
   CloudMachinesResult,
@@ -15,9 +15,10 @@ import { createWebCloudMoves } from "./cloudMoves";
 import { createWebCloudLaneLife, createWebCloudResizes, createWebTierRequestTeller } from "./cloudLaneLifeWeb";
 import { projectPinOnMachine } from "../../lib/machineConnect";
 import { savedChatProofResultOf, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
+import { inBotsScope, scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra } from "./types";
 import { runAdeCloudAccountCall } from "../../../shared/adeCloud/accountCalls";
-import type { CloudAgentLimitsState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudAlwaysAllowState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
 import { launchFreeModelVia, type AccountCloudLaunchesBridge } from "../../../shared/accountCloudLaunches";
@@ -235,6 +236,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
       update: (id) => api.update(id),
+      signIn: (id, ask) => api.signInComputer(id, ask),
     }, instanceId, args);
     return result ?? { ok: false, blocker: null, message: `${BRAND.NAME} can't do that to a computer.` };
   } catch (error) {
@@ -262,7 +264,7 @@ const keptLaneUnsupported = (): Error =>
   markExpected(new Error(`${BRAND.NAME} on that computer can't take a kept lane yet. Update ${BRAND.NAME} there, then try again.`), "user");
 
 export function createWebCloudNamespace(
-  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
+  infra: Pick<AdapterInfra, "client" | "commands" | "state"> & Partial<Pick<AdapterInfra, "addDispose">>,
   accountClient: CloudBillingAccountClient
     & WebCloudApiHost
     & Partial<Pick<
@@ -504,9 +506,13 @@ export function createWebCloudNamespace(
         { fallback: null, idempotent: true, authoritative: true, retainLastRead: false },
       );
     } catch (error) {
-      // A brain too old to have the command leaves the plan and hours to the server.
-      if (error instanceof UnsupportedRemoteCommandError) return await accountOnly(ownAccountRead);
-      throw error;
+      // The account is the server's, so a computer that can't answer never hides it: a brain too old
+      // to have the command, a computer without the project this tab last opened, a drop mid-read.
+      if (!(error instanceof UnsupportedRemoteCommandError)) {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : null;
+        forwardSignalToSentry("web.cloud_list_computer_failed", { code }, "cloud_list_computer_failed", "info");
+      }
+      return await accountOnly(ownAccountRead);
     }
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);
@@ -646,7 +652,9 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
+            ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
           });
         case "freeLane":
           return await life.freeLane({ instanceId: needInstance() });
@@ -721,7 +729,9 @@ export function createWebCloudNamespace(
     // An account-answered pin (a saved chat read from the account) has no machine to tell.
     answerTierRequest: async (pin, args) => {
       if (isAccountAnsweredPin(pin)) throw markExpected(new Error(`This chat's computer isn't connected, so ${BRAND.NAME} can't tell its agent. Open the chat once its computer is awake.`), "environment");
-      if (!commands.hasAction("cloud.write")) throw markExpected(new Error(`${BRAND.NAME} on that computer can't take this answer yet. Update ${BRAND.NAME} there, then try again.`), "user");
+      const scoutChat = inBotsScope(infra);
+      if (!commands.hasAction(scoutChat ? "bots.toolCall" : "cloud.write")) throw markExpected(new Error(`${BRAND.NAME} on that computer can't take this answer yet. Update ${BRAND.NAME} there, then try again.`), "user");
+      if (scoutChat) return await scoutAwareToolCommands(infra).call<{ answered: boolean; toldAgent: boolean }>("cloud.answerTierRequest", { ...args }, { idempotent: false });
       return await commands.call<{ answered: boolean; toldAgent: boolean }>("cloud.write", { action: "tier_request_answer", args }, { idempotent: false });
     },
     // A kept lane moved to one of the person's computers, run by that computer's brain in the
@@ -799,25 +809,24 @@ export function createWebCloudNamespace(
         cb();
       });
     },
-    // A connected computer answers for the account. With none, the account
-    // server does (`GET/PUT /cloud/limits`). The Settings card sends
-    // `ifRevision` itself (`CloudAgentLimitsCard`); this path is last-writer-wins.
+    // The always-allow rules. A connected computer answers for the account. With
+    // none, the account server does (`GET/PUT /cloud/limits`). The Settings card
+    // sends `ifRevision` itself (`CloudAlwaysAllowCard`); this path is last-writer-wins.
     getAgentLimits: async () => {
       if (commands.hasAction("cloud.read")) {
-        return await commands.call<CloudAgentLimits | null>("cloud.read", { action: "limits" }, { fallback: null, retainLastRead: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.read", { action: "limits" }, { fallback: null, retainLastRead: false });
       }
       const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "limits" });
       if (!answer.ok) throw new Error(answer.message);
-      return (answer.result as CloudAgentLimitsState | null)?.limits ?? null;
+      return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    setAgentLimits: async (limits) => {
+    setAgentLimits: async ({ alwaysAllow }) => {
       if (commands.hasAction("cloud.write")) {
-        return await commands.call<CloudAgentLimits | null>("cloud.write", { action: "set_limits", args: limits }, { idempotent: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: { alwaysAllow } }, { idempotent: false });
       }
-      const { fallback: _fallback, ...value } = limits;
-      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: value } });
+      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: { alwaysAllow } } });
       if (!answer.ok) throw new Error(answer.message);
-      return (answer.result as CloudAgentLimitsState | null)?.limits ?? null;
+      return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
     // The saved ADE Cloud keys and Claude passes, as names and states only (no key). An older brain has no
     // such read: then the sign-ins card shows the account's sign-ins without them.

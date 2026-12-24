@@ -116,6 +116,7 @@ import {
   reportCloudFailure,
   stripeRules,
   testPlanOf,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type ComputerRow,
@@ -906,7 +907,7 @@ async function phoneContext(
         ...(liveRow && (live || unreadLiveRowId) ? { live: { rateMilli: liveRow.rate_milli ?? null } } : {}),
       })
     : {
-        liveUsedMilli: liveUsedMilli(account, (computersRes?.results ?? []) as ComputerRow[], now),
+        liveUsedMilli: liveUsedMilli(account, await withBotLinks(env, (computersRes?.results ?? []) as ComputerRow[]), now),
         phoneRateMilli: startRateMilli ?? undefined,
       };
   return {

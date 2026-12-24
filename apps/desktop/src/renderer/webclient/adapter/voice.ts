@@ -3,40 +3,40 @@ import type { DaexVoiceMintSessionResult, DaexVoiceSampleResult, DaexVoiceStatus
 import type { BrowserAccountClient, BrowserAccountSessionLease } from "../account/client";
 import type { AdapterInfra } from "./types";
 
+/** Same waits as the desktop app (`daexVoiceMainService.ts`). */
+const USAGE_REPORT_RETRY_DELAYS_MS = [500, 1_500];
+
 type Voice = NonNullable<Window["ade"]["voice"]>;
 type Mint = Extract<DaexVoiceMintSessionResult, { ok: true }>;
 type Authorization = { lease: BrowserAccountSessionLease; bearer: string };
 
-// The federated surface can change its displayed binding during a call.
-const accountSessions = new WeakMap<BrowserAccountClient, Map<string, Authorization>>();
+type AccountVoice = {
+  /** The issuing account of each call, for its synchronous settlement on pagehide and sign-out. */
+  sessions: Map<string, Authorization>;
+  signOutListeners: Set<Parameters<Voice["onSystemSuspend"]>[0]>;
+};
+
+// Shared by the account's adapters. The federated surface can change its
+// displayed binding during a call, and a link that drops replaces its adapter.
+const accountVoices = new WeakMap<BrowserAccountClient, AccountVoice>();
 export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountClient): Voice {
   const samples = new Map<string, DaexVoiceSampleResult>();
-  const suspend = new Set<Parameters<Voice["onSystemSuspend"]>[0]>();
-  // Keep the issuing account for synchronous pagehide settlement, even during sign-out.
-  const sessions = accountSessions.get(account) ?? new Map<string, Authorization>();
-  accountSessions.set(account, sessions);
-  const stop = () => {
-    for (const listener of suspend) listener({ reason: "suspend" });
-  };
-  infra.addDispose(infra.client.subscribe(({ state }) => {
-    if (state !== "connected") stop();
-  }));
-  infra.addDispose(infra.events.on("projectBoundary", stop));
+  const shared: AccountVoice = accountVoices.get(account) ?? { sessions: new Map(), signOutListeners: new Set() };
+  accountVoices.set(account, shared);
+  const { sessions, signOutListeners } = shared;
   infra.addDispose(account.onSessionCleared?.(() => {
     samples.clear();
-    stop();
-    // All pinned adapters must get a chance to flush keepalive requests first.
+    // Only a sign-out ends a call here. A lost link does not: the audio goes
+    // straight to Google, and the call's own sync ends it when the link stays down.
+    for (const listener of signOutListeners) listener({ reason: "signed-out" });
+    // The calls must get a chance to flush their keepalive requests first.
     queueMicrotask(() => {
       for (const [id, auth] of sessions) {
         if (!account.isSessionLeaseCurrent(auth.lease)) sessions.delete(id);
       }
     });
   }) ?? (() => {}));
-  infra.addDispose(() => {
-    stop();
-    suspend.clear();
-    samples.clear();
-  });
+  infra.addDispose(() => samples.clear());
 
   async function request<T>(route: string, body?: object, authorization?: Authorization) {
     const base = account.getDirectoryBaseUrl();
@@ -71,8 +71,8 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
   const desktopOnly = async (): Promise<never> => { throw new Error("Personal voice keys require the desktop app."); };
   return {
     onSystemSuspend(listener) {
-      suspend.add(listener);
-      return () => { suspend.delete(listener); };
+      signOutListeners.add(listener);
+      return () => { signOutListeners.delete(listener); };
     },
     saveByoKey: desktopOnly,
     removeByoKey: desktopOnly,
@@ -82,8 +82,12 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
       if (!account.captureSessionLease()) {
         return { ...local, signedIn: false, eligible: false, configured: false, capped: false, planId: "free", model: DAEX_VOICE_DEFAULT_MODEL };
       }
-      const { result } = await request<DaexVoiceStatusResult>("status");
-      return { ...result, ...local, signedIn: true };
+      try {
+        const { result } = await request<DaexVoiceStatusResult>("status");
+        return { ...result, ...local, signedIn: true };
+      } catch {
+        return { ...local, unknown: true, signedIn: true, eligible: false, configured: false, capped: false, planId: "free", model: DAEX_VOICE_DEFAULT_MODEL };
+      }
     },
     async mintSession({ systemInstruction, tools, voice, language }) {
       try {
@@ -117,13 +121,27 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
     },
     async reportUsage(args) {
       const { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens, inputTextTokens,
-        cachedInputTokens, outputAudioTokens, outputTextTokens, skipAnalytics } = args;
+        cachedInputTokens, outputAudioTokens, outputTextTokens, groundedSearches, skipAnalytics } = args;
       if (!interactionId) return;
       const auth = sessions.get(interactionId);
       if (!auth) return;
+      // Removed at once, so a second report cannot run beside the retries.
       sessions.delete(interactionId);
-      await request("usage", { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens,
-        inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens, skipAnalytics }, auth);
+      const usage = { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens,
+        inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens,
+        ...(groundedSearches ? { groundedSearches } : {}), skipAnalytics };
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await request("usage", usage, auth);
+          return;
+        } catch (error) {
+          const status = error instanceof VoiceRefusal ? error.status : 0;
+          const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+          const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
+          if (!retryable || delay === undefined) throw error;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
     },
     async sample(voice) {
       const lease = account.captureSessionLease();

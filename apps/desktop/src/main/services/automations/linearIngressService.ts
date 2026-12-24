@@ -257,7 +257,7 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
   };
 
   const getStatus = (): LinearIngressStatus => {
-    const relayBaseUrl = resolveLinearRelayBaseUrl(deps.db);
+    const relayBaseUrl = resolveLinearRelayBaseUrl();
     const persisted = readLinearRelayPersistedState(deps.db);
     let secret: string | null = null;
     let secretError: string | null = null;
@@ -328,7 +328,7 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       const client = deps.getLinearClient();
       if (!client) throw new AdeExpectedError(LINEAR_NOT_CONNECTED_MESSAGE, "user");
       const authorization = await requireAuthorization();
-      const relayBaseUrl = resolveLinearRelayBaseUrl(deps.db);
+      const relayBaseUrl = resolveLinearRelayBaseUrl();
 
       if (deps.isAdeAppConnection?.()) {
         // The ADE Linear OAuth app already delivers this workspace's events

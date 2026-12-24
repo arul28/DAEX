@@ -187,10 +187,10 @@ struct BotSettingsScreen: View {
   private var syncService: SyncService { syncPublishes.service }
   @ObservedObject private var store = BotsStore.shared
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.duoLayout) private var duo
   /// The open page's `rawValue`.
   @State private var openPageKey: String?
   @State private var pendingDelete: BotSummary?
+  @State private var addingContact = false
   @State private var deleteError: String?
 
   private var bot: BotSummary? { fixture?.bot ?? store.bot(botId) }
@@ -198,32 +198,14 @@ struct BotSettingsScreen: View {
   var body: some View {
     Group {
       if let bot {
-        if duo.isWide {
-          DuoSettingsSplit(
-            onClose: { dismiss() },
-            landingTitle: (initialRoute ?? .look).rawValue,
-            openPage: $openPageKey
-          ) {
-            home(bot)
-          } landing: {
-            BotSettingsPage(route: initialRoute ?? .look, botId: botId, model: model, fixture: fixture)
-          } page: { key in
-            BotSettingsPage(route: BotSettingsRoute.from(key: key), botId: botId, model: model, fixture: fixture)
-          }
-        } else {
-          NavigationStack(path: Binding(
-            get: { openPageKey.map { [$0] } ?? [] },
-            set: { openPageKey = $0.first }
-          )) {
-            home(bot)
-              .environment(\.settingsRootPush, SettingsRootPushAction { openPageKey = $0 })
-              .navigationDestination(for: String.self) { key in
-                BotSettingsPage(route: BotSettingsRoute.from(key: key), botId: botId, model: model, fixture: fixture)
-                  .environment(\.settingsRootPush, nil)
-              }
-          }
-          .environment(\.settingsClose, { dismiss() })
-          .hubHeaderStaysOnTop()
+        DuoSettingsSplit(
+          onClose: { dismiss() },
+          landingTitle: (initialRoute ?? .look).rawValue,
+          openPage: $openPageKey
+        ) {
+          home(bot)
+        } page: { key in
+          BotSettingsPage(route: BotSettingsRoute.from(key: key), botId: botId, model: model, fixture: fixture)
         }
       } else {
         NavigationStack {
@@ -239,13 +221,20 @@ struct BotSettingsScreen: View {
     .onAppear {
       if let initialRoute, openPageKey == nil { openPageKey = initialRoute.rawValue }
     }
-    .task {
+    .task(id: bot.map { syncService.botHomeView($0).live } ?? false) {
       guard let bot, fixture == nil else { return }
-      await model.texting.read()
-      if model.identity == nil { await model.loadIdentity(bot, sync: syncService) }
-      if model.memory == nil { await model.loadMemory(bot, sync: syncService) }
-      if model.routines.isEmpty { await model.loadRoutines(bot, sync: syncService) }
+      // Side by side, so the rows' values land together.
+      async let texting: Void = model.texting.read()
+      async let identity: Void = readIfNeeded("identity") { await model.loadIdentity(bot, sync: syncService) }
+      async let memory: Void = readIfNeeded("memory") { await model.loadMemory(bot, sync: syncService) }
+      async let routines: Void = readIfNeeded("routines") { await model.loadRoutines(bot, sync: syncService) }
+      _ = await (texting, identity, memory, routines)
     }
+  }
+
+  @MainActor
+  private func readIfNeeded(_ part: String, _ read: @MainActor () async -> Void) async {
+    if !model.readParts.contains(part) { await read() }
   }
 
   private func home(_ bot: BotSummary) -> some View {
@@ -310,6 +299,16 @@ struct BotSettingsScreen: View {
         }
       }
 
+      VStack(alignment: .leading, spacing: 6) {
+        ADESettingsRows {
+          ADESettingsActionRow(title: "Add to Contacts", symbol: "person.crop.circle.badge.plus") { addingContact = true }
+        }
+        Text("The card has a link that calls \(bot.name) in \(Brand.name).")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.horizontal, 4)
+      }
+
       // Danger zone
       VStack(alignment: .leading, spacing: 6) {
         ADESettingsRows {
@@ -327,10 +326,19 @@ struct BotSettingsScreen: View {
         ADESettingsNotice(message: deleteError, tone: .crit)
       }
     }
+    .sheet(isPresented: $addingContact) {
+      NewContactSheet(contact: ScoutContact.contact(bot, number: textingNumber(bot))) { addingContact = false }
+        .ignoresSafeArea()
+    }
     .toolbar {
       ToolbarItem(placement: .topBarLeading) { BotSavedBadge(model: model) }
         .sharedBackgroundVisibility(.hidden)
     }
+  }
+
+  private func textingNumber(_ bot: BotSummary) -> String? {
+    guard case .on(let line) = model.texting.texts, line.botId == bot.id else { return nil }
+    return line.number
   }
 
   private func navRow(_ route: BotSettingsRoute, symbolOverride: String? = nil, value: String?) -> some View {
@@ -449,17 +457,28 @@ func botHomePartsLine(_ bot: BotSummary, home: BotHomeView) -> String? {
   return nil
 }
 
-/// A resting cloud home's parts: one tap wakes it (a call wakes it).
+/// A resting cloud home's parts: one tap wakes it (a call wakes it), or signs
+/// it in again when its computer lost its DAEX sign-in.
 struct BotWakeLine: View {
   let bot: BotSummary
   let onAwake: () async -> Void
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
   @State private var waking = false
   @State private var error: String?
 
+  private var signedOutComputer: CloudServerInstance? {
+    let sync = syncPublishes.service
+    return sync.cloudServerInstance(fleetKey: sync.botHomeView(bot).fleetKey).flatMap { $0.signedOut ? $0 : nil }
+  }
+
   var body: some View {
+    let signedOut = signedOutComputer
+    let signingIn = computerActions.isSigningIn(signedOut?.id)
     VStack(alignment: .leading, spacing: 10) {
-      Text("These live on its \(Brand.cloudName) computer, which is resting.")
+      Text(signedOut != nil
+        ? "These live on its \(Brand.cloudName) computer. \(CloudMacWords.signedOutDetail(signingIn: signingIn))"
+        : "These live on its \(Brand.cloudName) computer, which is resting.")
         .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -473,6 +492,9 @@ struct BotWakeLine: View {
             error = "\(bot.name)'s \(Brand.cloudName) computer is still starting. Try again in a minute."
             return
           }
+          if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
+            guard await signInCloudComputerAgain(instanceId: box.id, name: "\(bot.name)'s computer", sync: sync) else { return }
+          }
           let woke = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton)
           if woke || sync.botHomeView(bot).live {
             await onAwake()
@@ -482,12 +504,12 @@ struct BotWakeLine: View {
         }
       } label: {
         HStack(spacing: 6) {
-          if waking { ProgressView().controlSize(.small) }
-          Text(waking ? "Waking…" : "Wake to change")
+          if waking || signingIn { ProgressView().controlSize(.small) }
+          Text(signingIn ? "Signing in…" : waking ? "Waking…" : signedOut != nil ? CloudMacWords.signInLabel : "Wake to change")
         }
       }
       .buttonStyle(ADEKitButtonStyle())
-      .disabled(waking)
+      .disabled(waking || signingIn)
       if let error {
         ADESettingsNotice(message: error, tone: .crit)
       }

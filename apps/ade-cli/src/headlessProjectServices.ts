@@ -23,7 +23,7 @@ export function createHeadlessLinearServices(
   args: HeadlessLinearDeps,
 ): HeadlessLinearServices {
   const automationSecretService = createAutomationSecretServiceImpl({
-    adeDir: args.adeDir,
+    settingsDir: args.settingsDir,
     logger: args.logger,
   });
   const linearCredentialService =

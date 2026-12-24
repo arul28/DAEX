@@ -29,7 +29,7 @@ extension SettingsMachine {
       case .connecting: return .connecting
       case .offline: return isAsleep ? .asleep : .problem
       case .needsUpdate, .needsAttention: return .problem
-      case .paused, .inactive: return .ready
+      case .paused: return .ready
       }
     case .available:
       if isAsleep { return .asleep }

@@ -1461,6 +1461,22 @@ describe("iosSimulatorService boot contract", () => {
     }
   });
 
+  it("a chat on screen lists no simulators until its lane uses one", async () => {
+    const { service, calls, dispose } = setup();
+    try {
+      const chat = { laneId: "lane-b", known: true };
+      expect((await service.getStatus(chat)).activeDevice).toBeNull();
+      expect((await service.deviceList(chat)).lane).toBeNull();
+      expect(calls.filter((call) => call.startsWith("xcrun simctl list"))).toEqual([]);
+
+      await service.deviceStart({ laneId: "lane-b", create: { runtime: "iOS 26.3", deviceType: "iPhone 17 Pro" } });
+      expect((await service.getStatus(chat)).activeDevice).toMatchObject({ udid: "device-created", state: "Booted" });
+      expect((await service.deviceList(chat)).installed.map((device) => device.udid)).toContain("device-created");
+    } finally {
+      dispose();
+    }
+  });
+
   it("deviceDetach returns a lane to the picker and leaves its created device installed and powered as-is", async () => {
     // The off card's "Choose another device" (owner decision D2): one click,
     // and it must never delete a simulator.

@@ -372,7 +372,23 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
 - **`clientSendId`:** an unconfirmed send keeps its id per chat and payload, so
   a retry never writes twice. The brain writes the id on the message
   (`user_message.clientSendId`); a pane that sees it treats the send as
-  delivered.
+  delivered. A steer's first row carries it too (`chat.steer` takes
+  `clientSendId`); its later rows name only the steer. A send through the
+  account's queue does the same: its retry goes under the same id, which the
+  account takes once, until the queue or the chat shows what became of it.
+- **A message to a busy chat** shows at Enter (`outgoingMessages.ts`), marked
+  "Sending…", where it will stay: in the conversation, or in the queue above the
+  box. It gives way to its row by send id or steer id. Several go out one after
+  another; one still waiting for its turn is saved to the chat's draft when the
+  window goes away. Stop with "clear" gives back every one the agent does not
+  have: the brain refuses one that came in before the Stop. An ordinary send
+  whose queue is full comes back too (`chatQueueFull.ts`). The same words count
+  as a repeat of an earlier send only when that one was in doubt at Enter.
+- **A row that does not come.** When a message has arrived and the chat does not
+  show it, the pane reads the chat's newest part again, up to four times
+  (`useChatFeedCatchUp.ts`). A read that failed does not count as the last, and
+  for a message sent over a minute ago one that worked is enough. It also reads
+  once each time the live feed says it may have missed something.
 - A send that lost its answer holds the words up to two minutes (ten for
   another machine) while it checks the chat.
 
@@ -774,8 +790,10 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
    switches between engines when the preferred engine is unavailable.
 
 - Shown when "Voice button in chats" is on, either DAEX Voice or Codex is ready,
-  and the composer is not a grid tile, parallel launch, resting Cloud Scout, or
-  hosted web client.
+  and the composer is not a grid tile or parallel launch. A grid tile does show
+  the call its chat is already on. The hosted web client also needs a computer
+  that supports calls. Calling a sleeping Cloud Scout wakes it first
+  (`scoutCallWake.ts`).
 - Voice chat actions (`startCodexRealtime`, `stopCodexRealtime`,
   `getCodexRealtimeState`, `startGeminiVoice`, `executeGeminiVoiceTool`,
   `syncGeminiVoiceState`, `stopGeminiVoice`) are `ADE_ACTION_USER_ONLY` and
@@ -795,15 +813,40 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
   isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
-- Connection-owned sync heartbeats, 30-second idle hangup (paused only while
-  following a turn started during the call, with a 10-minute silent ceiling),
-  and OS sleep/screen-lock hangup (`powerMonitor` → `IPC.voiceSystemSuspend`)
-  stay attached across tab/pane switches (`retainedInWindowCalls`).
+- Connection-owned loops (`voiceCallConnection.ts`) stay attached across
+  tab/pane switches (`retainedInWindowCalls`). A call ends:
+  - after 30 seconds of real silence. Quiet speech, the voice speaking, a
+    running lookup, a followed turn and a reconnect hold it off; a muted
+    microphone with nothing else running does not (unmuting resets it). One soft
+    tone marks the last 10 seconds.
+  - after 10 minutes, always (`VOICE_CALL_LIMIT_MS`). At 9 minutes the voice
+    says so, and the call bar counts "Ends in 42s" in place of the time. A brain
+    that sends `limitMs` warns and ends the call itself; the client only backs
+    it up 5 seconds later. For an older brain the client does both (on ChatGPT
+    the bar alone warns). It is a normal end (`ceiling_timeout`).
+  - when the chat's computer stays unreachable (20 seconds DAEX, 15 Codex) or
+    the microphone is unplugged. A shorter drop shows "Reconnecting", on the web
+    too: the audio does not go through that computer.
+  - on OS sleep, screen lock, sign-out or an account change
+    (`IPC.voiceSystemSuspend`; on the web only sign-out). Each call and each
+    start listens for itself, with the pin of the account that pays for it.
+- While the call bar is off screen (another page, tab or project, a chat hidden
+  behind another), the top bar and a pop-out's header show the call:
+  name, time, Mute, End (`VoiceCallPill.tsx`, fed by `useLiveVoiceCall`). The
+  bar reports its own visibility, so a mounted but hidden chat counts as off
+  screen. The name goes back to the chat or Scout.
+- `navigate_ui` runs in the chat's own project and beside the chat, which comes
+  on screen first (`executeVoiceUiAction`). What did not open goes back to the
+  voice as an error, never as "done". A Scout's call opens only web pages, a
+  call on the web opens none, and a pop-out opens files, pull requests and lanes
+  in the main window but no tools.
 - A finished session leaves a `system_notice` `status: "voice_session"`
   (`VoiceSessionCard`) summarizing duration, lookups, handoffs, end reason, and
   expandable transcript.
-- One live call at a time per window; starting a new call cleanly ends any
-  parked call on another chat.
+- One live call at a time per window. A second one asks first ("You're on a call
+  with Ada. End it and call Bob?"), from a button or a link
+  (`confirmVoiceCallSwitch`). It ends the other one only once it is ready, so a
+  failed start costs nothing.
 
 ## Chips
 
@@ -1033,7 +1076,7 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
 `shared/pendingInputAnswers.ts` (iOS mirrors):
 
 1. Selection and note both travel; typing never deselects.
-2. The Send label is the payload receipt (`Send 1`, `Send 1 + note`, …).
+2. The Send label is the payload receipt (`Send`, `Send with note`, `Send 3 picks`, …).
 3. Multi-question Send needs every answer, except a lone typed reply
    (`isLoneTypedReply`), which marks the rest
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.
@@ -1054,8 +1097,43 @@ Select marks, `Next`/`Enter` advances, hover changes nothing, only the option
 list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
 `←→`, `esc` declines. The first `esc` in an answer field only leaves the field
 (declining clears the draft); `esc` again declines. The free-text answer **is** the composer's editor (chips,
-paste and attachments work); secret answers use a masked input. Responses go
-through `ade.agentChat.respondToInput`.
+paste and attachments work); secret answers use a masked input. A message you had
+started is set aside until the question closes. Reopening a chat keeps both: the
+composer waits for the chat to load (`pendingInputLoading`) before it decides that
+no question is open. Responses go through `ade.agentChat.respondToInput`.
+
+### What an answer shows
+
+Providers differ in what they can say about a choice, so the card reads it from
+what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
+`WorkQuestionOptions.swift`, which bundles the same `toolLogos.json`). The
+`value` sent back is never changed.
+
+- **Layout** (`answerLayout`): up to three choices with a `preview` are pictures
+  side by side, with their words under them. Past that (past two in a narrow
+  desktop card) the choices fold into a list, a line each with a **View**
+  button, and one picture shows at a time: beside the list on a wide desktop
+  card, which keeps its size as you look around, else up close. A choice with a
+  description is a tile; short words alone are reply bubbles, on one row with
+  the field.
+- **Picture** (`readOptionPicture`): HTML (named by `previewFormat`, or sniffed,
+  since Claude names none) is a still page, scaled to its place; a fenced block
+  is code in its colors; box lines and `+--` are a sketch with its columns kept;
+  the rest is Markdown (most agents send that), told from a sketch by its
+  headings, lists and tables. **View** opens it up close, where its words can be
+  read out and, on desktop, selected. A preview keeps its own keys: Enter on a
+  link there never sends, Escape only leaves it, and the numbers still pick.
+- **A page is inert:** no script, no network (a policy ahead of the agent's own
+  markup), no link to follow. Desktop: a sandboxed frame without
+  `allow-scripts`. iPhone: a web view with page scripts off that refuses every
+  navigation after its own first load.
+- **The real thing it names:** a color code becomes a swatch, a model or its
+  maker that provider's logo, a known tool its own logo. Nothing is guessed.
+- **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
+  `recommended` and shown as "Claude's pick".
+
+An older iPhone shows an HTML `preview` as its source, behind the arrow that
+opens it.
 
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
@@ -1135,12 +1213,12 @@ drafts and question picks (never `isSecret` answers) in App Group defaults.
 
 | Runtime | Fields filled |
 |---|---|
-| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). |
-| Codex | Full (`requestUserInput`); `isBlocking: false` is non-blocking. |
+| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). DAEX asks for HTML previews (`toolConfig.askUserQuestion.previewFormat`). |
+| Codex | `requestUserInput`: header, description, freeform, secret. Its live question (`isBlocking: false`, non-blocking) has a title and plain string choices only, never a picture. |
 | Cursor | Full via `normalizeCursorControlQuestions`. |
-| OpenCode | header, multiSelect, freeform, description. |
+| OpenCode | header, multiSelect, freeform, description, placeholder. |
 | Copilot | Questions and elicitation via the question card. |
-| Pi | DAEX `ask_user` (question, header, choices). |
+| Pi | DAEX `ask_user` (question, header, choices with description, preview, recommended). |
 | Droid | header and string options only. |
 
 ## Presentation profiles

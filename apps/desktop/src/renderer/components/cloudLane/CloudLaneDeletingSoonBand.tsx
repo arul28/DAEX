@@ -3,7 +3,7 @@ import { Clock } from "@phosphor-icons/react";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { Banner } from "../ui/notice";
-import { keepLaneComputer } from "./CloudLaneHeaderButton";
+import { keepCloudComputer } from "./CloudLaneHeaderButton";
 import { CloudIdleHeldBanner, heldIdleEntry } from "./cloudIdleHeld";
 import { cloudQueueSizeLabel } from "./cloudLanesWithoutComputer";
 import { BRAND } from "../../../shared/brand";
@@ -17,10 +17,17 @@ const DAY_MS = 24 * 60 * 60_000;
  * and the size is the one a message after the delete starts its new computer
  * at (`cloudQueueSizeLabel`).
  */
-function deletingSoonWords(deletesAt: number, now: number, sizeLabel: string): { title: string; detail: string } {
+function deletingSoonWords(deletesAt: number, now: number, sizeLabel: string, scout: boolean): { title: string; detail: string } {
   const days = Math.max(1, Math.ceil((deletesAt - now) / DAY_MS));
+  const when = `is deleted in ${days} ${days === 1 ? "day" : "days"}`;
+  if (scout) {
+    return {
+      title: `This ${BRAND.BOT_NOUN}'s cloud computer ${when}`,
+      detail: `It isn't being used. Its memory, skills and routines stay in your ${BRAND.NAME} account. Your next message makes a new computer.`,
+    };
+  }
   return {
-    title: `This lane's cloud computer is deleted in ${days} ${days === 1 ? "day" : "days"}`,
+    title: `This lane's cloud computer ${when}`,
     detail: `It isn't being used. Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first, and the lane and its chats stay. `
       + "Files git ignores, such as .env, aren't saved. "
       + `Your next message makes a new computer at ${sizeLabel}.`,
@@ -28,7 +35,8 @@ function deletingSoonWords(deletesAt: number, now: number, sizeLabel: string): {
 }
 
 /**
- * One band inside a cloud lane's chat while the idle cleanup warned about its
+ * One band inside a cloud lane's chat, or the chat of a scout with its own
+ * cloud computer (`scout`), while the idle cleanup warned about its
  * computer, with Keep it. Read from the account the chat header already reads
  * (`useCloudAccount().dueForDeletion`), so there is no read of its own. The
  * Work and Lanes rows of the lane say "Deleting soon" (`useCloudLaneRowNotes`).
@@ -36,18 +44,26 @@ function deletingSoonWords(deletesAt: number, now: number, sizeLabel: string): {
  * and "Delete anyway". Keep it and the delete are account level, by the
  * computer's ADE Cloud id: no pin.
  */
-export function CloudLaneDeletingSoonBand({ laneId, style }: { laneId: string | null; style?: CSSProperties }) {
+export function CloudLaneDeletingSoonBand({ laneId, scout = null, style }: {
+  laneId: string | null;
+  scout?: { instanceId: string; name: string } | null;
+  style?: CSSProperties;
+}) {
   const { computers } = useAdeCloudLaneComputers();
   const account = useCloudAccount();
   const [keeping, setKeeping] = useState(false);
-  const computer = laneId ? computers.find((entry) => entry.laneId === laneId) ?? null : null;
+  const lane = !scout && laneId ? computers.find((entry) => entry.laneId === laneId) ?? null : null;
+  const computer = scout ?? (lane ? { instanceId: lane.instanceId, name: lane.laneName || "this lane" } : null);
   const due = computer ? account?.dueForDeletion?.find((entry) => entry.instanceId === computer.instanceId) ?? null : null;
   if (!computer || !due) return null;
   const canKeep = Boolean(window.ade?.cloud?.keepIdleComputer);
   const keep = () => {
     if (keeping) return;
     setKeeping(true);
-    void keepLaneComputer(computer.instanceId, computer.laneName || "this lane").finally(() => setKeeping(false));
+    const otherWay = scout
+      ? `Send ${scout.name} a message to keep it.`
+      : "Send a message in the lane to keep it.";
+    void keepCloudComputer(computer.instanceId, `${computer.name}'s computer`, otherWay).finally(() => setKeeping(false));
   };
   const now = Date.now();
   const held = heldIdleEntry(due);
@@ -63,7 +79,7 @@ export function CloudLaneDeletingSoonBand({ laneId, style }: { laneId: string | 
       />
     );
   }
-  const words = deletingSoonWords(due.deletesAt, now, cloudQueueSizeLabel(account));
+  const words = deletingSoonWords(due.deletesAt, now, cloudQueueSizeLabel(account), scout != null);
   return (
     <Banner
       layout="inline"

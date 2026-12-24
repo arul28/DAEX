@@ -75,10 +75,10 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["help", true],
   ["doctor", true],
   ["search", true],
-  // `find` and `list` read the built-in settings lists; `get` reads one value.
-  ["settings", new Set(["find", "search", "where", "list", "ls", "get"])],
-  ["setting", new Set(["find", "search", "where", "list", "ls", "get"])],
-  ["config", new Set(["find", "search", "where", "list", "ls", "get"])],
+  // `find` and `list` read the built-in settings lists; `get` reads one value, `path` names the file.
+  ["settings", new Set(["find", "search", "where", "list", "ls", "get", "path"])],
+  ["setting", new Set(["find", "search", "where", "list", "ls", "get", "path"])],
+  ["config", new Set(["find", "search", "where", "list", "ls", "get", "path"])],
   ["auth", new Set(["status"])],
   // The lane's Metro servers; `preview` drives the simulator and `init` writes files.
   ["expo", new Set(["status"])],
@@ -97,7 +97,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["location", true],
   // cloud machines: names, states, prices, never the key.
   // Nothing that spends money or deletes is reachable from here.
-  ["cloud", new Set(["status", "list", "ls", "machines", "hours", "limits", "health"])],
+  ["cloud", new Set(["status", "list", "ls", "machines", "hours", "always-allowed", "health"])],
   ["machines", new Set(["list", "show"])],
   // The devices on this computer, and a chat's choice (an app has none). `use`
   // is refused for every scope above.
@@ -393,6 +393,9 @@ function checkDevicesCommand(command: string, args: readonly string[]): RemoteCo
         + "Pick the machine with the tool's `machine` input, then pass --lane <lane there> to the device commands.",
     };
   }
+  if (sub === "ask") {
+    return { ok: false, reason: "`daex devices ask` asks a chat's person where device work runs, and a DAEX MCP app has no chat there. Pick the machine with the tool's `machine` input." };
+  }
   if (sub === null) {
     return { ok: false, reason: `\`daex devices ${first}\` is not a devices command. Use ["devices","--text"] or ["devices","current"].` };
   }
@@ -403,9 +406,9 @@ function checkDevicesCommand(command: string, args: readonly string[]): RemoteCo
  * on exactly these subcommands. It asks this computer's own brain to make a
  * new ADE Cloud computer for a new lane (`cloud.lane_launch`) or to read that
  * launch (`cloud.lane_launch_status`); it never reaches a computer that
- * exists. The brain answers an ADE MCP app as an unattended agent: within the
- * agent limits and the account's hours, never as the person
- * (cloudAgentActions.ts). Cancelling a launch (`launch-cancel`) requires a
+ * exists. The brain never answers an ADE MCP app as the person: every new
+ * computer needs the person's yes on a native card, and the account's hours
+ * still apply (cloudAgentActions.ts). Cancelling a launch (`launch-cancel`) requires a
  * person's approval on a native out-of-chat card.
  */
 const CLOUD_LANE_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
@@ -761,9 +764,6 @@ function checkReadOnly(args: string[], words: readonly string[]): RemoteCommandV
   // `lanes defaults set` changes the project's new-lane defaults. Look past
   // the global flags (`--json`, `--pretty`) the CLI strips before it parses.
   if ((command === "lanes" || command === "lane") && sub === "defaults" && args.slice(2).includes("set")) return refuse();
-  // `cloud limits` reads what agents may do alone; a preset or a value flag
-  // (`--per-day`, `--max-shape`, `--unattended`) sets it, which is full access.
-  if (command === "cloud" && sub === "limits" && args.slice(2).some((word) => !CLOUD_LIMITS_READ_FLAGS.has(word))) return refuse();
   // The account's lanes, chats, CLI copies, backups and jobs: only their list
   // and read forms. Delete, free, start, keep and cancel are full access.
   if (command === "cloud" && sub && CLOUD_ACCOUNT_READS.has(sub)) return isCloudAccountRead(sub, args.slice(2)) ? { ok: true, args } : refuse();
@@ -772,9 +772,6 @@ function checkReadOnly(args: string[], words: readonly string[]): RemoteCommandV
   if (sub && allowed.has(sub)) return { ok: true, args };
   return refuse();
 }
-
-/** The only words the read form of `ade cloud limits` takes: output flags. */
-const CLOUD_LIMITS_READ_FLAGS: ReadonlySet<string> = new Set(["--text", "--json", "--pretty", "--compact"]);
 
 /** `ade cloud <noun>` reads with no wake: the verbs each noun reads with (no verb lists). */
 const CLOUD_ACCOUNT_READS: ReadonlyMap<string, ReadonlySet<string> | true> = new Map<string, ReadonlySet<string> | true>([

@@ -361,13 +361,15 @@ enum WorkAgentCardLabels {
   static let endedOnRestart = "This request ended when \(Brand.name) restarted"
 }
 
-struct WorkPendingQuestionOption: Hashable {
+struct WorkPendingQuestionOption: Hashable, Identifiable {
   let label: String
   let value: String
   let description: String?
   var recommended: Bool = false
   var preview: String? = nil
   var previewFormat: String? = nil
+
+  var id: String { value }
 }
 
 struct WorkPendingQuestion: Identifiable, Hashable {
@@ -380,6 +382,8 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var impact: String? = nil
   var multiSelect: Bool = false
   var isSecret: Bool = false
+  /// The agent's own example of an answer.
+  var placeholder: String? = nil
 
   var id: String { questionId }
 }
@@ -1310,6 +1314,10 @@ struct WorkCodexStallContext: Hashable {
   /// Set on a Resume offer (`turn_resumable`): why the turn stopped
   /// (`stopped`, `failed`, `worker_exit`). Nil on a quiet card.
   var resumableReason: String? = nil
+  /// The provider's own record that it is retrying the request: `silent` when
+  /// the model stopped sending, `error` when the request failed. Nil when
+  /// nothing shows a retry.
+  var providerRetryCause: String? = nil
 }
 
 struct WorkUserMessageResolution: Equatable {
@@ -1458,6 +1466,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
     "cloud_disk_grow",
     "cloud_disk_limit",
     "tool_handoff",
+    WorkDevicePickFacts.variant,
   ]
 
   let id: String
@@ -1493,6 +1502,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   var toolHold: WorkToolHoldFacts? = nil
   /// `apple_phone_link`: the checked link "Open on this iPhone" opens; nil otherwise.
   var phoneLink: WorkApplePhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in this chat; nil otherwise.
+  var devicePick: WorkDevicePickFacts? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1543,7 +1554,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       timestamp: timestamp,
       wakeText: incoming.wakeText ?? wakeText,
       toolHold: incoming.toolHold ?? toolHold,
-      phoneLink: incoming.phoneLink ?? phoneLink
+      phoneLink: incoming.phoneLink ?? phoneLink,
+      devicePick: incoming.devicePick ?? devicePick
     )
   }
 }
@@ -2052,7 +2064,15 @@ struct WorkTimelineEntry: Identifiable, Equatable {
 }
 
 struct WorkSubagentSnapshot: Identifiable, Hashable {
-  enum Status: Equatable { case running, succeeded, failed, stopped }
+  enum Status: Equatable {
+    /// `standby`: a helper that lives on (an Antigravity `/swarm` worker) and
+    /// is parked until it gets a message. It does no work, so nothing counts
+    /// it as running.
+    case running, standby, succeeded, failed, stopped
+
+    /// Its end was not reported: it works, or it is parked.
+    var isOpen: Bool { self == .running || self == .standby }
+  }
 
   let taskId: String
   let agentId: String?
@@ -2096,6 +2116,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  var childMachineName: String? = nil
 
   var id: String { taskId }
 }
@@ -2409,12 +2431,12 @@ struct WorkTurnDiagnosticWarning: Hashable {
 struct WorkEventCardModel: Identifiable, Hashable {
   let id: String
   let kind: String
-  let title: String
+  var title: String
   let icon: String
   let tint: ColorToken
   let timestamp: String
   var turnId: String? = nil
-  let body: String?
+  var body: String?
   let bullets: [String]
   let metadata: [String]
   /// Populated for `kind == "plan"`. Each step keeps its status so the rich plan
@@ -2480,7 +2502,7 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// whole transcript into its newest row and stamps the `×N` from it. `1` for
   /// every other card.
   let spawnCompletionTurns: Int
-  let technicalDetail: String?
+  var technicalDetail: String?
   let nextAction: String?
   let taskList: WorkChatTaskListSnapshot?
   /// `kind == "ctoLearned"`: the CTO turn's "Learned" row, newest copy.
@@ -2496,8 +2518,12 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// `kind == "error"`: the chat's model can't go on, so the card offers the
   /// model picker (desktop "Switch model").
   var offersModelSwitch = false
+  /// `kind == "error"`: how often this same failure came in a row, this one
+  /// included (desktop `repeatCount`).
+  var failureCount = 1
   /// `kind == "error"`: normalized failure category (`"auth"`, `"rate_limit"`,
-  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`).
+  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`, or
+  /// `workStorageReadFailedCategory`).
   var errorCategory: String? = nil
   /// `kind == "error"`: model label folded from the failed turn's end marker
   /// (e.g. `"Grok 4.5"`) so the redundant red footer line can be hidden.
@@ -2719,6 +2745,37 @@ func workDecodedProofImage(_ data: Data) -> UIImage? {
   return UIImage(cgImage: image)
 }
 
+func workDecodedProofImageOffMain(_ data: Data) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { workDecodedProofImage(data) }.value
+}
+
+func workProofImageCacheKey(_ artifact: ComputerUseArtifactSummary) -> String {
+  "work-artifact::\(artifact.id)::\(artifact.uri)"
+}
+
+/// The decoded picture if it is still in memory. No disk and no decoding, so a
+/// row may ask for its first frame.
+func workKeptProofImage(_ cacheKey: String) -> UIImage? {
+  ADEImageCache.shared.peek(cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// A picture this phone saved before, read and decoded off the main thread.
+func workSavedProofImage(_ cacheKey: String) async -> UIImage? {
+  await ADEImageCache.shared.decodedImage(for: cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// Saves a proof's bytes and decodes them, off the main thread. Nil, and
+/// nothing saved, when they are not a picture.
+func workStoredProofImage(_ data: Data, cacheKey: String) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { () -> UIImage? in
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) > 0
+    else { return nil }
+    ADEImageCache.shared.store(data, for: cacheKey)
+    return await workSavedProofImage(cacheKey) ?? workDecodedProofImage(data)
+  }.value
+}
+
 /// A fresh temp file for one load of a stored video. Each load gets its own,
 /// so a stale load that deletes its file never deletes the one on screen.
 func workArtifactVideoTempURL(artifactId: String, fileExtension: String) -> URL {
@@ -2849,6 +2906,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageAdeReasonLabel: String? = nil
   /// True on a `status` event while a silent background wake has not produced visible work yet.
   var statusSilentTurn: Bool? = nil
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
@@ -2905,6 +2964,10 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   let subagentResourceLinks: [AgentChatResourceLink]
   /// True when this start reopens a completed tracked child session.
   let subagentResumed: Bool?
+  /// A progress event's own word that its helper is parked.
+  let subagentStandby: Bool?
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  let subagentChildMachineName: String?
   /// A spawned chat that started read-only: a background helper.
   let subagentReadOnly: Bool?
   /// HTTP status attached to an SDK terminal API error on a `done` frame
@@ -2951,6 +3014,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
     subagentSpawnDepth: Int? = nil,
     subagentResourceLinks: [AgentChatResourceLink] = [],
     subagentResumed: Bool? = nil,
+    subagentStandby: Bool? = nil,
+    subagentChildMachineName: String? = nil,
     subagentReadOnly: Bool? = nil,
     apiErrorStatus: Int? = nil,
     isLegacySubagentCompletedFrame: Bool = false,
@@ -2974,6 +3039,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
     self.subagentSpawnDepth = subagentSpawnDepth
     self.subagentResourceLinks = subagentResourceLinks
     self.subagentResumed = subagentResumed
+    self.subagentStandby = subagentStandby
+    self.subagentChildMachineName = subagentChildMachineName
     self.subagentReadOnly = subagentReadOnly
     self.apiErrorStatus = apiErrorStatus
     self.isLegacySubagentCompletedFrame = isLegacySubagentCompletedFrame

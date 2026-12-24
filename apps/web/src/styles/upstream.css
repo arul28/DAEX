@@ -1,0 +1,107 @@
+/*
+ * /upstream: the valley at dusk. The page keeps the site's parts and swaps
+ * the violet for the light on the mountain (dark ground) and for the pines
+ * (paper), by setting the site's own colour variables.
+ */
+.ups {
+  --ups-pine: #0e1c20;
+  --ups-panel: #132529;
+  --ups-panel-2: #1a2f33;
+  --ups-line: rgba(214, 235, 232, 0.1);
+  --ups-glow: #ffb47d;
+  --ups-soft: #a9bdbd;
+  --dx-char: var(--ups-pine);
+  --dx-lilac: #ffc49a;
+  --dx-violet-2: var(--ups-glow);
+  --dx-violet: #1f6b58;
+  --dx-violet-ink: #17513f;
+  background: var(--ups-pine);
+}
+.ups .dx-dark { --dx-violet: var(--ups-glow); }
+
+.ups-btn { background: var(--ups-glow); color: #21140a; }
+.ups-btn:hover { background: #ffc396; transform: translateY(-1px); }
+
+/* Hero: the painting fills it; its dark meadow holds the words and its floor runs into the page. */
+.ups-hero { position: relative; overflow: clip; color: #fff; }
+.ups-scene { position: absolute; inset: 0; }
+.ups-scene img { width: 100%; height: 100%; object-fit: cover; object-position: 62% 30%; animation: ups-settle 1.8s var(--dx-ease) both; }
+.ups-scene::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(180deg, transparent 58%, rgba(14, 28, 32, 0.72) 84%, var(--ups-pine) 100%), linear-gradient(90deg, rgba(10, 21, 26, 0.62), rgba(10, 21, 26, 0.2) 44%, transparent 64%);
+}
+.ups-words > * { animation: ups-rise 0.9s var(--dx-ease) both; }
+.ups-words > :nth-child(2) { animation-delay: 80ms; }
+.ups-words > :nth-child(3) { animation-delay: 160ms; }
+@keyframes ups-settle { from { transform: scale(1.05); } to { transform: none; } }
+@keyframes ups-rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+
+/* The otter swims at the list's edge and says what is true right now. */
+.ups-otter { position: absolute; right: clamp(18px, 4.6vw, 64px); bottom: 100%; z-index: 1; display: flex; align-items: flex-end; gap: 14px; pointer-events: none; }
+.ups-otter > img { width: clamp(92px, 9.6vw, 138px); height: auto; margin-bottom: clamp(-34px, -2.3vw, -22px); animation: ups-surface 0.9s cubic-bezier(0.22, 1.35, 0.36, 1) 0.45s both; }
+.ups-otter > p {
+  position: relative; margin-bottom: clamp(24px, 3vw, 44px); padding: 11px 17px; border-radius: 18px 18px 5px; background: #f6f8f7; color: #14211f;
+  font-size: clamp(15px, 1.25vw, 18px); font-weight: 600; letter-spacing: -0.015em; line-height: 1.25; box-shadow: 0 16px 34px -16px rgba(2, 8, 11, 0.8);
+  transform-origin: 100% 100%; animation: ups-pop 0.45s cubic-bezier(0.22, 1.5, 0.36, 1) both;
+}
+@keyframes ups-surface { from { transform: translateY(46%) scale(0.86); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes ups-pop { from { transform: scale(0.6); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* The open issues. */
+.ups-panel { position: relative; z-index: 2; border-radius: clamp(18px, 1.8vw, 26px); background: var(--ups-panel); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 0 0 1px rgba(214, 235, 232, 0.07), 0 40px 80px -40px rgba(2, 8, 11, 0.9); }
+.ups-row { position: relative; display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; column-gap: 16px; align-items: center; padding: 15px clamp(16px, 1.9vw, 26px); border-top: 1px solid var(--ups-line); transition: background-color 0.18s; }
+.ups-row:not([data-taken]):hover { background: var(--ups-panel-2); }
+.ups-row[data-taken] { opacity: 0.55; }
+.ups-row > .ups-face { grid-row: 1 / span 2; align-self: start; }
+.ups-face { display: block; width: 40px; height: 40px; border-radius: 11px; background: #234046; object-fit: cover; }
+.ups-link::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.ups-link:focus-visible { outline: none; }
+.ups-row:has(.ups-link:focus-visible) { outline: 2px solid var(--ups-glow); outline-offset: -2px; border-radius: 12px; }
+.ups-go { display: inline-flex; align-items: center; height: 36px; padding: 0 16px; border-radius: 10px; background: rgba(255, 180, 125, 0.13); color: #ffcfac; font-size: 14.5px; font-weight: 600; transition: background-color 0.18s, color 0.18s; }
+.ups-row:hover .ups-go { background: var(--ups-glow); color: #21140a; }
+.ups p.ups-excerpt { margin-top: 4px; overflow: hidden; color: var(--ups-soft); font-size: 14.5px; line-height: 1.4; text-overflow: ellipsis; text-wrap: nowrap; }
+.ups-word { font-family: var(--font-mono); font-size: 0.92em; font-weight: 500; letter-spacing: -0.02em; color: #ffcfac; }
+.ups-label { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; line-height: 1.4; color: var(--ups-soft); white-space: nowrap; }
+.ups-label > i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+.ups-field { height: 42px; border-radius: 11px; border: 1px solid var(--ups-line); background: rgba(6, 16, 19, 0.5); color: #fff; font-size: 15px; }
+.ups-field::placeholder { color: #8ba1a1; }
+.ups-field:focus { outline: none; border-color: var(--ups-glow); }
+.ups-chip { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 10px; font-size: 14.5px; font-weight: 550; color: #cfdddc; background: rgba(214, 235, 232, 0.07); transition: background-color 0.18s, color 0.18s; }
+.ups-chip:hover { background: rgba(214, 235, 232, 0.13); }
+.ups-chip[aria-pressed="true"] { background: #e9f1ef; color: #14211f; }
+.ups-bone { border-radius: 7px; background: rgba(214, 235, 232, 0.09); animation: ups-breathe 1.6s ease-in-out infinite alternate; }
+@keyframes ups-breathe { to { opacity: 0.45; } }
+
+/* The maintainer's form (`shared/upstreamJoin`), on paper. */
+.ups-join {
+  --uj-ink: var(--dx-ink); --uj-ink-2: var(--dx-ink-2); --uj-line: rgba(18, 53, 43, 0.17); --uj-field: #fff;
+  --uj-accent: #17513f; --uj-on-accent: #fff; --uj-unit: clamp(16px, 1.2vw, 17.5px); --uj-top: calc(var(--dx-nav-h) + 24px);
+}
+
+/* Last screen: the river, one more time. */
+.ups-end { position: relative; overflow: clip; color: #fff; }
+.ups-end .ups-scene img { object-position: 62% 78%; animation: none; }
+.ups-end .ups-scene::after { background: linear-gradient(180deg, var(--ups-pine) 0%, rgba(14, 28, 32, 0.35) 34%, transparent 60%, #0b0919 100%), linear-gradient(90deg, rgba(10, 21, 26, 0.6), transparent 60%); }
+
+/* The otter stands above the form's right column. The words stay over the left one. */
+@media (min-width: 900px) and (max-width: 1120px) {
+  .ups #add .dx-lead { max-width: 42%; }
+  .ups #add .dx-lead > span { white-space: normal; }
+}
+@media (max-width: 1023px) { .ups-label ~ .ups-label { display: none; } }
+@media (max-width: 767px) {
+  .ups-scene img { object-position: 78% 20%; }
+  .ups-scene::after { background: linear-gradient(180deg, rgba(10, 21, 26, 0.1) 0%, transparent 22%, rgba(14, 28, 32, 0.74) 52%, var(--ups-pine) 88%); }
+  .ups-end .ups-scene::after { background: linear-gradient(180deg, var(--ups-pine) 0%, rgba(14, 28, 32, 0.6) 40%, rgba(14, 28, 32, 0.2) 70%, #0b0919 100%); }
+  .ups-row { grid-template-columns: 34px minmax(0, 1fr); column-gap: 13px; }
+  .ups-face { width: 34px; height: 34px; border-radius: 9px; }
+  .ups-row > .ups-side { grid-column: 2; }
+  .ups p.ups-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; text-wrap: wrap; }
+  .ups-otter > p { border-radius: 16px 16px 5px; }
+}
+
+.ups .ups-steps .dx-sheet-bg { display: none; }
+.ups .ups-steps { margin-inline: 0; }
+
+/* The hero is this page's one entrance. A title that glides would cross the form and the buttons under it. */
+.ups .dx-glide { animation: none; }

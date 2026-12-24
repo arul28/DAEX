@@ -4,7 +4,7 @@ import {
   CLOUD_PR_WAKE_MAX_PER_COMPUTER,
   type CloudPrWakesResult,
 } from "./contract";
-import { githubAppRuntime, loadGrant, serveToken, type GithubAppEnv, type GithubAppRuntime } from "../githubApp/grants";
+import { DAEX_GITHUB_APP, githubAppRuntime, loadGrant, serveToken, type GithubAppEnv, type GithubAppRuntime } from "../githubApp/grants";
 import { RETRIED_WAKE_OUTCOMES, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { logCloud, ownedComputer, reportCloudFailure, type CloudEnv } from "./store";
@@ -75,11 +75,12 @@ const FAILED_CONCLUSIONS: ReadonlySet<string> = new Set(["failure", "timed_out",
 const FAILED_STATUS_STATES: ReadonlySet<string> = new Set(["failure", "error"]);
 /**
  * Wake outcomes that keep the change, tried again after the cooldown: the
- * event wake's own, an idle cleanup's delete claim (it may release), and a
- * claim an overlapping tick took first (that tick's computer may not wake).
+ * event wake's own, an idle cleanup's delete claim (it may release), another
+ * wake or update that holds the computer (it may fail), and a claim an
+ * overlapping tick took first (that tick's computer may not wake).
  * `refused:out_of_hours` is not: an account with no credits would loop.
  */
-const PR_RETRIED_WAKE_OUTCOMES: ReadonlySet<string> = new Set([...RETRIED_WAKE_OUTCOMES, "refused:computer_deleting", "cooldown"]);
+const PR_RETRIED_WAKE_OUTCOMES: ReadonlySet<string> = new Set([...RETRIED_WAKE_OUTCOMES, "refused:computer_deleting", "refused:computer_updating", "cooldown"]);
 
 /** A GitHub name, `_` included (Enterprise Managed Users: `octo_corp`). */
 const OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/;
@@ -170,7 +171,7 @@ async function appRuntime(env: PrWakeEnv): Promise<GithubAppRuntime | null> {
  */
 export async function prWatchesServed(env: PrWakeEnv, userId: string, now: number): Promise<boolean> {
   if (!await appRuntime(env)) return false;
-  const grant = await loadGrant(env.DB, userId);
+  const grant = await loadGrant({ db: env.DB, app: DAEX_GITHUB_APP }, userId);
   if (!grant || grant.state !== "active") return false;
   if (grant.access_expires_at > now) return true;
   return grant.refresh_token_sealed != null && (grant.refresh_expires_at == null || grant.refresh_expires_at > now);

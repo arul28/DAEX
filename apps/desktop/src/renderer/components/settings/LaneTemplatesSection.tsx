@@ -36,12 +36,14 @@ import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { readableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
 import {
   codeStyle,
   compact,
   fieldLabelStyle,
   generateId,
   hintStyle,
+  commandLines,
   parseLines,
   removeAt,
   removeBtn,
@@ -76,14 +78,14 @@ type SetupScriptForm = Record<LaneSetupCommandsKey | LaneSetupScriptPathKey, str
   steps: SetupStepForm[];
 };
 
-function setupScriptFormFrom(script: LaneSetupScriptConfig | undefined): SetupScriptForm {
+export function setupScriptFormFrom(script: LaneSetupScriptConfig | undefined): SetupScriptForm {
   const form = {
     injectPrimaryPath: script?.injectPrimaryPath ?? false,
     noCommands: {},
-    steps: (script?.steps ?? []).map(setupStepFormFrom),
+    steps: [script?.steps ?? []].flat().map(setupStepFormFrom),
   } as SetupScriptForm;
   for (const field of LANE_SETUP_PLATFORM_FIELDS) {
-    form[field.commandsKey] = script?.[field.commandsKey]?.join("\n") ?? "";
+    form[field.commandsKey] = commandLines(script?.[field.commandsKey]);
     form[field.scriptKey] = script?.[field.scriptKey] ?? "";
     if (field.key !== "shared" && script?.[field.commandsKey]?.length === 0) form.noCommands[field.commandsKey] = true;
   }
@@ -116,6 +118,12 @@ function setupScriptFromForm(form: SetupScriptForm): LaneSetupScriptConfig | und
   return laneSetupScriptIsConfigured(script) ? script : undefined;
 }
 
+/** What Save writes. A setup that was not changed here stays exactly as it was saved, also what the form doesn't show. */
+export function setupScriptToSave(form: SetupScriptForm, saved: LaneSetupScriptConfig | undefined): LaneSetupScriptConfig | undefined {
+  const script = setupScriptFromForm(form);
+  return JSON.stringify(script) === JSON.stringify(setupScriptFromForm(setupScriptFormFrom(saved))) ? saved : script;
+}
+
 /**
  * The advanced half of the editor, as one form-state object — same shape as
  * `SetupScriptForm` so both editor blocks take `{ value, onChange(patch) }`
@@ -131,9 +139,9 @@ type AdvancedForm = {
 function advancedFormFrom(template: LaneTemplate): AdvancedForm {
   return {
     dockerCompose: template.docker?.composePath ?? "",
-    dockerServices: template.docker?.services?.join(", ") ?? "",
+    dockerServices: [template.docker?.services ?? []].flat().join(", "),
     mountPoints: template.mountPoints ?? [],
-    envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value })),
+    envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value: String(value ?? "") })),
   };
 }
 
@@ -142,7 +150,7 @@ function advancedFormFrom(template: LaneTemplate): AdvancedForm {
 // ---------------------------------------------------------------------------
 
 /** The repository recipes that follow the account (`projectConfigAccountKeys.ts`). */
-const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "lanes.overlayPolicies", "lanes.newLaneDefaults", "tests.suite."] as const;
+const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "lanes.overlayPolicies", "lanes.newLaneDefaults", "lanes.templates.", "tests.suite."] as const;
 
 /** The project's lane templates and the one new lanes use, read once for the page. */
 export function useLaneTemplates() {
@@ -251,7 +259,14 @@ export type LaneTemplates = ReturnType<typeof useLaneTemplates>;
  * says so here. On the page itself, never inside a closed line.
  */
 export function LaneAccountNotices({ templates }: { templates: LaneTemplates }) {
-  return <AccountSettingNotices pin={templates.pin} keys={RECIPE_ACCOUNT_KEYS} onResolved={templates.accountAnswered} />;
+  return (
+    <AccountSettingNotices
+      key={templates.templates.map((template) => template.id).join("|")}
+      pin={templates.pin}
+      keys={RECIPE_ACCOUNT_KEYS}
+      onResolved={templates.accountAnswered}
+    />
+  );
 }
 
 /** Which template sets up a new lane. With none, the one step most people want: an agent writes it. */
@@ -274,7 +289,7 @@ export function LaneTemplateRow({ templates }: { templates: LaneTemplates }) {
           ariaLabel="Set up new lanes with"
           options={[
             { value: "", label: "Nothing" },
-            ...templates.templates.map((template) => ({ value: template.id, label: template.name })),
+            ...templates.templates.map((template) => ({ value: template.id, label: readableLaneTemplate(template).name || "Untitled" })),
           ]}
           style={{ minWidth: 200 }}
         />
@@ -358,7 +373,7 @@ export function LaneTemplatesManager({ templates }: { templates: LaneTemplates }
  * squeezed into the first column.
  */
 function TemplateRow({
-  template,
+  template: saved,
   isDefault,
   onEdit,
   onDelete,
@@ -369,6 +384,7 @@ function TemplateRow({
   onDelete: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const template = readableLaneTemplate(saved);
 
   const features: string[] = [];
   if (template.copyPaths?.length) features.push(pluralize(template.copyPaths.length, "file"));
@@ -435,10 +451,10 @@ function TemplateRow({
       {expanded && (
         <dl className="ade-lt-details ade-modern-facts">
           {template.copyPaths && template.copyPaths.length > 0 && (
-            <ConfigRow label="Files to copy" items={template.copyPaths.map((p) => p.dest ? `${p.source} → ${p.dest}` : p.source)} />
+            <ConfigRow label="Files to copy" items={template.copyPaths.map(fromTo)} />
           )}
           {template.envFiles && template.envFiles.length > 0 && (
-            <ConfigRow label="Env files" items={template.envFiles.map((f) => `${f.source} → ${f.dest}`)} />
+            <ConfigRow label="Env files" items={template.envFiles.map(fromTo)} />
           )}
           {template.dependencies && template.dependencies.length > 0 && (
             <ConfigRow label="Install" items={template.dependencies.map((d) => d.command.join(" "))} />
@@ -447,7 +463,7 @@ function TemplateRow({
             <SetupScriptPreview script={template.setupScript} />
           )}
           {template.mountPoints && template.mountPoints.length > 0 && (
-            <ConfigRow label="Mounts" items={template.mountPoints.map((m) => `${m.source} → ${m.dest}`)} />
+            <ConfigRow label="Mounts" items={template.mountPoints.map(fromTo)} />
           )}
           {template.docker?.composePath && (
             <ConfigRow label="Docker" items={[template.docker.composePath + (template.docker.services?.length ? ` (${template.docker.services.join(", ")})` : "")]} />
@@ -460,6 +476,8 @@ function TemplateRow({
     </div>
   );
 }
+
+const fromTo = ({ source, dest }: LaneCopyPathConfig): string => (dest ? `${source} → ${dest}` : source);
 
 function ConfigRow({ label, items }: { label: string; items: string[] }) {
   return (
@@ -497,7 +515,7 @@ function setupScriptPreviewLines(script: LaneSetupScriptConfig): string[] {
 /** Steps replace the flat lists, so they are what the preview names. */
 function setupStepsPreviewLines(script: LaneSetupScriptConfig): string[] {
   return (script.steps ?? []).map((step) => {
-    const name = step.label || LANE_SETUP_PLATFORM_FIELDS.map((field) => step[field.commandsKey]?.[0]).find(Boolean) || "step";
+    const name = step.label || LANE_SETUP_PLATFORM_FIELDS.map((field) => step[field.commandsKey]?.[0]).find((command) => command && typeof command === "string") || "step";
     const tags = [step.phase === "background" ? "background" : null, step.group ? `group ${step.group}` : null].filter(Boolean);
     return tags.length ? `${name} (${tags.join(", ")})` : name;
   });
@@ -508,7 +526,7 @@ function setupStepsPreviewLines(script: LaneSetupScriptConfig): string[] {
 // ---------------------------------------------------------------------------
 
 function TemplateEditor({
-  template: initial,
+  template: saved,
   onSave,
   onCancel,
 }: {
@@ -516,6 +534,7 @@ function TemplateEditor({
   onSave: (t: LaneTemplate) => void;
   onCancel: () => void;
 }) {
+  const [initial] = useState(() => readableLaneTemplate(saved));
   const [name, setName] = useState(initial.name);
   const [description, setDescription] = useState(initial.description ?? "");
   const [copyPaths, setCopyPaths] = useState<LaneCopyPathConfig[]>(initial.copyPaths ?? []);
@@ -529,7 +548,7 @@ function TemplateEditor({
    * The field is gone from the editor rather than showing a control that does
    * nothing, but any stored value round-trips untouched through save.
    */
-  const preservedPortRange = initial.portRange;
+  const preservedPortRange = saved.portRange;
 
   const [advancedForm, setAdvancedForm] = useState<AdvancedForm>(() => advancedFormFrom(initial));
   const patchAdvanced = useCallback((patch: Partial<AdvancedForm>) => {
@@ -561,7 +580,11 @@ function TemplateEditor({
   function handleSubmit() {
     if (!name.trim()) return;
 
-    const setupScript = setupScriptFromForm(setupScriptForm);
+    const setupScript = setupScriptToSave(setupScriptForm, initial.setupScript);
+    const opened = advancedFormFrom(initial);
+    // A part that was not changed here stays exactly as it was saved.
+    const keep = <T,>(now: unknown, before: unknown, asSaved: T, written: T): T =>
+      (JSON.stringify(now) === JSON.stringify(before) ? asSaved : written);
 
     const { dockerCompose, dockerServices, mountPoints, envVars } = advancedForm;
     const filteredEnvVars = envVars.filter((v) => v.key.trim());
@@ -570,23 +593,27 @@ function TemplateEditor({
     const t: LaneTemplate = compact({
       id: initial.id,
       name: name.trim(),
-      description: description.trim() || undefined,
-      copyPaths: copyPaths.length > 0 ? copyPaths : undefined,
-      envFiles: envFiles.length > 0 ? envFiles : undefined,
-      docker: dockerCompose.trim()
+      description: keep(description, initial.description ?? "", saved.description, description.trim() || undefined),
+      copyPaths: keep(copyPaths, initial.copyPaths ?? [], saved.copyPaths, copyPaths.length > 0 ? copyPaths : undefined),
+      envFiles: keep(envFiles, initial.envFiles ?? [], saved.envFiles, envFiles.length > 0 ? envFiles : undefined),
+      docker: keep([dockerCompose, dockerServices], [opened.dockerCompose, opened.dockerServices], saved.docker, dockerCompose.trim()
         ? compact({
             composePath: dockerCompose.trim(),
             services: dockerServicesList.length > 0 ? dockerServicesList : undefined,
           })
-        : undefined,
-      dependencies: dependencies.length > 0 ? dependencies : undefined,
-      mountPoints: mountPoints.length > 0 ? mountPoints : undefined,
+        : undefined),
+      dependencies: keep(dependencies, initial.dependencies ?? [], saved.dependencies, dependencies.length > 0 ? dependencies : undefined),
+      mountPoints: keep(mountPoints, opened.mountPoints, saved.mountPoints, mountPoints.length > 0 ? mountPoints : undefined),
       portRange: preservedPortRange,
-      envVars: filteredEnvVars.length > 0
+      envVars: keep(envVars, opened.envVars, saved.envVars, filteredEnvVars.length > 0
         ? Object.fromEntries(filteredEnvVars.map((v) => [v.key.trim(), v.value]))
-        : undefined,
-      setupScript,
+        : undefined),
+      setupScript: setupScript === initial.setupScript ? saved.setupScript : setupScript,
     });
+    if (JSON.stringify(t).includes(UNREADABLE_MARK)) {
+      showToast({ title: "The template wasn't saved", message: "Write or remove the entry that says \"can't be read\", then save.", tone: "error" });
+      return;
+    }
     onSave(t);
   }
 

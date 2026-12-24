@@ -183,6 +183,7 @@ import {
   createTerminalInputDedupeLedger,
   isRuntimeHostPairingRecord,
   isConcurrentReadEnvelope,
+  isLiveVoiceCallEnvelope,
   canManageSyncHost,
   copyCommandDescriptors,
   MAX_CONCURRENT_PEER_READS,
@@ -243,6 +244,8 @@ type BrainProjectActionsSyncHandlerArgs = {
   subscribeDroppedDevices?: (listener: (deviceId: string) => void) => () => void;
   /** A phone typed into a terminal here: use that keeps an ADE Cloud computer awake. */
   onRemoteUse?: (use: { action: string; args: unknown } | "terminal_input") => void;
+  /** A person saved a file by a command that this ingress ran. */
+  onRemoteFileWrite?: () => void;
   /**
    * Lane sharing: gives a guest's socket to an open project's host (the
    * shared listener's router). Absent: a guest is refused here, as before.
@@ -634,11 +637,10 @@ export function createBrainProjectActionsSyncHandler(
   const accountSecretsDir = args.secretsDir;
   const accountAuthService = args.accountAuthService ?? getSharedAccountAuthService({
     secretsDir: accountSecretsDir,
-    projectRoots: () => [],
     logger: args.logger,
   });
   const getAccountAttestationConfig = args.getAccountAttestationConfig ?? (() =>
-    getSharedAccountAttestationConfig({ secretsDir: accountSecretsDir }));
+    getSharedAccountAttestationConfig());
   const verifyAccountAttestation = args.verifyAccountAttestation
     ?? verifyClerkAccountAttestation;
   let accountAuthorizationUserId: string | null = null;
@@ -1115,6 +1117,7 @@ export function createBrainProjectActionsSyncHandler(
     router: args.projectCommandRouter,
     send,
     onRosterDirty: () => rosterFanout.markDirty(),
+    onRemoteFileWrite: args.onRemoteFileWrite,
     // Beside the brain's other sync stores (pairings, pin).
     ledgerPath: path.join(args.secretsDir, "sync-brain-command-ledger.json"),
     logger: args.logger,
@@ -1867,7 +1870,9 @@ export function createBrainProjectActionsSyncHandler(
           // all earlier work. One serial chain made a client's chat history
           // wait behind every startup read before it: one slow read (a Cursor
           // repository list) held a browser's chat link for 14 s.
-          if (isConcurrentReadEnvelope(envelope)) {
+          if (isLiveVoiceCallEnvelope(envelope)) {
+            void runRouted().catch(logRoutedFailure);
+          } else if (isConcurrentReadEnvelope(envelope)) {
             const read = peer.commandWriteBarrier
               .catch(() => {})
               .then(async () => {
@@ -2971,6 +2976,15 @@ export function createBrainProjectActionsSyncHandler(
       // pacer would read a fast link as a slow one and drop frames.
       if (peer.authenticated && envelope.type === "macDesktop.streamAck") {
         acknowledgeMachineDesktopFrame(peer, envelope.payload);
+        return;
+      }
+      if (peer.authenticated && isLiveVoiceCallEnvelope(envelope)) {
+        void handleAuthenticatedEnvelope(peer, envelope, () => isPeerCurrent(lifecycleGeneration)).catch((error) => {
+          args.logger.warn("sync_brain.envelope_failed", {
+            error: error instanceof Error ? error.message : String(error),
+            peerDeviceId: peer.metadata?.deviceId ?? null,
+          });
+        });
         return;
       }
       enqueueEnvelope(envelope, lifecycleGeneration);

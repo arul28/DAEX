@@ -4,7 +4,7 @@ import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
 import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
-import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
+import { handleCloudWakeRequest, isCloudWakeRequest, type LinuxTimedWakeCheck, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
 import { captureCloudAction, captureCloudSafety, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
@@ -31,19 +31,21 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
+import { computersInJobs } from "./jobs";
+import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
-import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
 import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
-import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
+import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
-import { routeCloudLimits } from "./limits";
+import { routeCloudAlwaysAllow } from "./alwaysAllow";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
 import { routeSessionEdits } from "./sessionEdits";
 import { routeSessionCopies } from "./sessionCopies";
@@ -73,6 +75,7 @@ import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, rea
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
 import {
+  CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_BLOCKED_READ_ROUTES,
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_COMMANDS,
@@ -85,11 +88,13 @@ import {
   CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
+  CLOUD_COMPUTER_SIGNED_OUT_REFUSAL,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
   CLOUD_COMPUTER_UNAVAILABLE_SENTENCE,
   CLOUD_MAC_START_FAILED_SENTENCES,
   CLOUD_MAC_UNSUPPORTED_SENTENCES,
   type CloudComputerAction,
+  type CloudComputerSignInAnswer,
   cloudAutoSizeRefusalSentence,
   computerLimitSentence,
   overPlanLimitsMoveSentence,
@@ -132,6 +137,7 @@ import {
   cloudSizeFor,
   isMeteredStatus,
   isPaidPlanId,
+  isRestingStatus,
   nextPlanOffer,
   setupStartDiskGb,
   snapshotStartDiskGb,
@@ -188,6 +194,7 @@ import {
   SAVED_DELETE_CLAIM_STALE_MS,
   takeFromDeletes,
   takeRequest,
+  isSignedOut,
   withBotLinks,
   type AccountRow,
   type CloudEnv,
@@ -214,6 +221,7 @@ import {
   recordBootReport,
   rollbackFailedRestingUpdate,
   startCloudUpdate,
+  triesNewerImage,
   updateCheckOf,
   withUpdateFacts,
 } from "./updates";
@@ -623,18 +631,31 @@ function macOutOfHours(account: AccountRow, smallFree: boolean, freeGithub: Clou
   return fail("out_of_hours", macOutOfHoursSentence(way), 402);
 }
 
+/** Whether `requestId` or `laneId` belongs to a DAEX Upstream task for `userId`. */
+async function isUpstreamTaskRef(env: Pick<CloudEnv, "DB">, userId: string, requestId: string | null | undefined, laneId: string | null | undefined): Promise<boolean> {
+  const ids = [requestId, laneId].filter((value): value is string => typeof value === "string" && value.length > 0);
+  if (ids.length === 0) return false;
+  const row = await env.DB.prepare(
+    ids.length === 1
+      ? "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id = ? limit 1"
+      : "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id in (?, ?) limit 1",
+  ).bind(userId, ...ids).first<{ found: number }>();
+  return Boolean(row);
+}
+
 /**
  * The account, its computers, and whether a computer at a rate may not run
  * for lack of hours (`isOutOfHoursFor`: Small never uses hours, except on an
- * account with no free plan).
+ * account with no free plan). Upstream computers draw from the account's
+ * separate monthly Upstream credits first.
  */
 async function getAccountContext(env: CloudEnv, userId: string, now: number): Promise<{
   account: AccountRow;
   computers: ComputerRow[];
-  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). */
-  outOfHoursFor: (multiplierMilli: number, mac?: boolean) => Refused | null;
+  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). `upstream`: an Upstream computer draws from monthly Upstream credits first. */
+  outOfHoursFor: (multiplierMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** The same check at the rate the computer runs at, as it is (Pricing v3's price now). */
-  outOfHoursAt: (rateMilli: number, mac?: boolean) => Refused | null;
+  outOfHoursAt: (rateMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** Small runs without hours for this account now (`smallUsesNoHours`). */
   smallFree: boolean;
   /**
@@ -657,6 +678,7 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
   ]);
   const computers = snapshot.computers;
   const liveUsed = snapshot.liveUsedMilli ?? liveUsedMilli(account, computers, now);
+  const upstreamLeftMilli = snapshot.upstreamCredits?.leftMilli ?? 0;
   const held = freeGithub && freeGithub.state !== "ok" ? freeGithub : null;
   // Free under Pricing v3 with no credits left: the refusal says how its Small keeps working. Read only then.
   const wayOut = !smallFree && !hasNoFreePlan(account) && isOutOfHours(account, liveUsed) ? await freeSmallWayOut(env as GravityEnv, account) : null;
@@ -665,11 +687,15 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
     account,
     computers,
     smallFree,
-    outOfHoursFor: (multiplierMilli, mac = false) => {
+    outOfHoursFor: (multiplierMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
       const rate = multiplierMilli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : multiplierMilli;
       return isOutOfHoursFor(account, liveUsed, rate) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
     },
-    outOfHoursAt: (rateMilli, mac = false) => (isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null),
+    outOfHoursAt: (rateMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
+      return isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
+    },
     noAdRoom: async (which, instanceId) => {
       if (held || hasNoFreePlan(account)) return { response: refusal(false), refusal: "out_of_hours" };
       const room = await noRoomOf(env as GravityEnv, account.user_id, instanceId, now);
@@ -692,12 +718,13 @@ async function wakeBlocker(
   now: number,
   multiplierMilli = computer.multiplier_milli,
 ): Promise<{ blocked: Refused | null; account: AccountRow; noAdRoom: (which: NoAdRoomKind, instanceId: string | null) => Promise<Refused>; adDayFull: (which: NoAdRoomKind) => Refused }> {
-  const { account, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
+  const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
   // Pricing v3: the computer wakes at the price it has now (a Small on Free with a live proof at the
   // price with ads, 0; a paid plan's Small, 0), not its size's rule. A resize keeps the size's rule.
   const v3Rate = multiplierMilli === computer.multiplier_milli ? await wakeRateMilli(env as GravityEnv, account, computer, now) : null;
   const mac = isMacRow(computer);
-  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac) : outOfHoursFor(multiplierMilli, mac) };
+  const upstream = computer.upstream ?? Boolean(computers.find((entry) => entry.instance_id === computer.instance_id)?.upstream);
+  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac, upstream) : outOfHoursFor(multiplierMilli, mac, upstream) };
 }
 
 /**
@@ -737,7 +764,7 @@ const MAC_REFUSED_ROUTES: Readonly<Record<string, CloudComputerAction>> = {
 };
 
 /** The instance actions that start, restart or wake the computer. */
-const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST update", "POST resize", "POST move", "POST free"]);
+const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST sign-in", "POST update", "POST resize", "POST move", "POST free"]);
 
 /**
  * Writes the status from a provider answer, on change only. A wake (a person's
@@ -764,6 +791,7 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
 async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
   if (!provider) return "failed";
+  if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
   if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return `refused:${blocked.refusal}`;
@@ -788,7 +816,7 @@ async function wakeRestingComputer(
   userId: string,
   instanceId: string,
   now: number,
-  reason: "pr_wake" | "timed_wake" | "lane_share_wake",
+  reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake",
   options: { requireMac?: boolean } = {},
 ): Promise<EventWakeOutcome | "gone"> {
   const computer = await ownedComputer(env, userId, instanceId);
@@ -804,9 +832,43 @@ async function wakeRestingComputer(
   }
 }
 
-/** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
+/**
+ * Fallback wake for a text to a scout whose cloud computer rests without an
+ * event-wake listener for this hook (e.g. texting turned on while asleep, or
+ * only other webhook rules registered). Uses the same wake slot, cooldown,
+ * and normal event-wake checks as the relay path.
+ */
+async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, hookId: string, now: number): Promise<void> {
+  const computer = await liveBotComputer(env, userId, botId);
+  if (!computer || !isRestingStatus(computer.status)) return;
+  const listener = await env.DB.prepare("select filter_json from cloud_event_wakes where instance_id = ? and user_id = ? and topic = ? limit 1")
+    .bind(computer.instance_id, userId, `hooks-account:${userId}`).first<{ filter_json: string | null }>();
+  if (listener && webhookListenerWantsHook(listener.filter_json, hookId)) return;
+  const claimed = await claimEventWakeSlot(env, computer, now, { newSleep: true });
+  if (!claimed) return;
+  let outcome: EventWakeOutcome = "failed";
+  try {
+    const raw = await wakeRestingComputer(env, userId, computer.instance_id, claimed.claimAt, "event_wake");
+    outcome = raw === "gone" ? "awake" : raw;
+  } catch (error) {
+    reportCloudFailure("cloud.event_wake_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.name : "unknown" });
+  }
+  await settleWake(env, claimed, "hooks-account", outcome);
+}
+
+/**
+ * The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under
+ * `pr_wake`. A computer another wake or an update holds is not awake yet, and
+ * that wake can fail: `refused:computer_updating` keeps the change for later.
+ */
 export function prWakeComputer(env: CloudEnv): RestingComputerWake {
-  return (row, now) => wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+  return async (row, now) => {
+    const outcome = await wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+    // `woken` too: a wake that lost the update to another one only knows that the other still runs.
+    if (outcome !== "awake" && outcome !== "woken") return outcome;
+    const status = (await ownedComputer(env, row.user_id, row.instance_id))?.status ?? "";
+    return status === "updating" || isRestingStatus(status) ? "refused:computer_updating" : outcome;
+  };
 }
 
 /**
@@ -827,9 +889,11 @@ export function macTimedWake(env: CloudEnv): MacTimedWake {
 /**
  * Gate for a Linux computer's timed wake (`runCloudWakes`) before pinging its
  * wake URL: enforces the same block, credits, awake-cap, and delete-claim
- * checks as Mac/event wakes, and skips computers that are already awake.
+ * checks as Mac/event wakes, and skips computers that are already awake. One
+ * whose last update failed is woken here (`woken`), as every other wake does it:
+ * the ping would start the image that failed again.
  */
-export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; instance_id: string }, now: number) => Promise<"ok" | "awake" | "gone" | `refused:${string}`> {
+export function linuxTimedWakeCheck(env: CloudEnv): LinuxTimedWakeCheck {
   return async (row, now) => {
     const computer = await ownedComputer(env, row.user_id, row.instance_id);
     if (!computer) return "gone";
@@ -851,6 +915,8 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
     }
+    if (computer.update_state === "failed") return wakeRestingComputer(env, row.user_id, row.instance_id, now, "timed_wake");
+    if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
     if (blocked) return `refused:${blocked.refusal}`;
@@ -863,6 +929,9 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
 async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
   await env.DB.batch(goneFromProviderStatements(env, computer, now));
 }
+
+/** The create's launch, when it ended with no computer (a second Retry was refused meanwhile, `endRefusedRetry`), or a later Retry has just taken it: it gets none from here. */
+const ENDED_LAUNCH_SQL = "select error from cloud_launches where launch_id = ? and user_id = ? and (state = 'retrying' or (state = 'failed' and instance_id is null))";
 
 /**
  * A reservation that makes the awake cap and the computer limit hold under
@@ -938,6 +1007,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id <> ?)
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
+      and not exists (${ENDED_LAUNCH_SQL})
       ${botGuard.sql}
       ${runnerGuard.sql}
       ${proofGuard.sql}
@@ -951,6 +1021,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
+    args.requestId, account.user_id,
     ...botGuard.binds,
     ...runnerGuard.binds,
     ...proofGuard.binds,
@@ -982,6 +1053,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const tagTaken = await env.DB.prepare("select 1 as taken from cloud_computers where request_id = ? and user_id <> ? limit 1")
     .bind(args.requestId, account.user_id).first<{ taken: number }>();
   if (tagTaken) return { ok: false, response: badRequest("That request can't be used."), refusal: null };
+  const ended = await env.DB.prepare(ENDED_LAUNCH_SQL).bind(args.requestId, account.user_id).first<{ error: string | null }>();
+  if (ended) return { ok: false, response: fail("launch_closed", ended.error ?? "This launch isn't running.", 409), refusal: null };
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
@@ -1174,6 +1247,62 @@ async function finishRestingUpdateWake(
 }
 
 /**
+ * The answer of a wake whose computer another request changed first: its state
+ * when it is awake or that update still runs. Null when the other request
+ * ended and left it asleep, so this wake goes on, from the row as it is now.
+ */
+async function wokenByAnother(env: CloudEnv, provider: CloudProvider, computer: ComputerRow): Promise<{ status: string; updated: boolean } | null> {
+  const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+  if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) return { status: seen.status, updated: true };
+  const row = await ownedComputer(env, computer.user_id, computer.instance_id);
+  if (!row || isUpdateOrRollbackInFlight(row)) return { status: "updating", updated: true };
+  // The provider gave no answer, and the row says it runs: a start or an update now would interrupt it.
+  if (!seen && AWAKE_OR_WAKING_STATUSES.has(row.status)) return { status: row.status, updated: true };
+  Object.assign(computer, row);
+  return null;
+}
+
+/**
+ * Puts a computer stranded on a failed update image back on the version before
+ * (`rollbackFailedRestingUpdate`), as its wake. Null when it could not: the
+ * wake goes on without it. A refusal that a later try can't change throws.
+ */
+async function goBackOnWake(
+  env: CloudEnv,
+  provider: CloudProvider,
+  computer: ComputerRow,
+  now: number,
+  wakeReason: string,
+  waitUntil?: CloudWaitUntil,
+): Promise<{ status: string; updated: boolean } | null> {
+  const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
+  if (rolled.outcome === "already_in_flight") return await wokenByAnother(env, provider, computer);
+  if (rolled.outcome === "rolled_back") {
+    let status = rolled.status;
+    if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+      status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+    }
+    return { status, updated: true };
+  }
+  if (rolled.outcome === "rollback_failed") {
+    const providerError = rolled.providerError;
+    if (
+      providerError
+      && (providerError.code === "instance_suspended"
+        || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
+    ) {
+      throw providerError;
+    }
+    logCloud("cloud.wake_rollback_fallback", {
+      instanceId: computer.instance_id,
+      wakeReason,
+      code: providerError?.code ?? "unknown",
+    });
+  }
+  return null;
+}
+
+/**
  * Wakes a computer, updating a resting Linux computer to its channel's checked
  * automatic image (`auto_update_<channel>`) first when behind. Updating on
  * wake keeps computers current even if an older brain's idle updater could not
@@ -1202,41 +1331,21 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
+    let targets = await readUpdateTargets(env);
+    await followAccountTrack(env, computer, now, { targets });
     // Stranded on a failed update image whose computer went to rest before rolling back:
     // roll it back to its compatible `previous_template` instead of booting the dead image again.
-    if (needsFailedUpdateRollbackOnWake(computer)) {
-      const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
-      if (rolled.outcome === "already_in_flight") {
-        const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-        return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
-      }
-      if (rolled.outcome === "rolled_back") {
-        let status = rolled.status;
-        if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
-          status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
-        }
-        return { status, updated: true };
-      }
-      if (rolled.outcome === "rollback_failed") {
-        const providerError = rolled.providerError;
-        if (
-          providerError
-          && (providerError.code === "instance_suspended"
-            || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
-        ) {
-          throw providerError;
-        }
-        logCloud("cloud.wake_rollback_fallback", {
-          instanceId: computer.instance_id,
-          wakeReason,
-          code: providerError?.code ?? "unknown",
-        });
-      }
-      // `blocked_db_compat`, `cooldown`, or transient `rollback_failed`: fall through to check
-      // whether a newer channel image can rescue it, or fall back to a normal wake.
+    // When that didn't work before, a newer channel image goes first, and going back is what a refusal of it leaves.
+    const stranded = needsFailedUpdateRollbackOnWake(computer);
+    const newerFirst = stranded && triesNewerImage(computer, targets, now);
+    if (stranded && !newerFirst) {
+      const back = await goBackOnWake(env, provider, computer, now, wakeReason, waitUntil);
+      if (back) return back;
+      // Not possible now (the disk, the cooldown, a passing refusal): a newer channel image can
+      // still rescue it, else it wakes as it is. The settings can have changed while the provider answered.
+      targets = await readUpdateTargets(env);
+      await followAccountTrack(env, computer, now, { targets });
     }
-    const targets = await readUpdateTargets(env);
-    await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) {
       let started: { status: string; templateVersion: string } | null = null;
@@ -1252,14 +1361,14 @@ async function wakeOrUpdateComputer(
       } catch (error) {
         if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
         if (error instanceof CloudUpdateInProgressError) {
-          // Another concurrent wake already claimed the update: never issue a competing start.
-          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-          return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+          // Another concurrent wake already claimed the update: never issue a competing start while it runs.
+          const other = await wokenByAnother(env, provider, computer);
+          if (other) return other;
         }
         logCloud("cloud.wake_update_fallback", {
           instanceId: computer.instance_id,
           wakeReason,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
+          code: error instanceof CloudProviderError ? error.code : error instanceof CloudUpdateInProgressError ? "claimed_by_another" : "unknown",
         });
       }
       if (started) {
@@ -1271,6 +1380,10 @@ async function wakeOrUpdateComputer(
           status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
         }
         return { status, updated: true };
+      }
+      if (newerFirst) {
+        const back = await goBackOnWake(env, provider, computer, now, wakeReason, waitUntil);
+        if (back) return back;
       }
     }
   }
@@ -1407,7 +1520,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const first = firstProof ? await firstMessageRate(env as GravityEnv, account, size, firstProof, now, waitUntil) : null;
   const adRates = first?.rates ?? null;
   // Only the size being made: a Small computer never uses hours.
-  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac") : outOfHoursFor(size.multiplierMilli, size.type === "mac");
+  const moveSource = isMove && typeof body.moveFromInstanceId === "string"
+    ? computers.find((computer) => computer.instance_id === body.moveFromInstanceId) ?? null
+    : null;
+  const isUpstream = Boolean(moveSource?.upstream) || await isUpstreamTaskRef(env, userId, requestId, laneFactsOf(metadata).laneId);
+  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac", isUpstream) : outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
   // A Small at 0 credits whose first message lost the price with ads for want of room (`noAdRoom`) or to the
   // day's proofs (`adDayFull`) says which; any other refusal keeps its own words.
   const adPriceRefusal = async (refusal: Refused, why: "room" | "day" | null | undefined): Promise<Refused> => {
@@ -1466,6 +1583,12 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
+  // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
+  // Read before the reservation: a read that fails leaves nothing behind.
+  const kept = lane.laneId && !isMove
+    ? await env.DB.prepare("select former_machine_key as machine_key from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, lane.laneId).first<{ machine_key: string | null }>()
+    : null;
+  if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
   const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
@@ -1476,7 +1599,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (reservation.adPriceTaken) {
     // Another create took the message, or the last room for a window-opening message, first: this one is at the
     // full price, and its hours are checked at it. A Small that lost the last room (or met the day's proofs) says so, as above.
-    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac");
+    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
     if (fullEmpty) {
       await releasePending(env, reservation.pendingId);
       return refused(refuse(await adPriceRefusal(fullEmpty, reservation.adPriceTaken === true ? null : reservation.adPriceTaken)));
@@ -1557,7 +1680,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
           ? "cold"
           : "none";
     track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
-    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
+    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, update_reason: null, update_started_at: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (isOriginTimeoutError(error)) {
       // Cloudflare in front of Agent 37 cuts synchronous creates at ~120 s with
@@ -1631,7 +1754,8 @@ async function planFork(
     }
   }
   // Only the copy's own size: a Small copy never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  // A copy receives a fresh identity outside `cloud_upstream_tasks`, so it meters against regular credits.
+  const empty = outOfHoursFor(size.multiplierMilli, false, false);
   if (empty) return no(refuse(empty));
   if (await freeCapRefuses(env, account, now, waitUntil)) return no(refuse({ response: cantMakeComputer(), refusal: "owner_limit" }));
   const over = overPlanLimits(env, account, computers);
@@ -1801,7 +1925,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(computer.upstream));
   if (empty) return refuse(empty);
 
   if (body.disk !== undefined && (typeof body.disk !== "number" || !Number.isInteger(body.disk))) return badRequest("That disk size isn't valid.");
@@ -2037,45 +2161,123 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   if (!mac && !woken.updated) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
 }
 
-async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now, waitUntil }: CloudRequestContext): Promise<Response> {
-  const body = await readJson(request);
-  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+/**
+ * Wakes one owned computer under the standard wake policy: optional account
+ * block and signed-out checks, `wakeBlocker` (+ Pricing v3 `proveWakeMessage`
+ * when a person provides `adProof`), `awakeRoom` (with wait), `idleUseRefusal`,
+ * and `wakeOrUpdateComputer`. Returns `{ status }` on success or a refusal `Response`.
+ */
+async function wakeOwnedComputer(
+  request: Request,
+  env: CloudEnv,
+  computer: ComputerRow,
+  provider: CloudProvider,
+  { now, waitUntil }: CloudRequestContext,
+  options: {
+    reason: string;
+    adProof?: { chatId?: unknown; messageId?: unknown } | null;
+    /** Who is waking it: `"mcp"` refuses on free plans; `"bot"` skips person ad-proof and tracks refusals as `"agent"`. */
+    caller?: "person" | "mcp" | "bot";
+    /** Check account block and signed-out status here (used when the route has not checked them already). */
+    checkAccountAndSignIn?: boolean;
+  },
+): Promise<{ status: string } | Response> {
+  if (options.checkAccountAndSignIn) {
+    const accountBlock = await blockedNow(env, computer.user_id);
+    if (accountBlock) return accountBlock;
+    if (await wakesForNothing(env, computer)) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
+  }
+  const caller = options.caller ?? "person";
   let { account, blocked } = await wakeBlocker(env, computer, now);
-  // `origin: "mcp"`: an outside agent waking the computer for work, refused on the free plan.
-  const outside = outsideAgentRefusal(account, body.origin === "mcp");
+  // `caller: "mcp"`: an outside agent waking the computer for work, refused on the free plan.
+  const outside = outsideAgentRefusal(account, caller === "mcp");
   // Pricing v3: a person's message wakes it (`adProof`): at 0 credits that message is its proof first,
   // so a Small on Free with ads on wakes at the price with ads (`adProof.ts`).
-  const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
-  if (blocked && !outside && body.origin !== "mcp" && adProof) {
-    const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, adProof.chatId, adProof.messageId, now, waitUntil);
+  if (blocked && !outside && caller === "person" && options.adProof) {
+    const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, options.adProof.chatId, options.adProof.messageId, now, waitUntil);
     ({ account, blocked } = await wakeAfterProof(env, computer, now, proof));
   }
-  if (outside || blocked) {
-    // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: outside ? "agent" : "person", key: computer.instance_id, refusedAction: "wake", now });
-    return refuse((outside ?? blocked)!);
-  }
+  const { refuse } = cloudActionTracker({
+    env,
+    waitUntil,
+    userId: computer.user_id,
+    plan: planIdOf(account),
+    comp: isCompAccount(account),
+    origin: outside || caller === "bot" ? "agent" : "person",
+    key: computer.instance_id,
+    refusedAction: "wake",
+    now,
+  });
+  // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
+  if (outside || blocked) return refuse((outside ?? blocked)!);
   // At the awake cap, a wake waits a few seconds for another computer to sleep before it says so.
   const capped = await awakeRoom(env, computer, now, AWAKE_CAP_WAIT_MS);
-  if (capped) {
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: computer.instance_id, refusedAction: "wake", now });
-    return refuse(capped);
-  }
+  if (capped) return refuse(capped);
   // Before the provider is asked: an idle cleanup in flight sees this start before its delete.
   const refused = await idleUseRefusal(env, computer, now);
   if (refused) return refused;
-  // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
-  // the power log says so. It changes nothing else about the start.
-  const reason = body.cause === "machine_call" ? "machine_call" : "user";
-  let status: string;
   try {
-    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason, waitUntil));
+    const { status } = await wakeOrUpdateComputer(env, provider, computer, now, options.reason, waitUntil);
+    return { status };
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
     throw error;
   }
-  return json({ status });
+}
+
+async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
+  // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
+  // the power log says so. It changes nothing else about the start.
+  const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
+    reason: body.cause === "machine_call" ? "machine_call" : "user",
+    adProof,
+    caller: body.origin === "mcp" ? "mcp" : "person",
+  });
+  return result instanceof Response ? result : json(result);
+}
+
+/**
+ * A wake never brings a lost sign-in back, so it would only use credits:
+ * refused for a resting computer that lost it (`computerSignIn.ts`). "Sign in
+ * again" is what wakes one.
+ */
+async function wakesForNothing(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
+  return isRestingStatus(computer.status) && await isSignedOut(env, computer.instance_id);
+}
+
+/**
+ * "Sign in again" on a computer that lost its DAEX sign-in (`computerSignIn.ts`),
+ * one step for each request: the client asks again until `done`. A resting
+ * computer wakes first, by the rules of a person's start. Only the first
+ * request wakes it: `started` marks the ones after it, so a computer that
+ * went back to rest meanwhile (the person's own Sleep) stays there.
+ */
+async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  // Its launch, move or copy signs it in: a second code would end the first. Before a wake, which uses credits.
+  const settingUp = await env.DB.prepare("select 1 as busy from cloud_launches where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'retrying') limit 1")
+    .bind(computer.instance_id).first();
+  if (settingUp || (await computersInJobs(env)).has(computer.instance_id)) {
+    return fail("computer_busy", "This computer is still being set up, moved or copied. Try again when that is done.", 409);
+  }
+  if (computer.status === "running") {
+    // The row can still say `running` after the provider put it to sleep, and a command would wake it past the checks of a start.
+    const live = await provider.getInstance(computer.instance_id).catch(() => null);
+    if (live && isRestingStatus(live.status)) await recordStatus(env, computer, live.status, ctx.now, "seen_by_tick");
+  }
+  if (isRestingStatus(computer.status)) {
+    if ((await readJson(request.clone() as Request))?.started === true) return fail("computer_asleep", "It stopped before it signed in. Try again.", 409);
+    const started = await handleStart(request, env, computer, provider, ctx);
+    return started.ok ? json({ state: "waking" } satisfies CloudComputerSignInAnswer) : started;
+  }
+  const refused = await idleUseRefusal(env, computer, ctx.now);
+  if (refused) return refused;
+  if (computer.status !== "running") return json({ state: "waking" } satisfies CloudComputerSignInAnswer);
+  const answer = await signInComputer(env, provider, computer, ctx.now);
+  return answer ? json(answer) : fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503);
 }
 
 async function handleStop(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<Response> {
@@ -2260,7 +2462,7 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
 const WORK_CHANGED_MESSAGE = "This computer was used after DAEX checked its work, so it wasn't deleted. Check again, then delete.";
 
 /** A delete that didn't happen gives its claim back, so the computer takes work again. */
-const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
+export const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
   env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
     .catch((error: unknown) => reportCloudFailure("cloud.saved_delete_unclaim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
@@ -2597,7 +2799,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it moves to: a move to a Small never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(source.upstream));
   if (empty) return refuse(empty);
   if (await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantMakeComputer(), refusal: "owner_limit" });
   if (source.moving_from != null || await env.DB.prepare("select 1 as busy from cloud_computers where moving_from = ? and deleted_at is null limit 1").bind(source.instance_id).first()) {
@@ -2652,7 +2854,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     else await rewake;
     return slept;
   },
-  "POST start": handleStart,
+  "POST start": async (request, env, computer, provider, ctx) =>
+    await wakesForNothing(env, computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),
+  "POST sign-in": handleSignIn,
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
   // The computer asks whether it should update itself (its idle step), and reports in after each brain start.
@@ -3138,6 +3342,17 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
+    wakeComputer: provider
+      ? async (computer, options) => {
+        const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
+          reason: "bot_launch",
+          adProof: options?.adProof,
+          caller: options?.origin === "bot" ? "bot" : "person",
+          checkAccountAndSignIn: true,
+        });
+        return result instanceof Response ? result : null;
+      }
+      : undefined,
   };
 }
 
@@ -3146,8 +3361,13 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
  * message drained, a person at its terminal). Moves `last_active_at`, which
  * calls an idle cleanup's delete off (`cameBack`, `claimDelete`), and marks
  * the use during a save like a person's start (`recordIdleUse`).
+ *
+ * `busy`: a Mac's brain keeps it awake, also for the launch's own clone and
+ * sign-in wait. That is no person's use: their first work during the wait is
+ * its own report (`noteRemoteWork` in cloudComputerRest.ts).
  */
-async function handleComputerUse(env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+async function handleComputerUse(request: Request, env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+  const busy = (await readJson(request))?.busy === true;
   await env.DB.prepare("update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?) where instance_id = ? and deleted_at is null")
     .bind(now, computer.instance_id).run();
   // A Mac's busy brain: a command keeps NoMac's idle clock from stopping it (`touchMac`). Never holds the answer.
@@ -3158,10 +3378,12 @@ async function handleComputerUse(env: CloudEnv, computer: ComputerRow, now: numb
     if (waitUntil) waitUntil(touch);
     else await touch;
   }
-  // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
-  if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
-  // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
-  await noteLaunchComputerUse(env, computer.instance_id, now);
+  if (!busy) {
+    // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
+    if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
+    // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
+    await noteLaunchComputerUse(env, computer.instance_id, now);
+  }
   const refused = await idleUseRefusal(env, computer, now);
   return refused ?? json({ ok: true });
 }
@@ -3235,6 +3457,15 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     wakeAndDrain: async (computer) => {
       if (!provider) {
         reportCloudFailure("cloud.no_provider_key");
+        return;
+      }
+      // Signed out, it is never woken or updated: the message is kept, and read when its brain starts after "Sign in
+      // again". One that runs is still told: it can have signed in just now, and it reads its messages at its start
+      // only. A failed read stops no message: nothing asks for this wake again.
+      if (await isSignedOut(env, computer.instance_id).catch(() => false)) {
+        if (!isRestingStatus(computer.status) && (await provider.getInstance(computer.instance_id).catch(() => null))?.status === "running") {
+          await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+        }
         return;
       }
       if (isWakeBootUpdateInFlight(computer)) {
@@ -3318,7 +3549,11 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
   // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
-  if (isScoutTextsWebhookRequest(path, request.method)) return handleScoutTextsWebhook(request, env, Date.now(), waitUntil);
+  if (isScoutTextsWebhookRequest(path, request.method)) {
+    return handleScoutTextsWebhook(request, env, Date.now(), waitUntil, {
+      wakeBotComputer: (userId, botId, hookId, at) => wakeScoutForText(env, userId, botId, hookId, at),
+    });
+  }
   // The new computer's join has no account token yet: its one-time code is the proof.
   if (isLaunchJoinRequest(path, request.method)) {
     return providerCall(() => handleLaunchJoin(request, env, path, { provider: providerFor(env), now: Date.now() }));
@@ -3436,6 +3671,7 @@ async function todaysOutOfHours(env: CloudEnv, userId: string, response: Respons
 function holdsAccountSecrets(path: string): boolean {
   return path === CLOUD_PATHS.signIns
     || path.startsWith(`${CLOUD_PATHS.signIns}/`)
+    || path === CLOUD_PATHS.upstreamGithubToken
     || path === CLOUD_EDGE_PATHS.limits
     || path === CLOUD_EDGE_PATHS.accountSecrets
     || path === CLOUD_EDGE_PATHS.cto
@@ -3600,7 +3836,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (!computer) return notFound();
     if (computerRoute.action === "messages") return routeComputerMessages(request, env, computer, computerRoute.rest, now);
     if (computerRoute.rest.length || request.method !== "POST") return notFound();
-    return handleComputerUse(env, computer, now, waitUntil);
+    return handleComputerUse(request, env, computer, now, waitUntil);
   }
   // Hosted PR proof upload fallback (ADE-343): R2 + D1 daily cap, no provider.
   if (path === CLOUD_PATHS.prProof) {
@@ -3623,14 +3859,15 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // A forgotten lane's saved work and its chats under every computer go with it.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
-      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId);
+      // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
+      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
     }, () => macReaches(env, caller.userId));
   }
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
   // Account data and integrations with no computer; no provider needed.
-  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudLimits(request, env);
+  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);
   if (path === CLOUD_EDGE_PATHS.accountSecrets) return routeAccountSecrets(request, url, env, caller.userId);
   if (path === CLOUD_EDGE_PATHS.cto) return routeCtoCopy(request, url, env, caller.userId);
   // DAEX Scouts: a bot's memory copy and the shared shelf, from the account vault with the caller's bearer; nothing wakes.

@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "../../shared/cloudComputerChange";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
 import { accountScopedCopy } from "./accountScopedStorage";
 import { CLOUD_MAC_NAME, cloudMacPhaseOf, type CloudMacPhase } from "../../shared/cloudMac";
@@ -37,27 +38,37 @@ const STORAGE_KEY = "ade.cloudLaneComputers.v1";
 /** Where older builds kept every ADE Cloud computer's ids (now in the copy above). */
 const LEGACY_CLOUD_COMPUTERS_STORAGE_KEY = "ade.cloudComputerIds.v1";
 
-/**
- * An ADE Cloud computer as the account names it: its id on the provider and
- * its account key. `hasLane`: its metadata names a lane, also while the lane
- * index puts that lane on another computer (a move's new computer, the
- * computer of an older launch).
- */
-export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true };
-
-/** A borrowed DAEX Cloud runner computer owned by a local chat (`runnerChatId`). */
-export type AdeCloudRunnerComputer = {
-  instanceId: string;
-  chatId: string;
-  name: string;
-  projectOrigin: string | null;
-  machineKey: string | null;
+/** What a header's cloud pill shows of a computer that has no lane, as the account's list last read it. */
+export type AdeCloudComputerFacts = {
   state: CloudMachine["state"];
   os?: "mac";
   macPhase?: CloudMacPhase;
   unsupported?: CloudComputerAction[];
   unavailable?: true;
-  updating?: true;
+  signedOut?: true;
+  /** As on `LaneComputer`. */
+  restart?: CloudComputerRestart;
+  /** Its last image update failed (`LaneComputer.updateFailed`). */
+  updateFailed?: string;
+};
+
+/**
+ * An ADE Cloud computer as the account names it: its id on the provider and
+ * its account key. `hasLane`: its metadata names a lane, also while the lane
+ * index puts that lane on another computer (a move's new computer, the
+ * computer of an older launch). `signedOut`: it lost its DAEX sign-in.
+ * `facts`: only for a computer with no lane (a scout's), and never from the
+ * saved copy.
+ */
+export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true; facts?: AdeCloudComputerFacts };
+
+/** A borrowed DAEX Cloud runner computer owned by a local chat (`runnerChatId`). */
+export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
+  instanceId: string;
+  chatId: string;
+  name: string;
+  projectOrigin: string | null;
+  machineKey: string | null;
 };
 
 export type AdeCloudIndexState = IndexState;
@@ -168,20 +179,54 @@ try {
   // Storage unavailable: nothing was kept.
 }
 
+function factsSignature(facts: AdeCloudComputerFacts): string {
+  return [facts.state, facts.os ?? "", facts.macPhase ?? "", facts.unsupported?.join(",") ?? "", facts.unavailable ? 1 : 0, facts.signedOut ? 1 : 0, facts.restart ?? "", facts.updateFailed ?? ""].join("\u0001");
+}
+
 function signature(
   computers: readonly AdeCloudLaneComputer[],
   cloudComputers: readonly AdeCloudComputerId[],
   runners: readonly AdeCloudRunnerComputer[],
 ): string {
   return [
-    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.updating ? 1 : 0].join("\u0001")),
-    ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.updating ? 1 : 0}`),
+    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.signedOut ? 1 : 0, computer.restart ?? "", computer.updateFailed ?? ""].join("\u0001")),
+    ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}\u0001${computer.facts ? factsSignature(computer.facts) : ""}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${factsSignature(runner)}`),
   ].join("\u0002");
 }
 
-/** Records the lane and borrowed-runner computers of a good read of the account's computers. */
+function factsOf(machine: CloudMachine): AdeCloudComputerFacts {
+  const macPhase = machine.os === "mac" ? cloudMacPhaseOf(machine.mac, machine.status) : null;
+  const restart = cloudComputerRestartOf(machine);
+  return {
+    state: machine.state,
+    ...(machine.os === "mac" ? { os: "mac" as const } : {}),
+    ...(macPhase ? { macPhase } : {}),
+    ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
+    ...(machine.unavailable ? { unavailable: true as const } : {}),
+    ...(machine.signedOut ? { signedOut: true as const } : {}),
+    ...(restart ? { restart } : {}),
+    ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
+  };
+}
+
+/** When this window first read that a computer restarts, by its id. Gone with the first read that says it doesn't. */
+const restartSeenAtMs = new Map<string, number>();
+
+/** Since when a computer restarts, as this window knows it: every chat on it counts from the same moment. */
+export function cloudComputerRestartSeenAt(instanceId: string): number | null {
+  return restartSeenAtMs.get(instanceId) ?? null;
+}
+
+function noteRestarts(machines: readonly CloudMachine[]): void {
+  const restarting = new Set(machines.filter((machine) => cloudComputerRestartOf(machine)).map((machine) => machine.instanceId));
+  for (const instanceId of restartSeenAtMs.keys()) if (!restarting.has(instanceId)) restartSeenAtMs.delete(instanceId);
+  for (const instanceId of restarting) if (!restartSeenAtMs.has(instanceId)) restartSeenAtMs.set(instanceId, Date.now());
+}
+
+/** Records the account's computers of a good read: the lanes', the borrowed runners' and the ones with neither (a scout's). */
 export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
+  noteRestarts(machines);
   // One computer per lane, the same rule as the main process's follower: while
   // a move runs, the lane stays on the old computer.
   const computers = laneComputersOf(machines as readonly CloudLaneMachine[])
@@ -191,26 +236,20 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       instanceId: machine.instanceId,
       machineKey: machine.machineKey?.trim() || null,
       ...((machine as CloudLaneMachine).lane ? { hasLane: true as const } : {}),
+      ...(machine.signedOut ? { signedOut: true as const } : {}),
+      ...(!(machine as CloudLaneMachine).lane && !machine.runnerChatId ? { facts: factsOf(machine) } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   const runners: AdeCloudRunnerComputer[] = machines
     .filter((machine) => Boolean(machine.runnerChatId))
-    .map((machine): AdeCloudRunnerComputer => {
-      const macPhase = machine.os === "mac" ? cloudMacPhaseOf(machine.mac, machine.status) : null;
-      return {
-        instanceId: machine.instanceId,
-        chatId: machine.runnerChatId!,
-        name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
-        projectOrigin: machine.runnerProjectOrigin ?? null,
-        machineKey: machine.machineKey?.trim() || null,
-        state: machine.state,
-        ...(machine.os === "mac" ? { os: "mac" as const } : {}),
-        ...(macPhase ? { macPhase } : {}),
-        ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
-        ...(machine.unavailable ? { unavailable: true as const } : {}),
-        ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
-      };
-    })
+    .map((machine): AdeCloudRunnerComputer => ({
+      ...factsOf(machine),
+      instanceId: machine.instanceId,
+      chatId: machine.runnerChatId!,
+      name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
+      projectOrigin: machine.runnerProjectOrigin ?? null,
+      machineKey: machine.machineKey?.trim() || null,
+    }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   noteCloudLaneComputers(computers, cloudComputers, runners);
 }
@@ -229,7 +268,7 @@ function noteCloudLaneComputers(
   state = { computers, cloudComputers, runners, known: true, readAtMs };
   saved.save({
     computers: savedLaneComputers(computers),
-    cloudComputers,
+    cloudComputers: cloudComputers.map(({ facts: _facts, ...computer }) => computer),
     runners: runners.map((r) => ({
       instanceId: r.instanceId,
       chatId: r.chatId,
@@ -375,6 +414,8 @@ export type AdeCloudLaneOfBinding = {
   os?: "mac";
   /** What the server refuses on the computer (`LaneComputer.unsupported`). */
   unsupported?: LaneComputer["unsupported"];
+  /** The computer lost its DAEX sign-in (`LaneComputer.signedOut`). */
+  signedOut?: true;
 };
 
 /**
@@ -395,6 +436,7 @@ export function adeCloudLaneForBinding(
       instanceId: computer.instanceId,
       ...(computer.os ? { os: computer.os } : {}),
       ...(computer.unsupported?.length ? { unsupported: computer.unsupported } : {}),
+      ...(computer.signedOut ? { signedOut: true as const } : {}),
     };
   }
   for (const entry of Object.values(chatLaunchStore.getState().entries)) {
@@ -424,6 +466,13 @@ export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | nu
   if (laneInstanceId) return laneInstanceId;
   if (binding.kind !== "remote") return null;
   return adeCloudInstanceIdForMachine({ hostname: binding.hostname, targetId: binding.targetId, machineKey: binding.targetId }, index);
+}
+
+/** What the account's list last read of a computer with no lane (a scout's, `ChatPaneScope.cloudMachine`), or null. */
+export function useAdeCloudFactsForMachine(machine: AdeCloudMachineRef | null | undefined): AdeCloudComputerFacts | null {
+  const index = useAdeCloudLaneComputers();
+  const instanceId = machine ? adeCloudInstanceIdForMachine(machine, index) : null;
+  return (instanceId ? index.cloudComputers.find((computer) => computer.instanceId === instanceId)?.facts : null) ?? null;
 }
 
 /** The DAEX Cloud `instanceId` for a machine reference (`ChatPaneScope.cloudMachine`), or null. */

@@ -13,7 +13,21 @@ struct FilesNoFileOpenView: View {
   let onSearch: () -> Void
   let onOpen: (String) -> Void
 
-  @State private var changes: [FileChange] = []
+  @StateObject private var lane: FilesLaneChanges
+  private var changes: [FileChange] { lane.changes }
+
+  init(
+    workspace: FilesWorkspace?,
+    recentPaths: [String],
+    onSearch: @escaping () -> Void,
+    onOpen: @escaping (String) -> Void
+  ) {
+    self.workspace = workspace
+    self.recentPaths = recentPaths
+    self.onSearch = onSearch
+    self.onOpen = onOpen
+    _lane = StateObject(wrappedValue: FilesLaneChanges(sync: SyncMenuSafePublisher.shared.service, laneId: workspace?.laneId))
+  }
 
   var body: some View {
     GeometryReader { proxy in
@@ -67,9 +81,8 @@ struct FilesNoFileOpenView: View {
     .scrollBounceBehavior(.basedOnSize)
     }
     .background(ADEColor.pageBackground)
-    .task(id: workspace?.laneId) {
-      await loadChanges()
-    }
+    .onChange(of: workspace?.laneId) { _, laneId in lane.open(laneId) }
+    .task(id: workspace?.laneId) { await lane.load() }
   }
 
   private func section<Content: View>(_ title: String, count: Int?, @ViewBuilder content: () -> Content) -> some View {
@@ -129,18 +142,41 @@ struct FilesNoFileOpenView: View {
     .buttonStyle(.plain)
     .accessibilityLabel(badge.map { "\(name), \($0.title), in \(folder.isEmpty ? "root" : folder)" } ?? "\(name), in \(folder.isEmpty ? "root" : folder)")
   }
+}
 
-  @MainActor
-  private func loadChanges() async {
-    guard let laneId = workspace?.laneId,
-          let detail = try? await syncService.fetchLaneDetail(laneId: laneId),
-          let diff = detail.diffChanges
-    else {
-      if !changes.isEmpty { changes = [] }
-      return
+/// What a lane has changed, from its cached detail. The page is centred, so a
+/// list that came a moment later would move all of it: it is read for the
+/// first frame.
+@MainActor
+private final class FilesLaneChanges: ObservableObject {
+  @Published private(set) var changes: [FileChange] = []
+  private let sync: SyncService
+  private var laneId: String?
+
+  init(sync: SyncService, laneId: String?) {
+    self.sync = sync
+    open(laneId)
+  }
+
+  func open(_ laneId: String?) {
+    self.laneId = laneId
+    var saved: LaneDetailPayload?
+    if let laneId, workParseRemoteLaneId(laneId) == nil {
+      saved = sync.firstFrameRead { $0.fetchLaneDetail(laneId: laneId) }?.value
     }
+    show(saved)
+  }
+
+  func load() async {
+    guard let laneId else { return }
+    let detail = try? await sync.fetchLaneDetail(laneId: laneId)
+    guard !Task.isCancelled, laneId == self.laneId else { return }
+    show(detail)
+  }
+
+  private func show(_ detail: LaneDetailPayload?) {
     var seen = Set<String>()
-    let merged = (diff.staged + diff.unstaged).filter { change in
+    let merged = ((detail?.diffChanges?.staged ?? []) + (detail?.diffChanges?.unstaged ?? [])).filter { change in
       // Deleted files have nothing to open.
       guard change.kind.lowercased() != "deleted", change.kind.uppercased() != "D" else { return false }
       return seen.insert(change.path).inserted
@@ -163,6 +199,7 @@ extension FilesRootContent {
   /// tree beside one or two editor groups. See `DuoFilesWindow`.
   var duoFilesWindowBody: some View {
     DuoFilesWindow(
+      place: browser.window,
       primary: duoWindowPrimaryEditor,
       openPrimary: { path, line in
         guard let workspace = selectedWorkspace else { return }
@@ -200,15 +237,19 @@ extension FilesRootContent {
             focusLine: ref.focusLine,
             transitionNamespace: nil,
             navigateToDirectory: { path in openDirectory(path, in: workspace) },
-            duoChrome: chrome
+            duoChrome: chrome,
+            computerIsOff: isOnOfflineMachine(workspace)
           )
           .environmentObject(syncService)
-        } else {
+        } else if let message = missingWorkspaceMessage(ref.workspaceId) {
           ContentUnavailableView(
             "File unavailable",
             systemImage: "doc.badge.questionmark",
-            description: Text("The workspace for this file is no longer available.")
+            description: Text(message)
           )
+        } else {
+          // It lists in a moment.
+          Color.clear
         }
       },
       noFile: AnyView(
@@ -254,23 +295,53 @@ extension FilesRootContent {
 /// the right-most one gets the system edge bar; its bottom is the five app
 /// tabs and its top the viewer's actions.
 struct DuoFilesWindow<Tree: View, Editor: View>: View {
+  @StateObject private var place: DuoFilesWindowPlace
   let primary: DuoFilesEditorRef?
   let openPrimary: (String, Int?) -> Void
   let onFind: () -> Void
   @ViewBuilder var tree: (_ open: @escaping (String, Int?) -> Void, _ carriesAppTabs: Bool) -> Tree
   @ViewBuilder var editor: (DuoFilesEditorRef, FilesDuoEditorChrome) -> Editor
   /// What a group shows with no file open.
-  var noFile: AnyView = AnyView(EmptyView())
+  let noFile: AnyView
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duoLayout
-  /// The second group's file ("Open to the Side"). Nil for one group.
-  @State var side: DuoFilesEditorRef?
-  @State private var sideFocused = false
-  /// The user's tree toggle. Nil follows the layout's default.
-  @State private var treeShownChoice: Bool?
   /// Upright and too narrow for tree and code side by side.
   @State private var narrowUpright = false
+
+  /// `place` belongs to whoever outlives the window; `side` is for a fixture
+  /// that opens with two groups.
+  init(
+    place: DuoFilesWindowPlace? = nil,
+    primary: DuoFilesEditorRef?,
+    openPrimary: @escaping (String, Int?) -> Void,
+    onFind: @escaping () -> Void,
+    @ViewBuilder tree: @escaping (_ open: @escaping (String, Int?) -> Void, _ carriesAppTabs: Bool) -> Tree,
+    @ViewBuilder editor: @escaping (DuoFilesEditorRef, FilesDuoEditorChrome) -> Editor,
+    noFile: AnyView = AnyView(EmptyView()),
+    side: DuoFilesEditorRef? = nil
+  ) {
+    _place = StateObject(wrappedValue: place ?? DuoFilesWindowPlace(side: side))
+    self.primary = primary
+    self.openPrimary = openPrimary
+    self.onFind = onFind
+    self.tree = tree
+    self.editor = editor
+    self.noFile = noFile
+  }
+
+  private var side: DuoFilesEditorRef? {
+    get { place.side }
+    nonmutating set { place.side = newValue }
+  }
+  private var sideFocused: Bool {
+    get { place.sideFocused }
+    nonmutating set { place.sideFocused = newValue }
+  }
+  private var treeShownChoice: Bool? {
+    get { place.treeShownChoice }
+    nonmutating set { place.treeShownChoice = newValue }
+  }
 
   static var treeWidth: CGFloat { 320 }
   private static var minimumEditorWidth: CGFloat { 430 }
@@ -299,10 +370,14 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
       })
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+    .duoReplacesStack([primary, side].map { $0.map { [$0.workspaceId, $0.path] } })
     // Two editor groups want both pages: the app sidebar folds away for them,
     // the same signal Work's tools pane uses (see DuoShell.swift).
     .onChange(of: side != nil) { _, twoGroups in
       DuoShellChrome.shared.setSidebarPreferredHidden(twoGroups)
+    }
+    .onAppear {
+      if side != nil { DuoShellChrome.shared.setSidebarPreferredHidden(true) }
     }
     .onDisappear {
       if side != nil { DuoShellChrome.shared.setSidebarPreferredHidden(false) }
@@ -363,7 +438,8 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
       onCloseGroup: { closeGroup(isSide: true) },
       onFind: onFind,
       treeVisible: false,
-      runsUnderRail: false
+      runsUnderRail: false,
+      isSide: true
     )
     let leftWidth = book.map { max(0, min($0.minX, size.width)) } ?? size.width / 2
     return NavigationStack {
@@ -509,7 +585,8 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
       onFind: onFind,
       onToggleTree: side == nil && !fold.isStacked ? { toggleTree(fold: fold, landscape: landscape) } : nil,
       treeVisible: isTreeShown(fold: fold, landscape: landscape),
-      runsUnderRail: runsUnderRail && duoLayout.hasEdgeBar
+      runsUnderRail: runsUnderRail && duoLayout.hasEdgeBar,
+      isSide: isSide
     )
     return AnyView(
       NavigationStack {
@@ -570,6 +647,7 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
       openPrimary(path, nil)
       return
     }
+    FilesDetailModel.startOver(path, workspaceId: workspaceId, slot: .side, scope: SyncMenuSafePublisher.shared.service.screenScope)
     // No animation: the edge bar does not pick up a stack that arrives
     // mid-transition.
     side = DuoFilesEditorRef(workspaceId: workspaceId, path: path, focusLine: nil)
@@ -580,6 +658,7 @@ struct DuoFilesWindow<Tree: View, Editor: View>: View {
   private func closeGroup(isSide: Bool) {
     if !isSide, let side {
       openPrimary(side.path, side.focusLine)
+      FilesDetailModel.moveSideToMain(side.path, workspaceId: side.workspaceId, scope: SyncMenuSafePublisher.shared.service.screenScope)
     }
     side = nil
     sideFocused = false

@@ -121,8 +121,20 @@ export function isInsideTempFolder(candidate: string, platform: NodeJS.Platform 
  * before the leaf file exists. On Windows, returns `path.resolve`.
  */
 export function canonicalizePosixPath(target: string): string {
+  return process.platform === "win32" ? path.resolve(target) : realLocation(target);
+}
+
+/**
+ * {@link isPathInside} by where both paths really are, on every platform: a
+ * link, a junction and a mapped Windows drive count as the folder they lead to.
+ * The part of a path that is not there yet is taken as it is written.
+ */
+export function isReallyInside(candidate: string, parent: string): boolean {
+  return isPathInside(realLocation(candidate), realLocation(parent));
+}
+
+function realLocation(target: string): string {
   const resolved = path.resolve(target);
-  if (process.platform === "win32") return resolved;
   const realpath = fs.realpathSync.native ?? fs.realpathSync;
   const trailing: string[] = [];
   let current = resolved;

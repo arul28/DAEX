@@ -140,8 +140,9 @@ describe("updateWorkspace multi-window and remote/SSH restart continuity", () =>
     expect(homeWindow.repositoryTabs?.activeId).toBeNull();
   });
 
-  it("drops vanished local checkouts while preserving surviving remote/SSH tabs and adjusting activeTabIndex", () => {
+  it("drops vanished local checkouts except the one in front, which no other project replaces", () => {
     const goneRepo = normalize("/workspace/deleted-repo");
+    const goneFront = normalize("/unplugged/front-repo");
     const remote = makeRemote();
     const onParseWarning = vi.fn();
 
@@ -149,16 +150,17 @@ describe("updateWorkspace multi-window and remote/SSH restart continuity", () =>
       restoreRequested: true,
       explicitLaunch: false,
       saved: {
-        localRoots: [goneRepo],
-        activeLocalRoot: goneRepo,
+        localRoots: [goneRepo, goneFront],
+        activeLocalRoot: goneFront,
         windows: [
           {
             windowState: { bounds: { x: 100, y: 100, width: 1200, height: 800 } },
             tabs: [
               { kind: "local", rootPath: goneRepo },
               { kind: "remote", binding: remote },
+              { kind: "local", rootPath: goneFront },
             ],
-            activeTabIndex: 0,
+            activeTabIndex: 2,
             focused: true,
           },
           // Malformed entry should emit warning and be skipped cleanly.
@@ -172,10 +174,10 @@ describe("updateWorkspace multi-window and remote/SSH restart continuity", () =>
 
     expect(onParseWarning).toHaveBeenCalledWith("malformed_window_entry");
     expect(restored.windows).toHaveLength(1);
-    expect(restored.windows[0]?.tabs).toHaveLength(1);
-    expect(restored.windows[0]?.activeTabIndex).toBe(0);
-    expect(restored.windows[0]?.activeRemoteBinding?.targetId).toBe("ssh-mac-studio");
-    expect(restored.localRoots).toEqual([]);
+    expect(restored.windows[0]?.tabs.map((tab) => tab.kind)).toEqual(["remote", "local"]);
+    expect(restored.windows[0]?.activeTabIndex).toBe(1);
+    expect(restored.windows[0]?.activeLocalRoot).toBe(goneFront);
+    expect(restored.localRoots).toEqual([goneFront]);
   });
 
   it("restores legacy localRoots-only snapshots cleanly for backward compatibility", () => {

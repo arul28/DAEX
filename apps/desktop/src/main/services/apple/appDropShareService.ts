@@ -44,7 +44,9 @@ export type ShareAppArgs = ShareTargetArgs & {
 
 export type AppDropShareServiceDeps = {
   projectRoot: string;
-  logger: Pick<Logger, "warn">;
+  logger: Pick<Logger, "info" | "warn">;
+  /** Ends a local build when the project closes. */
+  signal?: AbortSignal;
   /**
    * The build root: for an agent, its `projectRoot` inside its lane's worktree,
    * or (an agent on this computer) the person's own app folder outside it as
@@ -234,7 +236,11 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
           preferCloud: shareArgs.preferCloud ?? false,
           xcode: shareArgs.xcode ?? null,
         },
-        { cloudBuild },
+        {
+          cloudBuild,
+          signal: deps.signal,
+          onBuildWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "share", laneId: shareArgs.laneId ?? null, behind: active.label }),
+        },
       );
       ipaPath = built.ipaPath;
       builtOn = built.builtOn;

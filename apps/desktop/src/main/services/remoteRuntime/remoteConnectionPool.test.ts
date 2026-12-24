@@ -815,6 +815,35 @@ describe("RemoteConnectionPool", () => {
     expect(bootstrapRemoteRuntimeMock).toHaveBeenCalledTimes(2);
   });
 
+  it("dials once more for a person who joined a background dial that fails, but not after a refused key", async () => {
+    let failDial!: (error: Error) => void;
+    const hangingDial = () => new Promise<never>((_resolve, reject) => { failDial = reject; });
+    const pool = new RemoteConnectionPool({ get: () => target } as unknown as RemoteTargetRegistry, "1.0.0");
+
+    bootstrapRemoteRuntimeMock.mockImplementationOnce(hangingDial);
+    const redial = pool.connect(target, { initiatedBy: "background" });
+    const clicked = pool.connect(target, { bypassFailureBackoff: true, initiatedBy: "user" });
+    bootstrapRemoteRuntimeMock.mockResolvedValueOnce({
+      client: createClient(),
+      ssh: createSsh(),
+      result: connectResult("1.0.1"),
+    });
+    failDial(new Error("Timed out while waiting for handshake"));
+    await expect(redial).rejects.toThrow(/handshake/);
+    await expect(clicked).resolves.toMatchObject({ version: "1.0.1" });
+
+    pool.disconnect(target.id);
+    bootstrapRemoteRuntimeMock.mockClear();
+    bootstrapRemoteRuntimeMock.mockImplementationOnce(hangingDial);
+    const refused = [
+      pool.connect(target, { bypassFailureBackoff: true, initiatedBy: "background" }),
+      pool.connect(target, { bypassFailureBackoff: true, initiatedBy: "user" }),
+    ];
+    failDial(new RemoteRuntimeConnectError({ kind: "ssh_auth", message: "refused (ssh_auth)" }));
+    for (const connect of refused) await expect(connect).rejects.toThrow(/refused/);
+    expect(bootstrapRemoteRuntimeMock).toHaveBeenCalledTimes(1);
+  });
+
   // A cloud computer dialed while it slept: the wake must not wait out that dial's backoff.
   it("ends a timed dial backoff when the machine wakes, but keeps a stop only the person can fix", async () => {
     bootstrapRemoteRuntimeMock.mockRejectedValueOnce(

@@ -2,7 +2,7 @@
  * The `cloud` action domain's machine verbs, behind `ade cloud …`: status
  * (the whole account in one read), list, sleep, wake, resize, update,
  * delete, hours, a lane on its own computer, and clearing caches.
- * `list`, `hours` and `limits` are narrow views of the reads `status` makes.
+ * `list` and `hours` are narrow views of the reads `status` makes.
  *
  * What adds a computer (a new lane) refuses before any card
  * when the account is out of hours, uses all its computers, or has a full
@@ -12,17 +12,21 @@
  * cloud machines, from whichever brain is asked, and takes no pin.
  *
  * Spending hours and deletes ask first. A person's own client (the desktop,
- * web or phone) already decided. An agent's or scout's call checks saved
- * always-allow rules and limits, or raises an approval card in its own chat,
- * which gives up after five minutes. A full-auto chat shows the card when it
- * hits a limit or when unattended spending is off; an automation run or DAEX
- * MCP app has nobody watching, so ADE answers for it within the agent limits
- * and declines when a limit blocks it. Plan mode says no to all of it. Every
- * answer ADE gives itself leaves a line in the chat. An outside app on ADE MCP
- * with write access is answered the same way (it has no chat, so the line goes
- * to the log), and a delete or a cancel from it always needs the person. A size
- * change always needs the person: an agent nobody watches never makes one. A
- * person is never counted against the daily limit.
+ * web or phone) already decided. An agent's or scout's call raises an approval
+ * card in its own chat, which gives up after five minutes. Plan mode says no
+ * to all of it.
+ *
+ * A new computer always asks the person, full-auto chats included, unless they
+ * saved an always-allow rule for it. A Mac, the DAEX Cloud iPhone, a size
+ * change and a delete of a computer the chat didn't make ask too. An automation
+ * never asks: saving it was the yes to the computers, Macs and iPhones it and
+ * its agent start, and credits and the plan's computers are its caps. What is left (waking a Linux computer, updating
+ * one, deleting its own) a full-auto chat, an automation, the terminal CLI and
+ * an outside app on ADE MCP do alone while there are credits, except that a
+ * delete from an outside app always needs the person. The CLI and outside apps
+ * have no chat, so they ask on a native card. Where nobody can answer, the
+ * answer is no. Every answer ADE gives itself leaves a line in the chat (or
+ * the log, with no chat).
  *
  * A disk grow (`grow_disk`) on the computer the agent runs on is the one
  * change an agent makes alone, unattended too: up to its size's disk maximum
@@ -51,12 +55,8 @@ import {
   cloudOutOfHours,
   cloudShape,
   cloudShapeById,
-  cloudShapeWithin,
   cloudSizeName,
   cloudUnattendedHoursBlock,
-  cloudLimitsPresetOf,
-  CLOUD_DEFAULT_AGENT_LIMITS,
-  CLOUD_LIMITS_PRESETS,
   describeCloudAlwaysAllowRule,
   findMatchingCloudAlwaysAllow,
   normalizeCloudAlwaysAllowRules,
@@ -65,10 +65,8 @@ import {
   type CloudAccountState,
   type CloudAgentAlwaysAllowOs,
   type CloudAgentAlwaysAllowRule,
-  type CloudAgentLimits,
   type CloudAgentMaker,
   type CloudCatalog,
-  type CloudLimitsPreset,
   describeCloudHoursUse,
   describeCloudMachineSize,
   formatCloudHoursRate,
@@ -104,45 +102,49 @@ import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudT
 import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
-import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
+import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE } from "../../../../../account-directory/src/cloud/contract";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
-import { buildCloudAccountStatus, CLOUD_DAILY_LIMIT_SETTING, type CloudAccountStatus } from "./cloudAccountStatus";
+import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
-import { countAgentMadeToday, type createCloudMachines } from "./cloudMachines";
+import type { createCloudMachines } from "./cloudMachines";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
-import { cloudAgentLimitsChanges, type CloudAgentLimitsStore } from "./cloudSleep";
+import type { CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
 import {
   isCloudExternalApprovalChoice,
   type CloudExternalApprovalAnswer,
 } from "../../../shared/cloudExternalApproval";
 import type { CloudDesktopActions } from "./cloudDesktopActions";
+import type { DevicePickService } from "../devicePicks/devicePickService";
+import { DEVICE_PLACE_CLOUD_IPHONE, type DevicePickKind, type DevicePlaceId } from "../../../shared/devicePicks";
 import { BRAND } from "../../../shared/brand";
+
+/** The kind of device work a cloud start is for, and the place it starts. `why`: what the agent wants it for. */
+export type CloudDeviceWork = {
+  kind: DevicePickKind;
+  place: DevicePlaceId;
+  why?: string | null;
+  /** It costs more than the place's card names, so it also asks on its own card. */
+  asksItself?: boolean;
+};
 
 /**
  * Who is asking, stamped by the RPC server from the caller's session; never
  * taken from the arguments. `viaAdeMcp`: an outside AI app on an ADE MCP
  * connection with write access. It has no chat and nobody watches it, so it
- * is an unattended agent: held to the agent limits, never a person.
- */
-/**
- * Who asks. `automation` marks a rule's own run (an `ade-action` step, or the
- * run's lane on ADE Cloud): it has no chat to ask in, and is held to the
- * agent limits like a chat nobody watches. Only in-process callers set it;
- * the RPC server rebuilds `approval` for every outside call.
+ * is an unattended agent, never a person. `automation`: a rule's own run (an
+ * `ade-action` step, or the run's lane on ADE Cloud), which has no chat to ask
+ * in. Only in-process callers set it; the RPC server rebuilds `approval` for
+ * every outside call.
  */
 export type CloudApproval =
   | { by: "person" }
   | { by: "agent"; chatSessionId: string | null; viaAdeMcp?: boolean; viaCli?: boolean; automation?: boolean };
 
-export { CLOUD_DAILY_LIMIT_SETTING } from "./cloudAccountStatus";
 export type { CloudAccountStatus, CloudCanStartLane, CloudCanStartLaneCode, CloudStatusComputer } from "./cloudAccountStatus";
-
-/** Medium's shape (`CLOUD_AUTO_SIZE.to`): the agent limits must allow it before an unattended agent's default Small may move up. */
-const MEDIUM_SHAPE: CloudShapeId = "4x8";
 
 /** What a desktop does for the brain over the bridge (`cloudDesktopActions.ts`). */
 export type CloudDesktopBridge = CloudDesktopActions;
@@ -216,11 +218,19 @@ export type CloudAgentActionDeps = {
   /** Stable signed-in account id for sharing in-flight runner start locks across rebuilt action bundles. */
   accountScope?: (() => string | null) | null;
   machines: ReturnType<typeof createCloudMachines>;
-  limits: CloudAgentLimitsStore;
+  alwaysAllow: CloudAlwaysAllowStore;
   /** ADE Cloud lane launches this brain owns (`lane_launch*`); null where it can't own them. */
   laneLaunch?: (() => CloudLaneLaunchBrainHost | null) | null;
   /** The project's git origin, for a lane launch that doesn't name one. */
   projectOriginUrl?: (() => string | null) | null;
+  /** A second read after that null: the address after all, or `unknown` when Git gave no answer. */
+  inspectProjectOrigin?: (() => Promise<{ url: string | null; unknown: boolean } | null>) | null;
+  /**
+   * Every address of the repository at `address` (`github.com/owner/name`) this
+   * computer proved, itself included: a renamed repository keeps its
+   * always-allow rules. Left out: the exact address only.
+   */
+  repositoryAddresses?: ((address: string) => readonly string[]) | null;
   /**
    * The person's saved size for new lanes (`cloudDefaultTier` in the account
    * settings), as stored: undefined when nothing is saved, null when this
@@ -230,6 +240,8 @@ export type CloudAgentActionDeps = {
   approvals: CloudChatApprovals | null;
   /** Native out-of-chat approval cards (DAEX desktop app + phone push) for terminal CLI and DAEX MCP callers. */
   externalApprovals?: CloudExternalApprovalRequester | null;
+  /** The device picks of the project that holds a chat; null when this brain doesn't hold it. */
+  devicePicks?: ((chatSessionId: string) => Promise<Pick<DevicePickService, "authorize" | "resolve"> | null>) | null;
   /** The disk grower of the ADE Cloud computer this brain runs on (`cloudDiskGrowHost.ts`); null anywhere else. */
   diskGrow?: (() => CloudDiskGrowHost | null) | null;
   /** This runtime's project root on this computer: where a grow's chat card goes after the restart. */
@@ -274,28 +286,6 @@ export class CloudDeclined extends AdeExpectedError {
     this.saidNo = options.saidNo === true;
   }
 }
-
-/**
- * New machines unattended agents started from this brain today, kept for the
- * process (the actions are rebuilt per call). The account list counts the ones
- * still there; this also counts ones since deleted, so a make-and-delete loop
- * can't step around the day's limit.
- */
-let madeHere = { day: "", count: 0 };
-const today = () => new Date().toISOString().slice(0, 10);
-const madeHereToday = () => (madeHere.day === today() ? madeHere.count : 0);
-const countMadeHere = () => {
-  madeHere = { day: today(), count: madeHereToday() + 1 };
-};
-/**
- * Unattended makes approved and still running: they hold a slot until they
- * count or fail, so parallel makes can't all pass the day's limit before the
- * first one counts.
- */
-let reservedHere = 0;
-
-/** New computers unattended agents started today, as the daily limit counts them: the account list or this brain's own count, plus makes still running. */
-const agentNewComputersToday = (listed: number): number => Math.max(listed, madeHereToday()) + reservedHere;
 
 /** Where a person starts a lane on ADE Cloud when the caller has no chat to ask in. */
 const CLOUD_LANE_PERSON_PLACE =
@@ -410,20 +400,16 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   };
 
   /**
-   * Asks before spending or deleting. Resolves when it may go ahead, with what
-   * to call once a new machine really exists (it counts toward an unattended
-   * agent's daily limit then, so a make that failed costs no slot) and whether
-   * the yes came from what the person lets unattended agents do (a full-auto
-   * chat or an automation, within the agent limits); throws
+   * Asks before spending or deleting. Resolves when it may go ahead, with who
+   * makes a new machine and which yes the person picked; throws
    * `CloudDeclined` (with why) when not.
    */
   const approve = async (
     approval: CloudApproval,
     card: {
       /**
-       * `person_only`: what unattended agents may not decide alone (keeping a
-       * machine awake for good, loosening what they may do); only a person
-       * answers it.
+       * `person_only`: what unattended agents may not decide alone (clearing
+       * a computer's caches); only a person answers it.
        */
       action: "spend" | "delete" | "person_only";
       /** What it does, for notices and errors ("Delete lane "Stall Repro""). */
@@ -441,10 +427,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       /** One line under the yes: what it does. */
       confirmDetail?: string;
       madeByThisChat?: boolean;
-      /** Starts a new machine (make, copy, move): counts against the day's limit. */
+      /** Starts a new machine: the person's yes or their always-allow rule, except for an automation. */
       newMachine?: boolean;
-      /** The size it picks (make, copy, move, resize): within the largest allowed. */
-      shape?: CloudShapeId | null;
       /** Changes a computer's size (resize): only the person decides it, never an agent nobody watches. */
       tierChange?: boolean;
       /** Where the person can do it instead, when the caller has no chat to ask in. */
@@ -452,18 +436,16 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       /** False: it uses no hours (a Small lane), so the hours check doesn't apply. */
       usesHours?: false;
       /**
-       * Starts a DAEX Cloud Mac: a person's yes starts one. A full-auto chat
-       * shows them the card; terminal CLI / DAEX MCP show a native out-of-chat
-       * card when an approver is available, else refuse. Only when the person
-       * enabled both `unattendedSpend` and `allowMacStart` may a full-auto
-       * chat, automation run, terminal CLI, or DAEX MCP start one alone within
-       * the day's new-computer limit.
+       * Starts or wakes a DAEX Cloud Mac: only the person's yes, a saved `mac`
+       * always-allow rule or an automation does. A full-auto chat shows them the card;
+       * terminal CLI / DAEX MCP show a native out-of-chat card when an
+       * approver is available, else refuse.
        */
       macStart?: boolean;
       /**
        * Starts a DAEX Cloud iPhone (5 credits/min, same as a Mac): only the
-       * person's yes or a saved `iphone` always-allow rule starts one. A
-       * full-auto chat or scout shows the card; an automation or DAEX MCP app
+       * person's yes, a saved `iphone` always-allow rule or an automation
+       * starts one. A full-auto chat or scout shows the card; a DAEX MCP app
        * is refused.
        */
       phoneStart?: boolean;
@@ -487,53 +469,28 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       };
       /** Cloud lane launch id, surfaced on out-of-chat approval cards when present. */
       launchId?: string | null;
+      /**
+       * It starts for one kind of device work: a chat's person answers "Where
+       * should iPhone work run?" instead of this card, and their pick covers
+       * every later start (`services/devicePicks`).
+       */
+      deviceWork?: CloudDeviceWork | null;
+      /** The computer runs already, with the person's yes to it: only where `deviceWork` runs is still theirs to say. */
+      running?: boolean;
     },
-  ): Promise<{ counted: () => void; release: () => void; unattended: boolean; maker: CloudAgentMaker | null; choice: "confirm" | "alternative" }> => {
-    const nothing = { counted: () => undefined, release: () => undefined, unattended: false, maker: null, choice: "confirm" as const };
+  ): Promise<{ maker: CloudAgentMaker | null; choice: "confirm" | "alternative" }> => {
     const noChatToAsk = () => new CloudDeclined(`${card.title} uses credits or deletes something, so it needs your yes, and ${BRAND.NAME} has no chat to ask you in. ${card.personPlace ?? "Run it from a DAEX chat, or do it in DAEX: Settings › DAEX Cloud, the lane's row."}`);
-    const reserveSlot = () => {
-      if (!card.newMachine) return { counted: () => undefined, release: () => undefined };
-      reservedHere += 1;
-      let held = true;
-      const release = () => {
-        if (!held) return;
-        held = false;
-        reservedHere -= 1;
-      };
-      return { counted: () => { release(); countMadeHere(); }, release };
-    };
     const saveAlwaysAllowRule = async (rule: CloudAgentAlwaysAllowRule): Promise<"saved" | "full" | "failed"> => {
-      const mergeRule = (current: CloudAgentLimits): CloudAgentAlwaysAllowRule[] | "full" => {
-        const existing = normalizeCloudAlwaysAllowRules(current.alwaysAllow);
-        const alreadyPresent = existing.some((entry) => entry.id === rule.id);
-        if (!alreadyPresent && existing.length >= CLOUD_ALWAYS_ALLOW_MAX_RULES) return "full";
-        return normalizeCloudAlwaysAllowRules([...existing, rule]);
-      };
       const attempt = async (): Promise<"saved" | "full"> => {
-        if (deps.limits.saveWith) {
-          let full = false;
-          const saved = await deps.limits.saveWith((current) => {
-            const next = mergeRule(current);
-            if (next === "full") {
-              full = true;
-              return null;
-            }
-            return { alwaysAllow: next };
-          });
-          if (full) return "full";
-          if (saved) return "saved";
-        }
-        const current = await deps.limits.read();
-        // Never overwrite account-wide rules from a stale local fallback copy.
-        if (current.fallback === true) {
-          throw new Error("Could not read authoritative agent limits from your account.");
-        }
-        const merged = mergeRule(current);
-        if (merged === "full") return "full";
-        const saved = await deps.limits.save?.({ alwaysAllow: merged });
-        if (saved) return "saved";
-        await deps.limits.write({ ...current, alwaysAllow: merged });
-        return "saved";
+        let full = false;
+        await deps.alwaysAllow.update((current) => {
+          // Never overwrite the account's rules from this computer's own old copy.
+          if (current.fallback === true) throw new Error("Could not read the always-allow rules from your account.");
+          const existing = normalizeCloudAlwaysAllowRules(current.alwaysAllow);
+          full = existing.length >= CLOUD_ALWAYS_ALLOW_MAX_RULES && !existing.some((entry) => entry.id === rule.id);
+          return full ? null : [...existing, rule];
+        });
+        return full ? "full" : "saved";
       };
       try {
         return await attempt();
@@ -551,13 +508,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         return "failed";
       }
     };
-    if (approval.by === "person") return nothing;
+    if (approval.by === "person") return { maker: null, choice: "confirm" };
     const chatSessionId = approval.chatSessionId;
-    // An app on ADE MCP has no chat to ask in: it is checked against the
-    // agent limits first, and can raise a native out-of-chat approval card
-    // when a person's yes is required.
+    // An app on ADE MCP has no chat to ask in: it can raise a native
+    // out-of-chat approval card when a person's yes is required.
     const viaAdeMcp = approval.viaAdeMcp === true;
-    // A rule's own run: nobody to ask, the agent limits answer.
+    // A rule's own step or lane: the person said yes when they saved the rule.
     const automationRun = !viaAdeMcp && approval.automation === true;
     // A signed-in local terminal CLI call with no DAEX chat: stamped
     // explicitly by the host only for non-agent, non-MCP local CLI callers.
@@ -581,96 +537,65 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           return false;
         })
       : false);
-    // Written on a new machine, so the agents' daily limit counts it after a restart too.
+    // Written on a new machine: who made it, so its chat may delete it later.
     const maker: CloudAgentMaker = viaAdeMcp ? "mcp" : automation ? "automation" : "chat";
     if (level === "plan") {
       notice(`${BRAND.NAME} said no to "${card.title}" for this chat: plan mode changes nothing.`);
       throw new CloudDeclined(`${card.title}: declined, because this chat is in plan mode.`);
     }
+    const work = card.deviceWork ?? null;
+    const picks = work && chatSessionId && approvals && !externalCaller && !automation ? await deps.devicePicks?.(chatSessionId) ?? null : null;
+    // A running computer on their pick needs no look at the account.
+    if (card.running && (!work || !picks || picks.resolve({ kind: work.kind, chatSessionId, laneId: null })?.place === work.place)) {
+      return { maker, choice: "confirm" };
+    }
     const laneStart = card.laneStart ?? null;
-    // Resolve caller identity and saved always-allow rules.
-    // Chats/scouts can match agent/project/all rules; terminal CLI can match
-    // account-wide project/all rules. Outside DAEX MCP apps do not silently
-    // bypass `unattendedSpend: false` via an in-DAEX "all agents" rule.
-    const canUseAlwaysAllow = Boolean(laneStart && !automation && ((chatSessionId && approvals) || viaCli));
-    const callerIdentity: CloudCallerIdentity | null = Boolean(laneStart && !externalCaller && !automation && chatSessionId && approvals)
-      ? (await approvals!.callerIdentity?.(chatSessionId!).catch((error: unknown) => {
+    // Saved always-allow rules. Chats and scouts match agent, project and all
+    // rules; the terminal CLI matches project and all rules. An outside DAEX
+    // MCP app never matches one, and an automation needs none.
+    const canUseAlwaysAllow = laneStart != null && !viaAdeMcp && !automation
+      && (viaCli || Boolean(chatSessionId && approvals));
+    const callerIdentity: CloudCallerIdentity | null = canUseAlwaysAllow && !viaCli && chatSessionId && approvals
+      ? (await approvals.callerIdentity?.(chatSessionId).catch((error: unknown) => {
           logger.warn?.("cloud.caller_identity_read_failed", { chatSessionId, error: getErrorMessage(error) });
           return null;
-        })) ?? { kind: "chat", id: chatSessionId!, label: null }
+        })) ?? { kind: "chat", id: chatSessionId, label: null }
       : null;
-    const shouldReadLimitsEarly = (card.macStart === true && (viaAdeMcp || viaCli || automation || level === "full-auto")) || canUseAlwaysAllow;
-    const preReadLimits = shouldReadLimitsEarly
-      ? await deps.limits.read().catch((error: unknown) => {
-          logger.warn?.("cloud.agent_limits_read_failed", { error: getErrorMessage(error) });
+    const saved = canUseAlwaysAllow
+      ? await deps.alwaysAllow.read().catch((error: unknown) => {
+          logger.warn?.("cloud.always_allow_read_failed", { error: getErrorMessage(error) });
           return null;
         })
       : null;
-    const macLimits = card.macStart === true && (viaAdeMcp || viaCli || automation || level === "full-auto") ? preReadLimits : null;
-    const macStartAlone = macLimits != null && macLimits.fallback !== true
-      && macLimits.unattendedSpend === true && macLimits.allowMacStart === true;
-    const matchedAlwaysAllow = canUseAlwaysAllow && laneStart && preReadLimits && preReadLimits.fallback !== true
-      && (!viaCli || !card.macStart || macStartAlone)
-      ? findMatchingCloudAlwaysAllow(preReadLimits.alwaysAllow, {
+    // A Mac from the terminal always asks. Rules this ADE couldn't read from the account don't count.
+    const normalizedProjectOrigin = laneStart?.projectOrigin ? normalizeGitRemoteIdentity(laneStart.projectOrigin) : null;
+    const matchedAlwaysAllow = laneStart && saved && saved.fallback !== true && !(viaCli && card.macStart)
+      ? findMatchingCloudAlwaysAllow(saved.alwaysAllow, {
           os: laneStart.os,
           callerKind: callerIdentity?.kind ?? "chat",
           callerId: callerIdentity?.id ?? "",
           projectOrigin: laneStart.projectOrigin,
+          ...(normalizedProjectOrigin ? { projectAliases: deps.repositoryAddresses?.(normalizedProjectOrigin) } : {}),
         })
       : null;
-    let alwaysAllowBlockNotice: string | null = null;
-    if (matchedAlwaysAllow && preReadLimits) {
-      // Credits, the daily count, largest size and plan limits still apply.
-      // When one blocks a start, fall through and ask the person on a card.
-      if (card.shape && !cloudShapeWithin(card.shape, preReadLimits.maxShape)) {
-        const max = cloudShapeById(preReadLimits.maxShape);
-        const wanted = cloudShapeById(card.shape);
-        alwaysAllowBlockNotice = `${wanted.label} is larger than your auto-allow size limit (${max.label}).`;
-      }
-      if (!alwaysAllowBlockNotice && card.usesHours !== false) {
-        const blocked = cloudUnattendedHoursBlock(await readAccount());
-        if (blocked === "out_of_hours") {
-          notice(`${BRAND.NAME} said no to "${card.title}": ${CLOUD_OUT_OF_HOURS_MESSAGE}`);
-          throw new CloudDeclined(`${card.title}: declined. ${CLOUD_OUT_OF_HOURS_MESSAGE}`);
-        }
-        if (blocked === "hours_unknown") {
-          alwaysAllowBlockNotice = `${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} credits right now, so it asked first.`;
-        }
-      }
-      if (!alwaysAllowBlockNotice && card.newMachine) {
-        const listed = await deps.machines.agentMadeToday().catch((error: unknown) => {
-          logger.warn?.("cloud.agent_made_today_read_failed", { error: getErrorMessage(error) });
-          return null;
-        });
-        if (listed == null) {
-          alwaysAllowBlockNotice = `${BRAND.NAME} couldn't check today's new-computer count right now, so it asked first.`;
-        } else if (agentNewComputersToday(listed) >= preReadLimits.machinesPerDay) {
-          const perDay = preReadLimits.machinesPerDay;
-          alwaysAllowBlockNotice = `Your agents reached today's limit of ${perDay} new computer${perDay === 1 ? "" : "s"} a day.`;
-        }
-      }
-      if (!alwaysAllowBlockNotice) {
-        const summary = describeCloudAlwaysAllowRule(matchedAlwaysAllow);
-        // The person's own saved yes, named as theirs: what ran, which rule, and where to change it.
-        notice(`${card.title}: done using your standing approval (${summary.title} · ${summary.osLabel}), so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."} Change it in Settings › ${BRAND.CLOUD_NAME}.`);
-        return { ...nothing, ...reserveSlot(), unattended: true, maker };
-      }
+    if (work && picks) {
+      await pauseAdeToolDeadline(() => picks.authorize({
+        kind: work.kind,
+        chatSessionId,
+        laneId: null,
+        target: work.place,
+        why: work.why ?? null,
+        // Its own card asks about the price (only when starting/waking); here a pick of another place stops it.
+        ...(work.asksItself && !card.running ? { approved: true } : { paid: !card.running }),
+        alwaysAllowed: async () => matchedAlwaysAllow != null && cloudUnattendedHoursBlock(await readAccount()) === null,
+      }));
+      if (card.running || !work.asksItself) return { maker, choice: "confirm" };
     }
-    // What only the person decides (a size, a delete of a machine this chat
-    // didn't make, a person-only setting): a full-auto chat shows them the card
-    // in chat, and terminal CLI / DAEX MCP show them a native out-of-chat card
-    // (DAEX desktop + phone push) when an approver is available.
-    // A Mac start a full-auto chat, automation, terminal CLI or DAEX MCP call
-    // may make alone: only while the account's limits say both yes
-    // (`unattendedSpend` and `allowMacStart`).
-    let limitNotice: string | null = alwaysAllowBlockNotice;
-    let limitBlocksAlwaysAllow = alwaysAllowBlockNotice != null;
-    const personDecides = card.action === "person_only" || card.tierChange === true
-      || (card.macStart === true && !macStartAlone)
-      || card.phoneStart === true
-      || (card.action === "delete" && !card.madeByThisChat)
-      || alwaysAllowBlockNotice != null;
-    if (viaAdeMcp || viaCli || automation || (level === "full-auto" && !personDecides)) {
+    // Agents that act without a card for what doesn't need the person: a
+    // full-auto chat, an automation, the terminal CLI, an outside app.
+    const actsAlone = externalCaller || automation || level === "full-auto";
+    let limitNotice: string | null = null;
+    if (matchedAlwaysAllow || actsAlone) {
       const where = viaAdeMcp
         ? `this app connected through ${BRAND.NAME} MCP`
         : viaCli
@@ -679,9 +604,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             ? "this automation run"
             : "this full-auto chat";
       const personPresent = (!externalCaller && !automation && Boolean(chatSessionId && approvals)) || hasExternalApprover;
-      // An outside agent on the Free plan starts no ADE Cloud work: always check
-      // before falling through to any approval card.
       const costs = card.action === "spend" || card.newMachine === true;
+      // An outside agent on the Free plan starts no ADE Cloud work: checked before any card.
       if (viaAdeMcp && costs) {
         try {
           await outsideAgentCheck(approval);
@@ -690,124 +614,43 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           throw error;
         }
       }
-      const tryAutoApprove = async () => {
-        if (card.action === "person_only") {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: only you can decide it.`);
-            throw new CloudDeclined(`${card.title}: declined. Only the person can decide it (Settings › Integrations › DAEX Cloud).`);
-          }
-          return null;
-        }
-        if (card.macStart && !macStartAlone) {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: only you can start a Mac.`);
-            throw new CloudDeclined(`${card.title}: declined. A ${CLOUD_MAC_NAME} starts only with the person's yes. Start the lane on Linux, or ask them to start it on a Mac.`);
-          }
-          return null;
-        }
-        if (card.phoneStart) {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: only you can start the ${BRAND.CLOUD_NAME} iPhone.`);
-            throw new CloudDeclined(`${card.title}: declined. A ${BRAND.CLOUD_NAME} iPhone starts only with the person's yes.`);
-          }
-          return null;
-        }
-        if (card.tierChange) {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: only you can change a computer's size.`);
-            throw new CloudDeclined(`${card.title}: declined. Only the person can change a computer's size. From a chat, ask them with daex cloud resize --request --size <size> --reason "<why>".`);
-          }
-          return null;
-        }
-        if (card.action === "delete" && viaAdeMcp) {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: only you can delete a computer.`);
-            throw new CloudDeclined(`${card.title}: declined. A delete through DAEX MCP always needs the person; ask them to delete it from its card in DAEX.`);
-          }
-          return null;
-        }
-        if (card.action === "delete" && !card.madeByThisChat) {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: nobody is here to approve deleting a machine this chat didn't make.`);
-            throw new CloudDeclined(`${card.title}: declined. Nobody is watching ${where} to approve deleting a machine it didn't make; ask the person to delete it from its card.`);
-          }
-          return null;
-        }
-        // What the person chose agents may do alone (Settings › Integrations › ADE Cloud).
-        const limits = costs ? preReadLimits ?? await deps.limits.read().catch((error: unknown): CloudAgentLimits => {
-          logger.warn?.("cloud.agent_limits_read_failed", { error: getErrorMessage(error) });
-          return { ...CLOUD_DEFAULT_AGENT_LIMITS, fallback: true };
-        }) : null;
-        const refuse = (why: string, change = "The person can change what agents may do in Settings › Integrations › DAEX Cloud."): never => {
-          notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: ${why}`);
-          throw new CloudDeclined(`${card.title}: declined. ${why} ${change}`.trim());
-        };
-        if (limits && (viaCli || viaAdeMcp) && limits.fallback === true) {
-          if (!personPresent) refuse(`${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} spending limits right now.`);
-          limitNotice = `${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} spending limits right now, so it asked first.`;
-          limitBlocksAlwaysAllow = true;
-          return null;
-        }
-        if (limits && !limits.unattendedSpend) {
-          if (!personPresent) refuse("your settings say unattended agents ask before anything that uses credits.");
-          return null;
-        }
-        if (limits && card.shape && !cloudShapeWithin(card.shape, limits.maxShape)) {
-          const max = cloudShapeById(limits.maxShape);
-          if (!personPresent) refuse(`agents may pick up to ${max.label} on their own.`);
-          const wanted = cloudShapeById(card.shape);
-          limitNotice = `${wanted.label} is larger than your auto-allow size limit (${max.label}).`;
-          limitBlocksAlwaysAllow = true;
-          return null;
-        }
-        // hoursCheck lets hours it couldn't read through, for a person to decide; nobody decides here.
-        const blocked = costs && card.usesHours !== false ? cloudUnattendedHoursBlock(await readAccount()) : null;
-        if (blocked === "out_of_hours") {
-          notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: ${CLOUD_OUT_OF_HOURS_MESSAGE}`);
-          throw new CloudDeclined(`${card.title}: declined. ${CLOUD_OUT_OF_HOURS_MESSAGE}`);
-        }
-        if (blocked === "hours_unknown") {
-          if (!personPresent) {
-            notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: ${CLOUD_HOURS_UNKNOWN_MESSAGE}`);
-            throw new CloudDeclined(`${card.title}: declined. ${CLOUD_HOURS_UNKNOWN_MESSAGE}`);
-          }
-          limitNotice = `${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} credits right now, so it asked first.`;
-          limitBlocksAlwaysAllow = true;
-          return null;
-        }
-        if (limits && card.newMachine) {
-          // A count it can't read says no when nobody is here; with a card, ask the person.
-          const listed = await deps.machines.agentMadeToday().catch((error: unknown) => {
-            logger.warn?.("cloud.agent_made_today_read_failed", { error: getErrorMessage(error) });
-            return null;
-          });
-          if (listed == null) {
-            if (!personPresent) refuse(`${BRAND.NAME} couldn't count today's new computers, so it can't check the daily limit. Try again soon.`, "");
-            limitNotice = `${BRAND.NAME} couldn't check today's new-computer count right now, so it asked first.`;
-            limitBlocksAlwaysAllow = true;
-            return null;
-          }
-          // Makes still running are in neither count: they go on top of the larger one.
-          const made = agentNewComputersToday(listed);
-          if (made >= limits.machinesPerDay) {
-            const perDay = limits.machinesPerDay;
-            if (!personPresent) {
-              refuse(
-                `your agents hit today's limit of ${perDay} new computer${perDay === 1 ? "" : "s"} a day.`,
-                `Change it in ${CLOUD_DAILY_LIMIT_SETTING}.`,
-              );
-            }
-            limitNotice = `Your agents reached today's limit of ${perDay} new computer${perDay === 1 ? "" : "s"} a day.`;
-            limitBlocksAlwaysAllow = true;
-            return null;
-          }
-        }
-        notice(`${BRAND.NAME} approved "${card.title}" for ${where}, within what you let agents do.`);
-        if (!card.newMachine) return { ...nothing, unattended: true, maker };
-        return { ...nothing, ...reserveSlot(), unattended: true, maker };
+      // What only the person decides: [the line in the chat, what the agent reads]. Null: it may go ahead.
+      const personDecides = ((): [string, string] | null => {
+        if (matchedAlwaysAllow) return null;
+        if (card.action === "person_only") return ["only you can decide it.", `Only the person can decide it (Settings › ${BRAND.CLOUD_NAME}).`];
+        // An automation never stops to ask: credits and the plan's computers are its caps.
+        if (automation && (card.newMachine || card.macStart || card.phoneStart)) return null;
+        if (card.macStart) return ["only you can start a Mac.", `A ${CLOUD_MAC_NAME} starts only with the person's yes. Start the lane on Linux, or ask them to start it on a Mac.`];
+        if (card.phoneStart) return [`only you can start the ${BRAND.CLOUD_NAME} iPhone.`, `A ${BRAND.CLOUD_NAME} iPhone starts only with the person's yes.`];
+        if (card.tierChange) return ["only you can change a computer's size.", 'Only the person can change a computer\'s size. From a chat, ask them with daex cloud resize --request --size <size> --reason "<why>".'];
+        if (card.newMachine) return ["a new computer needs your yes.", `A new computer starts only with the person's yes. ${card.personPlace ?? CLOUD_LANE_PERSON_PLACE}`];
+        if (card.action === "delete" && viaAdeMcp) return ["only you can delete a computer.", `A delete through ${BRAND.NAME} MCP always needs the person; ask them to delete it from its card in ${BRAND.NAME}.`];
+        if (card.action === "delete" && !card.madeByThisChat) return ["nobody is here to approve deleting a machine this chat didn't make.", `Nobody is watching ${where} to approve deleting a machine it didn't make; ask the person to delete it from its card.`];
+        return null;
+      })();
+      const refuse = (line: string, reason = line): never => {
+        notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: ${line}`);
+        throw new CloudDeclined(`${card.title}: declined. ${reason}`);
       };
-      const autoApproved = await tryAutoApprove();
-      if (autoApproved) return autoApproved;
+      if (personDecides) {
+        if (!personPresent) refuse(...personDecides);
+      } else {
+        const blocked = costs && card.usesHours !== false ? cloudUnattendedHoursBlock(await readAccount()) : null;
+        if (blocked === "out_of_hours") refuse(CLOUD_OUT_OF_HOURS_MESSAGE);
+        if (!blocked) {
+          if (matchedAlwaysAllow) {
+            const rule = describeCloudAlwaysAllowRule(matchedAlwaysAllow);
+            // The person's own saved yes, named as theirs: what ran, which rule, and where to change it.
+            notice(`${card.title}: done using your standing approval (${rule.title} · ${rule.osLabel}), so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."} Change it in Settings › ${BRAND.CLOUD_NAME}.`);
+          } else {
+            notice(`${BRAND.NAME} approved "${card.title}" for ${where}.`);
+          }
+          return { maker, choice: "confirm" };
+        }
+        // Credits it couldn't read: a person may still decide; with nobody here it is a no.
+        if (!personPresent) refuse(CLOUD_HOURS_UNKNOWN_MESSAGE);
+        limitNotice = `${BRAND.NAME} couldn't verify your ${BRAND.CLOUD_NAME} credits right now, so it asked first.`;
+      }
     }
     const externalApprovals = hasExternalApprover ? deps.externalApprovals ?? null : null;
     if ((!chatSessionId || !approvals) && !externalApprovals) {
@@ -815,9 +658,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
     const body = typeof card.body === "function" ? await card.body() : card.body;
     const question = card.question?.trim() || `${card.title}?`;
-    const normalizedProjectOrigin = laneStart?.projectOrigin ? normalizeGitRemoteIdentity(laneStart.projectOrigin) : null;
     const projectLabel = shortCloudProjectLabel(normalizedProjectOrigin);
-    const alwaysAllowOptions: CloudLaneApprovalAlwaysOption[] = laneStart && canUseAlwaysAllow && !matchedAlwaysAllow && !limitBlocksAlwaysAllow
+    const alwaysAllowOptions: CloudLaneApprovalAlwaysOption[] = laneStart && canUseAlwaysAllow && !matchedAlwaysAllow
       ? [
           ...(callerIdentity
             ? [{
@@ -843,12 +685,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       : [];
     const alwaysAllowNote = laneStart
       ? laneStart.os === "mac"
-        ? `Covers ${CLOUD_MAC_NAME}s only (5 credits/min, 4 with ads). Daily limit still applies.`
+        ? `Covers ${CLOUD_MAC_NAME}s only (5 credits/min, 4 with ads).`
         : laneStart.os === "iphone"
-          ? `Covers the ${BRAND.CLOUD_NAME} iPhone only (5 credits/min, 4 with ads). Daily limit still applies.`
+          ? `Covers the ${BRAND.CLOUD_NAME} iPhone only (5 credits/min, 4 with ads).`
           : laneStart.macOffered
-            ? "Covers Linux lanes only (Macs and iPhone still ask). Limits still apply."
-            : "Covers Linux lanes only. Daily limit and largest size still apply."
+            ? "Covers Linux lanes only (Macs and iPhone still ask)."
+            : "Covers Linux lanes only."
       : "";
     const alwaysAllowOsDesc = laneStart?.os === "mac"
       ? "Mac lanes"
@@ -941,7 +783,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const answer = response.answers.decision?.[0] ?? "";
     const approvedMaker: CloudAgentMaker = viaAdeMcp ? "mcp" : "chat";
     // The person said yes to an agent's ask: still an agent's new machine.
-    if (response.decision === "accept" && answer === "yes") return { ...nothing, maker: approvedMaker };
+    if (response.decision === "accept" && answer === "yes") return { maker: approvedMaker, choice: "confirm" };
     if (response.decision === "accept" && laneStart && isCloudLaneApprovalAlwaysValue(answer)) {
       if (response.byPerson !== true) {
         throw new CloudDeclined(`${card.title}: only your own click in ${BRAND.NAME} can save an always-allow rule, so nothing was saved or started.`);
@@ -990,9 +832,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           notice(`Starting this lane once, but ${BRAND.NAME} couldn't save your always-allow choice to your account right now. Check Settings › ${BRAND.CLOUD_NAME}.`);
         }
       }
-      return { ...nothing, maker: approvedMaker };
+      return { maker: approvedMaker, choice: "confirm" };
     }
-    if (response.decision === "accept" && answer === "alternative" && card.alternative) return { ...nothing, maker: approvedMaker, choice: "alternative" };
+    if (response.decision === "accept" && answer === "alternative" && card.alternative) return { maker: approvedMaker, choice: "alternative" };
     if (response.timedOut) throw new CloudDeclined(`${card.title}: nobody answered in 5 minutes, so nothing was done.`);
     // Closed with no answer: the chat's turn ended, or its computer stopped
     // or moved (a size change saves the work and stops the turns first). The
@@ -1039,6 +881,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     machineKey: box.machineKey,
     os: box.os ?? "linux",
     state: box.state,
+    ...(box.signedOut ? { signedOut: true as const } : {}),
     type: box.type,
     size: describeCloudMachineSize(box, catalog),
     shape: box.shapeId,
@@ -1120,7 +963,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     /**
      * The whole account in one read, for a person or an agent: plan, hours,
      * disk, computers, each lane on ADE Cloud, the sizes, the default size,
-     * what agents may do, and whether a new lane can start now (and why not).
+     * and whether a new lane can start now (and why not).
      * One list of the computers and one account read; it wakes nothing and
      * spends nothing. Never throws for "no ADE Cloud": `canStartLane` says why.
      */
@@ -1135,15 +978,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         : Promise.resolve(null);
       const result = await listing;
       const defaultSize = readDefaultTier();
-      const limits = result.state === "ok" ? await deps.limits.read().catch((error: unknown) => {
-        logger.warn?.("cloud.agent_limits_read_failed", { error: getErrorMessage(error) });
-        return null;
-      }) : null;
-      // The list just read every computer: count agents' makes from it, with no second call.
-      const listedToday = result.state === "ok"
-        ? countAgentMadeToday(deps.machines.recentInstances(60_000) ?? [], Date.now())
-        : 0;
-      const status = buildCloudAccountStatus({ result, limits, defaultSize, newComputersToday: agentNewComputersToday(listedToday) });
+      const status = buildCloudAccountStatus({ result, defaultSize });
       const gone = await lanesComputerDeleted;
       return { ...status, lanesComputerDeleted: gone?.lanes ?? null, ...(gone?.partial ? { lanesComputerDeletedPartial: true } : {}) };
     },
@@ -1163,6 +998,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return {
         machine: { name: box.name, instanceId: box.instanceId, machineKey: box.machineKey },
         state: box.state,
+        ...(box.signedOut ? { signedOut: true as const } : {}),
         computer: status
           ? {
               status: status.status,
@@ -1184,8 +1020,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
     /**
      * Waking an asleep computer uses credits like starting a lane (and the
-     * server refuses it at 0 credits), so agents check approval, limits and
-     * saved always-allow rules first. A computer already running or starting
+     * server refuses it at 0 credits), so agents check approval and saved
+     * always-allow rules first. A computer already running or starting
      * skips the card (plan mode is still declined).
      */
     async wake(rawArgs?: unknown) {
@@ -1235,7 +1071,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             ? `${BRAND.NAME} wakes "${name}" (${CLOUD_MAC_NAME}). It uses ${macRate} while it runs.`
             : `${BRAND.NAME} wakes "${name}" (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`,
           confirm: isMac ? "Wake the Mac" : "Wake it",
-          ...(isMac ? { macStart: true } : { shape: box.shapeId ?? null }),
+          ...(isMac ? { macStart: true } : {}),
           ...(free ? { usesHours: false as const } : {}),
           personPlace: `Run it from a ${BRAND.NAME} chat, or wake it from Settings › ${BRAND.CLOUD_NAME}.`,
           ...(boxLane
@@ -1258,6 +1094,40 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
     },
 
+    /**
+     * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in
+     * gets a new one. DAEX restarts there, so it is refused for a computer
+     * that DAEX Cloud did not find signed out. Only the person says yes, each
+     * time: it signs a computer in to their account, and it stops the work
+     * there. A computer at rest wakes first, so the card names its price.
+     */
+    async computer_sign_in(rawArgs?: unknown) {
+      const args = record(rawArgs);
+      const { box, all } = await resolveMachine(text(args, "machine"));
+      const name = box.name ?? box.instanceId;
+      if (!box.signedOut) {
+        throw new AdeExpectedError(`${BRAND.CLOUD_NAME} didn't find "${name}" signed out, so there is nothing to sign in again. It asks a running computer about 3 minutes after that computer goes silent.`, "user");
+      }
+      const approval = readApproval(args);
+      await outsideAgentCheck(approval, all.account);
+      const awake = box.state === "running" || box.state === "starting";
+      const words = cloudUnitWords(all.account);
+      const mac = isCloudMacMachine(box) ? cloudMacOfferOf(all.account) : null;
+      const price = mac
+        ? `It uses ${cloudMacRateText(mac, words, cloudAdsViewOf(all.account))} while it runs.`
+        : box.shapeId ? describeCloudHoursUse(cloudMachineKindOf(box.type), box.shapeId, cloudCatalogOf(all.account), words) : "";
+      await approve(approval, {
+        action: "person_only",
+        title: `${awake ? "Sign in" : "Wake and sign in"} "${name}" again`,
+        body: `${BRAND.NAME} on it restarts. Files and repos stay; running chats, terminals and processes stop.${awake || !price ? "" : ` ${price}`}`,
+        confirm: "Sign it in",
+        personPlace: `Choose Sign in again on it in Settings › ${BRAND.CLOUD_NAME}.`,
+      });
+      // An outside agent's says so, and the server refuses to wake for it on the free plan.
+      const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      return await runAction(box, { instanceId: box.instanceId, action: "sign-in", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+    },
+
     async resize(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
@@ -1271,7 +1141,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         title: `Resize "${box.name ?? box.instanceId}" to ${cloudSizeName(cloudMachineKindOf(box.type), shape, cloudCatalogOf(account)) ?? `${shape.cpu} CPU, ${shape.memoryGb} GB`}`,
         body: `It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
         confirm: "Resize",
-        shape: shapeId,
         tierChange: true,
       });
       // An outside agent's resize says so too (it may wake an asleep computer): the server refuses it on the free plan.
@@ -1338,14 +1207,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       };
       // The same id on a launch that failed before its computer's brain took
       // it is a retry, and the server may make it a new computer: it passes
-      // the same gates as a first start, now (the person may have changed
-      // what agents may do since). Any other repeat only reads it.
+      // the same gates as a first start. Any other repeat only reads it.
       const replaces = existing?.launch.phase === "failed" && existing.launch.cloud?.handedOff !== true;
       if (existing) {
         if (approval.by === "agent" && existing.madeByChat !== chatSessionId) {
           throw new CloudDeclined(`This ${BRAND.CLOUD_NAME} lane was started from another chat, so only that chat or you can follow it here.`);
         }
-        // Already approved and counted when it started.
+        // Already approved when it started.
         if (!replaces) return (await host.start(startArgs)).status;
       }
       // A retry is checked as the launch it starts again: its saved size and
@@ -1364,6 +1232,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // Refused before the question, never after a yes: the launch itself,
       // then the account (hours, computers, disk), with the sentences
       // `cloud.status` and the composer show.
+      if (!saved && !startArgs.originUrl) {
+        const read = await deps.inspectProjectOrigin?.();
+        if (read?.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
+        if (read?.url) startArgs.originUrl = read.url;
+      }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");
       const account = saved ? await retryCheck(startSize, startsMac ? "mac" : null) : await newComputerCheck(startSize, startsMac ? "mac" : null);
@@ -1407,17 +1280,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             macOffered: true,
           },
         });
-        try {
-          const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
-          if (externalStarter) {
-            rememberExternalLaunchStarter(launchId, externalStarter);
-            rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
-          }
-          if (started.created || (replaces && started.status.launch.phase !== "failed")) yes.counted();
-          return started.status;
-        } finally {
-          yes.release();
+        const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
+        if (externalStarter) {
+          rememberExternalLaunchStarter(launchId, externalStarter);
+          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
         }
+        return started.status;
       }
       const catalog = cloudCatalogOf(account);
       const tier = cloudTier(catalog, startSize);
@@ -1438,7 +1306,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         body: `${targetPrefix}${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${mayMoveUp ? ` If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, DAEX uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead and remembers that.` : ""}`,
         confirm: "Start it",
         newMachine: true,
-        shape: shape?.id ?? null,
         launchId: launchId || null,
         personPlace: CLOUD_LANE_PERSON_PLACE,
         laneStart: {
@@ -1453,30 +1320,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // the hours for it (launches.ts `startSizeOf`), so it is not blocked on hours here.
         ...(tier.multiplierMilli === 0 ? { usesHours: false as const } : {}),
       });
-      // An agent nobody watches stays within the agent limits as they are now: a default Small
-      // moves up only when they allow Medium. A retry too (they may have been lowered since the
-      // first start): its saved launch and the request the server keeps say "capped" then.
-      if (mayMoveUp && yes.unattended) {
-        const limits = await deps.limits.read().catch(() => CLOUD_DEFAULT_AGENT_LIMITS);
-        if (!cloudShapeWithin(MEDIUM_SHAPE, limits.maxShape)) startArgs.args = { ...launch, cloud: { sizeId: startSize, sizeChoice: "capped" } };
+      const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
+      if (externalStarter) {
+        rememberExternalLaunchStarter(launchId, externalStarter);
+        rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
       }
-      try {
-        const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
-        if (externalStarter) {
-          rememberExternalLaunchStarter(launchId, externalStarter);
-          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
-        }
-        // A retry counts once it is on its way again, as a first start counts once made.
-        if (started.created || (replaces && started.status.launch.phase !== "failed")) yes.counted();
-        // The server refused an outside agent (`outside_agent_free_plan`) already: its sentence is the tool's error, word for word.
-        const refused = started.status.launch.cloud?.refusal;
-        if (approval.by === "agent" && approval.viaAdeMcp && refused?.code === CLOUD_OUTSIDE_AGENT_FREE_CODE) {
-          throw new CloudDeclined(started.status.launch.error ?? CLOUD_OUTSIDE_AGENT_FREE_MESSAGE);
-        }
-        return started.status;
-      } finally {
-        yes.release();
+      // The server refused an outside agent (`outside_agent_free_plan`) already: its sentence is the tool's error, word for word.
+      const refused = started.status.launch.cloud?.refusal;
+      if (approval.by === "agent" && approval.viaAdeMcp && refused?.code === CLOUD_OUTSIDE_AGENT_FREE_CODE) {
+        throw new CloudDeclined(started.status.launch.error ?? CLOUD_OUTSIDE_AGENT_FREE_MESSAGE);
       }
+      return started.status;
     },
 
     /**
@@ -1827,68 +1681,37 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return await deps.machines.setPhoneProvider(provider);
     },
 
-    /** What agents may do alone: a preset (ask, balanced, hands_off) or single limits. Loosening asks the person. */
+    /** The saved always-allow rules: what agents may start without asking. */
     async limits() {
-      const current = await deps.limits.read();
-      return { ...current, preset: cloudLimitsPresetOf(current) ?? "custom" };
+      return await deps.alwaysAllow.read();
     },
 
+    /**
+     * Saves the always-allow rules. Only a person's own click in DAEX adds
+     * one; anyone may take one away. (`limits` and `set_limits` are the names
+     * installed apps call.)
+     */
     async set_limits(rawArgs?: unknown) {
       const args = record(rawArgs);
       const approval = readApproval(args);
-      const current = await deps.limits.read();
-      const presetName = text(args, "preset")?.replace("-", "_") ?? null;
-      const preset = presetName ? CLOUD_LIMITS_PRESETS[presetName as CloudLimitsPreset] ?? null : null;
-      if (presetName && !preset) throw new AdeExpectedError("Pick a preset: ask, balanced or hands-off.", "user");
-      const next: CloudAgentLimits = { ...current, ...(preset ?? {}) };
-      if (typeof args.unattendedSpend === "boolean") next.unattendedSpend = args.unattendedSpend;
-      if (args.machinesPerDay != null) {
-        const perDay = Number(args.machinesPerDay);
-        if (!Number.isInteger(perDay) || perDay < 0 || perDay > 100) throw new AdeExpectedError("Machines a day is a whole number from 0 to 100.", "user");
-        next.machinesPerDay = perDay;
-      }
-      const maxShape = typeof args.maxShape === "string" ? shapeArg({ shape: args.maxShape }) : null;
-      if (maxShape) next.maxShape = maxShape;
-      if (typeof args.allowMacStart === "boolean") next.allowMacStart = args.allowMacStart;
-      if ("alwaysAllow" in args) {
-        const parsed = parseCloudAlwaysAllowRulesStrict(args.alwaysAllow);
-        if (!parsed) throw new AdeExpectedError("alwaysAllow must be a valid list of always-allow rules.", "user");
-        // Only a person's own click in DAEX can grant or widen an always-allow rule.
-        // Agents, automations, MCP apps and CLI callers may never grant or widen one.
-        if (approval.by !== "person" && cloudAlwaysAllowIsWidened(current.alwaysAllow, parsed)) {
+      // An installed app from before may still send an agent limit, which DAEX no longer has.
+      if (args.alwaysAllow === undefined) throw new AdeExpectedError(`${BRAND.NAME} no longer has agent limits. Update ${BRAND.NAME} on this device.`, "user");
+      const rules = parseCloudAlwaysAllowRulesStrict(args.alwaysAllow);
+      if (!rules) throw new AdeExpectedError("alwaysAllow must be a valid list of always-allow rules.", "user");
+      return await deps.alwaysAllow.update((current) => {
+        if (approval.by !== "person" && cloudAlwaysAllowIsWidened(current.alwaysAllow, rules)) {
           throw new CloudDeclined(`Only your own click in ${BRAND.NAME} can save an always-allow rule. Choose it on a cloud lane approval card, or manage saved rules in Settings › ${BRAND.CLOUD_NAME}.`);
         }
-        next.alwaysAllow = parsed;
-      }
-      const was = current;
-      const looser = (next.unattendedSpend && !was.unattendedSpend)
-        || next.machinesPerDay > was.machinesPerDay
-        || !cloudShapeWithin(next.maxShape, was.maxShape)
-        || (next.allowMacStart === true && was.allowMacStart !== true);
-      if (looser) {
-        const max = cloudShapeById(next.maxShape);
-        const macs = next.allowMacStart === true ? `, ${CLOUD_MAC_NAME}s included` : "";
-        // Saved now, it works only once unattended spending is on: the yes covers that too.
-        const savedMacs = next.allowMacStart === true
-          ? ` Unattended spending stays off. If you turn it on later, they could also start ${CLOUD_MAC_NAME}s: your yes saves that now.`
-          : "";
-        await approve(approval, {
-          action: "person_only",
-          title: `Let agents use more on ${BRAND.CLOUD_NAME}`,
-          body: `Unattended agents could then ${next.unattendedSpend ? `start ${next.machinesPerDay} new computer${next.machinesPerDay === 1 ? "" : "s"} a day, up to ${max.label}${macs}.` : `use nothing.${savedMacs}`}`,
-          confirm: "Allow it",
-        });
-      }
-      // Only the changed fields go to the account server (it keeps the rest, and refuses a change made in between).
-      // Signed out or an older server: the whole value, as before.
-      return (await deps.limits.save?.(cloudAgentLimitsChanges(current, next))) ?? await deps.limits.write(next);
+        return rules;
+      });
     },
   };
   const approvePhoneStart = async (args: {
     approval: CloudApproval;
     device?: CloudPhoneDevice | null;
     projectOrigin?: string | null;
-  }): Promise<{ counted: () => void; release: () => void }> => {
+    why?: string | null;
+  }): Promise<void> => {
     const account = await readAccount();
     await outsideAgentCheck(args.approval, account);
     const device = cloudPhoneDeviceOf(args.device);
@@ -1899,13 +1722,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       : "5 credits a minute · 4 with ads";
     const specsLine = `${model.label} · ${rateText}`;
     const projectOrigin = args.projectOrigin ?? deps.projectOriginUrl?.() ?? null;
-    const yes = await approve(args.approval, {
+    await approve(args.approval, {
       action: "spend",
       title: `Start the ${BRAND.CLOUD_NAME} iPhone`,
       body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with no input (5 on some phones); those minutes count.`,
       confirm: "Start the iPhone",
       newMachine: true,
       phoneStart: true,
+      deviceWork: { kind: "ios", place: DEVICE_PLACE_CLOUD_IPHONE, why: args.why ?? null },
       personPlace: `Run it from a ${BRAND.NAME} chat, or start it from the Apple panel in ${BRAND.NAME}.`,
       laneStart: {
         os: "iphone",
@@ -1915,7 +1739,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         macOffered: false,
       },
     });
-    return { counted: yes.counted, release: yes.release };
   };
 
   return { actions, approvePhoneStart };

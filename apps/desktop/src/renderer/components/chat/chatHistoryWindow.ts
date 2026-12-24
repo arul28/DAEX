@@ -402,7 +402,12 @@ function olderPageBound(held: readonly AgentChatEventEnvelope[]): AgentChatEvent
 /** Where {@link olderPageBound} sits: the count of approvals pinned ahead of it. */
 function olderPageBoundIndex(held: readonly AgentChatEventEnvelope[]): number {
   let index = 0;
-  while (index < held.length && held[index]!.event.type === "approval_request") index += 1;
+  while (
+    index < held.length
+    && (held[index]!.event.type === "approval_request" || held[index]!.event.type === "structured_question")
+  ) {
+    index += 1;
+  }
   return index;
 }
 

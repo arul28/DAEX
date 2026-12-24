@@ -123,7 +123,7 @@ then reads single-line `run:` steps from up to 32 workflow files (multi-line
 file; `make test`, `cargo test`, `go test`, `pytest`), up to six CI test
 commands as `ci-N` suites, a `session-end-local` automation that runs
 `predict-conflicts`, and provider config. Docker is a signal only.
-`applySuggestedConfig` merges this into `.ade/local.yaml` through
+`applySuggestedConfig` merges this into `local.yaml` through
 `projectConfigService.save` with a shallow top-level merge: a second call does
 not duplicate entries but can leave stale fields.
 

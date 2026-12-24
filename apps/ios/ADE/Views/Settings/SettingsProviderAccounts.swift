@@ -240,7 +240,7 @@ struct ProviderAccountsMachinePicker: View {
 /// The page body, with no host of its own: the live page and the fixture
 /// screens both render it.
 struct ProviderAccountsScreen: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Binding var provider: ProviderAccountProvider
   @ObservedObject var machine: ProviderAccountsMachine
   @ObservedObject var store: ProviderAccountsStore
@@ -389,7 +389,6 @@ struct ProviderAccountsScreen: View {
       if !store.loaded { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
-    .animation(.snappy, value: store.accounts)
     .adeToast($toast)
     .sheet(item: $signIn) { route in
       ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in
@@ -622,7 +621,7 @@ extension ProviderAccount {
 // MARK: - Row
 
 struct ProviderAccountRow: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let account: ProviderAccount
   var ownerLabel: String?
   var windows: [MobileUsageQuotaWindow] = []
@@ -719,7 +718,7 @@ struct ProviderAccountQuotaMeter: View {
 // MARK: - Detail
 
 struct ProviderAccountDetailPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var machine: ProviderAccountsMachine
   @ObservedObject var store: ProviderAccountsStore
   let accountId: String

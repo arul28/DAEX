@@ -367,6 +367,7 @@ func cloudLastRun(_ machine: CloudPhoneMachine, now: Date) -> String {
 
 func cloudStateTone(_ machine: CloudPhoneMachine) -> ADEKitTone {
   if machine.unavailable != nil, !machine.isAwake { return .warn }
+  if machine.signedOut { return .warn }
   if let phase = machine.macPhase { return phase.tone }
   if machine.isAwake { return .ok }
   if machine.isMoving { return .warn }
@@ -532,23 +533,6 @@ func cloudPhoneTier(type: String?, cpu: Int, memoryGb: Double, in tiers: [CloudP
   guard type != "performance" else { return nil }
   let kind = type == "vm" ? "vm" : "default"
   return tiers.first { $0.type == kind && $0.cpu == cpu && $0.memoryGb == memoryGb }
-}
-
-struct CloudShapeOption {
-  let id: String
-  let label: String
-}
-
-/// The shapes `set_limits`'s largest size takes (`CLOUD_SHAPES`).
-let cloudShapes: [CloudShapeOption] = [
-  .init(id: "2x4", label: "2 vCPU · 4 GB"),
-  .init(id: "4x8", label: "4 vCPU · 8 GB"),
-  .init(id: "4x16", label: "4 vCPU · 16 GB"),
-  .init(id: "4x32", label: "4 vCPU · 32 GB"),
-]
-
-func cloudShapeLabel(_ id: String) -> String {
-  cloudShapes.first { $0.id == id }?.label ?? id
 }
 
 func cloudPlanLabel(_ id: String) -> String {
@@ -788,24 +772,6 @@ func cloudAgo(_ ms: Double, now: Date) -> String {
   if seconds < 86_400 { return "\(Int(seconds / 3600)) h ago" }
   let days = Int(seconds / 86_400)
   return days == 1 ? "yesterday" : "\(days) days ago"
-}
-
-func cloudLimitsPresetName(_ limits: CloudPhoneLimits) -> String {
-  switch limits.preset {
-  case "ask": return "Ask me"
-  case "balanced": return "Balanced"
-  case "hands_off": return "Hands-off"
-  default: return "Custom"
-  }
-}
-
-func cloudLimitsSummary(_ limits: CloudPhoneLimits, words: CloudBalanceWords) -> String {
-  let alwaysCount = limits.alwaysAllow?.count ?? 0
-  let alwaysTail = alwaysCount > 0 ? " · \(alwaysCount) always allowed" : ""
-  guard limits.unattendedSpend else {
-    return "Unattended agents ask before anything uses \(words.unit)\(alwaysTail)"
-  }
-  return "\(limits.machinesPerDay) new computers a day, up to \(cloudShapeLabel(limits.maxShape))\(alwaysTail)"
 }
 
 // MARK: - "You're on Plus"
@@ -1089,6 +1055,15 @@ enum CloudMacWords {
   /// `CLOUD_COMPUTER_UNAVAILABLE_SENTENCE`, for a server that sent no message.
   static let unavailableSentence = "This lane's computer isn't available right now, so \(Brand.name) can't wake it or send it messages. The lane, its work and its chats are kept."
   static let unavailableLabel = "Not available"
+  /// `CLOUD_COMPUTER_SIGNED_OUT_LABEL`, `CLOUD_COMPUTER_SIGNED_OUT_SENTENCE` and `CLOUD_COMPUTER_SIGN_IN_LABEL`.
+  static let signedOutLabel = "Signed out"
+  static let signedOutSentence = "It can't run chats until it signs in to \(Brand.name) again. Its files are safe. Signing in stops work that still runs on it."
+  static let signInLabel = "Sign in again"
+  /// A wake that can't bring it back (`CLOUD_COMPUTER_SIGNED_OUT_CONNECT`).
+  static let signedOutConnect = "This computer is signed out of \(Brand.name). Open it in \(Brand.cloudName) and choose \(signInLabel)."
+  /// The chat's line and its empty page while a computer is signed out, or signs in again.
+  static func signedOutTitle(signingIn: Bool) -> String { signingIn ? "Signing in the computer…" : "Computer signed out" }
+  static func signedOutDetail(signingIn: Bool) -> String { signingIn ? "This takes a few minutes. Keep \(Brand.name) open." : signedOutSentence }
 
   /// `CLOUD_MAC_STATE_SENTENCES`, for a state the server sent no message with.
   static func stateSentence(_ state: String) -> String? {

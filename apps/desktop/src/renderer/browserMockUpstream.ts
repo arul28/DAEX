@@ -4,24 +4,29 @@
  * `?mockCloud=<scenario>&mockUpstream=<state>` turns it on:
  *  - `new`: nothing started.
  *  - `working`: three tasks in progress (one needs the person), and a year of finished ones.
+ *  - `year`: that year, with one task in review and nothing that needs the person.
  *  - `few`: the first week, with one task in review and four finished ones.
  *  - `one`: a single project, nothing started (what the first people see).
  *  - `taken`: every issue has somebody, and nothing is started.
  *  - `failed`: the page's read fails.
  *  - `waiting`: GitHub has not answered for any project yet. `empty`: no project has an open issue.
  *  - `is:<state>`: one task, in that state of the page (`UpstreamTaskState`), to look at each one.
+ * `&mockGithub=none|ended|connected|unconfirmed` is a person who keeps no other GitHub login. The sign-in ends after a few seconds.
+ * `unconfirmed` is connected, and GitHub does not answer a disconnect.
  * `&mockModels=failed` makes the DAEX Cloud model list fail too.
  */
-import type {
-  CloudUpstreamChat,
-  CloudUpstreamHome,
-  CloudUpstreamIssue,
-  CloudUpstreamIssueDetail,
-  CloudUpstreamProject,
-  CloudUpstreamTask,
+import {
+  CLOUD_UPSTREAM_INCLUDED_MILLI,
+  type CloudUpstreamChat,
+  type CloudUpstreamCredits,
+  type CloudUpstreamHome,
+  type CloudUpstreamIssue,
+  type CloudUpstreamIssueDetail,
+  type CloudUpstreamProject,
+  type CloudUpstreamTask,
 } from "../../../account-directory/src/cloud/contract";
 import type { CloudModelCatalog } from "../shared/accountCloudLaunches";
-import { listModelDescriptorsForProvider } from "../shared/modelRegistry";
+import { encodeOpenCodeRegistryId, getModelById, listModelDescriptorsForProvider } from "../shared/modelRegistry";
 import { mockParam } from "./browserMockAndroidUtil";
 
 /** Read once: the page's own routes drop the query. */
@@ -273,7 +278,7 @@ function home(state: string): CloudUpstreamHome {
     issues: state === "empty" || state === "waiting" ? [] : issues(now)
       .filter((issue) => !only || issue.repo === only)
       .map((issue) => (state === "taken" ? { ...issue, taken: { by: "upstream" } } : issue)),
-    tasks: state === "working" ? tasks(now) : state === "few" ? tasks(now).slice(2, 7) : ONLY ? tasks(now) : [],
+    tasks: state === "working" ? tasks(now) : state === "year" ? tasks(now).slice(2) : state === "few" ? tasks(now).slice(2, 7) : ONLY ? tasks(now) : [],
     waiting: state === "waiting" ? PROJECTS.map((project) => project.repo) : [],
   };
 }
@@ -281,6 +286,17 @@ function home(state: string): CloudUpstreamHome {
 /** The account's Upstream chats: a click on one of these rows opens it in the tab. */
 export function mockUpstreamChats(): CloudUpstreamChat[] {
   return home(SCENARIO ?? "new").tasks.map(({ laneId, repo, number }) => ({ laneId, repo, number }));
+}
+
+/** The account's monthly free Upstream cloud credits in the browser preview. */
+export function mockUpstreamCredits(now: number, resetsAt: number): CloudUpstreamCredits {
+  const usedMilli = SCENARIO === "working" || SCENARIO === "year" ? 1_600 : 0;
+  return {
+    includedMilli: CLOUD_UPSTREAM_INCLUDED_MILLI,
+    usedMilli,
+    leftMilli: Math.max(0, CLOUD_UPSTREAM_INCLUDED_MILLI - usedMilli),
+    resetsAt: resetsAt || now + 20 * DAY,
+  };
 }
 
 const BODY = `When a button is close to the right edge of the window, its tooltip is cut off. It should move to the other side when there is no room.
@@ -324,19 +340,56 @@ const MODELS_FAIL = mockParam("mockModels") === "failed";
 
 /** The models DAEX Cloud lists, as this build knows them (`GET /cloud/models`). */
 function cloudModels(): CloudModelCatalog {
+  const openCodeModels = ["glm-5.3", "deepseek-v4.1-flash", "kimi-k2.7-code"]
+    .map((id) => getModelById(encodeOpenCodeRegistryId("opencode-go", id)))
+    .filter((model): model is NonNullable<typeof model> => Boolean(model))
+    .map((model) => ({
+      id: model.id,
+      displayName: model.displayName,
+      reasoningTiers: model.reasoningTiers ?? [],
+      defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+      fast: false,
+    }));
   return {
     version: "preview",
-    providers: ([["claude", "Claude", "url_paste"], ["codex", "Codex", "device"]] as const).map(([provider, label, remoteSignIn]) => {
-      const models = listModelDescriptorsForProvider(provider).filter((model) => !model.deprecated).map((model) => ({
-        id: model.id,
-        displayName: model.displayName,
-        reasoningTiers: model.reasoningTiers ?? [],
-        defaultReasoningEffort: model.defaultReasoningEffort ?? null,
-        fast: false,
-      }));
-      return { provider, label, remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
-    }),
+    providers: [
+      ...([["claude", "Claude", "url_paste"], ["codex", "Codex", "device"]] as const).map(([provider, label, remoteSignIn]) => {
+        const models = listModelDescriptorsForProvider(provider).filter((model) => !model.deprecated).map((model) => ({
+          id: model.id,
+          displayName: model.displayName,
+          reasoningTiers: model.reasoningTiers ?? [],
+          defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+          fast: false,
+        }));
+        return { provider, label, remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
+      }),
+      { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", defaultModelId: openCodeModels[0]?.id ?? null, models: openCodeModels },
+    ],
   };
+}
+
+/** The person's GitHub for their pull requests: `own` unless the address says else. */
+const mockUnconfirmed = mockParam("mockGithub") === "unconfirmed";
+let github = { state: mockUnconfirmed ? "connected" : mockParam("mockGithub") ?? "own", login: mockUnconfirmed || mockParam("mockGithub") === "connected" ? "mira-t" : null, githubId: null as number | null };
+let signInEndsAt = 0;
+
+function githubCall(call: string): unknown {
+  switch (call) {
+    case "upstreamGithub":
+      return github;
+    case "upstreamGithubConnect":
+      signInEndsAt = Date.now() + 6_000;
+      return { signInId: "gu_00000000000000000000000000000000", authorizeUrl: "https://github.com/login/oauth/authorize" };
+    case "upstreamGithubSignIn":
+      if (Date.now() < signInEndsAt) return { status: "pending", denied: false };
+      github = { state: "connected", login: "mira-t", githubId: null };
+      return { status: "done", denied: false };
+    case "upstreamGithubDisconnect":
+      github = { state: "none", login: null, githubId: null };
+      return { deletedAtGitHub: !mockUnconfirmed, revokeAtGitHubUrl: "https://github.com/settings/connections/applications/mock" };
+    default:
+      return null;
+  }
 }
 
 export function applyBrowserMockUpstream(ade: any): void {
@@ -364,6 +417,13 @@ export function applyBrowserMockUpstream(ade: any): void {
         return found
           ? { ok: true, result: found }
           : { ok: false, code: "issue_closed", status: 409, message: "That issue is closed now. Pick another one." };
+      }
+      if (call.call.startsWith("upstreamGithub")) return { ok: true, result: githubCall(call.call) };
+      // `/no-file` in the name: the project has no rules file yet.
+      if (call.call === "upstreamJoin") {
+        await new Promise((done) => setTimeout(done, 700));
+        const repo = call.repo ?? "";
+        return { ok: true, result: repo.endsWith("/no-file") ? { state: "no_rules", repo, branch: "main" } : { state: "sent", repo } };
       }
       return typeof previous === "function" ? await previous(call) : { ok: false, code: "unavailable", status: 404, message: "Not in the preview." };
     },

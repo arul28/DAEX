@@ -18,6 +18,7 @@ import {
 import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
+import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
 
@@ -515,6 +516,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     "executeGeminiVoiceTool",
     "syncGeminiVoiceState",
     "stopGeminiVoice",
+    // Where device work runs is the person's pick; an agent asks (`askDevicePick`).
+    "setDevicePick",
   ],
   // Granting an outside AI app this computer is the person's call. `ade mcp`
   // in their own terminal reaches the same service through `remoteMcp.call`.
@@ -556,9 +559,14 @@ export function isUserOnlyAdeAction(domain: AdeActionDomain, action: string): bo
 /**
  * Account settings only the person changes: the start rights of every new lane
  * share (an agent that raised them would widen the next share a person makes
- * without looking), and whether DAEX Cloud computers use the account's Passwords.
+ * without looking), whether DAEX Cloud computers use the account's Passwords,
+ * and where device work runs everywhere (the pick agents are held to).
  */
-const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([LANE_SHARE_DEFAULT_RIGHTS_KEY, PASSWORDS_CLOUD_SETTING_KEY]);
+const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([
+  LANE_SHARE_DEFAULT_RIGHTS_KEY,
+  PASSWORDS_CLOUD_SETTING_KEY,
+  ...DEVICE_PICK_KINDS.map(devicePickSettingKey),
+]);
 
 /** Why a caller that is not the person may not make this `account_settings` write, or null when it may. */
 export function personOnlyAccountSettingRefusal(
@@ -595,7 +603,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's lanes, saved chats, copies, backups and jobs are read from any folder
   // (`ade cloud lanes|chats|sessions|backups|jobs|project`); `lane_keep` only restarts an idle clock.
   cloud: [
-    "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
+    "access", "status", "list", "hours", "limits", "sleep", "wake", "computer_sign_in", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
     "pending_approvals", "respond_approval",
     "runner_status", "runner_ensure", "runner_stop",
@@ -788,20 +796,21 @@ export const BOTS_CALL_READ_METHODS = [
 /**
  * Canonical `bots.call` methods that must never wake a resting DAEX Cloud scout
  * or reset an awake scout's idle sleep timer: every read method plus non-waking
- * lifecycle/cleanup/warmup hooks.
+ * lifecycle/cleanup/warmup hooks. What the person does themselves (Stop, closing
+ * a card, a file on a message) wakes it, as in any cloud chat.
  */
 export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>([
   ...BOTS_CALL_READ_METHODS,
   "ensureSession",
-  "chat.interrupt",
-  "chat.dismissPendingInput",
   "chat.cancelStart",
   "chat.heldStart",
-  "chat.saveTempAttachment",
   "chat.terminalResize",
   "chat.terminalDispose",
   "chat.warmupModel",
   "chat.prewarmDraft",
+  // Hanging up: a computer already at rest has no call left to end.
+  "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
 ]);
 
 /** `bots.call` methods only the person's own client may send. */
@@ -826,6 +835,16 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   // Which accounts and models a scout may fall back to, and spending another
   // account's limit now, are the person's choices. So is a reaction: it is shown as theirs.
   "chat.setFallbackChain", "chat.continueUsageLimitOnAlternate", "chat.resumeUsageLimitNow", "chat.reactToMessage",
+  // The card that says the scout couldn't reconnect: Try again or Start fresh thread is the person's pick.
+  "chat.recoverContinuity",
+  // Live voice calls use the person's own microphone and account spend.
+  "chat.startCodexRealtime",
+  "chat.getCodexRealtimeState",
+  "chat.stopCodexRealtime",
+  "chat.startGeminiVoice",
+  "chat.executeGeminiVoiceTool",
+  "chat.syncGeminiVoiceState",
+  "chat.stopGeminiVoice",
 ] as const;
 
 export type BotsCallCaller = {
@@ -1189,6 +1208,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // `ade devices use|current`: the caller's own chat's device sources (self-scoped by the RPC server).
     "getDeviceSources",
     "setDeviceSource",
+    // Where iPhone, Android and Mac app work runs. An agent reads and asks; only the person sets it.
+    "getDevicePick",
+    "askDevicePick",
+    "setDevicePick",
     "createSession",
     "deleteSession",
     // Settings › Recently deleted (`ade chat deleted`). Agents may list and
@@ -1592,8 +1615,9 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // person first (the RPC server stamps who asks). Never the key.
   cloud: [
     // `status` is the whole account in one read (plan, hours, disk, lanes,
-    // sizes, agent limits, canStartLane); no key, no wake, no spend.
-    "access", "status", "list", "hours", "sleep", "wake", "resize", "update",
+    // sizes, canStartLane); no key, no wake, no spend. `limits` and
+    // `set_limits` read and save the always-allow rules.
+    "access", "status", "list", "hours", "sleep", "wake", "computer_sign_in", "resize", "update",
     "delete", "limits", "set_limits",
     // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.
     "health",

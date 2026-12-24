@@ -1,7 +1,7 @@
 import { discardBody } from "../sinkUtils";
 import { notifyProjectChanges } from "../accountProjects/changes";
 import { tip, upstreamUrl } from "./gitProxy";
-import { changeHostedDeletion, createHostedProject, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
+import { changeHostedDeletion, createHostedProject, hostedDailyLimitReached, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
@@ -11,7 +11,7 @@ import { readCloudSettings } from "../cloud/settings";
 import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
-import { CREATION_GRACE_MS, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
+import { CREATION_GRACE_MS, FIRST_COMMIT, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
 import { publishDirect } from "./publishDirect";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
@@ -23,11 +23,12 @@ const notFound = () => fail("not_found", "Project not found.", 404);
 
 async function changeCursor(env: CloudEnv & { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, ctx?: ExecutionContext) {
   const cursor = await readAccountProjectsCursor(env.DB, userId);
-  const notify = notifyProjectChanges(env, userId, cursor);
-  if (ctx) ctx.waitUntil(notify);
-  else await notify;
+  await notifyProjectChanges(env, userId, cursor, ctx && ((promise) => ctx.waitUntil(promise)));
   return cursor;
 }
+
+/** How long a retry waits for the creation it repeats: inside the 8 s that released web apps listen. */
+const CREATION_WAITS_MS = [500, 1_000, 1_500, 2_000];
 
 async function create(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
@@ -42,13 +43,20 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     return fail("bad_request", "Choose a valid project and branch name.", 400);
   }
   if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
-  // Concurrent retries must not create a second provider repository.
+  // Concurrent retries must not create a second provider repository. One still at work is waited for, not refused.
   const replay = async () => {
     if (!requestId) return null;
-    const row = await env.DB.prepare("select project_id, slug, state from daex_hosted_repos where user_id = ? and create_request_id = ?")
+    const read = () => env.DB.prepare("select project_id, slug, state from daex_hosted_repos where user_id = ? and create_request_id = ?")
       .bind(userId, requestId).first<{ project_id: string; slug: string; state: string }>();
+    let row = await read();
+    for (const wait of CREATION_WAITS_MS) {
+      if (row?.state !== "creating") break;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      row = await read();
+    }
     if (!row) return null;
-    if (row.state === "creating") return fail("creation_in_progress", "Project creation is still in progress. Retry shortly.", 409);
+    // Not a 4xx: a released iPhone app reads that as final, forgets this id, and its next try makes a second project.
+    if (row.state === "creating") return fail("creation_in_progress", "Project creation is still in progress. Retry shortly.", 503);
     const project = await readProject(env.DB, userId, row.project_id);
     if (row.state !== "active" || !project || project.removedAt != null || project.host !== "daex") return notFound();
     return json({ project, remoteUrl: remoteUrl(env, row.slug), cursor: await readAccountProjectsCursor(env.DB, userId) });
@@ -82,6 +90,8 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     if (winner) return winner;
     if (await env.DB.prepare("select 1 from account_erasures where user_id = ? union all select 1 from cloud_blocks where user_id = ?")
       .bind(userId, userId).first()) return accountBlocked();
+    // The try that held this request id failed while this one waited for it: that is no daily limit.
+    if (!await hostedDailyLimitReached(env.DB, userId, day)) return fail("creation_failed", "The project wasn't made. Try again.", 503);
     captureArtifactsEvent(
       env,
       waitUntil,
@@ -97,7 +107,7 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   try {
     const result = await storage.create(slug, { setDefaultBranch: branch }) as { remote?: string } | undefined;
     created = true;
-    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now, result?.remote);
+    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, result?.remote);
     await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
       defaultBranch: branch, canonicalRepoKey: null, repoId: null }, id, now);
   } catch (error) {
@@ -139,7 +149,12 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   id: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   if (await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return accountBlocked();
-  if (action === "hosted") return create(request, env, userId, body, now, ctx);
+  if (action === "hosted") {
+    const task = create(request, env, userId, body, now, ctx);
+    // The app can stop listening first. The creation still ends, and a retry gets its project.
+    ctx?.waitUntil(task.then(() => {}, () => {}));
+    return task;
+  }
   const row = await hostedRow(env, userId, id);
   const publishing = action.startsWith("publish/");
   if (publishing && !row) {
@@ -189,17 +204,15 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   return response;
 }
 
-// A new project without a computer can start with one empty commit. Git's
-// object and pack checksums use SHA-1. Only these two tiny objects are local.
-async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now: number, remote?: string) {
+// A new project without a computer starts with one empty commit (`FIRST_COMMIT`).
+// Git's pack checksum uses SHA-1. Only the commit and its empty tree are in it.
+async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, remote?: string) {
   const repo = await artifacts(env)!.get(slug);
   try {
+    const { oid } = FIRST_COMMIT;
     const enc = new TextEncoder();
-    const author = "DAEX <noreply@ade-app.dev> " + Math.floor(now / 1000) + " +0000";
-    const commit = enc.encode("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor " + author + "\ncommitter " + author + "\n\nInitial commit\n");
+    const commit = enc.encode(FIRST_COMMIT.text);
     const hash = async (data: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.digest("SHA-1", data));
-    const oid = Array.from(await hash(new Uint8Array([...enc.encode("commit " + commit.length + "\0"), ...commit])),
-      (b) => b.toString(16).padStart(2, "0")).join("");
     const deflate = async (data: Uint8Array<ArrayBuffer>) => {
       const compressed = new Blob([data]).stream().pipeThrough(new CompressionStream("deflate"));
       return new Uint8Array(await new Response(compressed).arrayBuffer());
