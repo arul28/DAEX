@@ -570,7 +570,7 @@
     },
     "apps/ios/ADETests/ADETests.swift": {
       "no-ios-ui-or-sleep-test": 1,
-      "no-kitchen-sink-test": 14892
+      "no-kitchen-sink-test": 14868
     },
     "apps/ios/ADETests/ChatLaunchTests.swift": {
       "no-ios-ui-or-sleep-test": 2,
