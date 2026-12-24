@@ -24,7 +24,7 @@ import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoG
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
-import { makeAbortError, sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
+import { linkAbortSignal, makeAbortError, sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
@@ -282,6 +282,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
    */
   const metroUses = new Map<string, number>();
   const metroActive = new Map<string, number>();
+  const metroStopGeneration = new Map<string, number>();
+  const activeDevBuildControllers = new Map<string, Set<AbortController>>();
   const changeActive = (key: string, delta: number) => {
     const next = (metroActive.get(key) ?? 0) + delta;
     if (next > 0) metroActive.set(key, next);
@@ -360,9 +362,27 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     return { dir: plan.dir, logPath };
   }
 
+  function abortDevBuildsForKeys(keys: string[]): void {
+    for (const key of keys) {
+      const controllers = activeDevBuildControllers.get(key);
+      if (controllers) {
+        for (const controller of controllers) {
+          controller.abort(makeAbortError("The Expo preview stopped before its iOS build finished."));
+        }
+        activeDevBuildControllers.delete(key);
+      }
+    }
+  }
+
   async function stopKeys(keys: string[]): Promise<void> {
-    await Promise.all(keys.map((key) => metro.stop(key)));
-    for (const key of keys) metroLanes.delete(key);
+    for (const key of keys) {
+      metroStopGeneration.set(key, (metroStopGeneration.get(key) ?? 0) + 1);
+    }
+    abortDevBuildsForKeys(keys);
+    await Promise.all(keys.map(async (key) => {
+      await metro.stop(key);
+      if (!metro.get(key)) metroLanes.delete(key);
+    }));
   }
 
   /**
@@ -405,114 +425,159 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     node: ExpoNodeRuntime;
     port: number;
     derivedData: string;
+    key: string;
+    metroPid: number;
+    stopGeneration: number;
   }): Promise<string> {
     const { appDir, detection, node } = input;
-    const iosDir = path.join(appDir, "ios");
-    // A committed `ios/` is the person's native project: build it as it is. A
-    // missing or generated one is (re)made from app.json by prebuild.
-    const committedIos = detection.hasIosDir && !(await isGeneratedNativeDir(appDir, "ios"));
-    const hasDynamicConfig = EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
-    if (!detection.hasIosDir && !detection.bundleIdentifier && !hasDynamicConfig) {
-      throw new ExpoPreviewError(
-        `app.json has no expo.ios.bundleIdentifier, which a compiled build needs. Add one (for example "com.example.${path.basename(appDir).toLowerCase().replace(/[^a-z0-9]/gu, "")}") and run again.`,
-        "needs_bundle_id",
-      );
+    const buildController = new AbortController();
+    const unlinkDispose = linkAbortSignal(disposeController.signal, buildController);
+    let controllers = activeDevBuildControllers.get(input.key);
+    if (!controllers) {
+      controllers = new Set<AbortController>();
+      activeDevBuildControllers.set(input.key, controllers);
     }
-    const logDir = path.dirname(input.derivedData);
-    await fs.promises.mkdir(input.derivedData, { recursive: true });
-    if (!committedIos) {
-      try {
-        // Pods are installed below, where a missing CocoaPods gets its own answer.
-        await deps.run(node.nodePath, [input.cliScript, "prebuild", "--platform", "ios", "--no-install"], {
-          cwd: appDir,
-          env: expoChildEnv(node, { CI: "1", EXPO_NO_GIT_STATUS: "1" }),
-          stallTimeoutMs: PREBUILD_STALL_MS,
-          logPath: path.join(logDir, "expo-prebuild.log"),
-        });
-      } catch (error) {
-        throw new ExpoPreviewError(`expo prebuild failed: ${errorText(error)}`, "build_failed");
+    controllers.add(buildController);
+    const assertBuildActive = (): void => {
+      assertNotDisposed();
+      if (
+        buildController.signal.aborted
+        || (metroStopGeneration.get(input.key) ?? 0) !== input.stopGeneration
+        || !metroLanes.has(input.key)
+        || metro.get(input.key)?.pid !== input.metroPid
+      ) {
+        throw new ExpoPreviewError("The Expo preview stopped before its iOS build finished.", "build_failed");
       }
-    }
-    // Pods follow the native dependencies: after a prebuild (it may add a
-    // module), and whenever `Pods/Manifest.lock` no longer matches `Podfile.lock`.
-    const podsCurrent = committedIos && (await podsMatchLockfile(iosDir));
-    if (fs.existsSync(path.join(iosDir, "Podfile")) && !podsCurrent) {
-      const hasPod = await deps.run("pod", ["--version"], { cwd: iosDir, timeoutMs: 30_000 }).then(() => true, () => false);
-      if (!hasPod) {
+    };
+    try {
+      assertBuildActive();
+      const iosDir = path.join(appDir, "ios");
+      // A committed `ios/` is the person's native project: build it as it is. A
+      // missing or generated one is (re)made from app.json by prebuild.
+      const committedIos = detection.hasIosDir && !(await isGeneratedNativeDir(appDir, "ios"));
+      const hasDynamicConfig = EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
+      if (!detection.hasIosDir && !detection.bundleIdentifier && !hasDynamicConfig) {
         throw new ExpoPreviewError(
-          "This app's iOS build needs CocoaPods, which this Mac does not have. Install it (brew install cocoapods), then run again.",
-          "needs_cocoapods",
+          `app.json has no expo.ios.bundleIdentifier, which a compiled build needs. Add one (for example "com.example.${path.basename(appDir).toLowerCase().replace(/[^a-z0-9]/gu, "")}") and run again.`,
+          "needs_bundle_id",
         );
       }
+      const logDir = path.dirname(input.derivedData);
+      await fs.promises.mkdir(input.derivedData, { recursive: true });
+      if (!committedIos) {
+        assertBuildActive();
+        try {
+          // Pods are installed below, where a missing CocoaPods gets its own answer.
+          await deps.run(node.nodePath, [input.cliScript, "prebuild", "--platform", "ios", "--no-install"], {
+            cwd: appDir,
+            env: expoChildEnv(node, { CI: "1", EXPO_NO_GIT_STATUS: "1" }),
+            stallTimeoutMs: PREBUILD_STALL_MS,
+            logPath: path.join(logDir, "expo-prebuild.log"),
+            signal: buildController.signal,
+          });
+        } catch (error) {
+          assertBuildActive();
+          throw new ExpoPreviewError(`expo prebuild failed: ${errorText(error)}`, "build_failed");
+        }
+      }
+      // Pods follow the native dependencies: after a prebuild (it may add a
+      // module), and whenever `Pods/Manifest.lock` no longer matches `Podfile.lock`.
+      const podsCurrent = committedIos && (await podsMatchLockfile(iosDir));
+      if (fs.existsSync(path.join(iosDir, "Podfile")) && !podsCurrent) {
+        assertBuildActive();
+        const hasPod = await deps.run("pod", ["--version"], { cwd: iosDir, timeoutMs: 30_000 }).then(() => true, () => false);
+        if (!hasPod) {
+          throw new ExpoPreviewError(
+            "This app's iOS build needs CocoaPods, which this Mac does not have. Install it (brew install cocoapods), then run again.",
+            "needs_cocoapods",
+          );
+        }
+        try {
+          await deps.run("pod", ["install"], {
+            cwd: iosDir,
+            env: expoChildEnv(node, { LANG: "en_US.UTF-8" }),
+            stallTimeoutMs: PREBUILD_STALL_MS,
+            logPath: path.join(logDir, "expo-pod-install.log"),
+            signal: buildController.signal,
+          });
+        } catch (error) {
+          assertBuildActive();
+          throw new ExpoPreviewError(`pod install failed: ${errorText(error)}`, "build_failed");
+        }
+      }
+      assertBuildActive();
+      const container = findXcodeContainer(iosDir);
+      if (!container) throw new ExpoPreviewError(`No Xcode project in ${iosDir} after prebuild.`, "build_failed");
+      let scheme: string | null;
       try {
-        await deps.run("pod", ["install"], {
-          cwd: iosDir,
-          env: expoChildEnv(node, { LANG: "en_US.UTF-8" }),
-          stallTimeoutMs: PREBUILD_STALL_MS,
-          logPath: path.join(logDir, "expo-pod-install.log"),
-        });
-      } catch (error) {
-        throw new ExpoPreviewError(`pod install failed: ${errorText(error)}`, "build_failed");
-      }
-    }
-    const container = findXcodeContainer(iosDir);
-    if (!container) throw new ExpoPreviewError(`No Xcode project in ${iosDir} after prebuild.`, "build_failed");
-    let scheme: string | null;
-    try {
-      const { stdout } = await deps.run("xcodebuild", ["-list", "-json", container.flag, container.path], { cwd: appDir, timeoutMs: 120_000 });
-      scheme = pickScheme(stdout, container.path);
-    } catch (error) {
-      throw new ExpoPreviewError(`xcodebuild -list failed for ${container.path}: ${errorText(error)}`, "build_failed");
-    }
-    if (!scheme) throw new ExpoPreviewError(`No app scheme in ${container.path}.`, "build_failed");
-    const buildLog = path.join(logDir, "expo-xcodebuild.log");
-    assertNotDisposed();
-    let releaseGate: (() => void) | null = null;
-    const pendingTeardowns: Promise<void>[] = [];
-    try {
-      releaseGate = await sharedXcodeBuildGate.acquire({
-        kind: "build",
-        label: `expo ${scheme} (${container.path})`,
-        signal: disposeController.signal,
-      });
-      assertNotDisposed();
-      await deps.run(
-        "xcodebuild",
-        [container.flag, container.path, "-scheme", scheme, "-configuration", "Debug", "-sdk", "iphonesimulator",
-          "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", input.derivedData, "build"],
-        {
+        const { stdout } = await deps.run("xcodebuild", ["-list", "-json", container.flag, container.path], {
           cwd: appDir,
-          // The app loads its JS from this Metro port (React Native reads it at build time).
-          env: expoChildEnv(node, { RCT_METRO_PORT: String(input.port) }),
-          stallTimeoutMs: XCODEBUILD_STALL_MS,
-          logPath: buildLog,
-          signal: disposeController.signal,
-          onTeardownPending: (done) => {
-            pendingTeardowns.push(done);
+          timeoutMs: 120_000,
+          signal: buildController.signal,
+        });
+        scheme = pickScheme(stdout, container.path);
+      } catch (error) {
+        assertBuildActive();
+        throw new ExpoPreviewError(`xcodebuild -list failed for ${container.path}: ${errorText(error)}`, "build_failed");
+      }
+      if (!scheme) throw new ExpoPreviewError(`No app scheme in ${container.path}.`, "build_failed");
+      const buildLog = path.join(logDir, "expo-xcodebuild.log");
+      let releaseGate: (() => void) | null = null;
+      const pendingTeardowns: Promise<void>[] = [];
+      try {
+        assertBuildActive();
+        releaseGate = await sharedXcodeBuildGate.acquire({
+          kind: "build",
+          label: `expo ${scheme} (${container.path})`,
+          signal: buildController.signal,
+        });
+        assertBuildActive();
+        await deps.run(
+          "xcodebuild",
+          [container.flag, container.path, "-scheme", scheme, "-configuration", "Debug", "-sdk", "iphonesimulator",
+            "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", input.derivedData, "build"],
+          {
+            cwd: appDir,
+            // The app loads its JS from this Metro port (React Native reads it at build time).
+            env: expoChildEnv(node, { RCT_METRO_PORT: String(input.port) }),
+            stallTimeoutMs: XCODEBUILD_STALL_MS,
+            logPath: buildLog,
+            signal: buildController.signal,
+            onTeardownPending: (done) => {
+              pendingTeardowns.push(done);
+            },
           },
-        },
-      );
-    } catch (error) {
-      assertNotDisposed();
-      throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${buildLog}`, "build_failed");
+        );
+        assertBuildActive();
+      } catch (error) {
+        assertBuildActive();
+        throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${buildLog}`, "build_failed");
+      } finally {
+        if (releaseGate) {
+          const release = releaseGate;
+          if (pendingTeardowns.length > 0) void Promise.all(pendingTeardowns).finally(release);
+          else release();
+        }
+      }
+      // This app's own DerivedData: its product is the scheme's app, or the only one.
+      const productsDir = path.join(input.derivedData, "Build", "Products", "Debug-iphonesimulator");
+      const apps = (await fs.promises.readdir(productsDir).catch(() => [] as string[])).filter((entry) => entry.endsWith(".app"));
+      assertBuildActive();
+      const app = apps.find((entry) => entry === `${scheme}.app`) ?? (apps.length === 1 ? apps[0] : undefined);
+      if (!app) {
+        throw new ExpoPreviewError(
+          `xcodebuild finished, but ${productsDir} has ${apps.length ? `several apps (${apps.join(", ")}) and none is ${scheme}.app` : "no .app"}.`,
+          "build_failed",
+        );
+      }
+      return path.join(productsDir, app);
     } finally {
-      if (releaseGate) {
-        const release = releaseGate;
-        if (pendingTeardowns.length > 0) void Promise.all(pendingTeardowns).finally(release);
-        else release();
+      unlinkDispose();
+      controllers.delete(buildController);
+      if (controllers.size === 0 && activeDevBuildControllers.get(input.key) === controllers) {
+        activeDevBuildControllers.delete(input.key);
       }
     }
-    // This app's own DerivedData: its product is the scheme's app, or the only one.
-    const productsDir = path.join(input.derivedData, "Build", "Products", "Debug-iphonesimulator");
-    const apps = (await fs.promises.readdir(productsDir).catch(() => [] as string[])).filter((entry) => entry.endsWith(".app"));
-    const app = apps.find((entry) => entry === `${scheme}.app`) ?? (apps.length === 1 ? apps[0] : undefined);
-    if (!app) {
-      throw new ExpoPreviewError(
-        `xcodebuild finished, but ${productsDir} has ${apps.length ? `several apps (${apps.join(", ")}) and none is ${scheme}.app` : "no .app"}.`,
-        "build_failed",
-      );
-    }
-    return path.join(productsDir, app);
   }
 
   async function preview(args: AppleExpoPreviewArgs = {}): Promise<AppleExpoPreviewResult & { logPath?: string | null; installLogPath?: string | null }> {
@@ -569,6 +634,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
 
     const key = metroKey(laneId, appDir);
     assertNotDisposed();
+    const previewStopGeneration = metroStopGeneration.get(key) ?? 0;
     metroLanes.set(key, { laneId, projectDir: appDir, appName: expoAppDisplayName(appDir) });
     changeActive(key, 1);
     let server: Awaited<ReturnType<typeof metro.start>>;
@@ -656,6 +722,9 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           port: server.port,
           // One folder per app, so two apps in a lane never mix their products.
           derivedData: path.join(deps.derivedDataPath(root), path.relative(root, appDir) || "app"),
+          key,
+          metroPid: server.pid,
+          stopGeneration: previewStopGeneration,
         });
         mark("build");
         // Disposed during the build: launching now would restart simulator work nothing will stop.

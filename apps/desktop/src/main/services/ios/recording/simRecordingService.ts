@@ -574,8 +574,16 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     error: (event, meta) => deps.logger?.warn?.(event, meta),
   };
   const demoEngines = deps.demoEngines ?? createDemoEngineSet({ logger: demoLogger });
+  type PendingRecordingStart = {
+    laneId: string;
+    udid: string;
+    chatSessionId: string | null;
+    startedAt: string;
+    cancelReason: null | "requested" | "device-off" | "released";
+    settled: Promise<void>;
+  };
   const active = new Map<string, ActiveRecording>();
-  const pendingStarts = new Set<{ laneId: string; udid: string; abortedForDeviceOff: boolean }>();
+  const pendingStarts = new Set<PendingRecordingStart>();
   /**
    * Stops still running, by lane. A stop leaves `active` at once, but making
    * the demo takes seconds; a second `record-stop` in that time waits for
@@ -786,7 +794,31 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     // The helper writes the raw recording (wall clock, nothing drawn, nothing
     // cut); the stop turns it into the demo at `target` and deletes it.
     const rawPath = rawPathFor(target);
-    const pendingEntry = { laneId: args.laneId, udid: args.udid, abortedForDeviceOff: false };
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const pendingEntry: PendingRecordingStart = {
+      laneId: args.laneId,
+      udid: args.udid,
+      chatSessionId: args.chatSessionId,
+      startedAt: new Date().toISOString(),
+      cancelReason: null,
+      settled,
+    };
+    const isCancelled = (): boolean => disposed || pendingEntry.cancelReason !== null;
+    const shouldSendCancelStop = (): boolean => (
+      disposed ? disposeStopRemote : pendingEntry.cancelReason !== null
+    );
+    const cancelledMessage = (): string => (
+      disposed
+        ? "The recording service has been disposed."
+        : pendingEntry.cancelReason === "requested"
+          ? "Recording was stopped before it finished starting."
+          : pendingEntry.cancelReason === "released"
+            ? "The simulator was released before recording finished starting."
+            : "The simulator powered off before recording finished starting."
+    );
     let pendingOp: { transport: SimHelperTransport; release: () => void } | null = null;
     let scopeToken: SharedRecordingClaimToken | null = null;
     let scopeTokenTransferred = false;
@@ -795,6 +827,24 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       const transport = pendingOp?.transport ?? requireTransport();
       pendingStarts.add(pendingEntry);
       scopeToken = claimScopeOwner(args.udid, args.laneId);
+
+      const compensateCancelledStart = async (sendStop: boolean): Promise<void> => {
+        if (sendStop) {
+          await transport.send({ type: "record-stop", udid: args.udid }).catch((stopError: unknown) => {
+            if (helperErrorCode(stopError) === "not-recording") return;
+            warn("apple.recording.dispose_pending_stop_failed", {
+              id,
+              udid: args.udid,
+              error: String(stopError),
+            });
+          });
+        }
+        try {
+          fs.rmSync(rawPath, { force: true });
+        } catch {
+          // Best-effort cleanup of raw output from an aborted start.
+        }
+      };
 
       const sendStart = () => transport.send({
         type: "record-start",
@@ -809,12 +859,22 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       try {
         reply = await sendStart();
       } catch (error) {
-        if (disposed || pendingEntry.abortedForDeviceOff) {
-          throw new AppleRecordingUnavailableError(
-            disposed
-              ? "The recording service has been disposed."
-              : "The simulator powered off before recording finished starting.",
-          );
+        if (isCancelled()) {
+          // A client timeout removes the pending request without cancelling
+          // native recording on a shared helper, so compensate before freeing
+          // the claim and helper lease. Likewise, if a pre-existing unowned
+          // orphan rejected the start while a stop/release/device-off arrived,
+          // stop that unowned orphan before rejecting.
+          const code = helperErrorCode(error);
+          if (code === "timeout") {
+            await compensateCancelledStart(shouldSendCancelStop());
+          } else if (code === "already-recording" && pendingEntry.cancelReason !== null) {
+            const ownedLocally = [...active.values()].some((entry) => entry.record.udid === args.udid);
+            if (!ownedLocally && !otherScopeOwner(args.udid)) {
+              await compensateCancelledStart(shouldSendCancelStop());
+            }
+          }
+          throw new AppleRecordingUnavailableError(cancelledMessage());
         }
         if (helperErrorCode(error) !== "already-recording") throw error;
         // The helper holds a recording on this device. If one of this service's
@@ -834,38 +894,27 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           throw new AppleDeviceAlreadyRecordingError({ laneId: concurrentOtherOwner.laneId, udid: args.udid });
         }
         await reclaimHelperRecording(args.udid, "orphan-on-start", transport);
-        if (disposed || pendingEntry.abortedForDeviceOff) {
-          throw new AppleRecordingUnavailableError(
-            disposed
-              ? "The recording service has been disposed."
-              : "The simulator powered off before recording finished starting.",
-          );
-        }
-        reply = await sendStart();
-      }
-      if (disposed || pendingEntry.abortedForDeviceOff) {
-        // Disposal or device power-off happened while `record-start` was in
-        // flight: send a compensating native stop using the retained lease and
-        // never publish sidecars, active entries, or timers.
-        if (pendingEntry.abortedForDeviceOff || disposeStopRemote) {
-          await transport.send({ type: "record-stop", udid: args.udid }).catch((error: unknown) => {
-            warn("apple.recording.dispose_pending_stop_failed", {
-              id,
-              udid: args.udid,
-              error: String(error),
-            });
-          });
+        if (isCancelled()) {
+          throw new AppleRecordingUnavailableError(cancelledMessage());
         }
         try {
-          fs.rmSync(rawPath, { force: true });
-        } catch {
-          // Best-effort cleanup of raw output from an aborted start.
+          reply = await sendStart();
+        } catch (retryError) {
+          if (isCancelled()) {
+            if (helperErrorCode(retryError) === "timeout") {
+              await compensateCancelledStart(shouldSendCancelStop());
+            }
+            throw new AppleRecordingUnavailableError(cancelledMessage());
+          }
+          throw retryError;
         }
-        throw new AppleRecordingUnavailableError(
-          disposed
-            ? "The recording service has been disposed."
-            : "The simulator powered off before recording finished starting.",
-        );
+      }
+      if (isCancelled()) {
+        // Disposal, explicit stop, device release, or power-off happened while
+        // `record-start` was in flight: send a compensating native stop using
+        // the retained lease and never publish sidecars, active entries, or timers.
+        await compensateCancelledStart(shouldSendCancelStop());
+        throw new AppleRecordingUnavailableError(cancelledMessage());
       }
 
       const maxDurationMs = args.mode === "auto"
@@ -911,6 +960,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         scopeToken,
       });
       scopeTokenTransferred = true;
+      pendingStarts.delete(pendingEntry);
       uncollected.begin(args.laneId, id);
       void reply;
       notify(args.laneId, "started", record);
@@ -919,6 +969,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       pendingStarts.delete(pendingEntry);
       if (!scopeTokenTransferred) releaseScopeOwner(scopeToken);
       pendingOp?.release();
+      resolveSettled();
     }
   };
 
@@ -1424,6 +1475,25 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     async stop(args) {
       const discard = args.discard === true && args.keep !== true;
       const entry = active.get(args.laneId);
+      const ownPending = entry
+        ? []
+        : [...pendingStarts].filter((pending) => pending.laneId === args.laneId);
+      if (ownPending.length > 0) {
+        for (const pending of ownPending) {
+          if (pending.chatSessionId && args.chatSessionId && pending.chatSessionId !== args.chatSessionId) {
+            throw new AppleRecordingOwnedBySessionError({
+              laneId: args.laneId,
+              owner: pending.chatSessionId,
+              startedAt: pending.startedAt,
+            });
+          }
+        }
+        for (const pending of ownPending) {
+          pending.cancelReason ??= "requested";
+        }
+        await Promise.all(ownPending.map((pending) => pending.settled));
+        return null;
+      }
       const inFlight = entry ? null : stoppingLanes.get(args.laneId);
       if (inFlight) {
         const ended = await inFlight;
@@ -1478,31 +1548,36 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     },
 
     async stopDevice(args) {
+      const lanes = disposed
+        ? []
+        : [...active].filter(([, entry]) => entry.record.udid === args.udid).map(([laneId]) => laneId);
+      if (lanes.length > 0) {
+        let stopped: SimRecording | null = null;
+        for (const laneId of lanes) {
+          stopped = await stopActive(laneId, { reason: args.reason });
+        }
+        return stopped;
+      }
+      const matchedPending: Promise<void>[] = [];
+      for (const pending of pendingStarts) {
+        if (pending.udid !== args.udid) continue;
+        if (!disposed) pending.cancelReason ??= args.reason;
+        matchedPending.push(pending.settled);
+      }
+      if (matchedPending.length > 0) {
+        await Promise.all(matchedPending);
+        return null;
+      }
       if (disposed) return null;
-      const lanes = [...active].filter(([, entry]) => entry.record.udid === args.udid).map(([laneId]) => laneId);
-      if (lanes.length === 0) {
-        let matchedPending = false;
-        for (const pending of pendingStarts) {
-          if (pending.udid !== args.udid) continue;
-          matchedPending = true;
-          if (args.reason === "device-off") pending.abortedForDeviceOff = true;
-        }
-        if (matchedPending) return null;
-        const other = otherScopeOwner(args.udid);
-        if (other) {
-          // If the simulator itself is powering off, let the owning project
-          // stop and finalize its recording cleanly; never steal another
-          // project's live recording merely because this project released it.
-          return args.reason === "device-off" ? other.stopForDeviceOff() : null;
-        }
-        if (!deps.transport) return null;
-        return reclaimHelperRecording(args.udid, args.reason);
+      const other = otherScopeOwner(args.udid);
+      if (other) {
+        // If the simulator itself is powering off, let the owning project
+        // stop and finalize its recording cleanly; never steal another
+        // project's live recording merely because this project released it.
+        return args.reason === "device-off" ? other.stopForDeviceOff() : null;
       }
-      let stopped: SimRecording | null = null;
-      for (const laneId of lanes) {
-        stopped = await stopActive(laneId, { reason: args.reason });
-      }
-      return stopped;
+      if (!deps.transport) return null;
+      return reclaimHelperRecording(args.udid, args.reason);
     },
 
     async list(args) {

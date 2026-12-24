@@ -8190,10 +8190,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           helperPid: helperForStart.pid() ?? null,
         };
         if (runtime.remoteStreamStartGeneration !== startGeneration) {
-          // A newer remote start superseded this one. Clean up `device.udid`
-          // unless this runtime or another lane/project still owns it.
+          // Check synchronously BEFORE any await: if this runtime still owns
+          // `device.udid` (a newer same-device start is pending/active),
+          // provisionally record the live capture without yielding so a
+          // concurrent stop/dispose cannot race across an await, and so a
+          // later timeout/failure on the replacement cannot orphan it.
+          if (runtimeOwnsStream(runtime, device.udid, "remote")) {
+            if (!runtime.remoteStream) {
+              runtime.remoteStream = startedRemote;
+            }
+            return remoteStreamStatus(runtime, runtime.remoteStream);
+          }
           await stopOrphanedRemote();
-          return remoteStreamStatus(runtime, runtime.remoteStream ?? startedRemote);
+          return runtime.remoteStream
+            ? remoteStreamStatus(runtime, runtime.remoteStream)
+            : remoteStreamStatus(runtime, startedRemote);
         }
         runtime.remoteStream = startedRemote;
         return remoteStreamStatus(runtime, startedRemote);
@@ -8324,12 +8335,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         },
       };
       if (runtime.localStreamStartGeneration !== startGeneration) {
+        // Check synchronously BEFORE any await: if this runtime still owns
+        // `device.udid` (a newer same-device start is pending/active),
+        // provisionally record the live capture without yielding so a
+        // concurrent stop/dispose cannot race across an await, and so a
+        // later timeout/failure on the replacement cannot orphan it.
+        if (runtimeOwnsStream(runtime, device.udid, "local")) {
+          if (!runtime.streamStatus.running) {
+            runtime.streamStatus = startedStatus;
+            emit({ type: "stream-started", status: runtime.streamStatus });
+          }
+          return runtime.streamStatus;
+        }
         await sendCaptureStopIfUnowned(helperForStart, device.udid, "local");
-        return runtime.streamStatus.running
-          ? runtime.streamStatus
-          : runtimeOwnsStream(runtime, device.udid, "local")
-            ? startedStatus
-            : runtime.streamStatus;
+        return runtime.streamStatus;
       }
       runtime.streamRequestContext = {
         requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
