@@ -54,19 +54,19 @@ export function isUnmadeCloudHome(home: BotHome | null): boolean {
  * made for it (its home doesn't name it yet, or it moved away and the computer
  * is still there; the server hands that one back instead of making another).
  * No `machine` means there is none only once the list was `read`: one that
- * failed, or that came back without the computers, says nothing about them.
+ * failed (the last refresh too), or came back without the computers, says
+ * nothing about them.
  */
 export function useScoutCloudComputer(bot: BotSummary, on: boolean): { machine: CloudMachine | null; list: "reading" | "failed" | "read" } {
-  const { result, loadError } = useCloudMachines(on);
+  const { result, loading, loadError } = useCloudMachines(on);
   if (!on) return { machine: null, list: "read" };
-  if (!result) return { machine: null, list: loadError ? "failed" : "reading" };
-  if (result.state === "not_connected") return { machine: null, list: "read" };
-  if (result.state !== "ok" || result.computersUnread) return { machine: null, list: "failed" };
+  const answered = result?.state === "ok" && !result.computersUnread;
   const home = bot.home?.kind === "cloud" && !isUnmadeCloudHome(bot.home) ? bot.home : null;
-  const machine = result.machines.find((entry) => home
+  const machine = (answered ? result.machines : []).find((entry) => home
     ? entry.instanceId === home.instanceId || sameMachineKey(entry.machineKey ?? null, home.machineKey)
     : entry.botId === bot.id) ?? null;
-  return { machine, list: "read" };
+  if (machine || (answered && !loadError)) return { machine, list: "read" };
+  return { machine: null, list: loading || (!result && !loadError) ? "reading" : "failed" };
 }
 
 /** Whether DAEX Cloud is making this scout's computer now, from any of the person's devices. */
@@ -82,12 +82,12 @@ function useSizeFacts(account: CloudAccountState | null) {
   const priced = useMemo(() => (cloudPricingOf(account) ? { view: cloudAdsViewOf(account) } : null), [account]);
   const price = (tier: CloudTier) => cloudRateText(cloudTierRatePair(tier), priced?.view ?? null, words);
   // On: the server's price for this computer, which can be the full one while ads are on, and why. Else its size's.
-  const priceOf = (machine: CloudMachine | null, tier: CloudTier) => {
+  const priceOf = (machine: CloudMachine | null, tier: CloudTier): { text: string; reason: string | null } => {
     const listed = machine?.state === "running" ? cloudComputerPriceOf(account, machine.instanceId) : null;
-    if (!listed) return price(tier);
+    if (!listed) return { text: price(tier), reason: null };
     const view = priced?.view ?? null;
     const reason = cloudFullPriceReasonLine(listed, view);
-    return reason ? `${cloudPriceNowRate(listed, words)}. ${reason}` : cloudPriceNowText(listed, view, words);
+    return { text: reason ? cloudPriceNowRate(listed, words) : cloudPriceNowText(listed, view, words), reason };
   };
   return { tiers, words, priced, price, priceOf };
 }
@@ -147,7 +147,7 @@ export function ScoutCloudSizeKept({ account, machine }: { account: CloudAccount
       <div className="min-w-0 flex-1">
         <div className="text-[12.5px] font-medium text-fg">{tier ? `${tier.label} · ${tier.cpu} CPU · ${tier.memoryGb} GB` : "Its cloud computer"}</div>
         <div className="text-[11px] text-[var(--kit-text-3)]">
-          {["Goes back to its computer", tier ? priceOf(machine, tier) : null].filter(Boolean).join(". ")}
+          {["Goes back to its computer", tier ? priceOf(machine, tier).text : null].filter(Boolean).join(". ")}
         </div>
       </div>
     </div>
@@ -170,7 +170,10 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
   const tier = made
     ? machine ? cloudTierOfMachine(machine, tiers) : null
     : tiers.find((entry) => entry.id === scoutCloudSizeOf(home)) ?? null;
-  const specs = tier ? `Linux · ${tier.cpu} CPU · ${tier.memoryGb} GB · ${priceOf(machine, tier)}` : null;
+  const cost = tier ? priceOf(machine, tier) : null;
+  const specs = tier && cost
+    ? [`Linux · ${tier.cpu} CPU · ${tier.memoryGb} GB · ${cost.text}`, cost.reason].filter(Boolean).join(". ")
+    : null;
   const hint = error
     ? <span style={{ color: "var(--kit-crit)" }}>{error}</span>
     : specs ?? (made && !machine && list !== "reading" ? `Couldn't read its size from ${BRAND.CLOUD_NAME}.` : "Reading its size…");
