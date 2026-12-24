@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { freezeCloudComputerForSleep, liftCloudSleepFreeze } from "./cloudDeleteFreeze";
 import { cloudKeepAwakePaths, createCloudKeepAwake } from "./cloudKeepAwake";
 
 describe("cloud busy-state freshness & live RPC", () => {
@@ -242,6 +243,52 @@ describe("the steps before the idle sleep", () => {
       expect(computer.seen).toMatchObject({ saves: 1, asks: 0, wakes: 1 });
     } finally {
       computer.end();
+    }
+  });
+
+  it("the save after a wake with no work gets its pings, also long after the last work", async () => {
+    let long = true;
+    const computer = idleComputer({ save: (pass) => { if (long) pass(60 * minute); long = false; } });
+    try {
+      await computer.checks(4);
+      computer.seen.pings.length = 0;
+      await computer.checks(5);
+      expect(computer.seen).toMatchObject({ saves: 2, asks: 1 });
+      expect(computer.seen.pings.length).toBeGreaterThan(0);
+    } finally {
+      computer.end();
+    }
+  });
+
+  // Data contract with the provider: any request to the wake address wakes the computer.
+  it("the person's Sleep waits for a ping that is out, and no check sends another", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-sleep-ping-"));
+    const { dir, wakeUrl } = cloudKeepAwakePaths(home);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(wakeUrl, JSON.stringify({ instanceId: "thisbox001", url: "https://wake-abc.agent37.app" }));
+    const pings: Array<() => void> = [];
+    const keepAwake = createCloudKeepAwake({
+      env: { ADE_CLOUD_INSTANCE_ID: "thisbox001" },
+      adeHome: home,
+      fetch: () => new Promise((resolve) => pings.push(() => resolve(new Response(null, { status: 502 })))),
+      readBusy: async () => ({ busy: true, reasons: ["chat"] }),
+    });
+    try {
+      const check = keepAwake.tick();
+      await vi.waitFor(() => expect(pings).toHaveLength(1));
+      freezeCloudComputerForSleep();
+      let landed = false;
+      const wait = keepAwake.pingsLanded().then(() => { landed = true; });
+      await Promise.resolve();
+      expect(landed).toBe(false);
+      pings[0]!();
+      await Promise.all([wait, check]);
+      await keepAwake.tick();
+      expect(pings).toHaveLength(1);
+    } finally {
+      liftCloudSleepFreeze();
+      keepAwake.dispose();
+      fs.rmSync(home, { recursive: true, force: true });
     }
   });
 

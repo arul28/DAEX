@@ -969,6 +969,7 @@ import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyD
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
+import { createSyncRemoteUse } from "./services/power/syncRemoteUse";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
@@ -36985,33 +36986,13 @@ async function runServe(
   const noteRemoteInteraction = (): void => {
     lastRemoteInteractionAtMs = Date.now();
   };
-  /**
-   * A phone's command or terminal typing over the sync channel: the same rule
-   * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard. A live screen a person
-   * drives is told to the server too, which waits for it in a launch's sign-in
-   * wait: nothing else reports it. A chat or a terminal is in the activity report.
-   */
-  const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
-    if (use === "terminal_input") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
-      return;
-    }
-    if (!cloudKeepAwakeModule) return;
-    const dot = use.action.indexOf(".");
-    if (dot <= 0) return;
-    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
-    if (kind === "work") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
-      if (cloudKeepAwakeModule.isStillWatchingCall(domain, action)) void cloudRest?.noteRemoteWork();
-    } else if (kind === "typing") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) cloudKeepAwake.noteTyping();
-    }
-  };
+  /** What phones and DAEX on the web do over the sync channel (`syncRemoteUse.ts`). */
+  const syncRemoteUse = createSyncRemoteUse({
+    keepAwake: cloudKeepAwake,
+    rest: cloudRest,
+    rules: cloudKeepAwakeModule,
+    noteInteraction: noteRemoteInteraction,
+  });
   // Work the busy list can't see (a first clone, a push). Held while it runs
   // and counted as use when it ends: the checks come once a minute, so work
   // that fits between two of them would otherwise leave no trace, and the
@@ -37812,7 +37793,7 @@ async function runServe(
         droppedDeviceListeners.add(listener);
         return () => droppedDeviceListeners.delete(listener);
       },
-      onRemoteUse: noteSyncRemoteUse,
+      onRemoteUse: syncRemoteUse.onRemoteUse,
       // A lane share guest goes to its project's host (the router set below).
       routeLaneShareGuest: async (handoff) => (await sharedSyncListener?.routeLaneShareGuest(handoff)) ?? false,
       projectCatalogProvider: machineProjectCatalogProvider,
@@ -38215,12 +38196,9 @@ async function runServe(
       }),
       personalChatScope,
       // A save from the web or the phone is work, and keeps a cloud machine awake.
-      onRemoteFileWrite: () => {
-        noteRemoteInteraction();
-        void cloudKeepAwake?.noteUse();
-      },
+      onRemoteFileWrite: syncRemoteUse.onRemoteFileWrite,
       // The phone's commands and terminal typing count as a desktop's calls do.
-      onRemoteUse: noteSyncRemoteUse,
+      onRemoteUse: syncRemoteUse.onRemoteUse,
     },
   });
   simulatorReclaimScopes = () => scopeRegistry.listReady().map((scope) => ({
@@ -39995,7 +39973,7 @@ async function runServe(
             const runtimes = await bootedRuntimes();
             // `--chats-only` (an older server's Sleep) saves no lane backups: the sleep waits for this prepare.
             const saveForRest = chatsOnly ? null : cloudRest?.saveBeforeStop ?? null;
-            return await prepareCloudComputerToStop({
+            const prepared = prepareCloudComputerToStop({
               runtimes,
               timeoutMs,
               logger: headlessProjectLogger,
@@ -40005,6 +39983,9 @@ async function runServe(
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
+            // Its freeze holds from here on, so no new ping starts.
+            if (forSleep) await Promise.all([prepared, cloudKeepAwake.pingsLanded()]);
+            return await prepared;
           }
         : null,
       unfreezeCloudComputer: cloudKeepAwake

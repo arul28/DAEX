@@ -30,7 +30,7 @@ import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/
 import { BOTS_CALL_NON_WAKING_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActionAccess";
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
-import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
+import { cloudFreezeHolds, cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
 
 /**
  * Every busy reason, and whether a move waits for it before it deletes this
@@ -655,6 +655,8 @@ export type CloudKeepAwake = {
     waitingOnPerson?: boolean;
     updatedAt: number;
   }>;
+  /** Ends when no ping is out any more (at most `PING_TIMEOUT_MS`): the person's Sleep waits for it, or a late one wakes the computer again. */
+  pingsLanded(): Promise<void>;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -699,8 +701,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let busyReadSeq = 0;
   let latestPersistedSeq = 0;
   let lastPingAt: number | null = null;
-  /** The last ping that work asked for (the boot counts as one), for `CLOUD_REST_STEPS_PING_MS`. */
+  /** The last ping that work asked for (the boot and each wake count as one), for `CLOUD_REST_STEPS_PING_MS`. */
   let lastWorkPingAt = now();
+  /** The pings still out, for `pingsLanded`. */
+  const pingsOut = new Set<Promise<boolean>>();
   /** Work noted since the last check took it. Kept until one does, however late it runs. */
   let usedSinceTick = false;
   /** Real use since the last check (`noteUse`), as opposed to typing alone (`noteTyping`). */
@@ -819,9 +823,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   /**
    * A wake (or the end of an idle sleep that did not happen): a fresh stretch
    * awake with its full idle wait, and `onWoke` (messages queued meanwhile, timers).
+   * `slept`: it did sleep, so the next rest save gets its pings again. A refused
+   * sleep gets none, or the pings would hold a paid computer awake for good.
    */
-  const woke = (at: number): void => {
+  const woke = (at: number, slept: boolean): void => {
     wakeSign();
+    if (slept) lastWorkPingAt = at;
     noteHeldReasons([], at);
     lastBusyAt = at;
     awakeSince = at;
@@ -863,7 +870,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     const askedMsAgo = current.askedAt == null ? null : now() - current.askedAt;
     options.logger?.info("cloud.idle_sleep_freeze_lifted", { why, askedMsAgo });
     if (why === "did_not_sleep") options.logger?.warn("cloud.idle_sleep_did_not_happen", { askedMsAgo, askOpen: sleepAskedAt != null });
-    if (why !== "came_work") woke(now());
+    if (why !== "came_work") woke(now(), why === "woke");
   };
 
   /**
@@ -1177,7 +1184,13 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     }
   };
 
-  const ping = async (url: string): Promise<boolean> => {
+  const ping = (url: string): Promise<boolean> => {
+    const sent = sendPing(url);
+    pingsOut.add(sent);
+    void sent.finally(() => pingsOut.delete(sent));
+    return sent;
+  };
+  const sendPing = async (url: string): Promise<boolean> => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), PING_TIMEOUT_MS);
     try {
@@ -1272,7 +1285,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (disposed) return;
       if (rest.slept()) {
         options.logger?.info("cloud.idle_steps_cut_by_sleep", {});
-        woke(now());
+        woke(now(), true);
         return;
       }
       // Work noted while the save ran wins: sleep waits for the next idle stretch.
@@ -1476,7 +1489,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       } else {
         waitingOnPersonSince = null;
       }
-      if (state.busy && url) {
+      // Never into the person's own Sleep: a ping that lands after it wakes the computer.
+      if (state.busy && url && !cloudFreezeHolds("sleep", now())) {
         lastPingOk = await ping(url);
         lastPingAt = now();
         // The look for queued messages is no work by itself (a message it finds notes its use). Every
@@ -1509,7 +1523,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         if (gapWake && !(freeze.watch && options.readSleepState)) endFreeze("woke");
       } else if (askedToSleep || gapWake) {
         // A wake: messages queued while it slept go now (`cloudChatMessageQueue.ts`).
-        woke(at);
+        woke(at, gapWake);
       }
       lastTickAt = at;
       noteHeldReasons(state.reasons, at);
@@ -1729,6 +1743,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     },
     refreshState,
     readBusyState,
+    async pingsLanded() {
+      await Promise.all(pingsOut);
+    },
     tick,
   };
 }
