@@ -6493,6 +6493,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   var cloudServerReadFinished = false
   /// The last read of the account server's computers got no answer.
   var cloudServerLastReadFailed = false
+  /// `cloudServerInstances` holds the last read's answer: a computer missing
+  /// from it doesn't exist. Set with the list, so later than `cloudServerReadFinished`.
+  var cloudComputersKnown = false
   /// ADE Cloud computers the phone asked to wake for an open that still
   /// waits for them. The opened chat says "Waking <name>…" meanwhile.
   @Published private(set) var wakingCloudMachineKeys: Set<String> = []

@@ -104,7 +104,7 @@ struct BotMovePage: View {
       }
 
       if bot.home?.isCloud == true {
-        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
+        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && syncPublishes.service.cloudComputersKnown && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
           BotCloudSizeRow(bot: bot)
         }
       }

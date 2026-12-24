@@ -110,7 +110,7 @@ enum BotsPreviewData {
 
   static func loadStore() {
     CloudPreviews.seedPaidAccount()
-    SyncMenuSafePublisher.shared.service.cloudServerReadFinished = true
+    SyncMenuSafePublisher.shared.service.cloudComputersKnown = true
     BotsStore.shared.loadFixtureRows(rows, homes: homes)
   }
 

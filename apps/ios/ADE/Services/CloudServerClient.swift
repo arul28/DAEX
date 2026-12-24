@@ -239,6 +239,8 @@ struct CloudServerInstance: Decodable, Equatable {
   /// The lane's project (`github.com/owner/repo`).
   var projectOrigin: String? { fact("ade_project_origin")?.lowercased() }
   var isAwake: Bool { status == "running" && !idleSaving }
+  /// It uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops.
+  var isCharged: Bool { status == "running" || status == "restarting" || status == "updating" }
   /// Already starting or updating: its ADE answers soon, with no wake of its own.
   var isComingUp: Bool { status == "starting" || status == "waking" || status == "updating" }
   /// Updating its image (manual, idle, or on wake).

@@ -208,7 +208,7 @@ private struct BotCloudSizeFacts: View {
   let title: String?
   let later: String?
   let refusal: String?
-  /// The computer itself once it exists: on, it shows the server's price for it.
+  /// The computer itself once it exists: using credits, it shows the server's price for it.
   var computer: CloudServerInstance?
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
@@ -216,8 +216,8 @@ private struct BotCloudSizeFacts: View {
     let account = cloudStore.account
     let shape = "Linux · \(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB"
     let ad = CloudAdPriceWords(account)
-    // On, it can pay the full price while ads are on, and says why. Else its size's price.
-    let listed = computer?.isAwake == true ? ad?.pricing.computer(computer?.id).map { CloudShownPrice(computer: $0, mac: false) } : nil
+    // Using credits, it can pay the full price while ads are on, and says why. Else its size's price.
+    let listed = computer?.isCharged == true ? ad?.pricing.computer(computer?.id).map { CloudShownPrice(computer: $0, mac: false) } : nil
     let reason = listed.flatMap { ad?.reasonLine($0) }
     let price = listed.flatMap { reason == nil ? ad?.priceNow($0) : ad?.rateNow($0) }
       ?? CloudStartWords.linuxPrice(tier, words: CloudBalanceWords(account), ad: ad)

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState, type CloudMachine } from "../../../shared/adeCloud";
+import { cloudCatalogOf, cloudHoursLeftMilli, cloudStatusCharged, type CloudAccountState, type CloudMachine } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import {
   cloudAdsViewOf,
@@ -81,9 +81,9 @@ function useSizeFacts(account: CloudAccountState | null) {
   const words = useMemo(() => cloudUnitWords(account), [account]);
   const priced = useMemo(() => (cloudPricingOf(account) ? { view: cloudAdsViewOf(account) } : null), [account]);
   const price = (tier: CloudTier) => cloudRateText(cloudTierRatePair(tier), priced?.view ?? null, words);
-  // On: the server's price for this computer, which can be the full one while ads are on, and why. Else its size's.
+  // Using credits: the server's price for this computer, which can be the full one while ads are on, and why. Else its size's.
   const priceOf = (machine: CloudMachine | null, tier: CloudTier): { text: string; reason: string | null } => {
-    const listed = machine?.state === "running" ? cloudComputerPriceOf(account, machine.instanceId) : null;
+    const listed = machine && cloudStatusCharged(machine.status) ? cloudComputerPriceOf(account, machine.instanceId) : null;
     if (!listed) return { text: price(tier), reason: null };
     const view = priced?.view ?? null;
     const reason = cloudFullPriceReasonLine(listed, view);
@@ -141,14 +141,16 @@ export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false
 export function ScoutCloudSizeKept({ account, machine }: { account: CloudAccountState | null; machine: CloudMachine }) {
   const { tiers, priceOf } = useSizeFacts(account);
   const tier = cloudTierOfMachine(machine, tiers);
+  const cost = tier ? priceOf(machine, tier) : null;
   return (
     <div className="ade-scout-size" data-testid="bot-move-cloud-kept">
       <MachinePlatformLogo platform="linux" size={18} />
       <div className="min-w-0 flex-1">
         <div className="text-[12.5px] font-medium text-fg">{tier ? `${tier.label} · ${tier.cpu} CPU · ${tier.memoryGb} GB` : "Its cloud computer"}</div>
         <div className="text-[11px] text-[var(--kit-text-3)]">
-          {["Goes back to its computer", tier ? priceOf(machine, tier).text : null].filter(Boolean).join(". ")}
+          {["Goes back to its computer", cost?.text].filter(Boolean).join(". ")}
         </div>
+        {cost?.reason ? <div className="text-[11px] text-[var(--kit-text-3)]">{cost.reason}</div> : null}
       </div>
     </div>
   );

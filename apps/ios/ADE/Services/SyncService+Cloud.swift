@@ -1333,6 +1333,7 @@ extension SyncService {
     cloudJoinedKeysAsked = []
     cloudServerReadFinished = false
     cloudServerLastReadFailed = false
+    cloudComputersKnown = false
     cloudServerInstances = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
@@ -1623,12 +1624,21 @@ extension SyncService {
     }
   }
 
+  private func noteCloudComputersKnown(_ known: Bool) {
+    guard cloudComputersKnown != known else { return }
+    objectWillChange.send()
+    cloudComputersKnown = known
+  }
+
   private func readCloudServer(force: Bool) async {
     guard let owner = AccountService.shared.currentPairingAuthorization,
           let client = await cloudServerClient() else {
       // Signed out there is nothing to read; signed in, the list was not read.
       // An account change cancels this read: it says nothing about the next account.
-      if !Task.isCancelled, AccountService.shared.isSignedIn { cloudServerLastReadFailed = true }
+      if !Task.isCancelled, AccountService.shared.isSignedIn {
+        cloudServerLastReadFailed = true
+        noteCloudComputersKnown(false)
+      }
       return
     }
     // Lanes deleted and chats changed after this tick are newer than this read's answer.
@@ -1687,6 +1697,7 @@ extension SyncService {
     let previousReadFailed = cloudServerLastReadFailed
     let nextReadFailed = instances == nil
     cloudServerLastReadFailed = nextReadFailed
+    if nextReadFailed { noteCloudComputersKnown(false) }
     if instances != nil, !cloudServerReadFinished {
       // Views that tell own computers from cloud ones read again now. A
       // failed read leaves it unset: an unknown computer is not yet the
@@ -1702,6 +1713,7 @@ extension SyncService {
       }
       guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
       cloudServerInstances = kept
+      noteCloudComputersKnown(true)
       // Note these computers as ADE Cloud: every machine row names them "ADE Cloud".
       CloudLaneComputerLabels.noteServerInstances(cloudServerInstances)
       // The focused cloud computer is no longer on the account server (not
@@ -2372,9 +2384,6 @@ extension SyncService {
   }
 
   /// The account server's row for the computer behind a fleet key.
-  /// The last read of the account's computers answered: one missing from `cloudServerInstances` doesn't exist.
-  var cloudComputersKnown: Bool { cloudServerReadFinished && !cloudServerLastReadFailed }
-
   func cloudServerInstance(fleetKey: String?) -> CloudServerInstance? {
     guard let fleetKey, let accountKey = cloudAccountMachineKey(fleetKey: fleetKey) else { return nil }
     return cloudServerInstances.first { $0.machineKey?.lowercased() == accountKey.lowercased() }
