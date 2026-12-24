@@ -372,6 +372,59 @@ extension SyncService {
     try await sendChatLaunchAction("chat.startLaunchNow", launchId: launchId)
   }
 
+  /// `startChatLaunchNow` for a cloud launch the phone knows only from the
+  /// account server: sent to the launch's own computer, in its copy of the
+  /// project. The computer is connected already (`connectLaunchedCloudComputer`);
+  /// its project list may land a moment later.
+  func startCloudLaunchNow(launchId: String, instanceId: String, origin: String?) async throws {
+    guard let accountKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else {
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "This chat's computer is gone. Retry starts the chat again."])
+    }
+    let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
+    let identity = workRepoIdentity(originUrl: origin)
+    let giveUpAt = ContinuousClock.now.advanced(by: .seconds(20))
+    var target: (projectId: String, rootPath: String?)?
+    while target == nil {
+      // The computer the app is on needs the name too: the tabs may show
+      // another of its projects, or an account project no copy serves.
+      var listed: [(projectId: String, rootPath: String?, identity: String?)] = []
+      if fleetKey == focusedMachineKey {
+        for project in projects {
+          listed.append((project.id, project.rootPath, workRepoIdentity(owner: project.repoOwner, name: project.repoName)))
+        }
+      } else {
+        for project in machineFleet?.connection(for: fleetKey)?.rosterProjects ?? [] {
+          let markedId = syncFleetMarkedProjectId(machineKey: fleetKey, projectId: project.projectId)
+          listed.append((markedId, project.rootPath, workRepoIdentity(originUrl: project.repoOriginUrl)))
+        }
+      }
+      var match = listed.first { identity != nil && $0.identity == identity }
+      // A launch's computer holds one project; a kept one may hold more.
+      if match == nil, listed.count == 1 { match = listed.first }
+      // A computer that names no repository: the project the tabs show there.
+      if match == nil, fleetKey == focusedMachineKey {
+        match = listed.first { $0.projectId == activeProjectId && $0.identity == nil }
+      }
+      if let match {
+        target = (match.projectId, match.rootPath)
+      } else if ContinuousClock.now >= giveUpAt || Task.isCancelled {
+        throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The chat's computer hasn't listed its project yet. Try again in a moment."])
+      } else {
+        try await Task.sleep(for: .milliseconds(250))
+      }
+    }
+    let response = try await performCommandRequest(
+      action: "chat.startLaunchNow",
+      args: ["launchId": launchId],
+      disconnectOnTimeout: false,
+      targetProjectId: target?.projectId,
+      targetProjectRootPath: target?.rootPath
+    )
+    guard response is [String: Any] else {
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The computer no longer has this start. Retry starts the chat again."])
+    }
+  }
+
   /// Delete the launch: the host removes the lane (local + remote branch,
   /// worktree) and the chat. A launch the host never saw is dropped locally.
   func cancelChatLaunch(launchId: String) async throws {
@@ -743,11 +796,14 @@ extension SyncService {
           // awake and sends nothing; once it sleeps, the next ask starts it. The
           // server never starts one that is already coming up, so asking again
           // each round costs one list read, not a second start.
-          guard case .failed(let message) = await self.wakeCloudMachineThroughServer(
+          let message: String
+          switch await self.wakeCloudMachineThroughServer(
             machineKey: accountKey,
             name: name ?? "the \(Brand.cloudName) computer",
             reason: .userMessage
-          ) else {
+          ) {
+          case .failed(let words), .unreachable(let words): message = words
+          case .started, .skipped:
             // Listed awake or coming up: a freeze that ended keeps no link of
             // its own coming back on the backoff, so the round tries it now.
             await self.retryCloudLinkDuringFreeze(fleetKey: fleetKey, accountMachineKey: accountKey)
