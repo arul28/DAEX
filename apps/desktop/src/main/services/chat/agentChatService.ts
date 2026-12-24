@@ -97252,6 +97252,8 @@ export function createAgentChatService(args: {
       (entry) => entry.identityKey !== "cto" && sessionScoutOwnerNow(entry.sessionId) === botId,
     );
     for (const child of ownChildren) {
+      // A delete never waits by itself: many in a row would block DAEX.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       await deleteSession({ sessionId: child.sessionId }, { remember: false });
       deleted += 1;
     }
