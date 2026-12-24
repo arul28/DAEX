@@ -8410,8 +8410,8 @@ function codexThreadIdentityEnv(env: NodeJS.ProcessEnv): Record<string, string> 
 const CODEX_INLINE_COMMAND_TIMEOUT_MS = 10_000;
 const CODEX_STALL_RECONCILE_TIMEOUT_MS = 10_000;
 const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
-/** How long Codex has to name the turn of a shell command after it took the command. */
-const CODEX_SHELL_TURN_START_TIMEOUT_MS = 2_000;
+/** How long Codex has to name the turn of a shell command after it took the command: 2 s was too short for a busy one. */
+const CODEX_SHELL_TURN_START_TIMEOUT_MS = CODEX_REQUEST_TIMEOUT_MS;
 /** What a Cursor start throws when a Stop came during it. */
 const CURSOR_START_STOPPED = "Cursor session interrupted.";
 /** How long a message waits for a Stop that still runs in its chat. */
@@ -41274,8 +41274,9 @@ export function createAgentChatService(args: {
           // Codex answers `{}` and names the turn in the `turn/started` that
           // follows, which takes it as this chat's turn (0.177).
           const giveUpAt = performance.now() + CODEX_SHELL_TURN_START_TIMEOUT_MS;
-          while (runtime.awaitingTurnStart && performance.now() < giveUpAt) await sleepMs(10);
+          while (runtime.awaitingTurnStart && managed.runtime === runtime && performance.now() < giveUpAt) await sleepMs(10);
           if (runtime.awaitingTurnStart) {
+            if (managed.runtime !== runtime) throw new Error("Codex stopped before the command started.");
             runtime.awaitingTurnStart = false;
             completeInlineCodexSlash(runtime.stopRequestedDuringTurnStart
               ? "Codex did not say which turn runs this command, so Stop could not end it. It can still be running."
@@ -108833,6 +108834,8 @@ export function createAgentChatService(args: {
       const moveRefusal = moveDue ? await moveChatOffRemovedAccount(managed) : null;
       if (stopping) await waitForRunningStop(sessionId);
       if (serviceDisposed) throw new Error(`Chat session '${sessionId}' was closed during shutdown.`);
+      // Closed during the wait: this turn must not open it again.
+      if (stopping && managed.closed) throw new AdeExpectedError(`Chat session '${sessionId}' was closed.`, "user");
       if (moveRefusal) throw new AdeExpectedError(moveRefusal, "user");
     }
     if (sessionTurnCollectors.has(sessionId)) {

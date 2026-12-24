@@ -824,7 +824,7 @@ armed for restart.
   turn ends and Codex gets no request; while Codex takes it, that turn is
   interrupted, and the next message waits until it has ended. The same holds
   for `/review` and a shell command (`!`). Codex answers a shell command with
-  no turn id, so DAEX waits up to 2 s for the `turn/started` that names it.
+  no turn id, so DAEX waits up to 30 s for the `turn/started` that names it.
   Codex accepts an interrupt a moment before the turn ends, so its Stop counts as
   running until that end (`stopStillRuns`). If Codex does not end the turn in 10 s,
   DAEX ends it (`endStoppedCodexTurn`), and the message runs in a new process.

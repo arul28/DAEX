@@ -783,6 +783,18 @@ describe("a Stop, and the next message at once", () => {
     expect(written("error").map((event) => event.message)).toEqual(codex === "goes" ? [expect.stringContaining("exited")] : []);
   });
 
+  it("an automation that waits for a Stop does not open a chat that the person closes meanwhile", async () => {
+    const { service, sessionId } = await stopChat({ provider: "codex", model: "gpt-5.4" });
+    mockState.codexResponseOverrides.set("turn/interrupt", {});
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+    await service.interrupt({ sessionId });
+    const automation = service.runSessionTurn({ sessionId, text: "second" }).catch((error: Error) => error.message);
+    await service.dispose({ sessionId });
+    expect(await automation).toContain("was closed");
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("ended");
+  });
+
   it.each([
     { provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" },
     { provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" },
