@@ -291,6 +291,16 @@ actions and anything machine-wide. The account pairing is the trust boundary.
   replay (`isReplaySafeAdeAction`) runs again while the machine comes back,
   for about a minute (a cloud computer restarting for a disk grow takes about
   15 s), then answers or fails with the last error.
+- **A cloud computer that sleeps under a call** (`throughSleep`). Its connection
+  looks open and no answer comes, no new one opens, or it refuses work with
+  `computer_sleeping`. A send with its `clientSendId`, a read and a child's
+  report ask the account after 3 s of silence instead of waiting for the ping.
+  The computer is started and the call goes once more. A send that may have
+  arrived goes again only to a brain that already ran when it first went out
+  (`mayRepeatSend`: the ids live in its memory). After a restart, or for any
+  other write, the answer says it may have run and was not sent again. While
+  the computer refuses or still reads as running, tries go on for up to a
+  minute (a Mac: 5).
 - **Identity.** Each request carries a `remoteCaller` claim; the target binds it
   to the authenticated paired device as `remote:<device>:<chat>`
   (`foreignCallerSessionId`). A local process claiming `ade-agent-remote` without

@@ -101,6 +101,14 @@ export type PooledConnection = {
   inFlight: number;
   /** Pings the connection while it is quiet; a missed ping drops it. */
   heartbeat: ReturnType<typeof setInterval> | null;
+  /**
+   * A time (this machine's clock) by which the brain there already ran, from
+   * the uptime it said as the connection opened; null when it said none.
+   * Never too early: its uptime stops while the computer sleeps, so the real
+   * start can only be before it. A brain that ran before a send still knows
+   * that send (`agentMachineBridge.ts`).
+   */
+  brainRanBy: number | null;
 };
 
 /** The liveness `ping` in flight per client, shared by every check that runs meanwhile. */
@@ -505,6 +513,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     const budget = createRemoteLaunchBudget(CONNECT_BUDGET_MS);
     // Set by the handshake of the transport that is kept.
     let targetCapabilities: Record<string, unknown> | null = null;
+    let brainRanBy: number | null = null;
     const target: RemoteRuntimeTarget = {
       id: `${options.poolId}:${machine.machineKey}`,
       name: machineName(machine),
@@ -551,6 +560,8 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
               ? initialized.capabilities
               : null;
             targetCapabilities = capabilities;
+            const uptimeMs = info?.uptimeMs;
+            brainRanBy = typeof uptimeMs === "number" && Number.isFinite(uptimeMs) ? Date.now() - uptimeMs : null;
             const required = options.requiredCapability ?? null;
             if (
               (info?.multiProject !== true && capabilities?.projects !== true)
@@ -601,6 +612,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
       idleTimer: null,
       inFlight: 0,
       heartbeat: null,
+      brainRanBy,
     };
     client.onDisconnect(() => dropConnection(hostDeviceId, entry));
     state.open.set(machine.machineKey, entry);

@@ -38,6 +38,7 @@ import {
   type RemoteCallerClaim,
 } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { AdeAccountMachine } from "../../../../desktop/src/shared/types/account";
+import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { withTimeout } from "../../lib/remoteLaunchBudget";
 import type { ExternalWakeDeliveryResult } from "../../../../desktop/src/main/services/chat/externalChats";
 import {
@@ -63,7 +64,14 @@ import { CLEANUP_ADE_TOOLS, isAdeToolWrite } from "../../adeToolAccess";
 import { isRuntimeTransportTimeoutError } from "../../../../desktop/src/shared/runtimeErrors";
 import { remoteActionResult } from "./agentRemoteRpc";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CLOUD_WAKE_START_MS, WOKEN_MAC_CONNECT_WAIT_MS } from "../../../../desktop/src/shared/wokenMachine";
+import { CLIENT_SEND_DEDUPE_MS, normalizeClientSendId } from "../../../../desktop/src/main/services/chat/chatClientSendLedger";
+import {
+  CLOUD_FREEZE_LINUX_CALL_WAIT_MS,
+  CLOUD_FREEZE_MAC_CALL_WAIT_MS,
+  CLOUD_FREEZE_RETRY_MS,
+  CLOUD_WAKE_START_MS,
+  WOKEN_MAC_CONNECT_WAIT_MS,
+} from "../../../../desktop/src/shared/wokenMachine";
 
 const AGENT_PAIRED_STORE_FILE = "agent-paired-machines.json";
 /** Checkout picks one process remembers (`preferCheckoutWithCopy`): one per machine, repository and chat. */
@@ -192,6 +200,22 @@ export type AgentMachineRoster =
  */
 const MACHINE_DROP_REPLAY_DELAYS_MS = [1_000, 4_000, 10_000, 20_000, 25_000] as const;
 
+/**
+ * A call that may go again waits this long for any sign of a cloud computer
+ * before the account is asked whether it sleeps, and then asks at this pace.
+ * A computer that fell asleep a moment ago closes nothing: its connection
+ * looks open until the pool's own ping gives it up, about 25 s later.
+ */
+const ASLEEP_FIRST_LOOK_MS = 3_000;
+const ASLEEP_LOOK_EVERY_MS = 5_000;
+/**
+ * How long a Linux computer may refuse work around its sleep: the freeze of
+ * the person's Sleep outlives a sleep it did not notice, by up to 50 s.
+ */
+const CLOUD_SLEEP_REFUSAL_WAIT_MS = 60_000;
+/** The last part of `CLIENT_SEND_DEDUPE_MS`, in which a send is not repeated any more: it could arrive too late. */
+const SEND_REPEAT_MARGIN_MS = 60_000;
+
 /** Whether a call only reads, so running it again after a dropped connection is safe: an action the runtime pools would replay. */
 function replaySafeCall(input: MachineCallRequest): boolean {
   if (input.clone || input.method.trim() !== "ade/actions/call" || !isRecord(input.params)) return false;
@@ -199,6 +223,38 @@ function replaySafeCall(input: MachineCallRequest): boolean {
   if (input.params.name !== "run_ade_action" || !toolArgs) return false;
   return typeof toolArgs.domain === "string" && typeof toolArgs.action === "string"
     && isReplaySafeAdeAction(toolArgs.domain, toolArgs.action);
+}
+
+/**
+ * Whether a call is a message to a chat that carries its client's id
+ * (`clientSendId`): the brain there writes a message once per id, so the same
+ * call may go again after a lost answer (`mayRepeatSend` says when).
+ */
+function sendWithId(input: MachineCallRequest): boolean {
+  if (input.clone || !isRecord(input.params)) return false;
+  const method = input.method.trim();
+  let args: unknown = null;
+  if (method === "personalChats.call" && input.params.action === "send") args = input.params.args;
+  if (method === "ade/actions/call" && input.params.name === "run_ade_action" && isRecord(input.params.arguments)) {
+    const { domain, action, args: actionArgs } = input.params.arguments;
+    if (domain === "chat" && (action === "messageSession" || action === "sendMessage")) args = actionArgs;
+  }
+  return isRecord(args) && normalizeClientSendId(args.clientSendId) !== null;
+}
+
+/**
+ * Whether the brain on this connection surely knows a send that may have
+ * reached it at `sentAt`: it drops a repeat of an id it has seen, it ran
+ * already at that time (the ids live in its memory: a computer that slept
+ * keeps them, one that restarted lost them), and the id is still remembered.
+ */
+function mayRepeatSend(
+  entry: { capabilities: Record<string, unknown> | null; brainRanBy: number | null },
+  sentAt: number,
+): boolean {
+  return entry.capabilities?.clientSendDedupe === true
+    && entry.brainRanBy !== null && entry.brainRanBy <= sentAt
+    && Date.now() - sentAt < CLIENT_SEND_DEDUPE_MS - SEND_REPEAT_MARGIN_MS;
 }
 
 /**
@@ -254,8 +310,11 @@ export class MachineWakeTimeoutError extends Error {
 /** What a call that starts a sleeping cloud computer reports while it waits (`MachineCallRequest.onWakeProgress`). */
 export type MachineWakeProgress = {
   machine: string;
-  /** `starting`: the start was asked; `waiting`: still waiting (every 15 s); `online`: it came online. */
-  state: "starting" | "waiting" | "online";
+  /**
+   * `starting`: the start was asked; `waiting`: still waiting (every 15 s); `online`: it came online.
+   * `settling`: nothing was started; its own sleep is under way, or just ended, and it takes no work yet.
+   */
+  state: "starting" | "waiting" | "online" | "settling";
   mac: boolean;
   elapsedMs: number;
   budgetMs: number;
@@ -338,18 +397,39 @@ const MACHINE_CALL_OUTER_MARGIN_MS = 60_000;
  * How long the caller of `machines.call` (the CLI) waits for its answer: every
  * budget the brain spends on it in turn, plus a margin. The command's own
  * budget (`clampMachineCallTimeout`); when the call may start a sleeping cloud
- * computer, the start request itself (`wakeForUse`: its retries, then a start
+ * computer, that budget again for a call that goes a second time
+ * (`throughSleep`), the longest wait for a sleep under way, the start request itself (`wakeForUse`: its retries, then a start
  * that answers once the computer reached its new state), the longest wait to
  * show online (a Mac's, since the caller can't tell the kind) and the
  * connects retried after it; under `--clone`, the clone there. So the caller
  * never gives up while the brain still waits or the command still runs.
  */
 export function machineCallOuterBudgetMs(input: { timeoutMs?: number; label?: string | null; mayWake: boolean; clone?: boolean }): number {
-  return clampMachineCallTimeout(input.timeoutMs, input.label)
-    + (input.mayWake ? CLOUD_WAKE_START_MS + WOKEN_MAC_ONLINE_WAIT_MS + WOKEN_MACHINE_CONNECT_RETRY_MS : 0)
+  const callMs = clampMachineCallTimeout(input.timeoutMs, input.label);
+  return callMs
+    + (input.mayWake ? callMs + CLOUD_FREEZE_MAC_CALL_WAIT_MS + CLOUD_WAKE_START_MS + WOKEN_MAC_ONLINE_WAIT_MS + WOKEN_MACHINE_CONNECT_RETRY_MS : 0)
     + (input.clone ? MACHINE_CLONE_TIMEOUT_MS : 0)
     + MACHINE_CALL_OUTER_MARGIN_MS;
 }
+
+/** One call's way to its machine, over every try (`throughSleep`). */
+type CallAttempt = {
+  /** What was asked, for the sentence of a lost answer: "chat.messageSession". */
+  label: string;
+  /** The machine the first try picked. */
+  machine: AdeAccountMachine | null;
+  /** Whether the call may start a sleeping cloud computer. */
+  mayWake: boolean;
+  /** When it first went out; null while nothing was sent. */
+  sentAt: number | null;
+  /** This try sent it. */
+  sentNow: boolean;
+  /** The account said the computer sleeps: start it before dialing, whatever the machine list says. */
+  asleep: boolean;
+  onWakeProgress?: MachineCallRequest["onWakeProgress"];
+};
+const newAttempt = (label: string, onWakeProgress?: MachineCallRequest["onWakeProgress"]): CallAttempt =>
+  ({ label, machine: null, mayWake: false, sentAt: null, sentNow: false, asleep: false, onWakeProgress });
 
 export type AgentMachineBridge = ReturnType<typeof createAgentMachineBridge>;
 
@@ -532,18 +612,20 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
    * call `mayWake`. The account still lists a cloud computer online for a few
    * minutes after it falls asleep, so the first dial can time out: it is
    * started then, once, and dialed again. A call that may not wake asks
-   * `refuseIfAsleep` (which throws to refuse) before it fails. Null when the
-   * machine is offline and nothing started it.
+   * `refuseIfAsleep` (which throws to refuse) before it fails. `asleep`: the
+   * account just said it sleeps, so it is started before any dial. Null when
+   * the machine is offline and nothing started it.
    */
   const acquireWaking = async (
     target: AdeAccountMachine,
     args: {
       mayWake: boolean;
+      asleep?: boolean;
       wake: (machine: AdeAccountMachine) => Promise<AdeAccountMachine | null>;
       refuseIfAsleep?: (machine: AdeAccountMachine) => Promise<void>;
     },
   ): Promise<{ machine: AdeAccountMachine; entry: Awaited<ReturnType<typeof pool.acquire>> } | null> => {
-    const woke = !target.online && args.mayWake ? await args.wake(target) : null;
+    const woke = (!target.online || args.asleep) && args.mayWake ? await args.wake(target) : null;
     const machine = woke ?? target;
     if (!machine.online) {
       if (!args.mayWake) await args.refuseIfAsleep?.(machine);
@@ -556,6 +638,122 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       const late = woke || !args.mayWake ? null : await args.wake(machine);
       if (!late) throw error;
       return { machine: late, entry: await acquireWokenMachine(late) };
+    }
+  };
+
+  /**
+   * Waits for one answer. While a cloud computer stays silent, the account is
+   * asked whether it sleeps; once it does, the dead connection is dropped at
+   * once and `throughSleep` takes the call on. Only for a request that may go
+   * again: any other keeps its connection for as long as it may still answer.
+   */
+  const awaitAnswer = async <T>(
+    machine: AdeAccountMachine,
+    entry: Awaited<ReturnType<typeof pool.acquire>>,
+    attempt: CallAttempt,
+    request: () => Promise<T>,
+  ): Promise<T> => {
+    if (!attempt.mayWake || !options.asleepForUse) return await request();
+    const startedAt = Date.now();
+    const silent = (): boolean => Date.now() - Math.max(startedAt, entry.client.lastInboundAt() ?? 0) >= ASLEEP_FIRST_LOOK_MS;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const look = async (): Promise<void> => {
+      const asleep = silent() && await asleepForUse(machine);
+      if (done) return;
+      if (!asleep || !silent()) return lookIn(ASLEEP_LOOK_EVERY_MS);
+      attempt.asleep = true;
+      options.logger?.info("agent_cross_machine.asleep_under_call", { machineKey: machine.machineKey, label: attempt.label });
+      pool.dropConnection(entry.hostDeviceId, entry);
+    };
+    const lookIn = (ms: number): void => {
+      timer = setTimeout(() => { void look(); }, ms);
+      timer.unref?.();
+    };
+    lookIn(ASLEEP_FIRST_LOOK_MS);
+    try {
+      return await request();
+    } finally {
+      done = true;
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  /**
+   * Runs a call that may start a sleeping cloud computer, also when the
+   * computer goes to sleep under it. Its connection then looks open for a
+   * moment and no answer comes, a new one can't be opened, or the brain there
+   * refuses work because it asked for its sleep (`cloudFreezeRefusal`).
+   *
+   * - Asleep now: the next try starts it, once.
+   * - Still read as running: its own idle sleep may be under way, so tries go
+   *   on until it answers or sleeps, for `CLOUD_FREEZE_*_CALL_WAIT_MS`.
+   *
+   * A call that never ran always goes again. One that may have run goes again
+   * only when a second copy can't run twice (`repeats`; for a message,
+   * `callOnce` also checks the brain it reaches). Otherwise its unknown
+   * outcome is the answer, and never "nothing was run". A read, a `--no-wake`
+   * call and a machine that is no cloud computer fail as they are.
+   */
+  const throughSleep = async <T>(attempt: CallAttempt, repeats: boolean, run: () => Promise<T>): Promise<T> => {
+    let mayHaveRun = false;
+    let isCloud = false;
+    let started = false;
+    let waitEndsAt: number | null = null;
+    for (;;) {
+      attempt.sentNow = false;
+      try {
+        return await run();
+      } catch (error) {
+        const { machine } = attempt;
+        const noAnswer = error instanceof MachineConnectionDroppedError || error instanceof MachineCallTimeoutError;
+        const refusedForSleep = attempt.sentNow && errorMessage(error).includes(`${CLOUD_COMPUTER_SLEEPING_CODE}: `);
+        if (noAnswer && attempt.sentNow) mayHaveRun = true;
+        // Refused at the door there, before anything ran.
+        if (refusedForSleep && !mayHaveRun) attempt.sentAt = null;
+        const failure = (): unknown => {
+          if (!machine || !mayHaveRun || (attempt.sentNow && !refusedForSleep)) return error;
+          const why = noAnswer || refusedForSleep || error instanceof MachineWakeTimeoutError
+            || error instanceof MachineUnreachableError || error instanceof MachineOfflineError
+            ? "it didn't come back in time"
+            : errorMessage(error).replace(/\.$/, "");
+          return new MachineConnectionDroppedError(
+            `The connection to ${machineName(machine)} dropped during ${attempt.label}, and ${BRAND.NAME} didn't send it again: ${why}. It may or may not have run there; check before repeating it.`,
+            { cause: error },
+          );
+        };
+        const goingToSleep = noAnswer || refusedForSleep || error instanceof MachineUnreachableError || error instanceof MachineOfflineError;
+        if (!machine || !attempt.mayWake || !goingToSleep || !options.asleepForUse) throw failure();
+        const asleep = attempt.asleep || await options.asleepForUse(machine).catch(() => null);
+        if (asleep !== null || refusedForSleep) isCloud = true;
+        if (!isCloud) throw failure();
+        if (mayHaveRun && !repeats) {
+          if (!asleep) throw failure();
+          throw new MachineConnectionDroppedError(
+            `${machineName(machine)} went to sleep during ${attempt.label}, so it may or may not have run there. ${BRAND.NAME} didn't send it again, because it could then run twice. Check there before repeating it.`,
+            { cause: error },
+          );
+        }
+        if (asleep) {
+          if (started) throw failure();
+          options.logger?.info("agent_cross_machine.again_after_sleep", { machineKey: machine.machineKey, label: attempt.label, mayHaveRun });
+          attempt.asleep = true;
+          started = true;
+          waitEndsAt = null;
+          continue;
+        }
+        // A slow answer on a connection that still lives: it runs there.
+        if (error instanceof MachineCallTimeoutError && pool.hasLiveConnection(machine.machineKey)) throw error;
+        if (waitEndsAt === null) {
+          const mac = targetPathPlatform(machine.platform ?? null) === "darwin";
+          const budgetMs = mac ? CLOUD_FREEZE_MAC_CALL_WAIT_MS : refusedForSleep ? CLOUD_SLEEP_REFUSAL_WAIT_MS : CLOUD_FREEZE_LINUX_CALL_WAIT_MS;
+          waitEndsAt = Date.now() + budgetMs;
+          if (refusedForSleep) attempt.onWakeProgress?.({ machine: machineName(machine), state: "settling", mac, elapsedMs: 0, budgetMs });
+          options.logger?.info("agent_cross_machine.cloud_freeze_wait", { machineKey: machine.machineKey, label: attempt.label, mac });
+        }
+        if (Date.now() + CLOUD_FREEZE_RETRY_MS > waitEndsAt) throw failure();
+        await new Promise((resolve) => setTimeout(resolve, CLOUD_FREEZE_RETRY_MS));
+      }
     }
   };
 
@@ -602,6 +800,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     origin: string | null,
     caller: RemoteCallerClaim,
     aliases: boolean,
+    attempt: CallAttempt,
   ): Promise<RemoteProjectRecord> => {
     const chat = caller.chatSessionId;
     if (!origin || !chat) return picked;
@@ -615,12 +814,12 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     }
     let choice = picked;
     try {
-      const answer = await pool.request(machine, entry, "find_remote_work_copy", "ade/actions/call", {
+      const answer = await awaitAnswer(machine, entry, attempt, () => pool.request(machine, entry, "find_remote_work_copy", "ade/actions/call", {
         name: "find_remote_work_copy",
         arguments: {},
         projectId: picked.projectId,
         [REMOTE_CALLER_PARAM]: caller,
-      }, 8_000);
+      }, 8_000));
       const value = remoteActionResult(answer);
       const roots = Array.isArray(value?.projectRoots)
         ? value.projectRoots.filter((root): root is string => typeof root === "string")
@@ -642,19 +841,24 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
 
   /**
    * A call whose connection dropped mid-way. A write may or may not have run
-   * there, so it is never sent twice. A read the runtime pools would replay
+   * there, so it is not sent twice, except a message the brain there writes
+   * once per id when its cloud computer fell asleep (`throughSleep`). A read the runtime pools would replay
    * (`isReplaySafeAdeAction`) runs again while the machine comes back: a disk
    * grow or an update restarts it in well under a minute, and "it may or may
    * not have run there" is no answer an agent can act on for a read.
    */
   const call = async (input: MachineCallRequest): Promise<MachineCallResult> => {
+    const way = newAttempt(callLabel(input.method.trim(), isRecord(input.params) ? input.params : {}), input.onWakeProgress);
+    return await throughSleep(way, replaySafeCall(input) || sendWithId(input), () => callReplayingReads(input, way));
+  };
+
+  const callReplayingReads = async (input: MachineCallRequest, way: CallAttempt): Promise<MachineCallResult> => {
     let attempt = 0;
     // A replay goes to the machine the first try picked, by its id: a name the
     // directory matches to another machine meanwhile must not move it.
-    let pinned: string | null = null;
     for (;;) {
       try {
-        return await callOnce(pinned ? { ...input, machine: pinned } : input, (machineKey) => { pinned ??= machineKey; });
+        return await callOnce(way.machine ? { ...input, machine: way.machine.machineKey } : input, way);
       } catch (error) {
         const comingBack = error instanceof MachineConnectionDroppedError
           || (attempt > 0 && (error instanceof MachineUnreachableError || error instanceof MachineOfflineError));
@@ -681,12 +885,19 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       || (domain === "pty" && args.action === "create");
   };
 
-  const callOnce = async (input: MachineCallRequest, picked?: (machineKey: string) => void): Promise<MachineCallResult> => {
+  /** `domain.action` for an action, else the method. */
+  const callLabel = (method: string, params: Record<string, unknown>): string =>
+    method === "ade/actions/call" && isRecord(params.arguments)
+      && typeof params.arguments.domain === "string" && typeof params.arguments.action === "string"
+      ? `${params.arguments.domain}.${params.arguments.action}`
+      : method;
+
+  const callOnce = async (input: MachineCallRequest, attempt: CallAttempt): Promise<MachineCallResult> => {
     const method = input.method.trim();
     const params = isRecord(input.params) ? { ...input.params } : {};
     assertForwardable(method, params);
     const selected = await pool.selectMachine(input.machine);
-    picked?.(selected.machineKey);
+    attempt.machine ??= selected;
     if (pool.isThisMachine(selected)) throw new MachineIsLocalError(machineName(selected));
     let allowAutoClone = false;
     let forbidWake = false;
@@ -697,8 +908,10 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
     // Borrowed DAEX Cloud runners (`forbidWake`) are never woken here behind `cloud.runner_ensure`'s approval gate.
+    attempt.mayWake = forbidWake ? false : (input.wake ?? (input.clone === true || machineCallStartsComputer(method, params)));
     const acquired = await acquireWaking(selected, {
-      mayWake: forbidWake ? false : (input.wake ?? (input.clone === true || machineCallStartsComputer(method, params))),
+      mayWake: attempt.mayWake,
+      asleep: attempt.asleep,
       wake: (target) => wakeIfSleepingCloudMachine(target, input.onWakeProgress),
       refuseIfAsleep: async (target) => {
         if (await asleepForUse(target)) {
@@ -707,6 +920,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       },
     });
     if (!acquired) throw new MachineOfflineError(machineName(selected), lastSeen(selected));
+    attempt.asleep = false;
     const { machine, entry } = acquired;
     const setUpThere = async (url: string, cloneDir?: string, name?: string) => {
       const origin = peerGitRemoteIdentity(url);
@@ -714,11 +928,17 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       if ((cloneDir || name) && entry.capabilities?.agentCloneDestination !== true) {
         throw new Error("Update DAEX on the target computer before choosing a clone folder.");
       }
+      // A clone whose answer is lost may have run: it is no "nothing was sent".
+      const sentAt = attempt.sentAt;
+      attempt.sentAt ??= Date.now();
+      attempt.sentNow = true;
       const reply = await pool.request(machine, entry, "machines.cloneForAgent", "machines.cloneForAgent", {
         originUrl: "https://" + origin,
         ...(cloneDir ? { cloneDir } : {}),
         ...(name ? { name } : {}),
       }, MACHINE_CLONE_TIMEOUT_MS);
+      attempt.sentAt = sentAt;
+      attempt.sentNow = false;
       if (resultByteLength(reply) > SYNC_REMOTE_COMMAND_RESULT_MAX_BYTES) {
         throw new Error("The project record from " + machineName(machine) + " is too large.");
       }
@@ -745,7 +965,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     // and is a drop a replay-safe read may run again after.
     const listProjectsHere = async (fresh?: boolean): Promise<RemoteProjectRecord[]> => {
       try {
-        return await pool.listProjects(entry, fresh);
+        return await awaitAnswer(machine, entry, attempt, () => pool.listProjects(entry, fresh));
       } catch (error) {
         if (!entry.client.isClosed() && !isRuntimeTransportTimeoutError(error)) throw error;
         throw new MachineConnectionDroppedError(
@@ -805,7 +1025,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       ...(input.caller.turnId ? { turnId: input.caller.turnId } : {}),
     } satisfies RemoteCallerClaim;
     if (project && scope.kind === "repo") {
-      project = await preferCheckoutWithCopy(machine, entry, records, project, peerGitRemoteIdentity(scope.originUrl), callerClaim, aliases);
+      project = await preferCheckoutWithCopy(machine, entry, records, project, peerGitRemoteIdentity(scope.originUrl), callerClaim, aliases, attempt);
     }
     if (project) params.projectId = project.projectId;
     else delete params.projectId;
@@ -826,19 +1046,27 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       ...(input.caller.wakeToken ? { wakeToken: input.caller.wakeToken } : {}),
     } satisfies RemoteCallerClaim;
 
-    const label = method === "ade/actions/call" && isRecord(params.arguments)
-      && typeof params.arguments.domain === "string" && typeof params.arguments.action === "string"
-      ? `${params.arguments.domain}.${params.arguments.action}`
-      : method;
+    const { label } = attempt;
     // A long verb (an iOS build, a Gradle install, a test run) gets the
     // budget it has on that machine itself, not the three-minute cap.
     const timeoutMs = clampMachineCallTimeout(input.timeoutMs, label);
+    // Lost while the checkout was looked up: the call itself never went out.
+    if (entry.client.isClosed()) {
+      throw new MachineConnectionDroppedError(`The connection to ${machineName(machine)} dropped before ${label} was sent, so nothing ran there.`);
+    }
+    const repeats = replaySafeCall(input) || sendWithId(input);
+    if (attempt.sentAt !== null && !replaySafeCall(input) && !(repeats && mayRepeatSend(entry, attempt.sentAt))) {
+      throw new Error(`${BRAND.NAME} there restarted since (or is too old), so it can't tell a second copy from the first`);
+    }
     try {
       input.onSend?.({ machineKey: machine.machineKey, name: machineName(machine), platform: machine.platform ?? null });
     } catch (error) {
       options.logger?.warn("agent_cross_machine.on_send_failed", { method, error: errorMessage(error) });
     }
-    const raw = await pool.request(machine, entry, label, method, params, timeoutMs);
+    attempt.sentAt ??= Date.now();
+    attempt.sentNow = true;
+    const send = () => pool.request(machine, entry, label, method, params, timeoutMs);
+    const raw = repeats ? await awaitAnswer(machine, entry, attempt, send) : await send();
     // An action answer is checked (refusal and size) by the pool; any other
     // answer gets the same size cap here.
     const result = method === "ade/actions/call"
@@ -936,6 +1164,16 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     machineKey: string,
     payload: unknown,
   ): Promise<ExternalWakeDeliveryResult> => {
+    // The parent's transcript keeps one report per child turn, so a report may always go again.
+    const attempt = newAttempt("machines.deliverWake");
+    return await throughSleep(attempt, true, () => deliverWakeOnce(machineKey, payload, attempt));
+  };
+
+  const deliverWakeOnce = async (
+    machineKey: string,
+    payload: unknown,
+    attempt: CallAttempt,
+  ): Promise<ExternalWakeDeliveryResult> => {
     let selected: AdeAccountMachine;
     try {
       selected = await pool.selectMachine(machineKey);
@@ -955,14 +1193,18 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     // A peer, parent-stopped quiet completion, or awaiting-user notice never
     // wakes the parent chat, so it must not start a sleeping DAEX Cloud computer either.
     const mayWake = !(wakePayload?.spawnKind === "peer" || wakePayload?.routeQuietly === true || wakePayload?.notice === "awaiting_user");
+    attempt.machine ??= selected;
+    attempt.mayWake = mayWake;
     const acquired = await acquireWaking(selected, {
       mayWake,
+      asleep: attempt.asleep,
       wake: (target) => wakeIfSleepingCloudMachine(target).catch((error: unknown) => {
         options.logger?.warn("agent_cross_machine.wake_delivery_start_failed", { machineKey, error: errorMessage(error) });
         return null;
       }),
     });
     if (!acquired) return "failed";
+    attempt.asleep = false;
     const { machine, entry } = acquired;
     const notice = isRecord(payload) && isRecord(payload.wake) ? payload.wake.notice : undefined;
     if (notice !== undefined && entry.capabilities?.externalWakeNotices !== true) {
@@ -973,14 +1215,16 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       });
       return "delivered";
     }
-    const answer = await pool.request(
+    attempt.sentAt ??= Date.now();
+    attempt.sentNow = true;
+    const answer = await awaitAnswer(machine, entry, attempt, () => pool.request(
       machine,
       entry,
       "machines.deliverWake",
       "machines.deliverWake",
       { payload },
       MACHINE_BRIDGE_DEFAULT_CALL_TIMEOUT_MS,
-    );
+    ));
     return answer === "delivered" || answer === "parent_gone" || answer === "refused" || answer === "pending"
       ? answer
       : "failed";

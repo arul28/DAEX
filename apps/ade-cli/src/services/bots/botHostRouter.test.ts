@@ -139,7 +139,7 @@ describe("where a scout's calls go", () => {
       const peer = { machineKey: "machine-there", name: "Mac mini" } as Parameters<typeof pool.request>[0];
       const entry = {
         hostDeviceId: THERE, machineKey: peer.machineKey, capabilities: null, projects: null,
-        idleTimer: null, inFlight: 0, heartbeat: null,
+        idleTimer: null, inFlight: 0, heartbeat: null, brainRanBy: null,
         client: {
           call: async () => { throw Object.assign(new Error("Moved"), { code: "bot_not_hosted_here" }); },
           isClosed: () => false,
