@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowClockwise, CheckCircle, Info, Warning } from "@phosphor-icons/react";
 import type { AdeCliStatus } from "../../../shared/types";
 import { rendererPlatformAttribute } from "../../lib/platform";
-import { ModernRow, ModernRows, ModernSection } from "./primitives";
+import { ModernRow, ModernRows, SettingsMoreRow } from "./primitives";
 import { Banner } from "../ui/notice";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -16,16 +16,13 @@ const TERMINAL_INSTALL_COMMAND = rendererPlatformAttribute() === "win32"
   ? "irm https://daex.dev/install.ps1 | iex"
   : "curl -fsSL https://daex.dev/install.sh | sh";
 
-type Props = {
-  embedded?: boolean;
-};
-
 type Notice = {
   kind: "success" | "error";
   text: string;
 } | null;
 
-export function AdeCliSection({ embedded = false }: Props) {
+/** The `daex` command in the person's own terminal; agents always have it. One closed line of Repair & reset. */
+export function AdeCliLine() {
   const [status, setStatus] = useState<AdeCliStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [installing, setInstalling] = useState(false);
@@ -79,13 +76,13 @@ export function AdeCliSection({ embedded = false }: Props) {
     ? status.installTargetPath.replace(/[\\/](?:daex|ade)(?:-[a-z0-9-]+)?(?:\.(?:exe|cmd))?$/i, "")
     : "";
   let statusTone: "ok" | "warn" | "crit" | undefined;
-  let statusLabel = "Manual action";
+  let statusLabel = "Not installed";
   if (terminalReady) {
     statusTone = "ok";
-    statusLabel = "On PATH";
+    statusLabel = "Installed";
   } else if (bundledReady) {
     statusTone = "warn";
-    statusLabel = "Bundled";
+    statusLabel = "Only for agents";
   } else if (status) {
     statusTone = "crit";
     statusLabel = "Unavailable";
@@ -93,37 +90,25 @@ export function AdeCliSection({ embedded = false }: Props) {
   const installDisabled = loading || installing || terminalComplete || !status?.installAvailable || !window.ade?.adeCli;
 
   return (
-    <ModernSection
-      group="Command line"
-      anchor="ade-cli"
-      title={embedded ? "Terminal CLI" : "Command line"}
-      hint={embedded
-        ? <>Use <code className="ade-modern-code">{BRAND.CLI}</code> in your own Terminal (<code className="ade-modern-code">{BRAND.LEGACY_CLI}</code> still works). Agents launched by {BRAND.NAME} already get the bundled CLI.</>
-        : <>Agents launched by {BRAND.NAME} get the bundled CLI automatically. Installing it here makes <code className="ade-modern-code">{BRAND.CLI}</code> available in your Terminal; <code className="ade-modern-code">{BRAND.LEGACY_CLI}</code> still works too.</>}
-      actions={(
-        <>
-          <button
-            type="button"
-            className="ade-modern-btn"
-            data-variant="ghost"
-            disabled={loading || installing}
-            onClick={() => void refresh()}
-          >
-            <ArrowClockwise size={13} />
-            Check again
-          </button>
-          <button
-            type="button"
-            className="ade-modern-btn"
-            data-tone={installDisabled ? undefined : "primary"}
-            disabled={installDisabled}
-            onClick={() => void installForUser()}
-          >
-            {installing ? "Installing..." : terminalComplete ? "Installed" : "Install for Terminal"}
-          </button>
-        </>
-      )}
-    >
+    <SettingsMoreRow title="Command line" value={loading ? "Checking…" : statusLabel} entryIds={["general.ade-cli"]} anchor="ade-cli">
+      <p className="ade-modern-muted">
+        Agents always have the <code className="ade-modern-code">{BRAND.CLI}</code> command. Install it to use it in your own terminal too. <code className="ade-modern-code">{BRAND.LEGACY_CLI}</code> is the same command.
+      </p>
+      <span className="ade-modern-inline-actions">
+        <button
+          type="button"
+          className="ade-modern-btn"
+          data-tone={installDisabled ? undefined : "primary"}
+          disabled={installDisabled}
+          onClick={() => void installForUser()}
+        >
+          {installing ? "Installing…" : terminalComplete ? "Installed" : "Install for my terminal"}
+        </button>
+        <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={loading || installing} onClick={() => void refresh()}>
+          <ArrowClockwise size={13} />
+          Check again
+        </button>
+      </span>
       {notice ? (
         <Banner layout="inline" model={{ id: "ade-cli-notice", tone: notice.kind, title: notice.text }} />
       ) : null}
@@ -150,20 +135,13 @@ export function AdeCliSection({ embedded = false }: Props) {
         <div className="ade-modern-note">
           <Info size={14} />
           <span>
-            <span className="kit-num" style={{ fontSize: 11 }}>{installTargetDir}</span> is not on this shell PATH. Agents still get the bundled command; add that directory to your shell PATH for Terminal use.
-            {embedded ? null : (
-              <>
-                {" "}Installing here puts the same <code className="ade-modern-code">{BRAND.CLI}</code> command (and its <code className="ade-modern-code">{BRAND.LEGACY_CLI}</code> alias) in your Terminal
-                that {BRAND.NAME} uses everywhere else. On a machine without the desktop app,{" "}
-                <code className="ade-modern-code">{TERMINAL_INSTALL_COMMAND}</code> installs it and sets up
-                PATH for you.
-              </>
-            )}
+            <span className="kit-num" style={{ fontSize: 11 }}>{installTargetDir}</span> is not on your shell's PATH. Add it to use the command in your terminal.
+            {" "}On a computer without the app, <code className="ade-modern-code">{TERMINAL_INSTALL_COMMAND}</code> installs it and sets that up for you.
           </span>
         </div>
       ) : null}
 
-      {!embedded && status?.bundledCommandPath ? (
+      {status?.bundledCommandPath ? (
         <div className="ade-modern-path" style={{ padding: "0 2px" }}>{status.bundledCommandPath}</div>
       ) : null}
 
@@ -176,7 +154,7 @@ export function AdeCliSection({ embedded = false }: Props) {
               : "Local development uses npm link for Terminal installs."}
         </p>
       ) : null}
-    </ModernSection>
+    </SettingsMoreRow>
   );
 }
 

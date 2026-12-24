@@ -23,7 +23,7 @@ import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv, type UpdatesRequestOptions } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
-import { promoteRing, setAccountUpdateTrack } from "./rolloutRings";
+import { promoteRing, setAccountInstallTiming, setAccountUpdateTrack } from "./rolloutRings";
 import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache, type UpstreamFetchResult } from "./upstreamFeedCache";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -1121,6 +1121,17 @@ describe("Account-wide track switch and DAEX Cloud safe return to Stable", () =>
     expect(policyAfter.trackSource).toBe("account");
   });
 
+  it("answers no install timing until the account picks one, and picking one picks no track", async () => {
+    const h = makeHarness();
+    const policy = async () => await (await h.authed(FOUNDER, "GET", "/updates/policy")).json();
+    expect(await policy()).toMatchObject({ installTiming: null, trackSource: "default" });
+    expect((await h.authed(FOUNDER, "PUT", "/updates/install-timing", { body: { installTiming: "never" } })).status).toBe(400);
+    const saved = await h.authed(FOUNDER, "PUT", "/updates/install-timing", { body: { installTiming: "manual" } });
+    expect(await saved.json()).toMatchObject({ ok: true, installTiming: "manual" });
+    expect(await policy()).toMatchObject({ installTiming: "manual", trackSource: "default" });
+    expect(await (await h.authed(REGULAR, "GET", "/updates/policy")).json()).toMatchObject({ installTiming: null });
+  });
+
   it("holds Beta Cloud computer when Stable is behind on version or dbCompat, and returns to Stable once Stable catches up", async () => {
     const h = makeHarness();
     const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
@@ -1472,9 +1483,10 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
     expect(third.status).toBe(200);
     expect(await third.json()).toMatchObject({ runningVersion: "1.2.143-beta.5" });
 
-    // Account erasure clears account_update_rings and account_update_tracks.
+    // Account erasure clears the ring, the track and the install timing.
     expect((await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" })).status).toBe(200);
     await setAccountUpdateTrack(h.DB, FOUNDER, "beta", NOW);
+    await setAccountInstallTiming(h.DB, FOUNDER, "manual", NOW);
     expect(h.rows("select ring_name from account_update_rings where user_id = ?", FOUNDER)).toEqual([{ ring_name: "founder" }]);
     expect(h.rows("select track from account_update_tracks where user_id = ?", FOUNDER)).toEqual([{ track: "beta" }]);
     const erased = await eraseAccountData(
@@ -1489,6 +1501,7 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
     expect(erased).toBeNull();
     expect(h.rows("select * from account_update_rings where user_id = ?", FOUNDER)).toEqual([]);
     expect(h.rows("select * from account_update_tracks where user_id = ?", FOUNDER)).toEqual([]);
+    expect(h.rows("select * from account_update_install_timing where user_id = ?", FOUNDER)).toEqual([]);
 
     // Closing a DAEX Cloud computer cleans up its cloud_computer_update_meta row.
     const cloudComp = seedCloudComputer(h, { instance_id: "inst-close-clean", user_id: REGULAR });

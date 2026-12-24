@@ -259,7 +259,7 @@ export type DbBreakdownRow = {
   isProtected: boolean;
   action: DbBreakdownEntry["action"];
   /**
-   * "Clean up safely" trims this table (expired rows, sync tombstones). There
+   * "Clear safely" trims this table (expired rows, sync tombstones). There
    * is no per-row button: the only database action is the whole cleanup, and
    * per-row "Clean up" / "Compact now" buttons that both ran it misled.
    */
@@ -638,69 +638,6 @@ export function formatShare(part: number, total: number): string {
   return percent < 1 ? "<1%" : `${Math.round(percent)}%`;
 }
 
-// ---- Charts ----------------------------------------------------------------
-
-export type ChartSeries = { id: string; label: string; bytes: number; partial: boolean; members: string[] };
-
-/**
- * ADE's data by category as at most four series plus "Other" (the chart
- * rule in docs/design/visual-language.md), largest first, empty ones dropped.
- */
-export function categorySeries(categories: StorageCategorySnapshot[], max = 4): ChartSeries[] {
-  const present = categories
-    .filter((category) => category.bytes > 0 || category.partial)
-    .sort((a, b) => b.bytes - a.bytes);
-  const head = present.length > max + 1 ? present.slice(0, max) : present;
-  const tail = present.length > max + 1 ? present.slice(max) : [];
-  const series: ChartSeries[] = head.map((category) => ({
-    id: category.id,
-    label: CATEGORY_META[category.id].name,
-    bytes: category.bytes,
-    partial: Boolean(category.partial),
-    members: [CATEGORY_META[category.id].name],
-  }));
-  if (tail.length > 0) {
-    series.push({
-      id: "other",
-      label: "Other",
-      bytes: tail.reduce((sum, category) => sum + category.bytes, 0),
-      partial: tail.some((category) => category.partial),
-      members: tail.map((category) => CATEGORY_META[category.id].name),
-    });
-  }
-  return series;
-}
-
-export type LaneBar = { id: string; label: string; bytes: number; partial: boolean; status: StorageItem["laneStatus"]; count: number };
-
-/** The largest lanes as bars, the rest folded into one "Other" bar. */
-export function laneBars(items: StorageItem[], max = 6): LaneBar[] {
-  const measured = items
-    .filter((item) => item.bytes > 0 || item.partial)
-    .sort((a, b) => b.bytes - a.bytes);
-  const head = measured.length > max + 1 ? measured.slice(0, max) : measured;
-  const tail = measured.length > max + 1 ? measured.slice(max) : [];
-  const bars: LaneBar[] = head.map((item) => ({
-    id: item.id,
-    label: item.label,
-    bytes: item.bytes,
-    partial: Boolean(item.partial),
-    status: item.laneStatus,
-    count: 1,
-  }));
-  if (tail.length > 0) {
-    bars.push({
-      id: "other",
-      label: `${tail.length} other ${tail.length === 1 ? "lane" : "lanes"}`,
-      bytes: tail.reduce((sum, item) => sum + item.bytes, 0),
-      partial: tail.some((item) => item.partial),
-      status: undefined,
-      count: tail.length,
-    });
-  }
-  return bars;
-}
-
 /** Free-space meter level: amber under 20% free, red under 5% (the Usage headroom rule). */
 export function freeSpaceLevel(freeBytes: number, totalBytes: number): "warn" | "crit" | undefined {
   if (!(totalBytes > 0)) return undefined;
@@ -713,7 +650,7 @@ export function freeSpaceLevel(freeBytes: number, totalBytes: number): "warn" | 
 // ---- Safe-cleanup plan -----------------------------------------------------
 
 export type SafeCleanupPlan = {
-  /** The files "Clean up safely" removes, deduplicated (no target inside another). */
+  /** The files "Clear safely" removes, deduplicated (no target inside another). */
   fsTargets: StorageCleanupTarget[];
   /**
    * What those files take, by kind: one row per label with a count. The rows
@@ -740,7 +677,7 @@ function isSameOrInside(parent: string, candidate: string): boolean {
 }
 
 /**
- * Exactly what "Clean up safely" does, itemized: the rebuildable caches,
+ * Exactly what "Clear safely" does, itemized: the rebuildable caches,
  * old staging and obsolete recovery backups it removes (after a fresh preview
  * the person confirms), then, when the maintenance run is available, the work
  * it runs after.

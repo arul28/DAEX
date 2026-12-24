@@ -115,7 +115,7 @@ function formatHoldingSince(iso: string | null | undefined): string | null {
   return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-export function KeepAwakeControls() {
+export function KeepAwakeControls({ onChange }: { onChange?: (snapshot: KeepAwakeSnapshot) => void } = {}) {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const visible = useDocumentVisible();
   const pinKey = pin?.key ?? null;
@@ -129,6 +129,11 @@ export function KeepAwakeControls() {
   const [attempt, setAttempt] = useState(0);
   const mounted = useRef(true);
   const loadRequest = useRef(0);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  useEffect(() => {
+    if (snapshot) onChangeRef.current?.(snapshot);
+  }, [snapshot]);
 
   useEffect(() => {
     mounted.current = true;
@@ -151,7 +156,7 @@ export function KeepAwakeControls() {
     } catch {
       if (!options?.silent && mounted.current && request === loadRequest.current) {
         setSnapshot(null);
-        setLoadError("Couldn't load this machine's keep-awake setting.");
+        setLoadError("Couldn't load this computer's keep-awake setting.");
       }
     }
   }, [pinKey]);
@@ -510,23 +515,10 @@ export function KeepAwakeControls() {
   );
 }
 
-export function KeepAwakeSection() {
-  const { isThisMachine, machineName } = useSettingsMachineScope();
-  const mac = isMacRuntimeTarget();
+export function KeepAwakeSection({ onLevel }: { onLevel?: (snapshot: KeepAwakeSnapshot) => void }) {
   return (
-    <ModernSection
-      group="Sleep"
-      anchor="keep-awake"
-      title={!isThisMachine
-        ? `Keep ${machineName} awake while agents work`
-        : mac
-          ? "Keep this Mac awake while agents work"
-          : isWindowsPlatform()
-            ? "Keep this PC awake while agents work"
-            : "Keep this computer awake while agents work"}
-      hint="A sleeping computer pauses every agent turn."
-    >
-      <KeepAwakeControls />
+    <ModernSection group="Sleep" anchor="keep-awake" title="Keep awake while agents work" hint="A sleeping computer pauses every agent.">
+      <KeepAwakeControls onChange={onLevel} />
     </ModernSection>
   );
 }

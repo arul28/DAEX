@@ -248,7 +248,7 @@ terminal byte-fraction scroll). Search emits chat anchors as the persisted
 - `prService.ts` calls `ensureAdeDeeplinkFooter` on PR create, link, and shell
   body repair (branch link first, PR link after the number is known) when
   `github.prDeeplinkFooter` is enabled (default `true`, configurable across the
-  account or per computer in Settings › Lanes › Pull requests, and overridable
+  account or per computer in Settings › Lanes & pull requests, and overridable
   per PR via the PR create UI or `daex prs create --no-daex-link` / `--daex-link`).
   The per-PR choice is stored on the PR row, so a later chat
   `gh pr edit --body` (shell body repair) or link cannot undo it.

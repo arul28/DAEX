@@ -680,6 +680,7 @@ export async function bootstrapPairedRuntime(args: {
           hostUpdateBlock: initializeInfo.hostUpdateBlock,
           updateInstallMode: initializeInfo.updateInstallMode,
           automaticInstall: initializeInfo.automaticInstall,
+          ...initializeInfo.updateReady,
           downloadUrl: initializeInfo.downloadUrl,
           route: {
             kind: candidate.kind,

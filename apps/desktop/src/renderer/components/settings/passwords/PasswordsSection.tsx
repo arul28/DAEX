@@ -39,7 +39,10 @@ import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { relativeWhen } from "../../../lib/format";
-import { ModernPage } from "../primitives";
+import { SafeArt } from "../../chat/promptCardArt";
+import "../../chat/promptCard.css";
+import { SkyWindow } from "../art/SettingsSky";
+import { ModernPage, SettingsLead } from "../primitives";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { WEB_PASSWORDS_SENTENCE } from "../../../../shared/adeCloud/accountCalls";
 import {
@@ -448,24 +451,17 @@ function PasswordsSectionBody() {
         ) : null}
 
         <div className="ade-pw-stack">
-        <section className="ade-pw-bar" id="passwords-settings" data-settings-anchor="passwords-settings" data-settings-group="Passwords & Secrets">
-          <div className="ade-pw-bar-status">
-            <span className="ade-pw-bar-icon" data-on={enabled ? "true" : undefined} aria-hidden>
-              {enabled ? <ShieldCheck size={16} weight="fill" /> : <ShieldWarning size={16} weight="fill" />}
-            </span>
-            <div className="ade-pw-bar-text">
-              <span className="ade-pw-bar-title">{statusText}</span>
-              <span className="ade-pw-bar-sub">
-                {signedIn && enabled
-                  ? "Encrypted, and synced to every computer you sign in to."
-                  : signedIn && !enabled && !isCloud
-                    ? "Turn it on to save logins and secrets here, and let agents here use them."
-                    : "Agents use what's saved here, but never see it."}
-              </span>
-            </div>
-          </div>
-          {signedIn ? (
-            <div className="ade-pw-bar-actions">
+        <div id="passwords-settings" data-settings-anchor="passwords-settings" data-settings-group="Passwords & Secrets">
+        <SettingsLead
+          window={<SkyWindow><Vault state={!status ? null : enabled ? "ok" : "warn"} /></SkyWindow>}
+          fact={statusText}
+          sub={signedIn && enabled
+            ? "Encrypted, and synced to every computer you sign in to."
+            : signedIn && !enabled && !isCloud
+              ? "Turn it on to save logins and secrets here, and let agents here use them."
+              : "Agents use what's saved here, but never see it."}
+          action={signedIn ? (
+            <>
               {enabled ? (
                 <>
                   <MenuButton label={busy === "import" ? "Importing…" : "Import"} icon={<UploadSimple size={13} />} ariaLabel="Import">
@@ -520,9 +516,10 @@ function PasswordsSectionBody() {
                   </>
                 )}
               </MenuButton>
-            </div>
-          ) : null}
-        </section>
+            </>
+          ) : undefined}
+        />
+        </div>
 
         {signedIn && enabled ? (
           <section className="ade-pw-body" id={`passwords-${tab}`} data-settings-anchor={`passwords-${tab}`} data-settings-group="Passwords & Secrets">
@@ -1022,5 +1019,18 @@ function RevealValue({ itemId, field, label }: { itemId: string; field: "passwor
       )}
       <button type="button" className="ade-pw-shown-btn" disabled={busy} onClick={() => void run(true)}>Copy</button>
     </span>
+  );
+}
+
+/** The vault as a safe, with a mark that says if this computer can open it. */
+function Vault({ state }: { state: "ok" | "warn" | null }) {
+  return (
+    <SafeArt
+      app={state ? (
+        <span className="ade-art-badge" data-state={state}>
+          {state === "ok" ? <ShieldCheck size={19} weight="fill" /> : <ShieldWarning size={19} weight="fill" />}
+        </span>
+      ) : undefined}
+    />
   );
 }

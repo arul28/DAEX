@@ -44,7 +44,7 @@ means the OS offers no route and the surface does not exist.
 | Windows ARM64 | Unavailable | x64 only. Cursor is also gated on ARM64. | Native and provider payloads are incomplete; `@cursor/sdk` has no `win32-arm64` package. |
 | Cross-channel phone-sync launch gate | Degraded | The launch gate answers from the sync-host lock file instead of a listener scan. A brain that holds phone sync without a usable lock file is not seen at launch, so two channels can briefly both hold it. `daex serve` still runs the full scan. | The scan is a full-machine PowerShell query that would block first paint. |
 | Symlink-dependent operations | Degraded | Junctions where possible; a real symlink needs Developer Mode or an elevated shell. | Windows restricts symlink creation. |
-| Moving a project to another folder or drive | Blocked | Settings > General has no Project location card on Windows, and the move preflight refuses ("Moving a project is only available on macOS for now."). | The move uses macOS `ditto`, `df`, `diskutil` and `lsof`. |
+| Moving a project to another folder or drive | Blocked | Settings > This project has no Move button on Windows, and the move preflight refuses ("Moving a project is only available on macOS for now."). | The move uses macOS `ditto`, `df`, `diskutil` and `lsof`. |
 | Keep awake with the lid closed | Blocked | The Keep awake picker has no lid-closed level. "While I'm away" stops idle sleep, not the lid. | No `pmset disablesleep` equivalent. |
 
 Not downgrades, though often assumed to be:
@@ -320,7 +320,7 @@ DAEX's data (chats, settings, saved secrets) stays unless the person ticks
 in `apps/desktop/build/installer.nsh`; unticked by default, never shown on a
 silent uninstall or an update). Ticked, the uninstaller runs this install's
 `ade.cmd reset --all --yes` after removing the service and before deleting its
-files: the same hard reset as Settings > System > Advanced > Reset or uninstall
+files: the same hard reset as Settings > Repair & reset > Reset or uninstall
 DAEX, which commits unsaved lane work to its branch first and leaves code and
 repositories. That reset covers every DAEX version on the computer (Stable and
 Alpha), not only the one being uninstalled, so the page says so and a ticked box

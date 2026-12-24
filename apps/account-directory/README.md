@@ -450,7 +450,8 @@ that track.
 ## Staged update rollout rings and kill switch
 
 App-agnostic Traffic Cop control plane (`src/updates/`, DAEX host adapter in
-`src/daexUpdatesHost.ts`, migration `0112_update_rollout_rings.sql`) for
+`src/daexUpdatesHost.ts`, migrations `0112_update_rollout_rings.sql` and
+`0153_account_update_install_timing.sql`) for
 per-account staged rollouts (`founder` → `friends` → `default`), account-wide
 Beta/Stable alignment (`account_update_tracks`), and instant halts/revocations
 for both Beta and Stable without waiting on GitHub CDN caching.
@@ -459,8 +460,9 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
 | `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus a signed-in `layerOffer` on `darwin` / `win32` from the answering pin: a named ring's own pin, or the `default` pin (unassigned accounts, and named rings that fall back to `default`) for accounts whose stable SHA-256 bucket (`<appId>:<track>:layer-rollout:<userId>` mod 100) is under the track's `layerRolloutPercent` (100 on beta, 0 on stable unless set). Always `null` for signed-out callers, the upstream feed, halts, and revocations. |
-| `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
+| `GET /updates/policy` | Required account bearer | Account's canonical `track`, `installTiming` (null until the person picks one), `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
+| `PUT /updates/install-timing` | Required account bearer | Sets when a downloaded update installs on the account's computers (`account_update_install_timing`): `when-idle`, `when-ready` or `manual`. |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
 | `POST /updates/health` | Required account bearer + `x-ade-machine-key` of a registered machine | One machine's update health check-in (`healthy`, `rolled_back`, `failed`, closed `failureReason` slug). Deduplicated per machine; a failing check-in runs the auto-brake at once. |
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |

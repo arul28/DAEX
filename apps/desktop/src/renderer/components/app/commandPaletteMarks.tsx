@@ -57,20 +57,18 @@ export function paletteCaption(text: string, maxWords = 7): string {
  * a palette-sized line there.
  */
 const SETTINGS_PALETTE_CAPTIONS: Record<string, string> = {
-  secrets: "Keys and tokens for agents",
-  stats: "Spend, limits, and pacing",
-  appearance: "Theme and terminal text",
-  chat: "Transcript and composer",
+  general: "Your account, updates, and what needs you",
+  machines: "Each computer and its own settings",
+  appearance: "Theme, fonts and terminal text",
+  chat: "How chats look and help you type",
   agents: "Models and provider setup",
   "lanes-git": "Your lanes and how they start",
-  storage: "Space, archive, and cleanup",
+  storage: "What takes room, and how to clear it",
   notifications: `What ${BRAND.NAME} interrupts you for`,
-  activity: "What's running everywhere",
   integrations: "GitHub, Linear, Jira and MCP servers",
-  overview: "What needs attention",
   location: "Where this project lives",
-  service: "Service, updates, and the CLI",
   browser: "Links and the built-in browser",
+  advanced: "The background service, reports and reset",
 };
 
 export function settingsPaletteCaption(tabId: string): string | null {

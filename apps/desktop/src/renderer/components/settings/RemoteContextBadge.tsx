@@ -86,7 +86,7 @@ export function MachineScopeBadge() {
       title="These values live on this computer and are not read from the remote machine."
     >
       <Desktop size={12} weight="regular" style={{ flexShrink: 0 }} />
-      This machine
+      This computer
     </span>
   );
 }

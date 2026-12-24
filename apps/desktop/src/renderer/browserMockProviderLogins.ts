@@ -576,7 +576,7 @@ function cloudTarget(computer: (typeof CLOUD_COMPUTERS)[number]) {
     port: null,
     sshKeyPath: null,
     lastSeenArch: "linux-x64",
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: Date.now(),
   };
 }
@@ -586,7 +586,7 @@ function cloudConnection(computer: (typeof CLOUD_COMPUTERS)[number], awake: bool
     target: cloudTarget(computer),
     state: awake ? "connected" : "idle",
     arch: "linux-x64",
-    version: "0.0.0-browser",
+    version: "1.2.152",
     route: awake ? { kind: "relay", endpoint: "relay.ade-app.dev" } : null,
     capabilities: awake ? { projects: true } : null,
     projects: awake && !elsewhere

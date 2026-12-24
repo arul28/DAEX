@@ -13,6 +13,13 @@
   --cl-import: #38bdf8;
   --cl-linear: #7c86f0;
 }
+[data-theme="light"] .cl-composer,
+[data-theme="light"] .cl-pop,
+[data-theme="light"] .cl-field[data-mode] {
+  --cl-new: #047857;
+  --cl-import: #0369a1;
+  --cl-linear: #4f46e5;
+}
 .cl-composer {
   display: flex;
   flex-direction: column;

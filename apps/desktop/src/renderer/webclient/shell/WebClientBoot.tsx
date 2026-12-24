@@ -281,7 +281,7 @@ export function WebClientBoot() {
       }
 
       if (codeInUrl?.kind === "invite") {
-        window.history.replaceState(null, "", `/settings?tab=account&invite=${codeInUrl.code}`);
+        window.history.replaceState(null, "", `/settings?tab=general&invite=${codeInUrl.code}`);
       } else if (codeInUrl) {
         // `PendingInviteRedeemer` enters it once the account reads, and says what happened.
         holdPendingInvite(codeInUrl.code, { linked: true });

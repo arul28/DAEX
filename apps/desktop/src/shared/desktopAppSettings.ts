@@ -13,6 +13,13 @@ export class DesktopSettingsDisconnected extends AdeExpectedError {
   }
 }
 
+/** The desktop app that runs is older than the setting. */
+export class DesktopSettingUnknown extends AdeExpectedError {
+  constructor(message: string) {
+    super(message, "environment");
+  }
+}
+
 export const BRAIN_OWNED_APP_SETTINGS = [
   "browser.tabLimit",
   "browser.downloadDir",
@@ -39,7 +46,8 @@ export const ELECTRON_ONLY_APP_SETTINGS = [
   "notch.sound",
   "notch.quickPrompt",
 ] as const;
-export const DESKTOP_APP_SETTINGS = [...BRAIN_OWNED_APP_SETTINGS, ...ELECTRON_ONLY_APP_SETTINGS] as const;
+/** `updates.install` is one choice kept as the two `updates.*` switches, and on the account when signed in. */
+export const DESKTOP_APP_SETTINGS = [...BRAIN_OWNED_APP_SETTINGS, "updates.install", ...ELECTRON_ONLY_APP_SETTINGS] as const;
 export type DesktopAppSetting = (typeof DESKTOP_APP_SETTINGS)[number];
 export type DesktopAppSettingValue = string | number | boolean | null;
 

@@ -73,6 +73,16 @@ export type AccountTrackRecord = {
   updatedAt: number;
 };
 
+export const INSTALL_TIMINGS = ["when-idle", "when-ready", "manual"] as const;
+/** When a downloaded update installs on the account's computers. */
+export type InstallTiming = (typeof INSTALL_TIMINGS)[number];
+
+export type AccountInstallTimingRecord = {
+  userId: string;
+  installTiming: InstallTiming;
+  updatedAt: number;
+};
+
 export type EffectiveAccountTrack = {
   track: UpdateTrack;
   source: "account" | "heartbeat_fallback" | "default";
@@ -157,6 +167,9 @@ export type UpdatePolicyResponse = {
   track: UpdateTrack;
   trackSource: EffectiveAccountTrack["source"];
   trackUpdatedAt: number | null;
+  /** Null until the person picks one: each computer then keeps its own older setting. */
+  installTiming: InstallTiming | null;
+  installTimingUpdatedAt: number | null;
   ring: string;
   /** Whether the account's active track+ring is currently halted. */
   halted: boolean;

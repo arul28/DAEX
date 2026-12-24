@@ -625,12 +625,14 @@ import {
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
 import { createUpdateBlockReportWriter } from "./services/updates/updateBlockReport";
+import { createUpdateWaitingReporter } from "./services/updates/updateWaitingReport";
 import {
   createFileSentKeysStore,
   createUpdateHealthReporter,
   runLaunchHealthCheckIns,
 } from "./services/updates/updateHealthReporter";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
+import { setDesktopInstallTiming } from "./services/updates/accountInstallTiming";
 import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
@@ -3176,7 +3178,7 @@ app.whenReady().then(async () => {
   let remoteUpdateInstaller: RemoteUpdateInstaller | null = null;
   // Filled in once each exists, further down.
   const appHeldSettings: {
-    updates: ReturnType<typeof createAutoUpdateService> | null;
+    updates: ReturnType<Parameters<typeof createDesktopAppSettings>[0]["updates"]>;
     quit: ReturnType<typeof createQuitPrompt> | null;
     quickPrompt: ReturnType<typeof registerQuickPrompt> | null;
     notch: NotchService | null;
@@ -5538,6 +5540,9 @@ app.whenReady().then(async () => {
   // over: a fast layer or a full install landed it.
   const updateBlockReport = createUpdateBlockReportWriter({ runtimeDir: machineAdeLayout.runtimeDir, logger: updateLogger });
   void updateBlockReport.clearIfLanded(runningAppVersion);
+  const reportUpdateWaiting = createUpdateWaitingReporter({ runtimeDir: machineAdeLayout.runtimeDir, logger: updateLogger });
+  autoUpdateService.onStateChange(reportUpdateWaiting);
+  reportUpdateWaiting(autoUpdateService.getSnapshot());
   remoteUpdateInstaller = createRemoteUpdateInstaller({
     getService: () => autoUpdateService,
     // The same gate as the update checks themselves: a development or channel
@@ -12177,7 +12182,10 @@ app.whenReady().then(async () => {
     getUnsavedEditorCount: getTotalDirtyBufferCount,
   });
   appHeldSettings.quit = quitPrompt;
-  appHeldSettings.updates = autoUpdateService;
+  appHeldSettings.updates = {
+    getPreferences: autoUpdateService.getPreferences,
+    setPreferences: (patch) => setDesktopInstallTiming({ patch, account: resolveSharedTrafficCopContext, autoUpdateService, logger: updateLogger }),
+  };
   registerBackgroundServiceControls({
     logger: localRuntimeLogger,
     analytics: productAnalyticsService,

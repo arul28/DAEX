@@ -460,6 +460,17 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         machineKey: auth.machineKey,
         platform: platformSlug,
       });
+      if (policy.installTiming) {
+        // Saved, so this computer keeps the account's choice offline and its app starts with it.
+        // The go-back pause is another record and still holds.
+        try {
+          brainOwnedAppSettings(resolveMachineAdeLayout(env, platform).adeDir).setInstallTiming(policy.installTiming);
+        } catch (error) {
+          deps.logger?.warn("brainQuietAutoUpdate.install_timing_save_failed", {
+            error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+          });
+        }
+      }
       if (policy.trackSource !== "account") {
         return { policy, auth, baseUrl, effectiveTrack: localSelected, crossTrackPendingPersist: false };
       }
@@ -691,6 +702,11 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
 
     const { policy, auth, baseUrl, effectiveTrack, crossTrackPendingPersist } =
       await fetchPolicyAndEffectiveTrack();
+
+    if (policy?.installTiming === "manual") {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: "automatic_install_disabled" };
+    }
 
     const automaticInstall = deps.readAutomaticInstallEnabled
       ? await deps.readAutomaticInstallEnabled()

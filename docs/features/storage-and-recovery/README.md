@@ -129,7 +129,7 @@ Diagnostics:
 
 ## Gotchas
 
-- **Storage is per machine.** Settings › Storage acts on the Settings page's
+- **Storage is per machine.** Settings › Disk space acts on the page's
   machine (`useSettingsMachineScope().pin`); start and status of a cleanup go to
   the same machine.
 - The interrupted-rebuild recovery **must run before `migrate()`**.
@@ -570,7 +570,7 @@ blocked from drawing or handling input, including when it shows a project on
 another machine. A busy terminal alone does not raise the badge. Click the badge
 for details or choose **Hide** to dismiss it for the current incident. A full
 minute without a stall while the window is visible clears the incident and
-allows a new warning. **Settings → Advanced → Service status** shows active
+allows a new warning. **Settings → Repair & reset** shows active
 slowdowns, including hidden ones, and the local CPU and memory breakdown.
 
 The desktop and web top bar also surfaces an early memory-pressure CPU-chip
@@ -588,7 +588,7 @@ person-only and always behind a confirmation dialog, graceful close first with
 optional force close). OS, remote-access, WSL, Docker, and DAEX processes are
 server-side protected and never closable. Choosing **Hide** dismisses that
 machine from the badge until memory stays healthy for 10 minutes; the full
-Memory panel remains available in **Settings → Advanced → Service status**
+Memory panel remains available in **Settings → Repair & reset → Memory**
 (this computer) and **Settings → Your computers → \<Machine\>** (any online
 machine). On iPhone, the matching `memorychip` badge appears in the chat
 header and on **Settings → Your computers → \<Machine\>**. Process names are
