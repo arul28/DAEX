@@ -763,36 +763,6 @@ export function createGitOperationsService({
     return upstream.exitCode === 0 ? upstream.stdout.trim() : null;
   };
 
-  /**
-   * Where the lane's own branch goes while a terminal has another one checked
-   * out: what a plain `git push` would do with the lane's branch checked out,
-   * a fork's push remote and refspecs with it. Null when Push needs no name:
-   * the lane's branch is checked out, or it is gone here (renamed).
-   */
-  const pushOfOwnBranch = async (lane: LaneInfo): Promise<{ uploaded: boolean; to: string[] } | null> => {
-    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
-    const own = `refs/heads/${localBranchNameForConfig(lane.branchRef)}`;
-    const head = await git(["symbolic-ref", "--quiet", "HEAD"]);
-    if (head.exitCode !== 0 || head.stdout.trim() === own) return null;
-    const fields = ["upstream", "upstream:remotename", "upstream:remoteref", "push:remotename", "push:remoteref"];
-    const read = await git(["for-each-ref", `--format=${fields.map((field) => `%(${field})`).join("%09")}`, own]);
-    if (read.exitCode !== 0 || !read.stdout.trimEnd().length) {
-      return (await git(["rev-parse", "--verify", "--quiet", own])).exitCode === 0 ? { uploaded: false, to: ["origin", own] } : null;
-    }
-    const [upstream, followedRemote, followed, remote, mapped] = read.stdout.replace(/\r?\n$/, "").split("\t");
-    if (!upstream || !remote) return { uploaded: false, to: ["origin", own] };
-    let target = mapped || own;
-    if (!mapped) {
-      const mode = (await git(["config", "--get", "push.default"])).stdout.trim() || "simple";
-      if (mode === "upstream" || mode === "tracking") target = followed || own;
-      // Git asks which one is meant when the two names differ, and so does this.
-      else if (mode === "simple" && remote === followedRemote && followed !== own) {
-        throw new AdeExpectedError("Another branch is checked out in this lane, and the lane's branch follows a branch with a different name. Switch back to the lane's branch, then push again.", "user");
-      }
-    }
-    return { uploaded: true, to: [remote, `${own}:${target}`] };
-  };
-
   // A project that had no commit starts on DAEX's empty first commit (`FIRST_COMMIT`), and its work can come online on
   // another root. Git runs as in any project. Only when it refused is that commit looked for, so an ordinary project,
   // which never has it, sees no difference.
@@ -2057,13 +2027,16 @@ export function createGitOperationsService({
         reason: forceWithLease ? "push_force_with_lease" : "push",
         metadata: { forceWithLease },
         fn: async (lane) => {
-          const own = await pushOfOwnBranch(lane);
-          const uploaded = own ? own.uploaded : await upstreamOf(lane) !== null;
-          const cmd = ["push", "--porcelain", ...(uploaded ? [] : ["-u"]), ...(own?.to ?? (uploaded ? [] : ["origin", lane.branchRef]))];
+          const uploaded = await upstreamOf(lane) !== null;
+          // Like the "to push" count beside the button, a first upload is about the branch that is checked out, which
+          // a terminal can change. With none checked out (a rebase, a commit) it is the lane's own.
+          const head = uploaded ? null : await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
+          const branchRef = head?.exitCode === 0 ? localBranchNameForConfig(head.stdout) : lane.branchRef;
+          const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
-          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: branchRef });
           const output = await push().catch(async (error: unknown) => {
-            if (uploaded || forceWithLease || !await pushOverFirstCommit(lane)) throw error;
+            if (uploaded || forceWithLease || !await pushOverFirstCommit({ ...lane, branchRef })) throw error;
             // Nothing is left to send: this one sets what the branch follows, and says what is online.
             return await push();
           });

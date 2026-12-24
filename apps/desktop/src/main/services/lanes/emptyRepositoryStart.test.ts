@@ -127,14 +127,16 @@ it("pushes a folder that never uploaded although a cloud computer put the empty 
   await expect(operations(mine).push({ laneId: "main" })).rejects.toThrow();
   expect(git(mine, "log", "--format=%s")).toBe("mine");
   fs.rmSync(hook);
-  // A terminal has another branch checked out: its files stay here. And the lane's own branch gets a commit during the upload.
+  // During the upload a terminal checks out another branch, whose files stay here, and the branch being sent gets a commit.
   for (const name of ["later", "private"]) {
     git(mine, "switch", "-q", "-c", name);
     write(mine, `${name}.txt`, name);
     git(mine, "add", `${name}.txt`);
     git(mine, "commit", "-qm", name, `${name}.txt`);
   }
-  fs.writeFileSync(hook, `#!/bin/sh\nrm "$0"\nenv -i PATH="$PATH" git -C "${mine}" update-ref refs/heads/trunk later\n`, { mode: 0o755 });
+  git(mine, "switch", "-q", "trunk");
+  const inMine = `env -i PATH="$PATH" git -C "${mine}"`;
+  fs.writeFileSync(hook, `#!/bin/sh\nrm "$0"\n${inMine} switch -q private\n${inMine} update-ref refs/heads/trunk later\n`, { mode: 0o755 });
   await operations(mine).push({ laneId: "main" });
   expect(git(remote, "ls-tree", "--name-only", "trunk")).toBe("later.txt\nwork.txt");
   expect(git(mine, "rev-parse", "trunk")).toBe(git(remote, "rev-parse", "trunk"));
@@ -197,31 +199,15 @@ it("a lane that started empty while the project was not reachable gets the proje
   expect(git(lane, "ls-tree", "--name-only", "HEAD").split("\n")).toEqual(["mine.txt", "theirs.txt"]);
 });
 
-it.each([
-  ["that was never uploaded", [], "origin", "refs/heads/work"],
-  ["that is online", ["upload"], "origin", "refs/heads/work"],
-  ["whose push remote is a fork", ["upload", "branch.work.pushRemote=fork"], "fork", "refs/heads/work"],
-  ["that follows another name on a fork", ["upload", "branch.work.remote=fork", "branch.work.merge=refs/heads/patch-1", "push.default=upstream"], "fork", "refs/heads/patch-1"],
-] as const)("Push sends the lane's own branch %s, not the one a terminal has checked out", async (_label, setup, to, target) => {
-  const fork = path.join(root, "fork.git");
-  git(root, "init", "-q", "--bare", "-b", "trunk", fork);
+it("a first upload sends the branch a terminal has checked out, not the lane's own", async () => {
   const mine = folder("mine", "init");
-  git(mine, "remote", "add", "fork", fork);
-  for (const branch of ["work", "private"]) {
+  for (const branch of ["work", "other"]) {
     git(mine, "checkout", "-q", "-B", branch);
-    git(mine, "commit", "-q", "--allow-empty", "-m", `${branch} online`);
-    if (branch === "private" || setup.length) git(mine, "push", "-q", "-u", "origin", branch);
+    git(mine, "commit", "-q", "--allow-empty", "-m", branch);
   }
-  git(mine, "checkout", "-q", "work");
-  git(mine, "commit", "-q", "--allow-empty", "-m", "lane's own");
-  for (const entry of setup.slice(1)) git(mine, "config", ...entry.split("="));
-  git(mine, "fetch", "-q", "--all");
-  git(mine, "checkout", "-q", "private");
-  git(mine, "commit", "-q", "--allow-empty", "-m", "not to upload");
-  const [privateOnline, own] = [git(remote, "rev-parse", "private"), git(mine, "rev-parse", "work")];
-
   const { pushed } = await operations(mine, "work").push({ laneId: "work" });
-  expect(git(to === "fork" ? fork : remote, "rev-parse", target)).toBe(own);
-  expect(git(remote, "rev-parse", "private")).toBe(privateOnline);
-  expect(pushed).toEqual([{ repo: null, branch: target.replace("refs/heads/", ""), sha: own }]);
+  const other = git(mine, "rev-parse", "other");
+  expect(online()).toBe(`refs/heads/other ${other}`);
+  expect(git(mine, "rev-parse", "--abbrev-ref", "other@{upstream}")).toBe("origin/other");
+  expect(pushed).toEqual([{ repo: null, branch: "other", sha: other }]);
 });

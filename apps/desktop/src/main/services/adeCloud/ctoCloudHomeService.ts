@@ -300,10 +300,12 @@ export function createCtoCloudHomeService(deps: Deps) {
       job.reused = false;
       persist(job);
     }
+    // An earlier home, or this job's own once it joined, can hold work: a failure here never deletes it.
+    const keep = existing != null && (job.reused || job.machineKey != null);
     let result;
     try {
       result = existing
-        ? await bringCloudBoxIntoAde(deps.creator, { client, instance: existing, name: job.computerName, requestId: job.jobId, signal, progress, directory })
+        ? await bringCloudBoxIntoAde(deps.creator, { client, instance: existing, name: job.computerName, requestId: job.jobId, signal, progress, directory, keep })
         : await createCloudMachine(
           deps.creator,
           job.jobId,
@@ -317,7 +319,7 @@ export function createCtoCloudHomeService(deps: Deps) {
     } catch (error) {
       if (error instanceof CloudCreateCancelled || signal.aborted) throw new LaunchCancelled();
       // The creator deletes a computer that never signed in: the next try makes a new one.
-      if (!job.reused) job.instanceId = null;
+      if (!keep) job.instanceId = null;
       throw error;
     }
     assertActive(job, signal);
