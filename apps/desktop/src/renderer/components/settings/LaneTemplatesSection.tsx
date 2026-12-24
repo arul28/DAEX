@@ -39,7 +39,6 @@ import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import {
-  CANT_READ,
   codeStyle,
   compact,
   fieldLabelStyle,
@@ -52,6 +51,7 @@ import {
   removeBtn,
   subLabelStyle,
   textareaStyle,
+  UNREADABLE_MARK,
   updateAt,
 } from "./laneTemplateEditorParts";
 import { SetupStepsFields, setupStepFormFrom, setupStepFromForm, type SetupStepForm } from "./LaneTemplateStepsFields";
@@ -615,8 +615,8 @@ function TemplateEditor({
         : undefined),
       setupScript: setupScript === initial.setupScript ? saved.setupScript : setupScript,
     });
-    if (JSON.stringify(t).includes(CANT_READ)) {
-      showToast({ title: "The template wasn't saved", message: `Write or remove the entry that says "${CANT_READ}", then save.`, tone: "error" });
+    if (JSON.stringify(t).includes(UNREADABLE_MARK)) {
+      showToast({ title: "The template wasn't saved", message: "Write or remove the entry that says \"can't be read\", then save.", tone: "error" });
       return;
     }
     onSave(t);

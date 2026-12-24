@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { LaneTemplate } from "../../../shared/types";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
 import { setupScriptFormFrom, setupScriptToSave } from "../../../renderer/components/settings/LaneTemplatesSection";
-import { readableLaneTemplate } from "../../../renderer/components/settings/laneTemplateEditorParts";
+import { readableLaneTemplate, UNREADABLE_MARK } from "../../../renderer/components/settings/laneTemplateEditorParts";
 import { createLaneTemplateService } from "./laneTemplateService";
 import { createNewLaneSettingsStore, type NewLaneAccountStore } from "./newLaneSettingsStore";
 
@@ -84,9 +84,10 @@ it("a template with a wrong form is refused by the name of its field, and one sa
     expect(setupScriptToSave({ ...setupScriptFormFrom(saved), scriptPath: "setup.sh" }, saved)).toMatchObject({ scriptPath: "setup.sh" });
   }
   // Settings and a new lane read the same command out of a plain text one, whatever else is wrong around it.
-  const old = { id: "old", name: null, dependencies: ["npm ci", { command: "npm ci" }], setupScript: { commands: "npm ci", steps: [null] }, copyPaths: [null, {}, ".vscode"], docker: 5, envVars: "A" } as unknown as LaneTemplate;
-  expect(readableLaneTemplate(old)).toMatchObject({ name: "", dependencies: [{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }], setupScript: { commands: ["npm ci"] }, copyPaths: [{ source: "can't be read" }, { source: "" }, { source: ".vscode" }] });
-  expect(templates.resolveTemplateAsEnvInit(old).dependencies).toEqual([{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }]);
+  const old = { id: "old", name: null, dependencies: ["npm ci", { command: "npm ci" }, null], setupScript: { commands: "npm ci", steps: [null, { linuxCommands: "npm ci" }] }, copyPaths: [null, {}, ".vscode"], docker: 5, envVars: "A" } as unknown as LaneTemplate;
+  expect(readableLaneTemplate(old)).toMatchObject({ name: "", dependencies: [{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }, { command: [`can't be read${UNREADABLE_MARK}`] }], setupScript: { commands: ["npm ci"] }, copyPaths: [{ source: `can't be read${UNREADABLE_MARK}` }, { source: "" }, { source: ".vscode" }] });
+  expect(templates.resolveTemplateAsEnvInit(old).dependencies).toEqual([{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }, { command: null }]);
+  expect(templates.resolveTemplateAsEnvInit(old).setupScript).toEqual({ commands: ["npm ci"], steps: [null, { linuxCommands: ["npm ci"] }] });
   templates.deleteTemplate("old");
   expect(templates.listTemplates()).toEqual([]);
 });

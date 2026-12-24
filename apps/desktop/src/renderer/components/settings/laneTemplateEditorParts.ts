@@ -105,7 +105,9 @@ export function removeAt<T>(items: T[], index: number): T[] {
   return items.filter((_, i) => i !== index);
 }
 
-export const CANT_READ = "can't be read";
+/** An invisible mark behind the words, so no text a person wrote counts as unreadable. */
+export const UNREADABLE_MARK = "\u2060";
+const CANT_READ = `can't be read${UNREADABLE_MARK}`;
 
 /**
  * A saved template as Settings shows it. An old one can hold any form: a plain
@@ -121,14 +123,20 @@ export function readableLaneTemplate(saved: LaneTemplate): LaneTemplate {
     ? { ...value, source: text(value.source), dest: optional(value.dest, text) }
     : { source: value == null ? CANT_READ : text(value), dest: undefined });
   const install = (value: unknown) => {
-    const command = isObject(value) ? value.command : value ?? CANT_READ;
+    const command = isObject(value) ? value.command : typeof value === "string" || Array.isArray(value) ? value : [CANT_READ];
     return { ...(isObject(value) ? { cwd: optional(value.cwd, text) } : {}), command: typeof command === "string" ? command.split(/\s+/).filter(Boolean) : list(command, text) };
   };
   const commands = (value: Loose): Loose => ({
     ...value,
     ...Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map(({ commandsKey }) => [commandsKey, optional(value[commandsKey], (lines) => list(lines, text))])),
   });
-  const step = (value: unknown) => (isObject(value) ? { ...commands(value), label: optional(value.label, text), group: optional(value.group, text) } : { commands: list(value ?? CANT_READ, text) });
+  // The editor doesn't show a step's lists for one system, so one that can't be read stays as it was saved.
+  const stepCommands = (value: Loose): Loose => ({
+    ...value,
+    ...Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.flatMap(({ commandsKey }) => (typeof value[commandsKey] === "string" ? [[commandsKey, [value[commandsKey]]]] : []))),
+    commands: optional(value.commands, (lines) => list(lines, text)),
+  });
+  const step = (value: unknown) => (isObject(value) ? { ...stepCommands(value), label: optional(value.label, text), group: optional(value.group, text) } : { commands: list(value ?? CANT_READ, text) });
   const script = (value: unknown) => (isObject(value) ? {
     ...commands(value),
     ...Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map(({ scriptKey }) => [scriptKey, optional(value[scriptKey], text)])),

@@ -48,6 +48,15 @@ function installSteps(saved: unknown): LaneEnvInitConfig["dependencies"] {
   return saved == null ? undefined : [saved].flat().map((step) => (isObject(step) ? { ...step, command: words(step.command) } : { command: words(step) })) as LaneEnvInitConfig["dependencies"];
 }
 
+/** The same for its setup commands: a plain text is a list with one command, also inside a step. */
+function setupCommands(saved: unknown): LaneEnvInitConfig["setupScript"] {
+  if (typeof saved === "string") return { commands: [saved] };
+  if (!isObject(saved)) return saved as LaneEnvInitConfig["setupScript"];
+  const lists = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.flatMap(({ commandsKey }) =>
+    (typeof saved[commandsKey] === "string" ? [[commandsKey, [saved[commandsKey]]]] : [])));
+  return { ...saved, ...lists, ...(Array.isArray(saved.steps) ? { steps: saved.steps.map(setupCommands) } : {}) } as LaneEnvInitConfig["setupScript"];
+}
+
 /**
  * Lane templates and the default one.
  *
@@ -92,7 +101,7 @@ export function createLaneTemplateService({
       copyPaths: template.copyPaths,
       // Carried into env init so the configured setup script actually runs;
       // `laneEnvironmentService` executes it as the final step.
-      setupScript: template.setupScript,
+      setupScript: setupCommands(template.setupScript),
     };
   }
 

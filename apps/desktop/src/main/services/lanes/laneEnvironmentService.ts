@@ -531,7 +531,9 @@ export function createLaneEnvironmentService({
       updateStep(progress, step, { status: "completed", durationMs: Date.now() - startTime });
       return true;
     } catch (err: any) {
-      const message = err?.message ?? String(err);
+      // A part of an old template in a form the step can't use.
+      const message = err instanceof TypeError ? "A part of this template can't be read. Open the template in Settings > Lanes and write it again." : err?.message ?? String(err);
+      if (err instanceof TypeError) logger.warn("lane_env_init.step_unreadable", { laneId: progress.laneId, kind: step.kind, error: err.message });
       updateStep(progress, step, {
         status: "failed",
         error: setupStepError(message, err?.code),
@@ -913,7 +915,7 @@ export function createLaneEnvironmentService({
         break;
       }
       // An old template can hold any form here.
-      if (!Array.isArray(dep.command) || !dep.command.every((part) => typeof part === "string")) {
+      if (!Array.isArray(dep.command) || !dep.command.every((part) => typeof part === "string") || (dep.cwd != null && typeof dep.cwd !== "string")) {
         failures.push("An install step can't be read. Open the template in Settings > Lanes and write its install command again.");
         continue;
       }
