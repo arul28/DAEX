@@ -50,6 +50,17 @@ export function compactChatEventEnvelopeForMobileSync(
 }
 
 /**
+ * True when the phone keeps `pinnedEvents` apart from its saved chat log. One
+ * that does not (app 1.1.23 and older) saves a pinned card as its log's oldest
+ * row and pages older history from there, so a card from far before the window
+ * leaves a hole it never fills. Such a phone gets no pinned card on a resume,
+ * and in a snapshot only cards from the bytes read for that snapshot.
+ */
+export function peerKeepsPinnedEventsApart(capabilities: readonly string[] | null | undefined): boolean {
+  return Array.isArray(capabilities) && capabilities.includes("chatLogV2PinnedEventsV1");
+}
+
+/**
  * Shape a `chat_subscribe` snapshot's rows for one peer, the same way on every
  * ingress: compact for the wire (slim for `mobileChatSlimV1` peers), fold
  * superseded subagent progress on the slim wire, and fold streaming deltas for

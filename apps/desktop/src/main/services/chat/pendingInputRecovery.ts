@@ -2,6 +2,7 @@ import type { AgentChatEventEnvelope, PendingInputRequest } from "../../../share
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { BRAND } from "../../../shared/brand";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
+import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
 import { turnStartOpenPendingInputItemIds } from "../../../shared/chatPendingInputRetention";
 
 export type PendingInputRecord = {
@@ -60,8 +61,10 @@ export function readPendingInputRecord(
 }
 
 /**
- * Whether nothing ran in the chat since this card: no message and no turn. An
- * old card in a chat that went on must never start it again.
+ * Whether the chat still waits at this card: the person sent no message since,
+ * and no turn started that did not name it as open. A wake or a report that ran
+ * meanwhile left it open (`openPendingInputItemIds`), so its answer still goes
+ * on. An old card in a chat that went on must never start it again.
  */
 export function pendingInputIsLatestWork(events: readonly AgentChatEventEnvelope[], itemId: string): boolean {
   let latest = false;
@@ -70,7 +73,7 @@ export function pendingInputIsLatestWork(events: readonly AgentChatEventEnvelope
       const recorded = readRecord(readRecord(event.detail)?.request);
       if (event.itemId === itemId || recorded?.itemId === itemId) latest = true;
     } else if (
-      event.type === "user_message"
+      (event.type === "user_message" && isPersonAuthoredUserMessage(event.metadata))
       || (
         event.type === "status"
         && event.turnStatus === "started"

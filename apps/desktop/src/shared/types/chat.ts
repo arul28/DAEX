@@ -2261,10 +2261,13 @@ export type AgentChatEvent =
        */
       resumedFromTurnId?: string;
       /**
-       * On `started` only: pending-input `itemId`s still live on the host when
-       * this turn started (e.g. an open DAEX `requestChatInput` or Codex plan
-       * card when a Claude idle turn or scheduled wake began). History
-       * retention, restart load, and client sweeps must not supersede these.
+       * On `started` only: the `itemId` of every pending-input card still open
+       * on the host when this turn started (e.g. an open DAEX
+       * `requestChatInput` when a Claude idle turn or scheduled wake began, or
+       * a card a restart left open); `[]` when none was. History retention,
+       * restart load, and client sweeps close only the cards it leaves out.
+       * Absent: an older version wrote the start, and it proves nothing about
+       * earlier cards (`applyPendingInputEvent`).
        */
       openPendingInputItemIds?: string[];
     }

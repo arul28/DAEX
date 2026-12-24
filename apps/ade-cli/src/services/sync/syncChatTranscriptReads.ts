@@ -165,6 +165,8 @@ export async function readFileBackedChatSnapshot(args: {
   sessionId: string;
   maxBytes: number;
   chatLogV2: boolean;
+  /** Leave out open cards from before the bytes this read covers (`peerKeepsPinnedEventsApart`). */
+  omitOlderPinnedEvents?: boolean;
   knownSize?: number;
   signal?: AbortSignal;
   logger: Pick<Logger, "warn">;
@@ -179,6 +181,7 @@ export async function readFileBackedChatSnapshot(args: {
           transcriptPath,
           sessionId,
           maxBytes,
+          omitOlderPinnedEvents: args.omitOlderPinnedEvents === true,
           ...(signal ? { signal } : {}),
         }),
         signal,
@@ -208,7 +211,7 @@ export async function readFileBackedChatSnapshot(args: {
     snapshot: { events: AgentChatEventEnvelope[]; tailStartOffset: number; transcriptSize: number; truncated: boolean },
     hasOlderHistory: boolean,
   ): Promise<FileBackedChatSnapshot> => {
-    if (snapshot.tailStartOffset <= 0) {
+    if (snapshot.tailStartOffset <= 0 || (args.chatLogV2 && args.omitOlderPinnedEvents)) {
       return { ...snapshot, pinnedEvents: [], hasOlderHistory };
     }
     const preTail = await runWithAbortSignal(

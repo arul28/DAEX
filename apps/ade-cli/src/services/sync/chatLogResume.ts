@@ -212,6 +212,8 @@ export async function readTurnAlignedTranscriptTail(args: {
   transcriptPath: string;
   sessionId: string;
   maxBytes: number;
+  /** Pin only cards from the bytes read here (`peerKeepsPinnedEventsApart`). */
+  omitOlderPinnedEvents?: boolean;
   signal?: AbortSignal;
 }): Promise<TurnAlignedTranscriptTail> {
   const maxBytes = Math.max(1_024, Math.floor(args.maxBytes));
@@ -256,7 +258,7 @@ export async function readTurnAlignedTranscriptTail(args: {
   const windowEvents = events.slice(start);
   const tailStartOffset = offsets[start] ?? beforeOffset;
   const inWindow = new Set(windowEvents);
-  const preTailUnresolved = beforeOffset > 0
+  const preTailUnresolved = beforeOffset > 0 && !args.omitOlderPinnedEvents
     ? (await scanTranscriptPendingInputEnvelopesBeforeOffset({
       transcriptPath: args.transcriptPath,
       sessionId: args.sessionId,

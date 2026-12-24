@@ -229,6 +229,7 @@ import {
   chatSubscribeUnavailableSnapshot,
   compactChatEventEnvelopeForMobileSync,
   compactChatEventEnvelopeForSync,
+  peerKeepsPinnedEventsApart,
   prepareChatSnapshotEventsForPeer,
   readStoredToolResultResponse,
 } from "./syncChatWire";
@@ -10541,9 +10542,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             // resume so reopening from cached rows never drops the card.
             let resumePinnedEvents: AgentChatEventEnvelope[] = [];
             let resumePinnedAuthoritative = false;
-            const peerSupportsResumePinnedEvents = Array.isArray(peer.metadata?.capabilities)
-              && peer.metadata.capabilities.includes("chatLogV2PinnedEventsV1");
-            if (chatLogV2Requested && peerSupportsResumePinnedEvents && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
+            if (chatLogV2Requested && peerKeepsPinnedEventsApart(peer.metadata?.capabilities) && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
               try {
                 const unresolvedResult = await runWithAbortSignal(
                   () => args.agentChatService!.listUnresolvedPendingInputEnvelopes(sessionId, { signal }),
@@ -10689,6 +10688,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             sessionId,
             maxBytes,
             chatLogV2: chatLogV2Requested,
+            omitOlderPinnedEvents: !peerKeepsPinnedEventsApart(peer.metadata?.capabilities),
             ...(signal ? { signal } : {}),
             logger: args.logger,
             logPrefix: "sync_host",
@@ -10706,7 +10706,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               maxEvents: CHAT_EVENT_REPLAY_MAX_EVENTS,
               maxBytes,
               ...(signal ? { signal } : {}),
-              ...(chatLogV2Requested ? { turnBoundaryAligned: true, separatePinnedEvents: true } : {}),
+              ...(chatLogV2Requested
+                ? {
+                    turnBoundaryAligned: true,
+                    separatePinnedEvents: true,
+                    omitOlderPendingInputs: !peerKeepsPinnedEventsApart(peer.metadata?.capabilities),
+                  }
+                : {}),
               })
             : null;
           events = history?.events ?? [];

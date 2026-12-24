@@ -206,6 +206,14 @@ describe("readTurnAlignedTranscriptTail", () => {
     expect(tail.truncated).toBe(true);
   });
 
+  it("leaves a card from before the bytes it read out of the snapshot for a phone that would save it as its oldest row", async () => {
+    const card = row(1, { type: "approval_request", itemId: "far-open", kind: "command", description: "Approve deploy" });
+    fs.writeFileSync(file, [card, ...Array.from({ length: 200 }, (_, index) => text(index + 2, 1_000))].join(""));
+    const args = { transcriptPath: file, sessionId: SESSION, maxBytes: 1_024 };
+    expect((await readTurnAlignedTranscriptTail(args)).pinnedEvents.map((event) => event.sequence)).toEqual([1]);
+    expect((await readTurnAlignedTranscriptTail({ ...args, omitOlderPinnedEvents: true })).pinnedEvents).toEqual([]);
+  });
+
   it("pins an unresolved approval sitting further back than 2x maxBytes and drops it once resolved in the tail", async () => {
     const unresolved = row(1, { type: "approval_request", itemId: "far-open", kind: "command", description: "Approve deploy" });
     const laterResolved = row(2, { type: "approval_request", itemId: "far-closed", kind: "command", description: "Old check" });
