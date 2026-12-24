@@ -1007,6 +1007,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         onRequestClose();
         return;
       }
+      if (accountModels?.loading && !searchActive) return;
       if (harnessesActive) {
         if (handleHarnessListKeyDown(event)) return;
         // Enter on a focused Custom row is that button's own activation; the
@@ -1060,6 +1061,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       visibleModels,
       harnessesActive,
       handleHarnessListKeyDown,
+      accountModels?.loading,
+      searchActive,
     ],
   );
 

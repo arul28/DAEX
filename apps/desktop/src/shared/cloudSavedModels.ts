@@ -98,7 +98,7 @@ export function compactCloudSavedModels(snapshot: Pick<CloudMentionSnapshot, "sa
   if (!snapshot.models) return null;
   const { groups, truncated, asked } = snapshot.models;
   const registry = new Map(MODEL_REGISTRY.map((model) => [model.id, model]));
-  const p: CloudSavedModelsCompact["p"] = {};
+  const p = Object.create(null) as CloudSavedModelsCompact["p"];
   const seen = new Set<string>();
   for (const group of groups) {
     for (const provider of group.providers) {
@@ -111,13 +111,15 @@ export function compactCloudSavedModels(snapshot: Pick<CloudMentionSnapshot, "sa
         const row = (id: string): CloudSavedModelCompact => (route ? [id, model.displayName, efforts, route] : [id, model.displayName, efforts]);
         if (group.key === "opencode") {
           const { source, wireId } = openCodeWireId(model.id);
-          const sources = (p.opencode ??= {}) as Record<string, CloudSavedModelCompact[]>;
+          const sources = (p.opencode ??= Object.create(null) as Record<string, CloudSavedModelCompact[]>) as Record<string, CloudSavedModelCompact[]>;
           (sources[source] ??= []).push(row(wireId));
           continue;
         }
         const known = registry.get(model.id);
         ((p[group.key] ??= []) as CloudSavedModelCompact[]).push(
-          known && !route && (known.reasoningTiers ?? []).join(",") === efforts ? model.id : row(model.id),
+          known && !route && known.displayName === model.displayName && (known.reasoningTiers ?? []).join(",") === efforts
+            ? model.id
+            : row(model.id),
         );
       }
     }

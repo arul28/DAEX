@@ -1078,16 +1078,13 @@ func workRestingCloudCatalog(
 ) -> CloudModelCatalog {
   let cloudProviders = cloud?.providers ?? []
   let cloudModels = Dictionary(cloudProviders.flatMap(\.models).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  // The phone's own table, for a model that DAEX Cloud does not list.
-  let curatedModels = Dictionary(
-    workCuratedModelCatalogGroups().flatMap(\.providers).flatMap(\.models).map { ($0.id, $0) },
-    uniquingKeysWith: { first, _ in first }
-  )
+  // The phone's own table, for a model that DAEX Cloud does not list (alias-aware so `anthropic/claude-opus-5-6` matches `claude-opus-5-6`).
+  let curatedModels = workCuratedModelLookup(from: workCuratedModelCatalogGroups())
 
   /// A model with the saved name and efforts, else what DAEX Cloud or this phone knows about it.
   func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil) -> CloudCatalogModel {
     let listed = cloudModels[id]
-    let curated = curatedModels[id]
+    let curated = workModelLookupKeys(id).compactMap { curatedModels[$0] }.first
     let tiers = reasoningTiers ?? listed?.reasoningTiers ?? curated?.reasoningEfforts.map(\.effort) ?? []
     let defaultEffort = listed?.defaultReasoningEffort ?? curated?.defaultReasoningEffort
     return CloudCatalogModel(

@@ -1168,12 +1168,18 @@ final class CloudAtRestStore: ObservableObject {
     let held = await heldSavedModels(machineKey: machineKey, projectKey: projectKey)
     guard started == generation else { return nil }
     if let at = modelsCheckedAt[key], Date().timeIntervalSince(at) < Self.mentionRecheck { return held }
-    if let read = modelReads[key] { return await read.value }
+    if let read = modelReads[key] {
+      let models = await read.value
+      guard started == generation else { return nil }
+      return models
+    }
     #if DEBUG
     if isFixture { return held }
     #endif
     let read = Task { () -> CloudSavedModelsCompact? in
-      guard let client = await sync.cloudServerClient() else { return held }
+      guard let client = await sync.cloudServerClient() else {
+        return started == generation ? held : nil
+      }
       var models = held
       do {
         let answer = try await client.savedModels(machineKey: machineKey, projectKey: projectKey, since: held?.savedAt)
@@ -1182,7 +1188,7 @@ final class CloudAtRestStore: ObservableObject {
         models = nil
       } catch {
         cloudAtRestLog.error("cloud_at_rest read=saved_models failed error=\(String(describing: error), privacy: .public)")
-        return held
+        return started == generation ? held : nil
       }
       // An answer for the last account (a sign-out meanwhile) is not kept.
       guard started == generation else { return nil }
