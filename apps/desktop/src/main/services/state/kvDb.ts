@@ -679,11 +679,14 @@ function openRawDatabase(dbPath: string): DatabaseSyncType {
   try {
     db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
     trySetSynchronousNormal(db);
-    // 16 MiB page cache and in-memory temp B-trees reduce disk thrash across
-    // ~450 base + cr-sqlite shadow tables. Never set `mmap_size` (breaks
-    // Windows unlink/rename on open handles).
+    // 16 MiB page cache reduces disk thrash across ~450 base + cr-sqlite
+    // shadow tables. Never set `mmap_size` (breaks Windows unlink/rename on
+    // open handles).
+    // Never set `temp_store = MEMORY`: it keeps the undo log of a savepoint, or
+    // of one large statement on a CRR table, in a list that SQLite walks from
+    // the start for each nested statement. 2,800 inserts in a savepoint took
+    // 40 s instead of 0.9 s, on the brain's main thread.
     db.exec("PRAGMA cache_size = -16384");
-    db.exec("PRAGMA temp_store = MEMORY");
   } catch (error) {
     closeDatabase(db);
     throw error;
@@ -1761,7 +1764,13 @@ function countTableRows(db: DatabaseSyncType, tableName: string): number {
   return Number(row?.count ?? 0);
 }
 
-function tableNeedsCrrRepair(db: DatabaseSyncType, tableName: string): { baseRowCount: number; pkRowCount: number } | null {
+/**
+ * Rows cr-sqlite doesn't know, so they never reach another device. The other
+ * way round is no damage: a deleted row keeps its pks row with a delete marker,
+ * which is how the other devices learn of the delete. Comparing the two counts
+ * took every delete for damage and rebuilt the table at the next open.
+ */
+function tableNeedsCrrRepair(db: DatabaseSyncType, tableName: string): { baseRowCount: number; missingRowCount: number } | null {
   const baseRowCount = countTableRows(db, tableName);
   if (baseRowCount <= 0) {
     return null;
@@ -1769,11 +1778,19 @@ function tableNeedsCrrRepair(db: DatabaseSyncType, tableName: string): { baseRow
 
   const pksTable = `${tableName}__crsql_pks`;
   if (!rawHasTable(db, pksTable)) {
-    return { baseRowCount, pkRowCount: 0 };
+    return { baseRowCount, missingRowCount: baseRowCount };
   }
 
-  const pkRowCount = countTableRows(db, pksTable);
-  return pkRowCount === baseRowCount ? null : { baseRowCount, pkRowCount };
+  const samePrimaryKey = allRows<{ name: string; pk: number }>(db, `pragma table_info('${tableName.replace(/'/g, "''")}')`)
+    .filter((column) => column.pk > 0)
+    .map((column) => `pks.${quoteIdentifier(column.name)} = base.${quoteIdentifier(column.name)}`)
+    .join(" and ");
+  const missingRowCount = Number(getRow<{ count: number }>(
+    db,
+    `select count(1) as count from ${quoteIdentifier(tableName)} base
+      where not exists (select 1 from ${quoteIdentifier(pksTable)} pks where ${samePrimaryKey})`,
+  )?.count ?? 0);
+  return missingRowCount === 0 ? null : { baseRowCount, missingRowCount };
 }
 
 function listCrrTriggers(db: DatabaseSyncType, tableName: string): string[] {
@@ -2548,11 +2565,13 @@ function rebuildCrrTableWithBackfill(db: DatabaseSyncType, tableName: string): v
     for (const indexSql of indexSqls) {
       runStatement(db, indexSql);
     }
-    getRow(db, "select crsql_as_crr(?) as ok", [tableName]);
+    // The rows first: cr-sqlite then writes their clocks in one pass, with the
+    // same result as its insert trigger row by row, in a fraction of the time.
     runStatement(
       db,
       `insert into ${quoteIdentifier(tableName)} (${columnsSql}) select ${columnsSql} from ${quoteIdentifier(stageTable)}`,
     );
+    getRow(db, "select crsql_as_crr(?) as ok", [tableName]);
     runStatement(db, `drop table ${quoteIdentifier(stageTable)}`);
     runStatement(db, "commit");
   } catch (error) {
@@ -2587,7 +2606,7 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
     logger?.warn("db.crr_integrity_mismatch", {
       tableName,
       baseRowCount: mismatch.baseRowCount,
-      pkRowCount: mismatch.pkRowCount,
+      missingRowCount: mismatch.missingRowCount,
     });
     try {
       rebuildCrrTableWithBackfill(db, tableName);
@@ -2596,7 +2615,7 @@ function repairPhoneCriticalCrrTables(db: DatabaseSyncType, logger?: Logger): vo
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           baseRowCount: remainingMismatch.baseRowCount,
-          pkRowCount: remainingMismatch.pkRowCount,
+          missingRowCount: remainingMismatch.missingRowCount,
         });
       } else {
         logger?.info("db.crr_integrity_repaired", { tableName, rowCount: mismatch.baseRowCount });
@@ -2677,7 +2696,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
     logger?.warn("db.crr_integrity_mismatch", {
       tableName,
       baseRowCount: mismatch.baseRowCount,
-      pkRowCount: mismatch.pkRowCount,
+      missingRowCount: mismatch.missingRowCount,
     });
     try {
       rebuildCrrTableWithBackfill(db, tableName);
@@ -2687,7 +2706,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): boolean {
         logger?.warn("db.crr_integrity_repair_incomplete", {
           tableName,
           baseRowCount: remainingMismatch.baseRowCount,
-          pkRowCount: remainingMismatch.pkRowCount,
+          missingRowCount: remainingMismatch.missingRowCount,
         });
       } else {
         logger?.info("db.crr_integrity_repaired", { tableName, rowCount: mismatch.baseRowCount });
