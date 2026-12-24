@@ -1226,7 +1226,7 @@ extension SyncService {
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
     cloudSavedChatChanges = []
-    resetPendingSessionSettleStates()
+    accountSessionEdits = AccountSessionEdits()
     cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
@@ -1336,6 +1336,7 @@ extension SyncService {
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
     if result.chatIds.contains(sessionId) {
       showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
+      showAccountEdit(.settled(settled), sessionId: sessionId)
       objectWillChange.send()
       resolveCloudMachineKeys()
       return true
@@ -1343,7 +1344,9 @@ extension SyncService {
     // The account named no change: already in the asked-for state, or the row
     // moved. Only an already-asked-for row is handled here; otherwise the live
     // command gets its chance rather than reporting a settle that never landed.
-    return settled ? row.settledAt != nil : row.settledAt == nil
+    let already = settled ? row.settledAt != nil : row.settledAt == nil
+    if already { showAccountEdit(.settled(settled), sessionId: sessionId) }
+    return already
   }
 
   /// The saved session a Work row names while its DAEX Cloud computer has no
@@ -1377,6 +1380,7 @@ extension SyncService {
       throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
     }
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
+    showAccountEdit(edit, sessionId: saved.sessionId)
     return true
   }
 

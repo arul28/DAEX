@@ -78,8 +78,6 @@ struct PendingSessionSettleIntent: Equatable {
   /// commands for one session can be queued together, and the first replay's
   /// completion must not resolve the second's intent.
   fileprivate var queuedOperationId: String?
-  /// Set when the account took the change for a computer that isn't awake.
-  fileprivate var acceptedByAccount = false
 
   struct Baseline: Equatable {
     var settledAt: String?
@@ -209,24 +207,6 @@ struct PendingSessionSettleStates: Equatable {
     return nextToken
   }
 
-  /// The account took this change while the session's own computer sleeps. The
-  /// computer has not seen it, so it stays outstanding, also across a project
-  /// or computer switch, until `startAccountWindows` sees that computer again.
-  mutating func markAcceptedByAccount(for sessionId: String, token: UInt64) {
-    guard intents[sessionId]?.token == token else { return }
-    intents[sessionId]?.acceptedByAccount = true
-  }
-
-  /// Rows read from a live host: their computer is back and makes the change
-  /// itself now, so each becomes an ordinary intent that waits for its row.
-  mutating func startAccountWindows(for sessions: [TerminalSessionSummary], uptime: TimeInterval) {
-    for session in sessions where intents[session.id]?.acceptedByAccount == true {
-      intents[session.id]?.acceptedByAccount = false
-      intents[session.id]?.awaitingResponse = false
-      intents[session.id]?.startedAtUptime = uptime
-    }
-  }
-
   /// Drop an intent because its command failed. The row snaps back to whatever
   /// the host actually has, which is the honest answer.
   ///
@@ -235,6 +215,11 @@ struct PendingSessionSettleStates: Equatable {
   /// must not retire the intent the user is now waiting on.
   mutating func clear(_ sessionId: String, token: UInt64) {
     guard intents[sessionId]?.token == token else { return }
+    intents.removeValue(forKey: sessionId)
+  }
+
+  /// Drop whatever is in flight for a session: a newer choice went elsewhere.
+  mutating func forget(_ sessionId: String) {
     intents.removeValue(forKey: sessionId)
   }
 
@@ -284,11 +269,8 @@ struct PendingSessionSettleStates: Equatable {
   /// Forget everything in flight — used when the ground the overlay refers to
   /// moves, e.g. a project or host switch, where the session ids it holds no
   /// longer describe what is on screen.
-  ///
-  /// `keepingAccountAccepted` for a project switch: the account holds those
-  /// changes, so coming back must still show them.
-  mutating func removeAll(keepingAccountAccepted: Bool = false) {
-    intents = keepingAccountAccepted ? intents.filter { $0.value.acceptedByAccount } : [:]
+  mutating func removeAll() {
+    intents.removeAll()
   }
 
   /// Hold every deadline open because the host is unreachable.
@@ -349,5 +331,140 @@ struct PendingSessionSettleStates: Equatable {
   func apply(to sessions: [TerminalSessionSummary]) -> [TerminalSessionSummary] {
     guard !intents.isEmpty else { return sessions }
     return sessions.map { apply(to: $0) }
+  }
+}
+
+/// Changes the account took for a session while its own computer slept: a
+/// name, a pin, a snooze or a settle. Shown over the focused computer's rows,
+/// which are this phone's own copy, until that computer makes the change.
+///
+/// Never written to that copy: it replicates, so an old tap here would undo a
+/// newer one made on another device. An edit ends when its row moves (the
+/// computer's own answer), when a newer tap replaces it, or a short while
+/// after the computer is back.
+struct AccountSessionEdits: Codable, Equatable {
+  enum Field: String, Codable { case title, pinned, snoozedUntil, settledAt }
+
+  private struct Edit: Codable, Equatable {
+    let value: String?
+    /// What the row said at the tap.
+    let base: [String?]
+    let tappedAt: Date
+    /// When the computer was back, on the monotonic clock of this launch.
+    var backAtUptime: TimeInterval?
+
+    enum CodingKeys: String, CodingKey { case value, base, tappedAt }
+  }
+
+  private var edits: [String: [Field: Edit]] = [:]
+
+  var isEmpty: Bool { edits.isEmpty }
+
+  /// Some edit's computer is back and has not answered yet.
+  var isWaitingForComputer: Bool {
+    edits.values.contains { $0.values.contains { $0.backAtUptime != nil } }
+  }
+
+  /// `row` is the raw row, without any overlay. The newest tap wins.
+  mutating func note(_ change: CloudSessionEdit, on row: TerminalSessionSummary, now: Date = Date()) {
+    guard let (field, value) = Self.fieldAndValue(change, now: now) else { return }
+    drop(field, for: row.id)
+    guard Self.applied(field, value, to: row) != row else { return }
+    edits[row.id, default: [:]][field] = Edit(value: value, base: Self.base(field, of: row), tappedAt: now)
+  }
+
+  mutating func drop(_ field: Field, for sessionId: String) {
+    guard edits[sessionId]?[field] != nil else { return }
+    edits[sessionId]?[field] = nil
+    if edits[sessionId]?.isEmpty == true { edits[sessionId] = nil }
+  }
+
+  /// `live`: the rows' own computer is connected. Returns whether an edit
+  /// ended, so the caller can repaint.
+  mutating func prune(against rows: [TerminalSessionSummary], live: Bool, uptime: TimeInterval) -> Bool {
+    guard !edits.isEmpty else { return false }
+    var ended = false
+    for row in rows {
+      for (field, edit) in edits[row.id] ?? [:] {
+        let backAt = live ? edit.backAtUptime ?? uptime : nil
+        let expired = backAt.map { uptime - $0 >= PendingSessionSettleStates.staleAfter } ?? false
+        if expired || Self.base(field, of: row) != edit.base {
+          drop(field, for: row.id)
+          ended = true
+        } else {
+          edits[row.id]?[field]?.backAtUptime = backAt
+        }
+      }
+    }
+    return ended
+  }
+
+  func apply(to row: TerminalSessionSummary) -> TerminalSessionSummary {
+    (edits[row.id] ?? [:]).reduce(row) { Self.applied($1.key, $1.value.value, to: $0) }
+  }
+
+  func apply(to rows: [TerminalSessionSummary]) -> [TerminalSessionSummary] {
+    guard !edits.isEmpty else { return rows }
+    return rows.map { apply(to: $0) }
+  }
+
+  private static func fieldAndValue(_ change: CloudSessionEdit, now: Date) -> (Field, String?)? {
+    switch change {
+    case .title(let title): return (.title, title)
+    case .pinned(let pinned): return (.pinned, pinned ? "1" : nil)
+    case .snoozedUntil(let until): return (.snoozedUntil, until)
+    case .settled(let settled):
+      return (.settledAt, settled ? now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)) : nil)
+    case .deleted: return nil
+    }
+  }
+
+  private static func base(_ field: Field, of row: TerminalSessionSummary) -> [String?] {
+    switch field {
+    case .title: return [row.title]
+    case .pinned: return [row.pinned ? "1" : nil]
+    case .snoozedUntil: return [row.snoozedUntil]
+    case .settledAt: return [row.settledAt, row.settleOverride]
+    }
+  }
+
+  private static func applied(_ field: Field, _ value: String?, to row: TerminalSessionSummary) -> TerminalSessionSummary {
+    var next = row
+    switch field {
+    case .title: next.title = value ?? row.title
+    case .pinned: next.pinned = value != nil
+    case .snoozedUntil:
+      next.snoozedUntil = value
+      next.wokeAt = nil
+      next.wokeReason = nil
+    case .settledAt:
+      // As the host does it: a settle clears any pin of the state, an
+      // unsettle clears only a "settled" one.
+      next.settledAt = value
+      if value != nil || row.settleOverride == "settled" { next.settleOverride = nil }
+    }
+    return next
+  }
+
+  // MARK: Saved on this phone
+
+  private static let defaultsKey = "ade.sync.accountSessionEdits.v1"
+
+  /// The last launch's edits. One whose computer never came back goes after a month.
+  static func saved(now: Date = Date()) -> AccountSessionEdits {
+    guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+          var saved = try? JSONDecoder().decode(AccountSessionEdits.self, from: data) else { return AccountSessionEdits() }
+    saved.edits = saved.edits
+      .mapValues { $0.filter { now.timeIntervalSince($0.value.tappedAt) < 30 * 24 * 3_600 } }
+      .filter { !$0.value.isEmpty }
+    return saved
+  }
+
+  func save() {
+    guard !edits.isEmpty, let data = try? JSONEncoder().encode(self) else {
+      UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+      return
+    }
+    UserDefaults.standard.set(data, forKey: Self.defaultsKey)
   }
 }

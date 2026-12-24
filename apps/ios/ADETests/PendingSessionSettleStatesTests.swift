@@ -585,6 +585,47 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
     }
   }
 
+  /// Changes the account took while the computer slept: the newest tap wins in
+  /// either order, a project switch and a relaunch keep it, the replica (which
+  /// replicates) is never written, and the computer's own answer ends it.
+  @MainActor
+  func testAccountEditsForASleepingComputerFollowTheNewestTap() async throws {
+    UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1")
+    defer { UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1") }
+    try await withService { service, database in
+      func shown() async throws -> TerminalSessionSummary? { try await service.fetchSession(id: "session-1") }
+      let dbVersion = database.currentDbVersion()
+      let tap = PendingSessionSettleIntent.settle(uptime: ProcessInfo.processInfo.systemUptime, timestamp: "2026-08-10T12:00:00.000Z")
+
+      service.beginPendingSessionSettleForTesting(tap, for: "session-1")
+      service.showAccountEdit(.settled(false), sessionId: "session-1")
+      var row = try await shown()
+      XCTAssertNil(row?.settledAt, "an older settle in flight must not hide a newer unsettle")
+
+      service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), sessionId: "session-1")
+      service.showAccountEdit(.settled(true), sessionId: "session-1")
+      service.showAccountEdit(.snoozedUntil(nil), sessionId: "session-1")
+      service.resetSessionOverlaysForTesting()
+      service.accountSessionEdits = AccountSessionEdits.saved()
+      row = try await shown()
+      XCTAssertNotNil(row?.settledAt, "a snooze and its wake leave the settle alone")
+      XCTAssertNil(row?.snoozedUntil)
+      XCTAssertEqual(database.currentDbVersion(), dbVersion, "a stored tap would replicate over a newer one")
+
+      service.configureConnectedTransportForTesting()
+      row = try await shown()
+      XCTAssertNotNil(row?.settledAt, "shown until the computer that is back answers")
+      try database.executeSqlForTesting("update terminal_sessions set settled_at = '2026-08-10T12:00:05.000Z' where id = 'session-1';")
+      _ = try await shown()
+      XCTAssertTrue(service.accountSessionEdits.isEmpty)
+
+      service.showAccountEdit(.settled(true), sessionId: "session-1")
+      service.beginPendingSessionSettleForTesting(.unsettle(uptime: ProcessInfo.processInfo.systemUptime), for: "session-1")
+      row = try await shown()
+      XCTAssertNil(row?.settledAt, "an older account settle must not hide a newer live unsettle")
+    }
+  }
+
   @MainActor
   func testFetchSessionByIdGoesThroughTheSameChokepoint() async throws {
     try await withService { service, _ in

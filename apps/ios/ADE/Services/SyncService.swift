@@ -9227,7 +9227,7 @@ final class SyncService: ObservableObject {
     let scopeChanged = previousProjectId != nextProjectId || previousRootPath != nextRootPath
     if scopeChanged {
       resetCtoAttentionForProjectScopeChange()
-      resetPendingSessionSettleStates(keepingAccountAccepted: true)
+      resetPendingSessionSettleStates()
       resetPendingAttentionClearStates()
       cancelAllTerminalSnapshotRecovery()
       terminalStream.requestTokens.removeAll()
@@ -16162,7 +16162,7 @@ final class SyncService: ObservableObject {
     // Settle first, attention second. The two write disjoint column sets, and
     // the attention overlay keys off columns the settle overlay never rewrites,
     // so neither can read the other's guess as host state.
-    return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: sessions))
+    return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: accountSessionEdits.apply(to: sessions)))
   }
 
   /// The session in the focused computer's open project (the local database).
@@ -16175,11 +16175,11 @@ final class SyncService: ObservableObject {
     let session = applySessionParentIdentityKey(to: row)
     guard !pendingSessionOverlaysAreEmpty else { return session }
     prunePendingSessionOverlays(against: [session])
-    return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: session))
+    return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: accountSessionEdits.apply(to: session)))
   }
 
   private var pendingSessionOverlaysAreEmpty: Bool {
-    pendingSessionSettleStates.isEmpty && pendingAttentionClearStates.isEmpty
+    pendingSessionSettleStates.isEmpty && accountSessionEdits.isEmpty && pendingAttentionClearStates.isEmpty
   }
 
   /// Replace the projection with what a full `work.listSessions` answer says.
@@ -16307,10 +16307,14 @@ final class SyncService: ObservableObject {
     // looking calm for as long as the phone stayed offline.
     if !canSendLiveRequests() {
       pendingSessionSettleStates.holdBackstop(uptime: uptime)
-    } else {
-      pendingSessionSettleStates.startAccountWindows(for: sessions, uptime: uptime)
     }
     var repaint = pendingSessionSettleStates.prune(against: sessions, uptime: uptime)
+    if accountSessionEdits.prune(against: sessions, live: canSendLiveRequests(), uptime: uptime) {
+      repaint = true
+    }
+    if accountSessionEdits.isWaitingForComputer, sessionOverlayBackstopTasks[.settle] == nil {
+      scheduleSessionOverlayBackstopSweep(.settle)
+    }
     if pendingAttentionClearStates.prune(against: sessions, uptime: uptime) {
       repaint = true
     }
@@ -16801,11 +16805,8 @@ final class SyncService: ObservableObject {
   }
 
   func setSessionPinned(sessionId: String, pinned: Bool) async throws {
-    if try await editSavedCloudSession(sessionId, .pinned(pinned)) {
-      // The focused computer's rows are this phone's own copy: show it there too.
-      try? database.setSessionPinned(sessionId: sessionId, pinned: pinned)
-      return
-    }
+    if try await editSavedCloudSession(sessionId, .pinned(pinned)) { return }
+    accountSessionEdits.drop(.pinned, for: sessionId)
     if isPersonalChatScope(sessionId: sessionId) {
       // `personalChats.setPinned` writes the same synced pin column a Work
       // chat's pin lives in; `updateSession` ignores `pinned`.
@@ -17127,9 +17128,10 @@ final class SyncService: ObservableObject {
     if savedCloudSession(sessionId) != nil {
       if let title { _ = try await editSavedCloudSession(sessionId, .title(title)) }
       if let pinned { _ = try await editSavedCloudSession(sessionId, .pinned(pinned)) }
-      try? database.updateSessionMeta(sessionId: sessionId, title: title, pinned: pinned, manuallyNamed: manuallyNamed)
       return
     }
+    if title != nil { accountSessionEdits.drop(.title, for: sessionId) }
+    if pinned != nil { accountSessionEdits.drop(.pinned, for: sessionId) }
     var args: [String: Any] = ["sessionId": sessionId]
     if let title {
       args["title"] = title
@@ -17185,6 +17187,12 @@ final class SyncService: ObservableObject {
   /// immediate without a replicating write. Never persisted.
   private var pendingSessionSettleStates = PendingSessionSettleStates()
 
+  /// What the account took for this phone's rows while their computer slept.
+  /// The account holds these, so a project switch or a restart keeps them.
+  var accountSessionEdits = AccountSessionEdits.saved() {
+    didSet { if accountSessionEdits != oldValue { accountSessionEdits.save() } }
+  }
+
   /// The local session overlays that promise a staleness deadline, and so need a
   /// timer to keep that promise. Two today; the sweeper below is written once
   /// for both rather than transcribed per overlay, which is how the two copies
@@ -17235,6 +17243,8 @@ final class SyncService: ObservableObject {
     _ intent: PendingSessionSettleIntent,
     for sessionId: String
   ) -> UInt64 {
+    // The newest tap wins over one the account took earlier.
+    accountSessionEdits.drop(.settledAt, for: sessionId)
     // The RAW row is the baseline: what the host had before this command. A
     // cheap PK lookup, once per settle command, not on any read path.
     let token = pendingSessionSettleStates.begin(
@@ -17302,12 +17312,12 @@ final class SyncService: ObservableObject {
 
   private func sessionOverlayIsEmpty(_ kind: SessionOverlayKind) -> Bool {
     switch kind {
-    case .settle: return pendingSessionSettleStates.isEmpty
+    case .settle: return pendingSessionSettleStates.isEmpty && !accountSessionEdits.isWaitingForComputer
     case .attentionClear: return pendingAttentionClearStates.isEmpty
     }
   }
 
-  func resetPendingSessionSettleStates(keepingAccountAccepted: Bool = false) {
+  private func resetPendingSessionSettleStates() {
     // Cancelling here is the deliberate half of unifying the two resets: the
     // attention-clear reset always did, this one did not, and "did not" was the
     // wrong side. A reset empties the map, so the armed timer can only wake,
@@ -17315,8 +17325,7 @@ final class SyncService: ObservableObject {
     // down. On the unpair path that read happens against a host that is gone.
     cancelSessionOverlayBackstopSweep(.settle)
     guard !pendingSessionSettleStates.isEmpty else { return }
-    pendingSessionSettleStates.removeAll(keepingAccountAccepted: keepingAccountAccepted)
-    scheduleSessionOverlayBackstopSweep(.settle)
+    pendingSessionSettleStates.removeAll()
     // The project-switch caller reloads everything anyway; the unpair caller
     // does not, so repaint here rather than relying on the caller.
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
@@ -17581,6 +17590,7 @@ final class SyncService: ObservableObject {
     // rollback restores, so it must be what the database actually holds rather
     // than what an in-flight settle overlay is painting.
     let previous = database.fetchSession(id: trimmed)
+    if snoozedUntil != nil { accountSessionEdits.drop(.snoozedUntil, for: trimmed) }
     try? database.updateSessionSnoozeOverlay(
       sessionId: trimmed,
       snoozedUntil: snoozedUntil,
@@ -17630,12 +17640,7 @@ final class SyncService: ObservableObject {
   /// argument itself is optional host-side and defaults to today's behaviour, so
   /// a host that predates it simply settles the row and leaves the prompt.
   func settleSession(sessionId: String, dismissPendingInput: Bool = false) async throws {
-    let intent = PendingSessionSettleIntent.settle(
-      uptime: ProcessInfo.processInfo.systemUptime,
-      timestamp: iso8601WithFractionalSecondsFormatter.string(from: Date())
-    )
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: true) {
-      showAccountSettle(intent, for: sessionId)
       return
     }
     var args: [String: Any] = ["sessionIds": [sessionId]]
@@ -17649,7 +17654,10 @@ final class SyncService: ObservableObject {
       // The bulk action answers with the ids it CHANGED, so an absent id means
       // the machine settled nothing. Mirrors the desktop `settleMany`.
       resultShape: .changedIdList,
-      intent: intent
+      intent: .settle(
+        uptime: ProcessInfo.processInfo.systemUptime,
+        timestamp: iso8601WithFractionalSecondsFormatter.string(from: Date())
+      )
     )
   }
 
@@ -17663,9 +17671,7 @@ final class SyncService: ObservableObject {
   /// it may not get would just be a local lie in place of the replicated one
   /// this used to be. Mirrors the web overlay's `UNSETTLE_PATCH`.
   func unsettleSession(sessionId: String) async throws {
-    let intent = PendingSessionSettleIntent.unsettle(uptime: ProcessInfo.processInfo.systemUptime)
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: false) {
-      showAccountSettle(intent, for: sessionId)
       return
     }
     try await sendSessionSettleCommand(
@@ -17676,18 +17682,21 @@ final class SyncService: ObservableObject {
       // per-row verdict to check — so there is nothing to reject, exactly like
       // the desktop `unsettleMany`, which passes no `applied` predicate.
       resultShape: nil,
-      intent: intent
+      intent: .unsettle(uptime: ProcessInfo.processInfo.systemUptime)
     )
   }
 
-  /// The account took a settle for a computer that isn't awake. The focused
+  /// A change the account took for a computer that isn't awake. The focused
   /// computer's rows are this phone's own copy, so show it on them too until
-  /// that computer is back and answers. Shown, never written: the host owns
-  /// the settle columns.
-  private func showAccountSettle(_ intent: PendingSessionSettleIntent, for sessionId: String) {
-    guard database.fetchSession(id: sessionId) != nil else { return }
-    let token = beginPendingSessionSettle(intent, for: sessionId)
-    pendingSessionSettleStates.markAcceptedByAccount(for: sessionId, token: token)
+  /// that computer is back and makes the change itself. Shown, never written:
+  /// that copy replicates, and an older tap here would undo a newer one made
+  /// on another device.
+  func showAccountEdit(_ edit: CloudSessionEdit, sessionId: String) {
+    guard let row = database.fetchSession(id: sessionId) else { return }
+    // The newest tap wins over one still in flight when the computer left.
+    if case .settled = edit { pendingSessionSettleStates.forget(sessionId) }
+    accountSessionEdits.note(edit, on: row)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
   }
 
   /// Set (or clear, with `nil`) the tri-state settle override. `"active"` is the
@@ -17724,16 +17733,7 @@ final class SyncService: ObservableObject {
   /// `unsettleSession` leaving `settle_override` to the machine.
   func snoozeSession(sessionId: String, until deadline: Date) async throws {
     let untilIso = iso8601WithFractionalSecondsFormatter.string(from: deadline)
-    if try await editSavedCloudSession(sessionId, .snoozedUntil(untilIso)) {
-      // The focused computer's rows are this phone's own copy: show it there too.
-      try? database.updateSessionSnoozeOverlay(
-        sessionId: sessionId,
-        snoozedUntil: .some(untilIso),
-        wokeAt: .some(nil),
-        wokeReason: .some(nil)
-      )
-      return
-    }
+    if try await editSavedCloudSession(sessionId, .snoozedUntil(untilIso)) { return }
     try await sendSessionSnoozeCommand(
       sessionId: sessionId,
       action: "session.snoozeSession",
@@ -17746,25 +17746,14 @@ final class SyncService: ObservableObject {
 
   /// Wake a snoozed session now, recording why.
   func wakeSession(sessionId: String, reason: SessionWakeReason = .manual) async throws {
-    let wokeAt = iso8601WithFractionalSecondsFormatter.string(from: Date())
-    if try await editSavedCloudSession(sessionId, .snoozedUntil(nil)) {
-      // The focused computer's rows are this phone's own copy: show it there too.
-      try? database.updateSessionSnoozeOverlay(
-        sessionId: sessionId,
-        snoozedUntil: .some(nil),
-        snoozedAt: .some(nil),
-        wokeAt: .some(wokeAt),
-        wokeReason: .some(reason.rawValue)
-      )
-      return
-    }
+    if try await editSavedCloudSession(sessionId, .snoozedUntil(nil)) { return }
     try await sendSessionSnoozeCommand(
       sessionId: sessionId,
       action: "session.wakeSession",
       args: ["sessionId": sessionId, "reason": reason.rawValue],
       snoozedUntil: .some(nil),
       snoozedAt: .some(nil),
-      wokeAt: .some(wokeAt),
+      wokeAt: .some(iso8601WithFractionalSecondsFormatter.string(from: Date())),
       wokeReason: .some(reason.rawValue)
     )
   }
