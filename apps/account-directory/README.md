@@ -34,7 +34,10 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   (the app then offers the `/device` page).
 - `GET /device/callback` exchanges the Clerk code and holds the token pair
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
-  request declared a `machine_key`) or the code expires.
+  request declared a `machine_key`) or the code expires. The code of a DAEX
+  Cloud computer's join is only for the account that owns the computer
+  (`approvalOf`, asked again at `/device/token`); another account gets
+  a button that signs in with a different one (`prompt=login`), on the same code.
 
 ## Owner feedback sweeps
 
