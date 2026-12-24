@@ -43,9 +43,9 @@ export function afterDeleteOptionsFor(
  * launched computers' kept chats and backups for that same scout. Runs once,
  * after the provider's delete: right after it (`handleDelete`), or, for a
  * DAEX Cloud Mac whose delete waited on NoMac, after the sweep's delete
- * (`deleteOwedComputers`). True when every step went; a failed backup delete
- * throws, a failed saved-data/menu/earlier-scout delete is reported and
- * answers false, so the sweep tries again.
+ * (`deleteOwedComputers`). True when every step went; a failed backup,
+ * saved-data, menu or earlier-scout delete is reported and answers false, so
+ * the sweep tries again.
  */
 export async function afterComputerDeleted(
   env: CloudEnv,
@@ -55,9 +55,7 @@ export async function afterComputerDeleted(
 ): Promise<boolean> {
   // Only the person's delete takes the lane's backups. A failed create, a cancelled
   // launch, a move or a cleanup also keeps no lane, but the backup may be the lane's only copy.
-  if (!options.keepBackups) {
-    await deleteBackupsWithComputer(env, computer, personDeletedLane);
-  }
+  const backupsOk = options.keepBackups || await deleteBackupsOrReport(env, computer, personDeletedLane);
   const dataOk = options.keepChats
     ? true
     : await deleteSavedDataWithComputer(env, computer, personDeletedLane);
@@ -68,7 +66,21 @@ export async function afterComputerDeleted(
   const earlierOk = options.botDeleted && !options.keepChats && !options.keepBackups
     ? await deleteEarlierScoutComputersData(env, computer)
     : true;
-  return dataOk && menusOk && earlierOk;
+  return backupsOk && dataOk && menusOk && earlierOk;
+}
+
+async function deleteBackupsOrReport(
+  env: CloudEnv,
+  computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
+  personDeletedLane: boolean,
+): Promise<boolean> {
+  try {
+    await deleteBackupsWithComputer(env, computer, personDeletedLane);
+    return true;
+  } catch (error) {
+    reportCloudFailure("cloud.backup_delete_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+    return false;
+  }
 }
 
 /**
@@ -80,13 +92,7 @@ export async function purgeDeletedComputerSavedData(
   env: CloudEnv,
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
 ): Promise<boolean> {
-  let ok = true;
-  try {
-    await deleteBackupsWithComputer(env, computer, false);
-  } catch (error) {
-    reportCloudFailure("cloud.backup_delete_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    ok = false;
-  }
+  let ok = await deleteBackupsOrReport(env, computer, false);
   if (!await deleteSavedDataWithComputer(env, computer, false)) ok = false;
   if (!await deleteMenusWithComputer(env, computer)) ok = false;
   return ok;
