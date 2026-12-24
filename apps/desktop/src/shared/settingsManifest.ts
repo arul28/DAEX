@@ -326,7 +326,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // Desktop only: a browser can't read a computer's Tailscale or change its relay.
   {
     id: "account.privateNetwork",
-    label: "Connections",
+    label: "Private network",
     keywords: ["tailscale", "tailnet", "magicdns", "https", "certificates", "relay", "ade relay", "turn off relay", "private", "network", "routes", "connection", "connect", "reach my computer", "vpn"],
     tab: "machines",
     anchor: "account-private-network",
@@ -482,6 +482,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     label: "Ask before quitting",
     keywords: ["quit", "close", "exit", "confirm", "background", "agents", "don't ask again", "stop asking to quit", "close app"],
     tab: "machines",
+    onMachinePage: true,
     anchor: "quit-confirmation",
     scope: "machine",
     // The question is asked by the desktop app when it quits.
@@ -623,9 +624,10 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // ── Browser, Advanced, Keyboard ──────────────────────────────────────────────────────
   {
     id: "general.keep-awake",
-    label: "Keep this computer awake",
+    label: "Keep awake while agents work",
     keywords: ["sleep", "awake", "lid", "idle", "power", "battery", "caffeinate", "pmset", "asleep", "falls asleep", "stay awake", "goes to sleep", "screen off", "clamshell"],
     tab: "machines",
+    onMachinePage: true,
     anchor: "keep-awake",
     scope: "machine",
     // A browser holds no power lock and cannot read the machine's sleep
@@ -638,6 +640,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     label: "Terminal shell",
     keywords: ["shell", "terminal", "zsh", "bash", "fish", "powershell", "pwsh", "cmd", "git bash", "default shell", "default terminal shell"],
     tab: "machines",
+    onMachinePage: true,
     anchor: "terminal-shell",
     scope: "machine",
     // Read and saved through the machine's runtime, which a hosted tab drives too.
@@ -1667,9 +1670,10 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.continue-after-restart",
-    label: "Continue chats after restarts",
+    label: "Continue chats after a restart",
     keywords: ["resume", "restart", "update", "crash", "reboot", "pick up", "continue", "auto resume", "chats after update"],
     tab: "machines",
+    onMachinePage: true,
     // The same anchor it had under Notifications › Scheduled work, so links
     // made then still land: a `#hash` names the card and wins over `?tab=`.
     anchor: "continue-after-restart",
@@ -2353,9 +2357,10 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "ade-mcp.computers",
-    label: "AI apps can use this computer",
+    label: "AI apps can use it",
     keywords: ["mcp", "machines", "computers", "include", "leave out", "exclude", "online", "answering", "not answering", "offline"],
     tab: "machines",
+    onMachinePage: true,
     anchor: "ade-mcp-computers",
     scope: "account",
     web: "hidden",
@@ -2527,6 +2532,8 @@ export const LEGACY_HASH_ALIASES: Readonly<Record<string, string>> = {
   "hide-previews": "activity.hide-details",
   // Ready machines were removed (Cloud 5): a new lane gets its own computer. Their old link opens the lanes and computers.
   "cloud-ready": "integrations.ade-cloud-spending",
+  // Legacy Browser settings anchor.
+  "browser-settings": "general.browser-settings",
 };
 
 /** ADE Cloud's settings: they do not exist for an account not on its access list. */

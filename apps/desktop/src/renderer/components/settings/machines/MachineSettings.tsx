@@ -37,6 +37,7 @@ import { cachedAccountMachinesNow, invalidateAccountMachines, onAccountMachinesR
 import type { AdeAccountMachine } from "../../../../shared/types/account";
 import { useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { useScoutsLivingOnDeviceWarning } from "../../../state/botsStore";
+import { useAppStore } from "../../../state/appStore";
 import { useOptionalWebWorkspace } from "../../../webclient/workspace/WebWorkspaceContext";
 import { isWebClientMode } from "../../../lib/webClientMode";
 
@@ -88,6 +89,7 @@ export function MachineSettings({
   const os = isThis ? osLabel(local.info?.platform) : platformWord(fact?.platform);
   const projects = connection?.projects.filter((project) => project.catalogVisibility !== "system") ?? null;
   const isCloud = machine != null && isAdeCloudProjectMachine(machine, computers);
+  const hasProject = useAppStore((state) => Boolean(state.project?.rootPath));
   const toolsReach = machineSectionAvailable("machine", scope);
 
   return (
@@ -120,8 +122,8 @@ export function MachineSettings({
       <ModernRows>
         <ModernRow
           title="AI tools"
-          hint="Versions, sign-ins and settings on this computer"
-          control={toolsReach ? <OpenButton label="Open AI tools" onClick={() => openMachine(scope.machineId, "agents")} /> : <UnreachableHint isThis={isThis} />}
+          hint={hasProject ? "Versions, sign-ins and settings on this computer" : "Open a project to manage AI tools"}
+          control={!hasProject ? <span className="ade-modern-muted">No project open</span> : toolsReach ? <OpenButton label="Open AI tools" onClick={() => openMachine(scope.machineId, "agents")} /> : <UnreachableHint isThis={isThis} />}
         />
         <ModernRow
           title="Simulators"

@@ -64,7 +64,8 @@
 }
 .ade-sky-tile[data-bare="true"] { background: none; box-shadow: none; }
 .ade-sky-tile[data-dim="true"] > :first-child { opacity: 0.52; }
-.ade-sky-tile[data-need="true"]::after {
+.ade-sky-tile[data-need="true"]::after,
+.ade-sky-tile[data-live="true"]::after {
   content: "";
   position: absolute;
   top: -3px;
@@ -72,9 +73,10 @@
   width: 9px;
   height: 9px;
   border-radius: 999px;
-  background: #ffb547;
   box-shadow: 0 0 0 2px #17143c;
 }
+.ade-sky-tile[data-need="true"]::after { background: #ffb547; }
+.ade-sky-tile[data-live="true"]::after { width: 8px; height: 8px; background: #34d399; }
 .ade-sky-tile-word { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* DAEX itself, as its app icon. */
@@ -82,8 +84,20 @@
 .ade-daex-art img { width: 50px; }
 .ade-daex-art .ade-art-badge { right: -13px; bottom: -11px; }
 
-.ade-cloud-art { display: block; flex: none; }
-.ade-cloud-art[data-on="false"] { opacity: 0.5; }
+.ade-cloud-art { position: relative; display: block; flex: none; }
+.ade-cloud-art[data-on="false"] { opacity: 0.44; }
+.ade-cloud-art[data-standby="true"] { opacity: 0.8; }
+.ade-cloud-art[data-live="true"]::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #34d399;
+  box-shadow: 0 0 0 2px #17143c;
+}
 .ade-cloud-art > * { transform-origin: 0 0; }
 .ade-cloud-art .ade-pc-thing,
 .ade-sky-window .ade-pc-thing { animation: none; }

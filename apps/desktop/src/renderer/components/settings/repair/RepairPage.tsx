@@ -29,11 +29,14 @@ const DIAGNOSTICS = { diagnostics: true } as const;
  * is wrong. Always this computer: every read here is plain IPC.
  */
 export function RepairPage() {
-  const readings = useServiceResponse();
+  const { readings, recheck } = useServiceResponse();
   const typical = typicalResponseMs(readings);
   const last = readings[readings.length - 1] ?? null;
   const data = useHealthData(null, true, DIAGNOSTICS);
-  const repair = useBrainRepair(() => void data.loadDiagnostics());
+  const repair = useBrainRepair(() => {
+    recheck();
+    void data.loadDiagnostics();
+  });
   const day = responseHealth(data.diagnostics.runtimeHealth);
   const state = last == null ? "reading" : last.ms == null ? "silent" : typical != null && typical > SLOW_MS ? "slow" : "ok";
   const today = day == null ? null

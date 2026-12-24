@@ -41,8 +41,9 @@
 }
 .ade-you-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px 14px;
   width: 100%;
   min-width: 0;
   padding: 16px 18px;
@@ -70,4 +71,32 @@
   letter-spacing: -0.022em;
 }
 .ade-you-line { margin-top: 1px; font-size: 13px; line-height: 1.45; color: rgba(255, 255, 255, 0.86); }
+.ade-you-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.92);
+  text-decoration: none;
+  cursor: pointer;
+  background: rgba(8, 6, 22, 0.42);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+  backdrop-filter: blur(8px);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+.ade-you-pill:hover { background: rgba(8, 6, 22, 0.58); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.34); }
+.ade-you-pill-dot { width: 6px; height: 6px; border-radius: 999px; background: #34d399; }
+.ade-you-pill[data-warn="true"] {
+  color: #ffe2a8;
+  background: rgba(58, 34, 8, 0.62);
+  box-shadow: inset 0 0 0 1px rgba(255, 181, 71, 0.42);
+}
+.ade-you-pill[data-warn="true"] .ade-you-pill-dot { background: #ffb547; }
 .ade-you[data-signed-out="true"] { align-items: center; justify-content: center; padding: 34px 20px; }

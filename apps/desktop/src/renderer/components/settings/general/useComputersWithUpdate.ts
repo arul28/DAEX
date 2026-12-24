@@ -11,20 +11,33 @@ export function updateReadyHere(snapshot: { status: string; version: string | nu
 }
 
 /**
- * How many computers have an update to install, this one included. Cloud
- * computers update themselves, so they never count.
+ * Machine ids that have an update ready to install, this one included. Cloud
+ * computers update themselves, so they never appear here.
  */
-export function useComputersWithUpdate(): number {
+export function useComputerUpdateIds(): ReadonlySet<string> {
   const { machines } = useSettingsMachines();
   const snapshot = useAutoUpdateSnapshot();
   const facts = useMachineFacts(machines, snapshot.currentVersion || null);
   const known = useKnownAdeVersions();
   const cloud = useCloudSelfUpdates(machines.length > 1);
-  const others = machines.filter((machine) => {
-    if (machine.isThisMachine || !machine.online) return false;
+  const ids = new Set<string>();
+  for (const machine of machines) {
+    if (machine.isThisMachine) {
+      if (updateReadyHere(snapshot)) ids.add(machine.machineId);
+      continue;
+    }
+    if (!machine.online) continue;
     const fact = facts.get(machine.machineId);
-    if (!fact?.connected || cloud.boxFor(fact.colorKey)) return false;
-    return machineUpdateTargetVersion(fact.connected, known) != null;
-  }).length;
-  return others + (updateReadyHere(snapshot) ? 1 : 0);
+    if (!fact?.connected || cloud.boxFor(fact.colorKey)) continue;
+    if (machineUpdateTargetVersion(fact.connected, known) != null) ids.add(machine.machineId);
+  }
+  return ids;
+}
+
+/**
+ * How many computers have an update to install, this one included. Cloud
+ * computers update themselves, so they never count.
+ */
+export function useComputersWithUpdate(): number {
+  return useComputerUpdateIds().size;
 }

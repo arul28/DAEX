@@ -96,7 +96,18 @@ export function MachineCapabilitiesArea({
   const requests = reach ? [{ id: requestId, pin }] : [];
   const { stats, refresh } = useMachineStatsMap(requests, reach);
   const value = stats.get(requestId);
-  if (!reach || !value) return null;
+  if (!reach) return null;
+  if (!value) {
+    return (
+      <div className="ade-mx-group-head" style={{ padding: "8px 0" }}>
+        <span className="ade-modern-muted">Reading CPU, memory and signed-in tools…</span>
+        <button type="button" className="ade-mx-group-action" onClick={refresh} title="Try again">
+          <ArrowClockwise size={11} weight="bold" aria-hidden />
+          Try again
+        </button>
+      </div>
+    );
+  }
   const busy = value.cpu.busyPercent;
   const memoryFreePct = value.memory.totalBytes > 0 ? (value.memory.availableBytes / value.memory.totalBytes) * 100 : 0;
   const builds = value.builds ?? [];

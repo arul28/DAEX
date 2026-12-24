@@ -893,7 +893,7 @@ export function YourMacsCard() {
     <div className="ade-computers" id="machines-list" data-settings-anchor="machines-list">
       <SettingsLead
         fact={fact}
-        sub={webMode ? undefined : waiting > 0 ? `${waiting} ${waiting === 1 ? "has" : "have"} an update ready` : list.length > 1 ? "All up to date" : undefined}
+        sub={webMode ? undefined : waiting > 0 ? `${waiting} ${waiting === 1 ? "has" : "have"} an update ready` : list.length > 1 ? (onlineCount < list.length ? "The ones online are up to date" : "All up to date") : undefined}
         action={webMode ? undefined : (
           <>
             <UpdateAllButton />

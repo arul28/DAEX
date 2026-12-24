@@ -8,8 +8,8 @@ import "./settingsSky.css";
 /**
  * The sky behind the top of every settings page: the person's own background
  * picture (the same slice the top bar continues), or the theme's sky colours
- * without one, with the page's hue over it. It fades out under the title and
- * scrolls away with the page, so no row ever sits on a picture.
+ * without one, with the page's hue over it. It fades out near the top and
+ * scrolls away with the page so lower rows sit on the clean page background.
  */
 export function SettingsSky({ tone }: { tone: SettingsTone }) {
   const scene = useActiveScene();
@@ -39,11 +39,13 @@ export function SkyWindow({ at = "30% 40%", className, children }: { at?: string
 /**
  * One thing on the sky (a computer, a provider, an app) on dark glass. `bare`
  * for a logo that is already an app icon. `need`: it waits for the person.
+ * `live`: currently online/active.
  */
-export function SkyTile({ size, title, need, dim, bare, children }: {
+export function SkyTile({ size, title, need, live, dim, bare, children }: {
   size: number;
   title?: string;
   need?: boolean;
+  live?: boolean;
   /** Off, or not set up. */
   dim?: boolean;
   bare?: boolean;
@@ -53,6 +55,7 @@ export function SkyTile({ size, title, need, dim, bare, children }: {
     <span
       className="ade-sky-tile"
       data-need={need ? "true" : undefined}
+      data-live={!need && live ? "true" : undefined}
       data-dim={dim ? "true" : undefined}
       data-bare={bare ? "true" : undefined}
       title={title}

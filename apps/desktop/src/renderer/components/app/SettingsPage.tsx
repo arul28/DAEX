@@ -612,8 +612,13 @@ export function SettingsPage({
         {webMachineSectionsHidden && tabHasMachineSettings(section) ? <WebNoMachineNotice /> : null}
 
         <div className="ade-settings-page--column" data-measure={NARROW_TABS.has(section) ? "narrow" : undefined}>
-        {/* The top page's banner is its title; screen readers still get one. */}
-        <header className={section === "general" ? "sr-only" : "ade-settings-page-header"} style={{ marginBottom: 20 }} data-ph-unmask="">
+        {/* The top page's banner is its title; screen readers still get one.
+            Standalone Settings keeps the Back button visible so the user is never trapped. */}
+        <header
+          className={section === "general" && !(standalone && onClose) ? "sr-only" : "ade-settings-page-header"}
+          style={{ marginBottom: section === "general" ? 12 : 20 }}
+          data-ph-unmask=""
+        >
           {/* One fixed title row on every page: back, title and what the page
               switches between share a 32px line, so the title sits at the same
               height whichever page is open. Its one-line description goes under it. */}
@@ -636,9 +641,10 @@ export function SettingsPage({
                   type="button"
                   aria-label="Back to new project"
                   onClick={onClose}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
+                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: section === "general" ? "0 8px 0 4px" : 0, width: section === "general" ? "auto" : 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
                 >
-                  <ArrowLeft size={18} weight="bold" />
+                  <ArrowLeft size={16} weight="bold" />
+                  {section === "general" ? <span>Back</span> : null}
                 </button>
               ) : null}
               {subViewOpen ? (
@@ -651,7 +657,7 @@ export function SettingsPage({
                   <ArrowLeft size={18} weight="bold" />
                 </button>
               ) : null}
-              <h1 className="ade-settings-page-title">
+              <h1 className={section === "general" ? "sr-only" : "ade-settings-page-title"}>
                 {machineDetailOpen && pageMachine
                   ? <span data-ph-mask="">{machinesValue.machineNames.get(pageMachine.machineId) ?? pageMachine.machineName}</span>
                   : providersPlace === "computer" && pageMachine

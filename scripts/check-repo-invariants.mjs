@@ -1401,7 +1401,8 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   const start = manifest.indexOf("export const SETTINGS_ENTRIES");
   const entries = manifest.slice(start, manifest.indexOf("\n];", start)).split(/\n {2}\{\r?\n/).slice(1).flatMap((block) => {
     const read = (key) => new RegExp(`^ {4}${key}: "([^"]+)"`, "m").exec(block)?.[1];
-    const entry = { id: read("id"), tab: read("tab"), anchor: read("anchor"), scope: read("scope") };
+    const onMachinePage = /^ {4}onMachinePage: true,/m.test(block);
+    const entry = { id: read("id"), tab: read("tab"), anchor: read("anchor"), scope: read("scope"), group: read("group"), onMachinePage };
     return entry.id && entry.tab && entry.anchor && entry.scope ? [entry] : [];
   });
   if (entries.length < 100) return [...errors, `${manifestRel}: only ${entries.length} settings could be read, so this check no longer sees the list.`];
@@ -1412,10 +1413,13 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
     if (!/\.tsx?$/.test(file) || /\.test\.|browserMock|settingsManifest\.ts$/.test(file)) continue;
     for (const [, text] of fs.readFileSync(path.join(renderer, file), "utf8").matchAll(/"([a-z][\w-]+)"/g)) cards.add(text);
   }
-  for (const { id, tab, anchor, scope } of entries) {
+  for (const { id, tab, anchor, scope, group, onMachinePage } of entries) {
     const allowed = pages.get(tab);
     if (allowed && !allowed.has(scope)) {
       errors.push(`${manifestRel}: ${id} has scope "${scope}", which does not fit the page \`${tab}\`. Find its page in ${mapRel}.`);
+    }
+    if (tab === "machines" && group === "This computer" && !onMachinePage) {
+      errors.push(`${manifestRel}: ${id} lives on a computer's page (group "This computer") and must set \`onMachinePage: true\` so search and deep links open that computer's page.`);
     }
     if (!BUILT_SETTINGS_ANCHOR.test(anchor) && !cards.has(anchor)) {
       errors.push(`${manifestRel}: ${id} links to #${anchor}, but no card has that anchor.`);

@@ -226,15 +226,32 @@ function QuietHours({ model }: { model: ActivitySettingsModel }) {
 
 function TimeField({ label, value, disabled, onChange }: { label: string; value: number; disabled: boolean; onChange: (minute: number) => void }) {
   const text = `${String(Math.floor(value / 60) % 24).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
+  const [draft, setDraft] = useState(text);
+  useEffect(() => { setDraft(text); }, [text]);
+  const commit = (raw: string) => {
+    const match = /^(\d{1,2}):(\d{2})/.exec(raw);
+    if (!match) {
+      setDraft(text);
+      return;
+    }
+    const next = (Number(match[1]) * 60 + Number(match[2])) % 1440;
+    if (next !== value) onChange(next);
+  };
   return (
     <input
       type="time"
       aria-label={label}
-      value={text}
+      value={draft}
       disabled={disabled}
-      onChange={(event) => {
-        const match = /^(\d{1,2}):(\d{2})/.exec(event.target.value);
-        if (match) onChange((Number(match[1]) * 60 + Number(match[2])) % 1440);
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={(event) => commit(event.currentTarget.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.currentTarget.blur();
+        } else if (event.key === "Escape") {
+          setDraft(text);
+          event.currentTarget.blur();
+        }
       }}
       className="ade-settings-time"
     />

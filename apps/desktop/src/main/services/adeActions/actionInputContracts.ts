@@ -317,7 +317,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud hours --text",
     },
     referral: {
-      description: `The account's DAEX Cloud invite link and what it earned: {code, link, friendsJoined, rewardsPaid, rewardsLeft, rewardLimit, rewardMilli, hoursEarnedMilli, canEnterCode, enterCodeUntil, hasReferrer, referredState, promo: {code, milli, state: pending | paid | refused} | null, creditScale}. A friend who enters the link gets rewardMilli's worth of credits, and so does this account when the friend's first chat runs on DAEX Cloud (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most). A friend's invite or a promo code (one per account) is entered in Settings › Account, never from the CLI. Milli values are thousandths of a Medium-hour; credits are milli / 1000 x creditScale (10 under Pricing v3, else 1).`,
+      description: `The account's DAEX Cloud invite link and what it earned: {code, link, friendsJoined, rewardsPaid, rewardsLeft, rewardLimit, rewardMilli, hoursEarnedMilli, canEnterCode, enterCodeUntil, hasReferrer, referredState, promo: {code, milli, state: pending | paid | refused} | null, creditScale}. A friend who enters the link gets rewardMilli's worth of credits, and so does this account when the friend's first chat runs on DAEX Cloud (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most). A friend's invite or a promo code (one per account) is entered in Settings › DAEX Cloud, never from the CLI. Milli values are thousandths of a Medium-hour; credits are milli / 1000 x creditScale (10 under Pricing v3, else 1).`,
       input: "no input",
       example: "daex cloud invite --text",
     },
@@ -327,9 +327,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud phone-provider revyl",
     },
     invite_redeem: {
-      description: `Enter a code for this account: a friend's DAEX Cloud invite (the link or its 8-character code) or a promo code. One of either per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
+      description: `Enter a code for this account: a friend's DAEX Cloud invite (the link or its 8-character code) or a promo code. One of either per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › DAEX Cloud, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
       input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare invite or promo code) }",
-      example: "App only: Settings › Account (desktop or phone). A terminal is refused.",
+      example: "App only: Settings › DAEX Cloud (desktop or phone). A terminal is refused.",
     },
     update: {
       description: "Update a DAEX Cloud computer to the current DAEX: it restarts on the newest DAEX release, files stay, running work stops. Asks the person first.",

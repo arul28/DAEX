@@ -1,29 +1,30 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { machineScopePin } from "../../../../shared/machineScope";
 import { THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
-import { useDocumentVisible } from "../../../lib/useDocumentVisible";
 
 /** One reading: how long the service took to answer, or null when it did not. */
 type ServiceReading = { ms: number | null };
 
-const KEPT = 9;
-const FIRST_READINGS = 6;
-const EVERY_MS = 3_000;
+const SAMPLES = 5;
+const SAMPLE_GAP_MS = 180;
 const NO_ANSWER_MS = 5_000;
 
 /**
- * How fast this computer's background service answers one small request, read
- * while the page is on screen. It asks the service for one of its own saved
- * settings, so it measures the whole way there and back.
+ * How fast this computer's background service answers one small request:
+ * takes a short burst of readings when the page opens (and on `recheck`),
+ * then stops — never polls in the background.
  */
-export function useServiceResponse(): ServiceReading[] {
-  const visible = useDocumentVisible();
+export function useServiceResponse(): { readings: ServiceReading[]; recheck: () => void } {
   const [readings, setReadings] = useState<ServiceReading[]>([]);
-  const count = useRef(0);
+  const [run, setRun] = useState(0);
+  const recheck = useCallback(() => {
+    setReadings([]);
+    setRun((current) => current + 1);
+  }, []);
   useEffect(() => {
-    if (!visible) return undefined;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let taken = 0;
     const read = async () => {
       const startedAt = performance.now();
       let ms: number | null = null;
@@ -37,17 +38,19 @@ export function useServiceResponse(): ServiceReading[] {
         // No answer is a reading too.
       }
       if (stopped) return;
-      count.current += 1;
-      setReadings((current) => [...current.slice(1 - KEPT), { ms }]);
-      timer = setTimeout(() => void read(), count.current < FIRST_READINGS ? 150 : EVERY_MS);
+      taken += 1;
+      setReadings((current) => [...current, { ms }]);
+      if (taken < SAMPLES) {
+        timer = setTimeout(() => void read(), SAMPLE_GAP_MS);
+      }
     };
     void read();
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [visible]);
-  return readings;
+  }, [run]);
+  return { readings, recheck };
 }
 
 /** The middle of the answered readings, or null when the last ones got none. */

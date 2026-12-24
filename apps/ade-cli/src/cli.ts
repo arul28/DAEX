@@ -5712,7 +5712,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   old folder after a move, lanes whose folder or git link is broken, missing
   dependencies, virtualenvs made for another folder, agents that don't trust the
   folder yet, history filed under an old path, the drive. The same list as
-  Settings → General. Reading is safe; a fix changes data or files, so it is
+  Settings → Account & updates. Reading is safe; a fix changes data or files, so it is
   CTO-only (agents read the report and offer fixes to the person).
 
     $ daex health --text                             Issues, each with its fix id
@@ -25709,7 +25709,7 @@ function buildHealthPlan(args: string[]): CliPlan {
   if (args.some((arg) => /^--(un)?ignore(=|$)/.test(arg))) {
     // Person-only at the runtime, which cannot tell this terminal from an agent's.
     throw new CliUsageError(
-      `Ignore or show a check again in ${BRAND.NAME}: Settings → General (Needs attention) or Project → Location. The command line lists what is ignored.`,
+      `Ignore or show a check again in ${BRAND.NAME}: Settings → Account & updates (Needs attention) or Settings → This project. The command line lists what is ignored.`,
     );
   }
   const fixIndex = args.indexOf("--fix");
@@ -51312,7 +51312,7 @@ async function runResetCommand(
     const ancestor = findAdeAncestor(deps, { allowPid: plan.waitPid });
     if (ancestor) {
       throw new CliUsageError(
-        `This terminal runs inside ${BRAND.NAME}, and the reset would stop it half-way. Run \`daex reset --all\` from a terminal outside ${BRAND.NAME} (for example Terminal.app), or use Settings → Advanced → Reset ${BRAND.NAME}.`,
+        `This terminal runs inside ${BRAND.NAME}, and the reset would stop it half-way. Run \`daex reset --all\` from a terminal outside ${BRAND.NAME} (for example Terminal.app), or use Settings → Repair & reset → Reset ${BRAND.NAME}.`,
       );
     }
   }
