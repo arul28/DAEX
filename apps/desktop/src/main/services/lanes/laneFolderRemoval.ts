@@ -140,8 +140,9 @@ export function removeLaneTrashInBackground(trashPath: string, logger: Pick<Logg
 }
 
 /** Finish removing renamed-aside lane folders an earlier run did not get to. */
-export function sweepLaneDeletingTrash(parentDir: string, logger: Pick<Logger, "info" | "warn">): Promise<void> {
+export function sweepLaneDeletingTrash(parentDir: string, logger: Pick<Logger, "info" | "warn">, accept?: (name: string) => boolean): Promise<void> {
   return sweepDeletingTrash(parentDir, {
+    accept,
     // A folder Git still has metadata for was never pruned — its move back
     // failed, or Git kept a locked worktree. That checkout is not trash.
     keep: async (trashPath) => await gitAdminDirStillExists(trashPath) && !(await recordTakenByNewerCheckout(trashPath)),
@@ -156,6 +157,41 @@ export function sweepLaneDeletingTrash(parentDir: string, logger: Pick<Logger, "
         .finally(() => removeLaneTrashInBackground(trashPath, logger));
     },
   });
+}
+
+/**
+ * A brain that stopped while it removed a deleted lane's folder left the rest
+ * of it, renamed aside. Notes what is in these folders now and, `delayMs`
+ * later, removes such leftovers among it: never a folder a delete moved aside
+ * since, which that delete finishes (or the spare pool takes). One folder
+ * after the other, so a drive that doesn't answer holds one read, not all of
+ * them. Returns what cancels it.
+ */
+export function sweepLaneTrashLeftBefore(parentDirs: readonly string[], delayMs: number, logger: Pick<Logger, "info" | "warn">): () => void {
+  let cancelled = false;
+  let lastRead: Promise<unknown> = Promise.resolve();
+  const left = [...new Set(parentDirs.map((parentDir) => path.resolve(parentDir)))].map((dir) => {
+    const names: Promise<ReadonlySet<string>> = lastRead
+      .then(() => nonAsarFs.promises.readdir(dir))
+      .then((found) => new Set(found), () => new Set<string>());
+    lastRead = names;
+    return { dir, names };
+  });
+  const timer = setTimeout(() => void (async () => {
+    for (const { dir, names } of left) {
+      // A slow drive can still be reading.
+      const before = await names;
+      if (cancelled) return;
+      await sweepLaneDeletingTrash(dir, logger, (name) => before.has(name));
+    }
+  })().catch((error: unknown) => {
+    logger.warn("lane.delete.trash_sweep_failed", { error: error instanceof Error ? error.message : String(error) });
+  }), delayMs);
+  timer.unref?.();
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
 }
 
 export async function gitAdminDirStillExists(checkoutPath: string): Promise<boolean> {

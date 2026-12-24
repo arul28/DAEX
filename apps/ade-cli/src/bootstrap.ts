@@ -80,6 +80,7 @@ import {
   createLaneHotSparePool,
   hotSpareConfigFromProjectConfig,
 } from "../../desktop/src/main/services/lanes/hotSparePool";
+import { sweepLaneTrashLeftBefore } from "../../desktop/src/main/services/lanes/laneFolderRemoval";
 import { brainStartIsInRestartLoop } from "./sentry/brainRestartLoop";
 import {
   createSessionService,
@@ -642,6 +643,8 @@ export type AdeRuntimePaths = {
 
 /** How long a project's open waits to learn a repository's other addresses before it makes the project's CTO. */
 const CTO_ADDRESS_WAIT_MS = 2 * 60_000;
+/** Well after a project's start, which it must not slow down. */
+const LANE_TRASH_SWEEP_DELAY_MS = 90_000;
 
 export type AdeRuntimeSyncOptions = {
   enabled?: boolean;
@@ -1736,6 +1739,15 @@ export async function createAdeRuntime(args: {
     // the 3 s teardown step cap), then stops it and waits for git to exit. The
     // lane works without its upstream then, as when a push fails.
     teardown.push(() => laneService.settleUpstreamPushes());
+    // Only Windows renames a lane's folder aside outside the worktrees folder.
+    const laneFoldersElsewhere = process.platform === "win32"
+      ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
+      : [];
+    teardown.push(sweepLaneTrashLeftBefore(
+      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      LANE_TRASH_SWEEP_DELAY_MS,
+      logger,
+    ));
     await laneService.ensurePrimaryLane();
 
     // Late-bound because the publisher is constructed after the session/PTY
