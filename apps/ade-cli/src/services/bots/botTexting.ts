@@ -123,6 +123,7 @@ type State = {
 const STATE_FILE = "texting.json";
 const SEEN_MAX = 200;
 const STARTED_WORK_MAX = 1_000;
+const HANDED_MAX = 200;
 /** An answer still unsent after this is old news. The server keeps a key for a day. */
 const OUTGOING_KEEP_MS = 6 * 60 * 60_000;
 const OUTGOING_RETRY_MS = 5 * 60_000;
@@ -224,6 +225,12 @@ export function createBotTexting(deps: BotTextingDeps) {
   let turnReports = false;
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
+  /**
+   * Texts handed to the scout that Claude has not said it started on (`command_lifecycle`), by the message's id: in
+   * this turn, and in turns that ended since. It can leave one for its next turn, whose last message then answers it.
+   */
+  const handedNow = new Set<string>();
+  const handedBefore = new Set<string>();
   let releasing = false;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
@@ -652,6 +659,13 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── The scout's chat, as it happens ── */
 
+  const noteRead = (botId: BotId): void => {
+    if (state.owed) state.more += 1;
+    state.owed = true;
+    save();
+    startTyping(botId);
+  };
+
   const noteUserMessage = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): void => {
     const metadata: AgentChatEventMetadata | null | undefined = event.metadata;
     const read = event.steerId ? steerReachedModel(event.deliveryState) : event.deliveryState !== "queued";
@@ -676,10 +690,9 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
       if (!read || !state.unread.includes(textId)) return;
       state.unread = state.unread.filter((id) => id !== textId);
-      if (state.owed) state.more += 1;
-      state.owed = true;
-      save();
-      startTyping(botId);
+      const messageId = event.steerId ?? event.messageId;
+      if (messageId) handedNow.add(messageId);
+      noteRead(botId);
     } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata) && state.lastFrom !== "app") {
       state.lastFrom = "app";
       save();
@@ -715,6 +728,10 @@ export function createBotTexting(deps: BotTextingDeps) {
   const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
+    // Only Claude says when it starts on one; the rest pile up here.
+    if (handedBefore.size >= HANDED_MAX) handedBefore.clear();
+    for (const messageId of handedNow) handedBefore.add(messageId);
+    handedNow.clear();
     const words = message.text.trim();
     const emoji = reaction;
     message = NOTHING_WRITTEN;
@@ -754,6 +771,14 @@ export function createBotTexting(deps: BotTextingDeps) {
       case "user_message":
         noteUserMessage(botId, event);
         return;
+      case "command_lifecycle": {
+        const tookFrom = (handed: Set<string>) => [event.steerId, event.commandUuid].some((id) => id && handed.delete(id));
+        if (event.status !== "started" || tookFrom(handedNow) || !tookFrom(handedBefore)) return;
+        if (snagTimer) clearTimeout(snagTimer);
+        snagTimer = null;
+        noteRead(botId);
+        return;
+      }
       case "text": {
         const id = event.messageId ?? event.itemId ?? "";
         if (event.phase === "partial_answer" && id.startsWith(CTO_INTERIM_REPLY_ID_PREFIX)) {
@@ -901,6 +926,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       reaction = null;
       turnReports = false;
       startedWork.clear();
+      handedNow.clear();
+      handedBefore.clear();
       if (snagTimer) clearTimeout(snagTimer);
       snagTimer = null;
     }

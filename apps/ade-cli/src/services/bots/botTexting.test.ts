@@ -141,6 +141,18 @@ describe("texting a scout from its home computer", () => {
       text("Nine closed.", "m9"), done("turn-4"),
     );
     await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Three open.", "Nine closed."]));
+
+    // Claude can end the turn with a text unread and answer it in a turn of its own, which it says by starting on it.
+    // A turn nobody texted for stays in the app.
+    const started = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
+    await scout.arrive({ id: "t5", text: "how many merged?" });
+    await scout.arrive({ id: "t6", text: "and today?" });
+    scout.emit(
+      read("t5"), { ...read("t6"), steerId: "s3", deliveryState: "inline" }, text("Forty merged.", "m10"), done("turn-5"),
+      started("s3"), text("Two today.", "m11"), done("turn-6"),
+      started("s3"), text("A background check ended.", "m12"), done("turn-7"),
+    );
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Forty merged.", "Two today."]));
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {

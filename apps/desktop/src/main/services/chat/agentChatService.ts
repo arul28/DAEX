@@ -1437,6 +1437,7 @@ import {
   isCtoReviewMessage,
   newCtoQuietTurnState,
   noteCtoSteerStarted,
+  ctoUnansweredPreviews,
   resolveCtoFinalReplyTarget,
   startCtoQuietTurn,
   stepCtoQuietTurn,
@@ -36114,7 +36115,9 @@ export function createAgentChatService(args: {
   ): boolean => {
     if (record.type !== "command_lifecycle") return false;
     const commandUuid = compactString(record.command_uuid);
-    const status = compactString(record.status);
+    // Claude names the step `state`. A record with `status` is the shape these rows were first made for.
+    const shown = compactString(record.status);
+    const status = shown ?? compactString(record.state);
     if (
       !commandUuid
       || (status !== "queued" && status !== "started" && status !== "completed" && status !== "cancelled" && status !== "discarded")
@@ -36128,14 +36131,20 @@ export function createAgentChatService(args: {
       const oldest = runtime.commandLifecycleByUuid.keys().next().value;
       if (typeof oldest === "string") runtime.commandLifecycleByUuid.delete(oldest);
     }
-    emitChatEvent(managed, {
+    const event: AgentChatEvent = {
       type: "command_lifecycle",
       commandUuid,
       status,
       preview: known.preview,
       ...(known.steerId ? { steerId: known.steerId } : {}),
       ...(turnId ? { turnId } : {}),
-    });
+    };
+    if (shown) {
+      emitChatEvent(managed, event);
+    } else if (status === "started" && managed.session.identityKey === "cto") {
+      // Texting must know when Claude gets to a text it left for its next turn (`botTexting.ts`). Nothing to draw or keep.
+      emitLiveOnlyChatEvent(managed, event);
+    }
     if (
       status === "started"
       && managed.session.identityKey === "cto"
@@ -87442,7 +87451,11 @@ export function createAgentChatService(args: {
     // Committed now, not after the 100 ms buffer: the provider's next delta
     // must not find this reply still open.
     flushBufferedText(managed, "interleave");
-    return { posted: true };
+    const open = managed.ctoTurn ? ctoUnansweredPreviews(managed.ctoTurn) : [];
+    return {
+      posted: true,
+      ...(open.length ? { note: `Not answered yet, so your final reply must: ${open.map((preview) => `"${preview}"`).join(", ")}.` } : {}),
+    };
   };
 
   /** The running CTO turn, or why there is none (shared by `replyNow`, `noReply` and `react`). */

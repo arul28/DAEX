@@ -129,6 +129,12 @@ export function resolveCtoFinalReplyTarget(state: CtoQuietTurnState): AgentChatR
   return state.replyTarget;
 }
 
+/** What the person wrote to the running turn that no quick reply answered yet, oldest first. */
+export function ctoUnansweredPreviews(state: CtoQuietTurnState): string[] {
+  return [state.replyTarget, ...state.midTaskTargets].flatMap((target) =>
+    target && !state.answeredMidTaskKeys.has(target.targetKey) ? [target.preview] : []);
+}
+
 /** The host-continuation reason of the hidden review turn after a correction. */
 export const CTO_REVIEW_REASON = "cto_review";
 
