@@ -781,8 +781,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     await upload(lane.laneId, read.fingerprint, await packLaneBackup(lane, read));
   };
   const fail = (lane: BackupLane, report: CloudBackupLaneReport, error: unknown): void => {
-    if (lane.stash && isFinal(error)) {
-      // Another try changes nothing, and such a stash alone never keeps a computer.
+    if (lane.stash && (error instanceof LaneBackupRefused || (error instanceof CloudApiError && error.code === "backup_too_large"))) {
+      // Another try changes nothing, and such a stash alone never keeps a computer. A full account can get space.
       reports.splice(reports.indexOf(report), 1);
       logger.warn("cloud.stash_not_saved", { laneId: lane.laneId, error: errorText(error).slice(0, 200) });
       return;

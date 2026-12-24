@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
 import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
@@ -658,6 +658,11 @@ describe("lane backups", () => {
     fs.renameSync(object, `${object}.away`);
     expect(await roundOf(source, "key-old")).toMatchObject({ state: "failed", saved: 1, failed: 1 });
     fs.renameSync(`${object}.away`, object);
+    // The same for a full account, which can get space again.
+    const { startLaneBackup } = server.api;
+    server.api.startLaneBackup = async () => { throw new CloudApiError("The account is full.", "backup_account_full", 413); };
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "failed", unchanged: 1, failed: 1 });
+    server.api.startLaneBackup = startLaneBackup;
     expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", saved: 1, unchanged: 1, failed: 0 });
     // The patch starts at the commit it was made on, not at an empty project.
     expect([...server.rows.values()].map((row) => row.baseSha)).toEqual([git(source, "rev-parse", "main"), git(source, "rev-parse", "main")]);
