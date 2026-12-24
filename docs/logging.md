@@ -112,7 +112,7 @@ Sentry runs on every surface, with no setting and no notice. Organization
 | `ade-desktop` | Electron main, renderer (over IPC to main), preload, native crashes | `apps/desktop/src/main/sentry/initMain.ts`; renderer `src/renderer/sentry/initRenderer.ts` |
 | `ade-brain` | the brain (`daex serve`: desktop-started, background service, remote machine) | `apps/ade-cli/src/sentry/initBrain.ts` |
 | `ade-web` | hosted web client | `apps/desktop/src/renderer/webclient/sentry.ts`, after first paint |
-| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker |
+| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker's `src/sentry.ts`, on the shared `apps/worker-common/src/sentry.ts` |
 | `ade-ios` | the iOS app (not widgets or the App Clip) | `apps/ios/ADE/Services/CrashReporting.swift` |
 
 **When it runs.** Packaged builds only. Workers report only where their deployed

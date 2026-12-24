@@ -523,6 +523,14 @@ site keeps a separate lockfile and uses the same pinned Wrangler in CI. Existing
 Worker, D1, R2 and Durable Object names keep `ade-*` names
 (frozen: a rename is a new, empty resource).
 
+Code that more than one Worker needs lives in `apps/worker-common/src/`: the
+Sentry options and scrubber, the PostHog Logs sender, the check for transient
+Cloudflare errors, the guest relay token, and the hash, secret compare and
+display text helpers. It has no package: a Worker imports it by a relative path
+and Wrangler bundles it. A Worker that imports it must list
+`apps/worker-common/**` in its `deploy-web.yml` filter
+(`check-repo-invariants.mjs` checks this).
+
 - **`apps/account-directory/`**: Clerk-authenticated machine directory (D1),
   the Git proxy and repository lifecycle (`src/artifacts/`), cross-client
   survey offers and receipts (`src/surveys/`), the OAuth device-authorization
@@ -1407,6 +1415,7 @@ apps/
   push-relay/         # Worker + D1: vault, settings, Activity, APNs
   tunnel-relay/       # Worker + Durable Object: DAEX Relay, DAEX MCP transport
   webhook-relay/      # Worker: GitHub and automation webhooks
+  worker-common/      # code the Workers share (no package)
 packages/
   sdk/                # @daex-dev/sdk embeddable sidecar client
   chat-ui/            # @daex-dev/chat-ui React chat components
