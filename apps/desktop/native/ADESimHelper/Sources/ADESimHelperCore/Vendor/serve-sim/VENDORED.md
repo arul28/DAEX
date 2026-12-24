@@ -28,7 +28,7 @@ patched file.
 | `FrameCapture.swift` | `1923bf752f82a1023395b556f428861b2f5c26d1c78dfe49e6a51f8a9559399a` (ADE-patched — see below) |
 | `H264Encoder.swift` | `11dfb325ab7764009ff04e01e84b9f0fa1c9c2975fca872044c84237ac6e836b` (ADE-patched — see "ADE patches for live streaming and input") |
 | `HIDInjector.swift` | `1c62b64d37f6702964c0eb3f7824a77f69e6ba9ebb6a2a5a573f068f26482483` |
-| `PixelBufferUtils.swift` | `66191afe77b60b79ba9126a9e889184e7d80f9ff3829010181ebfddc81eee0d0` |
+| `PixelBufferUtils.swift` | `66191afe77b60b79ba9126a9e889184e7d80f9ff3829010181ebfddc81eee0d0` (ADE-patched — see "ADE patches for resource and lifecycle hygiene") |
 | `SimFrameworks.swift` | `1ffd4ab81d9d09c3e0a7e7979d9e400c3c4231aa1d91e89a2538c17eb83df1ab` |
 | `StreamFormat.swift` | `a43ca072045ddf63ae3f8cccb61a202c538730747e6e242c0509ae067501aca9` |
 | `VideoEncoder.swift` | `f51cea194e9784af43f400621632c5b33ef5c8bb99bf55af005300ed689335a4` |
@@ -172,3 +172,10 @@ When re-vendoring, reapply those hooks and access changes; the extension file ne
 - `CoreDeviceDigitizerShim`: `SSCoreDeviceSendTouchesAt` takes optional per-contact HID identities, the report's timestamp, and a mask of the contacts that are down; upstream's `SSCoreDeviceSendTouches` calls it with default identities, "now", and all or none.
 
 `edge` is the panel's own edge, not the one the person sees. Upstream's client maps it the same way (`rawEdgeForDisplayEdge` in `src/client/simulator/orientation.ts` turns the visible bottom into `right` for `landscape_left`), so ADE reads the edge straight from the framebuffer point.
+
+### ADE patches for resource and lifecycle hygiene (2026-12-24)
+
+- `CaptureEngine.swift`: store `frameContinuation` and `frameTask`, capture `[weak self]` in `frameTask`, reset `phase = .unstarted` and finish the stream if `frameCapture.start` throws, and explicitly finish `frameContinuation`, cancel `frameTask`, and finish all `consumers` in `stop()` and `deinit`. `CaptureConsumer` runs its consumer loop in a detached task (so the task never implicitly retains the actor) and implements `CaptureConsuming.finish()` to finish its continuation and cancel its task deterministically when removed. `addConsumer` returns a `[weak self]` unsubscribe closure.
+- `FrameCapture.swift`: capture `[weak self]` in `registerScreenCallbacks`'s `frameCallback` and `surfacesChangedCallback`, clear `onFrame = nil` and call `photocopier.reset()` in `stop()` (and roll back via `stop()` if `start()` throws), cancel `idleTimer` in `deinit`, and wrap ObjC / CoreVideo / IOSurface hot paths (`deviceIO`, `frameStamp`, `prepareStill`, `snapshotPersistent`, `wireUpFramebuffer`, `findFramebufferDescriptors`, `panelSize`, `captureFrame`, `stop`) in `autoreleasepool`.
+- `PixelBufferUtils.swift`: set `kCVPixelBufferPoolMaximumBufferAgeKey` (5.0 s) on `Photocopier`'s pool, flush excess buffers with `CVPixelBufferPoolFlush(..., .excessBuffers)` on dimension change, and add `reset()` to flush and drop the pool on teardown.
+- `H264Encoder.swift`: set `kCVPixelBufferPoolMaximumBufferAgeKey` (5.0 s) on `scaledPool`, flush excess buffers on pool size change, in `stop()`, and in `deinit`, and wrap ObjC / CoreFoundation bridging (`scaleBuffer`, `applyBitrateProperties`, `rebuildSession`, `extract`, and `frameProps` submission in `encode`) in `autoreleasepool`.

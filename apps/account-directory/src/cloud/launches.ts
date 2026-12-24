@@ -603,7 +603,8 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     ...(row.kind !== "machine" && row.kind !== "bot" && isMacLaunch(row) ? { os: "mac" as const } : {}),
     ...(snapshot ? { snapshot } : {}),
     createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    // A join or a Retry that never finished failed at its limit; its row did not change then.
+    updatedAt: neverJoined ? Math.max(row.updated_at, row.join_expires_at ?? 0) : retryStopped ? row.updated_at + RETRY_HOLD_MS : row.updated_at,
     expiresAt: row.expires_at,
   };
 }
