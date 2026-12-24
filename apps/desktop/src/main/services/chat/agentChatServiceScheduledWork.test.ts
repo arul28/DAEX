@@ -26,6 +26,7 @@ import {
   settleSteppingTimeouts,
 } from "./agentChatService.testHarness";
 import { BACKGROUND_WORK_LOST_RESUME_PROMPT, RESTART_RESUME_PROMPT } from "../../../shared/chatAutoResume";
+import { MAC_DESKTOP_INPUT_LEASE_METADATA_KEY } from "../../../shared/types/macDesktop";
 import { resolvePendingInputResponse } from "../../../shared/pendingInputCommand";
 import { recordCliSessionsToReopen } from "../pty/cliReopenAfterRestart";
 import { TIMER_NOTES_COMPLETE_FILE } from "./timersStartedHere";
@@ -3792,11 +3793,20 @@ describe("createAgentChatService", () => {
       ];
       writeTranscript(allowed.id, approvalRows);
       first.sessionService.end({ sessionId: allowed.id, status: "detached" });
+      const personOnly = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      writeTranscript(personOnly.id, [
+        { ...approvalRows[0], detail: { request: { ...approval, providerMetadata: { [MAC_DESKTOP_INPUT_LEASE_METADATA_KEY]: true } } } },
+        ...oldRows.slice(1),
+      ]);
+      first.sessionService.end({ sessionId: personOnly.id, status: "detached" });
       const again = createService({
         laneService: first.laneService,
         sessionService: first.sessionService,
         onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
       }).service;
+      // The guard on an agent's answer knows the person's own card in a chat not loaded yet.
+      expect(again.isUserOnlyPendingInput({ sessionId: personOnly.id, itemId: "tool-1" })).toBe(true);
+      expect(again.isUserOnlyPendingInput({ sessionId: allowed.id, itemId: "tool-1" })).toBe(false);
       await again.respondToInput({ sessionId: allowed.id, itemId: "tool-1", decision: "accept" });
       expect(afterEvents).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: "tool-1", resolution: "accepted" }),

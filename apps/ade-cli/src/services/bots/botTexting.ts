@@ -353,12 +353,12 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /**
    * The question the scout's chat waits on. Not a card a restart left open
-   * that a text can't answer: the chat takes the text itself, and waiting for
-   * that card in the app could hold it for good.
+   * that a text can't answer (its subagent stopped, or it needs the app): the
+   * chat takes the text itself, and waiting for that card could hold it for good.
    */
   const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
     host.chat.listPendingInputs({ sessionId: host.sessionId }).requests.find((request) =>
-      !((mustBeInApp(request) || request.kind === "plan_approval")
+      !((mustBeInApp(request) || request.kind === "plan_approval" || request.subagent)
         && host.chat.isPendingInputLeftByRestart({ sessionId: host.sessionId, itemId: pendingInputItemId(request) }))) ?? null;
 
   const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
