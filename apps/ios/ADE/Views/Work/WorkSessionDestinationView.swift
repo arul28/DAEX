@@ -14,29 +14,6 @@ enum WorkSessionNavigationChrome {
 
 extension WorkSessionNavigationChrome: Equatable {}
 
-let workSessionEdgeSwipeActivationWidth: CGFloat = 36
-let workSessionEdgeSwipeMinimumTranslation: CGFloat = 88
-let workSessionEdgeSwipePredictedTranslation: CGFloat = 140
-
-func workSessionShouldDismissForEdgeSwipe(
-  startX: CGFloat,
-  containerWidth: CGFloat,
-  layoutDirection: LayoutDirection,
-  translation: CGSize,
-  predictedEndTranslation: CGSize
-) -> Bool {
-  let isRTL = layoutDirection == .rightToLeft
-  let leadingEdgeDistance = isRTL ? max(0, containerWidth - startX) : startX
-  let horizontalTranslation = isRTL ? -translation.width : translation.width
-  let predictedHorizontalTranslation = isRTL ? -predictedEndTranslation.width : predictedEndTranslation.width
-
-  guard leadingEdgeDistance <= workSessionEdgeSwipeActivationWidth else { return false }
-  guard horizontalTranslation > 0 else { return false }
-  guard abs(translation.height) <= max(48, horizontalTranslation * 0.75) else { return false }
-  return horizontalTranslation >= workSessionEdgeSwipeMinimumTranslation
-    || predictedHorizontalTranslation >= workSessionEdgeSwipePredictedTranslation
-}
-
 func workChatCanSendMessages(
   isLive: Bool,
   hostReachable: Bool,
@@ -294,7 +271,7 @@ struct WorkDestinationRemoteRosterMeta: Equatable {
 ///
 /// `WorkSessionDestinationView` observes `SyncMenuSafePublisher.shared`, builds
 /// this lightweight snapshot, and passes it into `WorkSessionDestinationContent`
-/// gated by `.equatable()`. Background publishes from other machines, other
+/// gated by `SteadyView`. Background publishes from other machines, other
 /// projects, or other streaming chats leave every field equal and stop before
 /// `WorkSessionDestinationContent.body` or `WorkChatSessionView.body` runs.
 struct WorkSessionDestinationSyncInputs: Equatable {
@@ -308,10 +285,15 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var threadKey: ChatThreadKey?
   var botChatActive: Bool
 
+  /// The sockets, for the reads and polls that need one now.
   var connectionIsConnected: Bool
-  var connectionIsHostUnreachable: Bool
-  var transportHealth: SyncTransportHealth
   var hostReachable: Bool
+  /// The same link as the screen draws it (`SyncPresentedLink`), so a return
+  /// to the app changes nothing on it.
+  var showsHostLive: Bool
+  var showsHostUnreachable: Bool
+  var hostIsConnecting: Bool
+  var transportHealth: SyncTransportHealth
   var shouldSuppressDomainHydrationNotices: Bool
   var remoteChatConnectionId: ObjectIdentifier?
   var hostDisplayName: String?
@@ -342,6 +324,9 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var prsRemoteRevision: Int
   var laneShareState: LaneShareHeaderState?
   var laneShareMenuTarget: LaneShareTarget?
+
+  var composer: WorkComposerSyncInputs
+  var account: WorkDestinationAccountInputs
 
   var capabilitiesMask: UInt64
 
@@ -381,6 +366,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       return root == repo.rootPath
     }()
     let threadKey = syncService.chatThreadKey(for: sessionId)
+    let showsHostLive = syncService.chatHostShowsLive(sessionId: sessionId)
     let sessionCloudMachineKey: String? = personalChat
       ? (personalChatMachineKey ?? remoteChatMachineKey)
       : (chatContext?.machineKey ?? remoteChatMachineKey ?? focusedMachineKey)
@@ -481,7 +467,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     }
     if syncService.supportsChatRemoteAction("chat.clearGoal", sessionId: sessionId) { caps |= 1 << 12 }
     if syncService.supportsChatRemoteAction("chat.moveSteer", sessionId: sessionId) { caps |= 1 << 13 }
-    if syncService.supportsSubscribedChatHistory(sessionId: sessionId) { caps |= 1 << 14 }
+    // Only these ask it before they offer older messages.
+    if isCrossProject, syncService.supportsSubscribedChatHistory(sessionId: sessionId) { caps |= 1 << 14 }
     if syncService.supportsChatRemoteAction("chat.recoverTurn", sessionId: sessionId)
       || syncService.supportsChatRemoteAction("chat.recoverCodexTurn", sessionId: sessionId) {
       caps |= 1 << 15
@@ -524,9 +511,15 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       threadKey: threadKey,
       botChatActive: syncService.botChatId(for: sessionId) != nil,
       connectionIsConnected: syncService.connectionState == .connected,
-      connectionIsHostUnreachable: syncService.connectionState.isHostUnreachable,
-      transportHealth: syncService.connectionHealth.transport,
-      hostReachable: syncService.chatHostIsReachable(sessionId: sessionId),
+      hostReachable: syncService.chatHostHasLink(sessionId: sessionId),
+      showsHostLive: showsHostLive,
+      showsHostUnreachable: isRemoteMachineChat
+        ? !showsHostLive
+        : !showsHostLive && syncService.connectionState.isHostUnreachable,
+      hostIsConnecting: isRemoteMachineChat
+        ? remoteConnection?.phase == .connecting
+        : syncService.connectionState == .connecting,
+      transportHealth: showsHostLive ? .connected : syncService.connectionHealth.transport,
       shouldSuppressDomainHydrationNotices: syncService.shouldSuppressDomainHydrationNotices,
       remoteChatConnectionId: remoteConnection.map(ObjectIdentifier.init),
       hostDisplayName: remoteConnection?.hostName ?? syncService.hostName,
@@ -560,9 +553,183 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       prsRemoteRevision: (showsLaneActions && !personalChat) ? syncService.prsRemoteRevision : 0,
       laneShareState: laneShareState,
       laneShareMenuTarget: laneShareMenuTarget,
+      composer: WorkComposerSyncInputs.capture(syncService: syncService, sessionId: sessionId),
+      account: WorkDestinationAccountInputs.capture(
+        syncService: syncService,
+        sessionId: sessionId,
+        fleetKey: sessionCloudMachineKey,
+        personalChat: personalChat
+      ),
       capabilitiesMask: caps
     )
   }
+}
+
+/// What one chat draws from the account and from the mute list. The two stores
+/// publish for every chat and every account read: observed inside the chat, each
+/// of those ran the whole screen again.
+struct WorkDestinationAccountInputs: Equatable {
+  var isMuted: Bool
+  var freeModels: CloudFreeModelsState?
+  var adsMayShow: Bool
+  var phoneOn: Bool
+  var livePhoneId: String?
+  var heldMessages: [CloudChatQueuedMessage]
+  var laneState: CloudLaneState?
+  var sendBlockedReason: String?
+
+  @MainActor
+  static func capture(
+    syncService: SyncService,
+    sessionId: String,
+    fleetKey: String?,
+    personalChat: Bool
+  ) -> WorkDestinationAccountInputs {
+    let store = AccountCloudStore.shared
+    let queueKey = fleetKey
+      .flatMap { syncService.isCloudFleetKey($0) ? syncService.cloudAccountMachineKey(fleetKey: $0) : nil }
+    return WorkDestinationAccountInputs(
+      isMuted: PushNotificationService.shared.isSessionMuted(sessionId),
+      freeModels: store.account?.freeModels,
+      adsMayShow: cloudChatAdsMayShow(),
+      phoneOn: store.account?.phoneOn == true,
+      livePhoneId: store.account?.pricing?.phone?.phoneId,
+      heldMessages: queueKey.map { store.threadMessages(machineKey: $0, chatId: sessionId) } ?? [],
+      laneState: cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store),
+      sendBlockedReason: personalChat
+        ? nil
+        : cloudSendBlockedReason(fleetKey: fleetKey, sync: syncService, store: store)
+    )
+  }
+}
+
+extension SyncService {
+  /// The chat's machine answers now: for the reads and polls that start by
+  /// themselves and run again on connect.
+  func chatHostHasLink(sessionId: String) -> Bool {
+    if isRemoteMachineChat(sessionId: sessionId) {
+      return remoteChatConnection(for: sessionId)?.isLive == true
+    }
+    return connectionState == .connected
+  }
+
+  /// `isLaneMachineConnected` for drawing and for what a tap may ask. The
+  /// streams start and pause by the socket itself.
+  func laneMachineShowsLive(laneId: String) -> Bool {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+      return machineFleet?.connection(for: remote.machineKey)?.presentedLink.showsLive == true
+    }
+    return presentedLink.showsLive
+  }
+
+  /// `chatHostHasLink` for drawing and for what a tap may ask: true through a
+  /// return to the app, whose requests wait for the dial. Never for a read or a
+  /// poll that needs the socket now.
+  func chatHostShowsLive(sessionId: String) -> Bool {
+    if isRemoteMachineChat(sessionId: sessionId) {
+      return remoteChatConnection(for: sessionId)?.presentedLink.showsLive == true
+    }
+    return presentedLink.showsLive
+  }
+}
+
+/// A chat's pull request as this phone last showed it, so the pill and the
+/// header have it on the first frame of the next open. Kept with its lane: a
+/// chat that moved lanes starts without one.
+struct WorkChatLanePrMemory: Equatable {
+  var laneId: String
+  var tag: LanePrTag?
+  var openPr: PullRequestListItem?
+  var summary: PrSummary?
+  var chatPrs: [PullRequestListItem] = []
+
+  static func screen(sessionId: String) -> String { "chat-pr:\(sessionId)" }
+}
+
+/// What the phone already knows about a chat as it opens, read once: the first
+/// frame draws it, and the reads that follow replace it in place.
+struct WorkSessionDestinationOpening {
+  var session: TerminalSessionSummary?
+  var lanePr: WorkChatLanePrMemory?
+  /// The chat's proof as this phone last listed it.
+  var artifacts: [ComputerUseArtifactSummary] = []
+
+  /// What the open project's computer last said about new pull requests.
+  var prCreateCapabilities: PrCreateCapabilities?
+
+  static let prCreateScreen = "chat-pr-create"
+  static func artifactsScreen(sessionId: String) -> String { "chat-proof:\(sessionId)" }
+
+  /// Kept by the view for its life. Not observed: it is filled while the body
+  /// that needs it runs, and never changes after.
+  @MainActor
+  final class Memo {
+    private var value: WorkSessionDestinationOpening?
+
+    func value(_ make: () -> WorkSessionDestinationOpening) -> WorkSessionDestinationOpening {
+      if let value { return value }
+      let made = make()
+      value = made
+      return made
+    }
+  }
+
+  @MainActor
+  init(
+    syncService: SyncService,
+    inputs: WorkSessionDestinationSyncInputs,
+    sessionId: String,
+    initialSession: TerminalSessionSummary?,
+    lanes: [LaneSummary],
+    chatContext: WorkChatCrossProjectContext?,
+    personalChat: Bool,
+    showsLaneActions: Bool
+  ) {
+    let isRemoteOnly = personalChat || inputs.isRemoteMachineChat || hubChatIsForeignProject(
+      context: chatContext,
+      ownerIsActive: inputs.isActiveProjectForContext
+    )
+    session = initialSession ?? (isRemoteOnly ? nil : syncService.activeProjectRosterSession(sessionId: sessionId))
+    artifacts = ScreenMemory.shared.value(
+      Self.artifactsScreen(sessionId: sessionId),
+      scope: syncService.screenScope
+    ) ?? []
+    if inputs.showsHostLive {
+      prCreateCapabilities = ScreenMemory.shared.value(Self.prCreateScreen, scope: syncService.screenScope)
+    }
+    guard let session, WorkChatLanePrPolicy(showsLaneActions: showsLaneActions).resolvesLanePr else { return }
+    let laneId = workChatHeaderLaneId(
+      session: session,
+      lanes: lanes,
+      remoteMachineKey: inputs.remoteChatMachineKey
+        ?? (inputs.isRemoteMachineChat ? chatContext?.machineKey : nil)
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !laneId.isEmpty else { return }
+    if let kept: WorkChatLanePrMemory = ScreenMemory.shared.value(
+      WorkChatLanePrMemory.screen(sessionId: sessionId),
+      scope: syncService.screenScope
+    ), kept.laneId == laneId {
+      lanePr = kept
+      return
+    }
+    // The open project's repo only: its saved list says nothing about another.
+    guard !personalChat, !isRemoteOnly || inputs.isRemoteMachineChatOfOpenProject,
+          let lane = lanes.first(where: { $0.id == laneId }),
+          let tag = selectLaneTabPrTag(lane: lane, pullRequests: [], githubPrs: syncService.cachedLaneGithubPrItems)
+    else { return }
+    lanePr = WorkChatLanePrMemory(laneId: laneId, tag: tag)
+  }
+}
+
+/// The lane a chat's header acts on, as an id of the machine that has the chat.
+func workChatHeaderLaneId(
+  session: TerminalSessionSummary,
+  lanes: [LaneSummary],
+  remoteMachineKey: String?
+) -> String {
+  let resolved = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
+  guard let remoteMachineKey, !resolved.isEmpty, workParseRemoteLaneId(resolved) == nil else { return resolved }
+  return workRemoteLaneId(machineKey: remoteMachineKey, laneId: resolved)
 }
 
 /// Non-observed throttle timestamp box so updating background refresh watermarks
@@ -570,18 +737,30 @@ struct WorkSessionDestinationSyncInputs: Equatable {
 private final class WorkDestinationRefreshTimestamps {
   var lastSessionRowRefreshAt = Date.distantPast
   var lastArtifactRefreshAt = Date.distantPast
+  /// The chat's proof is being read (`artifactRefreshInFlight` is what shows it).
+  var isReadingArtifacts = false
+  /// See `WorkSessionDestinationContent.firstLinkAttemptRuns`.
+  var linkAttemptEnded = false
+  /// The chat's computer has answered for its details since this page opened.
+  var hostSummaryWasRead = false
 }
 
 /// Thin observer shell for `WorkSessionDestinationContent`.
 ///
-/// Subscribes to `SyncMenuSafePublisher.shared`, distills ONLY the narrow state
-/// slices relevant to `sessionId`/`laneId` into `WorkSessionDestinationSyncInputs`,
-/// and hands them to `WorkSessionDestinationContent(...).equatable()`. Unrelated
-/// background publishes from other machines, projects, or streaming sessions
-/// short-circuit at `WorkSessionDestinationContent.==` without re-evaluating
-/// the chat hierarchy.
+/// Subscribes to `SyncMenuSafePublisher.shared`, the account's cloud store and
+/// the mute list, distills ONLY the narrow state slices relevant to
+/// `sessionId`/`laneId` into `WorkSessionDestinationSyncInputs`, and hands them
+/// to a steady `WorkSessionDestinationContent`. Unrelated background
+/// publishes from other machines, projects, or streaming sessions short-circuit
+/// at `WorkSessionDestinationContent.==` without re-evaluating the chat
+/// hierarchy.
 struct WorkSessionDestinationView: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  // Read by `WorkDestinationAccountInputs.capture`.
+  @ObservedObject private var pushNotificationService = PushNotificationService.shared
+  @ObservedObject private var accountCloud = AccountCloudStore.shared
+  // "Sign in again" on the chat's computer, from any screen (`cloudLaneState`).
+  @ObservedObject private var computerActions = CloudComputerActions.shared
 
   let sessionId: String
   let initialOpeningPrompt: String?
@@ -590,7 +769,6 @@ struct WorkSessionDestinationView: View {
   var initialOpeningAttachments: [AgentChatFileRef] = []
   let initialSession: TerminalSessionSummary?
   let initialChatSummary: AgentChatSessionSummary?
-  let transitionNamespace: Namespace.ID?
   let isLive: Bool
   let navigationChrome: WorkSessionNavigationChrome
   var showsLaneActions = true
@@ -612,12 +790,14 @@ struct WorkSessionDestinationView: View {
   /// Mirrors cloud computer handoff (`followMovedCloudChat`) so the shell builds
   /// `WorkSessionDestinationSyncInputs` against the chat's current computer.
   @State private var followedCloudChat: WorkChatCrossProjectContext?
+  @State private var steady = SteadyViewHolder<WorkSessionDestinationContent>()
   /// Mirrors the loaded session's `laneId` when `initialSession` starts nil.
   @State private var observedLaneId: String
   /// Synchronously attached warm thread model seeded once on destination init.
   @State private var seededThreadKey: ChatThreadKey?
   @State private var seededThreadModel: ChatThreadModel?
   @State private var seededArtifacts: [ComputerUseArtifactSummary]
+  @State private var opening = WorkSessionDestinationOpening.Memo()
 
   @MainActor
   init(
@@ -628,7 +808,6 @@ struct WorkSessionDestinationView: View {
     initialOpeningAttachments: [AgentChatFileRef] = [],
     initialSession: TerminalSessionSummary?,
     initialChatSummary: AgentChatSessionSummary?,
-    transitionNamespace: Namespace.ID?,
     isLive: Bool,
     navigationChrome: WorkSessionNavigationChrome,
     showsLaneActions: Bool = true,
@@ -655,7 +834,6 @@ struct WorkSessionDestinationView: View {
     self.initialOpeningAttachments = initialOpeningAttachments
     self.initialSession = initialSession
     self.initialChatSummary = initialChatSummary
-    self.transitionNamespace = transitionNamespace
     self.isLive = isLive
     self.navigationChrome = navigationChrome
     self.showsLaneActions = showsLaneActions
@@ -698,7 +876,7 @@ struct WorkSessionDestinationView: View {
       if let key = sync.chatThreadKey(for: sessionId) {
         ChatThreadSignposts.beginOpen(sessionId: sessionId)
         initialKey = key
-        initialModel = sync.chatThreadRegistry.model(for: key)
+        initialModel = sync.chatThreadRegistry.modelForFirstLayout(key)
       }
     }
     #if DEBUG
@@ -732,9 +910,21 @@ struct WorkSessionDestinationView: View {
       sideChatParentSessionId: sideChatParentSessionId,
       observedLaneId: observedLaneId
     )
-    WorkSessionDestinationContent(
+    steady(WorkSessionDestinationContent(
       syncService: syncService,
       syncInputs: syncInputs,
+      opening: opening.value {
+        WorkSessionDestinationOpening(
+          syncService: syncService,
+          inputs: syncInputs,
+          sessionId: sessionId,
+          initialSession: initialSession,
+          lanes: lanes,
+          chatContext: followedCloudChat ?? crossProjectContext,
+          personalChat: personalChat,
+          showsLaneActions: showsLaneActions
+        )
+      },
       followedCloudChat: $followedCloudChat,
       followedCloudChatSnapshot: followedCloudChat,
       observedLaneId: $observedLaneId,
@@ -749,7 +939,6 @@ struct WorkSessionDestinationView: View {
       initialThreadKey: seededThreadKey,
       initialThreadModel: seededThreadModel,
       initialArtifacts: seededArtifacts,
-      transitionNamespace: transitionNamespace,
       isLive: isLive,
       navigationChrome: navigationChrome,
       showsLaneActions: showsLaneActions,
@@ -767,8 +956,7 @@ struct WorkSessionDestinationView: View {
       duoShowsSidebar: duoShowsSidebar,
       onDuoToggleSidebar: onDuoToggleSidebar,
       onDuoBack: onDuoBack
-    )
-    .equatable()
+    ))
   }
 
   /// A fixture chat's stand-in stream; nil outside a fixture (and always in
@@ -833,19 +1021,14 @@ struct WorkBoxedState<Value>: DynamicProperty {
 
 struct WorkSessionDestinationContent: View {
   /// Non-observed reference: `WorkSessionDestinationView` owns the subscription
-  /// and gates re-evaluation through `syncInputs` + `.equatable()`.
+  /// and gates re-evaluation through `syncInputs` + `SteadyView`.
   let syncService: SyncService
   /// Boxed, like the two `initial…` rows below: together they are 8 KB of every
   /// copy of this view.
   @WorkHeapBoxed var syncInputs: WorkSessionDestinationSyncInputs
-  /// Observed so a mute toggled anywhere (Work-list row menu, settings) flows
-  /// into `headerMenuModel` and re-renders the equatable-gated header menu.
-  @ObservedObject private var pushNotificationService = PushNotificationService.shared
-  // The send gate reads the account's access and kept lanes (`cloudNewComputerBlockedReason`).
-  @ObservedObject private var accountCloud = AccountCloudStore.shared
-  // "Sign in again" on the chat's computer, from any screen (`cloudLaneState`).
-  @ObservedObject private var computerActions = CloudComputerActions.shared
-  @Environment(\.dismiss) var dismiss
+  /// Not observed here: what the chat draws of it is in `syncInputs.account`.
+  private var accountCloud: AccountCloudStore { .shared }
+  @State var dismiss = SteadyDismiss()
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.duoLayout) private var duoLayout
   @Environment(\.duoWorkFamily) private var duoWorkFamily
@@ -910,7 +1093,6 @@ struct WorkSessionDestinationContent: View {
   var initialOpeningAttachments: [AgentChatFileRef] = []
   @WorkHeapBoxed var initialSession: TerminalSessionSummary?
   @WorkHeapBoxed var initialChatSummary: AgentChatSessionSummary?
-  let transitionNamespace: Namespace.ID?
   let isLive: Bool
   let navigationChrome: WorkSessionNavigationChrome
   var showsLaneActions = true
@@ -966,6 +1148,7 @@ struct WorkSessionDestinationContent: View {
   init(
     syncService: SyncService,
     syncInputs: WorkSessionDestinationSyncInputs,
+    opening: WorkSessionDestinationOpening,
     followedCloudChat: Binding<WorkChatCrossProjectContext?>,
     followedCloudChatSnapshot: WorkChatCrossProjectContext?,
     observedLaneId: Binding<String>,
@@ -980,7 +1163,6 @@ struct WorkSessionDestinationContent: View {
     initialThreadKey: ChatThreadKey?,
     initialThreadModel: ChatThreadModel?,
     initialArtifacts: [ComputerUseArtifactSummary],
-    transitionNamespace: Namespace.ID?,
     isLive: Bool,
     navigationChrome: WorkSessionNavigationChrome,
     showsLaneActions: Bool,
@@ -1012,7 +1194,6 @@ struct WorkSessionDestinationContent: View {
     self.initialOpeningAttachments = initialOpeningAttachments
     _initialSession = WorkHeapBoxed(wrappedValue: initialSession)
     _initialChatSummary = WorkHeapBoxed(wrappedValue: initialChatSummary)
-    self.transitionNamespace = transitionNamespace
     self.isLive = isLive
     self.navigationChrome = navigationChrome
     self.showsLaneActions = showsLaneActions
@@ -1031,12 +1212,22 @@ struct WorkSessionDestinationContent: View {
     self.onDuoToggleSidebar = onDuoToggleSidebar
     self.onDuoBack = onDuoBack
 
-    _session = State(initialValue: initialSession)
+    _session = State(initialValue: opening.session)
+    if let lanePr = opening.lanePr {
+      _lanePrTag = State(initialValue: lanePr.tag)
+      _laneOpenPr = State(initialValue: lanePr.openPr)
+      _lanePrSummary = State(initialValue: lanePr.summary)
+      _laneChatPrs = State(initialValue: lanePr.chatPrs)
+      // The first resolve is then a second look at the same lane, which
+      // replaces what is shown instead of clearing it.
+      _lastResolvedPrLaneId = State(initialValue: lanePr.laneId)
+    }
     _chatSummary = State(initialValue: initialChatSummary)
     _lastKnownChatSummary = State(initialValue: initialChatSummary)
     _threadKey = State(initialValue: initialThreadKey)
     _threadModel = State(initialValue: initialThreadModel)
-    _artifacts = State(initialValue: initialArtifacts)
+    _artifacts = State(initialValue: initialArtifacts.isEmpty ? opening.artifacts : initialArtifacts)
+    _prCreateCapabilities = State(initialValue: opening.prCreateCapabilities)
   }
 
   /// Whether this view is a cross-project "quick look" (see `crossProjectContext`).
@@ -1164,7 +1355,7 @@ struct WorkSessionDestinationContent: View {
   /// change on an existing artifact ID (including citations loaded via DB
   /// fallback) always invalidates stale cached content.
   @State var artifactContentURIs: [String: String] = [:]
-  @State var artifactContentRenderSignature = 0
+  @State var artifactContentRenderSignature = workLoadedArtifactContentRenderSignature([:])
   /// Active artifact load tasks keyed by artifact id, so a tile that reappears
   /// while a previous cancelled load is still unwinding awaits its teardown
   /// and retries cleanly instead of staying stuck on a spinner.
@@ -1178,6 +1369,8 @@ struct WorkSessionDestinationContent: View {
   @State var localReplicaCitedProofIds: Set<String> = []
   /// Cited ids already asked about, so a row that reappears does not ask again.
   @State var askedMissingProofIds: Set<String> = []
+  /// Shown for a read that takes a while. A quick one stays unseen: it runs on
+  /// every open, and drew the whole chat twice.
   @State var artifactRefreshInFlight = false
   @State var artifactRefreshError: String?
   @State var fullscreenImage: WorkFullscreenImage?
@@ -1281,11 +1474,17 @@ struct WorkSessionDestinationContent: View {
   @MainActor
   func setArtifacts(_ next: [ComputerUseArtifactSummary]) {
     artifacts = next
+    ScreenMemory.shared.store(
+      next,
+      WorkSessionDestinationOpening.artifactsScreen(sessionId: sessionId),
+      scope: syncService.screenScope
+    )
   }
 
   @MainActor
   func refreshArtifactContentRenderSignature() {
-    artifactContentRenderSignature = workLoadedArtifactContentRenderSignature(artifactContent)
+    let signature = workLoadedArtifactContentRenderSignature(artifactContent)
+    if artifactContentRenderSignature != signature { artifactContentRenderSignature = signature }
   }
 
   @MainActor
@@ -1321,7 +1520,7 @@ struct WorkSessionDestinationContent: View {
   /// ADE Cloud's model list while this chat's cloud computer is not awake
   /// (asleep, waking, deleted); nil for any other machine and an awake one.
   var restingCloudModelCatalog: CloudModelCatalog? {
-    guard let state = cloudLaneState(fleetKey: sessionCloudMachineKey, sync: syncService, store: AccountCloudStore.shared) else { return nil }
+    guard let state = syncInputs.account.laneState else { return nil }
     if case .awake = state { return nil }
     return AccountCloudLaunchStore.shared.catalog ?? .pending
   }
@@ -1365,7 +1564,7 @@ struct WorkSessionDestinationContent: View {
   /// when there are none. Every action names the chat's own account key.
   func cloudHeldThread(frame: ChatThreadFrame?) -> WorkCloudHeldThread? {
     guard let accountKey = cloudQueueAccountKey else { return nil }
-    let held = accountCloud.threadMessages(machineKey: accountKey, chatId: sessionId)
+    let held = syncInputs.account.heldMessages
     guard !held.isEmpty else { return nil }
     let shown = cloudHeldMessagesShown(held, in: frame?.transcript ?? [], textMatchedRows: accountCloud.textMatchedTranscriptRows).messageIds
     // The send's own echo can outlive its removal by a frame (the engine
@@ -1414,7 +1613,7 @@ struct WorkSessionDestinationContent: View {
   /// on the person's own machines and for a deleted computer's saved copy.
   var sponsoredInstanceId: String? {
     // Pricing v3: every plan, including projectless/personal cloud computers, while ads are on or notice is due.
-    guard cloudChatAdsMayShow(), providerSignInIsAdeCloud else { return nil }
+    guard syncInputs.account.adsMayShow, providerSignInIsAdeCloud else { return nil }
     return syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
   }
 
@@ -1422,7 +1621,7 @@ struct WorkSessionDestinationContent: View {
   /// Model the person agreed to: on any machine, any plan. Its cards and the
   /// "someone is watching" reports follow it (`WorkChatSessionView.sponsoredFreeModels`).
   var sponsoredFreeModels: CloudFreeModelsState? {
-    guard let state = accountCloud.account?.freeModels, state.available, state.granted,
+    guard let state = syncInputs.account.freeModels, state.available, state.granted,
           let summary = composerChatSummary else { return nil }
     return state.lists(summary.modelId ?? "") || state.lists(summary.model) ? state : nil
   }
@@ -1474,7 +1673,7 @@ struct WorkSessionDestinationContent: View {
     let isCloudChat = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
       || sessionCloudLaneState != nil
     if isCloudChat {
-      if hostReachable {
+      if showsHostLive {
         return .connected
       }
       if syncService.cloudServerLastReadFailed {
@@ -1484,13 +1683,10 @@ struct WorkSessionDestinationContent: View {
         return .connected
       }
     }
-    switch syncService.connectionHealth.transport {
-    case .connecting:
-      return hostReachable ? .connected : .reconnecting
-    case .disconnected, .unreachable:
-      return hostReachable ? .connected : .offline
-    case .connected:
-      return hostReachable ? .connected : .reconnecting
+    if showsHostLive { return .connected }
+    switch syncInputs.transportHealth {
+    case .connecting, .connected: return .reconnecting
+    case .disconnected, .unreachable: return .offline
     }
   }
 
@@ -1558,8 +1754,14 @@ struct WorkSessionDestinationContent: View {
 
 
 
+  /// The socket, now: for reads and polls. What the screen draws, and what a
+  /// tap may ask for, follows `showsHostLive`.
   var hostReachable: Bool {
-    syncService.chatHostIsReachable(sessionId: sessionId)
+    syncService.chatHostHasLink(sessionId: sessionId)
+  }
+
+  var showsHostLive: Bool {
+    syncService.chatHostShowsLive(sessionId: sessionId)
   }
 
   /// Live polling/load gates require BOTH the parent's "session is live" flag
@@ -1567,6 +1769,11 @@ struct WorkSessionDestinationContent: View {
   /// for sessions the parent considers ended/archived.
   var isLiveAndReachable: Bool {
     isLive && hostReachable
+  }
+
+  /// `isLiveAndReachable`, as the chat draws it.
+  var showsLiveChat: Bool {
+    isLive && showsHostLive
   }
 
   /// This chat's pending thread comments, or none when the host predates them.
@@ -1588,6 +1795,8 @@ struct WorkSessionDestinationContent: View {
   /// Why a send to this cloud chat is blocked right now (account refused work,
   /// deleted computer can't be replaced, computer unavailable, or Mac drive
   /// lost); nil when sending is allowed, and for every non-cloud chat.
+  /// Read fresh: a send checks it after waits. `syncInputs.account` carries
+  /// the body's dependency on it.
   var cloudNewComputerBlockedReason: String? {
     guard !personalChat else { return nil }
     return cloudSendBlockedReason(fleetKey: sessionCloudMachineKey, sync: syncService, store: accountCloud)
@@ -1635,7 +1844,7 @@ struct WorkSessionDestinationContent: View {
     guard sendSupported else { return false }
     return workChatCanSendMessages(
       isLive: isLive,
-      hostReachable: hostReachable,
+      hostReachable: showsHostLive,
       chatSendQueueable: personalChat
         ? syncService.isRemoteActionQueueable("personalChats.send")
         : syncService.isChatRemoteActionQueueable("chat.send", sessionId: sessionId)
@@ -1646,7 +1855,7 @@ struct WorkSessionDestinationContent: View {
     if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return true }
     return workChatSendWillQueueMessage(
       isLive: isLive,
-      hostReachable: hostReachable,
+      hostReachable: showsHostLive,
       chatSendQueueable: personalChat
         ? syncService.isRemoteActionQueueable("personalChats.send")
         : syncService.isChatRemoteActionQueueable("chat.send", sessionId: sessionId)
@@ -1660,7 +1869,7 @@ struct WorkSessionDestinationContent: View {
     if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return false }
     return workChatSendWillQueueMessage(
       isLive: isLive,
-      hostReachable: hostReachable,
+      hostReachable: showsHostLive,
       chatSendQueueable: personalChat
         ? syncService.isRemoteActionQueueable("personalChats.send")
         : syncService.isChatRemoteActionQueueable("chat.send", sessionId: sessionId)
@@ -1673,7 +1882,7 @@ struct WorkSessionDestinationContent: View {
   /// where the hint is true but the row hasn't flipped yet, `sendMessage`'s
   /// "turn already active" error fallback retries the send as a steer.
   var shouldSteerActiveTurn: Bool {
-    hostReachable && workChatShouldSteerActiveTurn(session: session, summary: chatSummary)
+    showsHostLive && workChatShouldSteerActiveTurn(session: session, summary: chatSummary)
   }
 
   /// Live host-side "turn is running" hint (chat_subscribe ack + status/done
@@ -1712,15 +1921,12 @@ struct WorkSessionDestinationContent: View {
   /// session is available yet (menu is then hidden).
   var headerMenuLaneId: String {
     guard let session = session ?? initialSession else { return "" }
-    let resolved = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
-    let remoteMachineKey = syncService.remoteChatMachineKey(sessionId: session.id)
-      ?? (isRemoteMachineChat ? chatContext?.machineKey : nil)
-    if let machineKey = remoteMachineKey,
-       !resolved.isEmpty,
-       workParseRemoteLaneId(resolved) == nil {
-      return workRemoteLaneId(machineKey: machineKey, laneId: resolved)
-    }
-    return resolved
+    return workChatHeaderLaneId(
+      session: session,
+      lanes: lanes,
+      remoteMachineKey: syncService.remoteChatMachineKey(sessionId: session.id)
+        ?? (isRemoteMachineChat ? chatContext?.machineKey : nil)
+    )
   }
 
   /// True when this chat shares the active project's repo (either on the focused
@@ -1984,7 +2190,7 @@ struct WorkSessionDestinationContent: View {
     case .git:
       WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
     case .files:
-      FilesRootScreen(isTabActive: true, preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
+      FilesRootScreen(preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
     case .simulator:
       duoResolvedDevicePane(kind: .ios, tab: .ios, seed: seed, overrideLaneId: targetLaneId)
     case .cloudIphone:
@@ -2440,6 +2646,7 @@ struct WorkSessionDestinationContent: View {
       requestedRepoName: route.repoName,
       availableLanes: lanes,
       remoteLaneLink: remoteLink,
+      surface: .chat,
       embedded: embedded,
       embeddedHeaderAccessory: embedded ? AnyView(chatPullRequestAccessory) : nil
     )
@@ -2552,7 +2759,7 @@ struct WorkSessionDestinationContent: View {
       onSelectPr: { selectChatPr($0) },
       stackOffer: visibleChatStackOffer,
       linkablePrs: chatPrLinkableCatalog,
-      canLink: hostReachable && !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      canLink: showsHostLive && !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       linkBusy: chatPrLinkBusy,
       onLinkStack: { Task { await linkChatStackOffer() } },
       onDismissStackOffer: {
@@ -2861,7 +3068,7 @@ struct WorkSessionDestinationContent: View {
       sessionIdCopied: sessionIdCopied,
       sessionDeepLinkCopied: sessionDeepLinkCopied,
       sessionId: session.id,
-      sessionMuted: pushNotificationService.isSessionMuted(session.id),
+      sessionMuted: syncInputs.account.isMuted,
       showsProof: !personalChat,
       showsPinAction: !personalChat,
       accountPinId: personalChat ? accountChatPinId(sessionId: session.id) : nil,
@@ -2874,7 +3081,7 @@ struct WorkSessionDestinationContent: View {
       tools: personalChat ? [] : chatToolMenuItems,
       // Only while the account has the ADE Cloud iPhone on (the account
       // server's answer): anyone else sees no button at all.
-      showsCloudIphone: !personalChat && AccountCloudStore.shared.account?.phoneOn == true
+      showsCloudIphone: !personalChat && syncInputs.account.phoneOn
         && syncService.supportsChatRemoteAction("cloudPhone.status", sessionId: sessionId),
       hasPullRequest: showsLaneActions && !personalChat && duoHasPullRequest,
       canCreatePullRequest: showsLaneActions && !personalChat && !duoHasPullRequest
@@ -2894,7 +3101,7 @@ struct WorkSessionDestinationContent: View {
   /// ⋯ is rebuilt when (and only when) one of its items would change.
   private func chatActionsKey(_ session: TerminalSessionSummary) -> String {
     let summary = composerChatSummary
-    let muted = pushNotificationService.prefs.mutedSessionIds.contains(session.id)
+    let muted = syncInputs.account.isMuted
     var parts: [String] = [session.id, session.title, session.status]
     parts.append(session.pinned ? "pinned" : "-")
     parts.append(session.isSnoozed() ? "snoozed" : "-")
@@ -2922,7 +3129,7 @@ struct WorkSessionDestinationContent: View {
   }
 
   private var canCreatePullRequestForHeaderLane: Bool {
-    guard hostReachable else { return false }
+    guard showsHostLive else { return false }
     let laneId = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return false }
     if let eligibility = prCreateCapabilities?.lanes.first(where: { $0.laneId == laneId }) {
@@ -2976,10 +3183,6 @@ struct WorkSessionDestinationContent: View {
         createPrErrorMessage = nil
       }
       .task { await loadPrCreateCapabilitiesIfNeeded() }
-  }
-
-  var sessionDestinationZoomTransitionId: String? {
-    transitionNamespace == nil ? nil : "work-container-\(sessionId)"
   }
 
   /// The chrome this destination draws: the wide column's is the rail around the split.
@@ -3116,6 +3319,7 @@ struct WorkSessionDestinationContent: View {
         chatColumnBody
       }
     }
+    .fills(dismiss)
     .task(id: duoPanePreviewKey) { openDuoPreviewTabIfNeeded() }
     // The shell folds its sidebar away while the tools column is up, and only
     // while this chat is the one on screen. The destination's own lifetime is
@@ -3342,6 +3546,8 @@ struct WorkSessionDestinationContent: View {
       sending: sending,
       savedCloudCopyAccountKey: savedCloudCopyAccountKey,
       isLiveAndReachable: isLiveAndReachable,
+      hostIsConnecting: syncInputs.hostIsConnecting,
+      onLinkAttemptEnded: { refreshTimestamps.linkAttemptEnded = true },
       onAwake: { await loadMissingSessionWhenLive() },
       onFollowMovedCloudChat: { Task { await followMovedCloudChat() } },
       onSavedCloudCopyReachable: { accountKey in
@@ -3350,8 +3556,12 @@ struct WorkSessionDestinationContent: View {
         syncService.chatThreadRequestSnapshot(key, reason: "saved copy reachable")
       },
       onLiveAndReachable: { live in
-        guard live, session == nil, initialLoadCompleted else { return }
-        Task { await loadMissingSessionWhenLive() }
+        guard live, initialLoadCompleted else { return }
+        if session == nil {
+          Task { await loadMissingSessionWhenLive() }
+        } else {
+          Task { await loadDetailsMissedOffline() }
+        }
       }
     )
   }
@@ -3483,8 +3693,11 @@ struct WorkSessionDestinationContent: View {
 
   private func enterChatDestination() {
     ChatOpenCloseTiming.destinationAppeared(sessionId: sessionId)
-    chatDestinationVisible = true
-    syncService.noteChatDestinationAppeared(sessionId: sessionId)
+    // A swipe back that is let go brings the page back without it having left.
+    if !chatDestinationVisible {
+      chatDestinationVisible = true
+      syncService.noteChatDestinationAppeared(sessionId: sessionId)
+    }
     registerChatCommandScope()
     attachThreadModel()
     syncThreadOverlays()
@@ -3557,6 +3770,7 @@ struct WorkSessionDestinationContent: View {
       let summaryTag = workChatLanePrTag(from: existingSummary)
       if lanePrTag != summaryTag { lanePrTag = summaryTag }
     }
+    rememberLanePr()
   }
 
   private func watchCursorCloudMirror() async {
@@ -3606,8 +3820,10 @@ struct WorkSessionDestinationContent: View {
     let syncService = self.syncService
     let sessionId = self.sessionId
     finishTrackingOffRecovery(shouldSend: false)
-    chatDestinationVisible = false
-    syncService.noteChatDestinationDisappeared(sessionId: sessionId)
+    if chatDestinationVisible {
+      chatDestinationVisible = false
+      syncService.noteChatDestinationDisappeared(sessionId: sessionId)
+    }
     detachThreadModel()
     threadSubscriptionOpened = false
     ChatThreadSignposts.cancelOpen(sessionId: sessionId)
@@ -3746,9 +3962,17 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
-  @ViewBuilder
   private var sessionDestinationRootContent: some View {
-    if let session {
+    sessionDestinationScreen
+      .task(id: waitsForChat ? sessionId : nil) {
+        guard waitsForChat else { return }
+        await watchChatConnecting()
+      }
+  }
+
+  @ViewBuilder
+  private var sessionDestinationScreen: some View {
+    if let session = shownSession {
       if isChatSession(session) {
         chatSessionDestinationRoot(for: session)
       } else {
@@ -3759,31 +3983,67 @@ struct WorkSessionDestinationContent: View {
         )
           .environmentObject(syncService)
       }
-    } else {
-      if initialLoadCompleted, let held = cloudHeldThread(frame: nil) {
-        // A cloud chat with no cached row yet: its held messages still
-        // show, with their Cancel or Put back, until it loads.
-        WorkChatConnectingFrame(
-          machineName: sessionDestinationNavigationSubtitle,
-          held: held,
-          sessionId: sessionId,
-          unavailableNotice: "This chat loads when its \(Brand.cloudName) computer is up.",
-          readableWidth: usesReadableChatWidth
-        )
-      } else if initialLoadCompleted, let cloudState = sessionCloudLaneState {
-        cloudUnavailableSessionView(state: cloudState)
-          .adeScreenBackground()
-      } else if initialLoadCompleted {
-        ADEEmptyStateView(
-          symbol: "bubble.left.and.bubble.right",
-          title: "Session unavailable",
-          message: "This session is no longer cached on the phone. Reconnect and refresh Work to restore it."
-        )
+    } else if let cloudState = sessionCloudLaneState {
+      cloudUnavailableSessionView(state: cloudState)
         .adeScreenBackground()
-      } else {
-        connectingFrame
-      }
+    } else {
+      ADEEmptyStateView(
+        symbol: "bubble.left.and.bubble.right",
+        title: "Session unavailable",
+        message: "This session is no longer cached on the phone. Reconnect and refresh Work to restore it."
+      )
+      .adeScreenBackground()
     }
+  }
+
+  /// The chat's row. While it is being read, and for a cloud chat with
+  /// messages held but no row on this phone, a stand-in: the chat then opens in
+  /// its own screen, with its real prompt box, instead of a frame that is
+  /// swapped for it. Nil once the read ended and found no chat.
+  private var shownSession: TerminalSessionSummary? {
+    if let session { return session }
+    guard !initialLoadCompleted || cloudHeldThread(frame: nil) != nil else { return nil }
+    if let listed = syncService.remoteMachineRosterChat(sessionId: sessionId) {
+      return listed.asTerminalSessionSummary(laneName: "")
+    }
+    let summary = composerChatSummary
+    return TerminalSessionSummary(
+      id: sessionId,
+      laneId: observedLaneId ?? "",
+      laneName: "",
+      ptyId: nil,
+      tracked: false,
+      pinned: false,
+      manuallyNamed: nil,
+      goal: nil,
+      toolType: "\(summary?.provider ?? "")-chat",
+      title: summary?.title ?? "",
+      status: summary?.status ?? "idle",
+      startedAt: "",
+      endedAt: nil,
+      exitCode: nil,
+      transcriptPath: "",
+      headShaStart: nil,
+      headShaEnd: nil,
+      lastOutputPreview: nil,
+      summary: nil,
+      runtimeState: "",
+      resumeCommand: nil,
+      resumeMetadata: nil,
+      chatIdleSinceAt: nil
+    )
+  }
+
+  /// The chat's row, or the thread it is drawn from, is not here yet.
+  private var waitsForChat: Bool {
+    guard let session else { return !initialLoadCompleted }
+    return threadModel == nil && isChatSession(session)
+  }
+
+  /// Why the prompt box takes nothing: a cloud chat this phone has never read.
+  private var unreadCloudChatNotice: String? {
+    guard session == nil, initialLoadCompleted else { return nil }
+    return "This chat loads when its \(Brand.cloudName) computer is up."
   }
 
   @ViewBuilder
@@ -3947,27 +4207,26 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
-  /// Shown until the chat loads. Its task resolves the owning machine and,
-  /// when the machine stays unreachable for `SyncService.workSessionNavigationTimeout`,
-  /// leaves for the Hub with a notice. A slow load over a live connection is
-  /// progress, not a failure, so it never times out. The task is cancelled the
-  /// moment the real chat replaces the frame.
   /// The CTO and personal chats keep a reading width; a Work chat fills the
   /// column (see `WorkChatSessionView.chatColumnMaxWidth`).
   private var usesReadableChatWidth: Bool { ctoLiveModel != nil || personalChat }
 
   private var connectingFrame: some View {
-    // No chat view here, so its thread does not draw the held messages:
-    // this frame does, until the chat replaces it.
+    // Only while no machine is known for the chat, so it has no thread. This
+    // frame then draws the held messages.
     WorkChatConnectingFrame(
       machineName: sessionDestinationNavigationSubtitle,
       held: cloudHeldThread(frame: nil),
       sessionId: sessionId,
+      unavailableNotice: unreadCloudChatNotice,
       readableWidth: usesReadableChatWidth
     )
-      .task(id: sessionId) { await watchChatConnecting() }
   }
 
+  /// Runs until the chat is here. Resolves the owning machine and, when the
+  /// machine stays unreachable for `SyncService.workSessionNavigationTimeout`,
+  /// leaves for the Hub with a notice. A slow load over a live connection is
+  /// progress, not a failure, so it never times out.
   private func watchChatConnecting() async {
     #if DEBUG
     // A fixture chat has no machine to answer; leaving for the Hub after the
@@ -3997,9 +4256,10 @@ struct WorkSessionDestinationContent: View {
         deadline = Date().addingTimeInterval(SyncService.workSessionNavigationTimeout)
       }
       // Connected to the chat's own machine: the chat is loading, however
-      // slowly. Only an unreachable owner runs the clock down.
+      // slowly. Only an unreachable owner runs the clock down, and the time
+      // the app was away does not count.
       let ownerKey = syncService.navigationMachineKey(rawMachineKey: nil, sessionId: sessionId)
-      if syncService.connectionState == .connected,
+      if syncService.presentedLink.showsLive,
          ownerKey == nil || syncService.accountMachineIsFocused(ownerKey) {
         deadline = Date().addingTimeInterval(SyncService.workSessionNavigationTimeout)
       }
@@ -4048,7 +4308,7 @@ struct WorkSessionDestinationContent: View {
   ) -> WorkChatSessionView {
     let artifactsForView: [ComputerUseArtifactSummary] = artifacts
     let sessionStatus = normalizedWorkChatSessionStatus(session: session, summary: chatSummary)
-    let shouldSteer = hostReachable && sessionStatus == "active"
+    let shouldSteer = showsHostLive && sessionStatus == "active"
     let prPolicy = WorkChatLanePrPolicy(showsLaneActions: showsLaneActions)
     // In the header (held landscape, chat alone on the right) or as the pill
     // above the composer: never both.
@@ -4389,10 +4649,8 @@ struct WorkSessionDestinationContent: View {
       artifactRefreshError: artifactRefreshError,
       sending: $sending,
       errorMessage: $errorMessage,
-      isLive: isLiveAndReachable,
-      hostUnreachable: isRemoteMachineChat
-        ? !syncService.chatHostIsReachable(sessionId: sessionId)
-        : syncService.connectionState.isHostUnreachable,
+      isLive: showsLiveChat,
+      hostUnreachable: syncInputs.showsHostUnreachable,
       suppressDomainHydrationNotices: syncService.shouldSuppressDomainHydrationNotices,
       canComposeMessages: canComposeChatMessages,
       canSendMessages: canSendChatMessages,
@@ -4400,10 +4658,9 @@ struct WorkSessionDestinationContent: View {
       sendWillQueueIsReconnect: sendWillQueueForReconnect,
       activeSendModesAvailable: activeSendModesAvailable,
       queueAwareStopAvailable: queueAwareStopAvailable,
-      transportHealth: syncService.connectionHealth.transport,
+      transportHealth: syncInputs.transportHealth,
       composerDraftRestore: composerDraftRestore,
       inputLockMessage: inputLockMessage,
-      transitionNamespace: transitionNamespace,
       actions: actions,
       actionsAvailabilityMask: actions.availabilityMask,
       citedProofArtifacts: citedProofArtifacts,
@@ -4442,9 +4699,11 @@ struct WorkSessionDestinationContent: View {
       duoPaneOpen: duoPaneOpen,
       toolsRelay: toolsRelay
     )
+    chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
     chatView.livePillStore = livePillStore
-    chatView.workToolsEnabled = canUseWorkTools
+    // The stand-in for an unread row has no lane to ask about.
+    chatView.workToolsEnabled = canUseWorkTools && canComposeChatMessages
     if let cardAnswerError, errorMessage == cardAnswerError.message {
       chatView.errorNoticeTitle = workCardAnswerErrorTitle
     }
@@ -4454,7 +4713,7 @@ struct WorkSessionDestinationContent: View {
     chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil || CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId) != nil
     chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
-    chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason
+    chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
     chatView.cloudLaneState = sessionCloudLaneState
     chatView.cloudComputerWords = sessionCloudComputerWords
     chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil
@@ -4481,7 +4740,7 @@ struct WorkSessionDestinationContent: View {
   }
 
   private var sponsoredHeldPhoneTaskKey: String {
-    let phoneId = accountCloud.account?.pricing?.phone?.phoneId ?? ""
+    let phoneId = syncInputs.account.livePhoneId ?? ""
     let active = normalizedWorkChatSessionStatus(session: session, summary: chatSummary) == "active"
     let appActive = CloudSponsoredStore.shared.appActive
     return "\(sessionId)|\(phoneId)|\(sponsoredTurnsEnded)|\(active)|\(appActive)"
@@ -4512,17 +4771,23 @@ struct WorkSessionDestinationContent: View {
     return "\(session?.id ?? sessionId)-\(status)-\(isLiveAndReachable)-\(liveTurnActiveHint.map(String.init) ?? "nil")"
   }
 
-  /// What the empty timeline may claim. The engine says `.loading` only while
-  /// it has neither disk rows nor a host snapshot; with the host unreachable
-  /// that wait would never end, so it becomes the idle "reconnect" state.
+  /// What the empty timeline may claim (`workChatTranscriptLoadState`).
   var transcriptLoadState: WorkChatTranscriptLoadState {
     // A sleeping ADE Cloud computer's chat reads its saved copy from the
     // account, which answers with no live link: while that read is out the
     // thread is loading, not waiting for a reconnect.
     workChatTranscriptLoadState(
       frame: threadModel?.frame,
-      isLiveAndReachable: isLiveAndReachable || savedCloudCopyAccountKey != nil
+      awaitsMachine: showsLiveChat || savedCloudCopyAccountKey != nil || firstLinkAttemptRuns || waitsForChat
     )
+  }
+
+  /// The chat opened before its machine's link was up (a launch from a
+  /// notification) and the dial is still out: its history is on the way. Only
+  /// the first dial counts, so an unreachable machine does not swap the
+  /// offline words for a skeleton at every retry.
+  private var firstLinkAttemptRuns: Bool {
+    syncInputs.hostIsConnecting && !refreshTimestamps.linkAttemptEnded
   }
 
   /// The account machine key this chat's saved copy is read under while its
@@ -4576,6 +4841,14 @@ struct WorkSessionDestinationContent: View {
     await load()
   }
 
+  /// The page opened with its computer away: what `load()` could not read
+  /// then (the model, the access mode, proof, subagents) is read on connect.
+  func loadDetailsMissedOffline() async {
+    guard !refreshTimestamps.hostSummaryWasRead, savedCloudCopyAccountKey == nil else { return }
+    await load()
+    if !isRemoteOnlyChat { await refreshRemoteSubagentSnapshots() }
+  }
+
   func load() async {
     guard !openingLoadInFlight else { return }
     openingLoadInFlight = true
@@ -4592,7 +4865,7 @@ struct WorkSessionDestinationContent: View {
         openThreadSubscriptionIfNeeded()
       }
       if !isRemoteOnlyChat, let fetchedSession = try await syncService.fetchSession(id: sessionId) {
-        session = fetchedSession
+        if session != fetchedSession { session = fetchedSession }
       } else if !isRemoteOnlyChat, session == nil, initialSession == nil, isLive, hostReachable {
         // A chat opened straight from the hub — e.g. just created into a
         // project activated in place — may not have its local session row yet
@@ -4606,7 +4879,7 @@ struct WorkSessionDestinationContent: View {
       }
       lastSessionRowRefreshAt = Date()
       openThreadSubscriptionIfNeeded()
-      errorMessage = nil
+      if errorMessage != nil { errorMessage = nil }
     } catch {
       errorMessage = error.localizedDescription
     }
@@ -4778,6 +5051,7 @@ struct WorkSessionDestinationContent: View {
 
     func applySummary(_ raw: AgentChatSessionSummary) {
       guard refreshGeneration == chatSummaryRefreshGeneration else { return }
+      refreshTimestamps.hostSummaryWasRead = true
       // A fetch that started before the brain cleared the move still carries it.
       let fetchedSummary = settlingLiveModelChange(
         heardAfter: liveModelChangeStampAtStart,
@@ -4875,7 +5149,7 @@ struct WorkSessionDestinationContent: View {
       await refreshArtifacts(force: true)
     }
     await refreshChatSummaryFromHost()
-    if !isRemoteOnlyChat, let refreshedSession = try? await syncService.fetchSession(id: sessionId) {
+    if !isRemoteOnlyChat, let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
       session = refreshedSession
     }
   }
@@ -4971,11 +5245,19 @@ struct WorkSessionDestinationContent: View {
     // A remote list is a round trip to the chat's host, not a replica read.
     let minimumRefreshInterval = syncService.prefersReducedSyncLoad ? 15.0 : readsRemotely ? 4.0 : 0.8
     guard force || now.timeIntervalSince(lastArtifactRefreshAt) >= minimumRefreshInterval else { return }
-    guard !artifactRefreshInFlight else { return }
+    guard !refreshTimestamps.isReadingArtifacts else { return }
 
-    artifactRefreshInFlight = true
+    refreshTimestamps.isReadingArtifacts = true
     lastArtifactRefreshAt = now
-    defer { artifactRefreshInFlight = false }
+    let showsRead = Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(250))
+      if !Task.isCancelled { artifactRefreshInFlight = true }
+    }
+    defer {
+      showsRead.cancel()
+      refreshTimestamps.isReadingArtifacts = false
+      if artifactRefreshInFlight { artifactRefreshInFlight = false }
+    }
 
     do {
       let previousURIs = Dictionary(uniqueKeysWithValues: artifacts.map { ($0.id, $0.uri) })
@@ -5001,8 +5283,12 @@ struct WorkSessionDestinationContent: View {
       for (artifactId, content) in artifactContent where !validArtifactIds.contains(artifactId) {
         workRemoveLoadedArtifactTempFile(content)
       }
-      artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
-      artifactContentURIs = artifactContentURIs.filter { validArtifactIds.contains($0.key) }
+      if artifactContent.keys.contains(where: { !validArtifactIds.contains($0) }) {
+        artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
+      }
+      if artifactContentURIs.keys.contains(where: { !validArtifactIds.contains($0) }) {
+        artifactContentURIs = artifactContentURIs.filter { validArtifactIds.contains($0.key) }
+      }
       refreshArtifactContentRenderSignature()
       for (id, entry) in artifactContentLoadTasks where !validArtifactIds.contains(id) {
         entry.task.cancel()
@@ -5022,7 +5308,7 @@ struct WorkSessionDestinationContent: View {
       if artifacts != refreshed {
         setArtifacts(refreshed)
       }
-      artifactRefreshError = nil
+      if artifactRefreshError != nil { artifactRefreshError = nil }
     } catch {
       artifactRefreshError = error.localizedDescription
     }
@@ -5482,7 +5768,7 @@ struct WorkSessionDestinationContent: View {
       if now.timeIntervalSince(lastSessionRowRefreshAt) >= sessionRefreshInterval {
         lastSessionRowRefreshAt = now
         await refreshChatSummaryFromHost()
-        if let refreshedSession = try? await syncService.fetchSession(id: sessionId) {
+        if let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != self.session {
           self.session = refreshedSession
         }
       }
@@ -5672,19 +5958,19 @@ func workRegisterChatCommandScope(
 
 /// What the empty timeline may claim for a thread frame (edge case 21). The
 /// engine reports `.loading` only while it has neither disk rows nor a host
-/// snapshot; offline, that wait cannot end, so it becomes the idle "reconnect"
-/// state. A frame with cached rows is `.idle` and shows them, offline or not.
+/// snapshot. With no link to wait for (`awaitsMachine`), that wait ends when
+/// the saved copy was read and held nothing: the idle "reconnect" state. Never
+/// before, since the chat's history may be on the phone. A frame with cached
+/// rows is `.idle` and shows them, offline or not.
 func workChatTranscriptLoadState(
   frame: ChatThreadFrame?,
-  isLiveAndReachable: Bool
+  awaitsMachine: Bool
 ) -> WorkChatTranscriptLoadState {
-  guard let frame else {
-    return isLiveAndReachable ? .loading : .idle
-  }
+  guard let frame else { return .loading }
   if frame.sessionDeleted {
     return .failed("This chat was deleted on the machine.")
   }
-  if case .loading = frame.loadState, !isLiveAndReachable {
+  if case .loading = frame.loadState, frame.diskLoadFinished, !awaitsMachine {
     return .idle
   }
   return frame.loadState
@@ -5744,7 +6030,7 @@ extension WorkSessionDestinationContent {
           currentSession?.chatIdleSinceAt,
           currentSession?.endedAt,
         ].compactMap { $0 },
-        isLive: isLiveAndReachable
+        isLive: showsLiveChat
       ),
       sessionStatus: normalizedWorkChatSessionStatus(session: currentSession, summary: chatSummary)
     )
@@ -5914,7 +6200,6 @@ extension WorkSessionDestinationContent: Equatable {
       && lhs.initialOpeningAttachments == rhs.initialOpeningAttachments
       && lhs.initialSession == rhs.initialSession
       && lhs.initialChatSummary == rhs.initialChatSummary
-      && (lhs.transitionNamespace == nil) == (rhs.transitionNamespace == nil)
       && lhs.isLive == rhs.isLive
       && lhs.navigationChrome == rhs.navigationChrome
       && lhs.duoPane === rhs.duoPane
@@ -5944,6 +6229,8 @@ private struct WorkSessionDestinationCloudAndStateModifier: ViewModifier {
   let sending: Bool
   let savedCloudCopyAccountKey: String?
   let isLiveAndReachable: Bool
+  let hostIsConnecting: Bool
+  let onLinkAttemptEnded: () -> Void
   let onAwake: () async -> Void
   let onFollowMovedCloudChat: () -> Void
   let onSavedCloudCopyReachable: (String?) -> Void
@@ -5986,6 +6273,9 @@ private struct WorkSessionDestinationCloudAndStateModifier: ViewModifier {
       }
       .onChange(of: isLiveAndReachable) { _, live in
         onLiveAndReachable(live)
+      }
+      .onChange(of: hostIsConnecting) { _, connecting in
+        if !connecting { onLinkAttemptEnded() }
       }
   }
 }
@@ -6171,7 +6461,6 @@ extension WorkSessionDestinationView: Equatable {
       && lhs.initialOpeningAttachments == rhs.initialOpeningAttachments
       && lhs.initialSession == rhs.initialSession
       && lhs.initialChatSummary == rhs.initialChatSummary
-      && (lhs.transitionNamespace == nil) == (rhs.transitionNamespace == nil)
       && lhs.isLive == rhs.isLive
       && lhs.navigationChrome == rhs.navigationChrome
       && lhs.duoPaneOpen == rhs.duoPaneOpen
@@ -6195,16 +6484,7 @@ extension WorkSessionDestinationView: Equatable {
 
 private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: ViewModifier {
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.layoutDirection) private var layoutDirection
-  @State private var contentWidth: CGFloat = 0
-  /// The display carries the tabs on a vertical edge rail (the Duo's closed
-  /// outer display). Hiding the tab bar there does not hide the rail; it left
-  /// an empty glass capsule floating under the composer.
-  @State private var displayHasEdgeRail = false
-  /// The display has a rail along its trailing edge in either orientation
-  /// (the Duo's outer display: upright, or held sideways with its camera
-  /// column on the right).
-  @State private var displayHasSideRail = false
+  @Environment(\.duoLayout) private var duoLayout
 
   let mode: WorkSessionNavigationChrome
   let title: String
@@ -6223,36 +6503,15 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
   let railControls: (() -> AnyView)?
   let trailingControls: () -> TrailingControls
 
-  /// The trailing controls live on the rail, not in the header.
-  private var controlsOnRail: Bool { displayHasSideRail && railControls != nil }
+  /// The trailing controls live on the rail, not in the header: the Duo's outer
+  /// display has one along its trailing edge, upright and sideways.
+  private var controlsOnRail: Bool { duoLayout.hasSideRail && railControls != nil }
 
   @ViewBuilder
   func body(content: Content) -> some View {
     switch mode {
     case .pushedDetail:
       content
-        .background {
-          GeometryReader { geometry in
-            Color.clear
-              .preference(key: WorkSessionNavigationChromeWidthPreferenceKey.self, value: geometry.size.width)
-          }
-        }
-        .onPreferenceChange(WorkSessionNavigationChromeWidthPreferenceKey.self) { width in
-          contentWidth = width
-        }
-        .onGeometryChange(for: Bool.self) { proxy in
-          workDisplayHasEdgeRail(proxy)
-        } action: { hasRail in
-          if displayHasEdgeRail != hasRail { displayHasEdgeRail = hasRail }
-        }
-        .onGeometryChange(for: Bool.self) { proxy in
-          workDisplayHasSideRail(proxy)
-        } action: { hasRail in
-          if displayHasSideRail != hasRail { displayHasSideRail = hasRail }
-        }
-        // Keep the edge gesture pass-through: vertical scrolls and row gestures
-        // still reach the chat, while the helper only dismisses true edge swipes.
-        .simultaneousGesture(edgeSwipeDismissGesture(containerWidth: contentWidth))
         // Floats over the thread rather than sitting on an opaque bar: the
         // transcript extends under this inset (it ignores the top safe area and
         // reads the inset back as its own content inset), so the prose scrolls
@@ -6274,6 +6533,8 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
         }
         .navigationTitle("")
         .navigationBarBackButtonHidden(true)
+        // A chat opened from the Hub is the root of its cover.
+        .adeInteractiveSwipeBack(closeCover: { dismiss() })
         // With a rail, the bar's trailing items are the rail's top (the
         // header keeps back and the title); without one the bar stays hidden.
         .toolbar {
@@ -6281,11 +6542,14 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
             ToolbarItemGroup(placement: .topBarTrailing) { railControls() }
           }
         }
-        .toolbar(displayHasEdgeRail ? .automatic : .hidden, for: .tabBar)
+        // Upright, the outer display carries the tabs on that rail. Hiding the
+        // tab bar does not hide the rail there; it left an empty glass capsule
+        // floating under the composer.
+        .toolbar(duoLayout.hasEdgeRail ? .automatic : .hidden, for: .tabBar)
         .toolbar(controlsOnRail ? .automatic : .hidden, for: .navigationBar)
         // The root applies the tab bar the native `TabView` honors, so it must
         // hear the same edge-rail exemption the line above makes.
-        .adeRootTabBarHidden(!displayHasEdgeRail)
+        .adeRootTabBarHidden(!duoLayout.hasEdgeRail)
     case .column:
       content
         // Floats over the thread exactly as the pushed header does; only the
@@ -6310,28 +6574,6 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
     }
   }
 
-  private func edgeSwipeDismissGesture(containerWidth: CGFloat) -> some Gesture {
-    DragGesture(minimumDistance: 16, coordinateSpace: .local)
-      .onEnded { value in
-        guard containerWidth > 0 else { return }
-        guard workSessionShouldDismissForEdgeSwipe(
-          startX: value.startLocation.x,
-          containerWidth: containerWidth,
-          layoutDirection: layoutDirection,
-          translation: value.translation,
-          predictedEndTranslation: value.predictedEndTranslation
-        ) else { return }
-        dismiss()
-      }
-  }
-}
-
-private struct WorkSessionNavigationChromeWidthPreferenceKey: PreferenceKey {
-  static var defaultValue: CGFloat = 0
-
-  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-    value = nextValue()
-  }
 }
 
 extension View {
@@ -6503,7 +6745,7 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
             size: 6,
             pulsing: isReconnecting
           )
-          Text(isReconnecting ? "Reconnecting…" : "Offline")
+          Text(isReconnecting ? "Reconnecting…" : "Not connected")
             .font(.caption2.weight(.medium))
             .foregroundStyle(isReconnecting ? ADEColor.warningText : ADEColor.textSecondary)
             .lineLimit(1)

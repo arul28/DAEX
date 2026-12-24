@@ -52,7 +52,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
-| `main/services/chat/chatStorageWait.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
+| `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
 | `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
@@ -893,7 +893,32 @@ fails at once (see
   finishes that end and never adds a second failed turn.
 - **The automatic save** says nothing to the person when the drive failed it;
   it runs once more when the drive answers.
-- A turn that is running when the drive stops can still fail, with one card.
+- **A running Claude or Codex agent goes on.** What it sends waits in one line
+  for the chat (`storageEventGate.ts`) and is handled once and in order when the
+  drive answers, before any waiting message. Codex's notifications, answers and
+  process end share the line, and a request gets its full time again after it.
+  Claude's reader takes its next message only after the held one, and its
+  callbacks wait too (a model-switch hook for 20 s, because Claude Code gives up
+  on it after 30 s). With no mark, each event passes in the same call.
+- **A Stop during that wait opens the line.** What is held runs at once against
+  the silent drive, and the Stop then works as it does without a line: one
+  interrupt, one end, and the queue is cleared. If an event was lost, the chat
+  says once that a part of the turn is missing. The next turn waits again.
+- **Nothing starts because of a Stop.** What the agent waits for before it acts
+  (an approval, a question, a DAEX tool) is refused at a Stop, a limit and a
+  teardown, and no card appears. For Claude `claudeStopWatch` decides after the
+  wait; a background agent that the Stop spared goes on unless its own request
+  was withdrawn. A DAEX tool call names no agent, so only a Stop in the same
+  silence refuses it, not an older one. Claude's other hooks only record, so they run.
+- **The line ends** after 2 minutes of a turn, also of one that Codex began by
+  itself, or at 100,000 events or 64 MB that wait at one time (the lines
+  of a child thread that no chat owns yet wait in the shared Codex process and
+  count too). Answers to
+  DAEX's own requests still run, so no request stays open. The events are
+  dropped, the agent stops, and the card's title says that a part of the turn is
+  missing. An agent that sends nothing, or that is at rest, is not stopped.
+- **Every other provider** can still fail a turn that is running when the drive
+  stops, with one card.
 
 ### Fallback chain per chat
 

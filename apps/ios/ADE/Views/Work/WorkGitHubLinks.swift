@@ -59,7 +59,7 @@ private enum WorkGitHubLinkReader {
 @MainActor
 private func workGitHubLinkReader(_ link: WorkGitHubLink, sync: SyncService) async -> WorkGitHubLinkReader? {
   let action = link.kind == .pullRequest ? "prs.getMobileGithubDetail" : "github.getIssue"
-  if sync.connectionState == .connected, sync.projectHostIsLive, sync.activeProjectId != nil,
+  if sync.canAskForLiveRequests(), sync.projectHostIsLive, sync.activeProjectId != nil,
      sync.supportsRemoteAction(action) {
     return .computer
   }
@@ -128,6 +128,7 @@ private final class WorkGitHubLinkController: UIHostingController<AnyView> {
     for _ in 0..<20 {
       guard isWanted() else { return false }
       if let front = frontMost() {
+        if link.kind == .pullRequest { workPullRequestStartsOver(link, sync: sync) }
         let sheet = WorkGitHubLinkController(rootView: AnyView(
           WorkGitHubLinkSheet(link: link, reader: reader)
             .environmentObject(sync)
@@ -181,6 +182,17 @@ func workNavigationRequests(_ sync: SyncService, openChats: Set<String> = []) ->
   ]).eraseToAnyPublisher()
 }
 
+/// The page opens on the tab the link names, not where it was last left.
+@MainActor
+private func workPullRequestStartsOver(_ link: WorkGitHubLink, sync: SyncService) {
+  PrDetailPlace.startOver(
+    prId: prSyntheticGitHubId(repoOwner: link.owner, repoName: link.name, githubPrNumber: link.number),
+    surface: .link,
+    tab: link.pullRequestTab,
+    scope: sync.screenScope
+  )
+}
+
 private struct WorkGitHubLinkSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @Environment(\.dismiss) private var dismiss
@@ -214,11 +226,15 @@ private struct WorkGitHubLinkSheet: View {
         requestedRepoOwner: link.owner,
         requestedRepoName: link.name,
         availableLanes: lanes,
-        initialTab: link.pullRequestTab
+        initialTab: link.pullRequestTab,
+        surface: .link
       )
       .task { lanes = (try? await syncPublishes.service.fetchLanes()) ?? [] }
     case .computer:
-      WorkGitHubIssueLinkScreen(link: link, sync: syncPublishes.service) { issueIsPullRequest = true }
+      WorkGitHubIssueLinkScreen(link: link, sync: syncPublishes.service) {
+        workPullRequestStartsOver(link, sync: syncPublishes.service)
+        issueIsPullRequest = true
+      }
     }
   }
 }

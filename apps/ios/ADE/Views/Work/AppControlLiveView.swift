@@ -11,7 +11,10 @@ import UIKit
 /// It opens to watch. Control is a deliberate act, Take over in the orb or a
 /// finger held on the picture: the app runs on someone's computer. It ends with
 /// Stop control, when the app or the picture goes away, when the pane loses
-/// focus, and on every stop of the stream.
+/// focus, and on every pause or stop of the stream.
+///
+/// A trip to the background, a dropped connection and an inspect pause the
+/// stream: the last picture stays, marked as not live, until a new one.
 ///
 /// The picture is live video where the computer sends it (`LiveSurfaceModel`),
 /// with this phone's input on the same socket. An older computer sends a
@@ -48,6 +51,7 @@ struct AppControlViewer: View {
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
 
   @State private var appControl: WorkToolsAppControlState?
   @State private var loaded: Bool
@@ -66,7 +70,7 @@ struct AppControlViewer: View {
   @StateObject private var hint = LiveSurfaceHint()
   @State private var zoom = MacDesktopZoom.identity
   @State private var stageSize = CGSize.zero
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// live view.
   @State private var inspect: LiveInspectMarkupModel?
@@ -150,7 +154,7 @@ struct AppControlViewer: View {
     return name.isEmpty ? "App" : name
   }
   private var machineName: String { syncService.laneMachineName(laneId: laneId) }
-  private var turnKey: String { LiveStageTurns.key("appControl", context: stageContext, layout: duo) }
+  private var turnKey: String { LiveStageTurns.key("appControl", context: stageContext, isLandscape: windowIsLandscape) }
   private var turned: Bool { turns.isTurned(turnKey) }
   private var primaryModifier: String { appControlPrimaryModifier(platform: hostPlatform) }
 
@@ -203,7 +207,7 @@ struct AppControlViewer: View {
     .liveStageReportsAspect(drawnAspect)
     .background {
       if let session {
-        AppControlSessionMirror(session: session) { mirror = $0 }
+        AppControlSessionMirror(session: session, attached: isLive) { mirror = $0 }
       }
     }
     .sheet(isPresented: $showsLog) { logSheet }
@@ -306,6 +310,12 @@ struct AppControlViewer: View {
         updateLifecycle()
       }
       .onChange(of: isLiveCapable) { _, _ in updateLifecycle() }
+      .dropsHeldPicture(using: syncService) {
+        guard session?.phase == .paused || holdsOldPicture || scenePhase == .background else { return }
+        live.stop()
+        stopSession()
+        updateLifecycle()
+      }
   }
 
   // MARK: - Stage
@@ -325,12 +335,19 @@ struct AppControlViewer: View {
 
   @ViewBuilder
   private var livePicture: some View {
-    if live.showsLive {
-      LiveSurfacePicture(surface: live)
-        .liveSurfaceDims(!live.isLive || !isLive)
-    } else if let session {
-      AppControlStageImage(session: session, live: isLive)
+    Group {
+      if live.showsLive {
+        LiveSurfacePicture(surface: live)
+      } else if let session {
+        AppControlStageImage(session: session, live: isLive)
+      }
     }
+    .liveSurfaceDims(holdsOldPicture || !isLive, note: holdsOldPicture, offline: !syncService.presentedLink.showsLive)
+  }
+
+  /// The picture on show is the last one from before a pause or a drop.
+  private var holdsOldPicture: Bool {
+    live.showsLive ? !live.isLive : mirror.holdsOldPicture
   }
 
   @ViewBuilder
@@ -362,7 +379,7 @@ struct AppControlViewer: View {
     if !isLive || live.notRunning {
       return ("\(appName) isn't connected", "The picture appears when it runs again.", false, false)
     }
-    if syncService.connectionState != .connected {
+    if !syncService.presentedLink.showsLive {
       return ("Waiting for \(machineName)…", nil, true, false)
     }
     if live.needsFallback {
@@ -780,7 +797,7 @@ struct AppControlViewer: View {
     if let session {
       switch session.phase {
       case .ended, .failed:
-        if isLiveCapable, scenePhase == .active, syncService.connectionState == .connected {
+        if isLiveCapable, canStream {
           Task { await session.start(using: syncService) }
         }
       default: break
@@ -793,38 +810,62 @@ struct AppControlViewer: View {
   /// itself for a host without video.
   private func updateLifecycle() {
     guard !isPreview else { return }
-    if scenePhase == .background {
-      live.setVisible(false)
-      stopSession()
-      return
-    }
-    guard isLiveCapable else {
+    let connected = syncService.connectionState == .connected
+    // What the computer can do is known only while it is connected.
+    guard appControl != nil, !connected || syncService.supportsAppControlStream else {
       live.stop()
       stopSession()
       return
     }
-    guard inspect == nil else { return }
-    live.setVisible(true)
-    live.start(.appControl(laneId: laneId), using: syncService)
-    guard syncService.connectionState == .connected else {
-      stopSession()
+    guard scenePhase != .background, inspect == nil else {
+      live.setVisible(false)
+      pauseSession()
       return
     }
+    live.setVisible(true)
+    guard connected else {
+      pauseSession()
+      return
+    }
+    live.start(.appControl(laneId: laneId), using: syncService)
     let pictures = live.needsFallback
     if let session, session.pictures != pictures { stopSession() }
-    guard session == nil else { return }
+    if let session {
+      guard session.phase == .paused else { return }
+      Task { await session.start(using: syncService) }
+      return
+    }
     // Distinct from the card's id so the two cannot unsubscribe each other,
     // and from each other: the host answers a repeated id with the first reply.
-    let next = mountAppControlLiveSession(
+    let next = AppControlLiveSession(
       laneId: laneId,
       subscriptionId: workLiveStreamSubscriptionId(
         deviceId: syncService.deviceId, kind: pictures ? "app-control-viewer" : "app-control-viewer-live", laneId: laneId
       ),
-      pictures: pictures,
-      using: syncService
+      viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
+      pictures: pictures
     )
     session = next
     Task { await next.start(using: syncService) }
+  }
+
+  /// Frames can arrive now. Control Center only covers the app, so the picture
+  /// keeps running under it.
+  private var canStream: Bool {
+    scenePhase != .background && inspect == nil && syncService.connectionState == .connected
+  }
+
+  /// Keeps an older computer's picture for the return. Live video keeps its
+  /// own, and with no picture yet there is nothing to keep.
+  private func pauseSession() {
+    guard let current = session, current.hasFrame else {
+      stopSession()
+      return
+    }
+    if !control.isLive { control.end(notice: "Control ended. The picture stopped.") }
+    current.pause(using: syncService)
+    windows = []
+    pageSize = nil
   }
 
   private func stopSession() {
@@ -854,7 +895,7 @@ struct AppControlViewer: View {
   private func beginInspect() {
     guard inspect == nil, !preparesInspect else { return }
     ADEHaptics.light()
-    if let session, session.image != nil, !live.showsLive {
+    if let session, session.image != nil, !session.holdsOldPicture, !live.showsLive {
       showInspect(of: session)
       return
     }
@@ -863,12 +904,12 @@ struct AppControlViewer: View {
     preparesInspect = true
     Task {
       defer { preparesInspect = false }
-      let still = mountAppControlLiveSession(
+      let still = AppControlLiveSession(
         laneId: laneId,
         subscriptionId: workLiveStreamSubscriptionId(
           deviceId: syncService.deviceId, kind: "app-control-inspect", laneId: laneId
         ),
-        using: syncService
+        viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
       )
       await still.start(using: syncService)
       for _ in 0..<60 where still.image == nil {
@@ -896,8 +937,7 @@ struct AppControlViewer: View {
       using: syncService
     )
     inspect = model
-    live.setVisible(false)
-    stopSession()
+    updateLifecycle()
   }
 
   private func exitInspect() {

@@ -335,10 +335,19 @@ function resetProject(
   if (!project.exists) return;
   const fallbackRescueRoot = path.join(deps.homeDir, "ADE Rescued Lanes");
   const keptBranches = new Set<string>();
+  let lanes: MachineResetLane[] | null = null;
+  // Git's record of a lane whose folder is gone, and of no other worktree:
+  // `git worktree prune` would also drop one whose folder is only missing right
+  // now (on an unplugged drive). On Windows Git never gets a folder that
+  // exists: it follows a junction there (a linked `node_modules`) and empties
+  // the folder behind it.
+  const dropRecordOfGoneLane = (lane: MachineResetLane): void => {
+    if (!exists(lane.path)) deps.run("git", ["-C", project.rootPath, "worktree", "remove", "--force", "--force", lane.path]);
+  };
 
   if (project.isGitRepo) {
     // Fresh numbers: the brain is stopped now, so nothing changes underneath.
-    const lanes = inventoryLanes(deps, project.rootPath, project.adeDir);
+    lanes = inventoryLanes(deps, project.rootPath, project.adeDir);
     if (lanes === null) {
       // Git could not list the lanes, so none can be saved: keep the lane
       // folders (a failure inside the project's folder keeps `worktrees`).
@@ -390,8 +399,19 @@ function resetProject(
         }
       }
       if (moved) continue;
-      const removed = deps.run("git", ["-C", project.rootPath, "worktree", "remove", "--force", "--force", lane.path]);
-      if (removed.status === 0) receipt.removed.push(lane.path);
+      if (deps.platform === "win32") {
+        // Node takes a junction itself, never the folder behind it.
+        const attempt: { removed: string[]; failed: MachineResetFailure[] } = { removed: [], failed: [] };
+        removePath(lane.path, deps, attempt, [project.rootPath, realPath(project.adeDir)]);
+        receipt.removed.push(...attempt.removed);
+        // The project's data folder below takes a lane inside it, or reports
+        // it. A lane elsewhere (that folder is a link to another drive) is
+        // only named here.
+        if (!isInside(lane.path, path.resolve(project.adeDir))) receipt.failed.push(...attempt.failed);
+        dropRecordOfGoneLane(lane);
+      } else if (deps.run("git", ["-C", project.rootPath, "worktree", "remove", "--force", "--force", lane.path]).status === 0) {
+        receipt.removed.push(lane.path);
+      }
       if (lane.branch && !keptBranches.has(lane.branch)) {
         if (branchIsRedundant(deps, project.rootPath, lane.branch)) {
           const deleted = deps.run("git", ["-C", project.rootPath, "branch", "-D", lane.branch]);
@@ -433,7 +453,7 @@ function resetProject(
     }
   }
   if (project.isGitRepo) {
-    deps.run("git", ["-C", project.rootPath, "worktree", "prune"]);
+    for (const lane of lanes ?? []) dropRecordOfGoneLane(lane);
     for (const entry of trackedByFolder) {
       if (!entry.files.length) continue;
       deps.run("git", ["-C", project.rootPath, "checkout", "HEAD", "--", entry.name]);

@@ -113,7 +113,7 @@ extension SyncService {
     threadCommentsWriteVersion[sessionId, default: 0] += 1
     Task { @MainActor [weak self] in
       guard let self, self.chatThreadKey(for: sessionId) == thread,
-            self.chatHostIsReachable(sessionId: sessionId) else { return }
+            self.chatHostShowsLive(sessionId: sessionId) else { return }
       do {
         try await self.refreshThreadComments(sessionId: sessionId, retryOnChange: true)
       } catch {

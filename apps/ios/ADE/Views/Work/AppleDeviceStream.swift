@@ -634,6 +634,15 @@ struct AppleStreamHealth: Equatable {
   static let softControlGrace: TimeInterval = 8
 
   private(set) var phase: AppleStreamPhase = .idle
+
+  /// A new dial is on its way: the last picture stays up meanwhile.
+  var isDialing: Bool {
+    switch phase {
+    case .requestingTicket, .connecting, .reconnecting: return true
+    case .idle, .streaming, .stalled, .failed, .unsupported: return false
+    }
+  }
+
   /// When the socket opened; the first-frame timeout runs from here.
   private(set) var openedAt: Date?
   private(set) var lastFrameAt: Date?

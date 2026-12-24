@@ -4,7 +4,7 @@ import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
-import { readProcChildren, readPtyForeground, type ProcChildren } from "./procForeground";
+import { readPtyForeground, readSharedProcChildren } from "./procForeground";
 import { agentCliInterruptKeys, isAgentCliInterruptWrite } from "./agentCliKeys";
 import { unansweringRootOf } from "../state/unansweringRoots";
 import os from "node:os";
@@ -13760,12 +13760,10 @@ export function createPtyService({
      */
     listBusyFacts(): CloudBusyTerminalFacts[] {
       const facts: CloudBusyTerminalFacts[] = [];
-      let children: ProcChildren | null = null;
-      const procChildren = () => children ??= readProcChildren();
       for (const entry of ptys.values()) {
         if (entry.disposed || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
         const runtime = runtimeStates.get(entry.sessionId);
-        const foreground = readPtyForeground(entry.pty.pid, procChildren);
+        const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
           kind: isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
           state: runtime?.state ?? "running",

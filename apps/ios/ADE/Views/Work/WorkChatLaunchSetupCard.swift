@@ -61,8 +61,6 @@ struct WorkChatLaunchSetupCard: View {
           .allowsHitTesting(false)
       }
     }
-    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: launch.stages)
-    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: launch.phase)
     .alert(
       "Delete this lane and chat?",
       isPresented: $deleteConfirmationPresented
@@ -93,6 +91,7 @@ struct WorkChatLaunchSetupCard: View {
             .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
             .contentTransition(.opacity)
+            .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: chatLaunchCardTitle(launch))
           Spacer(minLength: 8)
           WorkChatLaunchDurationText(
             startedAt: launch.startedAt,

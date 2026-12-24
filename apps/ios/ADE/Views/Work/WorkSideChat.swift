@@ -638,7 +638,6 @@ struct WorkSideChatPanel: View {
         initialOpeningPrompt: nil,
         initialSession: summary.map { workSideChatStubSession(summary: $0, mainSession: mainSession) },
         initialChatSummary: summary,
-        transitionNamespace: nil,
         isLive: isLive,
         navigationChrome: .embedded,
         showsLaneActions: false,

@@ -86,6 +86,11 @@ export function whenStorageAnswers(
   });
 }
 
+/** Whether any folder is listed: false on a normal day, before a caller builds a path to ask about. */
+export function hasUnansweringRoots(): boolean {
+  return roots.length > 0;
+}
+
 /** The listed folder that contains `target`, or null. Cheap when the list is empty. */
 export function unansweringRootOf(target: string): string | null {
   if (roots.length === 0) return null;

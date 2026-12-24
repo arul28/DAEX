@@ -1011,4 +1011,6 @@ scheduled wake, and Desktop window closed), keeping strictly one Brain running.
   tabs) while keeping `localRoots` / `activeLocalRoot` populated for legacy
   downgrade compatibility. `restoreUpdateWorkspaceOnLaunch` restores all
   windows and tabs identically on macOS and Windows, and falls back gracefully
-  on legacy `localRoots`-only snapshots.
+  on legacy `localRoots`-only snapshots. The tab that was in front stays in front,
+  also when its folder is missing or can't open: its window says why, and no
+  other project takes its place.

@@ -43,7 +43,7 @@ enum LaneShareGuestSheetItem: Identifiable, Equatable {
 /// and the role in its hue, under a whisper of that hue washing down from the
 /// top of the sheet. Request access springs into "Request sent" in place.
 struct LaneShareLinkSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let item: LaneShareGuestSheetItem
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @Environment(\.dismiss) private var dismiss
@@ -571,7 +571,8 @@ struct LaneShareLinkSheet: View {
       }
       .buttonStyle(LaneShareTactileButtonStyle(wide: true))
     }
-    .task(id: "\(visit.ownerLaneId ?? "")|\(machine?.id ?? "")|\(syncService.connectionState == .connected)") {
+    // The phone's own computer has an empty id, so no computer needs a key of its own.
+    .task(id: "\(visit.ownerLaneId ?? "")|\(machine.map { "on:\($0.id)" } ?? "none")") {
       guard let machine, let laneId else { return }
       let sync = syncService
       let request = LaneNavigationRequest(laneId: machine.navigationLaneId(laneId), projectName: visit.projectLabel)

@@ -104,7 +104,7 @@ import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudT
 import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
-import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
+import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE } from "../../../../../account-directory/src/cloud/contract";
 import type { AdeCardPayload } from "../../../shared/adeCard";
@@ -221,6 +221,8 @@ export type CloudAgentActionDeps = {
   laneLaunch?: (() => CloudLaneLaunchBrainHost | null) | null;
   /** The project's git origin, for a lane launch that doesn't name one. */
   projectOriginUrl?: (() => string | null) | null;
+  /** A second read after that null: the address after all, or `unknown` when Git gave no answer. */
+  inspectProjectOrigin?: (() => Promise<{ url: string | null; unknown: boolean } | null>) | null;
   /**
    * The person's saved size for new lanes (`cloudDefaultTier` in the account
    * settings), as stored: undefined when nothing is saved, null when this
@@ -1400,6 +1402,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // Refused before the question, never after a yes: the launch itself,
       // then the account (hours, computers, disk), with the sentences
       // `cloud.status` and the composer show.
+      if (!saved && !startArgs.originUrl) {
+        const read = await deps.inspectProjectOrigin?.();
+        if (read?.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
+        if (read?.url) startArgs.originUrl = read.url;
+      }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");
       const account = saved ? await retryCheck(startSize, startsMac ? "mac" : null) : await newComputerCheck(startSize, startsMac ? "mac" : null);

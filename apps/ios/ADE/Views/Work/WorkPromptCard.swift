@@ -134,7 +134,7 @@ struct WorkPromptScene<Art: View>: View {
   @Environment(\.workAgentCardColor) private var agentColor
 
   var body: some View {
-    TextingSky(tint: agentColor.map { settingsProviderHexColor($0.dark) })
+    TextingSky(image: "TextingSkyStrip", tint: agentColor.map { settingsProviderHexColor($0.dark) })
       .frame(height: WorkPromptCard.sceneHeight)
       .overlay(alignment: .trailing) {
         art

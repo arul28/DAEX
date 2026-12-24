@@ -2,6 +2,7 @@
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
 import type { PasswordService } from "./services/passwords/passwordService";
@@ -2097,6 +2098,7 @@ export async function createAdeRuntime(args: {
             ruleSyncAgain = false;
             const confirmed = await ruleStore.syncedEverything({ sync: options.sync || !first });
             first = false;
+            if (newLaneSettings.splitTemplates()) ruleSyncAgain = true;
             if (confirmed) {
               // The account answered, so another computer's rows are known:
               // move this project's settings that follow the account
@@ -4281,18 +4283,16 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
-        runCrossMachineLaneSetup: async (laneId) => {
-          await runDefaultLaneEnvironmentSetup(
-            {
-              laneService,
-              projectConfigService,
-              portAllocationService,
-              laneEnvironmentService,
-              laneTemplateService,
-            },
-            laneId,
-          );
-        },
+        runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+          {
+            laneService,
+            projectConfigService,
+            portAllocationService,
+            laneEnvironmentService,
+            laneTemplateService,
+          },
+          laneId,
+        ),
         // An agent asked to move a chat, or an agent-started or queued move
         // ended while the person may be away.
         notifyCrossMachineHandoff: ({ sessionId, record, title }) => {
@@ -5129,7 +5129,7 @@ export async function createAdeRuntime(args: {
             defaultTemplate: template,
           });
         },
-        runEnvironment: ({ laneId, templateId, background }) =>
+        runEnvironment: ({ laneId, templateId, background, signal }) =>
           runLaneEnvironmentSetup(
             {
               laneService,
@@ -5138,7 +5138,7 @@ export async function createAdeRuntime(args: {
               laneEnvironmentService,
               laneTemplateService,
             },
-            { laneId, templateId, ...(background ? { background } : {}) },
+            { laneId, templateId, ...(background ? { background } : {}), ...(signal ? { signal } : {}) },
           ),
         onEnvironmentEvent: (listener) => laneEnvironmentService.onEvent(listener),
         abortEnvironment: ({ laneId, worktreePath }) => {

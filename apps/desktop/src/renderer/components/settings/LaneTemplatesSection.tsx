@@ -157,7 +157,7 @@ const TITLE = "Template";
 const DESCRIPTION = "Set up new lanes the same way: copy files in, install packages, run a script.";
 
 /** The repository recipes that follow the account (`projectConfigAccountKeys.ts`). */
-const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "lanes.overlayPolicies", "lanes.newLaneDefaults", "tests.suite."] as const;
+const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "lanes.overlayPolicies", "lanes.newLaneDefaults", "lanes.templates.", "tests.suite."] as const;
 
 export function LaneTemplatesSection() {
   // A project's templates follow the account (per repository); they are read
@@ -287,6 +287,8 @@ export function LaneTemplatesSection() {
       {/* The project's lane setup and test suites follow the account too;
           one that stays on this computer says why here. */}
       <AccountSettingNotices
+        // Asked again when a template goes: its notice goes too.
+        key={templates.map((template) => template.id).join("|")}
         pin={pin}
         keys={RECIPE_ACCOUNT_KEYS}
         onResolved={() => {

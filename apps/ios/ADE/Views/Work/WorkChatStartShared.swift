@@ -160,12 +160,12 @@ struct WorkChatStartCalls {
 
   /// Whether the start's machine lists `action` (`ctoHomeSupportsAction`'s
   /// rule): another machine's own commands, else the focused one's. Nil while
-  /// that machine is not live: unknown, not "no", so the read still runs.
+  /// that machine is offline: unknown, not "no", so the read still runs.
   func machineSupports(_ action: String, target: WorkChatStartTarget) -> Bool? {
     guard let machineKey = target.machineKey, machineKey != sync.focusedMachineKey else {
       return sync.supportsRemoteAction(action)
     }
-    guard let connection = sync.machineFleet?.connection(for: machineKey), connection.phase == .live else { return nil }
+    guard let connection = sync.machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return nil }
     return connection.supportsAction(action)
   }
 
