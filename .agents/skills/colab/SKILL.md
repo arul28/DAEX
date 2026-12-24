@@ -23,20 +23,20 @@ Provision ephemeral Linux CPU/GPU/TPU VMs via `google-colab-cli` (`colab`), sync
 
 ## 1. Preflight Check (Mandatory, ~2s, Zero Cost)
 
-Always verify that `colab` is both installed and authenticated on this host **before** promising or starting Colab work. Do not run `colab usage` or `colab new` until `colab whoami` succeeds — otherwise an unauthenticated CLI will block waiting for an interactive OAuth code.
+Always verify that `colab` is both installed and authenticated on this host **before** promising or starting Colab work. Redirect stdin from `/dev/null` and bound the command with a timeout so an unauthenticated CLI fails immediately instead of hanging at the OAuth code prompt.
 
 **macOS / Linux:**
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-command -v colab && colab whoami
+command -v colab && perl -e 'alarm 10; exec @ARGV' -- colab whoami </dev/null
 ```
 
 **Windows (via WSL2):**
 `google-colab-cli` supports Linux and macOS only. On Windows, run it through WSL2's login shell (which loads `~/.local/bin` via `~/.profile` — avoid passing double quotes or unquoted `$PATH` from PowerShell into `wsl`, as Windows `PATH` contains `Program Files (x86)`):
 
 ```powershell
-wsl -- bash -lc 'command -v colab && colab whoami'
+wsl -- bash -lc 'command -v colab && timeout 10 colab whoami </dev/null'
 ```
 
 If `colab` is missing or `colab whoami` fails / prompts:
@@ -44,6 +44,7 @@ If `colab` is missing or `colab whoami` fails / prompts:
 - Offer the 2-step setup if the user wants to enable it:
   1. `uv tool install google-colab-cli` (on headless Linux/WSL without an OS keyring, add `--with keyrings.alt` and configure `PlaintextKeyring`, or use `gcloud auth application-default login` with `--auth=adc`).
   2. Run `colab usage` once interactively to complete Google OAuth sign-in.
+- If the host authenticates with ADC instead of OAuth2, pass the global `--auth=adc` flag **before** every subcommand (`colab --auth=adc whoami`, `colab --auth=adc new ...`, `colab --auth=adc stop ...`).
 
 ## 2. Picking the Right Runtime
 
@@ -95,7 +96,7 @@ Always pass a unique `-s <name>` and register cleanup so an error never leaks a 
 
 ```bash
 SESS="job-$(date +%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
-trap 'colab stop -s "$SESS" >/dev/null 2>&1 || true' EXIT
+trap 'colab stop -s "$SESS" || echo "WARN: failed to stop Colab session $SESS — verify with: colab sessions" >&2' EXIT
 colab new -s "$SESS" --high-mem
 ```
 
@@ -122,7 +123,9 @@ ssh -S "$CTL" root@colab 'echo task-1' &
 ssh -S "$CTL" root@colab 'echo task-2' &
 wait
 
-# Close cleanly when done:
+# Keep the ControlMaster open across the file-sync (Section D) and tmux/port-forward
+# (Section E) commands below. Close it only after all dependent steps finish
+# (re-run the `ssh ... -M -S "$CTL" -f -N root@colab` command above if it closed early):
 ssh -S "$CTL" -O exit root@colab 2>/dev/null || true
 ```
 
@@ -137,8 +140,8 @@ When a `ControlMaster` socket (`$CTL`) is already open, route transfers through 
 
 ```bash
 # 1. Sync current working tree (includes uncommitted edits, honors .gitignore AND !exceptions
-#    such as tracked lockfiles, rejects submodule/nested-repo dirs, filters out secrets before
-#    archiving, and works on stock macOS bsdtar + Linux GNU tar without GNU rsync --from0):
+#    such as tracked lockfiles, rejects submodule/nested-repo dirs, filters out all .env*/keys
+#    before archiving, cleans stale remote files, and works on stock macOS bsdtar + Linux GNU tar):
 (
   set -o pipefail
   git ls-files -z --cached --others --exclude-standard \
@@ -147,9 +150,8 @@ import fnmatch, os, sys
 def blocked(p):
     parts = p.split("/")
     base = parts[-1]
-    return (".git" in parts or ".ade" in parts or base == ".env"
-            or base.startswith(".env.") or fnmatch.fnmatch(base, "*.key")
-            or fnmatch.fnmatch(base, "*.pem"))
+    return (".git" in parts or ".ade" in parts or base.startswith(".env")
+            or fnmatch.fnmatch(base, "*.key") or fnmatch.fnmatch(base, "*.pem"))
 for raw in sys.stdin.buffer.read().split(b"\0"):
     if not raw:
         continue
@@ -158,14 +160,17 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
         sys.stdout.buffer.write(raw + b"\0")
 ' \
     | COPYFILE_DISABLE=1 tar --no-recursion --null -T - -cf - \
-    | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+    | ssh -S "$CTL" root@colab 'rm -rf /content/work && mkdir -p /content/work && tar -C /content/work -xf -'
 )
 
-# 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits):
+# 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits;
+#    excludes .env*, *.key, *.pem, and .ade at any depth):
 (
   set -o pipefail
-  git archive --format=tar HEAD \
-    | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+  git archive --format=tar HEAD -- . \
+      ':(glob,exclude)**/.env*' ':(glob,exclude)**/*.key' ':(glob,exclude)**/*.pem' \
+      ':(glob,exclude)**/.ade' ':(glob,exclude)**/.ade/**' \
+    | ssh -S "$CTL" root@colab 'rm -rf /content/work && mkdir -p /content/work && tar -C /content/work -xf -'
 )
 
 # 3. Non-git directory upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
@@ -173,9 +178,9 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
 (
   set -o pipefail
   COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
-    --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
+    --exclude='.env*' --exclude='*.key' --exclude='*.pem' \
     -C ./my-dir -cf - . \
-    | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+    | ssh -S "$CTL" root@colab 'rm -rf /content/work && mkdir -p /content/work && tar -C /content/work -xf -'
 )
 
 # 4. Pull artifacts back (always create the local directory first so extraction never fails):
@@ -188,10 +193,10 @@ mkdir -p ./local-out
 
 ### E. Long Background Jobs & Local Port Forwarding
 
-- **Survive SSH disconnects with `tmux`:**
+- **Survive SSH disconnects with `tmux`** (reuse `-S "$CTL"` when a `ControlMaster` is active, or use `colab ssh -s "$SESS" --` when idle):
   ```bash
-  colab ssh -s "$SESS" -- 'tmux new-session -d -s run "bash /content/work/run.sh > /content/run.log 2>&1"'
-  colab ssh -s "$SESS" -- 'tmux ls; tail -n 40 /content/run.log'
+  ssh -S "$CTL" root@colab 'tmux new-session -d -s run "bash /content/work/run.sh > /content/run.log 2>&1"'
+  ssh -S "$CTL" root@colab 'tmux ls; tail -n 40 /content/run.log'
   ```
 - **Forward a remote port to localhost (over the existing `ControlMaster` socket):**
   ```bash
