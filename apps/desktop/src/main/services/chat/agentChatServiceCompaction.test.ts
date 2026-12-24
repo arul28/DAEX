@@ -3860,6 +3860,10 @@ describe("createAgentChatService", () => {
       const mcp = await updatedOutput("mcp__docs__shot", [{ type: "text", text: large }, image]);
       expect(Buffer.byteLength(mcp[0].text, "utf8")).toBeLessThan(60 * 1024);
       expect(mcp[1]).toEqual(image);
+      // Each text is under the limit alone; together they are over it.
+      const split = await updatedOutput("mcp__docs__list", ["a", "b", "c"].map((letter) => ({ type: "text", text: letter.repeat(100 * 1024) })));
+      expect(split).toHaveLength(3);
+      expect(Buffer.byteLength(JSON.stringify(split), "utf8")).toBeLessThan(60 * 1024);
 
       expect(await updatedOutput("mcp__docs__shot", [image])).toBeUndefined();
       expect(await updatedOutput("Bash", { stdout: large, stderr: "", interrupted: false, isImage: true })).toBeUndefined();

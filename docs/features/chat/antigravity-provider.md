@@ -342,6 +342,19 @@ before each prompt and reads only the newest new step after it
 A new ACP session opens in `default` (1.5.19, also with Auto saved in agy's
 `/config`), and DAEX sets the chat's mode on every session it opens.
 
+Only Auto runs commands in agy's terminal sandbox, and only then does
+`run_command` have a `BypassSandbox` option (checked live in all four modes,
+1.5.32). The sandbox opens the workspace folders only. A lane that is a linked
+worktree keeps its Git data in the main checkout, so git in the sandbox fails
+with `not a git repository`, and agy runs it a second time outside. DAEX's lane
+guidance tells agy to run git outside on the first try
+(`antigravityWorktreeGitGuidance`). Auto still reviews each such command.
+
+Do not add the main checkout's `.git` as an `additionalDirectories` folder. agy
+write-protects `hooks`, `config` and `info` only in a workspace folder's own
+`.git`. With the shared one added, a command in the sandbox can write all three,
+and the next git command outside the sandbox runs what they name.
+
 ### Subagents
 
 `invoke_subagent` returns at once; the child runs in agy's process with its
