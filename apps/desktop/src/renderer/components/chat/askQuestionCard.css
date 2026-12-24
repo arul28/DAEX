@@ -1,20 +1,19 @@
 /* The question card's own parts (`AskQuestionComposer.tsx`), inside `PromptCard`. */
 .ade-pq {
-  --pq-tile: color-mix(in srgb, var(--pc-accent) 13%, var(--color-card));
-  --pq-tile-hover: color-mix(in srgb, var(--pc-accent) 21%, var(--color-card));
-  --pq-line: color-mix(in srgb, var(--pc-accent) 30%, var(--color-card));
-  --pq-key-line: color-mix(in srgb, var(--pc-accent) 46%, var(--color-card));
-  --pq-tint-text: color-mix(in srgb, var(--pc-accent) 70%, var(--color-fg));
-  --pq-about: color-mix(in srgb, var(--color-fg) 76%, var(--color-card));
-  --pc-field: color-mix(in srgb, var(--color-fg) 4%, var(--color-card));
+  /* Its answers are paper on the sky, in every theme. */
+  --pq-ink: #1d1830;
+  --pq-tile: #fff;
+  --pq-tile-hover: #f3f0ff;
+  --pq-line: rgba(29, 24, 48, 0.1);
+  --pq-about: #5b5570;
+  --pq-tint-text: #6a3fd0;
+  --pq-soft: #edeaf8;
+  --pc-field: var(--color-card);
 }
-[data-theme="light"] .ade-pq {
-  --pq-tile: color-mix(in srgb, var(--pc-accent) 8%, var(--color-card));
-  --pq-tile-hover: color-mix(in srgb, var(--pc-accent) 15%, var(--color-card));
-  --pq-tint-text: color-mix(in srgb, var(--pc-accent) 78%, var(--color-fg));
-}
-.ade-pc.ade-pq .ade-pc-body { padding: 10px 11px 11px; }
-.ade-pq .ade-pc-body > .ade-pc-fact { margin: 0 3px 6px; }
+.ade-pq[data-agent] { --pq-tint-text: color-mix(in srgb, var(--agent-light) 82%, #1d1830); --pq-soft: color-mix(in srgb, var(--agent-light) 13%, #fff); --pq-tile-hover: color-mix(in srgb, var(--agent-light) 9%, #fff); }
+.ade-pq .ade-pc-fact:has(> .ade-pq-fact-mark) { display: flex; align-items: flex-start; gap: 6px; }
+.ade-pq .ade-pc-fact > span { min-width: 0; }
+.ade-pq-fact-mark { display: grid; place-items: center; flex: none; height: 1.46em; }
 
 /* ── The answers ── */
 .ade-pq-viewport { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
@@ -26,17 +25,19 @@
   border-radius: 12px;
   background: var(--pq-tile);
   box-shadow: inset 0 0 0 1px var(--pq-line);
+  color: var(--pq-ink);
   transition: background 120ms ease, box-shadow 120ms ease;
 }
 .ade-pq-option:hover { background: var(--pq-tile-hover); }
-.ade-pq-option[data-checked] { background: var(--pc-accent); box-shadow: inset 0 0 0 1px var(--pc-accent); color: var(--pc-accent-ink); }
+.ade-pq-option[data-checked] { background: var(--pc-accent); box-shadow: inset 0 0 0 2px #fff; color: var(--pc-accent-ink); animation: ade-pq-press 200ms cubic-bezier(0.2, 1.5, 0.4, 1); }
+@keyframes ade-pq-press { from { transform: scale(0.975); } }
 .ade-pq-option-main {
   display: flex;
   align-items: flex-start;
   flex: 1 1 auto;
   gap: 10px;
   min-width: 0;
-  padding: 11px 11px 12px 13px;
+  padding: 8px 9px 9px 12px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -49,30 +50,40 @@
 .ade-pq-option-main:disabled { cursor: default; opacity: 0.55; }
 .ade-pq-option-main:focus-visible { outline: none; }
 /* Inside the tile: the list scrolls, so it cuts off anything drawn outside one. */
-.ade-pq-option-main:focus-visible::after { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
-.ade-pq-option[data-checked] .ade-pq-option-main:focus-visible::after { outline-color: var(--pc-accent-ink); }
+.ade-pq-option-main:focus-visible::after { outline: 2.5px solid var(--pq-tint-text); outline-offset: -2.5px; }
+.ade-pq-option[data-checked] .ade-pq-option-main:focus-visible::after { outline: 1.5px solid var(--pc-accent-ink); outline-offset: -5px; }
 .ade-pq-tabs > button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
-:is(.ade-pq-more, .ade-pq-folded, .ade-pq-see):focus-visible { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
+:is(.ade-pq-more, .ade-pq-folded):focus-visible { outline: 2px solid var(--pc-ink); outline-offset: -2px; }
+.ade-pq-see:focus-visible { outline: 2px solid var(--pq-tint-text); outline-offset: -2px; }
 
 .ade-pq-words { position: relative; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .ade-pq-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; padding-right: 25px; }
-.ade-pq-label > b { min-width: 0; font-size: 1.05em; font-weight: 600; }
+.ade-pq-label > b { min-width: 0; font-weight: 600; }
 .ade-pq-code { color: var(--pq-about); font-size: 12px; font-variant-numeric: tabular-nums; }
 .ade-pq-best { color: var(--pq-tint-text); font-size: 12px; font-weight: 600; }
-.ade-pq-about { display: block; margin-top: 2px; color: var(--pq-about); }
+.ade-pq-about { display: block; margin-top: 1px; color: var(--pq-about); font-size: 0.95em; text-wrap: pretty; }
 .ade-pq-option[data-checked] :is(.ade-pq-code, .ade-pq-best, .ade-pq-about) { color: inherit; }
 
 /* The key that picks it, then the check that it is picked. */
-.ade-pq-key { position: absolute; top: 0; right: 0; display: grid; place-items: center; flex: none; width: 19px; height: 19px; border-radius: 6px; box-shadow: inset 0 0 0 1px var(--pq-key-line); color: var(--pq-tint-text); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ade-pq-key { position: absolute; top: 0; right: 0; display: grid; place-items: center; flex: none; width: 20px; height: 21px; padding-bottom: 2px; border-radius: 6px; background: #f6f4fc; box-shadow: inset 0 0 0 1px rgba(29, 24, 48, 0.17), inset 0 -2px 0 rgba(29, 24, 48, 0.13); color: #4b4462; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .ade-pq-key:empty { display: none; }
-.ade-pq-option[data-checked] .ade-pq-key { box-shadow: none; color: inherit; animation: ade-pq-pop 240ms cubic-bezier(0.2, 1.6, 0.4, 1); }
+.ade-pq-option[data-checked] .ade-pq-key { padding: 0; background: var(--pc-accent-ink); box-shadow: none; color: var(--pc-accent); animation: ade-pq-pop 240ms cubic-bezier(0.2, 1.6, 0.4, 1); }
 @keyframes ade-pq-pop { from { transform: scale(0.4); } }
 @media (hover: none) { .ade-pq-option:not([data-checked]) .ade-pq-key { visibility: hidden; } }
 
 /* The real thing it names: a tool's logo on its own color, or the color itself. */
 .ade-pq-glyph { display: grid; place-items: center; flex: none; overflow: hidden; width: 30px; height: 30px; border-radius: 9px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.12); }
 .ade-pq-glyph[data-plain] { background: #fff; color: #1b1b1f; }
-.ade-pq-swatch { display: flex; place-items: stretch; width: auto; min-width: 30px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-fg) 24%, transparent); }
+/* What it does, when it names nothing real. */
+.ade-pq-glyph[data-action] { --act: #5a5470; background: color-mix(in srgb, var(--act) 14%, #fff); box-shadow: none; color: var(--act); }
+.ade-pq-glyph[data-action="red"] { --act: #d2353c; }
+.ade-pq-glyph[data-action="green"] { --act: #17804a; }
+.ade-pq-glyph[data-action="blue"] { --act: #1a6fd6; }
+.ade-pq-glyph[data-action="indigo"] { --act: #5647cf; }
+.ade-pq-glyph[data-action="purple"] { --act: #7a3ec4; }
+.ade-pq-glyph[data-action="amber"] { --act: #a86108; }
+.ade-pq-option[data-checked] .ade-pq-glyph[data-action] { background: #fff; }
+.ade-pq-swatch { display: flex; place-items: stretch; width: auto; min-width: 30px; box-shadow: 0 0 0 1px rgba(29, 24, 48, 0.24); }
 .ade-pq-swatch > span { flex: 1 0 15px; }
 .ade-pq-option[data-checked] .ade-pq-swatch { box-shadow: 0 0 0 1.5px var(--pc-accent-ink); }
 
@@ -129,8 +140,8 @@
 }
 
 /* "View": its picture up close, or beside a folded list. */
-.ade-pq-see { position: relative; z-index: 1; display: inline-flex; align-items: center; align-self: center; flex: none; gap: 5px; height: 28px; margin-right: 9px; padding: 0 10px 0 9px; border: 0; border-radius: 9px; background: color-mix(in srgb, var(--pc-accent) 32%, var(--color-card)); color: var(--pc-ink); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 120ms ease; }
-.ade-pq-see:hover { background: color-mix(in srgb, var(--pc-accent) 46%, var(--color-card)); }
+.ade-pq-see { position: relative; z-index: 1; display: inline-flex; align-items: center; align-self: center; flex: none; gap: 5px; height: 28px; margin-right: 9px; padding: 0 10px 0 9px; border: 0; border-radius: 9px; background: var(--pq-soft); color: var(--pq-ink); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 120ms ease; }
+.ade-pq-see:hover { background: color-mix(in srgb, var(--pq-tint-text) 22%, #fff); }
 .ade-pq-option[data-checked] .ade-pq-see { background: color-mix(in srgb, var(--pc-accent-ink) 18%, var(--pc-accent)); color: var(--pc-accent-ink); }
 .ade-pq-option[data-checked] .ade-pq-see:hover { background: color-mix(in srgb, var(--pc-accent-ink) 30%, var(--pc-accent)); }
 .ade-pq-option[data-checked] .ade-pq-see:focus-visible { outline-color: var(--pc-accent-ink); }
@@ -154,16 +165,17 @@
 @container (min-width: 660px) {
   .ade-pq-split { grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 8px; }
   [data-layout="list"] > [data-pictured] .ade-pq-about { -webkit-line-clamp: 1; }
-  .ade-pq-view { display: flex; flex-direction: column; min-width: 0; min-height: 268px; overflow: hidden; border-radius: 12px; background: var(--pq-tile); box-shadow: inset 0 0 0 1px var(--pq-line); }
+  .ade-pq-view { display: flex; flex-direction: column; min-width: 0; min-height: 268px; overflow: hidden; border-radius: 12px; background: var(--pq-tile); box-shadow: inset 0 0 0 1px var(--pq-line); color: var(--pq-ink); }
   .ade-pq-option[data-viewed]:not([data-checked]) { background: var(--pq-tile-hover); }
-  .ade-pq-option[data-viewed] .ade-pq-see { background: var(--pq-tint-text); color: var(--color-card); }
+  .ade-pq-option[data-viewed] .ade-pq-see { background: var(--pq-tint-text); color: #fff; }
   .ade-pq-option[data-viewed][data-checked] .ade-pq-see { background: var(--pc-accent-ink); color: var(--pc-accent); }
 }
 .ade-pq-view > header { display: flex; align-items: flex-start; flex: none; gap: 8px; padding: 8px 6px 8px 12px; }
 .ade-pq-view > header > div { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .ade-pq-view > header b { font-weight: 600; }
 .ade-pq-view > header p { margin: 0; color: var(--pq-about); }
-.ade-pq-view > header > button { margin-top: -3px; }
+.ade-pq-view > header > button { margin-top: -3px; color: var(--pq-about); }
+.ade-pc.ade-pq .ade-pq-view > header > button:hover { background: var(--pq-soft); color: var(--pq-ink); }
 /* It scrolls, and never makes the card taller. */
 .ade-pq-view-body { flex: 1 1 0; min-height: 0; margin: 0 6px 6px; overflow-y: auto; overscroll-behavior: contain; border-radius: 8px; }
 .ade-pq-view-body > .ade-qp[data-large] { --qp-font: 12.5px; min-height: 100%; border-radius: 8px; box-shadow: none; }
@@ -226,34 +238,36 @@
 .ade-pq-reply { display: flex; align-items: flex-end; flex: 1 1 390px; gap: 8px; min-width: 0; }
 .ade-pq-reply[data-paged] { flex-basis: 480px; }
 .ade-pq-foot:not(:has(> .ade-pq-viewport)) > .ade-pq-reply { flex-basis: 100%; }
-.ade-pq-field { display: flex; align-items: flex-start; flex: 1 1 0; gap: 6px; min-width: 0; min-height: 38px; padding: 0 6px 0 12px; border-radius: 12px; background: var(--pc-field); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 15%, var(--color-card)); }
+.ade-pq-field { display: flex; align-items: flex-start; flex: 1 1 0; gap: 6px; min-width: 0; min-height: 38px; padding: 0 6px 0 12px; border-radius: 12px; --pc-ink: var(--color-fg); --pc-dim: color-mix(in srgb, var(--color-fg) 68%, var(--color-card)); background: var(--pc-field); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 15%, var(--color-card)); color: var(--color-fg); }
 /* Nothing to pick: the field is the answer, so it gets the card. */
 .ade-pq-foot[data-open] .ade-pq-reply { flex-wrap: wrap; }
 .ade-pq-foot[data-open] .ade-pq-field { flex-basis: 100%; min-height: 62px; padding-top: 3px; }
 .ade-pq-buttons { display: flex; align-items: center; flex: none; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .ade-pq-buttons > .ade-pc-btn { height: 38px; border-radius: 12px; }
-.ade-pq-buttons kbd { font: inherit; font-size: 12px; font-weight: 500; opacity: 0.66; }
+/* A key's hint shows while the card has the keys, so it is never a promise it can't keep. */
+.ade-pq-buttons kbd { display: none; place-items: center; min-width: 20px; height: 19px; padding: 0 5px 1px; border-radius: 6px; background: rgba(255, 255, 255, 0.16); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24), inset 0 -2px 0 rgba(0, 0, 0, 0.2); font: inherit; font-size: 11px; font-weight: 600; }
+.ade-pq:focus-within .ade-pq-buttons kbd { display: inline-grid; }
+.ade-pq-buttons [data-kind="primary"] kbd { background: color-mix(in srgb, currentColor 14%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent); }
 /* Nothing to send yet: the button waits in grey, and takes its color with the first answer. */
-.ade-pc.ade-pq .ade-pc-btn[data-kind="primary"]:disabled { background: color-mix(in srgb, var(--color-fg) 9%, var(--color-card)); color: var(--pc-dim); opacity: 1; }
-@media (hover: none) { .ade-pq-buttons kbd { display: none; } }
+.ade-pc.ade-pq .ade-pc-btn[data-kind="primary"]:disabled { background: var(--pc-sec); color: rgba(255, 255, 255, 0.6); opacity: 1; }
+@media (hover: none) { .ade-pq:focus-within .ade-pq-buttons kbd { display: none; } }
 @container (max-width: 560px) {
   .ade-pq-buttons { gap: 6px; }
-  .ade-pq-buttons kbd,
+  .ade-pq:focus-within .ade-pq-buttons kbd,
   .ade-pq-back > span { display: none; }
   .ade-pq-back { width: 38px; padding: 0; }
   .ade-pq-reply:has(.ade-pq-buttons > :nth-child(4)) { flex-wrap: wrap; }
   .ade-pq-reply:has(.ade-pq-buttons > :nth-child(4)) > .ade-pq-field { flex-basis: 100%; }
 }
-.ade-pq-field:focus-within { box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
+.ade-pq-field:focus-within { box-shadow: 0 0 0 2px var(--pc-accent); }
 .ade-pq-field > .ade-pc-icon { margin-top: 6px; }
 .ade-pq-editor { flex: 1 1 auto; min-width: 0; padding: 2px 0; }
 .ade-pq-field > :is(textarea, input),
 .ade-pq-field > :is(textarea, input):is(:focus, :focus-visible) { flex: 1 1 auto; min-width: 0; padding: 8px 0; border: 0 !important; background: transparent; box-shadow: none !important; color: var(--pc-ink); font: inherit; line-height: 20px; outline: none; resize: none; }
 .ade-pq-field > :is(textarea, input)::placeholder { color: color-mix(in srgb, var(--color-fg) 58%, var(--color-card)); }
 
-.ade-pq-impact { white-space: pre-line; }
 /* One tab a question, with a check when it has its answer. More than fit scroll sideways. */
-.ade-pq-tabs { display: inline-flex; flex: 0 1 auto; gap: 2px; min-width: 0; max-width: 100%; padding: 2px; overflow-x: auto; border-radius: 10px; background: rgba(10, 8, 30, 0.24); scrollbar-width: none; }
+.ade-pq-tabs { display: inline-flex; flex: 0 1 auto; gap: 2px; min-width: 0; max-width: 100%; padding: 2px; overflow-x: auto; border-radius: 10px; background: rgba(10, 8, 30, 0.42); scrollbar-width: none; }
 .ade-pq-tabs::-webkit-scrollbar { display: none; }
 /* Its buttons keep their size, so the tabs never run under Stop. What it asks through gives way before a tab does. */
 .ade-pq .ade-pc-tools { flex: none; }
@@ -272,9 +286,6 @@
 }
 /* In a narrow pane the questions take a row of their own, by name. */
 @container (max-width: 480px) {
-  .ade-pc-banner { align-items: start; gap: 10px; padding: 8px 8px 11px 10px; }
-  .ade-pc-banner .ade-pc-agent { width: 32px; height: 32px; border-radius: 10px; }
-  .ade-pc-banner .ade-pc-agent > svg { transform: scale(0.8); }
   .ade-pq .ade-pc-who { flex-wrap: wrap; }
   .ade-pq .ade-pc-lead:has(.ade-pq-tabs) { order: 1; flex: 1 0 100%; }
   .ade-pq-tabs > button:not([aria-selected="true"]) { padding: 0 8px; }
@@ -285,7 +296,7 @@
 .ade-pq-tabs[data-many] > button:not([aria-selected="true"]) { justify-content: center; padding: 0; }
 .ade-pq-tabs[data-many] > button:not([aria-selected="true"]) > .ade-pq-tab-name { display: none; }
 .ade-pq-tabs[data-many] .ade-pq-tab-number { display: inline; }
-@container (min-width: 481px) and (max-width: 860px) { .ade-pc-who:has(.ade-pq-tabs[data-many]) .ade-pc-asker-name { display: none; } }
+@container (min-width: 481px) and (max-width: 700px) { .ade-pc-who:has(.ade-pq-tabs[data-many]) .ade-pc-asker { display: none; } }
 
 /* ── Minimized ── */
 .ade-pq-fold { display: flex; align-items: center; }
@@ -294,5 +305,10 @@
 .ade-pq-folded-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-pq-folded-text > b { margin-right: 4px; color: var(--pc-ink); font-weight: 500; }
 
-@media (prefers-reduced-motion: reduce) { .ade-pq-option[data-checked] .ade-pq-key { animation: none; } }
-html[data-motion="reduced"] .ade-pq-option[data-checked] .ade-pq-key { animation: none; }
+@media (prefers-reduced-motion: reduce) { .ade-pq-option[data-checked], .ade-pq-option[data-checked] .ade-pq-key { animation: none; } }
+html[data-motion="reduced"] :is(.ade-pq-option[data-checked], .ade-pq-option[data-checked] .ade-pq-key) { animation: none; }
+
+/* An error keeps its own colors, on its own ground. */
+.ade-pq [data-testid="ask-question-error"] { --pc-ink: var(--color-fg); margin: 0 0 9px; overflow: hidden; border-radius: 12px; background: var(--color-card); color: var(--color-fg); }
+.ade-pq-viewport + [data-testid="ask-question-error"], .ade-pq-split + [data-testid="ask-question-error"] { margin: 9px 0 0; }
+.ade-pq .ade-pc-actions { margin-top: 0; }

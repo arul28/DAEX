@@ -1,7 +1,8 @@
 import SwiftUI
 
-// The two parts of a question card people look at: the question on the asker's
-// own sky, and the answers. Desktop twin: `AskQuestionComposer.tsx`.
+// The two parts of a question card people look at: who asks what, written on
+// the sky the whole card is, and the answers, white paper on it. Desktop twin:
+// `AskQuestionComposer.tsx`.
 
 // MARK: - The question
 
@@ -11,64 +12,83 @@ struct WorkQuestionBanner<Tabs: View>: View {
   let chips: [String]
   /// Nil when it is too long for here: then it opens the scrolling part.
   let question: String?
+  /// What the person decides on, right under the question.
+  let facts: [String]
   let isAnswered: Bool
   let isTight: Bool
   @ViewBuilder let tabs: Tabs
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
-  @Environment(\.workAgentCardColor) private var agentColor
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: question == nil ? .center : .top, spacing: 11) {
         mark
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
             Text(asker)
-              .font(.footnote.weight(.medium))
-              .foregroundStyle(.white.opacity(0.88))
+              .font(.caption.weight(.medium))
+              .foregroundStyle(.white.opacity(0.76))
               .lineLimit(1)
               .layoutPriority(1)
             ForEach(chips, id: \.self) { chip in
               Text(chip)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.88))
                 .lineLimit(1)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(.black.opacity(0.24), in: Capsule())
+                .background(.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
           }
           .accessibilityHidden(true)
           if let question {
             Text(question)
-              .font(.headline)
+              .font(.callout.weight(.semibold))
               .foregroundStyle(.white)
               .fixedSize(horizontal: false, vertical: true)
               .accessibilityAddTraits(.isHeader)
           }
+          ForEach(facts, id: \.self) { WorkQuestionFact(text: $0) }
         }
         Spacer(minLength: 0)
       }
       tabs
     }
-    .padding(isTight ? 9 : 11)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background { TextingSky(tint: agentColor?.sky) }
-    .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-    // Closer to the card's edge than its words.
-    .padding(.horizontal, -5)
-    .padding(.top, -5)
   }
 
   @ViewBuilder
   private var mark: some View {
     if let scoutAvatar {
-      BotAvatarView(look: scoutAvatar.look, size: isTight ? 36 : 50, state: isAnswered ? .done : .idle, offline: scoutAvatar.homeOffline)
+      BotAvatarView(look: scoutAvatar.look, size: isTight ? 34 : 44, state: isAnswered ? .done : .idle, offline: scoutAvatar.homeOffline)
     } else {
-      ADEBrandTile(brand: .provider(provider ?? ""), size: isTight ? 34 : 44)
-        .shadow(color: .black.opacity(0.28), radius: 5, y: 3)
+      ADEBrandTile(brand: .provider(provider ?? ""), size: isTight ? 30 : 36)
+        .shadow(color: .black.opacity(0.35), radius: 5, y: 3)
     }
+  }
+}
+
+/// A line about the question. One that says work would be lost is a warning,
+/// and one about GitHub wears its logo (desktop `QuestionImpact`).
+struct WorkQuestionFact: View {
+  let text: String
+
+  private var isLoss: Bool { text.contains("Not on GitHub") }
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      if isLoss {
+        Image(systemName: "exclamationmark.triangle.fill").font(.caption)
+      } else if text.contains(/\bon GitHub\b/) {
+        ADEProviderMark(assetName: "ProviderGitHub", size: 13)
+          .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1.5 }
+      }
+      Text(text).fixedSize(horizontal: false, vertical: true)
+    }
+    .font(.footnote)
+    .foregroundStyle(isLoss ? settingsProviderHexColor(0xFFD58A) : .white.opacity(0.88))
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -82,6 +102,10 @@ struct WorkQuestionAnswers: View {
   /// Whose pick a recommended choice is; nil when nobody is named.
   let asker: String?
   let accent: (fill: Color, label: Color)
+  /// The asker's color as words on white.
+  let tint: Color
+  /// A tap marks an answer. False: a tap sends it, so there is nothing to mark.
+  let marks: Bool
   /// The card's padding, which a row of pictures runs over.
   let edge: CGFloat
   let onTap: (WorkPendingQuestionOption) -> Void
@@ -120,12 +144,11 @@ struct WorkQuestionAnswers: View {
   }
 
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  @Environment(\.colorScheme) private var scheme
 
   private func viewColors(_ option: WorkPendingQuestionOption) -> (fill: Color, label: Color) {
     picks.contains(option.value)
       ? (accent.label.opacity(0.18), accent.label)
-      : (accent.fill.opacity(scheme == .dark ? 0.32 : 0.22), ADEColor.textPrimary)
+      : (tint.opacity(0.13), tint)
   }
 
   private var numbered: [EnumeratedSequence<[WorkPendingQuestionOption]>.Element] { Array(options.enumerated()) }
@@ -134,7 +157,7 @@ struct WorkQuestionAnswers: View {
     WorkQuestionAnswer(
       option: option, kind: kind, isPicked: picks.contains(option.value), multiSelect: multiSelect,
       pickedBy: !option.recommended ? nil : asker.map { "\($0)’s pick" } ?? "Recommended",
-      accent: accent, onTap: { onTap(option) }
+      accent: accent, tint: tint, marks: marks, showsAction: WorkOptionAction.isEvery(options), onTap: { onTap(option) }
     )
     // "View" lies on top of the answer, so VoiceOver has it as the answer's action too.
     .accessibilityActions { if option.isPictured { Button("View") { onLookCloser(option) } } }
@@ -240,21 +263,22 @@ private struct WorkQuestionAnswer: View {
   let multiSelect: Bool
   let pickedBy: String?
   let accent: (fill: Color, label: Color)
+  let tint: Color
+  let marks: Bool
+  let showsAction: Bool
   let onTap: () -> Void
 
-  @Environment(\.colorScheme) private var scheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private var face: WorkOptionFace { WorkOptionFace(option) }
-  private var ink: Color { isPicked ? accent.label : ADEColor.textPrimary }
-  private var quietInk: Color { isPicked ? accent.label : ADEColor.textSecondary }
-  private var line: Color { accent.fill.opacity(scheme == .dark ? 0.42 : 0.34) }
+  private var ink: Color { isPicked ? accent.label : WorkSkyCard.ink }
+  private var quietInk: Color { isPicked ? accent.label : WorkSkyCard.about }
 
   var body: some View {
     Button(action: onTap) { content.contentShape(shape) }
       .buttonStyle(WorkAnswerButtonStyle(
-        fill: isPicked ? accent.fill : accent.fill.opacity(scheme == .dark ? 0.15 : 0.09),
-        line: isPicked ? accent.fill : line, shape: shape
+        fill: isPicked ? accent.fill : .white,
+        line: isPicked ? .white : WorkSkyCard.line, lineWidth: isPicked ? 2 : 1, shape: shape
       ))
       .accessibilityElement(children: .ignore)
       .accessibilityLabel([face.label, pickedBy, option.description].compactMap { $0 }.joined(separator: ", "))
@@ -274,7 +298,7 @@ private struct WorkQuestionAnswer: View {
     switch kind {
     case .bubble:
       HStack(spacing: 8) {
-        WorkOptionGlyph(face: face, size: 24, edge: swatchEdge).padding(.leading, -5)
+        WorkOptionGlyph(face: face, size: 24, showsAction: showsAction, isPicked: isPicked, edge: swatchEdge).padding(.leading, -5)
         label
         code
         pick
@@ -285,7 +309,7 @@ private struct WorkQuestionAnswer: View {
       .frame(minHeight: 44)
     case .tile:
       HStack(alignment: option.description == nil ? .center : .top, spacing: 11) {
-        WorkOptionGlyph(face: face, edge: swatchEdge)
+        WorkOptionGlyph(face: face, showsAction: showsAction, isPicked: isPicked, edge: swatchEdge)
         words
         Spacer(minLength: 0)
         mark
@@ -297,7 +321,7 @@ private struct WorkQuestionAnswer: View {
       row {
         HStack(spacing: 11) {
           mark
-          WorkOptionGlyph(face: face, size: 28, edge: swatchEdge)
+          WorkOptionGlyph(face: face, size: 28, showsAction: showsAction, isPicked: isPicked, edge: swatchEdge)
           words
           Spacer(minLength: 0)
         }
@@ -328,7 +352,7 @@ private struct WorkQuestionAnswer: View {
     }
   }
 
-  private var swatchEdge: Color { isPicked ? accent.label : ADEColor.textPrimary.opacity(0.24) }
+  private var swatchEdge: Color { isPicked ? accent.label : WorkSkyCard.ink.opacity(0.24) }
 
   private var words: some View {
     VStack(alignment: .leading, spacing: 2) { name; about }
@@ -382,7 +406,7 @@ private struct WorkQuestionAnswer: View {
     if let pickedBy {
       Text(pickedBy)
         .font(.caption.weight(.semibold))
-        .foregroundStyle(isPicked ? accent.label : accent.fill.mix(with: ADEColor.textPrimary, by: scheme == .dark ? 0.3 : 0.25))
+        .foregroundStyle(isPicked ? accent.label : tint)
         .lineLimit(1)
     }
   }
@@ -394,7 +418,7 @@ private struct WorkQuestionAnswer: View {
       if isPicked {
         Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(accent.label)
       } else {
-        outline.strokeBorder(accent.fill.opacity(0.6), lineWidth: 1.5)
+        outline.strokeBorder(WorkSkyCard.ink.opacity(marks ? 0.32 : 0), lineWidth: 1.5)
       }
     }
     .frame(width: 21, height: 21)
@@ -404,13 +428,16 @@ private struct WorkQuestionAnswer: View {
 private struct WorkAnswerButtonStyle: ButtonStyle {
   let fill: Color
   let line: Color
+  let lineWidth: CGFloat
   let shape: AnyShape
   @Environment(\.isEnabled) private var isEnabled
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .background(fill, in: shape)
-      .overlay(shape.stroke(line, lineWidth: 1))
+      // Inside the edge: the scrolling part would cut what is outside.
+      .overlay(shape.stroke(line, lineWidth: lineWidth * 2))
+      .clipShape(shape)
       .opacity(configuration.isPressed ? 0.7 : isEnabled ? 1 : 0.6)
       .animation(.smooth(duration: 0.12), value: configuration.isPressed)
   }

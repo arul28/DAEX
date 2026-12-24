@@ -27,7 +27,9 @@ connection-approval, composio-connect, cloud-lane-approval) stay in
 
 A card that asks for something sits at the prompt box, is solid, and takes its
 colors from the theme. On top of its words it has a window onto the DAEX sky
-with the thing it is about.
+with the thing it is about. A question's card is the sky as a whole, the same
+in light and dark: who asks, the question and what it is about in white words,
+the answers white paper under them.
 
 - **Desktop:** `PromptCard.tsx` is the frame and `promptCardArt.tsx` the
   drawings. Inside `ChatComposerShell` the prompt box itself becomes the card,
@@ -132,8 +134,8 @@ type AgentCardBody =
     the same card: who asks, with the subagent and the MCP server as chips,
     then the question. An agent's card wears its own color, from
     `shared/providerColors.ts` (`agentCardColors`; iPhone
-    `WorkAgentCardColor`): the sky, the picks and the main button. A scout's
-    keeps DAEX's. The question is on the sky, and the answers under it show
+    `WorkAgentCardColor`): the clouds, the picks and the main button. A scout's
+    keeps DAEX's, with an amber button. The answers show
     what they are about; see [Answers](composer-and-ui.md#what-an-answer-shows).
     Several questions are named tabs (numbers past five) with **Back** and
     **Next**; Next never needs an answer, and the last page asks for the
