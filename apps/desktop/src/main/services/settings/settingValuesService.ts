@@ -36,7 +36,7 @@ import type { NewLaneDefaultsPatch, NewLaneDefaultsSnapshot, SetComputerBranchNa
 import type { ProjectConfigCandidate, ProjectConfigSnapshot } from "../../../shared/types/config";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
 import type { UpdateInstallTiming } from "../../../shared/types/core";
-import { DEFAULT_UPDATE_INSTALL_TIMING, installTimingFromPatch, normalizeUpdateInstallTiming, switchesFromInstallTiming } from "../../../shared/updateInstallTiming";
+import { DEFAULT_UPDATE_INSTALL_TIMING, normalizeUpdateInstallTiming, switchesFromInstallTiming } from "../../../shared/updateInstallTiming";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { cardTimeoutMs, joinInFlight, type CardRequestChatInput } from "../chat/chatCardRequest";
@@ -292,9 +292,13 @@ export function createSettingValuesService(deps: SettingValuesDeps) {
     const everywhere = await deps.saveInstallTimingOnAccount(timing);
     machineSettings().setInstallTiming(timing);
     if (olderApp) {
-      const switches = switchesFromInstallTiming(timing);
-      await olderApp.set("updates.automatic", switches.automaticInstall);
-      await olderApp.set("updates.onlyWhenIdle", switches.onlyWhenIdle);
+      if (timing === "manual") {
+        await olderApp.set("updates.automatic", false);
+      } else {
+        const switches = switchesFromInstallTiming(timing);
+        await olderApp.set("updates.automatic", switches.automaticInstall);
+        await olderApp.set("updates.onlyWhenIdle", switches.onlyWhenIdle);
+      }
     }
     return everywhere ? WHERE.account : WHERE.app;
   };
@@ -313,10 +317,28 @@ export function createSettingValuesService(deps: SettingValuesDeps) {
     switch (key) {
       case "updates.install":
         return await writeInstallTiming(normalizeUpdateInstallTiming(value) ?? DEFAULT_UPDATE_INSTALL_TIMING);
-      case "updates.automatic":
-        return await writeInstallTiming(installTimingFromPatch({ automaticInstall: value !== false }, await readInstallTiming()));
-      case "updates.onlyWhenIdle":
-        return await writeInstallTiming(installTimingFromPatch({ onlyWhenIdle: value !== false }, await readInstallTiming()));
+      case "updates.automatic": {
+        if (value === false) return await writeInstallTiming("manual");
+        const onlyWhenIdle = await readApp("updates.onlyWhenIdle") !== false;
+        return await writeInstallTiming(onlyWhenIdle ? "when-idle" : "when-ready");
+      }
+      case "updates.onlyWhenIdle": {
+        const onlyWhenIdle = value !== false;
+        if (await readInstallTiming() !== "manual") {
+          return await writeInstallTiming(onlyWhenIdle ? "when-idle" : "when-ready");
+        }
+        let attached = false;
+        if (deps.app) {
+          try {
+            await deps.app.set("updates.onlyWhenIdle", onlyWhenIdle);
+            attached = true;
+          } catch (error) {
+            if (!(error instanceof DesktopSettingsDisconnected)) throw error;
+          }
+        }
+        if (!attached) machineSettings().set("updates.onlyWhenIdle", onlyWhenIdle);
+        return WHERE.app;
+      }
     }
     let attached = false;
     if (deps.app) {

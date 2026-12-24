@@ -15,27 +15,42 @@ export function createUpdateWaitingReporter(args: {
   logger: { warn(event: string, meta: Record<string, unknown>): void };
 }): (snapshot: AutoUpdateSnapshot) => void {
   const filePath = path.join(args.runtimeDir, UPDATE_WAITING_REPORT_FILE);
+  let desired: string | null | undefined;
   let written: string | null = null;
-  let queue: Promise<void> = Promise.resolve();
+  let draining = false;
+
+  const drain = async () => {
+    try {
+      while (desired !== undefined && desired !== written) {
+        const target = desired;
+        try {
+          if (target === null) {
+            await fs.promises.rm(filePath, { force: true });
+          } else {
+            await fs.promises.mkdir(args.runtimeDir, { recursive: true });
+            await writeFileAtomicAsync(filePath, target);
+          }
+          written = target;
+        } catch (error) {
+          args.logger.warn("autoUpdate.update_waiting_report_failed", {
+            code: (error as NodeJS.ErrnoException)?.code ?? null,
+          });
+          // Leave `written` unchanged so the next snapshot retries without spinning.
+          return;
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  };
+
   return (snapshot) => {
     const report = snapshot.status === "ready" && snapshot.version
       ? JSON.stringify({ version: snapshot.version, waitingFor: snapshot.waitingFor ?? null, pid: process.pid })
       : null;
-    if (report === written) return;
-    written = report;
-    queue = queue.then(async () => {
-      try {
-        if (report === null) {
-          await fs.promises.rm(filePath, { force: true });
-          return;
-        }
-        await fs.promises.mkdir(args.runtimeDir, { recursive: true });
-        await writeFileAtomicAsync(filePath, report);
-      } catch (error) {
-        args.logger.warn("autoUpdate.update_waiting_report_failed", {
-          code: (error as NodeJS.ErrnoException)?.code ?? null,
-        });
-      }
-    });
+    desired = report;
+    if (draining || report === written) return;
+    draining = true;
+    void drain();
   };
 }

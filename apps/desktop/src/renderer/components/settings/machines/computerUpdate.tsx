@@ -22,6 +22,7 @@ import {
   machineUpdateIsManual,
 } from "../../remoteTargets/machineUpdates";
 import {
+  comparableVersion,
   machineBehindVersion,
   machineUpdateTargetVersion,
   machinesBehindOnTheirTrack,
@@ -41,6 +42,8 @@ export type ComputerUpdate = {
   target: string | null;
   /** Its one update button, or a word when there is nothing to press. */
   action: ReactNode;
+  /** True when `action` carries an in-flight recovery control (Stop waiting / Cancel) that must stay reachable offline. */
+  recovery: boolean;
   /** What happens now, or why the update waits. */
   status: { ok: boolean; message: string } | null;
 };
@@ -127,7 +130,12 @@ export function useComputerUpdate({ machine, name, fact }: {
     const checking = updates.checkingIds.has(machine.machineId);
     target = updating && attempt?.pendingVersion ? attempt.pendingVersion : machineUpdateTargetVersion(connected, known);
     // Downloaded there and waiting: it says why itself.
-    if (!status && target && connected.updateReadyVersion) {
+    if (
+      !status
+      && target
+      && connected.updateReadyVersion
+      && comparableVersion(connected.updateReadyVersion) === comparableVersion(target)
+    ) {
       const waits = updateWaitingWords(connected.updateWaitingFor, "other");
       if (waits) status = { ok: true, message: waits };
     }
@@ -205,7 +213,13 @@ export function useComputerUpdate({ machine, name, fact }: {
           : null;
   }
 
-  return { version, target: target && target !== version ? target : null, action, status };
+  return {
+    version,
+    target: target && target !== version ? target : null,
+    action,
+    recovery: waitingOnUpdate || Boolean(canary?.waitingFor),
+    status,
+  };
 }
 
 /** The computers "Update all" sends an update to: online, behind, and not updating themselves. */

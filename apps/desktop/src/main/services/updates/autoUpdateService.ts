@@ -9,6 +9,7 @@ import {
 } from "./debBackgroundInstall";
 import type { AppUpdater, UpdateInfo } from "electron-updater";
 import {
+  DEFAULT_AUTO_UPDATE_PREFERENCES,
   isFastLayerUpdateKind,
   isPendingInstallHandoffStep,
   type PendingInstallHandoffStep,
@@ -17,6 +18,7 @@ import {
   type AutoUpdateInstallAbortReason,
   type AutoUpdatePhase,
   type AutoUpdatePreferences,
+  type AutoUpdatePreferencesPatch,
   type AutoUpdateSnapshot,
   type AutoUpdateSwitches,
   type RecentlyInstalledUpdate,
@@ -30,7 +32,6 @@ import {
 import {
   installTimingFromPatch,
   installTimingFromSwitches,
-  switchesFromInstallTiming,
 } from "../../../shared/updateInstallTiming";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
@@ -1299,22 +1300,24 @@ export function createAutoUpdateService({
   const effectiveAutoApplyEnabled = autoApplyEnabled && !manualInstallOnly;
   const machineSettings = brainOwnedAppSettings();
   let installTiming: UpdateInstallTiming;
+  let preferredOnlyWhenIdle: boolean = DEFAULT_AUTO_UPDATE_PREFERENCES.onlyWhenIdle;
   let goBackPaused = goBackPausesInstalls(initialState.state);
   try {
-    const legacy = initialState.state.autoUpdatePreferences;
-    installTiming = installTimingFromSwitches({
-      ...legacy,
+    const merged = {
+      ...initialState.state.autoUpdatePreferences,
       // The go-back wrote this `false`, not the person; the choice under it stays.
       ...(goBackPaused ? { automaticInstall: true } : {}),
       ...updateOverrides(machineSettings.read()),
-    });
+    };
+    if (typeof merged.onlyWhenIdle === "boolean") preferredOnlyWhenIdle = merged.onlyWhenIdle;
+    installTiming = installTimingFromSwitches(merged);
   } catch (error) {
     logger.warn("autoUpdate.machine_settings_load_failed", { message: scrubFreeTextThenCut(formatErrorMessage(error), 300) });
     installTiming = "manual";
   }
   const effectiveSwitches = (): AutoUpdateSwitches => ({
-    ...switchesFromInstallTiming(installTiming),
-    ...(goBackPaused ? { automaticInstall: false } : {}),
+    automaticInstall: !goBackPaused && installTiming !== "manual",
+    onlyWhenIdle: installTiming === "manual" ? preferredOnlyWhenIdle : installTiming !== "when-ready",
   });
   let autoUpdatePreferences = effectiveSwitches();
   /** Counts the choices made here, so an account answer read before one never undoes it. */
@@ -2325,6 +2328,7 @@ export function createAutoUpdateService({
   function saveInstallTiming(next: UpdateInstallTiming, options: { goBackPaused: boolean }): void {
     machineSettings.setInstallTiming(next);
     installTiming = next;
+    if (next !== "manual") preferredOnlyWhenIdle = next !== "when-ready";
     goBackPaused = options.goBackPaused;
     autoUpdatePreferences = effectiveSwitches();
     const state = readGlobalState(globalStatePath);
@@ -4170,8 +4174,14 @@ export function createAutoUpdateService({
       }
       if (options.automaticInstall || options.requestedRemotely) {
         // The feed refresh and archive restore above can take several seconds;
-        // re-check before any destructive prepare step so work or edits started
-        // in the meantime are never silently discarded.
+        // re-check before any destructive prepare step so a newly synced manual
+        // policy or work started in the meantime is never silently overridden.
+        if (options.automaticInstall && !autoUpdatePreferences.automaticInstall) {
+          logger.info("autoUpdate.auto_apply_cancelled_manual_policy", { version: installVersion });
+          trueIdleGate.reset();
+          installReadySnapshot = null;
+          return false;
+        }
         let deferOutcome: AutoApplyDeferOutcome | null = null;
         if (options.automaticInstall && autoUpdatePreferences.onlyWhenIdle) {
           const evaluation = await trueIdleGate.evaluate();
@@ -4578,9 +4588,15 @@ export function createAutoUpdateService({
     /** A person's choice for this computer alone. `setDesktopInstallTiming` also saves it to the account. */
     setPreferences(next: unknown): AutoUpdatePreferences {
       installTimingEdits += 1;
+      const asked = (next && typeof next === "object" ? next : {}) as AutoUpdatePreferencesPatch;
+      const nextTiming = installTimingFromPatch(next, { installTiming, onlyWhenIdle: preferredOnlyWhenIdle });
+      if (nextTiming === "manual" && typeof asked.onlyWhenIdle === "boolean") {
+        preferredOnlyWhenIdle = asked.onlyWhenIdle;
+        machineSettings.set("updates.onlyWhenIdle", preferredOnlyWhenIdle);
+      }
       // Picking a choice here ends this computer's go-back pause: a later
       // version passing `wentBackFrom.version` must not change it again.
-      saveInstallTiming(installTimingFromPatch(next, installTiming), { goBackPaused: false });
+      saveInstallTiming(nextTiming, { goBackPaused: false });
       logger.info("autoUpdate.preferences_updated", autoUpdatePreferences);
       productAnalyticsService?.captureInternal({
         event: "ade_feature_used",

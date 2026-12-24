@@ -84,7 +84,23 @@ export async function setDesktopInstallTiming(args: {
   };
   logger: WarnLogger;
 }): Promise<AutoUpdatePreferences> {
-  const installTiming = installTimingFromPatch(args.patch, args.autoUpdateService.getPreferences().installTiming);
-  await saveInstallTimingOnAccount(installTiming, { account: args.account, logger: args.logger });
-  return args.autoUpdateService.setPreferences({ installTiming });
+  const current = args.autoUpdateService.getPreferences();
+  const installTiming = installTimingFromPatch(args.patch, current);
+  const asked = (args.patch && typeof args.patch === "object" ? args.patch : {}) as {
+    installTiming?: unknown;
+    automaticInstall?: unknown;
+    onlyWhenIdle?: unknown;
+  };
+  const idleOnlyWhileManual = current.installTiming === "manual"
+    && installTiming === "manual"
+    && typeof asked.onlyWhenIdle === "boolean"
+    && asked.installTiming === undefined
+    && asked.automaticInstall === undefined;
+  if (!idleOnlyWhileManual) {
+    await saveInstallTimingOnAccount(installTiming, { account: args.account, logger: args.logger });
+  }
+  return args.autoUpdateService.setPreferences({
+    installTiming,
+    ...(installTiming === "manual" && typeof asked.onlyWhenIdle === "boolean" ? { onlyWhenIdle: asked.onlyWhenIdle } : {}),
+  });
 }

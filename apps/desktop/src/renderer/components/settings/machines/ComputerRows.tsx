@@ -163,7 +163,7 @@ export function KnownComputerRow({
       )}
       dot={on ? "ok" : undefined}
       offline={!on}
-      aside={on ? update.action : null}
+      aside={on || update.recovery ? update.action : null}
       menu={menu}
       editor={editor}
       note={update.status && !update.status.ok ? <span role="alert">{update.status.message}</span> : null}

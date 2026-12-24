@@ -1,4 +1,4 @@
-import { useCallback, type CSSProperties } from "react";
+import { useCallback, useMemo, type CSSProperties } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, ArrowRight, CircleNotch, Question, WarningCircle } from "@phosphor-icons/react";
 import {
@@ -17,11 +17,20 @@ import {
   useAccountStatus,
   type AdeAccountSessionState,
 } from "../../lib/account";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { openExternalUrl } from "../../lib/openExternal";
+import { useAppStore } from "../../state/appStore";
+import { useProjectMachines } from "../../state/projectMachines";
 import { docs } from "../../onboarding/docsLinks";
 import { BrainRepairButton } from "../settings/BrainRepairButton";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { YouSky } from "../settings/general/YouSky";
+import {
+  SettingsMachinesContext,
+  settingsMachineNames,
+  type SettingsMachinesValue,
+} from "../settings/machines/settingsMachinesContext";
+import { resolveSettingsTab } from "../settings/settingsManifest";
 import { ModernPage, SettingsMore } from "../settings/primitives";
 import { AccountDetailsRows } from "./AccountDetailsRows";
 import { AnotherDeviceSignInPanel } from "./AnotherDeviceSignInPanel";
@@ -293,6 +302,29 @@ export function AccountPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { status, refresh } = useAccountStatus();
+  const { machines, thisMachineDeviceName } = useProjectMachines(status.signedIn && !isWebClientMode(), { ownOnly: true });
+
+  const machinesValue = useMemo<SettingsMachinesValue>(() => ({
+    machines,
+    thisMachineName: thisMachineDeviceName,
+    machineNames: settingsMachineNames(machines, thisMachineDeviceName),
+    openMachine: (machineId, tab = "machines", page) => {
+      const params = new URLSearchParams({ tab });
+      if (machineId) params.set("machine", machineId);
+      if (page?.provider) params.set("provider", page.provider);
+      if (page?.from) params.set("from", page.from);
+      if (page?.addAccount) params.set("add", "1");
+      if (page?.back) params.set("back", page.back);
+      useAppStore.getState().setStandaloneSettingsOpen(true);
+      navigate({ pathname: "/settings", search: `?${params.toString()}` });
+    },
+    openTab: (tab, anchor) => {
+      const resolved = resolveSettingsTab(tab);
+      if (!resolved) return;
+      useAppStore.getState().setStandaloneSettingsOpen(true);
+      navigate({ pathname: "/settings", search: `?tab=${encodeURIComponent(resolved)}`, hash: anchor ? `#${anchor}` : "" });
+    },
+  }), [machines, thisMachineDeviceName, navigate]);
 
   const goBack = useCallback(() => {
     navigate(accountReturnRoute(location.state), { replace: true });
@@ -314,11 +346,13 @@ export function AccountPage() {
       {status.signedIn ? (
         <div className="ade-acct-standalone">
           {backButton}
-          <ModernPage>
-            <YouSky status={status} line={accountProviderCaption(status)} />
-            <YourMacsCard />
-            <SettingsMore title="Account"><AccountDetailsRows status={status} /></SettingsMore>
-          </ModernPage>
+          <SettingsMachinesContext.Provider value={machinesValue}>
+            <ModernPage>
+              <YouSky status={status} line={accountProviderCaption(status)} />
+              <YourMacsCard />
+              <SettingsMore title="Account"><AccountDetailsRows status={status} /></SettingsMore>
+            </ModernPage>
+          </SettingsMachinesContext.Provider>
         </div>
       ) : (
         <div

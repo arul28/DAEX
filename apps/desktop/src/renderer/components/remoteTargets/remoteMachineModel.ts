@@ -722,7 +722,7 @@ export type SavedMachineRow = {
  * The prerelease is kept: every target is on the machine's own track now, so
  * `1.2.127-beta.1` really is behind `1.2.127-beta.2`.
  */
-function comparableVersion(version: string | null | undefined): string | null {
+export function comparableVersion(version: string | null | undefined): string | null {
   const trimmed = version?.trim().replace(/^v/i, "") ?? "";
   const core = trimmed.split(/[-+]/)[0] ?? "";
   if (!core) return null;
@@ -881,10 +881,11 @@ export function newestKnownVersionOnTrack(known: readonly string[], track: Updat
  * called behind, since nothing here can say so.
  */
 export function machineBehindVersion(
-  machine: Pick<ConnectedMachine, "version" | "track">,
+  machine: Pick<ConnectedMachine, "version" | "track" | "updateReadyVersion">,
   known: readonly string[],
 ): string | null {
-  const target = newestKnownVersionOnTrack(known, machineUpdateTrack(machine));
+  const versions = machine.updateReadyVersion ? [...known, machine.updateReadyVersion] : known;
+  const target = newestKnownVersionOnTrack(versions, machineUpdateTrack(machine));
   return target && isMachineVersionOutdated(machine.version, target) ? target : null;
 }
 
@@ -893,7 +894,7 @@ export function machineBehindVersion(
  * cannot be updated from here (`canUpdate` false; it is updated on itself).
  */
 export function machineUpdateTargetVersion(
-  machine: Pick<ConnectedMachine, "version" | "track" | "canUpdate">,
+  machine: Pick<ConnectedMachine, "version" | "track" | "canUpdate" | "updateReadyVersion">,
   known: readonly string[],
 ): string | null {
   return machine.canUpdate === false ? null : machineBehindVersion(machine, known);

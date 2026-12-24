@@ -187,11 +187,17 @@ export function SettingsPage({
   // asked to show. Without this the URL lands on the named tab and the scroll
   // effect below silently no-ops, which is exactly how the GitHub App banner
   // used to dump people on General.
+  const decodedHash = location.hash ? decodeSettingsHash(location.hash) : "";
+  // `?tab=machines&machine=<id>#memory` targets that computer's own memory panel,
+  // not this computer's Repair & reset page (where bare `#memory` lives).
+  const machineMemoryLink = resolveSettingsTab(tabParam) === "machines"
+    && Boolean(machineParam)
+    && decodedHash === "memory";
   const hashEntryTab = useMemo(() => {
-    if (!location.hash) return null;
-    return resolveSettingsHash(decodeSettingsHash(location.hash))?.tab ?? null;
-  }, [location.hash]);
-  const requestedTab = hashEntryTab ?? resolveSettingsTab(tabParam);
+    if (!decodedHash) return null;
+    return resolveSettingsHash(decodedHash)?.tab ?? null;
+  }, [decodedHash]);
+  const requestedTab = machineMemoryLink ? "machines" : (hashEntryTab ?? resolveSettingsTab(tabParam));
   const resolvedTab = requestedTab && tabs.some((tab) => tab.id === requestedTab)
     ? requestedTab
     : requestedTab
@@ -377,7 +383,8 @@ export function SettingsPage({
   useEffect(() => {
     if (!active || !location.hash) return;
     const entry = resolveSettingsHash(decodeSettingsHash(location.hash));
-    if (!entry || entry.tab !== section) return;
+    const entryMatchesSection = entry != null && (entry.tab === section || (machineMemoryLink && section === "machines"));
+    if (!entry || !entryMatchesSection) return;
     // A provider's page is the whole view: it opens at the top (the effect
     // below), not scrolled to its own anchor under the title.
     if (openProvider && entry.anchor === `ai-provider-${openProvider}`) return;
@@ -429,16 +436,16 @@ export function SettingsPage({
       document.querySelectorAll(".ade-settings-flash").forEach((card) => card.classList.remove("ade-settings-flash"));
       stopSettling?.();
     };
-  }, [active, section, location.hash, location.key, openProvider, linksLaneRow]);
+  }, [active, section, location.hash, location.key, openProvider, linksLaneRow, machineMemoryLink]);
 
   // A new tab, or a provider's page (on any machine or on ADE Cloud), opens at
   // the top, not wherever the last view was scrolled — unless the URL hash
   // targets a specific section on this tab (which scrolls directly there).
   useEffect(() => {
     const hashEntry = location.hash ? resolveSettingsHash(decodeSettingsHash(location.hash)) : null;
-    if (hashEntry && hashEntry.tab === section) return;
+    if (hashEntry && (hashEntry.tab === section || (machineMemoryLink && section === "machines"))) return;
     contentRef.current?.scrollTo({ top: 0 });
-  }, [section, openProvider, location.hash]);
+  }, [section, openProvider, location.hash, machineMemoryLink]);
 
   // Providers with no machine is about every computer; `?machine=` is one
   // computer's own tools, and `?machine=ade-cloud` is ADE Cloud's. A machine

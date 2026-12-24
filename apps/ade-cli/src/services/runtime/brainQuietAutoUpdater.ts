@@ -703,6 +703,11 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     const { policy, auth, baseUrl, effectiveTrack, crossTrackPendingPersist } =
       await fetchPolicyAndEffectiveTrack();
 
+    if (policy?.installTiming === "manual") {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: "automatic_install_disabled" };
+    }
+
     const automaticInstall = deps.readAutomaticInstallEnabled
       ? await deps.readAutomaticInstallEnabled()
       : await readDesktopAutomaticInstallEnabled(env, platform);

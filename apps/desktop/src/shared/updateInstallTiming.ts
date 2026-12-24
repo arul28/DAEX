@@ -1,6 +1,7 @@
 import {
   DEFAULT_AUTO_UPDATE_PREFERENCES,
   UPDATE_WAITING_REASONS,
+  type AutoUpdatePreferences,
   type AutoUpdatePreferencesPatch,
   type AutoUpdateSwitches,
   type UpdateInstallTiming,
@@ -38,14 +39,19 @@ export function switchesFromInstallTiming(timing: UpdateInstallTiming): AutoUpda
  * and changes one switch, so a named choice that changes nothing gives way to
  * the switches.
  */
-export function installTimingFromPatch(patch: unknown, current: UpdateInstallTiming): UpdateInstallTiming {
+export function installTimingFromPatch(
+  patch: unknown,
+  current: UpdateInstallTiming | Pick<AutoUpdatePreferences, "installTiming" | "onlyWhenIdle">,
+): UpdateInstallTiming {
   const asked = (patch && typeof patch === "object" ? patch : {}) as AutoUpdatePreferencesPatch;
+  const currentTiming = typeof current === "string" ? current : current.installTiming;
   const named = normalizeUpdateInstallTiming(asked.installTiming);
-  if (named && named !== current) return named;
-  const now = switchesFromInstallTiming(current);
+  if (named && named !== currentTiming) return named;
+  const now = switchesFromInstallTiming(currentTiming);
+  const currentOnlyWhenIdle = typeof current === "string" ? now.onlyWhenIdle : current.onlyWhenIdle;
   return installTimingFromSwitches({
     automaticInstall: typeof asked.automaticInstall === "boolean" ? asked.automaticInstall : now.automaticInstall,
-    onlyWhenIdle: typeof asked.onlyWhenIdle === "boolean" ? asked.onlyWhenIdle : now.onlyWhenIdle,
+    onlyWhenIdle: typeof asked.onlyWhenIdle === "boolean" ? asked.onlyWhenIdle : currentOnlyWhenIdle,
   });
 }
 

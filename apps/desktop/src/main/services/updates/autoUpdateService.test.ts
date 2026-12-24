@@ -2881,6 +2881,7 @@ describe("createAutoUpdateService", () => {
       vi.stubEnv("ADE_HOME", path.dirname(globalStatePath));
       writeGlobalState(globalStatePath, { autoUpdateDefaultOnMigratedV1: true, autoUpdatePreferences: switches });
       let installTiming: UpdateInstallTiming | null = null;
+      const updater = new FakeAutoUpdater();
       const service = createAutoUpdateService({
         logger: makeLogger(),
         currentVersion: "1.2.149",
@@ -2891,15 +2892,23 @@ describe("createAutoUpdateService", () => {
         trafficCopBaseUrl: () => "https://account.ade-app.dev",
         getTrafficCopAuthContext: async () => ({ accessToken: "tok", machineKey: "mk-1" }),
         fetchTrafficCopPolicyImpl: async () => ({ ...TRAFFIC_COP_POLICY, installTiming }),
-        updater: new FakeAutoUpdater(),
+        updater,
       });
       await service.refreshPolicy();
       expect(service.getPreferences()).toMatchObject({ installTiming: own, automaticInstall: switches.automaticInstall });
       expect(readState(globalStatePath)).toMatchObject({ autoUpdatePreferences: switches });
 
       installTiming = "manual";
-      await service.refreshPolicy();
-      expect(service.getSnapshot()).toMatchObject({ installTiming: "manual", automaticInstall: false });
+      if (own === "when-ready") {
+        updater.emit("update-downloaded", { version: "1.2.150" });
+        expect(await service.quitAndInstall(true, { automaticInstall: true })).toBe(false);
+        expect(updater.quitAndInstall).not.toHaveBeenCalled();
+        expect(service.getPreferences()).toMatchObject({ installTiming: "manual", automaticInstall: false, onlyWhenIdle: false });
+        expect(service.setPreferences({ automaticInstall: true })).toMatchObject({ installTiming: "when-ready", onlyWhenIdle: false });
+      } else {
+        await service.refreshPolicy();
+        expect(service.getSnapshot()).toMatchObject({ installTiming: "manual", automaticInstall: false });
+      }
       service.dispose();
     }
   });

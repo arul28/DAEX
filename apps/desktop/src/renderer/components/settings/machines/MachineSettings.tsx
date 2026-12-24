@@ -140,7 +140,7 @@ export function MachineSettings({
           </SettingsMoreRow>
         ) : null}
         {canReach ? (
-          <SettingsMoreRow title="What uses its memory" value="By project, lane and app">
+          <SettingsMoreRow title="What uses its memory" value="By project, lane and app" anchor="memory" entryIds={["machines.memory"]}>
             <MachineMemoryPanel pin={machineRowScope.pin} machineName={name} />
           </SettingsMoreRow>
         ) : null}

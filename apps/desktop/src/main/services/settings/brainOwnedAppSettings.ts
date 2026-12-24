@@ -131,6 +131,10 @@ export function brainOwnedAppSettings(adeDir = path.resolve(process.env.ADE_HOME
     }),
     /** Kept as the two switches it replaced, which every build and the brain read. */
     setInstallTiming(timing: UpdateInstallTiming) {
+      if (timing === "manual") {
+        patch({ "updates.automatic": false });
+        return;
+      }
       const switches = switchesFromInstallTiming(timing);
       patch({ "updates.automatic": switches.automaticInstall, "updates.onlyWhenIdle": switches.onlyWhenIdle });
     },

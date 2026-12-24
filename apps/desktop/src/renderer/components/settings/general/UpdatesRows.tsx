@@ -132,7 +132,7 @@ function ComputerUpdateRow({ machine, fact, here, isDev }: {
   const words = machine.isThisMachine
     ? `${here.title}. ${here.hint}`
     : !on
-      ? (runs ? `Off, runs ${runs}` : "Off")
+      ? [runs ? `Off, runs ${runs}` : "Off", update.status?.message].filter(Boolean).join(". ")
       : [update.target ? `${update.target} is ready` : runs, update.status?.message].filter(Boolean).join(". ") || "On";
   return (
     <UpdateRow
@@ -142,7 +142,7 @@ function ComputerUpdateRow({ machine, fact, here, isDev }: {
       art={{ colorKey: fact?.colorKey ?? machine.machineId, platform: fact?.platform ?? "unknown", on }}
       words={words}
       tone={update.status && !update.status.ok ? "crit" : on && update.target ? "warn" : undefined}
-      action={on && !(machine.isThisMachine && isDev) ? update.action : null}
+      action={(on || update.recovery) && !(machine.isThisMachine && isDev) ? update.action : null}
       onOpen={() => openMachine(machine.machineId)}
     />
   );
