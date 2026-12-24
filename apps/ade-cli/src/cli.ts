@@ -963,7 +963,7 @@ import {
 import type { AdeLastFailureReport, AdeRecoveryErrorCode } from "../../desktop/src/shared/types/recovery";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
-import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
+import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
@@ -37794,6 +37794,7 @@ async function runServe(
         return () => droppedDeviceListeners.delete(listener);
       },
       onRemoteUse: syncRemoteUse.onRemoteUse,
+      onRemoteFileWrite: syncRemoteUse.onRemoteFileWrite,
       // A lane share guest goes to its project's host (the router set below).
       routeLaneShareGuest: async (handoff) => (await sharedSyncListener?.routeLaneShareGuest(handoff)) ?? false,
       projectCatalogProvider: machineProjectCatalogProvider,
@@ -39983,8 +39984,7 @@ async function runServe(
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
-            // Its freeze holds from here on, so no new ping starts.
-            if (forSleep) await Promise.all([prepared, cloudKeepAwake.pingsLanded()]);
+            if (forSleep) await Promise.all([prepared, cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS)]);
             return await prepared;
           }
         : null,

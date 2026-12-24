@@ -6,6 +6,7 @@ import {
   createAccountSettingsStore,
   type AccountSettingsRelay,
 } from "./accountSettingsStore";
+import { takeLaneTemplateTimes } from "../../../../desktop/src/main/services/lanes/laneTemplateRow";
 import { PushRelayRequestError, type AccountSettingRecord } from "../push/pushRelayClient";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
 
@@ -90,6 +91,8 @@ describe("account settings store", () => {
     const template = (id: string, name = id) => ({ id, name });
     let clock: number;
     let row: AccountSettingRecord | null;
+    /** What the account holds, without the time of each template. */
+    const onAccount = () => takeLaneTemplateTimes(row!.value).value;
     /** The relay's own rule (`staleWriteThreshold`): a row is replaced by its own device, or when no newer one is there. */
     const accountRelay = (duringPut?: () => void): AccountSettingsRelay => ({
       async getAccountSettings({ since } = {}) {
@@ -135,20 +138,22 @@ describe("account settings store", () => {
       clock += 3_600_000;
       desk.save(template("a"), template("b", "b desk"), template("c", "c desk"), template("d"), template("desk"));
       await desk.sync();
+      // The laptop's list is the newest now, but its "c" is still the older one.
+      laptop.save(template("a"), template("c", "c laptop"), template("d", "d laptop"), template("laptop"), template("late"));
       // A restart keeps what the laptop started from.
       const restarted = computer("laptop");
       await restarted.sync();
       await desk.sync();
 
       expect(restarted.templates()).toEqual([
-        template("a"), template("c", "c desk"), template("d", "d laptop"), template("desk"), template("laptop"),
+        template("a"), template("c", "c desk"), template("d", "d laptop"), template("desk"), template("laptop"), template("late"),
       ]);
       expect(desk.templates()).toEqual(restarted.templates());
-      expect(row!.value).toEqual(restarted.templates());
+      expect(onAccount()).toEqual(restarted.templates());
       // The next change here starts from the joined list.
       restarted.save(template("a"));
       await restarted.sync();
-      expect(row!.value).toEqual([template("a")]);
+      expect(onAccount()).toEqual([template("a")]);
     });
 
     it("keeps both computers' templates when one is saved during the upload that joins them", async () => {
@@ -196,8 +201,8 @@ describe("account settings store", () => {
       await stopping;
       const restarted = computer("laptop");
       await restarted.sync();
-      expect(row!.value).toEqual([template("a"), template("desk"), template("laptop")]);
-      expect(restarted.templates()).toEqual(row!.value);
+      expect(onAccount()).toEqual([template("a"), template("desk"), template("laptop")]);
+      expect(restarted.templates()).toEqual(onAccount());
     });
 
     it("keeps a joined list that is over the cap on this computer, and nothing of the account is lost", async () => {
@@ -208,7 +213,7 @@ describe("account settings store", () => {
       laptop.save(template("laptop", "y".repeat(9_000)));
       await laptop.sync();
       expect((laptop.templates() as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk", "laptop"]);
-      expect(laptop.store.lastOnAccount(REPO, KEY)).toEqual(row!.value);
+      expect(laptop.store.lastOnAccount(REPO, KEY)).toEqual(onAccount());
       // The project splits it: what fits goes up at once.
       laptop.save(template("desk", "x".repeat(9_000)), template("small"));
       await laptop.sync();

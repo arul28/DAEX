@@ -25,6 +25,7 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity, isSameGitRepository, peerGitRemoteIdentity } from "../github/githubSshAlias";
 import { crossMachineScheduledWorkId } from "../../../shared/deterministicChatSessionId";
+import { laneSetupFailure } from "../../../shared/laneSetupBackground";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import type {
   AgentChatAcceptCrossMachineHandoffResult,
@@ -388,14 +389,14 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       return "failed";
     }
     void (async () => {
-      let status: "completed" | "failed" = "completed";
+      let status: "completed" | "failed" | "not_needed" = "completed";
       let message: string | null = null;
       try {
         const progress = await setup(laneId);
-        if (progress.overallStatus === "failed") {
-          const step = progress.steps.find((entry) => entry.status === "failed");
-          throw new Error(step ? `${step.label}: ${step.error ?? "failed"}` : "Lane environment setup failed.");
-        }
+        const failure = laneSetupFailure(progress);
+        if (failure) throw new Error(failure);
+        // Stopped without a failure: the lane is being deleted or archived.
+        if (progress.overallStatus === "failed") status = "not_needed";
       } catch (error) {
         status = "failed";
         message = error instanceof Error ? error.message : String(error);

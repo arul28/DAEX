@@ -35,6 +35,8 @@ type Logger = {
 const CLEANUP_WINDOW_MS = 10 * 60_000;
 /** A person's use is reported at most this often during the cleanup. */
 const USE_REPORT_EVERY_MS = 30_000;
+/** A sign-in wait's first use that the server didn't take goes again after each of these, then with the next use. */
+const SIGN_IN_USE_RETRIES_MS = [2_000, 10_000, 30_000];
 /** The person's work waits at most this long for the `/use` answer. */
 const USE_REPORT_WAIT_MS = 5_000;
 /** The server's drain exec gets its answer by then; the drain goes on after it. */
@@ -113,6 +115,8 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
   /** A launch's sign-in wait runs (`noteSignInWait`), and whether its first work went to the server. */
   let signInWaiting = false;
   let signInUseReported = false;
+  /** Counts the waits: a report still under way says nothing about a later one. */
+  let signInWaits = 0;
 
   const applySavedChanges = async (): Promise<void> => {
     try {
@@ -139,19 +143,37 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     return round;
   };
 
-  /** The `/use` report. Its answer is read whenever it comes, so a slow `computer_deleting` still counts. */
-  const reportUse = async (): Promise<void> => {
+  /** The `/use` report; false when the server doesn't have it. */
+  const sendUse = async (): Promise<boolean> => {
     const api = await deps.api().catch(() => null);
-    if (!api) return;
-    const call = api.recordComputerUse(instanceId).then(() => undefined, (error: unknown) => {
+    if (!api) return false;
+    try {
+      await api.recordComputerUse(instanceId);
+      return true;
+    } catch (error) {
       if (error instanceof CloudApiError && error.code === "computer_deleting") {
         deleting = true;
-        return;
+        return true;
       }
       logger.warn("cloud.use_report_failed", { error: errorText(error) });
-    });
+      return false;
+    }
+  };
+
+  /** The first use of a sign-in wait. Unreported, the wait's end could delete the computer with a file the person saved. */
+  const reportSignInUse = async (): Promise<void> => {
+    const wait = signInWaits;
+    for (const delayMs of [0, ...SIGN_IN_USE_RETRIES_MS]) {
+      if (delayMs) await new Promise<void>((resolve) => { setTimeout(resolve, delayMs).unref?.(); });
+      if (await sendUse()) return;
+    }
+    if (wait === signInWaits) signInUseReported = false;
+  };
+
+  /** `sendUse` for work that waits for it. Its answer is read whenever it comes, so a slow `computer_deleting` still counts. */
+  const reportUse = async (): Promise<void> => {
     await Promise.race([
-      call,
+      sendUse(),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, USE_REPORT_WAIT_MS);
         timer.unref?.();
@@ -207,6 +229,7 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     },
     noteSignInWait(waiting) {
       signInWaiting = waiting;
+      signInWaits += 1;
       signInUseReported = false;
     },
     async noteRemoteWork(options) {
@@ -215,7 +238,7 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
       if (signInWaiting && !signInUseReported && options?.report !== false && options?.signInUse !== false) {
         signInUseReported = true;
         lastUseReportAt = at;
-        void reportUse();
+        void reportSignInUse();
       }
       if (at >= cleanupUntil) return null;
       if (options?.report !== false && !deleting && at - lastUseReportAt > USE_REPORT_EVERY_MS) {

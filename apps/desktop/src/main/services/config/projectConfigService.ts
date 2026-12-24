@@ -3741,7 +3741,7 @@ export function createProjectConfigService({
     const keyed = withoutNewPlaintextKeys(candidateLocal);
     // A changed setting that follows the account goes there; the file keeps
     // the account's values, for when the person signs out.
-    const routing = accountLayer ? accountLayer.routeSave(keyed, readLocalFileConfig(), { fromFile: options.divert === false, chosen: options.chosen }) : { local: keyed, refused: [], commit: () => {} };
+    const routing = accountLayer ? accountLayer.routeSave(keyed, readLocalFileConfig(), { fromFile: options.divert === false, chosen: options.chosen }) : { local: keyed, refused: [], commit: () => {}, undo: undefined };
     if (routing.refused.length > 0) {
       // Writing only the file would look saved, but the account's value
       // wins on the next read. Fail the save so the person can try again.
@@ -3755,8 +3755,13 @@ export function createProjectConfigService({
 
     const localYaml = toCanonicalYaml(local);
 
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    writeFileAtomicSync(localPath, localYaml);
+    try {
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      writeFileAtomicSync(localPath, localYaml);
+    } catch (error) {
+      routing.undo?.();
+      throw error;
+    }
     cachedLocalFile = null;
     routing.commit();
 

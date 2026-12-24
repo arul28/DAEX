@@ -5,6 +5,7 @@ import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey, accountRepoScopeKey } from 
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectConfigAccountNotice, ProjectConfigFile } from "../../../shared/types";
+import { BRAND } from "../../../shared/brand";
 import { writeFileAtomic } from "../state/durableFile";
 import {
   buildCollectionKeys,
@@ -529,7 +530,11 @@ export function createProjectConfigAccountLayer(args: {
   const isCleared = (key: MovedKey, raw: unknown): boolean => raw === undefined
     || (key.coerce(raw) === undefined && key.localParts !== undefined && isDeepStrictEqual(raw, key.localOnly(raw)));
 
-  /** A save while nobody is signed in: notes which of the account's values it clears. Returns the save's `commit`. */
+  /**
+   * A save while nobody is signed in: notes which of the account's values it clears. On disk before
+   * the file loses the value, or a restart forgets it and the next sign-in brings the value back.
+   * Returns what takes the note back, for a file write that then fails.
+   */
   const noteCleared = (candidate: ProjectConfigFile, file: ProjectConfigFile): (() => void) => {
     const saved = storedState();
     if (saved.account === null) return () => {};
@@ -541,7 +546,12 @@ export function createProjectConfigAccountLayer(args: {
       cleared = cleared.filter((entry) => entry.row !== key.row);
       if (gone) cleared = [...cleared, { row: key.row, value: before, at: Date.now() }];
     }
-    return () => { writeState({ ...saved, cleared }); };
+    if (isDeepStrictEqual(cleared, saved.cleared)) return () => {};
+    const noted = saveState({ ...saved, cleared });
+    if (!noted && cleared.some((entry) => !saved.cleared.includes(entry))) {
+      throw new Error(`${BRAND.NAME} couldn't save this change on this computer, so nothing was saved. Try again.`);
+    }
+    return () => { writeState(saved); };
   };
 
   /** Deletes in the account what was cleared here while signed out. The newer change wins; a refused delete is tried again. */
@@ -637,15 +647,15 @@ export function createProjectConfigAccountLayer(args: {
      * the account's value would hide the change on the next read. A refused
      * row puts back the rows this save already wrote. The caller writes the
      * file, then calls `commit`, so the layer's marks never describe a file
-     * write that failed. `fromFile`: the candidate is the file itself with one
+     * write that failed, or `undo` when that write failed. `fromFile`: the candidate is the file itself with one
      * other part changed, so its homed settings are not a person's choice.
      * `chosen`: the setting a person named. Its value goes to the account also
      * when this project already had it from its own file or row.
      */
-    routeSave(candidate: ProjectConfigFile, file: ProjectConfigFile, options: { fromFile?: boolean; chosen?: readonly string[] } = {}): { local: ProjectConfigFile; refused: string[]; commit: () => void } {
+    routeSave(candidate: ProjectConfigFile, file: ProjectConfigFile, options: { fromFile?: boolean; chosen?: readonly string[] } = {}): { local: ProjectConfigFile; refused: string[]; commit: () => void; undo?: () => void } {
       const nothing = (): void => {};
       const target = signedIn();
-      if (!target) return { local: candidate, refused: [], commit: noteCleared(candidate, file) };
+      if (!target) return { local: candidate, refused: [], commit: nothing, undo: noteCleared(candidate, file) };
       const saved = readState(target);
       let toFile = candidate;
       const written: string[] = [];

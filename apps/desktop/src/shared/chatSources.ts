@@ -768,7 +768,7 @@ export function deriveChatSources(
   // More text can cite a source that is not cited yet. While the newest message
   // ends inside a link, it can also take a mark back: `/foo` may become `/foobar`.
   const textMayChange = byKey.size > 0
-    && (sources.some((source) => source.url && !source.cited) || /https?:\/\/\S*$/i.test(newestProse.join("")));
+    && (sources.some((source) => source.url && !source.cited) || /https?:\/\//i.test(newestProse.join("").split(/\s/).at(-1)!));
   chatSourcesCacheByEvents.set(events, { provider, result, textMayChange });
   return result;
 }

@@ -38,14 +38,13 @@ export function createSyncRemoteUse(deps: {
       if (kind === "work") {
         noteInteraction();
         void keepAwake?.noteUse();
-        // `files.writeTextAtomic`: a save that reached the brain while its project has no host of its own.
-        if (rules.isStillWatchingCall(domain, action) || use.action === "files.writeTextAtomic") void rest?.noteRemoteWork();
+        if (rules.isStillWatchingCall(domain, action)) void rest?.noteRemoteWork();
       } else if (kind === "typing") {
         noteInteraction();
         keepAwake?.noteTyping();
       }
     },
-    /** A person saved, made, renamed or deleted a file here. */
+    /** A person saved, made, renamed or deleted a file here, by the file channel or by a command (`files.writeTextAtomic`). */
     onRemoteFileWrite(): void {
       noteInteraction();
       void keepAwake?.noteUse();

@@ -180,6 +180,7 @@ import {
   ensureDistinctLaneName,
   legacyAutoLaneTemporaryBranch,
 } from "../../../shared/laneNameFallback";
+import { laneSetupFailure } from "../../../shared/laneSetupBackground";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
 import {
   machineIdForBinding,
@@ -17931,11 +17932,7 @@ function AgentChatPaneContent({
         // The run starts all the same: it works in the provider's cloud, not in this folder.
         const setupFailure = await withChatPin(pin, (chatPin) => window.ade.lanes
           .applyTemplate({ laneId: createdLane.id, templateId }, chatPin))
-          .then((progress) => {
-            if (progress.overallStatus !== "failed") return null;
-            const step = progress.steps.find((entry) => entry.status === "failed");
-            return step ? `${step.label}: ${step.error ?? "failed"}` : "A setup step failed.";
-          }, (setupError: unknown) => errorMessage(setupError));
+          .then(laneSetupFailure, (setupError: unknown) => errorMessage(setupError));
         if (setupFailure) {
           showToast({
             id: `lane-setup-failed:${createdLane.id}`,

@@ -655,8 +655,12 @@ export type CloudKeepAwake = {
     waitingOnPerson?: boolean;
     updatedAt: number;
   }>;
-  /** Ends when no ping is out any more (at most `PING_TIMEOUT_MS`): the person's Sleep waits for it, or a late one wakes the computer again. */
-  pingsLanded(): Promise<void>;
+  /**
+   * The person's Sleep comes: no new ping for `ms`, and it ends when none is out any more (at most
+   * `PING_TIMEOUT_MS`). A late one wakes the computer again. Also when its prepare fails and lifts
+   * the freeze: the server sleeps the computer all the same.
+   */
+  holdPings(ms: number): Promise<void>;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -703,8 +707,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let lastPingAt: number | null = null;
   /** The last ping that work asked for (the boot and each wake count as one), for `CLOUD_REST_STEPS_PING_MS`. */
   let lastWorkPingAt = now();
-  /** The pings still out, for `pingsLanded`. */
+  /** The pings still out, and until when no new one starts, for `holdPings`. */
   const pingsOut = new Set<Promise<boolean>>();
+  let pingsHeldUntil = 0;
   /** Work noted since the last check took it. Kept until one does, however late it runs. */
   let usedSinceTick = false;
   /** Real use since the last check (`noteUse`), as opposed to typing alone (`noteTyping`). */
@@ -1227,7 +1232,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     const beat = (): void => {
       look();
       // Nor under a freeze: the person's own Sleep can come while these steps run.
-      if (!url || disposed || cloudFreezeRefusal(now()) || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
+      if (!url || disposed || now() < pingsHeldUntil || cloudFreezeRefusal(now()) || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
       pinging = pinging.then(async () => {
         lastPingOk = await ping(url);
         lastPingAt = now();
@@ -1490,7 +1495,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         waitingOnPersonSince = null;
       }
       // Never into the person's own Sleep: a ping that lands after it wakes the computer.
-      if (state.busy && url && !cloudFreezeHolds("sleep", now())) {
+      if (state.busy && url && now() >= pingsHeldUntil && !cloudFreezeHolds("sleep", now())) {
         lastPingOk = await ping(url);
         lastPingAt = now();
         // The look for queued messages is no work by itself (a message it finds notes its use). Every
@@ -1743,7 +1748,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     },
     refreshState,
     readBusyState,
-    async pingsLanded() {
+    async holdPings(ms) {
+      pingsHeldUntil = Math.max(pingsHeldUntil, now() + ms);
       await Promise.all(pingsOut);
     },
     tick,

@@ -33,6 +33,7 @@ import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/s
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
+import { laneSetupFailure } from "../../../../desktop/src/shared/laneSetupBackground";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
 import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
@@ -4615,9 +4616,8 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
       },
       laneId,
     ).then((progress) => {
-      if (progress.overallStatus !== "failed") return;
-      const step = progress.steps.find((entry) => entry.status === "failed");
-      throw new Error(step ? `${step.label}: ${step.error ?? "failed"}` : "Lane environment setup failed.");
+      const failure = laneSetupFailure(progress);
+      if (failure) throw new Error(failure);
     }).catch((error: unknown) => {
       args.logger.warn("sync.lane_default_setup_failed", {
         laneId,

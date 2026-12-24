@@ -282,11 +282,13 @@ describe("the steps before the idle sleep", () => {
       await vi.waitFor(() => expect(pings).toHaveLength(1));
       freezeCloudComputerForSleep();
       let landed = false;
-      const wait = keepAwake.pingsLanded().then(() => { landed = true; });
+      const wait = keepAwake.holdPings(60_000).then(() => { landed = true; });
       await Promise.resolve();
       expect(landed).toBe(false);
       pings[0]!();
       await Promise.all([wait, check]);
+      // A prepare that failed lifts the freeze, and the server sleeps the computer all the same.
+      liftCloudSleepFreeze();
       await keepAwake.tick();
       expect(pings).toHaveLength(1);
     } finally {
@@ -324,8 +326,10 @@ describe("the steps before the idle sleep", () => {
 
 // Money: a launch's sign-in wait is free until a person uses the computer. A file saved from the
 // phone or the web ends it once, and only while the wait runs; what the server hears elsewhere does not.
+// Data: a wait the server thinks unused can end with the delete of the computer, so a lost report goes again.
 it("a file saved from the phone or the web ends the free sign-in wait, once, and only during the wait", async () => {
   const recordComputerUse = vi.fn(async () => ({}));
+  recordComputerUse.mockRejectedValueOnce(new Error("offline"));
   const rest = createCloudComputerRest({
     instanceId: "thisbox001",
     api: async () => ({ recordComputerUse }) as never,
@@ -346,13 +350,23 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
   await settled();
   expect(recordComputerUse).not.toHaveBeenCalled();
 
-  use.onRemoteFileWrite();
-  use.onRemoteFileWrite();
-  await settled();
-  expect(recordComputerUse).toHaveBeenCalledTimes(1);
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  try {
+    // The second save while the first one's report is under way.
+    use.onRemoteFileWrite();
+    use.onRemoteFileWrite();
+    await settled();
+    expect(recordComputerUse).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    use.onRemoteFileWrite();
+    await settled();
+    expect(recordComputerUse).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 
   rest.noteSignInWait(false);
   use.onRemoteFileWrite();
   await settled();
-  expect(recordComputerUse).toHaveBeenCalledTimes(1);
+  expect(recordComputerUse).toHaveBeenCalledTimes(2);
 });

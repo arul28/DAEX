@@ -299,7 +299,7 @@ export type AccountCacheStoreConfig<
   /** Cache key for a pulled row. */
   remoteKey(row: TRemote): string;
   /** Decode one persisted row; invalid entries are ignored instead of cast. */
-  decodeRow(value: unknown): TRow | null;
+  decodeRow(value: unknown, key: string): TRow | null;
   /** Decode one persisted pending write; invalid entries are ignored instead of cast. */
   decodePending(value: unknown): TPending | null;
   /**
@@ -596,7 +596,7 @@ export function createAccountCacheStore<
     const rows: Record<string, TRow> = {};
     if (isRecord(loadedRows)) {
       for (const [key, value] of Object.entries(loadedRows)) {
-        const decoded = config.decodeRow(value);
+        const decoded = config.decodeRow(value, key);
         if (decoded) rows[key] = decoded;
         else logCorruptEntry("row");
       }
@@ -973,7 +973,10 @@ export function createAccountCacheStore<
         // receiving everything else (a stuck queue once cost a machine eight
         // days of the account's changes). A pull skips keys still queued, so
         // it cannot revert them.
-        if (relayUnhealthy(uploadFailure)) return "failed";
+        if (relayUnhealthy(uploadFailure)) {
+          if (appliedRemoteRows) notifyRemoteRowsApplied();
+          return "failed";
+        }
       }
     }
     if (appliedRemoteRows) notifyRemoteRowsApplied();

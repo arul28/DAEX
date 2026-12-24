@@ -10,7 +10,12 @@ import {
   accountSettingSize,
   LANE_TEMPLATES_KEY,
   MAX_ACCOUNT_SETTING_CHARS,
+  editedLaneTemplateTimes,
+  laneTemplateTimes,
   mergeLaneTemplates,
+  takeLaneTemplateTimes,
+  withLaneTemplateTimes,
+  type LaneTemplateTimes,
 } from "../../../../desktop/src/main/services/lanes/laneTemplateRow";
 import { machineAccountStoreLogger } from "./accountCacheDiagnostics";
 import { uploadAccountItems, type AccountPutAnswer } from "./accountCacheUpload";
@@ -68,6 +73,8 @@ type CachedSetting = {
   writerDeviceId: string | null;
   /** True on a tombstone: this key was deleted on some machine. */
   deleted?: boolean;
+  /** `LANE_TEMPLATES_KEY` only: when each template was edited. The value itself never holds these here. */
+  times?: LaneTemplateTimes;
 };
 
 type PendingWrite = {
@@ -84,8 +91,8 @@ type PendingWrite = {
   parked?: { reason: string; at: string };
 } & LastOnAccount;
 
-/** For a setting that joins (`LANE_TEMPLATES_KEY`): what the account held last, and its stamp. Absent when unknown. */
-type LastOnAccount = { base?: unknown; baseAt?: string };
+/** For a setting that joins (`LANE_TEMPLATES_KEY`): what the account held last, and its stamp. Absent when unknown. `times` are the value's own (`CachedSetting`). */
+type LastOnAccount = { base?: unknown; baseAt?: string; times?: LaneTemplateTimes };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -95,7 +102,14 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-function decodeCachedSetting(value: unknown): CachedSetting | null {
+/** A row's value as this store keeps it. A version from before the times may have cached one with them in it. */
+const rowValue = (key: string | undefined, value: unknown): { value: unknown; times?: LaneTemplateTimes } => {
+  if (key !== LANE_TEMPLATES_KEY) return { value };
+  const taken = takeLaneTemplateTimes(value);
+  return Object.keys(taken.times).length > 0 ? taken : { value: taken.value };
+};
+
+function decodeCachedSetting(value: unknown, composite: string): CachedSetting | null {
   if (!isRecord(value) || !("value" in value)) return null;
   const updatedAt = nonEmptyString(value.updatedAt);
   const changedAt = value.changedAt === null || typeof value.changedAt === "string"
@@ -107,11 +121,12 @@ function decodeCachedSetting(value: unknown): CachedSetting | null {
   if (!updatedAt || changedAt === undefined || writerDeviceId === undefined) return null;
   if (value.deleted !== undefined && typeof value.deleted !== "boolean") return null;
   return {
-    value: value.value,
+    ...rowValue(splitCacheKey(composite)?.key, value.value),
     updatedAt,
     changedAt,
     writerDeviceId,
     ...(value.deleted === true ? { deleted: true } : {}),
+    ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
 
@@ -133,11 +148,12 @@ function decodePendingWrite(value: unknown): PendingWrite | null {
   return {
     scope,
     key,
-    value: value.value,
+    ...rowValue(key, value.value),
     deleted: value.deleted,
     changedAt,
     seq: value.seq,
-    ...(typeof value.baseAt === "string" ? { base: value.base, baseAt: value.baseAt } : {}),
+    ...(typeof value.baseAt === "string" ? { base: rowValue(key, value.base).value, baseAt: value.baseAt } : {}),
+    ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
 
@@ -209,27 +225,33 @@ export function createAccountSettingsStore(args: {
    */
   const putLaneTemplates = async (entry: PendingWrite, joined: () => void): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
     const owner = cache.readCache().accountUserId;
-    let { value, changedAt } = entry;
+    let { value, changedAt, times = {} } = entry;
     let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
     /**
      * From here on `next` is this write and the account holds `on`: in the queue
      * too, before it is sent, so a lost answer never sends the older list over a
      * joined one. A list saved since goes on from it.
      */
-    const goOnFrom = (next: unknown, on: LastOnAccount): void => {
+    const goOnFrom = (next: unknown, nextTimes: LaneTemplateTimes, on: LastOnAccount): void => {
       const live = cache.readCache();
       const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
       const row = live.rows[cacheKey(entry.scope, entry.key)];
       if (live.accountUserId === owner && queued && row) {
         if (!isDeepStrictEqual(next, value)) {
-          if (queued.seq === entry.seq) Object.assign(queued, { value: next, changedAt });
-          else queued.value = mergeLaneTemplates(next, queued.value, value, true);
+          if (queued.seq === entry.seq) Object.assign(queued, { value: next, changedAt, times: nextTimes });
+          else {
+            const saved = { value: queued.value, times: queued.times };
+            queued.value = mergeLaneTemplates(next, saved.value, value, () => true);
+            queued.times = laneTemplateTimes(queued.value, saved, { value: next, times: nextTimes });
+          }
           row.value = queued.value;
+          row.times = queued.times;
           joined();
         }
         Object.assign(queued, on);
       }
       value = next;
+      times = nextTimes;
       last = on;
     };
     for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
@@ -238,27 +260,29 @@ export function createAccountSettingsStore(args: {
       // DAEX can stop before the answer: what is sent is on disk first.
       if (!cache.persist()) throw new Error("The lane templates couldn't be saved on this computer.");
       const writtenAt = new Date(last.baseAt ? Date.parse(last.baseAt) - RELAY_CONFLICT_TOLERANCE_MS : 0).toISOString();
+      // The times go along when there is room: without them a template is as old as its list.
+      const timed = withLaneTemplateTimes(value, times);
       const answer = await args.relay!.putAccountSettings(
-        [{ scope: entry.scope, key: entry.key, value, changedAt, writtenAt }],
+        [{ scope: entry.scope, key: entry.key, value: accountSettingSize(timed) > MAX_ACCOUNT_SETTING_CHARS ? value : timed, changedAt, writtenAt }],
         // The relay lets a device replace its own row unchecked, so not before this one knows that row.
         last.baseAt ? args.getDeviceId?.() ?? null : null,
         { relayTimes: true },
       );
       const result = answer?.results?.[0];
       if (result?.status !== "stale") {
-        if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, { base: value, baseAt: answer.updatedAt });
+        if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, times, { base: value, baseAt: answer.updatedAt });
         return answer;
       }
       const theirs = result.current;
       if (!theirs) break;
       const theirsAt = theirs.changedAt ?? theirs.updatedAt;
-      const newer = Date.parse(changedAt) > Date.parse(theirsAt);
-      if (!newer) changedAt = theirsAt;
-      goOnFrom(
-        mergeLaneTemplates(theirs.value, value, theirs.deleted ? [] : last.base, newer),
-        { base: theirs.value, baseAt: theirs.updatedAt },
-      );
-      if (!theirs.deleted && isDeepStrictEqual(value, theirs.value)) return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
+      const onAccount = takeLaneTemplateTimes(theirs.value);
+      const [mineAt, mine] = [changedAt, { value, times }];
+      const joinedList = mergeLaneTemplates(onAccount.value, value, last.base, (id) =>
+        Date.parse(mine.times[id] ?? mineAt) > Date.parse(onAccount.times[id] ?? theirsAt));
+      if (Date.parse(theirsAt) >= Date.parse(changedAt)) changedAt = theirsAt;
+      goOnFrom(joinedList, laneTemplateTimes(joinedList, mine, onAccount), { base: onAccount.value, baseAt: theirs.updatedAt });
+      if (!theirs.deleted && isDeepStrictEqual(value, onAccount.value)) return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
     }
     throw new Error("Another computer keeps changing these lane templates.");
   };
@@ -341,7 +365,7 @@ export function createAccountSettingsStore(args: {
       return { rows: page.settings, cursor: page.cursor, truncated: page.truncated };
     },
     toRow: (row) => ({
-      value: row.value,
+      ...rowValue(row.key, row.value),
       updatedAt: row.updatedAt,
       changedAt: row.changedAt,
       writerDeviceId: row.writerDeviceId,
@@ -403,7 +427,8 @@ export function createAccountSettingsStore(args: {
         const setting = current.rows[composite];
         // A tombstone is bookkeeping, not a setting. Callers list settings.
         if (!setting || setting.deleted) continue;
-        rows.push({ scope: rowScope, key, ...setting });
+        const { times: _times, ...shown } = setting;
+        rows.push({ scope: rowScope, key, ...shown });
       }
       return rows;
     },
@@ -447,7 +472,13 @@ export function createAccountSettingsStore(args: {
     ): boolean {
       const changedAt = new Date(now()).toISOString();
       const written = cache.mutate((current, queue) => {
-        const last = key === LANE_TEMPLATES_KEY ? lastOnAccount(current, scope, key) : {};
+        const before = current.rows[cacheKey(scope, key)];
+        const last = key === LANE_TEMPLATES_KEY
+          ? {
+              ...lastOnAccount(current, scope, key),
+              times: editedLaneTemplateTimes(value, before, changedAt),
+            }
+          : {};
         current.rows[cacheKey(scope, key)] = {
           value,
           // Provisional until the relay stamps it. Marked with the local clock so
@@ -455,6 +486,7 @@ export function createAccountSettingsStore(args: {
           updatedAt: changedAt,
           changedAt,
           writerDeviceId: args.getDeviceId?.() ?? null,
+          ...(last.times ? { times: last.times } : {}),
         };
         queue({ scope, key, value, deleted: false, changedAt, ...last });
       }, { expectedAccountUserId: options?.expectedAccountUserId });
