@@ -133,7 +133,10 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     if (scope === "chat" && !reach.includes("chat")) {
       throw new Error("This session can’t keep a chat-only pick.");
     }
-    const to = reach.includes(scope) ? scope : reach.find((entry) => entry === "project" || entry === "chat") ?? scope;
+    const to = reach.includes(scope) ? scope : reach.find((entry) => entry === "project" || entry === "chat") ?? reach[0];
+    if (!to) {
+      throw new Error("Nowhere to save this pick.");
+    }
 
     if (to === "chat") {
       if (!root) throw new Error("Pick it from a chat.");

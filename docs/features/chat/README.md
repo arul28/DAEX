@@ -178,8 +178,44 @@ failure remains inspectable in the work log.
   the person's choice. Plan cards, cancels and subagents' cards have their
   own outcomes ([agent cards](agent-cards.md)). A card nothing can act on
   gets "That request is no longer active.", recorded as `cancel`.
-- **An unanswered `approval_request` is never trimmed out of history**
-  (`shared/chatPendingInputRetention.ts`, applied in main and renderer).
+- **An unanswered `approval_request` (or legacy `structured_question`) is never
+  trimmed out of history** (`shared/chatPendingInputRetention.ts`, applied in
+  main, renderer, cloud disk cache, and file-backed sync). When a byte-capped
+  initial tail misses an older unresolved card, the brain and sync tail readers
+  scan up to 64 MiB of pre-tail transcript bytes incrementally
+  (`scanTranscriptPendingInputEnvelopesBeforeOffset`) so Desktop, Web, and iOS
+  (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes for clients
+  advertising `chatLogV2PinnedEventsV1` when the scan is complete) receive
+  open cards on open; paging older history in an attached pane also re-derives
+  pending inputs. A phone without that capability (app 1.1.23 and older) saves a
+  pinned card as its log's oldest row and never fills the gap behind it, so it
+  gets none (`peerKeepsPinnedEventsApart`): its snapshot starts at an open card
+  that is near enough, with every row after it.
+  One rule decides which cards are still open (`applyPendingInputEvent`). Every
+  non-silent turn start names the cards open as it begins, also when there are
+  none (`openPendingInputItemIds`), and closes the ones it leaves out. A start
+  without the field is from an older version and proves nothing: it closes only a
+  card the person had already sent a new message past. Clients hide such a card
+  unless the host's `pendingInputItemId` claims it.
+- **No phantom "Needs you" when a card is gone.** Without a live runtime waiter,
+  a restart-preserved wait (`awaitingInputAtLoad` / `persisted.awaitingInput`)
+  only holds while an unresolved blocking card actually exists in the
+  transcript; once a complete, successful transcript read confirms none exists,
+  `awaitingInput` and stale `provider_structured` attention clear (a failed or
+  incomplete read, or a transcript that is not there yet, never clears a saved
+  wait).
+- **Only the person ends a question a restart left open**: their answer, or a new
+  message, whose turn start closes every remaining restart-preserved card with a
+  `pending_input_resolved` receipt. Whatever starts work without them asks
+  `hasOpenQuestion` first (a live waiter or a restart-preserved card). Only what is
+  kept and tried again waits for the answer: a timer, an event wait, a held
+  background completion, the automatic idle `/compact`; another agent's message
+  is refused with the reason. That agent can see and answer the card as if it
+  were live: `listPendingInputs` returns it with its request, kept from the read
+  that found it (`awaitingInputAtLoadRequests`). Every other wake still runs (a subagent's report, a
+  `chat send --after`, stamped `leavesQuestionsOpen` when it reads as the
+  person's; with a live card that message waits for the answer), and its turn start names the card, which stays open. So does the
+  automatic continue after a usage limit (`hostContinuation` `usage_limit_move`).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
   it never sets `awaitingInput`, or the composer would lock on an ignorable
   question.
@@ -824,7 +860,8 @@ armed for restart.
   turn ends and Codex gets no request; while Codex takes it, that turn is
   interrupted, and the next message waits until it has ended. The same holds
   for `/review` and a shell command (`!`). Codex answers a shell command with
-  no turn id, so DAEX waits up to 30 s for the `turn/started` that names it.
+  no turn id, so DAEX waits up to 30 s for the `turn/started` that names it. After
+  a Stop, a message that waits for that start waits 10 s, and then gets a new process.
   Codex accepts an interrupt a moment before the turn ends, so its Stop counts as
   running until that end (`stopStillRuns`). If Codex does not end the turn in 10 s,
   DAEX ends it (`endStoppedCodexTurn`), and the message runs in a new process.

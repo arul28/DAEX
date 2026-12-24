@@ -2906,6 +2906,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageAdeReasonLabel: String? = nil
   /// True on a `status` event while a silent background wake has not produced visible work yet.
   var statusSilentTurn: Bool? = nil
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).

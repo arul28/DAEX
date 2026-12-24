@@ -15,6 +15,7 @@ import {
   readTranscriptHistoryPageAfterOffset,
   readTranscriptHistoryPageBeforeSequence,
   readTranscriptHistoryWindowAroundSequence,
+  scanTranscriptPendingInputEnvelopesBeforeOffset,
 } from "./chatTranscriptHistoryPager";
 
 const SESSION_ID = "session-pager";
@@ -785,5 +786,89 @@ describe("anchored history window and newer pages", () => {
       maxBytes: CHAT_EVENT_HISTORY_PAGE_MIN_BYTES,
     });
     expect(again).toEqual(first);
+  });
+
+  it("holds scannedUpTo at the last newline during a mid-line append so an incremental scan never misses a card or receipt", async () => {
+    const intro = envelopeLine({ text: "hello", sequence: 1 });
+    const cardLine = `${JSON.stringify({
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-01T00:00:02.000Z",
+      sequence: 2,
+      event: { type: "approval_request", itemId: "mid-append-card", kind: "tool_call", description: "Approve?" },
+    })}\n`;
+    const receiptLine = `${JSON.stringify({
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-01T00:00:03.000Z",
+      sequence: 3,
+      event: { type: "pending_input_resolved", itemId: "mid-append-card", resolution: "accepted" },
+    })}\n`;
+
+    // 1. Mid-line write of an approval_request: scan must not advance past the
+    //    incomplete line or claim `complete: true`.
+    const halfCardBytes = Math.floor(cardLine.length / 2);
+    fs.writeFileSync(transcriptPath, intro + cardLine.slice(0, halfCardBytes), "utf8");
+    const sizeAfterHalfCard = fs.statSync(transcriptPath).size;
+    const partialCardScan = await scanTranscriptPendingInputEnvelopesBeforeOffset({
+      transcriptPath,
+      sessionId: SESSION_ID,
+      beforeOffset: sizeAfterHalfCard,
+    });
+    expect(partialCardScan.complete).toBe(false);
+    expect(partialCardScan.scannedUpToComplete).toBe(true);
+    expect(partialCardScan.scannedUpTo).toBe(Buffer.byteLength(intro, "utf8"));
+
+    // Finish writing the card line; incremental scan from `scannedUpTo` finds it.
+    fs.appendFileSync(transcriptPath, cardLine.slice(halfCardBytes), "utf8");
+    const sizeAfterCard = fs.statSync(transcriptPath).size;
+    const fullCardScan = await scanTranscriptPendingInputEnvelopesBeforeOffset({
+      transcriptPath,
+      sessionId: SESSION_ID,
+      beforeOffset: sizeAfterCard,
+      seed: {
+        startOffset: partialCardScan.scannedUpTo,
+        envelopes: partialCardScan.envelopes,
+        complete: partialCardScan.scannedUpToComplete,
+      },
+    });
+    expect(fullCardScan.complete).toBe(true);
+    expect(fullCardScan.scannedUpTo).toBe(sizeAfterCard);
+    expect(fullCardScan.envelopes.map((e) => e.event.type === "approval_request" ? e.event.itemId : null)).toEqual(["mid-append-card"]);
+
+    // 2. Mid-line write of its receipt: scan keeps the card and stays before
+    //    the partial receipt until it finishes.
+    const halfReceiptBytes = Math.floor(receiptLine.length / 2);
+    fs.appendFileSync(transcriptPath, receiptLine.slice(0, halfReceiptBytes), "utf8");
+    const sizeAfterHalfReceipt = fs.statSync(transcriptPath).size;
+    const partialReceiptScan = await scanTranscriptPendingInputEnvelopesBeforeOffset({
+      transcriptPath,
+      sessionId: SESSION_ID,
+      beforeOffset: sizeAfterHalfReceipt,
+      seed: {
+        startOffset: fullCardScan.scannedUpTo,
+        envelopes: fullCardScan.envelopes,
+        complete: fullCardScan.complete,
+      },
+    });
+    expect(partialReceiptScan.complete).toBe(false);
+    expect(partialReceiptScan.scannedUpToComplete).toBe(true);
+    expect(partialReceiptScan.scannedUpTo).toBe(sizeAfterCard);
+    expect(partialReceiptScan.envelopes).toHaveLength(1);
+
+    // Finish writing the receipt; incremental scan closes the card cleanly.
+    fs.appendFileSync(transcriptPath, receiptLine.slice(halfReceiptBytes), "utf8");
+    const sizeAfterReceipt = fs.statSync(transcriptPath).size;
+    const finalScan = await scanTranscriptPendingInputEnvelopesBeforeOffset({
+      transcriptPath,
+      sessionId: SESSION_ID,
+      beforeOffset: sizeAfterReceipt,
+      seed: {
+        startOffset: partialReceiptScan.scannedUpTo,
+        envelopes: partialReceiptScan.envelopes,
+        complete: partialReceiptScan.scannedUpToComplete,
+      },
+    });
+    expect(finalScan.complete).toBe(true);
+    expect(finalScan.scannedUpTo).toBe(sizeAfterReceipt);
+    expect(finalScan.envelopes).toEqual([]);
   });
 });

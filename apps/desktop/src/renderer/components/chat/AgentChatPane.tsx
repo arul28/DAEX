@@ -2676,6 +2676,31 @@ function updateAgentChatSessionViewCacheHistoryCursor(
   });
 }
 
+function sameDerivedPendingInputs(
+  previous: readonly DerivedPendingInput[] | undefined,
+  next: readonly DerivedPendingInput[],
+): boolean {
+  if (previous === next) return true;
+  if (!previous) return next.length === 0;
+  if (previous.length !== next.length) return false;
+  for (let index = 0; index < previous.length; index += 1) {
+    const a = previous[index]!;
+    const b = next[index]!;
+    if (
+      a.sessionId !== b.sessionId
+      || a.itemId !== b.itemId
+      || a.sweptWithoutReceipt !== b.sweptWithoutReceipt
+      || a.request.kind !== b.request.kind
+      || a.request.blocking !== b.request.blocking
+      || a.request.description !== b.request.description
+      || (a.request.questions?.length ?? 0) !== (b.request.questions?.length ?? 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function writeAgentChatSessionViewCache(
   sessionId: string,
   events: AgentChatEventEnvelope[],
@@ -6985,6 +7010,26 @@ function AgentChatPaneContent({
 
   const appliedInitialSessionIdRef = useRef<string | null>(initialSessionId ?? null);
   const loadedHistoryRef = useRef<Set<string>>(new Set());
+  // Tracks sessions whose initial history read (or cached view restore) has
+  // completed, so `selectedSessionHasUnresolvedBrainWait` reacts on completion
+  // rather than at load start (when `loadedHistoryRef` is set for deduping).
+  const [historyCompletedSessionIds, setHistoryCompletedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const markHistoryCompleted = useCallback((sessionId: string) => {
+    setHistoryCompletedSessionIds((prev) => {
+      if (prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.add(sessionId);
+      return next;
+    });
+  }, []);
+  const clearHistoryCompleted = useCallback((sessionId: string) => {
+    setHistoryCompletedSessionIds((prev) => {
+      if (!prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.delete(sessionId);
+      return next;
+    });
+  }, []);
   /**
    * Where each chat's last history read ended (`tailEndOffset`), its history
    * generation, and the machine it came from. A reopened chat whose events are
@@ -9069,10 +9114,18 @@ function AgentChatPaneContent({
     ?? null;
   const pendingInputQueue = blockingPendingInputs.length > 1 ? blockingPendingInputs : undefined;
   const composerPendingInput = pendingInput ? pendingInput.request : null;
+  const selectedSessionHasUnresolvedBrainWait = selectedSessionId != null
+    && selectedSessionId.length > 0
+    && selectedSession?.awaitingInput === true
+    && (
+      !historyCompletedSessionIds.has(selectedSessionId)
+      || selectedSession.runtimeAlive !== false
+      || Boolean(selectedSession.pendingInputItemId?.trim())
+    );
   const selectedSessionAwaitingInput =
     Boolean(pendingInput)
     || (Boolean(composerSessionId)
-      && selectedSession?.awaitingInput === true
+      && selectedSessionHasUnresolvedBrainWait
       // A card that leaves the chat usable is what the session waits on, not the composer.
       && !steeringPendingInput
       // The answer that clears it is on its way.
@@ -11341,6 +11394,7 @@ function AgentChatPaneContent({
       detachedLiveEventsBySessionRef.current = {};
       detachedSponsoredTailBySessionRef.current = {};
       loadedHistoryRef.current.clear();
+      setHistoryCompletedSessionIds((prev) => (prev.size ? new Set() : prev));
       // With the rows gone, a kept position would page from where they ended.
       olderHistoryCursorRef.current = {};
       setOlderHistoryCursorBySession((prev) => (Object.keys(prev).length ? {} : prev));
@@ -11429,6 +11483,21 @@ function AgentChatPaneContent({
         loadedHistoryRef.current.delete(sessionId);
       }
     }
+    setHistoryCompletedSessionIds((prev) => {
+      let changed = false;
+      for (const sessionId of prev) {
+        if (!retainedSessionIds.has(sessionId)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const sessionId of prev) {
+        if (retainedSessionIds.has(sessionId)) next.add(sessionId);
+      }
+      return next;
+    });
     setEventsBySession((prev) => pruneSessionRecord(prev, retainedSessionIds));
     setOlderHistoryCursorBySession((prev) => pruneSessionRecord(prev, retainedSessionIds));
     setOlderHistoryLoadingBySession((prev) => pruneSessionRecord(prev, retainedSessionIds));
@@ -11740,7 +11809,8 @@ function AgentChatPaneContent({
     setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: false }));
     setPendingInputsBySession((prev) => ({ ...prev, [sessionId]: [] }));
     setPendingSteersBySession((prev) => ({ ...prev, [sessionId]: [] }));
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor]);
+    clearHistoryCompleted(sessionId);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, clearHistoryCompleted]);
 
   const commitSessionViewState = useCallback((
     sessionId: string,
@@ -12136,6 +12206,15 @@ function AgentChatPaneContent({
       const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
       markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
+      // Only treat a full, readable host snapshot as complete proof that no
+      // buried card exists before the window; cached restores, raw tail
+      // fallbacks, truncated windows, and empty/unreadable reads preserve a
+      // brain-reported `awaitingInput` wait.
+      if (usedSnapshotPath && historyCursor === 0 && !trimmedHead && merged.length > 0) {
+        markHistoryCompleted(sessionId);
+      } else {
+        clearHistoryCompleted(sessionId);
+      }
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
       if (merged === existing) {
@@ -12199,7 +12278,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markLiveHistorySettled]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markHistoryCompleted, markLiveHistorySettled]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -12394,19 +12473,37 @@ function AgentChatPaneContent({
           // The dropped newest rows: paged back down when their place is known.
           applyNewerHistoryCursor(sessionId, droppedNewerCursor);
         }
+        const isDetached = detachedHistorySessionsRef.current.has(sessionId);
         if (merged !== existing) {
           eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: merged };
           setEventsBySession((prev) => ({ ...prev, [sessionId]: merged }));
+        }
+        // Re-derive pending inputs whenever an attached window pulls in older
+        // pages: an open card that sat past the initial snapshot window must
+        // immediately enter `pendingInputsBySession` instead of rendering as
+        // "closed before it was answered" while blocking sends. Skip when
+        // detached so a prefix missing the live tail cannot resurrect an
+        // already-resolved card.
+        const derived = !isDetached ? deriveRuntimeState(merged) : undefined;
+        if (derived && merged !== existing) {
+          setPendingInputsBySession((prev) => (
+            sameDerivedPendingInputs(prev[sessionId], derived.pendingInputs)
+              ? prev
+              : { ...prev, [sessionId]: derived.pendingInputs }
+          ));
+        }
+        if (!isDetached && nextCursor === 0 && merged.length > 0) {
+          markHistoryCompleted(sessionId);
         }
         // `hitResidentCap` above may have just detached this view; the cache
         // write is skipped in that case (see writeAgentChatSessionViewCache).
         writeAgentChatSessionViewCache(
           sessionId,
           merged,
-          undefined,
+          derived,
           nextCursor,
           maxEvents,
-          detachedHistorySessionsRef.current.has(sessionId),
+          isDetached,
         );
       } else {
         writeAgentChatSessionViewCache(
@@ -12468,7 +12565,7 @@ function AgentChatPaneContent({
         setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
       }
     }
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, residentCapsFor, waitBeforeOlderHistoryRetry]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, markHistoryCompleted, residentCapsFor, waitBeforeOlderHistoryRetry]);
 
   /**
    * A detached window rejoined the live tail (`rejoin`): it is the chat's
@@ -12570,8 +12667,16 @@ function AgentChatPaneContent({
       applyNewerHistoryCursor(sessionId, detaches ? plan.newerCursor : null);
       eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: plan.events };
       setEventsBySession((prev) => ({ ...prev, [sessionId]: plan.events }));
+      const derived = !detaches ? deriveRuntimeState(plan.events) : undefined;
+      if (derived) {
+        setPendingInputsBySession((prev) => (
+          sameDerivedPendingInputs(prev[sessionId], derived.pendingInputs)
+            ? prev
+            : { ...prev, [sessionId]: derived.pendingInputs }
+        ));
+      }
       // A detached window is not cached (see writeAgentChatSessionViewCache).
-      writeAgentChatSessionViewCache(sessionId, plan.events, undefined, plan.olderCursor, maxEvents, detaches);
+      writeAgentChatSessionViewCache(sessionId, plan.events, derived, plan.olderCursor, maxEvents, detaches);
     };
     // Set when the window read cannot serve the jump; the older-page walk
     // runs after the in-flight mark below is released.
@@ -21373,7 +21478,7 @@ function AgentChatPaneContent({
       if (
         (blockingPending.length > 0 && !sendRedirectsPending)
         || (blockingPending.length === 0
-          && selectedSession?.awaitingInput === true
+          && selectedSessionHasUnresolvedBrainWait
           // An open device card leaves the text box free: a typed message may be its answer.
           && !sessionPending.some((entry) => isNonBlockingPendingRequest(entry.request))
           // A closed card's answer is on its way: the send waits for it (below).
@@ -23374,6 +23479,7 @@ function AgentChatPaneContent({
     buildNativeControlPayload,
     busy,
     clearPromptSuggestionForSession,
+    selectedSessionHasUnresolvedBrainWait,
     sendToContinuedChat,
     fastMode,
     fastTier,

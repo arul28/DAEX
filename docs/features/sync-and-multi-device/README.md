@@ -1060,12 +1060,14 @@ callers must keep the path inside the project.
   (`MOBILE_SYNC_HEARTBEAT_MISS_LIMIT`).
 - **Cursors** are per host database (`remoteDbVersionBySite` keyed by
   `serverDbSiteId`), so switching hosted projects neither replays nor skips. A
-  batch never splits rows of one `db_version`.
+  batch never splits rows of one `db_version`, except a step over 1 MB: that
+  goes out in parts of whole rows, and only the last part moves the cursor.
 - **Acks.** Batches stay pending until `changeset_ack`; after six failures the
   sender rebuilds from the same `fromDbVersion` with smaller windows (host down
   to 16 rows / 16 KB; iOS down to one row / 4 KB). A phone more than 5,000
   versions behind with ack and chunk support gets one compact `catchup` batch
-  (≤10,000 rows / 4 MiB).
+  (≤10,000 rows / 4 MiB). Once a project's state is over that, the host sends
+  normal batches at once and tries no compact batch again until it restarts.
 - **Command dedupe.** Phone commands are cached by `commandId` (30 min, 512
   entries, plus a persisted journal) so a retry after reconnect does not run
   twice.
@@ -1074,7 +1076,7 @@ callers must keep the path inside the project.
 
 | Sub-protocol | Notes |
 |---|---|
-| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. |
+| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
 | Files | On-demand reads, listings, writes. Desktop-local `external` workspaces are never exposed to phones. |
 | Terminals | Offset-stamped snapshot plus live output behind a snapshot barrier; `sinceOffset` resume; acked, deduped input (`inputId`); the desktop size returns after the last phone leaves. |
 | Chat stream | Per-session `seq` with a 500-event / 2 MB replay buffer; `sinceSeq` replay or snapshot; byte-capped tail snapshot clamped to the client's `maxBytes`; `turnActive` in the ack; `chat_history` paging only for a subscribed session. |

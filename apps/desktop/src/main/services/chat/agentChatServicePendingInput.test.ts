@@ -4,10 +4,12 @@ import {
   createAgentChatService,
   createService,
   flushAllQueuedTranscriptWrites,
+  fs,
   installRealTranscriptParser,
   mockState,
   path,
   readPersistedChatState,
+  tmpRoot,
   waitForEvent,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
@@ -776,110 +778,66 @@ describe("createAgentChatService", () => {
         onEvent: (event: AgentChatEventEnvelope) => after.push(event),
       }).service;
       const sent = () => after.filter((event) => event.event.type === "user_message");
-      const answer = () => restarted.respondToInput({
-        sessionId: session.id,
-        itemId: "cut-off-approval",
-        decision,
-      });
+      const answer = () => restarted.respondToInput({ sessionId: session.id, itemId: "cut-off-approval", decision });
       await answer();
       expect(sent()).toHaveLength(1);
       expect(sent()[0]?.event).toMatchObject({ metadata: { pendingInputAnswer: { itemId: "cut-off-approval" } } });
-      expect(after).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }),
-      }));
+      expect(after).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }) }));
       expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
-      // The turn that waited on the person ends as done, not "Interrupted", and without a chime.
-      expect(after).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }),
-      }));
+      expect(after).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }) }));
       await answer();
       expect(sent()).toHaveLength(1);
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();
     });
 
-    // The reported case: a question waits, the cloud computer sleeps, and the
-    // person answers after it wakes. The answer reaches the agent as a message
-    // that no client draws, with no notice: the answered card is the record.
     it("sends a question's answer after a restart as a hidden message, with no notice", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       await first.service.sendMessage({ sessionId: session.id, text: "Find the missing usage row." }, { awaitDispatch: true });
-      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
-        event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
       void first.service.requestChatInput({
-        chatSessionId: session.id,
-        title: "Sign-in",
-        body: "How did you sign in?",
+        chatSessionId: session.id, title: "Sign-in", body: "How did you sign in?",
         questions: [{ id: "how", header: "Sign-in", question: "How did you sign in?", allowsFreeform: true }],
       }).catch(() => {});
-      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
-        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-      } => event.event.type === "approval_request");
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }> } => event.event.type === "approval_request");
       await flushAllQueuedTranscriptWrites();
       installRealTranscriptParser();
 
-      // Two restarts in a row (a cloud computer that sleeps twice): the chat
-      // still waits on the person after each, until they answer the card.
       first.sessionService.end({ sessionId: session.id, status: "detached" });
       const between = createService({ laneService: first.laneService, sessionService: first.sessionService }).service;
       await between.getChatTranscript({ sessionId: session.id });
       await expect(between.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       first.sessionService.end({ sessionId: session.id, status: "detached" });
       const after: AgentChatEventEnvelope[] = [];
-      const restarted = createService({
-        laneService: first.laneService,
-        sessionService: first.sessionService,
-        onEvent: (event: AgentChatEventEnvelope) => after.push(event),
-      }).service;
+      const restarted = createService({ laneService: first.laneService, sessionService: first.sessionService, onEvent: (event: AgentChatEventEnvelope) => after.push(event) }).service;
       await restarted.getChatTranscript({ sessionId: session.id });
       await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       expect(readPersistedChatState(session.id).awaitingInput).toBe(true);
-      await restarted.respondToInput({
-        sessionId: session.id,
-        itemId: card.event.itemId,
-        decision: "accept",
-        answers: { how: "Inside DAEX" },
-      });
+      await restarted.respondToInput({ sessionId: session.id, itemId: card.event.itemId, decision: "accept", answers: { how: "Inside DAEX" } });
       const sent = after.filter((event) => event.event.type === "user_message");
       expect(sent).toHaveLength(1);
-      expect(sent[0]?.event).toMatchObject({
-        text: expect.stringContaining("Inside DAEX"),
-        metadata: { pendingInputAnswer: { itemId: card.event.itemId } },
-      });
-      expect(after).toContainEqual(expect.objectContaining({
-        event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }),
-      }));
+      expect(sent[0]?.event).toMatchObject({ text: expect.stringContaining("Inside DAEX"), metadata: { pendingInputAnswer: { itemId: card.event.itemId } } });
+      expect(after).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }) }));
       expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
-      // Answered: the chat no longer waits on the person.
       await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
       restarted.forceDisposeAll();
       between.forceDisposeAll();
       first.service.forceDisposeAll();
     });
 
-    // A device card spends credits or uses the person's computers: a restart
-    // must not lose it, and only their own first answer counts.
     it("keeps a device card over a restart, takes one answer to it, and reads only the person's own messages", async () => {
       const events: AgentChatEventEnvelope[] = [];
-      const host = () => ({
-        pickFor: () => null, onPersonMessage: vi.fn(), answerAfterRestart: vi.fn(async () => {}),
-        panel: vi.fn(), set: vi.fn(), askNow: vi.fn(), personChose: vi.fn(),
-      });
+      const host = () => ({ pickFor: () => null, onPersonMessage: vi.fn(), answerAfterRestart: vi.fn(async () => {}), panel: vi.fn(), set: vi.fn(), askNow: vi.fn(), personChose: vi.fn() });
       const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       void first.service.requestChatInput({
-        chatSessionId: session.id,
-        title: "Where should iPhone work run?",
-        body: "Where should iPhone work run?",
-        blocking: false,
+        chatSessionId: session.id, title: "Where should iPhone work run?", body: "Where should iPhone work run?", blocking: false,
         providerMetadata: { applePlanChoice: { v: 1, planId: "where:1", intent: "preview", question: "Where should iPhone work run?", options: [{ id: "machine:57d1000000000000", label: "Mac Studio", costKind: "free" }], where: { kind: "ios", scopes: ["chat"], defaultScope: "chat" } } },
         questions: [{ id: "apple_plan_option", header: "Where", question: "Where should iPhone work run?", options: [{ label: "Mac Studio", value: "machine:57d1000000000000" }] }],
       }).catch(() => {});
-      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
-        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-      } => event.event.type === "approval_request");
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }> } => event.event.type === "approval_request");
       await flushAllQueuedTranscriptWrites();
       installRealTranscriptParser();
 
@@ -889,23 +847,17 @@ describe("createAgentChatService", () => {
       restarted.setDevicePickHost(picks);
       await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       expect(restarted.openDeviceCards(session.id).map((request) => request.itemId)).toEqual([card.event.itemId]);
+      expect(restarted.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual([card.event.itemId]);
 
-      // The card never holds the text box.
       await restarted.sendMessage({ sessionId: session.id, text: "use the mac studio" }, { awaitDispatch: true, author: { kind: "guest", userId: "u2", name: "Guest" } });
       await Promise.resolve();
       expect(picks.onPersonMessage).not.toHaveBeenCalled();
 
       const answer = { sessionId: session.id, itemId: card.event.itemId };
-      // Restored device cards remain user-only consent cards after restart.
       expect(restarted.isUserOnlyPendingInput({ sessionId: session.id, itemId: card.event.itemId })).toBe(true);
-      await expect(
-        restarted.approveToolUseAsAgent({ ...answer, decision: "accept" }),
-      ).rejects.toThrow(/only the user/i);
-      await expect(
-        restarted.approveToolUse({ ...answer, decision: "accept" }),
-      ).rejects.toThrow(/only the user/i);
+      await expect(restarted.approveToolUseAsAgent({ ...answer, decision: "accept" })).rejects.toThrow(/only the user/i);
+      await expect(restarted.approveToolUse({ ...answer, decision: "accept" })).rejects.toThrow(/only the user/i);
       expect(restarted.openDeviceCards(session.id)).toHaveLength(1);
-      // The way a typed "no" answers it.
       await restarted.respondToDaexCard({ ...answer, decision: "decline" });
       await restarted.respondToInput({ ...answer, decision: "accept", answers: { apple_plan_option: ["machine:57d1000000000000"] } });
       expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), "no"]]);
@@ -914,24 +866,17 @@ describe("createAgentChatService", () => {
       first.service.forceDisposeAll();
     });
 
-    // The busy list decides whether a DAEX Cloud computer may sleep: a working
-    // agent counted as waiting is cut off in the middle of its turn.
     it("counts work past or behind an open card as busy, and a card with nothing running as waiting", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       await service.sendMessage({ sessionId: session.id, text: "Run the checks." }, { awaitDispatch: true });
-      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
-        event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
       const clock = vi.spyOn(Date, "now");
       const start = Date.now();
       const agentRuns = async (itemId: string, at: number) => {
         clock.mockReturnValue(at);
-        mockState.emitCodexPayload({
-          jsonrpc: "2.0",
-          method: "item/started",
-          params: { turnId: "turn-1", item: { id: itemId, type: "commandExecution", command: "npm test", cwd: "/tmp", status: "inProgress" } },
-        });
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId: "turn-1", item: { id: itemId, type: "commandExecution", command: "npm test", cwd: "/tmp", status: "inProgress" } } });
         await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "command" && event.event.itemId === itemId);
       };
       try {
@@ -941,12 +886,7 @@ describe("createAgentChatService", () => {
         await agentRuns("same-step", start + 1_000);
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: false }]);
         expect(service.hasKeepAwakeWorkloads()).toBe(false);
-        // A subagent works on while the main agent waits on its card: the computer must stay up for it.
-        const subagent = (method: string, item: Record<string, unknown>) => mockState.emitCodexPayload({
-          jsonrpc: "2.0",
-          method,
-          params: { turnId: "turn-1", item: { type: "collabAgentToolCall", senderThreadId: "thread-1", receiverThreadIds: ["child-1"], ...item } },
-        });
+        const subagent = (method: string, item: Record<string, unknown>) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turnId: "turn-1", item: { type: "collabAgentToolCall", senderThreadId: "thread-1", receiverThreadIds: ["child-1"], ...item } } });
         subagent("item/started", { id: "spawn", tool: "spawnAgent", status: "inProgress", prompt: "Look into it", agentsStates: {} });
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: true }]);
         expect(service.hasKeepAwakeWorkloads()).toBe(true);
@@ -1346,14 +1286,8 @@ describe("createAgentChatService", () => {
 
     it("keeps Codex isBlocking:false as live steering instead of awaiting you", async () => {
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       await service.sendMessage({
         sessionId: session.id,
         text: "Keep going while I answer.",
@@ -1399,6 +1333,9 @@ describe("createAgentChatService", () => {
       expect(summary?.steeringInput).toBe(true);
       expect(readPersistedChatState(session.id).awaitingInput).toBeUndefined();
       expect(readPersistedChatState(session.id).steeringInput).toBeUndefined();
+      // It blocks nothing, but a phone that reconnects must still get the card.
+      expect((await service.listUnresolvedPendingInputEnvelopes(session.id)).envelopes.map((entry) => entry.event))
+        .toEqual([expect.objectContaining({ type: "approval_request", itemId: "codex-steer-1" })]);
     });
 
     it("points pendingInputItemId at a blocking Codex request when a steering card is already live", async () => {
@@ -1587,6 +1524,467 @@ describe("createAgentChatService", () => {
       const summary = await service.getSessionSummary(session.id);
       expect(summary?.steeringInput).not.toBe(true);
       expect(summary?.awaitingInput).not.toBe(true);
+    });
+
+    it("recovers and answers a restart-preserved question buried >2MB behind subagent traffic across desktop, web, and iOS snapshots", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const cardItemId = "deep-question-card-1";
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const baseMs = Date.parse("2026-12-23T08:15:00.000Z");
+      const padding = "p".repeat(650);
+      const lines: string[] = [
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs).toISOString(),
+          sequence: 1,
+          event: { type: "user_message", text: "Audit audio", turnId: "turn-deep-1" },
+        }),
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 1_000).toISOString(),
+          sequence: 2,
+          event: { type: "status", turnStatus: "started", turnId: "turn-deep-1" },
+        }),
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 2_000).toISOString(),
+          sequence: 3,
+          event: {
+            type: "approval_request",
+            itemId: cardItemId,
+            kind: "tool_call",
+            requestKind: "structured_question",
+            description: "Which fix should land first?",
+            detail: {
+              request: {
+                requestId: cardItemId,
+                itemId: cardItemId,
+                source: "codex",
+                kind: "structured_question",
+                title: "Questions",
+                description: "Which fix should land first?",
+                questions: [{ id: "scope", header: "Scope", question: "Which fix should land first?", allowsFreeform: true }],
+                allowsFreeform: true,
+                blocking: true,
+                canProceedWithoutAnswer: false,
+                turnId: "turn-deep-1",
+              },
+            },
+            turnId: "turn-deep-1",
+          },
+        }),
+      ];
+      // >2.4 MB of subagent_progress after the card — past both the 256 KB
+      // desktop/web/iOS snapshot window and the 2 MB transcript tail cap.
+      for (let i = 0; i < 3_000; i += 1) {
+        lines.push(JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + (i + 3) * 1_000).toISOString(),
+          sequence: i + 4,
+          event: {
+            type: "subagent_progress",
+            taskId: "wf-audit",
+            summary: `step ${i}: ${padding}`,
+            turnId: "turn-deep-1",
+          },
+        }));
+      }
+      lines.push(
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 3_005_000).toISOString(),
+          sequence: 3_004,
+          event: { type: "status", turnStatus: "completed", turnId: "turn-deep-1" },
+        }),
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 3_006_000).toISOString(),
+          sequence: 3_005,
+          event: { type: "done", status: "completed", turnId: "turn-deep-1", waitedOnPerson: true },
+        }),
+      );
+      fs.writeFileSync(path.join(transcriptDir, `${session.id}.jsonl`), `${lines.join("\n")}\n`, "utf8");
+      writePersistedChatState(session.id, {
+        ...readPersistedChatState(session.id),
+        awaitingInput: true,
+        eventSequence: 3_005,
+      });
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+
+      // Summary, Desktop (256 KB), Web (128 KB), and iOS (220 KB, separatePinnedEvents)
+      // all agree on the open card immediately after restart.
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({
+        awaitingInput: true,
+        pendingInputItemId: cardItemId,
+      });
+      const desktopSnap = await restarted.getChatEventHistory(session.id, {
+        maxEvents: 250,
+        maxBytes: 256 * 1024,
+        includeLeadingMessage: true,
+      });
+      expect(desktopSnap.events.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(true);
+      const webSnap = await restarted.getChatEventHistory(session.id, {
+        maxEvents: 512,
+        maxBytes: 128 * 1024,
+        includeLeadingMessage: true,
+      });
+      expect(webSnap.events.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(true);
+      const iosSnap = await restarted.getChatEventHistory(session.id, {
+        maxEvents: 2_000,
+        maxBytes: 220 * 1024,
+        turnBoundaryAligned: true,
+        separatePinnedEvents: true,
+      });
+      expect(iosSnap.pinnedEvents?.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(true);
+      expect(iosSnap.events.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(false);
+
+      // Answering the card after restart reaches the agent as a hidden message
+      // with an accepted receipt and clears awaitingInput.
+      await restarted.respondToInput({
+        sessionId: session.id,
+        itemId: cardItemId,
+        decision: "accept",
+        answers: { scope: "Audio route first" },
+      });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({
+          type: "user_message",
+          text: expect.stringContaining("Audio route first"),
+          metadata: { pendingInputAnswer: { itemId: cardItemId } },
+        }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: cardItemId, resolution: "accepted" }),
+      }));
+      await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
+
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
+    it("closes a superseded restart-preserved card with a receipt when a new turn starts, and clears stale awaitingInput when no card exists", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const superseded = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const gone = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const unreadableAtLoad = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const cardId = "superseded-card-1";
+      fs.writeFileSync(
+        path.join(transcriptDir, `${superseded.id}.jsonl`),
+        [
+          {
+            sessionId: superseded.id,
+            timestamp: "2026-12-23T08:15:00.000Z",
+            sequence: 1,
+            event: { type: "approval_request", itemId: cardId, kind: "tool_call", requestKind: "structured_question", description: "Pick one", turnId: "turn-1" },
+          },
+          {
+            sessionId: superseded.id,
+            timestamp: "2026-12-23T08:15:05.000Z",
+            sequence: 2,
+            event: { type: "done", status: "completed", turnId: "turn-1", waitedOnPerson: true },
+          },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        "utf8",
+      );
+      writePersistedChatState(superseded.id, { ...readPersistedChatState(superseded.id), awaitingInput: true, eventSequence: 2 });
+
+      // Gone card: already resolved, yet persisted state and DB attention still claim awaitingInput.
+      fs.writeFileSync(
+        path.join(transcriptDir, `${gone.id}.jsonl`),
+        [
+          {
+            sessionId: gone.id,
+            timestamp: "2026-12-23T08:15:00.000Z",
+            sequence: 1,
+            event: { type: "approval_request", itemId: "already-gone", kind: "tool_call", description: "Done", turnId: "turn-1" },
+          },
+          {
+            sessionId: gone.id,
+            timestamp: "2026-12-23T08:15:02.000Z",
+            sequence: 2,
+            event: { type: "pending_input_resolved", itemId: "already-gone", resolution: "accepted", turnId: "turn-1" },
+          },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        "utf8",
+      );
+      writePersistedChatState(gone.id, { ...readPersistedChatState(gone.id), awaitingInput: true, eventSequence: 2 });
+      const goneRow = first.sessionService.get(gone.id);
+      if (goneRow) {
+        goneRow.attentionSource = "provider_structured";
+        goneRow.attentionMessage = "Waiting on you";
+        goneRow.attentionRequestedAt = "2026-12-23T08:15:00.000Z";
+      }
+
+      const unreadableGzPath = path.join(transcriptDir, `${unreadableAtLoad.id}.jsonl.gz`);
+      fs.rmSync(path.join(transcriptDir, `${unreadableAtLoad.id}.jsonl`), { force: true });
+      fs.writeFileSync(unreadableGzPath, Buffer.from("not-valid-gzip"));
+      writePersistedChatState(unreadableAtLoad.id, { ...readPersistedChatState(unreadableAtLoad.id), awaitingInput: true, eventSequence: 2 });
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+
+      // Stale awaitingInput with no unresolved card clears immediately across summary, roster, and attention.
+      await expect(restarted.getSessionSummary(gone.id)).resolves.not.toMatchObject({ awaitingInput: true });
+      const roster = await restarted.listRosterLiveSessions();
+      expect(roster.find((entry) => entry.sessionId === gone.id)?.awaitingInput).not.toBe(true);
+      expect(first.sessionService.get(gone.id)?.attentionSource).not.toBe("provider_structured");
+
+      // An unreadable transcript at load keeps awaitingInput in memory, then clears both
+      // summary and roster once the transcript becomes readable with no open card.
+      restarted.listPendingInputs({ sessionId: unreadableAtLoad.id });
+      await expect(restarted.getSessionSummary(unreadableAtLoad.id)).resolves.toMatchObject({ awaitingInput: true });
+      expect((await restarted.listRosterLiveSessions()).find((entry) => entry.sessionId === unreadableAtLoad.id)?.awaitingInput).toBe(true);
+      fs.rmSync(unreadableGzPath, { force: true });
+      fs.writeFileSync(
+        path.join(transcriptDir, `${unreadableAtLoad.id}.jsonl`),
+        [
+          { sessionId: unreadableAtLoad.id, timestamp: "2026-12-23T08:15:00.000Z", sequence: 1, event: { type: "approval_request", itemId: "resolved-later", kind: "tool_call", description: "Done", turnId: "turn-1" } },
+          { sessionId: unreadableAtLoad.id, timestamp: "2026-12-23T08:15:02.000Z", sequence: 2, event: { type: "pending_input_resolved", itemId: "resolved-later", resolution: "accepted", turnId: "turn-1" } },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        "utf8",
+      );
+      await expect(restarted.getSessionSummary(unreadableAtLoad.id)).resolves.not.toMatchObject({ awaitingInput: true });
+      expect((await restarted.listRosterLiveSessions()).find((entry) => entry.sessionId === unreadableAtLoad.id)?.awaitingInput).not.toBe(true);
+
+      // Starting a new turn (e.g. side-chat delivery) closes the superseded card cleanly with a receipt.
+      await restarted.sendMessage({ sessionId: superseded.id, text: "Side chat update: proceed anyway." }, { awaitDispatch: true });
+      await waitForEvent(afterEvents, (event): event is AgentChatEventEnvelope =>
+        event.sessionId === superseded.id && event.event.type === "status" && event.event.turnStatus === "started");
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: superseded.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: cardId, resolution: "cancelled" }),
+      }));
+      await expect(restarted.getSessionSummary(superseded.id)).resolves.not.toMatchObject({ awaitingInput: true });
+
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
+    it("tracks multiple restart-preserved cards independently: cancelling one keeps the other, answering one closes the superseded one, and a new turn closes both", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const makeQuestionCard = (sessionId: string, seq: number, itemId: string, question: string) => ({
+        sessionId,
+        timestamp: `2026-12-23T08:15:0${seq}.000Z`,
+        sequence: seq,
+        event: {
+          type: "approval_request",
+          itemId,
+          kind: "tool_call",
+          requestKind: "structured_question",
+          description: question,
+          detail: {
+            request: {
+              requestId: itemId,
+              itemId,
+              source: "codex",
+              kind: "structured_question",
+              title: "Questions",
+              description: question,
+              questions: [{ id: "q1", header: "Choice", question, allowsFreeform: true }],
+              allowsFreeform: true,
+              blocking: true,
+              canProceedWithoutAnswer: false,
+              turnId: "turn-multi-1",
+            },
+          },
+          turnId: "turn-multi-1",
+        },
+      });
+      const seedTwoCards = async (prefix: string) => {
+        const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+        const olderId = `${prefix}-older`;
+        const newerId = `${prefix}-newer`;
+        fs.writeFileSync(
+          path.join(transcriptDir, `${session.id}.jsonl`),
+          [
+            makeQuestionCard(session.id, 1, olderId, "First question?"),
+            makeQuestionCard(session.id, 2, newerId, "Second question?"),
+            {
+              sessionId: session.id,
+              timestamp: "2026-12-23T08:15:05.000Z",
+              sequence: 3,
+              event: { type: "done", status: "completed", turnId: "turn-multi-1", waitedOnPerson: true },
+            },
+          ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+          "utf8",
+        );
+        writePersistedChatState(session.id, { ...readPersistedChatState(session.id), awaitingInput: true, eventSequence: 3 });
+        return { session, olderId, newerId };
+      };
+
+      const cancelOne = await seedTwoCards("cancel");
+      const answerOlder = await seedTwoCards("answer");
+      const newTurn = await seedTwoCards("newturn");
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+
+      // 1. Cancelling the older card keeps the newer card's wait intact.
+      await restarted.respondToInput({ sessionId: cancelOne.session.id, itemId: cancelOne.olderId, decision: "cancel" });
+      await expect(restarted.getSessionSummary(cancelOne.session.id)).resolves.toMatchObject({
+        awaitingInput: true,
+        pendingInputItemId: cancelOne.newerId,
+      });
+
+      // 2. Answering the older card writes its accepted receipt and closes the superseded newer card as cancelled.
+      await restarted.respondToInput({
+        sessionId: answerOlder.session.id,
+        itemId: answerOlder.olderId,
+        decision: "accept",
+        answers: { q1: "Proceed with option A" },
+      });
+      await waitForEvent(afterEvents, (event): event is AgentChatEventEnvelope =>
+        event.sessionId === answerOlder.session.id
+        && event.event.type === "pending_input_resolved"
+        && event.event.itemId === answerOlder.olderId);
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: answerOlder.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: answerOlder.olderId, resolution: "accepted" }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: answerOlder.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: answerOlder.newerId, resolution: "cancelled" }),
+      }));
+
+      // 3. Starting a new turn directly closes BOTH open cards with cancelled receipts.
+      await restarted.sendMessage({ sessionId: newTurn.session.id, text: "Skip both questions and continue." }, { awaitDispatch: true });
+      await waitForEvent(afterEvents, (event): event is AgentChatEventEnvelope =>
+        event.sessionId === newTurn.session.id && event.event.type === "status" && event.event.turnStatus === "started");
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: newTurn.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: newTurn.olderId, resolution: "cancelled" }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: newTurn.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: newTurn.newerId, resolution: "cancelled" }),
+      }));
+
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
+    it("preserves a live DAEX question card across a Claude idle turn, window trimming, sync resume, and restart", async () => {
+      installRealTranscriptParser();
+      const events: AgentChatEventEnvelope[] = [];
+      let resolveInit!: () => void;
+      const initYielded = new Promise<void>((resolve) => { resolveInit = resolve; });
+      let finishTurn1!: () => void;
+      const turn1Gate = new Promise<void>((resolve) => { finishTurn1 = resolve; });
+      let startIdle!: () => void;
+      const idleGate = new Promise<void>((resolve) => { startIdle = resolve; });
+      let closeStream!: () => void;
+      const streamDone = new Promise<void>((resolve) => { closeStream = resolve; });
+      const usage = { input_tokens: 1, output_tokens: 1 };
+
+      const stream = vi.fn(() => (async function* () {
+        yield { type: "system", subtype: "init", session_id: "sdk-live-idle-1", slash_commands: [] };
+        resolveInit();
+        await turn1Gate;
+        yield { type: "assistant", uuid: "a1", message: { id: "m1", content: [{ type: "text", text: "Asked; ending turn 1" }], usage } };
+        yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-live-idle-1", usage };
+        await idleGate;
+        for (let i = 0; i < 12; i += 1) {
+          yield { type: "assistant", uuid: `idle-${i}`, message: { id: `idle-m${i}`, content: [{ type: "tool_use", id: `tool-${i}`, name: "Bash", input: { command: `echo ${i}` } }], usage } };
+          yield { type: "user", message: { content: [{ type: "tool_result", tool_use_id: `tool-${i}`, content: `ok-${i}` }] } };
+        }
+        yield { type: "assistant", uuid: "idle-end", message: { id: "idle-m-end", content: [{ type: "text", text: "Finished idle work" }], usage } };
+        yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-live-idle-1", usage };
+        await streamDone;
+      })());
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream,
+        close: vi.fn(() => closeStream()),
+        sessionId: "sdk-live-idle-1",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as never);
+
+      const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5" });
+      const turnPromise = first.service.runSessionTurn({ sessionId: session.id, text: "Start work" });
+      await initYielded;
+      await waitForEvent(events, (entry): entry is AgentChatEventEnvelope => entry.event.type === "status" && entry.event.turnStatus === "started");
+
+      const askPromise = first.service.requestChatInput({ chatSessionId: session.id, title: "Choose route", body: "Which approach?" });
+      const cardEvent = await waitForEvent(
+        events,
+        (entry): entry is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }> } =>
+          entry.event.type === "approval_request",
+      );
+      const cardItemId = cardEvent.event.itemId;
+      finishTurn1();
+      await turnPromise;
+      expect(first.service.listPendingInputs({ sessionId: session.id }).requests.map((r) => r.itemId)).toEqual([cardItemId]);
+
+      startIdle();
+      await waitForEvent(events, (entry): entry is AgentChatEventEnvelope =>
+        entry.event.type === "done" && typeof entry.event.turnId === "string" && entry.event.turnId.startsWith("claude-idle-"));
+
+      const idleStarted = events.find((entry) =>
+        entry.event.type === "status" && entry.event.turnStatus === "started" && String(entry.event.turnId ?? "").startsWith("claude-idle-"));
+      expect(idleStarted?.event.type === "status" ? idleStarted.event.openPendingInputItemIds : undefined).toEqual([cardItemId]);
+
+      const hasCard = (list: readonly AgentChatEventEnvelope[] | undefined): boolean =>
+        Boolean(list?.some((entry) => entry.event.type === "approval_request" && entry.event.itemId === cardItemId));
+      await expect(first.service.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true, pendingInputItemId: cardItemId });
+      expect(hasCard((await first.service.getChatEventHistory(session.id, { maxEvents: 10 })).events)).toBe(true);
+      expect(hasCard((await first.service.getChatEventHistory(session.id, { maxEvents: 10, separatePinnedEvents: true })).pinnedEvents)).toBe(true);
+      expect(hasCard((await first.service.listUnresolvedPendingInputEnvelopes(session.id)).envelopes)).toBe(true);
+
+      // Simulate brain restart with the flushed transcript & awaitingInput:true still on disk.
+      await flushAllQueuedTranscriptWrites();
+      expect(readPersistedChatState(session.id)?.awaitingInput).toBe(true);
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "sdk-live-idle-1", slash_commands: [] };
+          yield { type: "assistant", uuid: "after-1", message: { id: "after-m1", content: [{ type: "text", text: "Got your answer." }], usage } };
+          yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-live-idle-1", usage };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-live-idle-1",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as never);
+
+      const restarted = createService({ laneService: first.laneService, sessionService: first.sessionService, onEvent: (e: AgentChatEventEnvelope) => afterEvents.push(e) }).service;
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true, pendingInputItemId: cardItemId });
+      await restarted.respondToInput({ sessionId: session.id, itemId: cardItemId, decision: "accept", answers: { answer: "Option A" } });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "user_message", text: expect.stringContaining("Option A"), metadata: { pendingInputAnswer: { itemId: cardItemId } } }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: cardItemId, resolution: "accepted" }),
+      }));
+      restarted.forceDisposeAll();
+      closeStream();
+      first.service.forceDisposeAll();
+      await askPromise.catch(() => {});
     });
   });
 });

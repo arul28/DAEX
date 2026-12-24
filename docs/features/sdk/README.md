@@ -321,7 +321,7 @@ host must render a card for each, or use `fallback: "deny"`. Answer with
 scope). On Claude it records a session override unless the ask sets
 `suppressAlwaysAllowRule`. With `fallback: "deny"` on Codex the transcript still
 records the request and a declined `pending_input_resolved`. `pendingInputs`
-lists what is still waiting (resident state only; empty after a restart). The
+lists what is still waiting, also a request a restart left open. The
 SDK raises `approval_not_found` for an already-settled item.
 `approvalTimeoutMs` is stripped before the wire and enforced in `thread.ts`: an
 approval this client saw that nobody answered in time is declined.
