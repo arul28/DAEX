@@ -11647,42 +11647,32 @@ async function runTool(args: {
   if (name === "pr_get_checks") {
     const prId = assertNonEmptyString(toolArgs.prId, "prId");
     const prSvc = requirePrService(runtime);
-    const { checks, headSha } = await prSvc.getHeadChecks(prId);
+    const { checks, headSha, complete, source } = await prSvc.getHeadChecks(prId);
     // The aggregate travels with the rows so an agent does not have to
     // re-derive "was this verified?" and get it wrong, which is the bug this
     // ticket exists to fix.
     //
-    // Rows that fail or still run decide. A pass needs the PERSISTED verdict
-    // of the same commit: a row-level rollup only sees the flattened checks,
+    // Rows that fail or still run decide. Anything else needs the full verdict
+    // (`computeStatus`): a row-level rollup only sees the flattened checks,
     // not required contexts that never reported, the merge-state
-    // corroboration, or the grace window, all of which live in
-    // `computeStatus`. Reporting the row tally here would let this tool say
-    // "passing" while every human surface says "not run" — on precisely the
-    // surface an autonomous agent reads before merging.
+    // corroboration, or the grace window. Reporting the row tally here would
+    // let this tool say "passing" while every human surface says "not run" —
+    // on precisely the surface an autonomous agent reads before merging.
+    // It is computed now: a refresh can move the stored row to a new commit
+    // and leave the verdict of the one before.
     const { overall, counts } = summarizePrChecks(checks);
-    // Best-effort: `listAll` is a local DB read, but a degraded runtime may not
-    // expose it. Falling back to the row tally is still better than throwing.
-    let summary: { checksStatus?: string; checksReason?: string | null; checksMissingRequired?: string[] | null; headSha?: string | null } | null = null;
-    try {
-      summary = prSvc.listAll?.().find((entry) => entry.id === prId) ?? null;
-    } catch {
-      summary = null;
-    }
-    if (summary?.headSha && headSha && summary.headSha !== headSha) {
-      // An earlier commit's verdict. It can't say which required checks this commit still waits for.
-      summary = overall === "failing" || overall === "pending" || summary.checksStatus === "none" ? null : {
-        checksStatus: "pending",
-        checksReason: `The saved verdict (${summary.checksStatus ?? "unknown"}) is for an earlier commit. The current commit has none yet.`,
-      };
-    } else if (overall === "failing" || overall === "pending") {
-      summary = { ...summary, checksStatus: overall, ...(summary?.checksStatus === overall ? {} : { checksReason: null }) };
-    }
+    const decided = overall === "failing" || overall === "pending";
+    // Without these rows from REST, the status would only repeat the stored verdict.
+    const status = decided || !complete || source !== "rest" ? null : await prSvc.getStatus(prId).catch(() => null);
+    const verdict = decided ? { checksStatus: overall }
+      : status && (status.headSha ?? null) === (headSha || null) ? status
+      : { checksStatus: "pending", checksReason: "No failed check is listed, but the full result for the current commit couldn't be read. Try again in a moment." };
     return {
       success: true,
       prId,
-      checksStatus: summary?.checksStatus ?? overall,
-      checksReason: summary?.checksReason ?? null,
-      checksMissingRequired: summary?.checksMissingRequired ?? [],
+      checksStatus: verdict.checksStatus,
+      checksReason: "checksReason" in verdict ? verdict.checksReason ?? null : null,
+      checksMissingRequired: "checksMissingRequired" in verdict ? verdict.checksMissingRequired ?? [] : [],
       checksCounts: counts,
       checks: checks.map(mapCheckToSummary),
     };

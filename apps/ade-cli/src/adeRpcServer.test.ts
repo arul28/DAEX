@@ -909,14 +909,15 @@ describe("adeRpcServer", () => {
   });
 
   it.each([
-    ["head", "passing", { status: "in_progress", conclusion: null }, "pending"],
-    ["head", "passing", { status: "completed", conclusion: "failure" }, "failing"],
-    ["earlier", "passing", { status: "completed", conclusion: "success" }, "pending"],
-    ["head", "not_run", { status: "completed", conclusion: "success" }, "not_run"],
-  ])("pr_get_checks: %s commit saved as %s, check now %o, answers %s", async (savedFor, saved, check, expected) => {
+    ["running", { status: "in_progress", conclusion: null }, { headSha: "head", checksStatus: "passing" }, "pending"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "head", checksStatus: "passing" }, "passing"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "head", checksStatus: "not_run" }, "not_run"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "earlier", checksStatus: "passing" }, "pending"],
+    ["green", { status: "completed", conclusion: "success" }, null, "pending"],
+  ])("pr_get_checks: %s rows %o with the status %o answer %s", async (_rows, check, status, expected) => {
     const { runtime } = createRuntime();
-    runtime.prService.getHeadChecks = vi.fn(async () => ({ headSha: "head", checks: [{ name: "ci / unit", appSlug: "github-actions", ...check }] }));
-    runtime.prService.listAll = vi.fn(() => [{ id: "pr-1", headSha: savedFor, checksStatus: saved }]);
+    runtime.prService.getHeadChecks = vi.fn(async () => ({ headSha: "head", complete: true, source: "rest", checks: [{ name: "ci", ...check }] }));
+    runtime.prService.getStatus = vi.fn(async () => status ?? Promise.reject(new Error("no answer")));
     const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
     await initialize(handler, { role: "cto" });
     expect((await callTool(handler, "pr_get_checks", { prId: "pr-1" })).checksStatus).toBe(expected);
