@@ -1689,6 +1689,7 @@ func ctoTaskVerb(_ snapshot: WorkSubagentSnapshot) -> String {
   guard snapshot.startNotLoaded else { return "Started a new task" }
   switch snapshot.status {
   case .running: return "Working on"
+  case .standby: return "Standing by"
   case .succeeded: return "Finished"
   case .failed: return "Failed"
   case .stopped: return "Stopped"
@@ -1760,6 +1761,7 @@ struct CtoSpawnRowsView: View {
     if count(.running) > 0 { return (noun, "\(count(.running)) running", "circle.dotted", ADEColor.accent) }
     if count(.failed) > 0 { return (noun, "\(count(.failed)) failed", "exclamationmark.circle", ADEColor.warning) }
     if count(.stopped) > 0 { return (noun, "\(count(.stopped)) stopped", "stop.circle", ADEColor.textSecondary) }
+    if count(.standby) > 0 { return (noun, "\(count(.standby)) standing by", "circle.dotted", ADEColor.textSecondary) }
     return (noun, "done", "checkmark.circle", ADEColor.success)
   }
 
@@ -1823,6 +1825,7 @@ private struct CtoHelperLine: View {
   private var statusWord: String {
     switch snapshot.status {
     case .running: return "running"
+    case .standby: return "standing by"
     case .succeeded: return "done"
     case .failed: return "failed"
     case .stopped: return "stopped"

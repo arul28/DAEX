@@ -948,14 +948,16 @@ extension SyncService {
   }
 
   /// Wakes the cloud box behind an account machine before the phone dials
-  /// it, through the machine the phone is on now, else through another
-  /// connected machine that can send cloud commands, else through the
-  /// account server itself. `name` is the computer's name for the failure
-  /// message. A computer that lost its DAEX sign-in is refused, awake or not:
+  /// it. The phone asks the account server itself. Only when it cannot reach
+  /// the server does it ask a connected computer to: each one of those that
+  /// does not answer costs up to two minutes. `name` is the computer's name
+  /// for the failure message. A computer that lost its DAEX sign-in is refused, awake or not:
   /// nothing reaches it before "Sign in again".
   func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
+    let direct = await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason)
+    guard case .unreachable(let message) = direct else { return direct }
     // Each way is tried in turn: a computer that could not send it (an
     // older one, one whose own server call failed) leaves it to the next.
     if cloudSupported, connectionState == .connected,
@@ -993,8 +995,55 @@ extension SyncService {
         return .started
       }
     }
-    // No connected computer sent it: the phone asks the account server.
-    return await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason)
+    return .failed(message)
+  }
+
+  /// A computer's own word over its link that it goes to sleep (`cloud_rest`),
+  /// or its hello that it is up. The account's list says the same only a few
+  /// seconds later. Without this mark the phone dialed the sleeping computer
+  /// over and over and said it could not be reached.
+  func noteCloudRestAnnounced(fleetKey: String, goingAway: SyncHostLiveGoingAway?) {
+    guard isCloudFleetKey(fleetKey),
+          let accountKey = cloudAccountMachineKey(fleetKey: fleetKey)?.lowercased() else { return }
+    guard goingAway?.reason == .cloudRest else {
+      // It answered, so a mark from before is over. A dropped link says nothing.
+      if cloudRestAnnouncedAt.removeValue(forKey: accountKey) != nil { refreshCloudServerIfStale(force: true) }
+      return
+    }
+    guard cloudRestAnnouncedAt[accountKey] == nil else { return }
+    let announcedAt = Date()
+    cloudRestAnnouncedAt[accountKey] = announcedAt
+    markAnnouncedCloudRests(newList: false)
+    machineFleet?.cloudServerChanged()
+    objectWillChange.send()
+    // The announcement is good for a minute (a sleep can be called off). Then
+    // the account's list decides, and a computer that stayed up is dialed.
+    // A list that can't be read decides nothing: the mark stays another minute.
+    Task { @MainActor [weak self] in
+      while true {
+        try? await Task.sleep(for: .seconds(syncHostGoingAwayExpirySeconds))
+        guard let self, self.cloudRestAnnouncedAt[accountKey] == announcedAt else { return }
+        self.cloudRestAnnouncedAt[accountKey] = nil
+        await self.refreshCloudServerInstances()
+        guard self.cloudServerLastReadFailed else { break }
+        guard self.cloudRestAnnouncedAt[accountKey] == nil else { return }
+        self.cloudRestAnnouncedAt[accountKey] = announcedAt
+      }
+      if self?.focusedMachineKey == fleetKey { self?.focusedMachineMayAnswer() }
+    }
+  }
+
+  /// Computers that announced their sleep read `stopping` while the account's
+  /// list still says running. Once the list says so itself, the mark is done:
+  /// a later "running" there is a real wake. `newList` is false for the list
+  /// from before the announcement, which ends no mark.
+  func markAnnouncedCloudRests(newList: Bool = true) {
+    let next = cloudServerInstances.map { box in
+      guard let key = box.machineKey?.lowercased(), cloudRestAnnouncedAt[key] != nil else { return box }
+      if newList, box.status != "running", !box.saidItRests { cloudRestAnnouncedAt[key] = nil }
+      return box.goingToSleep()
+    }
+    if next != cloudServerInstances { cloudServerInstances = next }
   }
 
   /// Single wake chokepoint for a DAEX Cloud computer on this phone. Every
@@ -1039,6 +1088,7 @@ extension SyncService {
     if let instance = cloudServerInstance(fleetKey: fleetKey) {
       return instance.isResting || instance.isGone
     }
+    if let key = cloudAccountMachineKey(fleetKey: fleetKey)?.lowercased(), cloudRestAnnouncedAt[key] != nil { return true }
     return cloudServerReadFinished && !cloudServerLastReadFailed
   }
 
@@ -1053,6 +1103,7 @@ extension SyncService {
     if let instance = cloudServerInstances.first(where: { $0.machineKey?.lowercased() == key }) {
       return instance.isResting || instance.isGone
     }
+    if cloudRestAnnouncedAt[key] != nil { return true }
     if cloudSavedChats.contains(where: { $0.machineKey.lowercased() == key && $0.computer?.isDeleted == true }) {
       return true
     }
@@ -1093,6 +1144,8 @@ enum CloudWakeResult: Equatable {
   case started
   /// It cannot wake now; the message says why, in words for the person.
   case failed(String)
+  /// The phone could not ask the account server at all; the message says so.
+  case unreachable(String)
   /// Not a cloud computer, or the account changed meanwhile: nothing to say.
   case skipped
 }
@@ -1478,6 +1531,7 @@ extension SyncService {
     }
     // An account switch while it read: the answer is the old account's.
     guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
+    let restingFocusedKey = focusedMachineKey.flatMap { isCloudFleetMachineResting($0) ? $0 : nil }
     let previousReadFailed = cloudServerLastReadFailed
     let nextReadFailed = instances == nil
     cloudServerLastReadFailed = nextReadFailed
@@ -1544,6 +1598,13 @@ extension SyncService {
       resolveCloudMachineKeys()
     }
     machineFleet?.cloudServerChanged()
+    // It woke somewhere else since the last list: dial it now. Only on that
+    // change, so a computer that is up but does not answer is not dialed after
+    // each read.
+    if instances != nil, let restingFocusedKey, restingFocusedKey == focusedMachineKey,
+       !isCloudFleetMachineResting(restingFocusedKey) {
+      focusedMachineMayAnswer()
+    }
     probeFocusedLinkIfCloudComputerRests()
     leaveDeletedFocusedCloudComputer()
   }
@@ -1658,7 +1719,7 @@ extension SyncService {
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake server reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization
-    else { return .failed("Sign in to \(Brand.name) to wake \(name).") }
+    else { return .unreachable("Sign in to \(Brand.name) to wake \(name).") }
     var listed = false
     let previous = cloudServerInstances
     do {
@@ -1709,7 +1770,10 @@ extension SyncService {
       case .refused(_, let message, _): return .failed(message)
       case .computerLimit(let limit): return .failed(limit.headline)
       case .inviteRefused(_, let message): return .failed(message)
-      case .transport: return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")
+      case .transport:
+        // After a good list the start was asked for: another way would ask twice.
+        let message = "\(Brand.cloudName) did not answer. Check the connection and try again."
+        return listed ? .failed(message) : .unreachable(message)
       case .unreadable: return .failed("\(Brand.cloudName) sent an answer this app can't read.")
       case .server(let status, let message):
         return .failed(message ?? "\(Brand.cloudName) could not wake \(name) (error \(status)).")
@@ -1938,7 +2002,7 @@ extension SyncService {
           if lastPhase != phase { onPhase(phase); lastPhase = phase }
           switch await pairRestingCloudMachine(fleetKey: fleetKey, name: name, waking: waking, waitsForStart: waking) {
           case .started: paired = true
-          case .failed(let message): pairingFailure = message
+          case .failed(let message), .unreachable(let message): pairingFailure = message
           case .skipped:
             // Paired meanwhile (the project's auto-pairing), or not up yet.
             paired = hasSavedFleetPairing(fleetKey)

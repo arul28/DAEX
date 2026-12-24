@@ -49,7 +49,6 @@ export type AdeProjectSnapshot = {
   health: AdeHealthIssue[];
   cleanup: AdeCleanupResult;
   config: {
-    sharedPath: string;
     localPath: string;
     secretPath: string;
     trust: {

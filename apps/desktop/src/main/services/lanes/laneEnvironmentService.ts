@@ -186,6 +186,12 @@ async function secureCopyPath(
   }
 }
 
+/** Older templates copy DAEX's own settings file. It is in DAEX's home now, and a lane has no use for the old one. */
+function isDaexSettingsFile(projectRoot: string, source: string): boolean {
+  const inProject = path.relative(projectRoot, path.resolve(projectRoot, source.replace(/\\/g, "/")));
+  return /^\.(ade|daex)[\\/]local(\.secret)?\.yaml$/i.test(inProject);
+}
+
 /**
  * Says on a copy step what it skipped: as its note, and before what its label
  * said. File names come first because the iPhone cuts a label to one line.
@@ -703,6 +709,7 @@ export function createLaneEnvironmentService({
   ): Promise<string[]> {
     const missing: string[] = [];
     for (const file of envFiles) {
+      if (isDaexSettingsFile(projectRoot, file.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
@@ -764,7 +771,7 @@ export function createLaneEnvironmentService({
   }
 
   // Any command runs here, like the setup script beside it. Both come only
-  // from this machine's `.ade/local.yaml` (a lane template or the project's
+  // from this machine's `local.yaml` (a lane template or the project's
   // lane config), never from the repo, so an allowlist guarded nothing and
   // only stopped tools it did not list (uv, pod, mise, make, …).
   function classifyPureLockfileNodeInstallCommand(
@@ -965,6 +972,7 @@ export function createLaneEnvironmentService({
     mountPoints: LaneMountPointConfig[]
   ): Promise<void> {
     for (const mp of mountPoints) {
+      if (isDaexSettingsFile(path.dirname(adeDir), path.join(adeDir, mp.source))) continue;
       const sourcePath = resolveCheckedPath(adeDir, mp.source, logger, "lane_env_init.mount_source_path_escape", { source: mp.source, adeDir }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
@@ -997,6 +1005,7 @@ export function createLaneEnvironmentService({
     const missing: string[] = [];
     const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
+      if (isDaexSettingsFile(projectRoot, cp.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
 

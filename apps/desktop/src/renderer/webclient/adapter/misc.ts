@@ -1950,8 +1950,9 @@ function projectConfigSnapshot(rootPath: string): Record<string, unknown> {
     validation: { ok: true, errors: [], warnings: [] },
     trust: { sharedHash: "", localHash: "" },
     paths: {
-      sharedPath: rootPath ? `${rootPath}/.ade/config.json` : "",
-      localPath: rootPath ? `${rootPath}/.ade/local.json` : "",
+      // The settings files are in DAEX's home on that computer, which this page cannot name.
+      sharedPath: "",
+      localPath: "",
     },
   };
 }
