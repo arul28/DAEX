@@ -1744,7 +1744,7 @@ export async function createAdeRuntime(args: {
     // that doesn't answer holds one read, not all of them.
     const laneTrashSweepTimer = setTimeout(() => void (async () => {
       const elsewhere = process.platform === "win32"
-        ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type = 'worktree'", [projectId])
+        ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
         : [];
       const folders = new Set([paths.worktreesDir, ...elsewhere.map((lane) => path.dirname(lane.worktree_path))].map((folder) => path.resolve(folder)));
       for (const folder of folders) await sweepLaneDeletingTrash(folder, logger);
