@@ -595,16 +595,17 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
     try await withService { service, database in
       func shown() async throws -> TerminalSessionSummary? { try await service.fetchSession(id: "session-1") }
       let dbVersion = database.currentDbVersion()
+      let atTap = database.fetchSession(id: "session-1")
       let tap = PendingSessionSettleIntent.settle(uptime: ProcessInfo.processInfo.systemUptime, timestamp: "2026-08-10T12:00:00.000Z")
 
       service.beginPendingSessionSettleForTesting(tap, for: "session-1")
-      service.showAccountEdit(.settled(false), sessionId: "session-1")
+      service.showAccountEdit(.settled(false), on: atTap)
       var row = try await shown()
       XCTAssertNil(row?.settledAt, "an older settle in flight must not hide a newer unsettle")
 
-      service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), sessionId: "session-1")
-      service.showAccountEdit(.settled(true), sessionId: "session-1")
-      service.showAccountEdit(.snoozedUntil(nil), sessionId: "session-1")
+      service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), on: atTap)
+      service.showAccountEdit(.settled(true), on: atTap)
+      service.showAccountEdit(.snoozedUntil(nil), on: atTap)
       service.resetSessionOverlaysForTesting()
       service.accountSessionEdits = AccountSessionEdits.saved()
       row = try await shown()
@@ -619,7 +620,7 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       _ = try await shown()
       XCTAssertTrue(service.accountSessionEdits.isEmpty)
 
-      service.showAccountEdit(.settled(true), sessionId: "session-1")
+      service.showAccountEdit(.settled(true), on: atTap)
       service.beginPendingSessionSettleForTesting(.unsettle(uptime: ProcessInfo.processInfo.systemUptime), for: "session-1")
       row = try await shown()
       XCTAssertNil(row?.settledAt, "an older account settle must not hide a newer live unsettle")

@@ -17690,11 +17690,12 @@ final class SyncService: ObservableObject {
   /// computer's rows are this phone's own copy, so show it on them too until
   /// that computer is back and makes the change itself. Shown, never written:
   /// that copy replicates, and an older tap here would undo a newer one made
-  /// on another device.
-  func showAccountEdit(_ edit: CloudSessionEdit, sessionId: String) {
-    guard let row = database.fetchSession(id: sessionId) else { return }
+  /// on another device. `row` is that copy as read at the tap: by the time the
+  /// account answers, another project can be open and the row out of reach.
+  func showAccountEdit(_ edit: CloudSessionEdit, on row: TerminalSessionSummary?) {
+    guard let row else { return }
     // The newest tap wins over one still in flight when the computer left.
-    if case .settled = edit { pendingSessionSettleStates.forget(sessionId) }
+    if case .settled = edit { pendingSessionSettleStates.forget(row.id) }
     accountSessionEdits.note(edit, on: row)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
   }
