@@ -178,7 +178,7 @@ type HeldLaunch = {
   brainReadAt: number;
   sizeReadAt: number;
   goneSince: number | null;
-  /** This attempt's clock is this app's. False for a found launch until it begins again: its times are the server's. */
+  /** This app began this attempt, so its times are this app's. Else they are the server's. */
   ownClock: boolean;
   serverMessages: CloudLaunchMessage[];
   waiting: WaitingMessage[];
@@ -834,7 +834,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (server && server.instanceId !== record.snapshot.cloud.instanceId) {
       // A Retry on another device replaced the computer, or has no new one.
       record.elsewhere = true;
-      beginAgain(record);
+      beginAgain(record, server);
       take(record, server);
       return true;
     }
@@ -1083,7 +1083,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       complete(known);
       return;
     }
-    beginAgain(known);
+    beginAgain(known, server);
     take(known, server);
   };
 
@@ -1127,7 +1127,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     return held.get(launchId) ?? null;
   };
 
-  const beginAgain = (record: HeldLaunch): void => {
+  /** `server`: a Retry on another device, with the times of the server. Without it, the Retry of this app. */
+  const beginAgain = (record: HeldLaunch, server?: CloudLaunchRecord): void => {
     const { snapshot } = record;
     record.attempt = {};
     record.clonedAt = null;
@@ -1136,8 +1137,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     snapshot.phase = "running";
     snapshot.laneCreated = false;
     snapshot.error = null;
-    snapshot.startedAt = nowIso();
-    record.ownClock = true;
+    record.ownClock = !server;
+    // The server keeps no start of a Retry: its last change is the nearest time while it goes on.
+    snapshot.startedAt = server ? new Date(server.state === "failed" ? server.createdAt : server.updatedAt).toISOString() : nowIso();
     snapshot.endedAt = null;
     delete snapshot.cloud.refusal;
     delete snapshot.cloud.fix;
