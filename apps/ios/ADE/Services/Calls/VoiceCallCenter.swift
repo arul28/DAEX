@@ -109,14 +109,12 @@ final class VoiceCallCenter: NSObject, ObservableObject {
       MainActor.assumeIsolated {
         guard let self else { return }
         let session = AVAudioSession.sharedInstance()
-        switch reason {
-        case .override:
+        if reason == .override {
           if let port = session.currentRoute.outputs.first?.portType, port == .builtInSpeaker || port == .builtInReceiver {
             self.wantsSpeaker = port == .builtInSpeaker
           }
-        case .oldDeviceUnavailable, .categoryChange:
-          if self.audioIsActive { self.applySpeakerIfBuiltIn(session) }
-        default: break
+        } else if self.audioIsActive {
+          self.applySpeakerIfBuiltIn(session)
         }
         self.readOutput()
       }

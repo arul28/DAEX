@@ -90,7 +90,9 @@ final class VoiceCallTests: XCTestCase {
     XCTAssertEqual(book.changed(serverChannel, state: \.state), .unchanged)
     XCTAssertTrue(book.activeOpen(state: \.state) === offerChannel)
 
-    // Closing the last open channel signals `.down`.
+    // Closing the last open channel signals `.down`, even if another channel is stuck connecting.
+    let stuckChannel = FakeChannel(.connecting)
+    XCTAssertFalse(book.attach(stuckChannel, state: \.state))
     offerChannel.state = .closed
     XCTAssertEqual(book.changed(offerChannel, state: \.state), .down)
     XCTAssertNil(book.activeOpen(state: \.state))

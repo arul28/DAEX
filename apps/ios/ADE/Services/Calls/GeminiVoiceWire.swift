@@ -57,8 +57,7 @@ enum GeminiVoiceWire {
       return .audio
     case "function_call":
       guard let name = raw["name"] as? String, !name.isEmpty else { return nil }
-      let callId = (raw["call_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        ?? "call_\(Int(Date().timeIntervalSince1970 * 1000))"
+      let callId = (raw["call_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "call_\(UUID().uuidString)"
       let arguments = raw["arguments"] as? [String: Any] ?? [:]
       return .toolCall(GeminiVoiceToolCall(
         callId: callId,

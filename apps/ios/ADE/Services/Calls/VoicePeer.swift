@@ -278,10 +278,6 @@ struct VoicePeerChannels<Channel: AnyObject> {
         preferred = fallback
         return .unchanged
       }
-      if let pending = all.last(where: { state($0) == .connecting }) {
-        preferred = pending
-        return .unchanged
-      }
       preferred = nil
       return .down
     case .connecting:
