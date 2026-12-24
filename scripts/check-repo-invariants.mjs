@@ -1558,7 +1558,7 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const names = [...declared.keys()].flatMap((name) => ["-e", name]);
   const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
   for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
-    if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*$)/.test(line)) continue;
+    if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*(?:\/\/.*)?$)/.test(line)) continue;
     for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
   }
   return [...declared]
