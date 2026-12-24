@@ -121,7 +121,10 @@ import {
   type CloudBotLaunchRequest,
   type CloudRunnerLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
-import type { CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamStart, CloudUpstreamTask } from "../../../account-directory/src/cloud/contract";
+import type {
+  CloudUpstreamGithub, CloudUpstreamGithubDisconnected, CloudUpstreamGithubSignIn, CloudUpstreamGithubStart, CloudUpstreamGithubStarted,
+  CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamJoin, CloudUpstreamJoinAnswer, CloudUpstreamStart, CloudUpstreamTask,
+} from "../../../account-directory/src/cloud/contract";
 import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
@@ -524,6 +527,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** One issue with its text and comments. A refusal says why it is not offered. */
     upstreamIssue: (repo: string, number: number) =>
       request<CloudUpstreamIssueDetail>("GET", `${CLOUD_PATHS.upstreamIssue}?repo=${encodeURIComponent(repo)}&number=${number}`, { conditional: true }),
+    upstreamJoin: (join: CloudUpstreamJoin) => request<CloudUpstreamJoinAnswer>("POST", CLOUD_PATHS.upstreamProjects, { body: join }),
+    upstreamGithub: () => request<CloudUpstreamGithub>("GET", CLOUD_PATHS.upstreamGithub),
+    upstreamGithubConnect: (start: CloudUpstreamGithubStart) => request<CloudUpstreamGithubStarted>("POST", CLOUD_PATHS.upstreamGithub, { body: start }),
+    upstreamGithubSignIn: (id: string) => request<CloudUpstreamGithubSignIn>("GET", `${CLOUD_PATHS.upstreamGithubSignIn}?id=${encodeURIComponent(id)}`),
+    upstreamGithubDisconnect: () => request<CloudUpstreamGithubDisconnected>("DELETE", CLOUD_PATHS.upstreamGithub),
     upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**
      * Enter a friend's invite (a link or the code) for this account

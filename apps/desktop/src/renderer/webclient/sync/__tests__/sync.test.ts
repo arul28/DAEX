@@ -1734,8 +1734,10 @@ describe("browser sync connection and client", () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
     let hostUp = true;
     let answersPing = true;
+    let answersHello = true;
     const script = createSocketFactory((socket, envelope) => {
       if (envelope.type === "hello") {
+        if (!answersHello) return;
         if (hostUp) socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
         else socket.close(4501, "Host offline");
       } else if (envelope.type === "heartbeat" && answersPing) {
@@ -1766,12 +1768,22 @@ describe("browser sync connection and client", () => {
     hostUp = false;
     script.sockets.at(-1)!.close(1006, "network");
     await vi.advanceTimersByTimeAsync(190_000);
-    const dials = script.sockets.length;
+    let dials = script.sockets.length;
     // A look at another tab for a moment is no reason to dial.
     visibility.setVisibility("hidden");
     visibility.setVisibility("visible");
     await vi.advanceTimersByTimeAsync(1_010);
     expect(script.sockets).toHaveLength(dials);
+    // The wait ends during such looks: the dial that is due goes out, and the next wait stays long.
+    for (let look = 0; look < 6; look += 1) {
+      visibility.setVisibility("hidden");
+      await vi.advanceTimersByTimeAsync(5_000);
+      visibility.setVisibility("visible");
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(script.sockets.length).toBeLessThanOrEqual(dials + 2);
+    dials = script.sockets.length;
     hostUp = true;
     network.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(1_010);
@@ -1795,6 +1807,21 @@ describe("browser sync connection and client", () => {
     await vi.advanceTimersByTimeAsync(12_000);
     expect(link.closedWith?.code).toBe(4008);
     expect(script.sockets.at(-1)).not.toBe(link);
+    expect(state()).toBe("connected");
+
+    // The network comes back while a dial is out, and that dial still fails: the next one goes soon.
+    hostUp = false;
+    script.sockets.at(-1)!.close(1006, "network");
+    await vi.advanceTimersByTimeAsync(190_000);
+    answersHello = false;
+    const dialsBefore = script.sockets.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(script.sockets).toHaveLength(dialsBefore + 1);
+    network.dispatchEvent(new Event("online"));
+    answersHello = true;
+    hostUp = true;
+    script.sockets.at(-1)!.close(4501, "Host offline");
+    await vi.advanceTimersByTimeAsync(2_010);
     expect(state()).toBe("connected");
     connection.dispose();
   });
@@ -3560,6 +3587,7 @@ describe("browser sync connection and client", () => {
     await completeRelayReadyV2AfterOpen(script.sockets, 0);
     await initialConnect;
     client.subscribeChat("chat-1", {}, {});
+    client.subscribeChat("chat-opened", { maxBytes: 4_096, firstMaxBytes: 1_024 }, {});
     client.subscribeTerminal("term-1", {}, {});
     await flush();
     script.sockets[0].close(1006, "network");
@@ -3573,6 +3601,18 @@ describe("browser sync connection and client", () => {
       sessionId: "chat-1",
       sinceSeq: 5,
     });
+    // The history read that made a small first snapshot enough is over: the reconnect asks for the full one.
+    const openedSubscribes = script.sockets.slice(0, 2).map((socket) => socket.sent.find((envelope) => (
+      envelope.type === "chat_subscribe" && (envelope.payload as { sessionId: string }).sessionId === "chat-opened"
+    ))?.payload);
+    expect(openedSubscribes).toEqual([
+      { sessionId: "chat-opened", maxBytes: 1_024 },
+      { sessionId: "chat-opened", maxBytes: 4_096 },
+    ]);
+    // A history read that failed needs the rows before the last one that came in.
+    client.subscribeChat("chat-1", { fromStart: true }, {});
+    await flush();
+    expect(resent.filter((envelope) => envelope.type === "chat_subscribe").at(-1)?.payload).toEqual({ sessionId: "chat-1" });
     expect(resent.find((envelope) => envelope.type === "terminal_subscribe")?.payload).toMatchObject({
       sessionId: "term-1",
       sinceOffset: 42,

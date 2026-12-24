@@ -1,7 +1,7 @@
 /**
  * DAEX Upstream's routes: `/upstream` (the page), `/upstream/tasks` (every
- * open task), `/upstream/:owner/:name/:number` (one issue, ready to launch),
- * and `…/chat/:laneId[/:sessionId]` (a chat of the task on that issue).
+ * open task), `/upstream/add` (a project joins),
+ * `/upstream/:owner/:name/:number` (one issue, ready to launch), and `…/chat/:laneId[/:sessionId]` (a chat of the task on that issue).
  *
  * An Upstream task never opens a project tab: the repository is somebody
  * else's. Every click on such a chat, from a list, a notification or a link,
@@ -11,6 +11,7 @@ import type { CloudAccountState } from "../../../account-directory/src/cloud/con
 
 export const UPSTREAM_ROUTE = "/upstream";
 export const UPSTREAM_TASKS_ROUTE = "/upstream/tasks";
+export const UPSTREAM_ADD_ROUTE = "/upstream/add";
 
 export type UpstreamIssueRef = { repo: string; number: number };
 /** A chat of a task. The task's lane has the id of its first chat. */

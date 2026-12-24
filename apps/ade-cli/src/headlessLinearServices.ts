@@ -8,6 +8,7 @@ import { githubRepoRefFromRemoteUrl } from "../../desktop/src/shared/githubRemot
 import { STEER_NO_LONGER_QUEUED_MESSAGE } from "../../desktop/src/shared/steerOrder";
 import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, diagnoseRepoCreateAccess, gateAppCandidates } from "../../desktop/src/shared/github/githubAppGrant";
 import { createGithubAccountAppCredential } from "../../desktop/src/main/services/github/githubAccountAppCredential";
+import { createGithubUpstreamCredential } from "../../desktop/src/main/services/github/githubUpstreamCredential";
 import { ACCOUNT_SCOPE_ALL } from "../../desktop/src/shared/accountSettingsScope";
 import { GITHUB_CONNECT_MODE_SETTING_KEY } from "../../desktop/src/shared/githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "../../desktop/src/main/services/github/githubSessionEnv";
@@ -830,6 +831,8 @@ export function createHeadlessGitHubService(
     resolveAccountProjectId?: ((daexSlug?: string | null) => Promise<string | null> | string | null) | null;
     /** Optional machine key for publish confirm-computer calls. */
     getMachineKey?: (() => string | null | undefined) | null;
+    /** Leaves out the person's DAEX Upstream sign-in, for a caller that treats it apart. */
+    withoutUpstream?: boolean;
   } = {},
 ): HeadlessGitHubService {
   const originReader = createGithubOriginReader(projectRoot, logger, 2_000);
@@ -875,6 +878,9 @@ export function createHeadlessGitHubService(
     },
   });
   // --- end account_app
+  // DAEX Upstream's GitHub sign-in: a cloud computer's last answer, when the
+  // account keeps no other GitHub login (githubUpstreamCredential.ts).
+  const upstreamGithub = createGithubUpstreamCredential({ ...options, ...(options.withoutUpstream ? { getAccountAccessToken: null } : {}), readRepo: detectRepo, logger });
   const tokenKey = "github.token.v1";
   let cachedStatus: Awaited<
     ReturnType<HeadlessGitHubService["getStatus"]>
@@ -983,7 +989,7 @@ export function createHeadlessGitHubService(
       // so the account's App sign-in never serves this ownerless pick.
       account_app: () => null,
       account_gh: () => {
-        const token = ghAccountSync.readAccountToken();
+        const token = ghAccountSync.readAccountToken() ?? upstreamGithub.peekToken();
         return token
           ? { ...ghFallback, token, source: "account_gh", patTokenStored }
           : null;
@@ -1018,7 +1024,7 @@ export function createHeadlessGitHubService(
     if (cliOnly()) {
       const gh = await Promise.resolve(options.ghAuthTokenProvider?.() ?? ghAuthTokenAsync());
       ghAccountSync.noteLocalGhToken(gh.token, { expiring: gh.expiring, expiresAt: gh.expiresAt });
-      return githubCliCredentialInventory(gh, ghAccountSync.readAccountToken());
+      return githubCliCredentialInventory(gh, ghAccountSync.readAccountToken() ?? (gh.token ? null : await upstreamGithub.readToken()));
     }
     const patToken = await readStoredPatTokenAsync();
     const patTokenStored = Boolean(patToken);
@@ -1039,7 +1045,8 @@ export function createHeadlessGitHubService(
     // A different gh token than last time (a sign-in, sign-out, refresh or
     // switch) is reconciled with the account now; the same token costs nothing.
     ghAccountSync.noteLocalGhToken(gh.token, { expiring: gh.expiring, expiresAt: gh.expiresAt });
-    const accountGhToken = ghAccountSync.readAccountToken();
+    const accountGhToken = ghAccountSync.readAccountToken()
+      ?? (environmentToken || gh.token || patToken ? null : await upstreamGithub.readToken());
     const candidates: HeadlessGitHubTokenCandidate[] = [];
     if (environmentToken) {
       candidates.push({
@@ -1713,7 +1720,9 @@ export function createHeadlessGitHubService(
               ghAccountSync.noteLocalGhToken(refreshed.token, { expiring: refreshed.expiring, expiresAt: refreshed.expiresAt });
               return refreshed.token;
             },
-            onAccountGhRejected: (rejected) => ghAccountSync.refreshAdoptedTokenOnRejected(rejected),
+            onAccountGhRejected: (rejected) => rejected === upstreamGithub.peekToken()
+              ? upstreamGithub.readToken(rejected)
+              : ghAccountSync.refreshAdoptedTokenOnRejected(rejected),
           });
           if (replacement) {
             candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
@@ -1928,6 +1937,7 @@ export function createHeadlessGitHubService(
     peekAccountGhToken: () => ghAccountSync.readAccountToken(),
     // Saved PAT fallback for PR proof uploads (`use=upload`).
     peekAccountPatToken: () => (cliOnly() ? null : readCredentialWithState(credentialStore, tokenKey).value),
+    readUpstreamToken: upstreamGithub.enabled ? () => upstreamGithub.readToken() : null,
     readGrant: readAppIssueGrant,
     readRepoOwner: async () => (await detectRepo().catch(() => null))?.owner ?? null,
     peekRepoOwner: originReader.peekOwner,

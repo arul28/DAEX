@@ -78,7 +78,7 @@ import {
   windowsPowerShellCommand,
   windowsTaskkillInvocation,
 } from "../shared/processExecution";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
+import { isReallyInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, withAdeTerminalIdentityEnv } from "../shared/hostRuntimeEnv";
 import type { TerminalShellPreferenceStore } from "./terminalShells";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
@@ -4974,6 +4974,8 @@ export function createPtyService({
   };
 
   const safeTranscriptPathFor = (sessionId: string) => path.join(transcriptsDir, `${sessionId}.log`);
+  /** Whether a row's log is in this project's transcripts folder: only there does this service write or delete one. */
+  const isOwnTranscriptPath = (transcriptPath: string): boolean => isReallyInside(transcriptPath, transcriptsDir);
 
   const computeHeadShaBestEffort = async (worktreePath: string): Promise<string | null> => {
     const res = await runGit(["rev-parse", "HEAD"], { cwd: worktreePath, timeoutMs: 6_000 });
@@ -9758,6 +9760,7 @@ export function createPtyService({
       logger.warn("pty.agent_shell_sweep_failed", { error: String(error) });
     },
     removeTranscript: (transcriptPath, sessionId) => {
+      if (!isOwnTranscriptPath(transcriptPath)) return;
       setImmediate(() => {
         const pending = transcriptDependentWorkBySession.get(sessionId);
         if (!pending) {
@@ -10226,9 +10229,12 @@ export function createPtyService({
       if (freshSignInRelaunch && existingSession) {
         sessionService.updateMeta({ sessionId, resumeCommand: initialResumeCommand, resumeMetadata: initialResumeMetadata });
       }
-      const transcriptPath = tracked
-        ? (existingSession?.transcriptPath?.trim() || safeTranscriptPathFor(sessionId))
-        : "";
+      const storedTranscriptPath = existingSession?.transcriptPath?.trim();
+      const transcriptPath = !tracked
+        ? ""
+        : storedTranscriptPath && isOwnTranscriptPath(storedTranscriptPath)
+          ? storedTranscriptPath
+          : safeTranscriptPathFor(sessionId);
       let startupCommand = requestedStartupCommand.trim();
       const cleanupPaths: string[] = [];
       let piSessionLease: PiSessionLease | null = null;
@@ -11347,6 +11353,7 @@ export function createPtyService({
           sessionId,
           ptyId,
           startedAt: freshRun ? startedAt : existingSession.startedAt,
+          ...(transcriptPath && transcriptPath !== storedTranscriptPath ? { transcriptPath } : {}),
           ...(ownerPid != null ? { ownerPid } : {}),
           ...(ownerProcessStartedAt != null ? { ownerProcessStartedAt } : {}),
         });

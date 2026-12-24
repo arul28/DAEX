@@ -258,7 +258,7 @@ export function createCursorCloudIngressService(deps: CursorCloudIngressServiceD
   };
 
   const getStatus = (): CursorCloudIngressStatus => {
-    const relayBaseUrl = resolveCursorCloudRelayBaseUrl(deps.db);
+    const relayBaseUrl = resolveCursorCloudRelayBaseUrl();
     const persisted = readCursorCloudRelayPersistedState(deps.db);
     let secret: string | null = null;
     let secretError: string | null = null;
@@ -324,7 +324,7 @@ export function createCursorCloudIngressService(deps: CursorCloudIngressServiceD
   const setup = async (): Promise<CursorCloudIngressStatus> => {
     clearUnauthorizedPause();
     try {
-      const relayBaseUrl = resolveCursorCloudRelayBaseUrl(deps.db);
+      const relayBaseUrl = resolveCursorCloudRelayBaseUrl();
       const storedSecret = readCursorCloudWebhookSecret(deps.db, deps.credentialStore);
       const secret = storedSecret && storedSecret.length >= MIN_CURSOR_WEBHOOK_SECRET_LENGTH
         ? storedSecret

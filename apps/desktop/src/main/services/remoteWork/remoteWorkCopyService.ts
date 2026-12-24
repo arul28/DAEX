@@ -197,13 +197,18 @@ export { isRemoteWorkLaneId, REMOTE_WORK_LANE_PREFIX };
 
 type Registry = { version: 1; copies: RemoteWorkCopy[] };
 
+function copiesRootFor(projectRoot: string): string {
+  return path.join(resolveProjectAdeDir(projectRoot), "remote-work");
+}
+
 function registryPathFor(projectRoot: string): string {
-  return path.join(resolveProjectAdeDir(projectRoot), "remote-work", REGISTRY_FILE);
+  return path.join(copiesRootFor(projectRoot), REGISTRY_FILE);
 }
 
 /**
  * A project's copies. A missing file is "none yet"; an unreadable one throws,
- * so nothing is deleted or rewritten on a guess.
+ * so nothing is deleted or rewritten on a guess. A copy's folder follows from
+ * its owner and from where the project is now, not from the path in the file.
  */
 function readRegistryAt(projectRoot: string): Registry {
   let text: string;
@@ -215,7 +220,9 @@ function readRegistryAt(projectRoot: string): Registry {
   }
   try {
     const parsed = JSON.parse(text) as Partial<Registry>;
-    return { version: 1, copies: Array.isArray(parsed.copies) ? parsed.copies.filter(isCopy) : [] };
+    const copies = Array.isArray(parsed.copies) ? parsed.copies.filter(isCopy) : [];
+    const root = copiesRootFor(projectRoot);
+    return { version: 1, copies: copies.map((copy) => ({ ...copy, path: path.join(root, ownerHash(copy.owner)) })) };
   } catch (error) {
     throw new RemoteWorkError("registry_unreadable", `The list of chats' code copies in this project is damaged (${registryPathFor(projectRoot)}): ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -472,7 +479,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const freeBytes = options.freeBytes ?? (() => defaultFreeBytes(projectRoot, logger));
   const minFreeBytes = (options.isCloudComputer ?? isAdeCloudComputer)() ? REMOTE_WORK_CLOUD_MIN_FREE_BYTES : REMOTE_WORK_MIN_FREE_BYTES;
   const adeHome = options.adeHome ?? defaultAdeHome();
-  const root = path.join(resolveProjectAdeDir(projectRoot), "remote-work");
+  const root = copiesRootFor(projectRoot);
   const state = projectStateFor(projectRoot);
 
   const readRegistry = (): Registry => readRegistryAt(projectRoot);

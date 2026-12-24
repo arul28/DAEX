@@ -366,7 +366,8 @@ export function createAutomationRuleAccountStore(args: {
   ): NonNullable<LocalState["copy"]> | null => {
     const copy = state.copy;
     if (!copy || !userId) return null;
-    if (copy.accountUserId && copy.accountUserId !== userId) return null;
+    // The file must name the signed-in account: no name is not a yes.
+    if (copy.accountUserId !== userId) return null;
     if (resolved.write !== resolved.own) return null;
     if (copy.ownScope !== resolved.own) return null;
     if (copy.scope === resolved.own) return null;
@@ -392,7 +393,8 @@ export function createAutomationRuleAccountStore(args: {
       previous
       && !seen.has(previous)
       && !sameOwnRemote
-      && (!state.copy?.accountUserId || state.copy.accountUserId === accountUserId())
+      && state.copy?.accountUserId
+      && state.copy.accountUserId === accountUserId()
     ) {
       seen.add(previous);
       sources.push(previous);

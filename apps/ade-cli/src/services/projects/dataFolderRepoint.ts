@@ -339,11 +339,12 @@ export function repointMovedDataFolders(args: {
   } catch {
     done = [];
   }
-  const pairs = dataFolderRepointPairs(args.projectRoot, args.homeDir).filter((pair) => !done.includes(doneKey(pair.to)));
+  const allPairs = dataFolderRepointPairs(args.projectRoot, args.homeDir);
+  const pairs = allPairs.filter((pair) => !done.includes(doneKey(pair.to)));
   const marker = path.join(dataDir, MARKER_FILE);
-  let pending: { movedPaths: string[]; pairs: RepointPair[] } | null = null;
+  let pending: { movedPaths: string[] } | null = null;
   try {
-    pending = JSON.parse(fs.readFileSync(marker, "utf8")) as { movedPaths: string[]; pairs: RepointPair[] };
+    pending = JSON.parse(fs.readFileSync(marker, "utf8")) as { movedPaths: string[] };
   } catch {
     pending = null;
   }
@@ -351,7 +352,8 @@ export function repointMovedDataFolders(args: {
 
   let rowsChanged = 0;
   let movedPaths: string[] = pending?.movedPaths ?? [];
-  const effectivePairs = pending?.pairs?.length ? pending.pairs : pairs;
+  // A pass that did not finish runs again for the same folders, which are still where they moved to.
+  const effectivePairs = pending ? allPairs : pairs;
   if (pairs.length > 0) {
     args.db.run("begin immediate");
     try {
@@ -359,7 +361,7 @@ export function repointMovedDataFolders(args: {
       rowsChanged = result.rowsChanged;
       movedPaths = [...new Set([...movedPaths, ...result.movedPaths])];
       if ((result.movedPaths.length > 0 || pending) && isRealDirectory(dataDir)) {
-        fs.writeFileSync(marker, JSON.stringify({ movedPaths, pairs }));
+        fs.writeFileSync(marker, JSON.stringify({ movedPaths }));
       }
       args.db.run("commit");
     } catch (error) {

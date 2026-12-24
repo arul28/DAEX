@@ -22189,7 +22189,8 @@ function AgentChatPaneContent({
       flushPendingComposerDraftWrite();
       putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, null, true);
     };
-    const endWaitInWindow = selectedSessionId ? keepWaitingSend(sendId, putBackInDraft) : null;
+    // A new chat keeps its words in the box until the chat is there: its wait starts when the box is emptied.
+    let endWaitInWindow = selectedSessionId ? keepWaitingSend(sendId, putBackInDraft) : null;
     let bubbleStays = false;
     // A first message has no chat until this send makes one.
     let outgoingChatId = selectedSessionId;
@@ -22621,6 +22622,7 @@ function AgentChatPaneContent({
         setAttachments(keepEmptyArray);
         setContextAttachments(keepEmptyArray);
         clearPickedElements();
+        endWaitInWindow = keepWaitingSend(sendId, putBackInDraft);
       }
 
       const submittedAt = new Date().toISOString();
@@ -22722,11 +22724,24 @@ function AgentChatPaneContent({
       };
       pendingSendListPatchRef.current = listPatch;
 
-      const steerMessage = async (): Promise<AgentChatSteerResult | null> => {
-        if (freeModelSendSeenRef.current && onFreeModelAtSend) {
+      // A DAEX Free Models chat whose last look is old (the window sat hidden): this send reports it first, once.
+      let reportsFreeModelLook = freeModelSendSeenRef.current && onFreeModelAtSend;
+      /**
+       * Asked right before the call that sends the message. Until then a window that closes puts the
+       * words back in the chat's draft; from here on the chat has them. False: they already went back.
+       */
+      const leavesWindowNow = async (): Promise<boolean> => {
+        if (reportsFreeModelLook) {
+          reportsFreeModelLook = false;
           await noteFreeModelChatSend(sessionId);
-          if (takenBackBy()) return null;
         }
+        if (backInDraft || takenBackBy()) return false;
+        endWaitInWindow?.();
+        return true;
+      };
+
+      const steerMessage = async (): Promise<AgentChatSteerResult | null> => {
+        if (!await leavesWindowNow()) return null;
         return await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.steer({
           sessionId,
           text: finalText,
@@ -22759,14 +22774,7 @@ function AgentChatPaneContent({
           }
           const sendInteractionMode: AgentChatInteractionMode | null =
             sessionProvider === "claude" ? interactionMode : null;
-          // An ADE Free Models chat whose last look is old (the window sat hidden): report it first.
-          if (
-            freeModelSendSeenRef.current
-            && onFreeModelAtSend
-          ) {
-            await noteFreeModelChatSend(sessionId);
-            if (takenBackBy()) return;
-          }
+          if (!await leavesWindowNow()) return;
           sendTiming.attach(sessionId);
           sendTiming.mark("sendCalled");
           // Shows the turn as starting until its first event arrives (see
@@ -22847,7 +22855,6 @@ function AgentChatPaneContent({
         }
       };
 
-      endWaitInWindow?.();
       if (backInDraft) return null;
       const turnRuns = goesToBusyChat ? turnRunsNow() : turnActiveBySession[sessionId];
       if (turnRuns && !isCodexGoalSlashCommand && !takenBackBy()) {
