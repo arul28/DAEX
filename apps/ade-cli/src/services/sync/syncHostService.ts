@@ -804,8 +804,6 @@ const SYNC_HOST_CHAT_QUIET_FULL_BATCH_MS = 5_000;
 // Ack window for peers that declare it: batches in flight at once, and the
 // socket buffer past which no more are added. One batch per round trip left a
 // 3G link (400 ms RTT) mostly idle during a cold catch-up.
-/** How long a "too large" reseed result is reused before a new build is tried. */
-const MOBILE_REPLICA_RESEED_TOO_LARGE_REUSE_MS = 30 * 60 * 1000;
 const CHANGESET_ACK_WINDOW_MAX_BATCHES = 8;
 const CHANGESET_ACK_WINDOW_MAX_BUFFERED_BYTES = 1024 * 1024;
 const CHANGESET_ACK_WINDOW_OPEN_AFTER_HELLO_MS = 3_000;
@@ -3859,8 +3857,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   // cache is capped at 10k rows / 4 MiB and therefore cannot grow with the
   // database; an oversized replica falls back to incremental replay.
   let mobileReplicaReseedCache: MobileReplicaReseedCache | null = null;
-  /** When the cached reseed was found too large (see MOBILE_REPLICA_RESEED_TOO_LARGE_REUSE_MS). */
-  let mobileReplicaReseedTooLargeAtMs: number | null = null;
   let mobileReplicaReseedAdvancedPollGeneration = -1;
   // A build step reads off the event loop, so a later poll can arrive while it runs; two steps on one
   // cache would scan the same window twice.
@@ -6085,26 +6081,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const cachedTargetLag = mobileReplicaReseedCache
       ? targetDbVersion - mobileReplicaReseedCache.targetDbVersion
       : 0;
-    // A compacted state over the cap stays over it for a long while (it only
-    // grows with the project), so a "too large" result is reused for a time
-    // instead of being rebuilt over several polls for every cold phone. Once
-    // the database has moved past the gap, it is rebuilt as before: later
-    // changes can make the state small enough.
-    if (
-      mobileReplicaReseedCache?.status === "too_large"
-      && mobileReplicaReseedTooLargeAtMs != null
-      && Date.now() - mobileReplicaReseedTooLargeAtMs < MOBILE_REPLICA_RESEED_TOO_LARGE_REUSE_MS
-      && cachedTargetLag <= SYNC_HOST_MOBILE_REPLICA_RESEED_GAP
-    ) {
-      return mobileReplicaReseedCache;
-    }
+    // A compacted state over the cap stays over it (it grows with the
+    // project), and a far-behind phone gets nothing while a build runs (9 s on
+    // a large project). So "too large" holds until this host starts again.
+    if (mobileReplicaReseedCache?.status === "too_large") return mobileReplicaReseedCache;
     if (
       !mobileReplicaReseedCache
       || mobileReplicaReseedCache.targetDbVersion <= peerDbVersion
       || cachedTargetLag > SYNC_HOST_MOBILE_REPLICA_RESEED_GAP
     ) {
       mobileReplicaReseedCache = createMobileReplicaReseedCache(targetDbVersion);
-      mobileReplicaReseedTooLargeAtMs = null;
       args.logger.info("sync_host.mobile_replica_reseed_started", {
         targetDbVersion,
         maxRows: MOBILE_REPLICA_RESEED_MAX_ROWS,
@@ -6140,7 +6126,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       mobileReplicaReseedStepInFlight = false;
     }
     if (advancedCache.status === "too_large") {
-      mobileReplicaReseedTooLargeAtMs = Date.now();
       args.logger.info("sync_host.mobile_replica_reseed_skipped", {
         targetDbVersion: advancedCache.targetDbVersion,
         scanFromDbVersion: advancedCache.scanFromDbVersion,
