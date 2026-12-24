@@ -24,6 +24,8 @@ import {
   type LinearRelayCredentialStore,
 } from "./linearRelayConfig";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
+import { isRecord } from "../../../shared/guards";
 
 const DEFAULT_LINEAR_RELAY_POLL_INTERVAL_MS = 45_000;
 // While a wake-up socket is connected, polling is only a safety net.
@@ -137,10 +139,6 @@ export type LinearIngressServiceDeps = {
   pollIntervalMs?: number;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
 function readString(source: Record<string, unknown> | null | undefined, key: string): string | null {
   const value = source?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -149,10 +147,6 @@ function readString(source: Record<string, unknown> | null | undefined, key: str
 function readNested(source: Record<string, unknown> | null | undefined, key: string): Record<string, unknown> | null {
   const value = source?.[key];
   return isRecord(value) ? value : null;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function normalizeUrl(value: string): string {

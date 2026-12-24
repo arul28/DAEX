@@ -29,6 +29,7 @@ import {
   scanSshHostKeyForTarget,
 } from "./sshTransport";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 const DEFAULT_DOCTOR_TIMEOUT_MS = 5_000;
 /**
@@ -94,10 +95,6 @@ export type RemoteRuntimeDoctorDependencies = {
     timeoutMs: number,
   ) => Promise<void>;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function sshEndpoint(route: RemoteRuntimeTargetRoute, fallbackPort: number | null): string {
   const host = route.hostname.includes(":") && !route.hostname.startsWith("[")

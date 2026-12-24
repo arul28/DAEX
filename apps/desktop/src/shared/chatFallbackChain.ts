@@ -12,6 +12,8 @@ import {
 } from "./types/chat";
 import { isProviderInstanceProvider } from "./types/providerInstances";
 import { usageLimitResumeProviderLabel } from "./usageLimitResumePresentation";
+import { errorMessage } from "./runtimeErrors";
+import { isRecord } from "./guards";
 
 /**
  * A chat's fallback chain: the backup models a chat moves down when its own
@@ -678,9 +680,6 @@ export function emptyFallbackChainState(): AgentChatFallbackChainState {
   return { stepIndex: null, origin: null, returnAt: null, limited: [], lastMove: null, pendingMove: null };
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const readString = (value: unknown): string | null =>
   typeof value === "string" && value.trim() ? value.trim() : null;
 
@@ -949,8 +948,6 @@ export type FallbackChainInputContext = {
   onAccountDropped?: (index: number) => void;
 };
 
-const plainMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
 /**
  * Checks a chain a caller sent and fills what the host owns (each step's
  * provider and account name). Every step is checked here: the model exists,
@@ -1007,7 +1004,7 @@ export function normalizeFallbackChainInput(
       try {
         ctx.assertStepAllowed(descriptor.id);
       } catch (error) {
-        throw new AdeExpectedError(`${position}: ${plainMessage(error)}`, "user");
+        throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
     }
     let reasoningEffort: string | null = null;
@@ -1015,7 +1012,7 @@ export function normalizeFallbackChainInput(
       try {
         reasoningEffort = ctx.validateEffort(provider, String(input.reasoningEffort), descriptor);
       } catch (error) {
-        throw new AdeExpectedError(`${position}: ${plainMessage(error)}`, "user");
+        throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
     }
     const rule = readFallbackAccountRule(input.account ?? null);
@@ -1030,7 +1027,7 @@ export function normalizeFallbackChainInput(
       try {
         resolved = ctx.resolveAccount(provider, rule.value);
       } catch (error) {
-        if (ctx.onUnknownAccount !== "default") throw new AdeExpectedError(`${position}: ${plainMessage(error)}`, "user");
+        if (ctx.onUnknownAccount !== "default") throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
       if (resolved) {
         account = { kind: "account", instanceId: resolved.instanceId };
@@ -1077,7 +1074,7 @@ export function normalizeFallbackChainInput(
       checkStep(input, index);
     } catch (error) {
       if (!(error instanceof AdeExpectedError)) throw error;
-      ctx.onInvalidStep(index, plainMessage(error));
+      ctx.onInvalidStep(index, errorMessage(error));
     }
   });
   if (!providerReportsUsageLimit(ctx.provider)) {

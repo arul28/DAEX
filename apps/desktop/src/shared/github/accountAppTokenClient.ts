@@ -15,6 +15,7 @@ import {
   type GithubAppStatusResponse,
 } from "../../../../account-directory/src/githubApp/contract";
 import { readBoundedAccountDirectoryJson } from "../accountDirectory";
+import { isRecord } from "../guards";
 
 /**
  * The client side of the ADE GitHub App sign-in that belongs to the account
@@ -161,10 +162,6 @@ export type AccountAppTokenClientOptions = {
     warn?: (event: string, data?: Record<string, unknown>) => void;
   };
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;

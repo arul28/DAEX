@@ -5,6 +5,7 @@ import { sleep } from "../shared/utils";
 import type { SshExecResult } from "./sshTransport";
 import { findInErrorCauses } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Starting a remote machine's ADE brain during a connect.
@@ -55,11 +56,7 @@ const SSH_COMMAND_REFUSED_PATTERN = /\bUnable to (?:exec|start subsystem)\b|\(SS
 
 /** The SSH server refused to run a command (see SSH_COMMAND_REFUSED_PATTERN), here or in a cause. */
 export function isSshCommandRefusedError(error: unknown): boolean {
-  return causeMatches(error, (candidate) => SSH_COMMAND_REFUSED_PATTERN.test(errorText(candidate)));
-}
-
-function errorText(value: unknown): string {
-  return value instanceof Error ? value.message : String(value);
+  return causeMatches(error, (candidate) => SSH_COMMAND_REFUSED_PATTERN.test(errorMessage(candidate)));
 }
 
 /** `test` holds for the error or one of the errors that caused it (`findInErrorCauses`). */

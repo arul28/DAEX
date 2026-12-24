@@ -32,6 +32,7 @@ import type {
   PiLoginProvider,
 } from "../../../shared/types/config";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type { PiAuthStatusEvent, PiLoginProvider } from "../../../shared/types/config";
 
@@ -61,10 +62,6 @@ type PiAuthHooks = {
   resolveInstallation(env: NodeJS.ProcessEnv): PiInstallation;
   acquireWorker(installation: PiInstallation, purpose: string): Promise<AcquiredWorker>;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 const defaultHooks: PiAuthHooks = {
   resolveInstallation(env) {

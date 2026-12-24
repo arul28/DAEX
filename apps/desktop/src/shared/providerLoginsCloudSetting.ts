@@ -5,13 +5,9 @@
  * reconcile (P6) and the Settings pages read it through `readCloudSetting`.
  */
 import { isClaudePassKey, type ProviderLoginProvider } from "./types/providerLogins";
+import { isRecord } from "./guards";
 
 export const PROVIDER_LOGINS_CLOUD_SETTING = "providerLogins.cloud";
-
-// Kept local rather than pulling in a larger utility bundle so the renderer's settings chunk stays small.
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * - `enabled`: the one off switch for all of ADE Cloud's sign-ins (absent = on).

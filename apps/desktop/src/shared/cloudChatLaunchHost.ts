@@ -59,6 +59,7 @@ import { cloudTier } from "./cloudTiers";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import { AdeExpectedError } from "./expectedError";
 import { foundLaunchSnapshot } from "./cloudChatLaunchFound";
+import { errorMessage } from "./runtimeErrors";
 
 /**
  * Follows DAEX Cloud launches from the account server's record, behind the
@@ -213,7 +214,6 @@ class LaunchFailure extends Error {
 }
 
 const nowIso = (): string => new Date().toISOString();
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const originOf = (pin: OpenProjectBinding | null | undefined): string | null => normalizeGitRemoteIdentity(pin?.gitOriginUrl);
 /** It still goes on, or a Retry can make it go on. */
@@ -373,7 +373,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
 
   const fail = (record: HeldLaunch, error: unknown, endedAt = nowIso()): void => {
     const { snapshot } = record;
-    const sentence = messageOf(error);
+    const sentence = errorMessage(error);
     const stage = failingChatLaunchStage(snapshot);
     if (stage) setChatLaunchStage(snapshot, stage, "failed", nowIso(), { error: sentence });
     snapshot.phase = "failed";
@@ -971,8 +971,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
           if (!isCurrent(record, attempt)) return;
           noteFailure("message", error);
           entry.tries += 1;
-          if (message.deliveryError !== messageOf(error)) {
-            message.deliveryError = messageOf(error);
+          if (message.deliveryError !== errorMessage(error)) {
+            message.deliveryError = errorMessage(error);
             publish(record);
           }
           return;

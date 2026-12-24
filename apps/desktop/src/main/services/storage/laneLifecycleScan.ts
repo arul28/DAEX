@@ -12,6 +12,7 @@ import { LaneUnsavedWorkError } from "../lanes/laneFolderRemoval";
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * The lane cleanup rules, run by the storage doctor: archive idle, finished
@@ -66,10 +67,6 @@ export type LifecycleLaneRow = {
   lane_type: string;
   is_edit_protected: number;
 };
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** "40 minutes", "5 hours", "3 days". */
 function formatAge(ms: number): string {
@@ -187,7 +184,7 @@ export function createLaneLifecycleScan(options: {
         [projectId],
       );
     } catch (error) {
-      options.logger.warn("storage.lifecycle_pending_removals_read_failed", { error: errorText(error) });
+      options.logger.warn("storage.lifecycle_pending_removals_read_failed", { error: errorMessage(error) });
       return [];
     }
     const outcomes: StorageLifecycleLaneOutcome[] = [];
@@ -218,7 +215,7 @@ export function createLaneLifecycleScan(options: {
         const result = await laneService.archiveAndReclaim({ laneId: row.lane_id, confirmation: "RECLAIM" });
         outcomes.push(reclaimOutcome({ id: row.lane_id, name: row.name }, result, "Removed its folder, which was in use earlier."));
       } catch (error) {
-        const message = errorText(error);
+        const message = errorMessage(error);
         if (error instanceof LaneUnsavedWorkError) {
           // The retry stops here and waits for the person, with the reason.
           const reason = `It has work saved nowhere else, and ${BRAND.NAME} doesn't remove that on its own. Use Free up space again to confirm it may be lost.`;
@@ -413,9 +410,9 @@ export function createLaneLifecycleScan(options: {
             if (!options.db.get("select 1 as found from lanes where id = ?", [lane.id])) continue;
             options.logger.warn("storage.lifecycle_auto_archive_failed", {
               laneId: lane.id,
-              error: errorText(error),
+              error: errorMessage(error),
             });
-            outcomes.push({ laneId: lane.id, laneName: row.name, outcome: "failed", detail: `Couldn't check or archive it: ${errorText(error)}` });
+            outcomes.push({ laneId: lane.id, laneName: row.name, outcome: "failed", detail: `Couldn't check or archive it: ${errorMessage(error)}` });
           }
         }
 
@@ -514,13 +511,13 @@ export function createLaneLifecycleScan(options: {
               options.logger.warn("storage.lifecycle_archived_cleanup_failed", {
                 laneId: row.id,
                 action: deleting ? "delete" : "free_up",
-                error: errorText(error),
+                error: errorMessage(error),
               });
               outcomes.push({
                 laneId: row.id,
                 laneName: row.name,
                 outcome: "failed",
-                detail: `Couldn't ${deleting ? "delete" : "free up"} it: ${errorText(error)}`,
+                detail: `Couldn't ${deleting ? "delete" : "free up"} it: ${errorMessage(error)}`,
               });
             }
           }
@@ -528,8 +525,8 @@ export function createLaneLifecycleScan(options: {
       } catch (error) {
         // The whole scan stopped (the lane list could not be read). Recorded
         // once; the attempt time above keeps the next tick from repeating it.
-        options.logger.warn("storage.lifecycle_scan_failed", { projectRoot: options.projectRoot, error: errorText(error) });
-        writeLastRun(projectId, report(`The check stopped: ${errorText(error)}`));
+        options.logger.warn("storage.lifecycle_scan_failed", { projectRoot: options.projectRoot, error: errorMessage(error) });
+        writeLastRun(projectId, report(`The check stopped: ${errorMessage(error)}`));
         return;
       }
 
