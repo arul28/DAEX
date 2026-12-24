@@ -1493,8 +1493,11 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
   };
 
   const removeWorktree = async (targetPath: string): Promise<void> => {
-    const removeResult = await runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: 30_000 });
-    if (removeResult.exitCode !== 0) {
+    // Git for Windows follows a junction in the folder (a linked
+    // `node_modules`) and empties what it points to: DAEX deletes there itself.
+    const removedByGit = process.platform !== "win32"
+      && (await runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: 30_000 })).exitCode === 0;
+    if (!removedByGit) {
       // A whole checkout: removed in a separate process, which also takes
       // `.asar` files as files (see removeTreeOffProcess).
       await removeTreeOffProcess(targetPath);

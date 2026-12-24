@@ -390,8 +390,18 @@ function resetProject(
         }
       }
       if (moved) continue;
-      const removed = deps.run("git", ["-C", project.rootPath, "worktree", "remove", "--force", "--force", lane.path]);
-      if (removed.status === 0) receipt.removed.push(lane.path);
+      if (deps.platform === "win32") {
+        // Git for Windows follows a junction in the lane (a linked
+        // `node_modules`) and empties the folder behind it; Node takes the link
+        // only. What it can't take is reported with the project's folder below.
+        const attempt: { removed: string[]; failed: MachineResetFailure[] } = { removed: [], failed: [] };
+        removePath(lane.path, deps, attempt, [project.rootPath]);
+        deps.run("git", ["-C", project.rootPath, "worktree", "unlock", lane.path]);
+        deps.run("git", ["-C", project.rootPath, "worktree", "prune"]);
+        receipt.removed.push(...attempt.removed);
+      } else if (deps.run("git", ["-C", project.rootPath, "worktree", "remove", "--force", "--force", lane.path]).status === 0) {
+        receipt.removed.push(lane.path);
+      }
       if (lane.branch && !keptBranches.has(lane.branch)) {
         if (branchIsRedundant(deps, project.rootPath, lane.branch)) {
           const deleted = deps.run("git", ["-C", project.rootPath, "branch", "-D", lane.branch]);

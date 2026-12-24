@@ -6809,8 +6809,9 @@ export function createLaneService({
             // child of `.ade/worktrees`, checked for links above) is moved:
             // a rename there never waits on open files, and a folder of the
             // user's own stays where they put it until git removes it.
+            const isWindows = process.platform === "win32";
+            let folderHeld = false;
             const renameAsideWorktree = async (): Promise<{ detail: string } | null> => {
-              const isWindows = process.platform === "win32";
               if (!isWindows && !managedWorktreePath) return null;
               const target = normAbs(row.worktree_path);
               if (!fs.existsSync(target) || !(await isExpectedGitWorktreeRoot(target))) return null;
@@ -6850,8 +6851,8 @@ export function createLaneService({
                     // waiting does not fix (permissions), so it is tried once.
                     return await moveLaneFolderAsideWhenReleased(folder, { waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0 });
                   } catch (error) {
-                    // A handle still open inside the tree blocks the rename;
-                    // `git worktree remove` gets its usual chance below.
+                    // A handle still open inside the tree blocks the rename.
+                    folderHeld = error instanceof LaneFolderBusyError;
                     logger.info("lane.delete.rename_aside_skipped", {
                       laneId,
                       error: error instanceof Error ? error.message : String(error),
@@ -6890,6 +6891,16 @@ export function createLaneService({
             };
             const renamedAside = await renameAsideWorktree();
             if (renamedAside) return renamedAside;
+            // Never `git worktree remove` on a folder Windows still holds: it
+            // stops halfway, and it follows a junction (a linked
+            // `node_modules`) and empties the folder behind it.
+            if (isWindows && folderHeld) {
+              if (managedWorktreePath) return removeResidualDirectory(`${row.worktree_path} (removed while files were in use)`);
+              throw new AdeExpectedError(
+                `A program still uses files in this lane's folder, so ${BRAND.NAME} deleted nothing. Close it, then delete the lane again.`,
+                "user",
+              );
+            }
             // A large worktree (node_modules, say) can take minutes to walk, and a
             // timeout mid-remove leaves a half-deleted worktree that blocks
             // future deletes.
@@ -6935,6 +6946,8 @@ export function createLaneService({
                 logger.info("lane.delete.unsaved_work", { laneId, reason: unsavedWork, stage: "submodule_retry" });
                 throw new AdeExpectedError(`${unsavedWork} Enable force delete after confirming warnings.`, "user");
               }
+              // As above: Git for Windows would empty folders linked from here.
+              if (isWindows && managedWorktreePath) return removeResidualDirectory(`${row.worktree_path} (with submodules)`);
               setDeleteStoppable(true);
               const forcedRes = await runGit(
                 ["worktree", "remove", "--force", row.worktree_path],

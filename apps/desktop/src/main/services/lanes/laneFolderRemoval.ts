@@ -91,7 +91,7 @@ export async function removeWorktreeDirectoryWithRecovery(targetPath: string): P
 }
 
 /** A lane folder renamed aside (see `shared/deletingTrash`), removed without waiting. */
-export function removeLaneTrashInBackground(trashPath: string, logger: Logger): void {
+export function removeLaneTrashInBackground(trashPath: string, logger: Pick<Logger, "info" | "warn">): void {
   removeTrashInBackground(trashPath, {
     remove: removeWorktreeDirectoryWithRecovery,
     logger,
@@ -100,7 +100,7 @@ export function removeLaneTrashInBackground(trashPath: string, logger: Logger): 
 }
 
 /** Finish removing renamed-aside lane folders an earlier run did not get to. */
-export function sweepLaneDeletingTrash(parentDir: string, logger: Logger): Promise<void> {
+export function sweepLaneDeletingTrash(parentDir: string, logger: Pick<Logger, "info" | "warn">): Promise<void> {
   return sweepDeletingTrash(parentDir, {
     // A folder Git still has metadata for was never pruned — its move back
     // failed, or Git kept a locked worktree. That checkout is not trash.
