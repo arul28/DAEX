@@ -17614,7 +17614,12 @@ final class SyncService: ObservableObject {
   /// argument itself is optional host-side and defaults to today's behaviour, so
   /// a host that predates it simply settles the row and leaves the prompt.
   func settleSession(sessionId: String, dismissPendingInput: Bool = false) async throws {
+    let intent = PendingSessionSettleIntent.settle(
+      uptime: ProcessInfo.processInfo.systemUptime,
+      timestamp: iso8601WithFractionalSecondsFormatter.string(from: Date())
+    )
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: true) {
+      showAccountSettleOnFocusedRow(intent, for: sessionId)
       return
     }
     var args: [String: Any] = ["sessionIds": [sessionId]]
@@ -17628,10 +17633,7 @@ final class SyncService: ObservableObject {
       // The bulk action answers with the ids it CHANGED, so an absent id means
       // the machine settled nothing. Mirrors the desktop `settleMany`.
       resultShape: .changedIdList,
-      intent: .settle(
-        uptime: ProcessInfo.processInfo.systemUptime,
-        timestamp: iso8601WithFractionalSecondsFormatter.string(from: Date())
-      )
+      intent: intent
     )
   }
 
@@ -17645,7 +17647,9 @@ final class SyncService: ObservableObject {
   /// it may not get would just be a local lie in place of the replicated one
   /// this used to be. Mirrors the web overlay's `UNSETTLE_PATCH`.
   func unsettleSession(sessionId: String) async throws {
+    let intent = PendingSessionSettleIntent.unsettle(uptime: ProcessInfo.processInfo.systemUptime)
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: false) {
+      showAccountSettleOnFocusedRow(intent, for: sessionId)
       return
     }
     try await sendSessionSettleCommand(
@@ -17656,7 +17660,21 @@ final class SyncService: ObservableObject {
       // per-row verdict to check — so there is nothing to reject, exactly like
       // the desktop `unsettleMany`, which passes no `applied` predicate.
       resultShape: nil,
-      intent: .unsettle(uptime: ProcessInfo.processInfo.systemUptime)
+      intent: intent
+    )
+  }
+
+  /// The account took a settle for a computer that isn't awake. The focused
+  /// computer's rows are this phone's own copy, so show it there too until the
+  /// computer wakes and its own change arrives. An overlay, never a write: the
+  /// host owns the settle columns.
+  private func showAccountSettleOnFocusedRow(_ intent: PendingSessionSettleIntent, for sessionId: String) {
+    guard database.fetchSession(id: sessionId) != nil else { return }
+    let token = beginPendingSessionSettle(intent, for: sessionId)
+    pendingSessionSettleStates.restartBackstop(
+      for: sessionId,
+      token: token,
+      uptime: ProcessInfo.processInfo.systemUptime
     )
   }
 
@@ -17694,7 +17712,16 @@ final class SyncService: ObservableObject {
   /// `unsettleSession` leaving `settle_override` to the machine.
   func snoozeSession(sessionId: String, until deadline: Date) async throws {
     let untilIso = iso8601WithFractionalSecondsFormatter.string(from: deadline)
-    if try await editSavedCloudSession(sessionId, .snoozedUntil(untilIso)) { return }
+    if try await editSavedCloudSession(sessionId, .snoozedUntil(untilIso)) {
+      // The focused computer's rows are this phone's own copy: show it there too.
+      try? database.updateSessionSnoozeOverlay(
+        sessionId: sessionId,
+        snoozedUntil: .some(untilIso),
+        wokeAt: .some(nil),
+        wokeReason: .some(nil)
+      )
+      return
+    }
     try await sendSessionSnoozeCommand(
       sessionId: sessionId,
       action: "session.snoozeSession",
@@ -17707,14 +17734,25 @@ final class SyncService: ObservableObject {
 
   /// Wake a snoozed session now, recording why.
   func wakeSession(sessionId: String, reason: SessionWakeReason = .manual) async throws {
-    if try await editSavedCloudSession(sessionId, .snoozedUntil(nil)) { return }
+    let wokeAt = iso8601WithFractionalSecondsFormatter.string(from: Date())
+    if try await editSavedCloudSession(sessionId, .snoozedUntil(nil)) {
+      // The focused computer's rows are this phone's own copy: show it there too.
+      try? database.updateSessionSnoozeOverlay(
+        sessionId: sessionId,
+        snoozedUntil: .some(nil),
+        snoozedAt: .some(nil),
+        wokeAt: .some(wokeAt),
+        wokeReason: .some(reason.rawValue)
+      )
+      return
+    }
     try await sendSessionSnoozeCommand(
       sessionId: sessionId,
       action: "session.wakeSession",
       args: ["sessionId": sessionId, "reason": reason.rawValue],
       snoozedUntil: .some(nil),
       snoozedAt: .some(nil),
-      wokeAt: .some(iso8601WithFractionalSecondsFormatter.string(from: Date())),
+      wokeAt: .some(wokeAt),
       wokeReason: .some(reason.rawValue)
     )
   }
