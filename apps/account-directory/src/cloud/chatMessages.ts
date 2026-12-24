@@ -169,6 +169,8 @@ type MessageBody = {
   settings: CloudChatMessageSettings | null;
   botAsk?: CloudBotAskEnvelope | null;
   remoteWake?: CloudRemoteWakeEnvelope | null;
+  /** An outside agent's message to a chat not on its computer yet: its work is noted when it is delivered. */
+  outsideAgentLater?: boolean;
 };
 
 const boundedId = (value: unknown, max = 200): string | null =>
@@ -254,6 +256,7 @@ async function openBody(keys: UserKeys, row: ChatMessageRow): Promise<MessageBod
     settings: cloudChatMessageSettingsOf(record?.settings),
     botAsk: record?.origin === "bot" ? parseBotAsk(record.botAsk) : null,
     remoteWake: record?.origin === "wake" ? parseRemoteWake(record.remoteWake) : null,
+    outsideAgentLater: record?.outsideAgentLater === true,
   };
 }
 
@@ -695,12 +698,13 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
  * Whether the chat's saved copy is filed under a computer that could not
  * restore the chat (its restore moves the copy first): the chat is not there,
  * so for a message its computer is gone. Its newest settled message says so,
- * unless that computer saved the chat since: then it came back after all.
+ * unless that computer saved newer work of the chat since: then it came back
+ * after all. Not the copy's `updated_at`: settling the chat moves that too.
  */
 async function notRestoredOn(env: CloudEnv, userId: string, chatId: string, instanceId: string): Promise<boolean> {
   const last = await env.DB.prepare(`
     select error, exists (
-      select 1 from cloud_chat_copies c where c.user_id = m.user_id and c.chat_id = m.chat_id and c.instance_id = m.instance_id and c.updated_at > m.updated_at
+      select 1 from cloud_chat_copies c where c.user_id = m.user_id and c.chat_id = m.chat_id and c.instance_id = m.instance_id and c.last_activity_at > m.updated_at
     ) as came_back
     from cloud_chat_messages m where instance_id = ? and state in ('delivered', 'failed') and user_id = ? and chat_id = ?
     order by updated_at desc limit 1
@@ -867,7 +871,7 @@ type SendInput = {
   restoresLastSize?: boolean;
 };
 
-type InsertWhere = { instanceId: string | null; launchId: string | null; viaLaunch: boolean };
+type InsertWhere = { instanceId: string | null; launchId: string | null; viaLaunch: boolean; outsideAgentLater?: boolean };
 
 /** The answer's word that the controls were kept (`CloudChatMessageAddResult.controlsKept`). */
 function controlsKeptOf(message: { settings?: CloudChatMessageSettings | null }): { controlsKept?: true } {
@@ -902,6 +906,7 @@ async function insertRow(
     attachments: input.attachments,
     ...(input.settings ? { settings: input.settings } : {}),
     ...(input.remoteWake ? { origin: "wake", remoteWake: input.remoteWake } : input.botAsk ? { origin: "bot", botAsk: input.botAsk } : {}),
+    ...(where.outsideAgentLater ? { outsideAgentLater: true } : {}),
   });
   const copyHere = where.copyAt === "cli"
     ? "where exists (select 1 from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and kind = 'cli')"
@@ -1061,7 +1066,10 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // A failed launch's computer is the person's from here: no sweep deletes it under the message. Not a running
     // one's: should that launch fail or be cancelled, its computer goes as before, and the message can be sent again.
     if (onLane) await noteLaunchComputerUse(env, computer.instance_id, now, ["failed"]);
-    const where: InsertWhere = { instanceId: computer.instance_id, launchId: null, viaLaunch: false };
+    // Pricing v3: an outside agent's work gives the computer the full price (`adPrice.ts`). A chat that is not there
+    // yet works there from its delivery on: until then the message is no use of a launch's computer either.
+    const outsideAgentLater = input.outsideAgent === true && onLane != null;
+    const where: InsertWhere = { instanceId: computer.instance_id, launchId: null, viaLaunch: false, outsideAgentLater };
     // A chat with no saved copy has none for the insert to find.
     const inserted = chat.bare
       ? await insertRow(env, keys, userId, chat, input, where, now)
@@ -1069,8 +1077,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // The chat moved to another machine since it was read (or its lane's computer was deleted): nothing is queued, and a send again reaches it there.
     if (!inserted) return fail("chat_moved", "This chat moved to another machine just as the message was sent. Send it again.", 409);
     const { row, created } = inserted;
-    // Pricing v3: an outside agent's work gives the computer the full price (`adPrice.ts`).
-    if (input.outsideAgent && created) await noteOutsideAgentWork(env as GravityEnv, computer, now);
+    if (input.outsideAgent && created && !outsideAgentLater) await noteOutsideAgentWork(env as GravityEnv, computer, now);
     // A move holds it: nothing wakes the old computer or asks it to send, and the move hands it on.
     const askTo = held ? await computerAfterHold(env, userId, onLane ?? chat, computer, now) : computer;
     if (askTo) {
@@ -1494,7 +1501,9 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
   const stored = await computerRow(env, computer, messageId);
   if (!stored) return messageNotFound();
   if ((written.meta?.changes ?? 0) < 1) return fail("message_taken", "This message isn't this computer's to finish.", 409, { state: stored.state });
-  return json(await computerMessageOf(env, keys, stored));
+  const opened = await openBody(keys, stored);
+  if (state === "delivered" && opened.outsideAgentLater) await noteOutsideAgentWork(env as GravityEnv, computer, now);
+  return json(await computerMessageOf(env, keys, stored, opened));
 }
 
 /* ---- Lifecycle, for chats.ts, the account deletion and the cron ---- */

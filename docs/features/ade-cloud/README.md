@@ -604,7 +604,7 @@ the person used), a chat's message goes to that computer instead (`laneTargetOf`
 in `chatMessages.ts`), and it restores the chat into the lane before it sends
 (`restoreChat` in `cloudChatMessageQueue.ts`). Only a computer that reported
 `chat_restore` and has the lane, or whose launch still makes it (the message
-waits there until the lane is ready); else, and for a CLI, a new computer.
+waits there until the lane's setup ended); else, and for a CLI, a new computer.
 Brain side: [cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md#continue-on-a-new-daex-cloud-computer).
 
 ### A new chat with nothing signed in

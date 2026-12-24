@@ -231,8 +231,8 @@ export type CloudBootLaunchDeps = {
    * repository clones and the lane sets up. Never awaited.
    */
   prefetchAgentTools?: (agent: LaunchAgent) => void;
-  /** The launch's setup is over (its lane is here, or it failed or was cancelled); may be told more than once. */
-  onSetupOver?: () => void;
+  /** Whether the launch still makes or sets up its lane, told on each of its changes: a Retry sets up again. */
+  onSettingUp?: (settingUp: boolean) => void;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -312,6 +312,9 @@ const REGISTRATION_RETRY_MS = 1_500;
 /** For this long the fetch of a clone (or of a saved copy's update) also counts as the new lane's own. */
 const START_FETCH_STANDS_MS = 60_000;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
+/** Whether the launch still makes its lane or runs the lane's setup; not whether its agent waits for a sign-in. */
+const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => !TERMINAL.has(snapshot.phase)
+  && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
   completed: "done",
@@ -1342,10 +1345,9 @@ async function follow(
     };
     // A failed launch waits for a retry on this computer; it is reported once and followed on.
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
+      deps.onSettingUp?.(setsUpLane(snapshot));
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
-          // A failed one is followed on for its retry, but makes no lane until then.
-          if (terminal) deps.onSetupOver?.();
           if (terminal && snapshot.phase !== "failed") {
             finalPhase = continueFailed ? "failed" : snapshot.phase;
             environmentClean = !continueFailed && snapshot.phase === "completed" && isEnvironmentCleanForSnapshot(snapshot.stages);
@@ -1418,7 +1420,7 @@ export type CloudBootLaunchHost = {
   continueChat?: CloudBootLaunchDeps["continueChat"];
   /** A lane that came back: its other saved chats come back here (`restoreLaneChats`). */
   restoreLaneChats?: CloudBootLaunchDeps["restoreLaneChats"];
-  onSetupOver?: CloudBootLaunchDeps["onSetupOver"];
+  onSettingUp?: CloudBootLaunchDeps["onSettingUp"];
   /**
    * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
    * of the project's templates and lane env config), for `preparePrimary`.
@@ -1479,7 +1481,7 @@ export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLau
     if (launch) await bootCloudLaunch(launch, bootHost, BOOT_STATE_FILE);
   })().finally(() => {
     onMachineKeyRecorded();
-    host.onSetupOver?.();
+    host.onSettingUp?.(false);
   });
 }
 
@@ -1576,7 +1578,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
       typeIntoCli: host.typeIntoCli,
       continueChat: host.continueChat,
       restoreLaneChats: host.restoreLaneChats,
-      onSetupOver: host.onSetupOver,
+      onSettingUp: host.onSettingUp,
       prefetchAgentTools: (agent) => {
         const tools = startPinnedToolsForLaunch(agent.kind, agent.provider);
         logger.info("cloud_boot_launch.tools_prefetch", {

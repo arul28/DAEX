@@ -39460,14 +39460,14 @@ async function runServe(
       headlessProjectLogger.warn("project_scaffold.history_fill_pause_clear_failed", { error: error instanceof Error ? error.message : String(error) });
     });
   }
-  // While this computer's launch still makes the lane, a queued message for another chat of it waits (`restoreChat`).
+  // While this computer's launch still makes and sets up the lane, a queued message for another chat of it waits (`restoreChat`).
   let launchSetsUp = bootLaunchEnv != null;
   if (bootLaunchEnv) {
     startCloudBootLaunch(bootLaunchEnv, {
-      onSetupOver: () => {
-        if (!launchSetsUp) return;
-        launchSetsUp = false;
-        cloudRest?.drain("launch");
+      onSettingUp: (settingUp) => {
+        const over = launchSetsUp && !settingUp;
+        launchSetsUp = settingUp;
+        if (over) cloudRest?.drain("launch");
       },
       cloudInstanceId,
       adeDir: layout.adeDir,
@@ -39752,6 +39752,8 @@ async function runServe(
           // One being restored has its row before its history, and loses it when that fails.
           await chatRestoreSettled(message.chatId);
           if (scope.runtime.sessionService.get(message.chatId)) return found;
+          // The lane can be there before its setup ran.
+          if (launchSetsUp) continue;
           try {
             scope.runtime.laneService.getLaneBaseAndBranch(laneId);
           } catch {

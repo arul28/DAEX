@@ -4760,6 +4760,10 @@ describe("ADE Cloud server launcher", () => {
       ["another chat's ad proof on it", async () => harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "msg:m1", kind: "sent", instance_id: MADE, at: clock }), serverTimeout, true],
       // A message refused only for room is no proof, but the person's app still sent it there: the computer holds that chat.
       ["another chat's message on it, refused for room", async () => harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "ref:m1", kind: "sent", instance_id: MADE, at: clock }), serverTimeout, true],
+      ["the ad proof of a message that waits here for the lane, its chat still saved from another computer", async () => {
+        harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-gone", chat_id: "other-chat", instance_id: "gone12345678", r2_key: "k", updated_at: clock });
+        harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "msg:m1", kind: "sent", instance_id: MADE, at: clock });
+      }, serverTimeout, false],
       ["another chat's saved copy on it", async () => harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-made", chat_id: "other-chat", instance_id: MADE, r2_key: "k", updated_at: clock }), ownTimeout, true],
       ["a brain restart, its new wait, then a terminal: the first end still times out the wait", async () => {
         expect((await restarted()).status).toBe(200);
@@ -7406,10 +7410,10 @@ describe("ADE Cloud without a computer", () => {
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId })).status).toBe(200);
     if (moved) expect((await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/move", { toMachineKey: "key-kept", instanceId: SECOND, keepCapsule: true })).status).toBe(200);
     expect((await harness.send(OWNER, "PUT", `/cloud/instances/${SECOND}/messages/m1`, { claimId, state: "failed", error: CLOUD_CHAT_NOT_RESTORED_ERROR })).status).toBe(200);
-    if (cameBack) {
-      clock += 60_000;
-      expect((await savePart(SECOND, "key-kept", 2, "{}\n")).status).toBe(200);
-    }
+    clock += 60_000;
+    if (cameBack) expect((await savePart(SECOND, "key-kept", 2, "{}\n", { lastActivityAt: new Date(clock).toISOString() })).status).toBe(200);
+    // Settling the chat is no sign that it came back.
+    else if (moved) expect((await harness.send(OWNER, "POST", "/cloud/chats/key-kept/settle", { chatIds: ["c1"], settled: true })).status).toBe(200);
     expect(await send("m2")).toBe(cameBack ? "awake" : "launching");
     expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(cameBack ? 0 : 1);
   });
@@ -12834,6 +12838,19 @@ describe("Pricing v3's ad price", () => {
     // The report with no agent after the turn ends it, busy or not: the price with ads.
     expect((await report(false, clock)).status).toBe(200);
     expect(onAd()).toBe(true);
+
+    // To a chat of its lane that is not there yet: its work, and the full price, begin with the delivery.
+    const lane = "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21";
+    saveChat("chat-y", "gone12345678", "key-gone");
+    harness.exec("update cloud_chat_copies set lane_id = ? where chat_id = 'chat-y'", lane);
+    harness.exec("update cloud_computers set lane_id = ?, ade_features = 'chat_queue,chat_restore' where instance_id = ?", lane, id);
+    harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-x", lane_id: lane, name: "Fix the login page", updated_at: clock });
+    expect((await fromHome("POST", "/cloud/chats/key-gone/chat-y/messages", { messageId: "a-2", text: "Run the tests.", origin: "mcp" })).status).toBe(201);
+    const claimId = "claim-aaaaaaaaaaaaaaaa";
+    expect((await fromHome("POST", `/cloud/instances/${id}/messages/a-2/claim`, { claimId })).status).toBe(200);
+    expect(onAd()).toBe(true);
+    expect((await fromHome("PUT", `/cloud/instances/${id}/messages/a-2`, { claimId, state: "delivered" })).status).toBe(200);
+    expect(onAd()).toBe(false);
   });
 
   it("on Free a yes from before Pricing v3 counts as the notice seen for every proof, the notice still shows once and its no turns ads off at once; on a paid plan the yes waits for the notice where ads are asked first", async () => {
