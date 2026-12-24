@@ -1,5 +1,5 @@
 import { runGit } from "../git/git";
-import { canonicalGitOriginUrl, resolveCanonicalGitOrigin } from "../github/githubSshAlias";
+import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 import type { Logger } from "../logging/logger";
 import { readGitOriginUrlWithoutGit } from "./recentProjectSummary";
 
@@ -51,29 +51,18 @@ function cleanOrigin(value: string | null | undefined): string | null {
  * clone another repository.
  */
 export async function readLocalProjectOrigin(rootPath: string, logger?: Pick<Logger, "warn">): Promise<string | null> {
-  return (await inspectLocalProjectOrigin(rootPath, logger)).url;
-}
-
-/** {@link readLocalProjectOrigin}, and `unknown` when Git, or ssh for an alias, gave no answer. */
-export async function inspectLocalProjectOrigin(
-  rootPath: string,
-  logger?: Pick<Logger, "warn">,
-): Promise<{ url: string | null; unknown: boolean }> {
-  const answer = (value: string) => {
-    const { url, lookupFailed } = resolveCanonicalGitOrigin(value);
-    return { url, unknown: lookupFailed };
-  };
-  const fromFile = readGitOriginUrlWithoutGit(rootPath)?.trim();
-  if (fromFile) return answer(fromFile);
+  const fromFile = cleanOrigin(readGitOriginUrlWithoutGit(rootPath));
+  if (fromFile) return fromFile;
   try {
-    // With a default, a missing key is an empty answer with exit 0. Every other exit is no answer.
-    const result = await runGit(["config", "--default", "", "--get", "remote.origin.url"], { cwd: rootPath, timeoutMs: GIT_CONFIG_TIMEOUT_MS });
-    return result.exitCode === 0 ? answer(result.stdout) : { url: null, unknown: true };
+    const result = await runGit(["config", "--get", "remote.origin.url"], { cwd: rootPath, timeoutMs: GIT_CONFIG_TIMEOUT_MS });
+    // Exit 1 means "no such key": a project with no origin, not a failure.
+    if (result.exitCode !== 0) return null;
+    return cleanOrigin(result.stdout);
   } catch (error) {
     logger?.warn("project_repo_origin.local_git_failed", {
       error: error instanceof Error ? error.message : String(error),
     });
-    return { url: null, unknown: true };
+    return null;
   }
 }
 

@@ -77,10 +77,42 @@ export async function switchHostedOrigin(cwd: string, expected: string, url: str
   if (!backupExists) await checked(["remote", "add", backup, source]);
   await checked(["config", "--local", "--replace-all", `remote.${backup}.pushurl`, "disabled://read-only"]);
   const push = await git(["config", "--local", "--get-all", "remote.origin.pushurl"]);
-  if (push.exitCode === 0 && push.stdout.trim() === source) {
-    await checked(["config", "--local", "--fixed-value", "--unset-all", "remote.origin.pushurl", source]);
-  } else if (push.exitCode !== 1) throw new Error("Cannot verify the push URL.");
+  const ownPush = push.exitCode === 0 && push.stdout.trim() === source;
+  if (!ownPush && push.exitCode !== 1) throw new Error("Cannot verify the push URL.");
   if (await privateSaveDestination(cwd, true) !== source) throw new Error("DAEX origin changed during publication.");
-  await checked(["remote", "set-url", "origin", url, "^" + source.replace(/\./g, "\\.") + "$"]);
-  await invalidateRepoTransportCache(cwd);
+  try {
+    if (ownPush) await checked(["config", "--local", "--fixed-value", "--unset-all", "remote.origin.pushurl", source]);
+    await checked(["remote", "set-url", "origin", url, "^" + source.replace(/\./g, "\\.") + "$"]);
+    await verifySwitched(git, url);
+  } catch (error) {
+    // Half a switch would push to both places, so the old address comes back whole.
+    const back = [await git(["config", "--local", "--replace-all", "remote.origin.url", source])];
+    if (ownPush) back.push(await git(["config", "--local", "--replace-all", "remote.origin.pushurl", source]));
+    if (back.some(({ exitCode }) => exitCode !== 0)) {
+      throw new Error(`DAEX couldn't switch this project to GitHub, and couldn't put its old address back. Run "git remote -v" in the project and set origin to ${url}.`);
+    }
+    throw error;
+  } finally {
+    await invalidateRepoTransportCache(cwd);
+  }
+}
+
+/**
+ * Git's own answer after a switch: one address to fetch from and one to push
+ * to, and neither is a DAEX address. A person's own `insteadOf` rule for GitHub
+ * (SSH in place of HTTPS) can show another spelling than the one written.
+ */
+async function verifySwitched(git: (args: string[]) => ReturnType<typeof runGit>, url: string): Promise<void> {
+  const [written, ...used] = await Promise.all([
+    git(["config", "--get-all", "remote.origin.url"]),
+    git(["remote", "get-url", "--all", "origin"]),
+    git(["remote", "get-url", "--push", "--all", "origin"]),
+  ]);
+  const one = (result: Awaited<ReturnType<typeof runGit>>): string | null => {
+    const lines = result.exitCode === 0 && !result.stdoutTruncated ? result.stdout.split(/\r?\n/).filter(Boolean) : [];
+    return lines.length === 1 ? lines[0]! : null;
+  };
+  if (one(written) !== url || used.some((result) => !one(result) || daexRepoIdentityFromOrigin(one(result)))) {
+    throw new Error("Git still uses another address for this project, so DAEX left it as it was. Check \"git remote -v\" and try again.");
+  }
 }

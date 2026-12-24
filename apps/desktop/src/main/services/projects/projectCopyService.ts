@@ -1,8 +1,8 @@
 import { ensureDirectory, hasCompleteCheckout } from "./projectScaffoldService";
 import { hasLocalBranch } from "../git/branchSafety";
 import { runGit } from "../git/git";
-import { GIT_ORIGIN_READ_ENV } from "../github/gitConfigOrigin";
-import { canonicalGitOriginUrl } from "../github/githubSshAlias";
+import { GIT_ORIGIN_READ_ENV, gitSaysNoOrigin } from "../github/gitConfigOrigin";
+import { canonicalGitOriginUrl, resolveCanonicalGitOrigin } from "../github/githubSshAlias";
 import { renameRetryingOnWindowsAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
 import { readProjectSnapshot } from "./accountProjectMetadata";
@@ -80,13 +80,21 @@ async function stat(file: string) {
  */
 async function isCopyOfEmptyProject(folder: string): Promise<boolean> {
   if (await stat(path.join(folder, ".git", "index.lock"))) return false;
-  const read = (args: string[]) => runGit(args, { cwd: folder, timeoutMs: 10_000 });
+  const read = async (args: string[]) => {
+    const result = await runGit(args, { cwd: folder, timeoutMs: 10_000 });
+    if (result.timedOut) throw new Error("Git gave no answer.");
+    return result;
+  };
   const branch = /^refs\/heads\/(.+)$/.exec((await read(["symbolic-ref", "--quiet", "HEAD"])).stdout.trim())?.[1];
   // A damaged branch throws, and is no finished copy.
   if (!branch || await hasLocalBranch(folder, branch).catch(() => true)) return false;
   return (await read(["config", "--local", "--get", `branch.${branch}.merge`])).exitCode === 0;
 }
 
+/**
+ * Whether `folder` is a finished copy of the project. Throws when Git, or ssh
+ * for an alias, gives no answer: a "no" then would make a second copy.
+ */
 async function matches(folder: string, aliases: Set<string>) {
   const dir = await stat(folder);
   if (!dir?.isDirectory() || (process.getuid && dir.uid !== process.getuid())) return false;
@@ -94,11 +102,20 @@ async function matches(folder: string, aliases: Set<string>) {
   if (!(await stat(git))?.isDirectory() || !(await stat(path.join(git, "config")))?.isFile()
     || !(await stat(path.join(git, "HEAD")))?.isFile()) return false;
   // Only Git can answer for an origin in an included file or per-worktree config.
-  const url = (await readCheckoutOrigins(folder)).simple
-    ?? (await runGit(["remote", "get-url", "origin"], { cwd: folder, timeoutMs: 5_000, env: GIT_ORIGIN_READ_ENV })).stdout.trim();
-  const origin = parseCodeHostRemote(canonicalGitOriginUrl(url));
-  if (!origin || !aliases.has(origin.repoKey)) return false;
-  return await hasCompleteCheckout(folder) || await isCopyOfEmptyProject(folder);
+  let url = (await readCheckoutOrigins(folder)).simple;
+  if (!url) {
+    const read = await runGit(["remote", "get-url", "origin"], { cwd: folder, timeoutMs: 5_000, env: GIT_ORIGIN_READ_ENV });
+    if (read.exitCode !== 0 && !read.timedOut && (gitSaysNoOrigin(read, folder) || /not a git repository/i.test(read.stderr))) return false;
+    if (read.exitCode !== 0 || read.stdoutTruncated) throw new Error("Git gave no answer.");
+    url = read.stdout.trim();
+  }
+  const { url: address, lookupFailed } = resolveCanonicalGitOrigin(url);
+  const origin = parseCodeHostRemote(address);
+  if (!origin || !aliases.has(origin.repoKey)) {
+    if (lookupFailed) throw new Error("ssh gave no answer.");
+    return false;
+  }
+  return await hasCompleteCheckout(folder, undefined, true) || await isCopyOfEmptyProject(folder);
 }
 
 async function findNearby(parents: Set<string>, aliases: Set<string>) {
@@ -122,7 +139,7 @@ async function findNearby(parents: Set<string>, aliases: Set<string>) {
       await Promise.all(Array.from({ length: 4 }, async () => {
         while (children.length) {
           const dir = children.pop()!;
-          if (await matches(dir, aliases)) found.add(dir);
+          if (await matches(dir, aliases).catch(() => { incomplete = true; return false; })) found.add(dir);
         }
       }));
     } catch { incomplete = true; }
@@ -217,7 +234,7 @@ export function createProjectCopyService(deps: {
     for (const record of records) {
       const known = aliases.has(parseCodeHostRemote(canonicalGitOriginUrl(record.gitOriginUrl))?.repoKey ?? "");
       if (known && (!exact || pathKey(record.rootPath) === pathKey(target))) {
-        if (await matches(record.rootPath, aliases)) return finish("registered", record.rootPath);
+        if (await matches(record.rootPath, aliases).catch(() => false)) return finish("registered", record.rootPath);
         unavailable = true;
       }
       if (parents.size < 21 && (await stat(record.rootPath).catch(() => {
@@ -225,7 +242,9 @@ export function createProjectCopyService(deps: {
         return null;
       }))?.isDirectory()) parents.add(path.dirname(record.rootPath));
     }
-    if (await matches(target, aliases)) return finish("found", target, [target]);
+    const atTarget = await matches(target, aliases).catch(() => null);
+    if (atTarget) return finish("found", target, [target]);
+    if (atTarget === null) return finish("blocked", target, [], "Couldn't read the Git address of the folder that is there. Try again, or choose another folder.");
     if (!exact && !request.parentOverride) {
       parents.add(fallback);
       const scan = await findNearby(parents, aliases);
