@@ -273,12 +273,12 @@ extension SyncService: ProviderAccountsHost {
 
 extension MachineConnection: ProviderAccountsHost {
   var supportsProviderAccounts: Bool { supportsAction("providerAccounts.list") }
-  var canChangeProviderAccounts: Bool { phase == .live && supportsAction("providerAccounts.setDefault") }
+  var canChangeProviderAccounts: Bool { presentedLink.showsLive && supportsAction("providerAccounts.setDefault") }
   var providerAccountsConnected: Bool { phase == .live }
   func supportsProviderAccountsAction(_ action: String) -> Bool { supportsAction(action) }
 
   func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
-    guard phase == .live else {
+    guard presentedLink.showsLive else {
       throw NSError(
         domain: "ADE",
         code: 15,

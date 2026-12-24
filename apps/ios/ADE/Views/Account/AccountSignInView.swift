@@ -12,7 +12,7 @@ import SwiftUI
 /// Structurally close to ClerkKit's `AuthView` (identifier-first, then a
 /// dedicated code step) but rendered entirely with ADE's kit primitives.
 struct AccountSignInView: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   /// Invoked when the user taps Connect on a machine in the first-run step. The
   /// presenter dismisses and routes into the existing pairing/connect flow.
   var onConnect: (AccountMachine) -> Void = { _ in }

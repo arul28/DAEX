@@ -21,8 +21,7 @@ struct ActivityDrawerSheet: View {
     private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var initialRefreshFinished = false
-    @State private var bucket: ActivityBucket = .sessions
+    private var bucket: ActivityBucket { drawer.bucket }
     @ObservedObject private var duoNavigation = DuoAppNavigation.shared
     /// The row currently waking its machine, so the wait is attached to the
     /// thing that caused it rather than to a modal over the whole sheet.
@@ -42,7 +41,7 @@ struct ActivityDrawerSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if isInspector {
-                    DuoActivityInspectorFilters(bucket: $bucket)
+                    DuoActivityInspectorFilters(bucket: $drawer.bucket)
                 } else {
                     bucketPicker
                 }
@@ -120,7 +119,7 @@ struct ActivityDrawerSheet: View {
         .task {
             await accountService.refreshAttentionSnapshot()
             guard !Task.isCancelled else { return }
-            initialRefreshFinished = true
+            if !drawer.hasRefreshed { drawer.hasRefreshed = true }
             await accountService.updateAttentionPresence(
                 centerVisible: true,
                 visibleItemIds: drawer.visibleItemIds
@@ -138,7 +137,7 @@ struct ActivityDrawerSheet: View {
 
     private var bucketPicker: some View {
         ADEKitSegmented(
-            selection: $bucket,
+            selection: $drawer.bucket,
             options: ActivityBucket.allCases.map { (value: $0, title: bucketLabel($0)) }
         )
         .accessibilityLabel("Activity bucket")
@@ -186,7 +185,7 @@ struct ActivityDrawerSheet: View {
             ForEach(drawer.sessionSections) { section in
                 Section {
                     ForEach(section.entries) { entry in
-                        entryView(entry)
+                        entryCell(entry)
                     }
                 } header: {
                     // Suppressed while a filter is on: with one section on
@@ -227,7 +226,7 @@ struct ActivityDrawerSheet: View {
     private var inboxList: some View {
         List {
             ForEach(drawer.inboxEntries) { entry in
-                entryView(entry)
+                entryCell(entry)
             }
             if drawer.itemsTruncated {
                 truncationNote
@@ -237,14 +236,24 @@ struct ActivityDrawerSheet: View {
         .scrollContentBackground(.hidden)
     }
 
+    private func entryCell(_ entry: ActivityListEntry) -> some View {
+        let isMachine = if case .offlineMachine = entry { true } else { false }
+        return ListCell { entryView(entry) }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(
+                top: isMachine ? 12 : 0,
+                leading: 16,
+                bottom: isMachine ? 4 : 2,
+                trailing: 16
+            ))
+    }
+
     @ViewBuilder
     private func entryView(_ entry: ActivityListEntry) -> some View {
         switch entry {
         case .offlineMachine(_, let name, let lastSeenLabel):
             ActivityOfflineMachineBanner(machineName: name, lastSeenLabel: lastSeenLabel)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 4, trailing: 16))
         case .row(let row):
             VStack(alignment: .leading, spacing: 8) {
                 ActivityRow(
@@ -258,9 +267,6 @@ struct ActivityDrawerSheet: View {
                     openSession: { follow(row) }
                 )
             }
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 2, trailing: 16))
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button(role: .destructive) {
                     drawer.dismiss(row.id)
@@ -314,7 +320,7 @@ struct ActivityDrawerSheet: View {
     // Only an empty bucket waits for the first read. Cached rows stay usable.
     @ViewBuilder
     private var emptyBucket: some View {
-        if initialRefreshFinished {
+        if drawer.hasRefreshed {
             centeredContent(emptyState)
         } else {
             ADELoadingStateView(title: "Checking activity…")

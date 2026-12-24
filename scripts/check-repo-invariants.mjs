@@ -1215,15 +1215,29 @@ const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEW
  * pointing at nothing, with no Cancel, and long text in it is cut off.
  */
 export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
-  const errors = [];
+  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/)
+    .map((file) => `${file}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+}
+
+/**
+ * SwiftUI can't watch one key with a dot in its name, and ours all have one:
+ * every `UserDefaults` write then redraws every view with an `@AppStorage`,
+ * hidden tabs too. `@SavedSetting` redraws a view for its own value only.
+ */
+export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
+  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/)
+    .map((file) => `${file}: use @SavedSetting instead of @AppStorage.`);
+}
+
+function iosSourcesUsing(root, word, pattern) {
+  const files = [];
   const walk = (folder) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith(".swift")) {
         const text = fs.readFileSync(full, "utf8");
-        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\s*\(/.test(withoutComments(text))) continue;
-        errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+        if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, full));
       }
     }
   };
@@ -1231,7 +1245,7 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
     const dir = path.join(root, rel);
     if (fs.existsSync(dir)) walk(dir);
   }
-  return errors;
+  return files;
 }
 
 /**
@@ -1385,6 +1399,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkIosNoAppStorage(root),
     ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),

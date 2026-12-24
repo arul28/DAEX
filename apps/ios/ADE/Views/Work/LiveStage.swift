@@ -202,8 +202,8 @@ final class LiveStageTurns: ObservableObject {
     turned = Set(UserDefaults.standard.stringArray(forKey: Self.defaultsKey) ?? [])
   }
 
-  static func key(_ kind: String, context: LiveStageContext, layout: DuoLayout) -> String {
-    context == .compact && layout.isLandscape ? "\(kind).compact.side" : "\(kind).\(context.rawValue)"
+  static func key(_ kind: String, context: LiveStageContext, isLandscape: Bool) -> String {
+    context == .compact && isLandscape ? "\(kind).compact.side" : "\(kind).\(context.rawValue)"
   }
 
   func isTurned(_ key: String) -> Bool { turned.contains(key) }

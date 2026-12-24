@@ -149,19 +149,9 @@ struct FilesDiffRenderState {
   }
 }
 
-let filesDetailRefreshMinimumInterval: TimeInterval = 0.75
 /// How long after reading a file a projection bump is taken as the echo of
 /// that read's own cache write.
 let filesDetailQuietInterval: TimeInterval = 5
-
-func filesDetailRefreshDelay(
-  hasLoadedBlob: Bool,
-  elapsedSinceLastLoad: TimeInterval,
-  minimumInterval: TimeInterval = filesDetailRefreshMinimumInterval
-) -> TimeInterval? {
-  guard hasLoadedBlob, elapsedSinceLastLoad < minimumInterval else { return nil }
-  return max(0, minimumInterval - elapsedSinceLastLoad)
-}
 
 private let filesTextPreviewByteLimit = 300 * 1024
 private let filesTextPreviewLineLimit = 4_000

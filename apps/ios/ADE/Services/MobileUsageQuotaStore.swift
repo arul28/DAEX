@@ -9,23 +9,28 @@ final class MobileUsageQuotaStore: ObservableObject {
   @Published private(set) var refreshing = false
   @Published private(set) var errorMessage: String?
 
-  /// Range-keyed activity stats for the Settings Usage page. Kept next to the
+  /// One range of the Settings Usage page, folded into what the page draws when
+  /// its stats land, so the page opens on it.
+  struct RangeActivity {
+    let generatedAt: String?
+    let page: SettingsUsagePageModel
+  }
+
+  /// Range-keyed activity for the Settings Usage page. Kept next to the
   /// quota snapshot because the page renders both bands from one screen and one
   /// refresh gesture; keeping two stores would mean two spinners and two
-  /// host-change resets that could disagree.
-  @Published private(set) var stats: MobileAdeUsageStats?
-  /// The range `stats` describes. Nil until the first successful load.
-  @Published private(set) var statsRange: String?
+  /// host-change resets that could disagree. In memory only: the wire models
+  /// are decode-only, so a cold launch refetches. All of it is
+  /// `statsHostIdentity`'s.
+  @Published private var activities: [String: RangeActivity] = [:]
+  @Published private var breakdowns: [String: MobileAdeUsageCostBreakdown] = [:]
+  @Published private var sessions: [String: MobileAdeTurnUsageLedgerSummary] = [:]
   @Published private(set) var statsLoading = false
   @Published private(set) var statsErrorMessage: String?
 
   private let cacheKeyPrefix = "ade.mobile.usageQuota.v2"
   private var loadedHostIdentity: String?
   private var loadGeneration = 0
-  /// In-memory only: `MobileAdeUsageStats` is decode-only (it has a custom
-  /// lossy `init(from:)`), so there is no encodable form to persist. Switching
-  /// range back is instant; a cold launch refetches.
-  private var statsCache: [String: MobileAdeUsageStats] = [:]
   private var statsHostIdentity: String?
   private var statsGeneration = 0
 
@@ -38,10 +43,8 @@ final class MobileUsageQuotaStore: ObservableObject {
     loadGeneration += 1
     statsGeneration += 1
     loadedHostIdentity = nil
-    statsHostIdentity = nil
-    statsCache = [:]
+    bindStats(to: nil)
     snapshot = nil
-    stats = nil
     errorMessage = nil
     let defaults = UserDefaults.standard
     for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("\(cacheKeyPrefix).") {
@@ -60,18 +63,75 @@ final class MobileUsageQuotaStore: ObservableObject {
   }
   #endif
 
+  /// The last activity read for `range` on the computer the phone works on;
+  /// nil when it was never read.
+  func activity(range: String, on syncService: SyncService) -> RangeActivity? {
+    holdsStats(of: syncService) ? activities[range] : nil
+  }
+
+  func breakdown(by: String, range: String, laneId: String? = nil, on syncService: SyncService) -> MobileAdeUsageCostBreakdown? {
+    holdsStats(of: syncService) ? breakdowns[breakdownKey(by: by, range: range, laneId: laneId, syncService)] : nil
+  }
+
+  func topSessions(range: String, provider: String, on syncService: SyncService) -> MobileAdeTurnUsageLedgerSummary? {
+    holdsStats(of: syncService) ? sessions["\(range)|\(provider)"] : nil
+  }
+
+  /// False when the host predates breakdowns.
+  func loadBreakdown(by: String, range: String, laneId: String? = nil, using syncService: SyncService) async throws -> Bool {
+    let hostIdentity = currentHostIdentity(syncService)
+    let key = breakdownKey(by: by, range: range, laneId: laneId, syncService)
+    let read = try await syncService.fetchUsageCostBreakdown(by: by, preset: range, laneId: laneId)
+    guard currentHostIdentity(syncService) == hostIdentity else { throw CancellationError() }
+    bindStats(to: hostIdentity)
+    if breakdowns[key] != read { breakdowns[key] = read }
+    return read != nil
+  }
+
+  func loadTopSessions(
+    range: String,
+    provider: String,
+    days: Int?,
+    sinceMs: Int?,
+    using syncService: SyncService
+  ) async throws {
+    let hostIdentity = currentHostIdentity(syncService)
+    let read = try await syncService.fetchTurnUsageSummary(
+      days: days,
+      sinceMs: sinceMs,
+      groupBy: "session",
+      provider: provider == "all" ? nil : provider,
+      limit: 10
+    )
+    guard currentHostIdentity(syncService) == hostIdentity else { throw CancellationError() }
+    bindStats(to: hostIdentity)
+    sessions["\(range)|\(provider)"] = read
+  }
+
+  /// Chats and lanes are the open project's; accounts are the computer's.
+  private func breakdownKey(by: String, range: String, laneId: String?, _ syncService: SyncService) -> String {
+    "\(range)|\(by)|\(laneId ?? "")|\(by == "account" ? "" : syncService.screenScope)"
+  }
+
+  private func holdsStats(of syncService: SyncService) -> Bool {
+    statsHostIdentity != nil && statsHostIdentity == currentHostIdentity(syncService)
+  }
+
+  /// Another computer's numbers never stay.
+  private func bindStats(to hostIdentity: String?) {
+    guard statsHostIdentity != hostIdentity else { return }
+    statsHostIdentity = hostIdentity
+    activities = [:]
+    breakdowns = [:]
+    sessions = [:]
+    statsErrorMessage = nil
+  }
+
   /// Loads the ADE activity stats for `range` ("today" | "7d" | "30d" | "year" |
-  /// "all"). Serves the in-memory cache immediately when present so range
-  /// switching never blanks the page, then refreshes in place.
+  /// "all"). A range read before stays on screen and is refreshed in place.
   func loadStats(range: String, using syncService: SyncService, force: Bool = false) async {
     let hostIdentity = currentHostIdentity(syncService)
-    if statsHostIdentity != hostIdentity {
-      statsHostIdentity = hostIdentity
-      statsCache.removeAll()
-      stats = nil
-      statsRange = nil
-      statsErrorMessage = nil
-    }
+    bindStats(to: hostIdentity)
     guard hostIdentity != nil else {
       statsGeneration += 1
       statsLoading = false
@@ -79,8 +139,6 @@ final class MobileUsageQuotaStore: ObservableObject {
     }
     guard syncService.supportsRemoteAction("usage.getAdeStats") else {
       statsGeneration += 1
-      stats = nil
-      statsRange = nil
       statsLoading = false
       statsErrorMessage = "Update \(Brand.name) on this machine to view usage activity."
       return
@@ -88,13 +146,8 @@ final class MobileUsageQuotaStore: ObservableObject {
 
     statsGeneration += 1
     let generation = statsGeneration
-    if let cached = statsCache[range] {
-      stats = cached
-      statsRange = range
-      statsErrorMessage = nil
-      if !force { statsLoading = false }
-    }
-    statsLoading = statsCache[range] == nil || force
+    if activities[range] != nil { statsErrorMessage = nil }
+    statsLoading = activities[range] == nil || force
     defer { if generation == statsGeneration { statsLoading = false } }
 
     do {
@@ -104,19 +157,13 @@ final class MobileUsageQuotaStore: ObservableObject {
       let next = try await syncService.fetchAdeUsageStats(preset: range, force: force)
       guard generation == statsGeneration,
             currentHostIdentity(syncService) == hostIdentity else { return }
-      statsCache[range] = next
-      stats = next
-      statsRange = range
+      activities[range] = RangeActivity(generatedAt: next.generatedAt, page: SettingsUsagePageModel.build(from: next))
       statsErrorMessage = nil
     } catch {
       guard generation == statsGeneration,
             currentHostIdentity(syncService) == hostIdentity else { return }
-      // A cached range stays on screen: a failed refresh should not erase the
-      // numbers the user is reading.
-      if statsCache[range] == nil {
-        stats = nil
-        statsRange = nil
-      }
+      // A range read before stays on screen: a failed refresh should not erase
+      // the numbers the user is reading.
       statsErrorMessage = error.localizedDescription
     }
   }

@@ -5,9 +5,18 @@ import SwiftUI
 struct MachineDesktopHost: Hashable {
   let key: String
 
+  /// The socket is up this instant: what a stream starts and stops by.
   @MainActor
   func connected(_ service: SyncService) -> Bool {
-    if key == service.focusedMachineKey { return service.connectionState == .connected }
+    if key == service.focusedMachineKey { return service.canSendLiveRequests() }
+    return service.machineFleet?.hasLink(key) == true
+  }
+
+  /// Whether a call may go out: one made while the computer is dialed again
+  /// after a return to the app waits for that dial.
+  @MainActor
+  private func canAsk(_ service: SyncService) -> Bool {
+    if key == service.focusedMachineKey { return service.canAskForLiveRequests() }
     return service.machineFleet?.isLive(key) == true
   }
 
@@ -32,9 +41,9 @@ struct MachineDesktopHost: Hashable {
     case "streamUnsubscribe": timeout = 1_500_000_000
     default: timeout = installs ? 1_860_000_000_000 : (operation == "start" || typing) ? 150_000_000_000 : 20_000_000_000
     }
-    guard connected(service) else { throw DesktopFailure("Reconnect to this computer to continue.") }
+    guard canAsk(service) else { throw DesktopFailure("Reconnect to this computer to continue.") }
     if key != service.focusedMachineKey {
-      guard let connection = service.machineFleet?.connection(for: key), connection.isLive else {
+      guard let connection = service.machineFleet?.connection(for: key) else {
         throw DesktopFailure("This computer disconnected.")
       }
       return try await connection.sendCommand(

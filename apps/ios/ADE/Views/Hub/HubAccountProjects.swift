@@ -263,20 +263,55 @@ func hubAccountProjectNote(hasOwnComputer: Bool = true) -> String {
   hasOwnComputer ? "No agents" : "Chats run on \(Brand.cloudName)"
 }
 
-// MARK: - What the Hub says above the projects
+// MARK: - What the Hub says beside the projects
 
-/// At most one line of status above the project grid.
+/// At most one status, in the project list's header row (`HubProjectsHeader`).
 enum HubAccountNotice: Equatable {
   /// The account list could not be read; the saved list shows.
   case savedProjects
-  /// A paired computer is connecting; the projects show meanwhile.
-  case connecting(machineName: String?)
+  /// The computer the phone is on installs an update. `line` names it.
+  case updating(line: String)
   /// The phone has a computer, but none is reachable. `byUser`: the user
   /// disconnected it. `failed`: the last attempt to reach it failed.
   case noComputerOnline(machineName: String?, lastSeen: String?, failed: Bool, byUser: Bool, cloud: Bool = false)
-  /// Signed in with projects; the account has computers of the person's own,
-  /// but this phone is connected to none.
-  case noComputer
+
+  /// The few words the header row has room for.
+  var title: String {
+    switch self {
+    case .savedProjects: return "Saved list"
+    case .updating(let line): return line
+    case .noComputerOnline(let name, _, let failed, let byUser, _):
+      if failed { return name.map { "Can’t reach \($0)" } ?? "Can’t reach your computer" }
+      if byUser { return "Disconnected" }
+      return name.map { "\($0) is offline" } ?? "No computer online"
+    }
+  }
+
+  var message: String {
+    switch self {
+    case .savedProjects:
+      return "\(Brand.name) could not reach your account. The list may be out of date."
+    case .updating:
+      return "Actions work again when the update finishes."
+    case .noComputerOnline(_, let lastSeen, let failed, let byUser, let cloud):
+      // An ADE Cloud computer sleeps and wakes on its own: nobody starts ADE on it.
+      if cloud {
+        if failed { return "\(Brand.cloudName) didn't answer. Check that this phone is online, then reconnect." }
+        return "Its computer is asleep or restarting. Reconnect, or send a message: it wakes in about 20 seconds."
+      }
+      if failed { return "Check that \(Brand.name) is running on it and that both are online." }
+      if byUser { return "Reconnect to run agents. Your projects stay here." }
+      if let lastSeen { return "Last seen \(lastSeen). Start \(Brand.name) on it to run agents." }
+      return "Start \(Brand.name) on it to run agents. Your projects stay here."
+    }
+  }
+
+  var tone: ADEKitTone {
+    switch self {
+    case .savedProjects, .updating: return .warn
+    case .noComputerOnline(_, _, let failed, _, _): return failed ? .crit : .neutral
+    }
+  }
 }
 
 /// What the grid says when it has no card.
@@ -301,6 +336,8 @@ struct HubAccountStatusInputs: Equatable {
   var listHasSavedCopy: Bool
   var focusedState: RemoteConnectionState
   var focusedDisconnectedByUser: Bool
+  /// "Updating Studio…" while it installs an update.
+  var focusedUpdatingLine: String? = nil
   var focusedMachineName: String?
   var focusedLastSeen: String?
   /// The focused machine is one of the account's ADE Cloud computers: it
@@ -315,7 +352,7 @@ struct HubAccountStatusInputs: Equatable {
   var canAddProject: Bool
 }
 
-/// Pure: the one notice above the grid, if any. A failed list read comes
+/// Pure: the one notice beside the projects, if any. A failed list read comes
 /// first (it explains why the list may be old), then the computers.
 func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
   guard inputs.hasCards else { return nil }
@@ -323,9 +360,9 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
     return .savedProjects
   }
   if inputs.focusedState == .connected || inputs.anyFleetMachineLive { return nil }
+  if let line = inputs.focusedUpdatingLine { return .updating(line: line) }
   // Connections establish quietly in the background while project cards stay
-  // immediately tappable; never push the project grid down with a hoppy
-  // "Connecting to <machine>…" card when cards are already on screen.
+  // immediately tappable.
   if inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting {
     return nil
   }
@@ -384,115 +421,43 @@ func hubAccountRelativeTime(epochMs: Double?, now: Date = Date()) -> String? {
 
 // MARK: - Views
 
-/// The status line above the grid: a calm card with a status dot, a title,
-/// one sentence and its actions. One at a time.
-struct HubAccountStatusCard: View {
+/// The status in the project list's header row: a dot and a few words. A tap
+/// says the rest and offers what to do. It shares the row, so a link that
+/// comes and goes never moves the projects.
+struct HubAccountNoticeMenu: View {
   let notice: HubAccountNotice
   var onRetryList: () -> Void = {}
   var onReconnect: () -> Void = {}
-  var onConnectComputer: () -> Void = {}
   var onOpenSettings: () -> Void = {}
 
   var body: some View {
-    switch notice {
-    case .connecting(let name):
-      HStack(spacing: 10) {
-        ADELoadingIndicator(compact: true)
-        Text(name.map { "Connecting to \($0)…" } ?? "Connecting to your computer…")
-          .font(.system(size: 13.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 11)
-      .adeKitCard(padding: nil)
-      .accessibilityElement(children: .combine)
-    default:
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          ADEKitDot(tone: tone, size: 7)
-            .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-          VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-              .font(.system(size: 14.5, weight: .semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            Text(message)
-              .font(.system(size: 13))
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          Spacer(minLength: 0)
+    ADEMenu {
+      Section(notice.message) {
+        switch notice {
+        case .savedProjects:
+          Button(action: onRetryList) { Label("Try again", systemImage: "arrow.clockwise") }
+        case .updating:
+          Button(action: onOpenSettings) { Label("Connection settings", systemImage: "gearshape") }
+        case .noComputerOnline:
+          Button(action: onReconnect) { Label("Reconnect", systemImage: "arrow.clockwise") }
+          Button(action: onOpenSettings) { Label("Connection settings", systemImage: "gearshape") }
         }
-        .accessibilityElement(children: .combine)
-        actions
-          .padding(.leading, 15)
       }
-      .padding(14)
-      .adeKitCard(padding: nil)
-    }
-  }
-
-  private var tone: ADEKitTone {
-    switch notice {
-    case .savedProjects: return .warn
-    case .noComputerOnline(_, _, let failed, _, _): return failed ? .crit : .neutral
-    case .noComputer, .connecting: return .neutral
-    }
-  }
-
-  private var title: String {
-    switch notice {
-    case .savedProjects: return "Showing saved projects"
-    case .connecting: return ""
-    case .noComputerOnline(let name, _, let failed, let byUser, _):
-      if failed { return name.map { "Can’t reach \($0)" } ?? "Can’t reach your computer" }
-      if byUser { return name.map { "Disconnected from \($0)" } ?? "Disconnected" }
-      return name.map { "\($0) is offline" } ?? "No computer online"
-    case .noComputer: return "No computer connected"
-    }
-  }
-
-  private var message: String {
-    switch notice {
-    case .savedProjects:
-      return "\(Brand.name) could not reach your account. The list may be out of date."
-    case .connecting:
-      return ""
-    case .noComputerOnline(_, let lastSeen, let failed, let byUser, let cloud):
-      // An ADE Cloud computer sleeps and wakes on its own: nobody starts ADE on it.
-      if cloud {
-        if failed { return "\(Brand.cloudName) didn't answer. Check that this phone is online, then reconnect." }
-        return "Its computer is asleep or restarting. Reconnect, or send a message: it wakes in about 20 seconds."
+    } label: {
+      HStack(spacing: 5) {
+        ADEKitDot(tone: notice.tone, size: 6)
+        Text(notice.title)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Image(systemName: "chevron.down")
+          .font(.system(size: 9, weight: .semibold))
       }
-      if failed { return "Check that \(Brand.name) is running on it and that both are online." }
-      if byUser { return "Reconnect to run agents. Your projects stay here." }
-      if let lastSeen { return "Last seen \(lastSeen). Start \(Brand.name) on it to run agents." }
-      return "Start \(Brand.name) on it to run agents. Your projects stay here."
-    case .noComputer:
-      return "Connect one of your computers to run agents on these projects."
+      .font(.system(size: 13, weight: .medium))
+      .foregroundStyle(ADEColor.textSecondary)
+      .frame(minHeight: 32)
+      .contentShape(Rectangle())
     }
-  }
-
-  @ViewBuilder
-  private var actions: some View {
-    HStack(spacing: 8) {
-      switch notice {
-      case .savedProjects:
-        Button("Try again", action: onRetryList)
-          .buttonStyle(ADEKitButtonStyle())
-      case .noComputerOnline:
-        Button("Reconnect", action: onReconnect)
-          .buttonStyle(ADEKitButtonStyle())
-        Button("Connection settings", action: onOpenSettings)
-          .buttonStyle(ADEKitButtonStyle())
-      case .noComputer:
-        Button("Connect a computer", action: onConnectComputer)
-          .buttonStyle(ADEKitButtonStyle())
-      case .connecting:
-        EmptyView()
-      }
-    }
+    .accessibilityLabel("\(notice.title). \(notice.message)")
   }
 }
 

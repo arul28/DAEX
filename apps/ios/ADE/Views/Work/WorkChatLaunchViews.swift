@@ -119,6 +119,8 @@ struct WorkChatLaunchStageGlyph: View {
   let status: ChatLaunchStageStatus
   var size: CGFloat = 12
 
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
   var body: some View {
     ZStack {
       switch status {
@@ -141,6 +143,9 @@ struct WorkChatLaunchStageGlyph: View {
       }
     }
     .frame(width: size + 4, height: size + 4)
+    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: status)
+    // Only the mark changes over time; where the card puts it does not.
+    .geometryGroup()
     .accessibilityHidden(true)
   }
 
@@ -161,6 +166,8 @@ struct WorkChatLaunchStageTile: View {
   let status: ChatLaunchStageStatus
   var size: CGFloat = 22
 
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
   var body: some View {
     Image(systemName: symbol)
       .font(.system(size: size * 0.5, weight: status == .running ? .semibold : .regular))
@@ -174,6 +181,8 @@ struct WorkChatLaunchStageTile: View {
         RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
           .strokeBorder(WorkChatLaunchTone.tileStroke(status), lineWidth: 1)
       )
+      .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: status)
+      .geometryGroup()
       .accessibilityHidden(true)
   }
 }
@@ -528,7 +537,6 @@ struct WorkChatLaunchRowRail: View, Equatable {
 /// started, under the transcript's setup card.
 struct WorkChatLaunchQueuedMessageView: View {
   let message: ChatLaunchQueuedMessage
-  var maxBubbleWidth: CGFloat = 320
   /// The host sends a failed message again; ADE Cloud does not.
   var retries = true
   /// `sending` while the phone's send has no answer yet; `queued` after.
@@ -547,7 +555,6 @@ struct WorkChatLaunchQueuedMessageView: View {
           deliveryState: deliveryState,
           attachments: message.attachments
         ),
-        maxUserBubbleWidth: maxBubbleWidth,
         onOpenFullOutput: {}
       )
       WorkChatLaunchIssueChips(issues: message.contextAttachments)

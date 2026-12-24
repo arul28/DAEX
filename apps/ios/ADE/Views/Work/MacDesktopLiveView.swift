@@ -1,6 +1,7 @@
 import AVFoundation
 import SwiftUI
 import UIKit
+import VideoToolbox
 
 /// One lane's live-view subscription and its decoder.
 ///
@@ -48,7 +49,15 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   @Published private(set) var phase: Phase = .idle
+  /// A picture is up. Only `.live` says that it is the screen as it is now.
   @Published private(set) var hasFrame = false
+  /// What the picture showed as the app left the foreground. Drawn behind the
+  /// layer, which can come back empty, until new frames cover it.
+  @Published private(set) var heldStill: UIImage?
+  /// Taken each time the app resigns active, used when a pause follows.
+  private var stillAtResign: UIImage?
+  /// From `pause` until the next `start`.
+  private(set) var isPaused = false
   @Published private(set) var pictureWidth: Int?
   @Published private(set) var pictureHeight: Int?
 
@@ -83,6 +92,9 @@ final class MacDesktopLiveSession: ObservableObject {
     self.hostName = hostName
     self.botScreen = botScreen
     self.machineDesktop = machineDesktop
+    // The next keyframe is at most two seconds away: until then the last clean
+    // picture is better than none.
+    feeder.keepsPictureWhileRecovering = true
     if let botScreen, botScreen.width > 0, botScreen.height > 0 {
       pictureWidth = botScreen.width
       pictureHeight = botScreen.height
@@ -127,6 +139,7 @@ final class MacDesktopLiveSession: ObservableObject {
   func start(using service: SyncService) async {
     guard !isStarting else { return }
     self.service = service
+    isPaused = false
     isStarting = true
     retryTask?.cancel()
     retryTask = nil
@@ -273,12 +286,27 @@ final class MacDesktopLiveSession: ObservableObject {
 
   /// Cleans up local stream state when the transport socket actually drops,
   /// keeping this session mounted in `.connecting` so reconnects re-subscribe
-  /// in place without tearing down the viewer stage.
+  /// in place without tearing down the viewer stage. The last picture stays,
+  /// marked as not live, until a new frame.
   func markDisconnected(using service: SyncService) {
-    resetStream(using: service, phase: .connecting)
+    resetStream(using: service, phase: .connecting, keepsPicture: true)
   }
 
-  private func resetStream(using service: SyncService, phase: Phase) {
+  /// The app left the screen, or its connection dropped: ends the subscription
+  /// (the computer stops capturing for this viewer) and keeps the last picture
+  /// for `start` to replace. The phase is `.connecting`, so nothing may drive
+  /// the screen by the old picture.
+  func pause(using service: SyncService) {
+    guard !isPaused else { return }
+    let id = subscriptionId
+    let requested = subscriptionRequested
+    resetStream(using: service, phase: .connecting, keepsPicture: true)
+    isPaused = true
+    if requested { Task { await unsubscribe(id, using: service) } }
+  }
+
+  private func resetStream(using service: SyncService, phase: Phase, keepsPicture: Bool = false) {
+    isPaused = false
     generation += 1
     decodeGeneration &+= 1
     isStarting = false
@@ -293,11 +321,41 @@ final class MacDesktopLiveSession: ObservableObject {
     subscriptionId = UUID().uuidString
     subscriptionRequested = false
     self.phase = phase
-    hasFrame = false
+    if keepsPicture {
+      if let still = stillAtResign { heldStill = still }
+    } else {
+      hasFrame = false
+      heldStill = nil
+    }
+    stillAtResign = nil
     decodeQueue.async { [feeder, reports] in
-      feeder.reset()
+      feeder.reset(removingDisplayedImage: !keepsPicture)
       reports.reset()
     }
+  }
+
+  /// The app is about to leave the foreground. `still` reads what the layer
+  /// shows.
+  func appWillResignActive(still: () -> UIImage?) {
+    guard hasFrame else { return }
+    if phase == .live {
+      stillAtResign = still()
+    } else if heldStill == nil {
+      heldStill = still()
+    }
+  }
+
+  func appDidBecomeActive() {
+    stillAtResign = nil
+  }
+
+  /// Drops a picture kept from before a pause, for a person who may not see
+  /// it any more. A live one is not touched.
+  func dropHeldPicture() {
+    guard hasFrame, phase != .live else { return }
+    hasFrame = false
+    heldStill = nil
+    decodeQueue.async { [feeder] in feeder.reset() }
   }
 
   /// Drops the subscription and the decoder's state. Safe to call twice, and
@@ -416,11 +474,15 @@ final class MacDesktopLiveSession: ObservableObject {
       if phase != .live {
         phase = .live
         firstFrameMissed = false
+      } else if heldStill != nil {
+        // Not at the first frame: that one is queued, and may not show yet.
+        heldStill = nil
       }
     case .recovering:
-      // The decoder lost its references and its picture is gone. The host
-      // sends a keyframe every two seconds; the placeholder says so until then.
-      hasFrame = false
+      // The decoder lost its references. The host sends a keyframe every two
+      // seconds; the placeholder says so until then. A picture held from
+      // before a pause is marked as old already.
+      if phase == .live { hasFrame = false }
     case .held:
       break
     }
@@ -459,6 +521,8 @@ private final class MacDesktopFrameReports: @unchecked Sendable {
 final class MacDesktopDisplayLayerView: UIView {
   override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
 
+  weak var session: MacDesktopLiveSession?
+
   var displayLayer: AVSampleBufferDisplayLayer {
     // `layerClass` guarantees this cast.
     guard let layer = layer as? AVSampleBufferDisplayLayer else {
@@ -473,10 +537,40 @@ final class MacDesktopDisplayLayerView: UIView {
     isOpaque = false
     displayLayer.videoGravity = .resizeAspect
     displayLayer.backgroundColor = UIColor.clear.cgColor
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil
+    )
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil
+    )
   }
 
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
+  }
+
+  @objc private func appWillResignActive() {
+    session?.appWillResignActive { [self] in still() }
+  }
+
+  @objc private func appDidBecomeActive() {
+    session?.appDidBecomeActive()
+  }
+
+  /// The displayed frame, or the view as drawn when the renderer hands none out.
+  private func still() -> UIImage? {
+    if let pixels = displayLayer.sampleBufferRenderer.displayedPixelBuffer() {
+      var frame: CGImage?
+      VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &frame)
+      if let frame { return UIImage(cgImage: frame) }
+    }
+    guard window != nil, bounds.width > 0, bounds.height > 0 else { return nil }
+    let format = UIGraphicsImageRendererFormat.preferred()
+    format.opaque = false
+    format.scale = min(2, traitCollection.displayScale)
+    return UIGraphicsImageRenderer(size: bounds.size, format: format).image { _ in
+      drawHierarchy(in: bounds, afterScreenUpdates: false)
+    }
   }
 }
 
@@ -500,6 +594,7 @@ struct MacDesktopLiveView: UIViewRepresentable {
   func makeUIView(context: Context) -> MacDesktopDisplayLayerView {
     let view = MacDesktopDisplayLayerView()
     context.coordinator.session = session
+    view.session = session
     session.attach(view.displayLayer)
     return view
   }
@@ -508,6 +603,7 @@ struct MacDesktopLiveView: UIViewRepresentable {
     if context.coordinator.session !== session {
       context.coordinator.session.detach(uiView.displayLayer)
       context.coordinator.session = session
+      uiView.session = session
     }
     session.attach(uiView.displayLayer)
   }
@@ -518,7 +614,7 @@ struct MacDesktopLiveView: UIViewRepresentable {
 }
 
 /// The card's picture slot: the live layer, with the last still (or a small
-/// status line) behind it until the first keyframe decodes.
+/// status line) in its place until the first keyframe decodes.
 struct MacDesktopLivePicture: View {
   @ObservedObject var session: MacDesktopLiveSession
   var placeholder: UIImage?
@@ -529,6 +625,12 @@ struct MacDesktopLivePicture: View {
 
   var body: some View {
     ZStack {
+      if let still = session.heldStill {
+        Image(uiImage: still)
+          .resizable()
+          .scaledToFit()
+          .adeReplayMasked()
+      }
       MacDesktopLiveView(session: session)
         .adeReplayMasked()
       if !session.hasFrame {
@@ -1086,7 +1188,11 @@ private struct MacDesktopControlPictureBody: View {
         }
       } else {
         Button(lease.busy ? "Taking over…" : "Take over") {
-          Task { await lease.take(laneId: laneId, using: syncService) }
+          if let session, session.phase != .live {
+            lease.notice = macDesktopWaitingForPictureMessage
+          } else {
+            Task { await lease.take(laneId: laneId, using: syncService) }
+          }
         }
         .font(.footnote)
         .disabled(lease.busy)
@@ -1122,6 +1228,7 @@ func macDesktopDisplayGeometry(_ display: WorkToolsMacDesktopDisplay?) -> MacDes
 }
 
 let macDesktopNoGeometryMessage = "This machine's \(Brand.name) doesn't say where the screen sits, so clicks stay off."
+let macDesktopWaitingForPictureMessage = "Waiting for the picture."
 
 // MARK: - Zoom
 

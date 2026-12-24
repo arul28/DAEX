@@ -218,7 +218,7 @@ func hubComposerEntries(
   let primaryIsCloud = syncService.isCloudFleetKey(syncService.focusedMachineKey)
   // An unreachable primary can't take a chat: only the other machines and
   // DAEX Cloud are offered until it is back.
-  for project in syncService.connectionState == .connected ? syncService.projects : [] {
+  for project in syncService.presentedLink.showsLive ? syncService.projects : [] {
     add(HubComposerCopy(
       machineKey: nil, machineName: primaryName, accountMachineKey: primaryAccountKey,
       project: project, isCloud: primaryIsCloud
@@ -239,7 +239,7 @@ func hubComposerEntries(
   }
   // DAEX Cloud is in every "Run on" list: each project the account holds the
   // code of can start there, linked computer or not.
-  if resolver != nil, account.isSignedIn {
+  if resolver != nil, account.showsSignedIn {
     for project in hubComposerCloudProjects(AccountProjectStore.shared) {
       copies.append((HubComposerCopy(
         machineKey: ADECloudMachine.id,
