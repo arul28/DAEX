@@ -2,7 +2,7 @@ import type { AppNavigationTarget } from "../../../shared/types";
 import { showToast } from "./toast/toastStore";
 
 /** The web's rule too (`PENDING_CALL_TTL_MS`): by then nobody expects the microphone to open. */
-const HELD_CALL_TTL_MS = 60_000;
+export const HELD_CALL_TTL_MS = 60_000;
 
 /** A target that waited `heldMs` behind sign-in or setup, without its call when that took too long. */
 export function targetAfterHold(target: AppNavigationTarget, heldMs = 0): AppNavigationTarget {

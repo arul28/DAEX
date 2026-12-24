@@ -90,8 +90,7 @@ describe("createDaexVoiceMainService", () => {
     expect(await service.getStatus()).toMatchObject({ planId: "pro", eligible: true });
     online = false;
     const kept = await service.getStatus({ forceRefresh: true });
-    expect(kept).toMatchObject({ planId: "pro", eligible: true });
-    expect(kept.unknown).toBeUndefined();
+    expect(kept).toMatchObject({ planId: "pro", eligible: true, unknown: true });
     state.account = { userId: "second", token: "second" };
     expect(await service.getStatus({ forceRefresh: true })).toMatchObject({ unknown: true, eligible: false });
   });

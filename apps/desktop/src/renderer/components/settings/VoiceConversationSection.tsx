@@ -448,7 +448,7 @@ export function VoiceConversationSection() {
         showUpgrade: false,
       };
     }
-    if (!daexStatus || daexStatus.unknown) {
+    if (!daexStatus || (daexStatus.unknown && !daexStatus.eligible)) {
       return {
         tone: "neutral" as const,
         text: daexStatus ? `Couldn't check your plan${chatGptNote}` : "Checking your plan…",

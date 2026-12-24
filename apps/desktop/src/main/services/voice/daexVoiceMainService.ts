@@ -269,11 +269,12 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     if (!options?.forceRefresh && cachedWorkerStatus && Date.now() - cachedWorkerStatus.fetchedAt < STATUS_CACHE_TTL_MS) {
       return { ...cachedWorkerStatus.data, ...byo };
     }
-    // A failed check says nothing about the plan: keep this account's last answer, or say it is unknown.
+    // A failed check says nothing about the plan: keep this account's last
+    // answer, marked unknown so the renderer still schedules retries.
     const uncheckedStatus = (): DaexVoiceStatusResult => {
       const last = cachedWorkerStatus;
       return last?.userId === userId
-        ? { ...last.data, ...byo }
+        ? { ...last.data, ...byo, unknown: true }
         : { ...unavailableStatus(true, byo), unknown: true };
     };
     const base = directoryBase();

@@ -118,14 +118,28 @@ struct VoicePreferences: Equatable {
     ]
   }
 
-  /// `stored` with only the fields that differ from `previous` replaced.
-  func merged(into stored: Any?, changedFrom previous: VoicePreferences) -> [String: Any] {
-    var out = (stored as? [String: Any]) ?? [:]
+  /// Keys whose wire values differ from `previous`.
+  func changedKeys(from previous: VoicePreferences) -> Set<String> {
     let before = previous.wire
-    for (key, value) in wire where !((before[key] as? NSObject)?.isEqual(value) ?? false) || out[key] == nil {
+    var keys = Set<String>()
+    for (key, value) in wire where !((before[key] as? NSObject)?.isEqual(value) ?? false) {
+      keys.insert(key)
+    }
+    return keys
+  }
+
+  /// `stored` with only `keys` (and any missing keys) replaced from this value.
+  func merged(into stored: Any?, keys: Set<String>) -> [String: Any] {
+    var out = (stored as? [String: Any]) ?? [:]
+    for (key, value) in wire where keys.contains(key) || out[key] == nil {
       out[key] = value
     }
     return out
+  }
+
+  /// `stored` with only the fields that differ from `previous` replaced.
+  func merged(into stored: Any?, changedFrom previous: VoicePreferences) -> [String: Any] {
+    merged(into: stored, keys: changedKeys(from: previous))
   }
 }
 

@@ -57,7 +57,7 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
-import { showCallNotStarted, targetAfterHold } from "./callLinkNotice";
+import { HELD_CALL_TTL_MS, showCallNotStarted, targetAfterHold } from "./callLinkNotice";
 import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
@@ -1943,6 +1943,7 @@ function AppNavigationBridge() {
       });
     };
     const wantsCall = "startVoiceCall" in target && target.startVoiceCall === true;
+    const callStillFresh = () => options.callOpenedAtMs == null || Date.now() - options.callOpenedAtMs <= HELD_CALL_TTL_MS;
     // From Activity: a chat whose computer can't answer (deleted, asleep or
     // unreachable) lists only from the account's saved copy, so Work opens it
     // once that copy lists, as its row there does. When it never lists, the
@@ -1971,7 +1972,9 @@ function AppNavigationBridge() {
       if (scoutId) {
         dismissToast(`saved-chat-open-failed:${sessionId}`);
         // Its page holds the call until the scout's home answers.
-        navigate(`${scoutRoute(scoutId)}${wantsCall ? "?call=1" : ""}`);
+        const freshCall = wantsCall && callStillFresh();
+        if (wantsCall && !freshCall) showCallNotStarted("slow");
+        navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
         return true;
       }
       if (openOptions.savedRow) {
@@ -2208,7 +2211,11 @@ function AppNavigationBridge() {
         }
       }
       if (target.startVoiceCall && target.sessionId) {
-        requestPendingVoiceCall({ kind: "session", sessionId: target.sessionId });
+        if (callStillFresh()) {
+          requestPendingVoiceCall({ kind: "session", sessionId: target.sessionId });
+        } else {
+          showCallNotStarted("slow");
+        }
       }
       const params = new URLSearchParams();
       if (target.sessionId) params.set("sessionId", target.sessionId);
@@ -2685,14 +2692,16 @@ function AppNavigationBridge() {
       // tags those `deeplink:*`) that landed on its target. A notification's
       // own jump is not a link someone opened.
       const isLink = request.source?.startsWith("deeplink:") === true;
-      const target = targetAfterHold(request.target, request.heldMs);
+      const openedAt = Date.now() - Math.max(0, request.heldMs ?? 0);
+      const target = targetAfterHold(request.target, Date.now() - openedAt);
       const seqAtArrival = navigationSeqRef.current;
       if (namesOwner(target) && lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
       void whenWindowBoundFor(target).then(() => {
         // No project came: a later one the person picks is theirs.
         if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
         // The person went elsewhere while the window waited for its project.
-        return navigationSeqRef.current === seqAtArrival ? dispatchLatest(target) : false;
+        if (navigationSeqRef.current !== seqAtArrival) return false;
+        return dispatchLatest(targetAfterHold(target, Date.now() - openedAt), { callOpenedAtMs: openedAt });
       }).then((landed) => {
         if (landed && isLink) markFoundHere("deep-links");
       });
