@@ -1550,6 +1550,12 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
+  // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
+  // Read before the reservation: a read that fails leaves nothing behind.
+  const kept = lane.laneId && !isMove
+    ? await env.DB.prepare("select former_machine_key as machine_key from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, lane.laneId).first<{ machine_key: string | null }>()
+    : null;
+  if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
   const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
@@ -1568,11 +1574,6 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
 
   try {
-    // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
-    const kept = lane.laneId && !isMove
-      ? await env.DB.prepare("select former_machine_key as machine_key from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, lane.laneId).first<{ machine_key: string | null }>()
-      : null;
-    if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
     let usedSnapshot = Boolean(repoSnapshot);
     let instance: CloudInstance | null = null;
     let createEnv = clientEnv;
