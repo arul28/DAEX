@@ -8,7 +8,7 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { connectMachine } from "../../lib/machineConnect";
-import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { useAdeCloudFactsForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 
@@ -145,7 +145,10 @@ const JOIN_HOME_WAITS_MS = [3_000, 5_000, 8_000, 15_000, 30_000, 60_000];
  * its next status (`statusAt`) starts them again.
  */
 export function useJoinBusyCloudHome(home: BotHomeView, { busy, waiting, statusAt }: { busy: boolean; waiting: boolean; statusAt: string | null }): void {
-  const machineKey = home.resting && (busy || waiting) ? home.machineKey : null;
+  const facts = useAdeCloudFactsForMachine(home.resting && home.machineKey ? { machineKey: home.machineKey, targetId: null, hostname: null } : null);
+  // A question can wait for days while its computer sleeps: nothing answers there until someone wakes it.
+  const asleep = facts?.state === "asleep" || facts?.state === "stopped";
+  const machineKey = home.resting && (busy || (waiting && !asleep)) ? home.machineKey : null;
   const againAt = busy ? null : statusAt;
   useEffect(() => {
     if (!machineKey) return undefined;

@@ -89,13 +89,13 @@ export function PasswordLoginRequestComposer({
     await window.ade.passwords.answerLoginWithSaved(
       // Another site's login: the person confirms it is them, naming both.
       otherSite ? { ...target, otherSite: true, savedSite: item.sites[0] ?? item.title, cardSite: card.site } : target,
-      requireChatPin(scope.pin),
+      requireChatPin(scope.homePin),
     );
-  }, [card.site, request.itemId, request.requestId, scope.pin, scope.sessionId]);
+  }, [card.site, request.itemId, request.requestId, scope.homePin, scope.sessionId]);
 
   const openSettings = useCallback(() => {
-    navigateToAppTarget({ kind: "settings", entryId: "passwords.logins", machineId: chatSettingsMachineId(scope) });
-  }, [scope]);
+    navigateToAppTarget({ kind: "settings", entryId: "passwords.logins", machineId: chatSettingsMachineId({ pin: scope.homePin }) });
+  }, [scope.homePin]);
 
   const onKeyDown = cardEscapeHandler({ responding, onDecline });
   const { family } = useCardAsker(request.source, chatProvider);
@@ -156,7 +156,7 @@ export function PasswordLoginRequestComposer({
             autoComplete="current-password"
             tools={(mask) => (
               <SavedValueKeyButton
-                pin={scope.pin}
+                pin={scope.homePin}
                 mode="login"
                 site={card.site}
                 disabled={responding}

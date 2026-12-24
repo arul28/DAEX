@@ -15,6 +15,7 @@ import { createWebCloudMoves } from "./cloudMoves";
 import { createWebCloudLaneLife, createWebCloudResizes, createWebTierRequestTeller } from "./cloudLaneLifeWeb";
 import { projectPinOnMachine } from "../../lib/machineConnect";
 import { savedChatProofResultOf, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
+import { inBotsScope, scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra } from "./types";
 import { runAdeCloudAccountCall } from "../../../shared/adeCloud/accountCalls";
 import type { CloudAgentLimitsState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
@@ -263,7 +264,7 @@ const keptLaneUnsupported = (): Error =>
   markExpected(new Error(`${BRAND.NAME} on that computer can't take a kept lane yet. Update ${BRAND.NAME} there, then try again.`), "user");
 
 export function createWebCloudNamespace(
-  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
+  infra: Pick<AdapterInfra, "client" | "commands" | "state"> & Partial<Pick<AdapterInfra, "addDispose">>,
   accountClient: CloudBillingAccountClient
     & WebCloudApiHost
     & Partial<Pick<
@@ -728,7 +729,9 @@ export function createWebCloudNamespace(
     // An account-answered pin (a saved chat read from the account) has no machine to tell.
     answerTierRequest: async (pin, args) => {
       if (isAccountAnsweredPin(pin)) throw markExpected(new Error(`This chat's computer isn't connected, so ${BRAND.NAME} can't tell its agent. Open the chat once its computer is awake.`), "environment");
-      if (!commands.hasAction("cloud.write")) throw markExpected(new Error(`${BRAND.NAME} on that computer can't take this answer yet. Update ${BRAND.NAME} there, then try again.`), "user");
+      const scoutChat = inBotsScope(infra);
+      if (!commands.hasAction(scoutChat ? "bots.toolCall" : "cloud.write")) throw markExpected(new Error(`${BRAND.NAME} on that computer can't take this answer yet. Update ${BRAND.NAME} there, then try again.`), "user");
+      if (scoutChat) return await scoutAwareToolCommands(infra).call<{ answered: boolean; toldAgent: boolean }>("cloud.answerTierRequest", { ...args }, { idempotent: false });
       return await commands.call<{ answered: boolean; toldAgent: boolean }>("cloud.write", { action: "tier_request_answer", args }, { idempotent: false });
     },
     // A kept lane moved to one of the person's computers, run by that computer's brain in the

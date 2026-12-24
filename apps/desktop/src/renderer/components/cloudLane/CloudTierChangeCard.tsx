@@ -190,6 +190,7 @@ export function CloudTierChangeCard({
   computer = null,
   diskOnly = false,
   onShowSizes,
+  sameKindOnly = false,
 }: {
   facts: CloudTierChangeFacts;
   account: CloudAccountState | null;
@@ -219,8 +220,14 @@ export function CloudTierChangeCard({
   diskOnly?: boolean;
   /** Disk only: "Pick a bigger size" turns the card into the size change (the owner sets `diskOnly` false). */
   onShowSizes?: (() => void) | null;
+  /** A scout's computer: only sizes of its own kind. A move between Standard and Full would leave its chat behind, and the server refuses it. */
+  sameKindOnly?: boolean;
 }) {
-  const tiers = useMemo(() => cloudTiers(cloudCatalogOf(account)), [account]);
+  const tiers = useMemo(() => {
+    const all = cloudTiers(cloudCatalogOf(account));
+    const kind = sameKindOnly ? all.find((tier) => tier.id === facts.fromSizeId)?.type : undefined;
+    return kind ? all.filter((tier) => tier.type === kind) : all;
+  }, [account, facts.fromSizeId, sameKindOnly]);
   const words = cloudUnitWords(account);
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
   const diskMode = diskOnly;
@@ -229,7 +236,7 @@ export function CloudTierChangeCard({
   const [stopTurn, setStopTurn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const chatScope = useChatRuntimeScope();
-  const sessionPin = request?.chatPin ?? chatScope.binding;
+  const sessionPin = request?.chatPin ?? chatScope.homeBinding;
   const cloudIndex = useAdeCloudLaneComputers();
   const retainedSlices = useRetainedCrossMachineSlices();
   const targetMachineKey = useMemo(() => {

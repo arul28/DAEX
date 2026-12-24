@@ -710,7 +710,7 @@ import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { adeCloudQueueGaveUpOn, adeCloudQueueHoldsMessage, cancelAdeCloudQueuedMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, refreshAdeCloudChatQueue, takeBackAdeCloudQueuedMessage, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
-import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
+import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, cloudQueuedBubbleMessageId, draftWithPutBack } from "./CloudQueuedMessages";
 import { cloudQueueWaitExpiresAtMs, cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { CloudComputerChangeStrip, useCloudComputerChange } from "./CloudComputerChangeStrip";
 import { oneReadAtATime, useChatFeedCatchUp } from "./useChatFeedCatchUp";
@@ -738,7 +738,7 @@ import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { useRestingMentionModels } from "./useRestingMentionModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import {
   LAUNCH_PROFILE_TITLE,
@@ -5708,7 +5708,7 @@ function AgentChatPaneContent({
   // The chat API this pane talks to. A ref so every callback below reads the
   // current one without joining its dependency list; the scope a pane is given
   // does not change over its life.
-  const agentChatApiRef = useRef<AgentChatApi & Pick<MachineBoundAgentChatApi, "consumeSavedAsDraft" | "consumeQueuedByAccount" | "holdsSend">>(
+  const agentChatApiRef = useRef<AgentChatApi & Pick<MachineBoundAgentChatApi, "consumeSavedAsDraft" | "consumeQueuedByAccount" | "holdsSend" | "cancelHeldSend">>(
     chatScope?.agentChat ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
   );
   agentChatApiRef.current = chatScope?.agentChat ?? savedChatAwareAgentChatApi(window.ade?.agentChat);
@@ -7474,7 +7474,13 @@ function AgentChatPaneContent({
   // so a direct send then would fail, or start a turn the change cuts. The
   // send goes to the account's queue instead (`chatAccountQueueRoute`). The
   // same job the bar above the box shows (`useChatCloudLaneJob`).
-  const chatLaneJob = useChatCloudLaneJob(chatEffectiveBinding, selectedSession?.laneId ?? null);
+  // A scout's computer has no lane and no binding of its own here: its scope names it.
+  const scopedCloudInstanceId = useAdeCloudInstanceIdForMachine(chatScope?.cloudMachine);
+  const chatLaneJob = useChatCloudLaneJob(
+    chatScope?.kind === "bot" ? null : chatEffectiveBinding,
+    selectedSession?.laneId ?? null,
+    chatScope?.kind === "bot" ? scopedCloudInstanceId : null,
+  );
   const chatLaneChangeKind = chatLaneJob?.phase === "running" ? chatLaneJob.kind : null;
   const chatLaneOnlineEndedAt = chatLaneJob?.phase === "online" && !chatLaneJob.requestResumePending
     ? (chatLaneJob.endedAt ?? chatLaneJob.updatedAt)
@@ -8113,6 +8119,12 @@ function AgentChatPaneContent({
     events: selectedEvents,
   });
   const noteCloudQueuedSendBubble = cloudQueuedBubbles.noteSendBubble;
+  // A scout's first message is not in that queue yet: its own API keeps it, and takes it back.
+  const cancelAccountQueued = cloudQueue.cancel;
+  const cancelQueuedBubble = useCallback(
+    (messageId: string) => agentChatApiRef.current.cancelHeldSend?.(messageId) ?? cancelAccountQueued(messageId),
+    [cancelAccountQueued],
+  );
   // A queued row goes when its message arrives in the transcript. The user
   // message carries the `clientSendId` of its send, which is the row's
   // `messageId`, so a row matches by id first. An older host writes no id:
@@ -9106,7 +9118,6 @@ function AgentChatPaneContent({
     ? (renderedChatRuntimePin ?? chatRuntimePin)
     : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding);
   const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(sponsoredBinding);
-  const scopedCloudInstanceId = useAdeCloudInstanceIdForMachine(chatScope?.cloudMachine);
   const ownCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
   // Active (`running`/`starting`) borrowed DAEX Cloud runner owned by this local
   // chat: plugs into Pricing v3 ad slots and disclosure ONLY while awake/starting
@@ -11788,6 +11799,35 @@ function AgentChatPaneContent({
     return true;
   }, [applyOlderHistoryCursor, commitSessionViewState, initialSessionSummary]);
 
+  /** Takes the bubbles of kept messages out of the view, and out of the view this window keeps for the next open. */
+  const dropTakenBackMessages = useCallback((sessionId: string, messageIds: readonly string[]) => {
+    const shown = eventsBySessionRef.current[sessionId] ?? [];
+    const left = shown.filter(({ event }) => {
+      const messageId = event.type === "user_message" ? cloudQueuedBubbleMessageId(event) : null;
+      return messageId === null || !messageIds.includes(messageId);
+    });
+    if (left.length === shown.length) return;
+    const derived = deriveRuntimeState(left);
+    writeAgentChatSessionViewCache(
+      sessionId,
+      left,
+      derived,
+      olderHistoryCursorRef.current[sessionId] ?? null,
+      MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
+      detachedHistorySessionsRef.current.has(sessionId),
+      trimmedHeadSessionsRef.current.has(sessionId),
+    );
+    commitSessionViewState(
+      sessionId,
+      left,
+      derived.turnActive,
+      derived.pendingInputs,
+      derived.pendingSteers,
+      sessionsRef.current.find((entry) => entry.sessionId === sessionId)
+        ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null),
+    );
+  }, [commitSessionViewState, initialSessionSummary]);
+
   const loadHistory = useCallback(async (
     sessionId: string,
     options?: { force?: boolean; skipIfInFlight?: boolean; pin?: OpenProjectBinding | null; openingTile?: boolean },
@@ -13674,10 +13714,14 @@ function AgentChatPaneContent({
   // Same cloud-computer record the header's cloud button reads, so the chat's
   // wake line never says "Waking the computer…" while the header already says "Awake".
   const chatCloudLaneId = selectedSession?.laneId ?? laneId ?? null;
-  const chatCloudComputer = useMemo(
+  const chatCloudLaneComputer = useMemo(
     () => (chatCloudLaneId ? chatCloudLaneComputers.find((entry) => entry.laneId === chatCloudLaneId) ?? null : null),
     [chatCloudLaneComputers, chatCloudLaneId],
   );
+  // A scout's computer has no lane: its scope names it, and says whether it is connected (it has no pin).
+  const scopeCloudComputer = useAdeCloudFactsForMachine(chatScope?.cloudMachine);
+  const chatCloudComputer = chatCloudLaneComputer ?? scopeCloudComputer;
+  const chatComputerConnected = Boolean(chatConnectionMark) || (chatScope?.cloudMachine != null && !scopeComputerResting);
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
   const chatCloudComputerUpdating = chatCloudComputer?.restart != null;
   const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
@@ -13687,14 +13731,15 @@ function AgentChatPaneContent({
     sessionId: selectedSessionId,
     events: selectedEvents,
     job: chatLaneJob,
-    computer: chatCloudComputer,
+    computer: chatCloudLaneComputer
+      ?? (scopeCloudComputer && scopedCloudInstanceId ? { ...scopeCloudComputer, instanceId: scopedCloudInstanceId } : null),
     readCard: !turnActive && (chatCloudComputer != null || chatComputerResting),
-    connected: Boolean(chatConnectionMark),
+    connected: chatComputerConnected,
   });
   const shellsComputerAway = chatComputerAway !== "asleep" ? chatComputerAway
     : chatComputerChange ? "restarting" : chatCloudComputerAwake ? "unreachable" : "asleep";
   // Nothing wakes or connects it before it signs in again: its banner and the bubble's note say so.
-  const chatCloudComputerSignedOut = chatCloudComputer?.signedOut === true && !chatConnectionMark;
+  const chatCloudComputerSignedOut = chatCloudComputer?.signedOut === true && !chatComputerConnected;
   const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
   // A view detached from the tail keeps the old rows it shows; Jump to latest reads the tail again.
   // One that waited while another chat opened reads nothing: the pin is that chat's now.
@@ -13712,8 +13757,9 @@ function AgentChatPaneContent({
   const { onFeedResync: onChatFeedResync, waiting: cloudQueueWaiting } = useChatFeedCatchUp({
     sessionId: readableSessionId,
     visible: isTileVisible,
-    connectionMark: chatConnectionMark,
-    onThisComputer: chatRuntimePin?.kind !== "remote",
+    // A scout has no pin, so no mark: its scope says whether it is connected.
+    connectionMark: chatConnectionMark || (chatComputerConnected ? "scope" : ""),
+    onThisComputer: chatScope?.kind === "bot" ? chatScope.home?.kind === "local" : chatRuntimePin?.kind !== "remote",
     queued: cloudQueuedBubbles.open,
     sent: [...outgoing.sent, ...answeredSend],
     turnActive,
@@ -13725,7 +13771,7 @@ function AgentChatPaneContent({
       if (answeredSendId && sendIds.has(answeredSendId)) setOptimisticOutgoingMessageSynced(null);
     },
   });
-  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitExpiresAtMs(cloudQueueWaiting, {
+  const cloudQueueWaitExpiresAt = useMemo(() => (chatCloudComputerSignedOut ? null : cloudQueueWaitExpiresAtMs(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     computerAwake: chatCloudComputerAwake,
@@ -13733,8 +13779,8 @@ function AgentChatPaneContent({
     computerAsleep: chatCloudComputerAsleep,
     computerUpdateFailed: chatCloudComputerUpdateFailed,
     wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
-    connected: Boolean(chatConnectionMark),
-  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueueWaiting, scopeComputerResting]);
+    connected: chatComputerConnected,
+  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerConnected, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueueWaiting]);
   useEffect(() => {
     if (cloudQueueWaitExpiresAt == null) return;
     const remainingMs = cloudQueueWaitExpiresAt - Date.now();
@@ -13745,7 +13791,7 @@ function AgentChatPaneContent({
     return () => window.clearTimeout(timer);
   }, [cloudQueueWaitExpiresAt]);
   // While queued messages wait, the working line under the chat says for what.
-  const cloudQueueWait = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitLine(cloudQueueWaiting, {
+  const cloudQueueWait = useMemo(() => (chatCloudComputerSignedOut ? null : cloudQueueWaitLine(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
     change: chatComputerChange?.kind,
     wake: cloudQueue.wake?.state,
@@ -13756,9 +13802,9 @@ function AgentChatPaneContent({
     computerUpdateFailed: chatCloudComputerUpdateFailed,
     wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     isMac: chatCloudComputer?.os === "mac",
-    connected: Boolean(chatConnectionMark),
+    connected: chatComputerConnected,
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatComputerConnected, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, selectedSession?.provider]);
   // A send this window made whose turn the transcript does not show yet shows
   // the turn as starting (`useComposerSendStart`).
   const { sendStarting, composerTurnActive } = useComposerSendStart({
@@ -13771,8 +13817,8 @@ function AgentChatPaneContent({
     computerGone: chatComputerGone,
     machineEntry: chatMachineEntry,
     cloudLaneComputers: chatCloudLaneComputers,
-    // Only while the working line says what they wait for. Else nothing is starting (a resting scope, a
-    // computer that signed out or did not wake), and the composer stays free.
+    // Only while the working line says what they wait for. Else nothing is starting
+    // (a computer that signed out or did not wake), and the composer stays free.
     queuedOpen: cloudQueueWait ? cloudQueueWaiting : NO_QUEUED_OPEN,
   });
   const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
@@ -13781,13 +13827,11 @@ function AgentChatPaneContent({
     ? null
     : chatCloudComputerSignedOut
       ? (cloudQueuedBubbles.open.length > 0 ? "Computer is signed out — sign in again to send" : null)
-      : scopeComputerResting
-        ? "On its way"
-        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep && !chatConnectionMark
-          ? (chatCloudComputerUpdateFailed
-              ? "Last update failed — wake to recover"
-              : "Computer is asleep — wake to send")
-          : null;
+      : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep && !chatComputerConnected
+        ? (chatCloudComputerUpdateFailed
+            ? "Last update failed — wake to recover"
+            : "Computer is asleep — wake to send")
+        : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
   // sends a chat's events to a client that has read that chat. One forced
@@ -14685,6 +14729,7 @@ function AgentChatPaneContent({
       if (envelope.event.type === "session_meta_updated") {
         const meta = envelope.event;
         if (Array.isArray(meta.threadComments)) setThreadComments(envelope.sessionId, meta.threadComments);
+        if (meta.takenBackMessageIds?.length) dropTakenBackMessages(envelope.sessionId, meta.takenBackMessageIds);
         if (meta.historyInvalidated === true) {
           clippedHealAttemptsBySessionRef.current.delete(envelope.sessionId);
           invalidateRecentChatHistoryEvents(chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current, envelope.sessionId);
@@ -15033,7 +15078,7 @@ function AgentChatPaneContent({
       }
     });
     return unsubscribe;
-  }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePin, clearPromptSuggestionForSession, isRemoteChat, isTileVisible, layoutVariant, loadHistory, lockSessionId, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
+  }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePin, clearPromptSuggestionForSession, dropTakenBackMessages, isRemoteChat, isTileVisible, layoutVariant, loadHistory, lockSessionId, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
 
   useLayoutEffect(() => () => {
     syncScopedChatStreamLeaseRef.current = () => undefined;
@@ -22873,9 +22918,9 @@ function AgentChatPaneContent({
               ? { ...bubble, answered: true }
               : bubble
           ));
-          // A resting scope's computer starts no turn here either: the queued
-          // bubble says "On its way" and the composer is free for the next one.
-          if (keptAsDraft || (queuedByAccount && scopeComputerRestingRef.current)) {
+          // The first message of a scout with no computer yet waits on this
+          // computer, not in the queue: its page's start line and Cancel follow it.
+          if (keptAsDraft || (queuedByAccount && scopeComputerRestingRef.current && !adeCloudQueueHoldsMessage(sendAttemptId))) {
             clearChatSendStart(sessionId, sendAttemptId);
             undoListPatchForDraft();
           } else noteChatSendAccepted(sessionId, sendAttemptId, { viaQueue: queuedByAccount });
@@ -23715,14 +23760,20 @@ function AgentChatPaneContent({
     },
     [buildDeferredSessionUpdate, cursorCloudServiceTier, resendLastUserMessage, selectedSessionId, sessionProvider, turnActive],
   );
+  const chooseScopeModel = chatScope?.openModelSettings;
   const handleListChooseProviderFailureModel = useCallback(() => {
     if (turnActive) return;
+    // A scout's model is its brain: its settings change it, not a picker in this pane.
+    if (chooseScopeModel) {
+      chooseScopeModel();
+      return;
+    }
     setModelPickerOpenRequest((request) => ({
       key: (request?.key ?? 0) + 1,
       sessionId: modelPickerOpenRequestSessionId,
       laneId,
     }));
-  }, [laneId, modelPickerOpenRequestSessionId, turnActive]);
+  }, [chooseScopeModel, laneId, modelPickerOpenRequestSessionId, turnActive]);
 
   const interrupt = useCallback(async (mode: AgentChatStopMode = "stop_and_clear") => {
     if (!selectedSessionId) return;
@@ -25428,6 +25479,13 @@ function AgentChatPaneContent({
   const providerSignInShown = providerSignInNeed && providerSignInNeed.key !== dismissedSignInKey
     ? providerSignInNeed
     : null;
+  // A scout's last turn failed on its sign-in: the strip opens the page that
+  // signs in on its home (`ChatPaneScope.openProviderSignIn`). Not for a chat on
+  // its own key: the login is not why that turn failed.
+  const openScopeSignIn = chatScope?.openProviderSignIn;
+  const scopeSignInProvider = openScopeSignIn && !turnActive && !subagentView && !selectedSession?.credentialId
+    ? chatSignInFailure?.provider ?? null
+    : null;
   /**
    * The need the card just reported signed in. Send turns on with that report
    * (same commit as the card's success), before the forced status re-read
@@ -25517,12 +25575,16 @@ function AgentChatPaneContent({
   }, [appControlContextItems.length, attachments.length, builtInBrowserContextItems.length, claudeUsageAvailable, contextAttachments.length, deletedComputerBlocked, iosElementContextItems.length, providerSignInNeed, selectedSessionId, sessionProvider]);
   useEffect(() => {
     openSignInForLoginCommandRef.current = () => {
+      if (openScopeSignIn && sessionProvider) {
+        openScopeSignIn(sessionProvider);
+        return true;
+      }
       if (!providerSignInNeed) return false;
       setDismissedSignInKey(null);
       setSignInCardKey(providerSignInNeed.key);
       return true;
     };
-  }, [providerSignInNeed]);
+  }, [openScopeSignIn, providerSignInNeed, sessionProvider]);
   // A sign-in done elsewhere (another window, an outside terminal, Settings on
   // another computer) shows when the person comes back to this window. A
   // listener, not a timer, and only while Send is off for it.
@@ -25807,13 +25869,13 @@ function AgentChatPaneContent({
     && !turnActive
     && !chatComputerGone
     && renderedSessionId === selectedSessionId
-    && (changeCutTurn || chatComputerChange.late || (!chatConnectionMark && chatLaneJob?.phase !== "running"))
+    && (changeCutTurn || chatComputerChange.late || (!chatComputerConnected && chatLaneJob?.phase !== "running"))
     ? chatComputerChange
     : null;
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {
     const cutShortStrip = shownComputerChange
-      ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={Boolean(chatConnectionMark)} />
+      ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={chatComputerConnected} />
       : cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
@@ -25835,9 +25897,19 @@ function AgentChatPaneContent({
       );
     }
     if (!providerSignInShown) {
-      if (!adeCloudSignInNeed && !modelUpgradeStrip && !cutShortStrip) return null;
+      if (!adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip) return null;
       return (
         <ComposerNoticeStack>
+          {scopeSignInProvider ? (
+            <ProviderSignInStrip
+              key={`scope:${scopeSignInProvider}`}
+              provider={scopeSignInProvider}
+              machineName={chatScope?.machineName ?? THIS_MACHINE_NAME}
+              runsHere={false}
+              adeCloudPass={scopeSignInProvider === "claude" && !isWebClientMode() && scopedCloudInstanceId != null}
+              onSignIn={() => openScopeSignIn?.(scopeSignInProvider)}
+            />
+          ) : null}
           {adeCloudSignInNeed ? (
             <ProviderSignInStrip
               key={adeCloudSignInNeed.key}
@@ -25899,6 +25971,8 @@ function AgentChatPaneContent({
     adeCloudSignInNeed,
     changeCutTurn,
     changeSwitchBack,
+    chatComputerConnected,
+    chatScope,
     cloudTurnCutShort,
     composerCloudInstanceId,
     composerRuntimePin,
@@ -25911,6 +25985,9 @@ function AgentChatPaneContent({
     openSignInSettings,
     providerSignInShown,
     returnFocusToComposer,
+    openScopeSignIn,
+    scopeSignInProvider,
+    scopedCloudInstanceId,
     selectedSession?.instanceId,
     shownComputerChange,
     signInAccountEmail,
@@ -29283,7 +29360,18 @@ function AgentChatPaneContent({
   );
   return (
     <AgentChatApiProvider scope={chatScope}>
-    <ChatRuntimeScopeProvider pin={chatRuntimePin} binding={chatEffectiveBinding} laneId={chatScopeLaneId} sessionId={renderedSessionId} machineRests={chatComputerResting} computerGone={chatComputerGone} runtimeAlive={selectedSession?.runtimeAlive}>
+    <ChatRuntimeScopeProvider
+      pin={chatRuntimePin}
+      binding={chatEffectiveBinding}
+      laneId={chatScopeLaneId}
+      sessionId={renderedSessionId}
+      machineRests={chatComputerResting}
+      computerGone={chatComputerGone}
+      runtimeAlive={selectedSession?.runtimeAlive}
+      home={chatScope?.kind === "bot" ? chatScope.home ?? null : undefined}
+      cloudMachine={chatScope?.kind === "bot" ? chatScope.cloudMachine ?? null : undefined}
+      scoutRests={chatScope?.kind === "bot" ? scopeComputerResting : undefined}
+    >
     <ChatMachineWakeProvider>
     <ChatWorkspacePathProvider value={chatWorkspacePaths}>
     <>
@@ -29388,6 +29476,13 @@ function AgentChatPaneContent({
           />
         ) : null}
         {!chatScope ? <CloudLaneDeletingSoonBand laneId={selectedSession?.laneId ?? laneId ?? null} style={RUNTIME_BANNER_STYLE} /> : null}
+        {chatScope?.kind === "bot" && scopedCloudInstanceId ? (
+          <CloudLaneDeletingSoonBand
+            laneId={null}
+            scout={{ instanceId: scopedCloudInstanceId, name: chatScope.scoutName ?? BRAND.BOT_NOUN }}
+            style={RUNTIME_BANNER_STYLE}
+          />
+        ) : null}
         {replayForkDisclosure ? (
           <Banner
             layout="inline"
@@ -29579,7 +29674,7 @@ function AgentChatPaneContent({
                       <SceneReplyContext.Provider value={subagentView ? null : handleSceneReply}>
                       <ChatTerminalRevealContext.Provider value={subagentView ? false : chatTerminalVisible ? revealCodeBlockTerminal : null}>
                       <SponsoredOutletsContext.Provider value={sponsoredSlotHidden ? null : sponsoredOutlets}>
-                      <CloudQueuedBubbleContext.Provider value={subagentView ? null : cloudQueue.cancel}>
+                      <CloudQueuedBubbleContext.Provider value={subagentView ? null : cancelQueuedBubble}>
                       <CloudQueuedBubbleNoteContext.Provider value={cloudQueuedBubbleNote}>
                       <LiveChatMessageList
                         liveTranscript={subagentView ? null : liveTranscript}
@@ -29610,7 +29705,7 @@ function AgentChatPaneContent({
                         wakingLabel={!cloudWakingSince && cloudQueueWait
                           ? cloudQueueWait.label
                           : cloudWakeWaitLabel({
-                              connected: Boolean(chatConnectionMark),
+                              connected: chatComputerConnected,
                               change: chatComputerChange?.kind,
                               computerUpdating: chatCloudComputerUpdating,
                               computerAwake: chatCloudComputerAwake,
@@ -29710,7 +29805,7 @@ function AgentChatPaneContent({
                         onRestoreCancelledQueue={!subagentView && selectedSessionId ? listRestoreCancelledQueue : undefined}
                         onApproval={handleListApproval}
                         onQuietTurnRecovery={subagentView || selectedDetachedFromTail || renderedSessionId !== selectedSessionId ? undefined : handleQuietTurnRecovery}
-                        onRecoverContinuity={chatScope ? undefined : recoverContinuity}
+                        onRecoverContinuity={chatScope && chatScope.kind !== "bot" ? undefined : recoverContinuity}
                         isScoutContinuity={isScoutContinuity}
                         onRunUnprocessedMessage={handleRunUnprocessedMessage}
                         onEditUnprocessedMessage={listEditUnprocessedMessage}
