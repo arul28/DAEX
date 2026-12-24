@@ -904,16 +904,24 @@ describe("a Stop, and the next message at once", () => {
   it.each([
     { codex: "never ends the turn", sender: "message", waitMs: 10_000, end: "interrupted" },
     { codex: "never ends the turn", sender: "automation", waitMs: 10_000, end: "interrupted" },
+    { codex: "never names the turn of a shell command", sender: "message", waitMs: 10_000, end: "interrupted" },
     { codex: "goes", sender: "message", waitMs: 0, end: "failed" },
   ])("Codex accepts the Stop and $codex: the next $sender is answered after $waitMs ms", async ({ codex, sender, waitMs, end }) => {
     const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
-    const started = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
+    const shell = codex === "never names the turn of a shell command";
+    const started = () => mockState.codexRequestPayloads.filter((payload) => ["turn/start", "thread/shellCommand"].includes(String(payload.method)));
     mockState.codexResponseOverrides.set("turn/interrupt", {});
-    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
-    const process = vi.mocked(spawn).mock.results.at(-1)!.value as { on: ReturnType<typeof vi.fn> };
-    await service.interrupt({ sessionId });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    if (shell) {
+      mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.177.4" });
+      mockState.codexResponseOverrides.set("thread/shellCommand", {});
+    }
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     try {
+      await service.sendMessage({ sessionId, text: shell ? "!first" : "first" }, { awaitDispatch: !shell });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(started()).toHaveLength(1);
+      const process = vi.mocked(spawn).mock.results.at(-1)!.value as { on: ReturnType<typeof vi.fn> };
+      await service.interrupt({ sessionId });
       const next = sender === "message"
         ? service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true })
         : new Promise<void>((resolve, reject) => {
@@ -931,7 +939,7 @@ describe("a Stop, and the next message at once", () => {
       vi.useRealTimers();
     }
     expect(started().map((payload) => JSON.stringify(payload.params).includes("second"))).toEqual([false, true]);
-    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn-2", status: "completed" } } });
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: shell ? "turn-1" : "turn-2", status: "completed" } } });
     await vi.waitFor(() => expect(ends()).toEqual([end, "completed"]));
     expect(written("error").map((event) => event.message)).toEqual(codex === "goes" ? [expect.stringContaining("exited")] : []);
   });

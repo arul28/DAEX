@@ -1373,6 +1373,16 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
       }
       if type == "status" {
         parsed.statusSilentTurn = eventDict["silentTurn"] as? Bool
+        if let rawIds = eventDict["openPendingInputItemIds"] as? [Any] {
+          let trimmedIds = rawIds.compactMap { item -> String? in
+            guard let id = item as? String else { return nil }
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+          }
+          if !trimmedIds.isEmpty {
+            parsed.statusOpenPendingInputItemIds = trimmedIds
+          }
+        }
       }
       if type == "done" {
         parsed.doneQuiet = (eventDict["quiet"] as? Bool) == true

@@ -23,6 +23,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   const chat = {
     sendMessage: vi.fn(async (_args: Record<string, unknown>) => ({})),
     listPendingInputs: () => ({ requests: open }),
+    isPendingInputLeftByRestart: vi.fn((_args: { sessionId: string; itemId: string }) => false),
     respondToInput: vi.fn(async (_args: Record<string, unknown>) => ({})),
     requestChatInput: vi.fn(async (_args: Record<string, any>): Promise<unknown> => ({ decision: "cancel" })),
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
@@ -166,11 +167,18 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t2", text: "yes" });
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
 
-    // The card went away with a restart: the text that waited behind it still reaches the scout.
+    // A restart left the card open with nobody waiting for it: the text that waited behind it still reaches the scout.
     expect(scout.chat.sendMessage).toHaveBeenCalledTimes(1);
-    scout.open.length = 0;
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
     scout.restart();
-    await vi.waitFor(() => expect(scout.chat.sendMessage.mock.calls.map(([args]) => args.text)).toEqual(["deploy it", "yes"]));
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes"]));
+
+    // Nor is an approval it left open declined by a text about something else.
+    scout.open.push({ requestId: "r2", itemId: "tool-1", source: "claude", kind: "approval", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false });
+    await scout.arrive({ id: "t3", text: "how is it going?" });
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

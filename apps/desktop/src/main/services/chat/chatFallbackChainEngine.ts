@@ -899,6 +899,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
             : failure
               ? `Continue where you stopped. The last turn failed on ${from.label} (${reasonText}), and this chat now runs on ${target.label}. Do not redo work that already completed.`
               : `Continue where you stopped. The last turn ended at ${from.label}'s usage limit, and this chat now runs on ${target.label}. Do not redo work that already completed.`,
+          ...(compactOnly ? {} : { metadata: { hostContinuation: { reason: "usage_limit_move" as const } } }),
         });
         // The same task continues on the model the chat moved to; that turn's
         // own end is what the parent hears.

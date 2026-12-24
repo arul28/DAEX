@@ -32,6 +32,7 @@ extension ChatThreadEngine {
       if case .appended = outcome { appended.append(envelope) }
     }
     if !events.isEmpty { hasDiskRows = true }
+    prunePinnedCoveredBySequenced()
     noteLogChange(outcomes: outcomes, appended: appended)
   }
 
@@ -89,7 +90,7 @@ extension ChatThreadEngine {
     // history: keep the rows already shown instead of blanking the thread.
     if !input.resumed, !generationChanged,
        input.events.isEmpty, input.pinnedEvents.isEmpty,
-       !(sequenced.isEmpty && unsequenced.isEmpty) {
+       !(sequenced.isEmpty && pinned.isEmpty && unsequenced.isEmpty) {
       hostSnapshotReceived = true
       // No rows changed, but the turn hint above may have: publish a frame.
       pendingTimeline = max(pendingTimeline, .presentationOnly)
@@ -163,13 +164,69 @@ extension ChatThreadEngine {
       }
     }
 
+    func pendingInputItemId(of envelope: AgentChatEventEnvelope) -> String? {
+      switch envelope.event {
+      case .approvalRequest(let itemId, _, _, _, _, _):
+        return itemId
+      case .structuredQuestion(_, _, let itemId, _):
+        return itemId
+      default:
+        return nil
+      }
+    }
+    if (!input.resumed || input.pinnedEventsAuthoritative) && !pinned.isEmpty {
+      pinned.removeAll()
+      outcomes.append(.rewritten)
+    }
+    if input.resumed && input.pinnedEventsAuthoritative && !unsequenced.isEmpty {
+      // Transient mirrored child cards arrive unsequenced in snapshots or live
+      // emits; an authoritative sequence resume replaces them via `pinnedEvents`,
+      // so prune stale unsequenced pending-input rows while keeping unrelated
+      // transient rows and their deduplication state intact.
+      var removedAny = false
+      unsequenced.removeAll { entry in
+        guard pendingInputItemId(of: entry.envelope) != nil else { return false }
+        unsequencedKeys.remove(unsequencedDedupeKey(entry.envelope))
+        removedAny = true
+        return true
+      }
+      if removedAny { outcomes.append(.rewritten) }
+    }
     if !input.pinnedEvents.isEmpty {
+      let windowFloor = sequenced.first?.sequence
       var pinnedStored: [ChatLogStoredEvent] = []
       for event in input.pinnedEvents {
-        if insertLive(event, outcomes: &outcomes, appended: &appended),
-           let stored = storedEvent(event) {
-          pinnedStored.append(stored)
+        if let seq = event.envelope.sequence, let floor = windowFloor, seq >= floor {
+          if insertLive(event, outcomes: &outcomes, appended: &appended),
+             let stored = storedEvent(event) {
+            pinnedStored.append(stored)
+          }
+          continue
         }
+        let entry = LogEntry(envelope: event.envelope, raw: event.raw, sequence: event.envelope.sequence)
+        if let seq = entry.sequence {
+          if let existingIndex = pinned.firstIndex(where: { $0.sequence == seq }) {
+            if pinned[existingIndex].envelope != entry.envelope {
+              pinned[existingIndex] = entry
+              outcomes.append(.rewritten)
+            }
+          } else {
+            pinned.append(entry)
+            outcomes.append(.rewritten)
+          }
+        } else if let itemId = pendingInputItemId(of: entry.envelope),
+                  let existingIndex = pinned.firstIndex(where: { pendingInputItemId(of: $0.envelope) == itemId }) {
+          if pinned[existingIndex].envelope != entry.envelope {
+            pinned[existingIndex] = entry
+            outcomes.append(.rewritten)
+          }
+        } else if !pinned.contains(where: { $0.envelope.id == entry.envelope.id }) {
+          pinned.append(entry)
+          outcomes.append(.rewritten)
+        }
+      }
+      if pinned.count > 1 {
+        pinned.sort { ($0.sequence ?? Int.min) < ($1.sequence ?? Int.min) }
       }
       if !pinnedStored.isEmpty {
         enqueuePersist(.append(pinnedStored, generation: generation))
@@ -328,6 +385,7 @@ extension ChatThreadEngine {
       oldestKnownSequence: sequenced.first?.sequence
     ))
     // A page only ever adds rows above the window: never a tail append.
+    prunePinnedCoveredBySequenced()
     if !outcomes.isEmpty { outcomes.append(.rewritten) }
     noteLogChange(outcomes: outcomes, appended: appended)
     pendingTimeline = max(pendingTimeline, .presentationOnly)
@@ -369,8 +427,22 @@ extension ChatThreadEngine {
     omittedRowNoticeKeys.removeAll()
   }
 
+  func hasSequencedRow(at sequence: Int) -> Bool {
+    let index = lowerBound(sequence)
+    return index < sequenced.count && sequenced[index].sequence == sequence
+  }
+
+  func prunePinnedCoveredBySequenced() {
+    guard !pinned.isEmpty, !sequenced.isEmpty else { return }
+    pinned.removeAll { entry in
+      guard let seq = entry.sequence else { return false }
+      return hasSequencedRow(at: seq)
+    }
+  }
+
   func clearLog() {
     sequenced.removeAll()
+    pinned.removeAll()
     unsequenced.removeAll()
     unsequencedKeys.removeAll()
     clearOmittedRowNotices()
@@ -411,6 +483,10 @@ extension ChatThreadEngine {
     }
   }
 
+  func unsequencedDedupeKey(_ envelope: AgentChatEventEnvelope) -> String {
+    "\(envelope.timestamp)|\(envelope.event.typeName)|\(envelope.id)"
+  }
+
   @discardableResult
   func appendUnsequenced(
     _ envelope: AgentChatEventEnvelope,
@@ -418,7 +494,7 @@ extension ChatThreadEngine {
     outcomes: inout [InsertOutcome],
     appended: inout [AgentChatEventEnvelope]
   ) -> Bool {
-    let dedupeKey = "\(envelope.timestamp)|\(envelope.event.typeName)|\(envelope.id)"
+    let dedupeKey = unsequencedDedupeKey(envelope)
     guard unsequencedKeys.insert(dedupeKey).inserted else {
       outcomes.append(.duplicate)
       return false

@@ -841,6 +841,7 @@ export function wakeProgressLine(progress: unknown): string | null {
   if (progress.state === "starting") {
     return `· ${name} is asleep: starting it${progress.mac === true ? " (a Mac takes a few minutes)" : ""}…`;
   }
+  if (progress.state === "settling") return `· ${name} doesn't take work right now. Trying again${typeof progress.budgetMs === "number" ? ` for up to ${Math.round(progress.budgetMs / 1000)} seconds` : ""}…`;
   if (progress.state === "waiting") return `· still starting ${name}… ${elapsed}`;
   if (progress.state === "online") return `· ${name} is up (${elapsed}).`;
   return null;

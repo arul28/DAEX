@@ -37,6 +37,7 @@ import { createLaneShareGrantService } from "./laneShareGrantService";
 import { createLaneShareAgentRate, createLaneShareHostService } from "./laneShareHostService";
 import { LANE_SHARE_MAX_GUEST_DRAFTS } from "./laneShareGuestPolicy";
 import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
+import { openKvDb } from "../../../../desktop/src/main/services/state/kvDb";
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
 import { PAIR_FAILURE_THRESHOLD } from "./syncPairFailureTracker";
 import { setMachineUpdateRemoteCommands } from "./machineUpdateRemoteCommands";
@@ -7050,6 +7051,110 @@ describe("outbound changeset ack retries", () => {
     return first;
   }
 
+  /**
+   * A receiver drops the connection at an envelope over 25 MB, and one step
+   * (all changes of one transaction) can be larger. The fake phone keeps
+   * iPhone 1.1.23's rules: a batch's `toDbVersion` becomes its cursor, and only
+   * a batch that starts after the cursor is refused behind a failed one.
+   */
+  it("sends a step too large for one envelope in parts, across a failed part and a lost connection", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const logger = createDiscoveryLogger();
+    const db = await openKvDb(path.join(projectRoot, "host.db"), logger as never);
+    const phoneDb = await openKvDb(path.join(projectRoot, "phone.db"), logger as never);
+    const chats = (from: typeof db) => from.all("select id, title, goal, summary from terminal_sessions order by id");
+    const addChat = (id: string) => db.run(
+      `insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, summary)
+       values (?, 'lane-1', ?, '2026-01-01', '', 'idle', ?)`,
+      [id, `Chat ${id}`, "s".repeat(1_500)],
+    );
+    db.run("begin");
+    for (let index = 0; index < 300; index += 1) addChat(`chat-${index}`);
+    db.run("commit");
+    const stepVersion = db.sync.getDbVersion();
+    const base = createHostArgs(projectRoot, []);
+    const host = createSyncHostService({
+      ...base,
+      pollIntervalMs: 25,
+      projectId: "project-1",
+      db,
+      deviceRegistryService: { ...base.deviceRegistryService, upsertPeerMetadata: vi.fn() },
+    } as unknown as Parameters<typeof createSyncHostService>[0]);
+    const clock = createHostClock();
+    let cursor = 0;
+    let received = 0;
+    let largestBatchBytes = 0;
+    const connect = async () => {
+      const peer = await connectPeer(await host.waitUntilListening(), host.getBootstrapToken(), "ios-large-step", {
+        dbVersion: cursor,
+        capabilities: ["changesetAck", SYNC_CHANGESET_ACK_WINDOW_CAPABILITY],
+      });
+      let handled = 0;
+      const nextBatch = async () => {
+        const batches = () => peer.envelopes.filter((envelope) => envelope.type === "changeset_batch");
+        const batch = (await waitForValue(() => batches()[handled], `batch ${received + 1}`)).payload as SyncChangesetBatchPayload;
+        handled += 1;
+        received += 1;
+        largestBatchBytes = Math.max(largestBatchBytes, JSON.stringify(batch).length);
+        return batch;
+      };
+      const apply = (batch: SyncChangesetBatchPayload) => {
+        phoneDb.sync.applyChanges(batch.changes);
+        cursor = batch.toDbVersion;
+        // The cursor passes the step only once every chat of it is there.
+        if (cursor >= stepVersion) expect(phoneDb.get<{ n: number }>("select count(*) n from terminal_sessions")!.n).toBeGreaterThanOrEqual(299);
+      };
+      return { peer, nextBatch, apply };
+    };
+    try {
+      let phone = await connect();
+      const first = await phone.nextBatch();
+      expect(first.toDbVersion).toBe(first.fromDbVersion);
+      phone.apply(first);
+      ackChangeset(phone.peer, first);
+      clock.advance(8_000); // Past the phone's first screen: catch-up may go on.
+      // A chat of the step changes, one goes, one comes while the parts are on their way.
+      db.run("update terminal_sessions set goal = 'changed' where id = 'chat-9'");
+      db.run("delete from terminal_sessions where id = 'chat-299'");
+      addChat("chat-new");
+      const lost = await phone.nextBatch();
+      phone.apply(lost);
+      phone.peer.ws.terminate();
+
+      phone = await connect();
+      const again = await phone.nextBatch();
+      expect(again.changes[0]).toEqual(first.changes[0]);
+      phone.peer.ws.send(encodeSyncEnvelope({
+        type: "changeset_ack",
+        requestId: again.batchId,
+        payload: {
+          batchId: again.batchId,
+          fromDbVersion: again.fromDbVersion,
+          toDbVersion: again.toDbVersion,
+          appliedDbVersion: 0,
+          appliedCount: 0,
+          ok: false,
+          error: { code: "changeset_apply_failed", message: "disk busy" },
+        } satisfies SyncChangesetAckPayload,
+      }));
+      clock.advance(8_000);
+      while (cursor < db.sync.getDbVersion()) {
+        const batch = await phone.nextBatch();
+        phone.apply(batch);
+        ackChangeset(phone.peer, batch);
+      }
+      expect(chats(phoneDb)).toEqual(chats(db));
+      expect(largestBatchBytes).toBeLessThan(2 * 1024 * 1024);
+      phone.peer.ws.terminate();
+    } finally {
+      clock.restore();
+      await host.dispose();
+      db.close();
+      phoneDb.close();
+      cleanup();
+    }
+  }, 30_000);
+
   it("keeps an ack window intact when a phone acks a later batch short of its end", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const state = {
@@ -11516,6 +11621,77 @@ describe("chatLogV2 durable chat log", () => {
       fs.appendFileSync(harness.durablePath, line(envelopeRow(8)));
       await waitForValue(() => (harness.chatEventSequences(client.envelopes).includes(8) ? true : null), "row 8");
       expect(harness.chatEventSequences(client.envelopes)).toEqual([4, 5, 6, 7, 8]);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("re-sends unresolved pre-cursor cards as pinnedEvents on chatLogV2 sequence resume", async () => {
+    const harness = await startLogHost({ maxSequence: 6 });
+    const preCursorApproval: AgentChatEventEnvelope = {
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-06T00:00:01.000Z",
+      sequence: 1,
+      event: {
+        type: "approval_request",
+        itemId: "pinned-old-card",
+        kind: "tool_call",
+        requestKind: "structured_question",
+        description: "Pick an option",
+      },
+    };
+    const afterCursorApproval: AgentChatEventEnvelope = {
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-06T00:00:05.000Z",
+      sequence: 5,
+      event: {
+        type: "approval_request",
+        itemId: "after-cursor-card",
+        kind: "tool_call",
+        requestKind: "structured_question",
+        description: "Newer question",
+      },
+    };
+    (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
+      async () => ({ envelopes: [preCursorApproval, afterCursorApproval], complete: true }),
+    );
+    fs.writeFileSync(
+      harness.durablePath,
+      [preCursorApproval, envelopeRow(2), envelopeRow(3), envelopeRow(4), afterCursorApproval, envelopeRow(6)]
+        .map((entry) => line(entry))
+        .join(""),
+    );
+    try {
+      const client = await harness.connect("phone-resume-pinned", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
+      client.send("chat_subscribe", "resume-pinned-1", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const ack = await waitForEnvelope(client.envelopes, "chat_subscribe", "resume-pinned-1");
+      const payload = ack.payload as {
+        resumed?: boolean;
+        resumeKind?: string;
+        pinnedEvents?: AgentChatEventEnvelope[];
+      };
+      expect(payload.resumed).toBe(true);
+      expect(payload.resumeKind).toBe("sequence");
+      expect(payload.pinnedEvents?.map((event) => event.sequence)).toEqual([1]);
+      await waitForValue(() => (harness.chatEventSequences(client.envelopes).length >= 3 ? true : null), "resumed rows");
+      expect(harness.chatEventSequences(client.envelopes)).toEqual([4, 5, 6]);
+
+      // Older iOS builds without `chatLogV2PinnedEventsV1` must not receive
+      // pre-cursor `pinnedEvents` on sequence resume (avoids ChatLogStore holes).
+      const legacyClient = await harness.connect("phone-resume-legacy", ["mobileChatSlimV1"]);
+      legacyClient.send("chat_subscribe", "resume-pinned-legacy", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const legacyAck = await waitForEnvelope(legacyClient.envelopes, "chat_subscribe", "resume-pinned-legacy");
+      expect((legacyAck.payload as { pinnedEvents?: unknown }).pinnedEvents).toBeUndefined();
+
+      // An incomplete transcript inspection must omit `pinnedEvents` rather
+      // than sending an authoritative list that wipes already-visible pins.
+      (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
+        async () => ({ envelopes: [], complete: false }),
+      );
+      const incompleteClient = await harness.connect("phone-resume-incomplete", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
+      incompleteClient.send("chat_subscribe", "resume-pinned-incomplete", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const incompleteAck = await waitForEnvelope(incompleteClient.envelopes, "chat_subscribe", "resume-pinned-incomplete");
+      expect((incompleteAck.payload as { pinnedEvents?: unknown }).pinnedEvents).toBeUndefined();
     } finally {
       await harness.dispose();
     }

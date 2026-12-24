@@ -6,6 +6,13 @@ import type {
 
 export const DEFAULT_MAX_CHANGESET_BATCH_BYTES = 256 * 1024;
 export const DEFAULT_MAX_CHANGESET_BATCH_ROWS = 250;
+/**
+ * The largest sync step (all changes of one db_version) the host sends whole;
+ * a larger one goes out in parts of this size. A receiver drops the connection
+ * at an envelope over 25 MB, and one step can be far more: a rebuild of the
+ * chat table puts every chat of the project in one step.
+ */
+export const MAX_CHANGESET_STEP_BYTES = 1024 * 1024;
 
 export type SelectedChangesetBatchChunk = {
   changes: CrsqlChangeRow[];
@@ -24,16 +31,57 @@ function changeRowJsonByteLength(change: CrsqlChangeRow): number {
   return bytes;
 }
 
+/** Whether the first step in `changes` is too large to send whole. */
+export function startsWithLargeChangesetStep(changes: readonly CrsqlChangeRow[]): boolean {
+  let bytes = 0;
+  for (const change of changes) {
+    if (change.db_version !== changes[0].db_version) return false;
+    bytes += changeRowJsonByteLength(change);
+    if (bytes > MAX_CHANGESET_STEP_BYTES) return true;
+  }
+  return false;
+}
+
+/**
+ * How many of a large step's changes go in the next part, and their size. The
+ * step is in row order and a part holds whole rows only: a phone deletes a row
+ * whose delete marker comes without the cells after it. A row larger than
+ * `maxBytes` is a part of its own.
+ */
+export function selectLargeStepPart(
+  changes: readonly CrsqlChangeRow[],
+  maxBytes: number,
+): { rows: number; bytes: number } {
+  let bytes = 0;
+  let part = { rows: 0, bytes: 0 };
+  for (let index = 0; index < changes.length && (bytes <= maxBytes || part.rows === 0); index += 1) {
+    const change = changes[index];
+    const next = changes[index + 1];
+    bytes += changeRowJsonByteLength(change);
+    if (next && next.table === change.table && isSamePk(next.pk, change.pk)) continue;
+    if (part.rows === 0 || bytes <= maxBytes) part = { rows: index + 1, bytes };
+  }
+  return part;
+}
+
+function isSamePk(left: CrsqlChangeRow["pk"], right: CrsqlChangeRow["pk"]): boolean {
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
 export function selectChangesetBatchChunk(args: {
   changes: CrsqlChangeRow[];
   fromDbVersion: number;
   toDbVersion: number;
   maxRows: number;
   maxBytes: number;
+  /** End the chunk before a step larger than this; empty when it is the first one. */
+  maxStepBytes?: number;
 }): SelectedChangesetBatchChunk | null {
   let chunk: CrsqlChangeRow[] = [];
   let chunkBytes = 0;
   let lastIncludedDbVersion: number | null = null;
+  let stepStart = 0;
+  let stepBytes = 0;
 
   for (const change of args.changes) {
     const changeDbVersion = Number(change.db_version ?? args.fromDbVersion);
@@ -46,6 +94,17 @@ export function selectChangesetBatchChunk(args: {
       && (chunk.length >= args.maxRows || chunkBytes + changeBytes > args.maxBytes)
     ) {
       break;
+    }
+    if (changeDbVersion !== lastIncludedDbVersion) {
+      stepStart = chunk.length;
+      stepBytes = 0;
+    }
+    stepBytes += changeBytes;
+    if (args.maxStepBytes != null && stepBytes > args.maxStepBytes) {
+      return {
+        changes: chunk.slice(0, stepStart),
+        toDbVersion: stepStart > 0 ? Number(chunk[stepStart - 1].db_version) : args.fromDbVersion,
+      };
     }
     chunk.push(change);
     chunkBytes += changeBytes;
@@ -78,6 +137,7 @@ export function buildChangesetBatchPayload(args: {
   changes: CrsqlChangeRow[];
   maxRows?: number;
   maxBytes?: number;
+  maxStepBytes?: number;
   nowMs?: number;
   entropyHex?: string;
 }): SyncChangesetBatchPayload | null {
@@ -87,6 +147,7 @@ export function buildChangesetBatchPayload(args: {
     toDbVersion: args.toDbVersion,
     maxRows: args.maxRows ?? DEFAULT_MAX_CHANGESET_BATCH_ROWS,
     maxBytes: args.maxBytes ?? DEFAULT_MAX_CHANGESET_BATCH_BYTES,
+    maxStepBytes: args.maxStepBytes,
   });
   if (!selected || selected.changes.length === 0) return null;
 
