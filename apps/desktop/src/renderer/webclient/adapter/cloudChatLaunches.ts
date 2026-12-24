@@ -2,6 +2,7 @@ import { cloudCatalogOf } from "../../../shared/adeCloud";
 import { createCloudChatLaunchHost, type CloudChatLaunchHost, type CloudChatLaunchHostDeps } from "../../../shared/cloudChatLaunchHost";
 import { CloudApiError } from "../../../shared/cloudApiClient";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
+import { askBeforeLeaving } from "../../lib/askBeforeLeaving";
 import { createBackoffPoller } from "../../lib/backoffPoller";
 import { captureCloudComputerCreate, classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
@@ -19,7 +20,7 @@ export type CloudChatLaunchDeps =
  * only what a tab has: its stores, its files and its counts.
  */
 export function createCloudChatLaunches({ readImage, stageFile, ...deps }: CloudChatLaunchDeps): CloudChatLaunchHost {
-  return createCloudChatLaunchHost({
+  const host = createCloudChatLaunchHost({
     ...deps,
     files: (cloud) => createLaunchFiles({ readImage, stageFile, cloud }),
     sameRepository: sameRepositoryNow,
@@ -33,4 +34,6 @@ export function createCloudChatLaunches({ readImage, stageFile, ...deps }: Cloud
       forwardSignalToSentry("web.cloud_launch_step_failed", { step, code }, `cloud_launch_step_failed:${step}`, "info");
     },
   });
+  const stopAsking = askBeforeLeaving(host.holdsMessages);
+  return { ...host, dispose: () => { stopAsking(); host.dispose(); } };
 }

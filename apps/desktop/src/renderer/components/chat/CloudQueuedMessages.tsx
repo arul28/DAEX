@@ -135,6 +135,8 @@ export function CloudQueuedBubbleStatus({ event }: { event: Extract<AgentChatEve
  * (`cloudQueuedMessageEnvelope`), not here. Account level, by the chat's
  * machine key: no pin.
  */
+type FailedMessage = Pick<CloudChatQueuedMessage, "messageId" | "text" | "error">;
+
 export function CloudQueuedMessages({
   failed,
   style,
@@ -142,10 +144,10 @@ export function CloudQueuedMessages({
   onDismiss,
 }: {
   /** Messages the server could not send (`state: "failed"`), oldest first. */
-  failed: CloudChatQueuedMessage[];
+  failed: FailedMessage[];
   style?: CSSProperties;
   /** Puts a failed message's text back in the box; the caller then drops the row. */
-  onPutBack: (message: CloudChatQueuedMessage) => void;
+  onPutBack: (message: FailedMessage) => void;
   onDismiss: (messageId: string) => void;
 }) {
   if (failed.length === 0) return null;

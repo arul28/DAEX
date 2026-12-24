@@ -234,6 +234,8 @@ export type CloudChatLaunchHost = {
   held: (pin: OpenProjectBinding | null) => ChatLaunchSnapshot[];
   /** Looks on the account for launches of one project that aren't held yet. They come as events. */
   find: (pin: OpenProjectBinding | null) => Promise<void>;
+  /** Whether a message is only here: it waits for its computer, or its launch is not on the server yet. */
+  holdsMessages: () => boolean;
   /** Another account signed in, or this one signed out: nothing of it stays. */
   reset: () => void;
   dispose: () => void;
@@ -1328,6 +1330,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     owns: (launchId) => held.has(launchId),
     held: heldFor,
     find,
+    holdsMessages: () => [...held.values()].some((record) => record.waiting.length > 0 || (record.starting && record.launch !== null && record.snapshot.phase === "running")),
     reset,
     dispose: () => {
       poller.stop();

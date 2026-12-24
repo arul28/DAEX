@@ -753,6 +753,7 @@ import {
   DAEX_APPS_MCP_SERVER_NAME,
   daexAppsScope,
   findRenewableExpiredMcpServers,
+  renewMcpSignInsForLaunch,
   registryBridgeLaunch,
   buildRegistryBridgeContextEnv,
   daexAppsBridgeServer,
@@ -16041,20 +16042,10 @@ export function createAgentChatService(args: {
       }, call)).then(config => ({ ...servers, [DAEX_APPS_MCP_SERVER_NAME]: config }));
     };
     if (!renewable.length && !appsWarm) return attachApps();
-    const renewAll = renewable.length && args.resolveMcpAuthToken
-      ? Promise.race([
-          Promise.all(renewable.map((entry) =>
-            args.resolveMcpAuthToken!(entry.url, {
-              serverName: entry.name,
-              ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
-            }).catch(() => undefined),
-          )),
-          new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 10_000);
-            timer.unref?.();
-          }),
-        ])
-      : null;
+    const renewAll = renewable.length ? renewMcpSignInsForLaunch(renewable, (entry) => args.resolveMcpAuthToken!(entry.url, {
+      serverName: entry.name,
+      ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
+    })) : null;
     const epoch = runtimeTeardownEpoch(managed);
     return Promise.all([renewAll, appsWarm]).then(() => {
       // Closed or restarted meanwhile: a bridge opened now would have nobody to close it.

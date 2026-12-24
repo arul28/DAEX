@@ -340,7 +340,7 @@ import { ChatBackgroundSetupChip } from "./ChatBackgroundSetupChip";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
 import { settingsCardSelector, showSpotlight } from "../onboarding/spotlight/spotlight";
 import { noteFastModeAllowedFromHost, useFastModeEnabled } from "../../lib/fastModePolicy";
-import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type MachineBoundAgentChatApi } from "./agentChatApi";
+import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type MachineBoundAgentChatApi, type RefusedSend } from "./agentChatApi";
 import { subscribeWhenChatApiReady } from "./chatEventSubscription";
 import {
   chatReadsSavedCopy,
@@ -4198,6 +4198,9 @@ const MUSE_PERMISSION_MODES: readonly AgentChatMusePermissionMode[] = AGENT_CHAT
 const EXECUTION_MODES: readonly AgentChatExecutionMode[] = ["focused", "parallel", "subagents", "teams"];
 const APP_CONTROL_PROVIDERS: readonly AppControlContextItem["provider"][] = ["cdp", "os-accessibility", "computer-use", "external", "coordinate-fallback"];
 const EMPTY_CHAT_EVENTS: AgentChatEventEnvelope[] = [];
+const EMPTY_REFUSED_SENDS: RefusedSend[] = [];
+const NO_REFUSED_SENDS = () => EMPTY_REFUSED_SENDS;
+const NEVER_CHANGES = () => () => {};
 /** A resting computer with no Work slice here: the menu still asks it nothing. */
 const NO_WORK_SLICE = { sessions: [], lanes: [], prs: [] };
 const EMPTY_REASONING_TIERS: string[] = [];
@@ -8120,6 +8123,12 @@ function AgentChatPaneContent({
   });
   const noteCloudQueuedSendBubble = cloudQueuedBubbles.noteSendBubble;
   // A scout's first message is not in that queue yet: its own API keeps it, and takes it back.
+  const heldSends = chatScope?.agentChat.refusedSends;
+  const refusedSends = useSyncExternalStore(heldSends?.subscribe ?? NEVER_CHANGES, heldSends?.get ?? NO_REFUSED_SENDS);
+  const dismissUnsent = (messageId: string) => {
+    if (refusedSends.some((message) => message.messageId === messageId)) heldSends?.drop(messageId);
+    else cloudQueue.dismiss(messageId);
+  };
   const cancelAccountQueued = cloudQueue.cancel;
   const cancelQueuedBubble = useCallback(
     (messageId: string) => agentChatApiRef.current.cancelHeldSend?.(messageId) ?? cancelAccountQueued(messageId),
@@ -29465,14 +29474,14 @@ function AgentChatPaneContent({
         ) : null}
         {renderedSessionId === selectedSessionId ? (
           <CloudQueuedMessages
-            failed={cloudQueue.failed.filter((message) => !message.launchId || message.launchId !== followedCloudLaunchId)}
+            failed={[...refusedSends, ...cloudQueue.failed.filter((message) => !message.launchId || message.launchId !== followedCloudLaunchId)]}
             style={RUNTIME_BANNER_STYLE}
             onPutBack={(message) => {
               forgetDeliveredSend(message.messageId);
               setDraft((current) => draftWithPutBack(current, message.text));
-              cloudQueue.dismiss(message.messageId);
+              dismissUnsent(message.messageId);
             }}
-            onDismiss={cloudQueue.dismiss}
+            onDismiss={dismissUnsent}
           />
         ) : null}
         {!chatScope ? <CloudLaneDeletingSoonBand laneId={selectedSession?.laneId ?? laneId ?? null} style={RUNTIME_BANNER_STYLE} /> : null}

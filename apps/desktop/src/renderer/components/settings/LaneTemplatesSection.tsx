@@ -44,6 +44,7 @@ import {
   fieldLabelStyle,
   generateId,
   hintStyle,
+  commandLines,
   parseLines,
   removeAt,
   removeBtn,
@@ -78,14 +79,14 @@ type SetupScriptForm = Record<LaneSetupCommandsKey | LaneSetupScriptPathKey, str
   steps: SetupStepForm[];
 };
 
-function setupScriptFormFrom(script: LaneSetupScriptConfig | undefined): SetupScriptForm {
+export function setupScriptFormFrom(script: LaneSetupScriptConfig | undefined): SetupScriptForm {
   const form = {
     injectPrimaryPath: script?.injectPrimaryPath ?? false,
     noCommands: {},
-    steps: (script?.steps ?? []).map(setupStepFormFrom),
+    steps: [script?.steps ?? []].flat().map(setupStepFormFrom),
   } as SetupScriptForm;
   for (const field of LANE_SETUP_PLATFORM_FIELDS) {
-    form[field.commandsKey] = script?.[field.commandsKey]?.join("\n") ?? "";
+    form[field.commandsKey] = commandLines(script?.[field.commandsKey]);
     form[field.scriptKey] = script?.[field.scriptKey] ?? "";
     if (field.key !== "shared" && script?.[field.commandsKey]?.length === 0) form.noCommands[field.commandsKey] = true;
   }
@@ -118,6 +119,12 @@ function setupScriptFromForm(form: SetupScriptForm): LaneSetupScriptConfig | und
   return laneSetupScriptIsConfigured(script) ? script : undefined;
 }
 
+/** What Save writes. A setup that was not changed here stays exactly as it was saved, also what the form doesn't show. */
+export function setupScriptToSave(form: SetupScriptForm, saved: LaneSetupScriptConfig | undefined): LaneSetupScriptConfig | undefined {
+  const script = setupScriptFromForm(form);
+  return JSON.stringify(script) === JSON.stringify(setupScriptFromForm(setupScriptFormFrom(saved))) ? saved : script;
+}
+
 /**
  * The advanced half of the editor, as one form-state object — same shape as
  * `SetupScriptForm` so both editor blocks take `{ value, onChange(patch) }`
@@ -133,9 +140,9 @@ type AdvancedForm = {
 function advancedFormFrom(template: LaneTemplate): AdvancedForm {
   return {
     dockerCompose: template.docker?.composePath ?? "",
-    dockerServices: template.docker?.services?.join(", ") ?? "",
+    dockerServices: [template.docker?.services ?? []].flat().join(", "),
     mountPoints: template.mountPoints ?? [],
-    envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value })),
+    envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value: String(value ?? "") })),
   };
 }
 
@@ -572,7 +579,7 @@ function TemplateEditor({
   function handleSubmit() {
     if (!name.trim()) return;
 
-    const setupScript = setupScriptFromForm(setupScriptForm);
+    const setupScript = setupScriptToSave(setupScriptForm, initial.setupScript);
 
     const { dockerCompose, dockerServices, mountPoints, envVars } = advancedForm;
     const filteredEnvVars = envVars.filter((v) => v.key.trim());

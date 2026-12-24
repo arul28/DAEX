@@ -20,6 +20,7 @@ const cloudHome = (ids: { instanceId: string | null; deviceId: string | null; ma
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -646,11 +647,127 @@ describe("asks kept for a resting cloud home", () => {
       sent.push({ machineKey, sessionId, text: body.text });
     });
     await start("And then this", "send-2");
+    await router.flushDeferred();
     expect(sent).toEqual([
       { machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" },
       { machineKey: "machine-new", sessionId: "new-chat", text: "And then this" },
     ]);
     expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+  });
+
+  // Data-loss path: the order the person typed in, and no message that ends without a word.
+  it("a new message waits behind a kept one, and one the account refuses for good stays with its reason until it is dropped", async () => {
+    vi.useFakeTimers();
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const sent: string[] = [];
+    let answer: ((text: string) => Error | null) = () => new Error("network");
+    const sendChatMessage = vi.fn(async (_machineKey: string, _sessionId: string, body: { text: string }) => {
+      const error = answer(body.text);
+      if (error) throw error;
+      sent.push(body.text);
+    });
+    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
+    const cloud: { cloudApi: unknown } = { cloudApi: { sendChatMessage } };
+    const { router, stateDir, bots } = setup(rows, null, cloud);
+    const start = (text: string) => router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId: `id-${text}` } }, person);
+    const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string; sentAs: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
+
+    await start("one");
+    // "one" fails again just before, and the account would take "two" now.
+    answer = (text) => (text === "one" ? new Error("network") : null);
+    await start("two");
+    expect(sent).toEqual([]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["one", "two"]);
+
+    // "Try again" (the computer moves) keeps it first; a refusal for good lets the next one go.
+    answer = (text) => (text === "one" ? Object.assign(new Error("It moves."), { code: "computer_busy", status: 409 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("Too many are awake."), { code: "too_many_awake", status: 429 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("No credits left."), { code: "out_of_hours", status: 402 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual(["two"]);
+    expect(await read()).toMatchObject({ held: [], refused: [{ id: "id-one", text: "one", reason: "No credits left." }] });
+
+    // One that waited a day is not dropped in silence either, and it holds up nobody.
+    answer = () => new Error("network");
+    await start("three");
+    const file = path.join(stateDir, "deferred-asks.json");
+    const entries = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ at: number; ask: { text: string } }>;
+    fs.writeFileSync(file, JSON.stringify(entries.map((entry) => (entry.ask.text === "three" ? { ...entry, at: entry.at - 25 * 60 * 60_000 } : entry))));
+    answer = () => null;
+    await start("four");
+    expect(sent).toEqual(["two", "four"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+
+    // Its day can also end while the scout can take nothing and nothing else happens: windows hear of it.
+    answer = () => new Error("network");
+    await start("later");
+    const status = bots.get(SCOUT)!.status;
+    bots.get(SCOUT)!.status = null;
+    await vi.advanceTimersByTimeAsync(23 * 60 * 60_000);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["later"]);
+    const heard: string[] = [];
+    const stop = router.subscribe((event) => heard.push(event.kind));
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    stop();
+    expect(heard).toEqual(["registry"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three", "later"]);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "id-later" } }, person);
+    bots.get(SCOUT)!.status = status;
+
+    // One that keeps failing for a moment is still tried when nothing else happens: once a minute, after the fast tries.
+    answer = () => new Error("network");
+    await start("five");
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(sent).not.toContain("five");
+    const tries = sendChatMessage.mock.calls.length;
+    answer = () => null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sendChatMessage.mock.calls.length).toBe(tries + 1);
+    expect(sent.at(-1)).toBe("five");
+
+    // Two that overlap: the first one fails for a moment after the second was typed.
+    answer = (text) => (text === "six" ? new Error("network") : null);
+    const triesBefore = sendChatMessage.mock.calls.length;
+    await Promise.all([start("six"), start("seven")]);
+    expect(sent.at(-1)).toBe("five");
+    // The second is kept at once, not after one more try of the first: a server that doesn't answer takes minutes each.
+    expect(sendChatMessage.mock.calls.length).toBe(triesBefore + 1);
+    answer = () => null;
+    const ids = (await read()).held.map((entry) => entry.sentAs);
+    await router.flushDeferred();
+    expect(sent.slice(-2)).toEqual(["six", "seven"]);
+    // A window finds a kept message in the chat by the id it is sent with, not by its words.
+    expect(sendChatMessage.mock.calls.slice(-2).map(([, , body]) => (body as unknown as { messageId: string }).messageId)).toEqual(ids);
+
+    // The place counts from the moment a message comes in, also when the account's sign-in is slow for it.
+    answer = () => new Error("network");
+    const api = cloud.cloudApi;
+    let signedIn = (_api: unknown): void => {};
+    cloud.cloudApi = new Promise((resolve) => { signedIn = resolve; });
+    const eighth = start("eight");
+    await vi.advanceTimersByTimeAsync(0);
+    cloud.cloudApi = api;
+    const ninth = start("nine");
+    await vi.advanceTimersByTimeAsync(0);
+    signedIn(api);
+    await Promise.all([eighth, ninth]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["eight", "nine"]);
+
+    // A full list takes no more and says so. No kept or refused message is dropped for another.
+    const full = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ refused?: string; ask: { requestId: string } }>;
+    const waiting = full.find((entry) => !entry.refused)!;
+    fs.writeFileSync(file, JSON.stringify([...full, ...Array.from({ length: 198 }, (_, index) => ({ ...waiting, ask: { ...waiting.ask, requestId: `more-${index}` } }))]));
+    await expect(start("ten")).rejects.toThrow("nothing was sent");
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+    expect((await read()).held).toHaveLength(200);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person);
+
+    for (const clientSendId of ["id-one", "id-three"]) await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId } }, person);
+    expect(await read()).toEqual({ held: [] });
   });
 
   it("dedupes startScout by stored clientSendId after a restart while still steering a second message", async () => {
