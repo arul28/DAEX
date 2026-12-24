@@ -166,10 +166,10 @@ describe("ctoAccountCopyService across machines", () => {
     let thread = false;
     const landed: unknown[] = [];
     const next = createMachine("device-b", account, undefined, {
-      replaceRoutines: async (list) => {
+      replaceRoutines: async (list, key) => {
         if (thread) {
           landed.push(list);
-          next.sources.routines = list;
+          next.sources.routines = key ? [...next.sources.routines, ...list] : list;
         }
         return thread;
       },
@@ -190,9 +190,13 @@ describe("ctoAccountCopyService across machines", () => {
     }
     expect(landed).toEqual([]);
     expect(fs.existsSync(waiting)).toBe(true);
+    // A routine made here since stays, and the one it shares with the copy is not doubled.
+    const madeHere = { title: "News", prompt: "Read the news", cron: "0 7 * * *" };
+    const shared = { title: "Again", prompt: "Check issues", cron: "0 8 * * *" };
+    next.sources.routines = [madeHere, shared];
     next.reach.synced = "ready";
     await next.service.save("session_ready");
-    expect(account.copy()).toMatchObject({ routines });
+    expect(account.copy()?.routines).toEqual([madeHere, shared, ...routines]);
     // The copy came with this save, after the thread had opened: nothing opens it again to bring them.
     expect(landed).toEqual([routines]);
     expect(fs.existsSync(waiting)).toBe(false);

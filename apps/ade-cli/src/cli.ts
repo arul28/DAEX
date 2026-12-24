@@ -13347,13 +13347,13 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
           : "";
         if (!isRecord(value) || value.released !== true) return keptText || "This chat had no code on that machine, so nothing was deleted.";
         // A machine with two checkouts of the repository may have held a copy in each.
-        const removed = Array.isArray(value.removed)
-          ? value.removed.filter(isRecord).filter((entry) => asString(entry.path) != null)
-            .map((entry) => `${asString(entry.path)}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`)
-          : [];
+        const removedRows = Array.isArray(value.removed) ? value.removed.filter(isRecord).filter((entry) => asString(entry.path) != null) : [];
+        // A row with a reason: some of its files could not be deleted yet.
+        const whole = !removedRows.some((entry) => asString(entry.reason));
+        const removed = removedRows.map((entry) => `${asString(entry.path)}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`);
         return [
           removed.length
-            ? `Deleted your code on that machine, and everything it held:\n${removed.map((entry) => `  ${entry}`).join("\n")}`
+            ? `Deleted your code on that machine${whole ? ", and everything it held" : ", but not all of its files yet"}:\n${removed.map((entry) => `  ${entry}`).join("\n")}`
             : "Deleted your code on that machine, and everything it held.",
           keptText,
         ].filter(Boolean).join("\n");

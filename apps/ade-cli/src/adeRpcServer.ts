@@ -11647,7 +11647,7 @@ async function runTool(args: {
   if (name === "pr_get_checks") {
     const prId = assertNonEmptyString(toolArgs.prId, "prId");
     const prSvc = requirePrService(runtime);
-    const { checks, headSha, complete, source } = await prSvc.getHeadChecks(prId);
+    const { checks, headSha } = await prSvc.getHeadChecks(prId);
     // The aggregate travels with the rows so an agent does not have to
     // re-derive "was this verified?" and get it wrong, which is the bug this
     // ticket exists to fix.
@@ -11662,10 +11662,9 @@ async function runTool(args: {
     // and leave the verdict of the one before.
     const { overall, counts } = summarizePrChecks(checks);
     const decided = overall === "failing" || overall === "pending";
-    // Without these rows from REST, the status would only repeat the stored verdict.
-    const status = decided || !complete || source !== "rest" ? null : await prSvc.getStatus(prId).catch(() => null);
+    const status = decided ? null : await prSvc.getStatus(prId).catch(() => null);
     const verdict = decided ? { checksStatus: overall }
-      : status && (status.headSha ?? null) === (headSha || null) ? status
+      : status && !status.checksUnread && (status.headSha ?? null) === (headSha || null) ? status
       : { checksStatus: "pending", checksReason: "No failed check is listed, but the full result for the current commit couldn't be read. Try again in a moment." };
     return {
       success: true,

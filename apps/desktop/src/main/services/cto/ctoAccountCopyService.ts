@@ -905,15 +905,28 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     }
   };
 
-  /** Puts routines from a copy on this machine's CTO thread, now or once it exists. */
-  const applyCarriedRoutines = async (): Promise<void> => {
+  /**
+   * Puts routines from a copy on this machine's CTO thread, now or once it
+   * exists. Only the move itself replaces the ones of an earlier stay here.
+   * Later the thread may have ones made since: they stay, and the carried ones
+   * it lacks are added.
+   */
+  const applyCarriedRoutines = async (moving = false): Promise<void> => {
     const routines = carriedRoutines();
     if (!routines) return;
-    const applied = await args.replaceRoutines(routines).catch((error: unknown) => {
+    const same = (a: CtoAccountCopyRoutine, b: CtoAccountCopyRoutine) => a.prompt === b.prompt && a.cron === b.cron
+      && (a.timeZone ?? null) === (b.timeZone ?? null) && (a.check ?? null) === (b.check ?? null);
+    try {
+      const here = moving ? [] : (await args.readSources()).routines;
+      const applied = await args.replaceRoutines(
+        routines.filter((routine) => !here.some((made) => same(made, routine))),
+        // A key adds instead of replacing. New each time: what an earlier try added is in `here`.
+        ...(moving ? [] : [`late:${new Date(now()).toISOString()}`]),
+      );
+      if (applied) fs.rmSync(carriedRoutinesPath, { force: true });
+    } catch (error) {
       logger.warn("cto.account_copy_routines_failed", { error: error instanceof Error ? error.message : String(error) });
-      return false;
-    });
-    if (applied) fs.rmSync(carriedRoutinesPath, { force: true });
+    }
   };
 
   /**
@@ -1101,7 +1114,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       fs.rmSync(recoveryPath, { force: true });
       if (reportedHold) args.onRecovery?.("completed");
       recoveryHeld = reportedHold = false;
-      await applyCarriedRoutines();
+      await applyCarriedRoutines(true);
     }
     await args.startFreshThread?.().catch((error: unknown) => {
       logger.warn("cto.account_copy_fresh_thread_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -1396,7 +1409,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     routineHoldReason,
     carriedTail,
     dropCarriedTail,
-    applyCarriedRoutines,
+    applyCarriedRoutines: () => applyCarriedRoutines(),
     isTakenForCurrentHome,
     takenRecord: readTakenRecord,
     dispose,

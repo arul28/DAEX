@@ -858,10 +858,20 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const moveCopyAside = async (copyPath: string): Promise<string> => {
     try {
       const record = findOwnWorktreeRecord(copyPath, projectRoot);
+      const recordedFolder = (): string | null => {
+        try {
+          return record && fs.readFileSync(path.join(record, "gitdir"), "utf8");
+        } catch {
+          return null;
+        }
+      };
+      const recorded = recordedFolder();
       const trashPath = await moveLaneFolderAsideWhenReleased(copyPath, { waitMs: process.platform === "win32" ? COPY_RELEASE_WAIT_MS : 0 });
       await dropCopyRecord(copyPath);
-      // Git could not: a record that stays would name a folder that is gone.
-      const recordKept = record && fs.existsSync(record) ? await removeWorktreeRecord(record) : null;
+      // Git could not: a record that stays would name a folder that is gone. Git
+      // reuses the name, so a worktree made meanwhile can own the record by now.
+      const stillThisCopys = record && recorded && recordedFolder() === recorded && !fs.existsSync(copyPath);
+      const recordKept = stillThisCopys ? await removeWorktreeRecord(record) : null;
       if (recordKept) logger?.warn("remote_work.git_record_kept", { path: copyPath, error: recordKept });
       return trashPath;
     } catch (error) {
