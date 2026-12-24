@@ -289,7 +289,14 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
     expect(neverSpawn).not.toHaveBeenCalled();
 
     vi.useFakeTimers();
-    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true as const);
+    let probeBehavior: "alive" | "eperm" | "esrch" = "alive";
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((_pid: number, sig?: string | number) => {
+      if (sig === 0) {
+        if (probeBehavior === "esrch") throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+        if (probeBehavior === "eperm") throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      }
+      return true as const;
+    });
     let child!: ChildProcess;
     const spawnSpy = vi.fn(() => {
       const c = new EventEmitter() as ChildProcess;
@@ -304,7 +311,9 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       const controller = new AbortController();
       let teardownDone = false;
       let teardownPromise: Promise<void> | null = null;
+      const unconfirmedSpy = vi.fn();
       const promise = runStreamedCommand("xcodebuild", ["build"], {
+        platform: "darwin",
         signal: controller.signal,
         spawnProcess: spawnSpy,
         onTeardownPending: (done) => {
@@ -312,34 +321,70 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
             teardownDone = true;
           });
         },
+        onUnconfirmedTeardown: unconfirmedSpy,
       });
       expect(spawnSpy).toHaveBeenCalledTimes(1);
 
       controller.abort("superseded launch");
       await expect(promise).rejects.toMatchObject({ name: "AbortError", message: "superseded launch" });
-      if (process.platform !== "win32") {
-        expect(killSpy).toHaveBeenCalledWith(-535353, "SIGTERM");
-      }
+      expect(killSpy).toHaveBeenCalledWith(-535353, "SIGTERM");
       expect(child.stdout?.destroyed).toBe(true);
       expect(child.stderr?.destroyed).toBe(true);
       expect(teardownPromise).not.toBeNull();
       expect(teardownDone).toBe(false);
 
+      // SIGKILL delivery alone does not mark teardown complete, and EPERM is not proof of exit.
       vi.advanceTimersByTime(5_000);
+      expect(killSpy).toHaveBeenCalledWith(-535353, "SIGKILL");
+      probeBehavior = "eperm";
+      vi.advanceTimersByTime(100);
+      await Promise.resolve();
+      expect(teardownDone).toBe(false);
+
+      // Only ESRCH confirms the process group exited and settles teardown cleanly.
+      probeBehavior = "esrch";
+      vi.advanceTimersByTime(50);
       await teardownPromise;
       expect(teardownDone).toBe(true);
-      if (process.platform !== "win32") {
-        expect(killSpy).toHaveBeenCalledWith(-535353, "SIGKILL");
-      }
+      expect(unconfirmedSpy).not.toHaveBeenCalled();
 
-      // Clean exit on SIGTERM clears the SIGKILL timer (PID-reuse guard) and settles teardown immediately.
-      killSpy.mockClear();
-      killSpy.mockImplementation((_pid: number, sig?: string | number) => {
-        if (sig === 0) {
-          throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
-        }
-        return true as const;
+      // Windows path uses the injected child-tree terminator instead of spawning taskkill on synthetic PIDs.
+      const winTreeKill = vi.fn(() => true);
+      let winChild!: ChildProcess;
+      const winSpawn = vi.fn(() => {
+        const c = new EventEmitter() as ChildProcess;
+        c.stdout = new PassThrough();
+        c.stderr = new PassThrough();
+        Object.assign(c, { pid: 757575, exitCode: null, signalCode: null });
+        c.kill = vi.fn(() => true) as unknown as ChildProcess["kill"];
+        winChild = c;
+        return c;
+      }) as unknown as typeof spawn;
+      const winController = new AbortController();
+      let winDone = false;
+      let winTeardown: Promise<void> | null = null;
+      const winPromise = runStreamedCommand("xcodebuild", ["build"], {
+        platform: "win32",
+        signal: winController.signal,
+        spawnProcess: winSpawn,
+        signalChildTree: winTreeKill,
+        onTeardownPending: (done) => {
+          winTeardown = done.then(() => {
+            winDone = true;
+          });
+        },
       });
+      winController.abort("windows cancel");
+      await expect(winPromise).rejects.toMatchObject({ name: "AbortError", message: "windows cancel" });
+      expect(winTreeKill).toHaveBeenCalledWith(winChild, "SIGTERM");
+      Object.assign(winChild, { exitCode: 1 });
+      winChild.emit("exit", 1, null);
+      await winTeardown;
+      expect(winDone).toBe(true);
+
+      // Clean exit on SIGTERM clears the armed SIGKILL timer (PID-reuse guard) and settles teardown immediately.
+      killSpy.mockClear();
+      probeBehavior = "alive";
       let cleanChild!: ChildProcess;
       const cleanSpawn = vi.fn(() => {
         const c = new EventEmitter() as ChildProcess;
@@ -354,6 +399,7 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       let cleanDone = false;
       let cleanTeardown: Promise<void> | null = null;
       const cleanPromise = runStreamedCommand("xcodebuild", ["build"], {
+        platform: "darwin",
         signal: cleanController.signal,
         spawnProcess: cleanSpawn,
         onTeardownPending: (done) => {
@@ -364,14 +410,46 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       });
       cleanController.abort("cancelled cleanly");
       await expect(cleanPromise).rejects.toMatchObject({ name: "AbortError", message: "cancelled cleanly" });
+      expect(cleanDone).toBe(false);
+      probeBehavior = "esrch";
       Object.assign(cleanChild, { signalCode: "SIGTERM" });
       cleanChild.emit("exit", null, "SIGTERM");
       await cleanTeardown;
       expect(cleanDone).toBe(true);
       vi.advanceTimersByTime(5_000);
-      if (process.platform !== "win32") {
-        expect(killSpy).not.toHaveBeenCalledWith(-646464, "SIGKILL");
-      }
+      expect(killSpy).not.toHaveBeenCalledWith(-646464, "SIGKILL");
+
+      // Aborting after child emitted `exit` (before `close`) must settle teardown immediately without deadlocking.
+      let raceChild!: ChildProcess;
+      const raceSpawn = vi.fn(() => {
+        const c = new EventEmitter() as ChildProcess;
+        c.stdout = new PassThrough();
+        c.stderr = new PassThrough();
+        Object.assign(c, { pid: 747474, exitCode: null, signalCode: null });
+        c.kill = vi.fn(() => true) as unknown as ChildProcess["kill"];
+        raceChild = c;
+        return c;
+      }) as unknown as typeof spawn;
+      const raceController = new AbortController();
+      let raceDone = false;
+      let raceTeardown: Promise<void> | null = null;
+      const racePromise = runStreamedCommand("xcodebuild", ["build"], {
+        platform: "darwin",
+        signal: raceController.signal,
+        spawnProcess: raceSpawn,
+        onTeardownPending: (done) => {
+          raceTeardown = done.then(() => {
+            raceDone = true;
+          });
+        },
+      });
+      probeBehavior = "esrch";
+      Object.assign(raceChild, { exitCode: 0 });
+      raceChild.emit("exit", 0, null);
+      raceController.abort("aborted between exit and close");
+      await expect(racePromise).rejects.toMatchObject({ name: "AbortError", message: "aborted between exit and close" });
+      await raceTeardown;
+      expect(raceDone).toBe(true);
     } finally {
       killSpy.mockRestore();
       vi.useRealTimers();

@@ -610,4 +610,111 @@ describe("simHelperClient shared refcounted pool", () => {
       fs.rmSync(rootB, { recursive: true, force: true });
     }
   });
+
+  it("coordinates shared capture stops, pending start disposal cleanup, and cross-project recording slots on the pooled helper", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-coord-a-"));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-coord-b-"));
+    const child = fakeHelperProcess();
+    const sentCommands: Array<Record<string, unknown>> = [];
+    let holdNextCaptureStart = false;
+    let releaseHeldCaptureStart: (() => void) | null = null;
+    child.stdin!.on("data", (chunk: Buffer) => {
+      for (const raw of chunk.toString("utf8").split("\n")) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        sentCommands.push(parsed);
+        if (typeof parsed.id !== "string" || parsed.type === "quit") continue;
+        if (parsed.type === "capture-start") {
+          const reply = () => child.writeLine({
+            type: "capture-started",
+            id: parsed.id,
+            udid: parsed.udid,
+            url: "ws://127.0.0.1:45123",
+            token: "tok-1",
+            pixelWidth: 1179,
+            pixelHeight: 2556,
+            pointWidth: 393,
+            pointHeight: 852,
+          });
+          if (holdNextCaptureStart) {
+            holdNextCaptureStart = false;
+            releaseHeldCaptureStart = reply;
+          } else {
+            reply();
+          }
+          continue;
+        }
+        child.writeLine({ type: "ok", id: parsed.id });
+      }
+    });
+    const spawnSpy = vi.fn(() => {
+      queueMicrotask(() => child.writeLine({ type: "ready", protocol: 1, pid: 6160, capabilities: ["streamProfiles"] }));
+      return child;
+    });
+    const restoreSharedFactory = __testSetSharedSimHelperFactory((opts) =>
+      createSimHelperClient({ ...opts, binaryPath: __filename, platform: "darwin", spawnHelper: spawnSpy }),
+    );
+    const restoreHooks = __testSetIosSimulatorProcessHooks({
+      run: async (command, commandArgs) => {
+        if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
+          return {
+            stdout: JSON.stringify({
+              devices: {
+                "com.apple.CoreSimulator.SimRuntime.iOS-26-3": [
+                  { name: "iPhone 17 Pro", udid: "shared-sim-1", state: "Booted", isAvailable: true },
+                ],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      commandExists: () => true,
+    });
+
+    const serviceA = createIosSimulatorService({ projectRoot: rootA, logger: noopLogger, resolveLaneWorktreePath: () => rootA });
+    const serviceB = createIosSimulatorService({ projectRoot: rootB, logger: noopLogger, resolveLaneWorktreePath: () => rootB });
+    try {
+      // Both projects stream the same simulator: stopping A must NOT tear down B's native capture.
+      await serviceA.startStream({ laneId: "lane-a", deviceUdid: "shared-sim-1" });
+      await serviceB.startStream({ laneId: "lane-b", deviceUdid: "shared-sim-1" });
+      await serviceA.stopStream({ laneId: "lane-a" });
+      expect(sentCommands.filter((cmd) => cmd.type === "capture-stop")).toHaveLength(0);
+
+      // Stopping the last owner (B) sends capture-stop.
+      await serviceB.stopStream({ laneId: "lane-b" });
+      expect(sentCommands.filter((cmd) => cmd.type === "capture-stop" && cmd.udid === "shared-sim-1")).toHaveLength(1);
+
+      // Cross-project recording slot: B records shared-sim-1; A must get already-recording without stopping B.
+      await serviceB.recordStart({ laneId: "lane-b", chatSessionId: "chat-b" });
+      const stopsBeforeConflict = sentCommands.filter((cmd) => cmd.type === "record-stop").length;
+      await expect(serviceA.recordStart({ laneId: "lane-a", chatSessionId: "chat-a" })).rejects.toMatchObject({
+        code: "APPLE_DEVICE_ALREADY_RECORDING",
+      });
+      expect(sentCommands.filter((cmd) => cmd.type === "record-stop")).toHaveLength(stopsBeforeConflict);
+
+      // Pending capture-start during disposal on shared helper sends compensating capture-stop on late reply.
+      const stopsBeforeDispose = sentCommands.filter((cmd) => cmd.type === "capture-stop").length;
+      holdNextCaptureStart = true;
+      const pendingStart = serviceA.startStream({ laneId: "lane-a", deviceUdid: "shared-sim-1" });
+      await vi.waitFor(() => expect(releaseHeldCaptureStart).not.toBeNull());
+      serviceA.dispose();
+      releaseHeldCaptureStart!();
+      await expect(pendingStart).rejects.toThrow(/disposed/i);
+      await vi.waitFor(() => {
+        expect(sentCommands.filter((cmd) => cmd.type === "capture-stop").length).toBeGreaterThan(stopsBeforeDispose);
+      });
+    } finally {
+      serviceA.dispose();
+      serviceB.dispose();
+      restoreHooks();
+      restoreSharedFactory();
+      platformSpy.mockRestore();
+      fs.rmSync(rootA, { recursive: true, force: true });
+      fs.rmSync(rootB, { recursive: true, force: true });
+    }
+  });
 });

@@ -251,6 +251,7 @@ import {
   acquireSharedSimHelperClient,
   createSimHelperClient,
   resolveSimHelperExecutablePath,
+  sharedSimHelperPoolKey,
   simHelperProtocolMessage,
   simHelperSearchSummary,
   SIM_HELPER_EXITED_EVENT,
@@ -593,6 +594,8 @@ type RunCommand = (command: string, args: string[], options?: {
   signal?: AbortSignal;
   /** Invoked on mid-run abort with a promise resolving once the child group finishes tearing down. */
   onTeardownPending?: (done: Promise<void>) => void;
+  /** Called if bounded `SIGKILL` teardown cannot confirm the process group exited. */
+  onUnconfirmedTeardown?: (detail: { pid: number | null; ownGroup: boolean }) => void;
 }) => Promise<{ stdout: string; stderr: string }>;
 type SpawnProcess = typeof spawn;
 type CommandExistsProbe = (command: string) => boolean;
@@ -1229,8 +1232,11 @@ let prewarmXcodeTools = (): Promise<void> => prewarmCommandExists(["xcrun", "xco
  * forking a Swift binary that needs a real simulator.
  */
 let simHelperFactory: typeof createSimHelperClient = createSimHelperClient;
-/** Active project simulator services in this brain, used on dispose to avoid stopping captures another project still streams. */
-const activeIosSimulatorStreamTrackers = new Set<{ isStreaming: (udid: string, profile: "local" | "remote") => boolean }>();
+/** Active project simulator services in this brain, used to coordinate shared native capture ownership across projects. */
+const activeIosSimulatorStreamTrackers = new Set<{
+  scopeKey: () => string | null;
+  isStreaming: (udid: string, profile: "local" | "remote") => boolean;
+}>();
 
 export function __testSetIosSimulatorHelperFactory(factory: typeof createSimHelperClient): () => void {
   const previous = simHelperFactory;
@@ -3065,7 +3071,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
   /** Devices an `xcodebuild test` from this service is running on. */
-  const activeTestUdids = new Set<string>();
+  const activeTestUdids = new Map<string, number>();
   /** Set once the registry and power path exist; see `laneDeviceMaintenance.ts`. */
   let maintenance: LaneDeviceMaintenance | null = null;
   let disposed = false;
@@ -3145,6 +3151,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     remoteStreamStopGeneration: number;
     remoteStreamPendingStarts: number;
     remoteStreamTargetUdid: string | null;
+    localStreamStartGeneration: number;
+    localStreamStopGeneration: number;
+    localStreamPendingStarts: number;
+    localStreamTargetUdid: string | null;
     streamRequestContext: Pick<IosSimulatorStreamStatus, "requestedBackend" | "fallbackReason" | "degradationReason">;
     hub: IosDeviceHub | null;
     cachedStatus: { value: IosSimulatorStatus; computedAt: number; inflight: Promise<IosSimulatorStatus> | null };
@@ -3179,6 +3189,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     remoteStreamStopGeneration: 0,
     remoteStreamPendingStarts: 0,
     remoteStreamTargetUdid: null,
+    localStreamStartGeneration: 0,
+    localStreamStopGeneration: 0,
+    localStreamPendingStarts: 0,
+    localStreamTargetUdid: null,
     streamRequestContext: { requestedBackend: null, fallbackReason: null, degradationReason: null },
     hub: null,
     deviceLifecycleQueue: Promise.resolve(),
@@ -3498,21 +3512,139 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   // this service is built every time a project opens.
   let resolvedHelperBinaryPath: string | null = null;
   const helperBinaryPath = (): string => (resolvedHelperBinaryPath ??= resolveSimHelperExecutablePath());
+  const sharedHelperScopeKey = (): string | null => (
+    simHelperFactory === createSimHelperClient
+      ? sharedSimHelperPoolKey({ binaryPath: helperBinaryPath() })
+      : null
+  );
   let helperClient: SimHelperClient | null = null;
   let releaseHelperClient: (() => void) | null = null;
   let helperLeaseHolderCount: (() => number) | null = null;
   let unsubscribeHelperEvents: (() => void) | null = null;
+  let pendingHelperCleanups = 0;
+  let pendingReleaseOnDispose = false;
   const helperEventListeners = new Set<(event: { type: string } & Record<string, unknown>) => void>();
+  const runtimeOwnsStream = (runtime: LaneRuntime, udid: string, profile: "local" | "remote"): boolean => {
+    if (profile === "remote") {
+      return runtime.remoteStream?.deviceUdid === udid
+        || (runtime.remoteStreamPendingStarts > 0 && runtime.remoteStreamTargetUdid === udid);
+    }
+    return (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid)
+      || (runtime.localStreamPendingStarts > 0 && runtime.localStreamTargetUdid === udid);
+  };
   const streamTracker = {
+    scopeKey: sharedHelperScopeKey,
     isStreaming: (udid: string, profile: "local" | "remote"): boolean => {
       for (const runtime of runtimes.values()) {
-        if (profile === "remote" && runtime.remoteStream?.deviceUdid === udid) return true;
-        if (profile === "local" && runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) return true;
+        if (runtimeOwnsStream(runtime, udid, profile)) return true;
       }
       return false;
     },
   };
   activeIosSimulatorStreamTrackers.add(streamTracker);
+
+  const finalizeHelperRelease = (): void => {
+    unsubscribeHelperEvents?.();
+    unsubscribeHelperEvents = null;
+    helperEventListeners.clear();
+    postureListeners.clear();
+    releaseHelperClient?.();
+    releaseHelperClient = null;
+    helperLeaseHolderCount = null;
+    helperClient = null;
+  };
+
+  /**
+   * Hold this service's shared helper lease across an in-flight capture-start
+   * or record-start RPC so a late completion after `dispose()` can still send
+   * a compensating stop before releasing the lease.
+   */
+  const acquirePendingHelperOp = (): (() => void) => {
+    pendingHelperCleanups += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      pendingHelperCleanups = Math.max(0, pendingHelperCleanups - 1);
+      if (disposed && pendingReleaseOnDispose && pendingHelperCleanups === 0) {
+        pendingReleaseOnDispose = false;
+        finalizeHelperRelease();
+      }
+    };
+  };
+
+  const isCaptureOwnedElsewhere = (
+    udid: string,
+    excludeRuntime?: LaneRuntime,
+  ): { localOwned: boolean; remoteOwned: boolean } => {
+    let localOwned = false;
+    let remoteOwned = false;
+    for (const runtime of runtimes.values()) {
+      if (runtime === excludeRuntime) continue;
+      if (!localOwned && runtimeOwnsStream(runtime, udid, "local")) localOwned = true;
+      if (!remoteOwned && runtimeOwnsStream(runtime, udid, "remote")) remoteOwned = true;
+      if (localOwned && remoteOwned) return { localOwned, remoteOwned };
+    }
+    const scope = sharedHelperScopeKey();
+    if (scope) {
+      for (const other of activeIosSimulatorStreamTrackers) {
+        if (other === streamTracker || other.scopeKey() !== scope) continue;
+        if (!localOwned && other.isStreaming(udid, "local")) localOwned = true;
+        if (!remoteOwned && other.isStreaming(udid, "remote")) remoteOwned = true;
+        if (localOwned && remoteOwned) return { localOwned, remoteOwned };
+      }
+    }
+    return { localOwned, remoteOwned };
+  };
+
+  /**
+   * Send `capture-stop` only for profiles that no other lane or project
+   * sharing this helper still streams.
+   */
+  const sendCaptureStopIfUnowned = async (
+    client: SimHelperClient | null,
+    udid: string,
+    profile?: "local" | "remote",
+    excludeRuntime?: LaneRuntime,
+    logEvent = "apple.capture_stop_failed",
+  ): Promise<void> => {
+    if (!client) return;
+    const supportsProfiles = Boolean(client.hasCapability?.("streamProfiles"));
+    // A helper without profiles has one capture, the local one: it would read
+    // a remote-only stop as a stop of that.
+    if (profile === "remote" && !supportsProfiles) return;
+    const { localOwned, remoteOwned } = isCaptureOwnedElsewhere(udid, excludeRuntime);
+    let command: Record<string, unknown> & { type: string; udid?: string };
+    if (supportsProfiles) {
+      if (profile === "local") {
+        if (localOwned) return;
+        command = { type: "capture-stop", udid, profile: "local" };
+      } else if (profile === "remote") {
+        if (remoteOwned) return;
+        command = { type: "capture-stop", udid, profile: "remote" };
+      } else if (!localOwned && !remoteOwned) {
+        command = { type: "capture-stop", udid };
+      } else if (!localOwned) {
+        if (excludeRuntime && !runtimeOwnsStream(excludeRuntime, udid, "local")) return;
+        command = { type: "capture-stop", udid, profile: "local" };
+      } else if (!remoteOwned) {
+        if (excludeRuntime && !runtimeOwnsStream(excludeRuntime, udid, "remote")) return;
+        command = { type: "capture-stop", udid, profile: "remote" };
+      } else {
+        return;
+      }
+    } else {
+      if (localOwned || remoteOwned) return;
+      command = { type: "capture-stop", udid };
+    }
+    await client.send(command).catch((error: unknown) => {
+      args.logger.debug(logEvent, {
+        udid,
+        profile: typeof command.profile === "string" ? command.profile : "all",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
 
   /**
    * The one helper process, lazily started and shared brain-wide across open
@@ -3526,13 +3658,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * separate sockets.
    */
   const helper = (): SimHelperClient => {
+    if (disposed) {
+      const closed = simHelperFactory({ binaryPath: helperBinaryPath(), logger: args.logger });
+      closed.dispose();
+      return closed;
+    }
     if (!helperClient) {
       const binaryPath = helperBinaryPath();
-      if (disposed) {
-        const closed = simHelperFactory({ binaryPath, logger: args.logger });
-        closed.dispose();
-        return closed;
-      }
       if (simHelperFactory === createSimHelperClient) {
         const lease = acquireSharedSimHelperClient({
           binaryPath,
@@ -3602,6 +3734,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const markStreamGone = (runtime: LaneRuntime): void => {
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    runtime.localStreamStopGeneration += 1;
     runtime.remoteStreamStopGeneration += 1;
     runtime.remoteStream = null;
     const status = setStreamStopped(runtime, null);
@@ -4011,6 +4144,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     transport: helperTransport,
     projectRoot: args.projectRoot,
     logger: args.logger,
+    sharedRecordingScope: sharedHelperScopeKey,
+    acquirePendingHelperOp: () => {
+      const client = helper();
+      const release = acquirePendingHelperOp();
+      return { transport: client, release };
+    },
     onRecordingChange: ({ laneId, phase, recording }) => {
       emit({
         type: "apple.recording.state",
@@ -6011,6 +6150,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             logPath: buildLogPath,
             signal: buildOptions.signal,
             onTeardownPending: notePendingTeardown,
+            onUnconfirmedTeardown: ({ pid }) => {
+              args.logger.warn("ios_simulator.build.teardown_unconfirmed", {
+                projectPath: relativeProjectPath,
+                scheme: target.scheme,
+                deviceUdid: device.udid,
+                pid,
+              });
+            },
           }),
           buildOptions.signal,
           `Building ${target.scheme} was aborted.`,
@@ -7623,27 +7770,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  /** Ask the helper to stop capturing, tolerating a helper that is already gone. */
+  /** Ask the helper to stop capturing, tolerating a helper that is already gone and preserving captures owned by other lanes or projects. */
   const stopCapture = async (runtime: LaneRuntime, profile?: "local" | "remote"): Promise<void> => {
-    // A helper without profiles has one capture, the local one: it would read
-    // this stop as a stop of that.
-    if (profile === "remote" && !helperClient?.hasCapability?.("streamProfiles")) return;
     const udid = profile === "remote"
       ? (runtime.remoteStream?.deviceUdid ?? runtime.streamStatus.deviceUdid)
       : (runtime.streamStatus.deviceUdid ?? runtime.remoteStream?.deviceUdid);
     if (!udid || !helperClient) return;
-    await helperClient.send({
-      type: "capture-stop",
-      udid,
-      ...(profile && helperClient.hasCapability?.("streamProfiles") ? { profile } : {}),
-    }).catch((error: unknown) => {
-      args.logger.debug("apple.capture_stop_failed", {
-        udid,
-        profile: profile ?? "all",
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return {};
-    });
+    await sendCaptureStopIfUnowned(helperClient, udid, profile, runtime);
   };
 
   /** Stop only the isolated remote encoder. The Mac's own view keeps running. */
@@ -7659,6 +7792,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /** Stop only the local encoder and publish it stopped. A remote viewer keeps its own. */
   const stopLocalProfile = async (runtime: LaneRuntime): Promise<IosSimulatorStreamStatus> => {
+    runtime.localStreamStopGeneration += 1;
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
     const stopping = stopCapture(runtime, "local");
     const next = setStreamStopped(runtime, null);
@@ -7710,7 +7844,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Marked stopped as the stop goes out, not when it is answered: a start in
     // between joined the capture that was ending and got its dead address. The
     // helper takes commands in order, so that start opens a new capture.
-    // Invalidate any pending remote start BEFORE clearing `remoteStream`.
+    // Invalidate any pending local or remote start BEFORE clearing stream state.
+    runtime.localStreamStopGeneration += 1;
     runtime.remoteStreamStopGeneration += 1;
     // Start the stop before clearing `remoteStream` so remote-only lanes still
     // resolve the active device UDID for `capture-stop`.
@@ -7993,84 +8128,78 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return remoteStreamStatus(runtime, existingRemote);
       }
       if (existingRemote && existingRemote.deviceUdid !== device.udid) await stopRemoteProfile(runtime);
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      const helperForStart = helper();
+      const releasePending = acquirePendingHelperOp();
       runtime.remoteStreamStartGeneration += 1;
       const startGeneration = runtime.remoteStreamStartGeneration;
       const stopGeneration = runtime.remoteStreamStopGeneration;
       runtime.remoteStreamTargetUdid = device.udid;
       runtime.remoteStreamPendingStarts += 1;
-      const helperForStart = helper();
-      let payload: Record<string, unknown>;
       try {
-        payload = await helperForStart.send({
-          type: "capture-start",
-          udid: device.udid,
-          fps: requestedFps,
-          scale,
-          profile: "remote",
-          codec: effectiveCodec,
-          ...(maxLongEdge != null ? { maxLongEdge } : {}),
-          ...(bitrateKbps != null ? { bitrateKbps } : {}),
-        });
-      } finally {
-        runtime.remoteStreamPendingStarts = Math.max(0, runtime.remoteStreamPendingStarts - 1);
-      }
-      const stopOrphanedRemote = async (): Promise<void> => {
-        if (!helperClient) return;
-        await helperClient.send({
-          type: "capture-stop",
-          udid: device.udid,
-          ...(helperClient.hasCapability?.("streamProfiles") ? { profile: "remote" } : {}),
-        }).catch((error: unknown) => {
-          args.logger.debug("apple.capture_stop_failed", {
+        let payload: Record<string, unknown>;
+        try {
+          payload = await helperForStart.send({
+            type: "capture-start",
             udid: device.udid,
+            fps: requestedFps,
+            scale,
             profile: "remote",
-            error: error instanceof Error ? error.message : String(error),
+            codec: effectiveCodec,
+            ...(maxLongEdge != null ? { maxLongEdge } : {}),
+            ...(bitrateKbps != null ? { bitrateKbps } : {}),
           });
-        });
-      };
-      if (runtime.remoteStreamStopGeneration !== stopGeneration) {
-        // A stop ran while `capture-start` was in flight: tear down the orphaned
-        // remote capture if no newer start has replaced it, and never store its address.
-        if (runtime.remoteStreamStartGeneration === startGeneration) {
-          await stopOrphanedRemote();
+        } finally {
+          runtime.remoteStreamPendingStarts = Math.max(0, runtime.remoteStreamPendingStarts - 1);
         }
-        throw new Error("The remote simulator stream was stopped before it finished starting.");
-      }
-      const url = typeof payload.url === "string" ? payload.url : null;
-      const token = typeof payload.token === "string" ? payload.token : null;
-      if (!url || !token) {
-        throw new Error("The simulator helper started a remote capture but reported no stream address.");
-      }
-      const port = Number(new URL(url).port) || 0;
-      const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
-      const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
-      const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
-      const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
-      const startedRemote = {
-        deviceUdid: device.udid,
-        url,
-        port,
-        token,
-        bitrateKbps,
-        preferredCodec: effectiveCodec,
-        maxLongEdge,
-        width: pixelWidth,
-        height: pixelHeight,
-        pointWidth,
-        pointHeight,
-        helperPid: helperClient?.pid() ?? null,
-      };
-      if (runtime.remoteStreamStartGeneration !== startGeneration) {
-        // A newer remote start superseded this one. If it targeted another device,
-        // stop this orphaned device's remote capture; if it targeted the same device,
-        // leave the newer start's state intact.
-        if (runtime.remoteStreamTargetUdid !== device.udid) {
+        const stopOrphanedRemote = (): Promise<void> => (
+          // `remoteStreamPendingStarts` was already decremented in the inner
+          // `finally`, so passing no `excludeRuntime` stops `device.udid` iff
+          // neither this runtime's newer state nor any other lane/project owns it.
+          sendCaptureStopIfUnowned(helperForStart, device.udid, "remote")
+        );
+        if (disposed || runtime.remoteStreamStopGeneration !== stopGeneration) {
+          // A stop or disposal ran while `capture-start` was in flight: tear
+          // down the orphaned remote capture unless this runtime restarted it
+          // or another lane/project owns it, and never store its address.
           await stopOrphanedRemote();
+          throw new Error(disposed ? "iOS simulator service has been disposed." : "The remote simulator stream was stopped before it finished starting.");
         }
-        return remoteStreamStatus(runtime, runtime.remoteStream ?? startedRemote);
+        const url = typeof payload.url === "string" ? payload.url : null;
+        const token = typeof payload.token === "string" ? payload.token : null;
+        if (!url || !token) {
+          throw new Error("The simulator helper started a remote capture but reported no stream address.");
+        }
+        const port = Number(new URL(url).port) || 0;
+        const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
+        const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
+        const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
+        const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
+        const startedRemote = {
+          deviceUdid: device.udid,
+          url,
+          port,
+          token,
+          bitrateKbps,
+          preferredCodec: effectiveCodec,
+          maxLongEdge,
+          width: pixelWidth,
+          height: pixelHeight,
+          pointWidth,
+          pointHeight,
+          helperPid: helperForStart.pid() ?? null,
+        };
+        if (runtime.remoteStreamStartGeneration !== startGeneration) {
+          // A newer remote start superseded this one. Clean up `device.udid`
+          // unless this runtime or another lane/project still owns it.
+          await stopOrphanedRemote();
+          return remoteStreamStatus(runtime, runtime.remoteStream ?? startedRemote);
+        }
+        runtime.remoteStream = startedRemote;
+        return remoteStreamStatus(runtime, startedRemote);
+      } finally {
+        releasePending();
       }
-      runtime.remoteStream = startedRemote;
-      return remoteStreamStatus(runtime, startedRemote);
     }
     if (
       runtime.streamStatus.running
@@ -8114,72 +8243,105 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // booting is waited for, not booted again.
     if (wantsBoot) await ensureDeviceBooted(device, runtime.laneId);
     else if (device.state === "Booting") await waitForSimulatorBootStatus(device);
+    if (disposed) throw new Error("iOS simulator service has been disposed.");
     if (streamArgs.localViewer) markLocalViewer(runtime.laneId);
-    const payload = await helper().send({
-      type: "capture-start",
-      udid: device.udid,
-      fps: requestedFps,
-      scale,
-      // Only when a caller asked for one: omitting it keeps the helper's own
-      // default, which is what a local viewer wants.
-      ...(bitrateKbps != null ? { bitrateKbps } : {}),
-    });
-    const url = typeof payload.url === "string" ? payload.url : null;
-    const token = typeof payload.token === "string" ? payload.token : null;
-    if (!url || !token) {
-      throw new Error("The simulator helper started a capture but reported no stream address.");
+    const helperForStart = helper();
+    const releasePending = acquirePendingHelperOp();
+    runtime.localStreamStartGeneration += 1;
+    const startGeneration = runtime.localStreamStartGeneration;
+    const stopGeneration = runtime.localStreamStopGeneration;
+    runtime.localStreamTargetUdid = device.udid;
+    runtime.localStreamPendingStarts += 1;
+    try {
+      let payload: Record<string, unknown>;
+      try {
+        payload = await helperForStart.send({
+          type: "capture-start",
+          udid: device.udid,
+          fps: requestedFps,
+          scale,
+          // Only when a caller asked for one: omitting it keeps the helper's own
+          // default, which is what a local viewer wants.
+          ...(bitrateKbps != null ? { bitrateKbps } : {}),
+        });
+      } finally {
+        runtime.localStreamPendingStarts = Math.max(0, runtime.localStreamPendingStarts - 1);
+      }
+      if (disposed || runtime.localStreamStopGeneration !== stopGeneration) {
+        // `localStreamPendingStarts` was already decremented above, so omit
+        // `excludeRuntime` to stop `device.udid` iff neither a newer start on
+        // this runtime nor another lane/project owns it.
+        await sendCaptureStopIfUnowned(helperForStart, device.udid, "local");
+        throw new Error(disposed ? "iOS simulator service has been disposed." : "The simulator stream was stopped before it finished starting.");
+      }
+      const url = typeof payload.url === "string" ? payload.url : null;
+      const token = typeof payload.token === "string" ? payload.token : null;
+      if (!url || !token) {
+        throw new Error("The simulator helper started a capture but reported no stream address.");
+      }
+      const port = Number(new URL(url).port) || 0;
+      const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
+      const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
+      // The helper answers with both, and both matter: pixels size the decoded
+      // frame, points are the unit every input call takes.
+      const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
+      const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
+      const startedStatus: IosSimulatorStreamStatus = {
+        deviceUdid: device.udid,
+        running: true,
+        backend: IOS_SIMULATOR_STREAM_BACKEND,
+        requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+        fallbackReason: null,
+        degradationReason: null,
+        fps: null,
+        targetFps: requestedFps,
+        // The requested cap, remembered so a later `startStream` can tell whether
+        // the running capture already honors it.
+        bitrateKbps,
+        frameCount: null,
+        startedAt: nowIso(),
+        lastFrameAt: null,
+        lastError: null,
+        error: null,
+        streamUrl: url,
+        averageLatencyMs: null,
+        latencyP50Ms: null,
+        latencyP95Ms: null,
+        helperPid: helperForStart.pid() ?? null,
+        inputBackend: "helper",
+        transport: {
+          url,
+          port,
+          token,
+          // The helper announces the codec inside the stream's own config record
+          // rather than on the control channel, so the reader learns it from the
+          // first record — the same place it always did.
+          codec: null,
+          width: pixelWidth,
+          height: pixelHeight,
+          pointWidth,
+          pointHeight,
+        },
+      };
+      if (runtime.localStreamStartGeneration !== startGeneration) {
+        await sendCaptureStopIfUnowned(helperForStart, device.udid, "local");
+        return runtime.streamStatus.running
+          ? runtime.streamStatus
+          : runtimeOwnsStream(runtime, device.udid, "local")
+            ? startedStatus
+            : runtime.streamStatus;
+      }
+      runtime.streamRequestContext = {
+        requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+        fallbackReason: null,
+        degradationReason: null,
+      };
+      runtime.streamStatus = startedStatus;
+      emit({ type: "stream-started", status: runtime.streamStatus });
+      return runtime.streamStatus;
+    } finally {
+      releasePending();
     }
-    const port = Number(new URL(url).port) || 0;
-    const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
-    const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
-    // The helper answers with both, and both matter: pixels size the decoded
-    // frame, points are the unit every input call takes.
-    const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
-    const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
-    runtime.streamRequestContext = {
-      requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
-      fallbackReason: null,
-      degradationReason: null,
-    };
-    runtime.streamStatus = {
-      deviceUdid: device.udid,
-      running: true,
-      backend: IOS_SIMULATOR_STREAM_BACKEND,
-      requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
-      fallbackReason: null,
-      degradationReason: null,
-      fps: null,
-      targetFps: requestedFps,
-      // The requested cap, remembered so a later `startStream` can tell whether
-      // the running capture already honors it.
-      bitrateKbps,
-      frameCount: null,
-      startedAt: nowIso(),
-      lastFrameAt: null,
-      lastError: null,
-      error: null,
-      streamUrl: url,
-      averageLatencyMs: null,
-      latencyP50Ms: null,
-      latencyP95Ms: null,
-      helperPid: helperClient?.pid() ?? null,
-      inputBackend: "helper",
-      transport: {
-        url,
-        port,
-        token,
-        // The helper announces the codec inside the stream's own config record
-        // rather than on the control channel, so the reader learns it from the
-        // first record — the same place it always did.
-        codec: null,
-        width: pixelWidth,
-        height: pixelHeight,
-        pointWidth,
-        pointHeight,
-      },
-    };
-    emit({ type: "stream-started", status: runtime.streamStatus });
-    return runtime.streamStatus;
   };
 
   /** Counts caps sent to each lane's live encoder, so only the newest answer writes the status. */
@@ -8205,36 +8367,49 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     cap: { udid: string; fps: number; scale: number; bitrateKbps: number },
     generation: number,
   ): Promise<IosSimulatorStreamStatus> => {
-    const payload = await helper().send({
-      type: "capture-start",
-      udid: cap.udid,
-      fps: cap.fps,
-      scale: cap.scale,
-      bitrateKbps: cap.bitrateKbps,
-    });
-    // A newer cap went to the helper while this one was in flight. The helper
-    // applies them in order, so the newer answer is the one to record.
-    if (capGenerations.get(runtime) !== generation) return runtime.streamStatus;
-    const bitrateKbps = cap.bitrateKbps > 0 ? cap.bitrateKbps : null;
-    const url = typeof payload.url === "string" ? payload.url : null;
-    const token = typeof payload.token === "string" ? payload.token : null;
-    const transport = runtime.streamStatus.transport;
-    if (url && token && transport && (url !== transport.url || token !== transport.token)) {
-      // The helper must answer with the address it already had. If it did
-      // not, the old readers are gone anyway: record the new address and
-      // announce it as a new stream so viewers attach to it.
-      args.logger.warn("apple.stream_cap_changed_address", { laneId: runtime.laneId, deviceUdid: cap.udid });
-      runtime.streamStatus = {
-        ...runtime.streamStatus,
-        bitrateKbps,
-        streamUrl: url,
-        transport: { ...transport, url, token, port: Number(new URL(url).port) || 0 },
-      };
-      emit({ type: "stream-started", status: runtime.streamStatus });
+    const stopGeneration = runtime.localStreamStopGeneration;
+    const capHelper = helper();
+    const releasePending = acquirePendingHelperOp();
+    try {
+      const payload = await capHelper.send({
+        type: "capture-start",
+        udid: cap.udid,
+        fps: cap.fps,
+        scale: cap.scale,
+        bitrateKbps: cap.bitrateKbps,
+      });
+      if (disposed || runtime.localStreamStopGeneration !== stopGeneration || !runtime.streamStatus.running) {
+        // Omit `excludeRuntime`: if this runtime restarted `cap.udid` (active or
+        // pending), keep its capture alive; otherwise stop the orphaned capture.
+        await sendCaptureStopIfUnowned(capHelper, cap.udid, "local");
+        return runtime.streamStatus;
+      }
+      // A newer cap went to the helper while this one was in flight. The helper
+      // applies them in order, so the newer answer is the one to record.
+      if (capGenerations.get(runtime) !== generation) return runtime.streamStatus;
+      const bitrateKbps = cap.bitrateKbps > 0 ? cap.bitrateKbps : null;
+      const url = typeof payload.url === "string" ? payload.url : null;
+      const token = typeof payload.token === "string" ? payload.token : null;
+      const transport = runtime.streamStatus.transport;
+      if (url && token && transport && (url !== transport.url || token !== transport.token)) {
+        // The helper must answer with the address it already had. If it did
+        // not, the old readers are gone anyway: record the new address and
+        // announce it as a new stream so viewers attach to it.
+        args.logger.warn("apple.stream_cap_changed_address", { laneId: runtime.laneId, deviceUdid: cap.udid });
+        runtime.streamStatus = {
+          ...runtime.streamStatus,
+          bitrateKbps,
+          streamUrl: url,
+          transport: { ...transport, url, token, port: Number(new URL(url).port) || 0 },
+        };
+        emit({ type: "stream-started", status: runtime.streamStatus });
+        return runtime.streamStatus;
+      }
+      runtime.streamStatus = { ...runtime.streamStatus, bitrateKbps };
       return runtime.streamStatus;
+    } finally {
+      releasePending();
     }
-    runtime.streamStatus = { ...runtime.streamStatus, bitrateKbps };
-    return runtime.streamStatus;
   };
 
   /**
@@ -8273,27 +8448,33 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (bitrateKbps == null || remote.bitrateKbps === bitrateKbps) {
         return remoteStreamStatus(runtime, remote, true);
       }
-      await helper().send({
-        type: "capture-start",
-        udid: remote.deviceUdid,
-        fps: 60,
-        scale: 1,
-        profile: "remote",
-        codec: remote.preferredCodec,
-        ...(remote.maxLongEdge != null ? { maxLongEdge: remote.maxLongEdge } : {}),
-        bitrateKbps,
-      });
-      if (runtime.remoteStream !== remote) {
-        if (!runtime.remoteStream) {
-          // Stopped concurrently while this cap request was in flight: ensure the
-          // helper does not keep a resurrected remote encoder running.
-          void helperClient?.send({ type: "capture-stop", udid: remote.deviceUdid, profile: "remote" }).catch(() => undefined);
-          return stoppedRemote;
+      const capHelper = helper();
+      const releasePending = acquirePendingHelperOp();
+      try {
+        await capHelper.send({
+          type: "capture-start",
+          udid: remote.deviceUdid,
+          fps: 60,
+          scale: 1,
+          profile: "remote",
+          codec: remote.preferredCodec,
+          ...(remote.maxLongEdge != null ? { maxLongEdge: remote.maxLongEdge } : {}),
+          bitrateKbps,
+        });
+        if (disposed || runtime.remoteStream !== remote) {
+          // Omit `excludeRuntime`: stops `remote.deviceUdid` on stop, disposal,
+          // or switch to another device while preserving any active/pending
+          // restart on the same device (or another lane/project).
+          await sendCaptureStopIfUnowned(capHelper, remote.deviceUdid, "remote");
+          return disposed || !runtime.remoteStream
+            ? stoppedRemote
+            : remoteStreamStatus(runtime, runtime.remoteStream, true);
         }
-        return remoteStreamStatus(runtime, runtime.remoteStream, true);
+        remote.bitrateKbps = bitrateKbps;
+        return remoteStreamStatus(runtime, remote, true);
+      } finally {
+        releasePending();
       }
-      remote.bitrateKbps = bitrateKbps;
-      return remoteStreamStatus(runtime, remote, true);
     }
     const status = runtime.streamStatus;
     if (!status.running || !status.deviceUdid) return status;
@@ -10402,6 +10583,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // takes tens of seconds: an install or a cleaner during the boot sees it.
     const releaseBuildPath = claimBuildDataPath(derivedDataPath);
     let device: IosSimulatorDevice | null = null;
+    let markedActiveTest = false;
     let releaseGate: (() => void) | null = null;
     const pendingTeardowns: Promise<void>[] = [];
     const notePendingTeardown = (done: Promise<void>): void => {
@@ -10417,7 +10599,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       device = target;
       await ensureDeviceBooted(target, runtime.laneId);
       assertTestActive();
-      activeTestUdids.add(target.udid);
+      activeTestUdids.set(target.udid, (activeTestUdids.get(target.udid) ?? 0) + 1);
+      markedActiveTest = true;
       args.logger.info("apple.tests.start", { laneId: runtime.key, udid: target.udid, projectPath, scheme, derivedDataPath });
       // Same guard as a launch build: package state that names another folder goes first.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
@@ -10447,7 +10630,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         releaseGate?.();
         releaseBuildPath();
         if (device) {
-          activeTestUdids.delete(device.udid);
+          if (markedActiveTest) {
+            const remaining = (activeTestUdids.get(device.udid) ?? 1) - 1;
+            if (remaining > 0) activeTestUdids.set(device.udid, remaining);
+            else activeTestUdids.delete(device.udid);
+          }
           maintenance?.touch(device.udid);
         }
       };
@@ -11807,10 +11994,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       for (const held of liveTouches.values()) clearTimeout(held.release);
       liveTouches.clear();
       for (const udid of [...socketTouches.keys()]) releaseLiveTouch(udid);
-      const helperStaysAlive = Boolean(helperClient && helperLeaseHolderCount && helperLeaseHolderCount() > 1);
+      const cleanupClient = helperClient;
+      const helperStaysAlive = Boolean(cleanupClient && helperLeaseHolderCount && helperLeaseHolderCount() > 1);
       const capturesToStop: Array<{ udid: string; profile: "local" | "remote" }> = [];
       for (const runtime of runtimes.values()) {
         abortRuntimeLaunch(runtime, "iOS simulator service has been disposed.");
+        runtime.localStreamStopGeneration += 1;
         runtime.remoteStreamStopGeneration += 1;
         if (helperStaysAlive) {
           if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid) {
@@ -11833,43 +12022,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
       laneInstallControllers.clear();
       runtimes.clear();
-      recordings.dispose({ stopRemote: helperStaysAlive });
-      if (helperStaysAlive && helperClient && capturesToStop.length > 0) {
-        const supportsProfiles = Boolean(helperClient.hasCapability?.("streamProfiles"));
+      recordings.dispose({ stopRemote: helperStaysAlive, cleanupTransport: cleanupClient });
+      if (helperStaysAlive && cleanupClient && capturesToStop.length > 0) {
+        const supportsProfiles = Boolean(cleanupClient.hasCapability?.("streamProfiles"));
         const sent = new Set<string>();
         for (const { udid, profile } of capturesToStop) {
           const dedupeKey = supportsProfiles ? `${udid}:${profile}` : udid;
           if (sent.has(dedupeKey)) continue;
           sent.add(dedupeKey);
-          let stillStreamedElsewhere = false;
-          for (const other of activeIosSimulatorStreamTrackers) {
-            if (supportsProfiles ? other.isStreaming(udid, profile) : (other.isStreaming(udid, "local") || other.isStreaming(udid, "remote"))) {
-              stillStreamedElsewhere = true;
-              break;
-            }
-          }
-          if (stillStreamedElsewhere) continue;
-          void helperClient.send({
-            type: "capture-stop",
-            udid,
-            ...(supportsProfiles ? { profile } : {}),
-          }).catch((error: unknown) => {
-            args.logger.debug("apple.dispose_capture_stop_failed", {
-              udid,
-              profile: supportsProfiles ? profile : "all",
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
+          void sendCaptureStopIfUnowned(cleanupClient, udid, profile, undefined, "apple.dispose_capture_stop_failed");
         }
       }
       unsubscribeHelperEvents?.();
       unsubscribeHelperEvents = null;
       helperEventListeners.clear();
       postureListeners.clear();
-      releaseHelperClient?.();
-      releaseHelperClient = null;
-      helperLeaseHolderCount = null;
-      helperClient = null;
+      if (helperStaysAlive && pendingHelperCleanups > 0) {
+        pendingReleaseOnDispose = true;
+      } else {
+        finalizeHelperRelease();
+      }
       launchOwners.clear();
       activeBuildDataPaths.clear();
       toolAvailabilityCache.clear();

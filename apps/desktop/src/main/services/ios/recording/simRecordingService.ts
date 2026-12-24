@@ -256,7 +256,7 @@ export interface SimRecordingService {
    * sends best-effort `record-stop` for this project's active recordings so the
    * helper finalizes their MP4s instead of leaving them running forever.
    */
-  dispose(options?: { stopRemote?: boolean }): void;
+  dispose(options?: { stopRemote?: boolean; cleanupTransport?: SimHelperTransport | null }): void;
 }
 
 export const APPLE_RECORDING_PINNED_CODE = "APPLE_RECORDING_PINNED" as const;
@@ -459,7 +459,37 @@ export type SimRecordingServiceDeps = {
   } | null;
   /** The engines that turn the raw file into the demo. Defaults to this process's Swift engine. */
   demoEngines?: DemoEngineSet | null;
+  /**
+   * Process-wide scope key when multiple recording services share one
+   * `ade-sim-helper` process. Prevents one project from misclassifying another
+   * project's live recording on the same simulator as an orphan and stopping it.
+   */
+  sharedRecordingScope?: (() => string | null) | string | null;
+  /**
+   * Retain the shared helper lease across an in-flight `record-start` RPC so a
+   * late reply after `dispose()` can still send a compensating `record-stop`.
+   */
+  acquirePendingHelperOp?: () => { transport: SimHelperTransport; release: () => void };
 };
+
+type SharedRecordingOwner = {
+  service: SimRecordingService;
+  laneId: string;
+  udid: string;
+  stopForDeviceOff: () => Promise<SimRecording | null>;
+};
+
+type SharedRecordingClaimToken = {
+  scope: string;
+  udid: string;
+  owner: SharedRecordingOwner;
+};
+
+/**
+ * Process-wide map of active and pending device recordings keyed by shared
+ * helper scope (`sharedSimHelperPoolKey`) and simulator UDID.
+ */
+const sharedDeviceRecordings = new Map<string, Map<string, SharedRecordingOwner>>();
 
 /**
  * The instances the chat turn lifecycle talks to.
@@ -531,6 +561,8 @@ type ActiveRecording = {
   rawPath: string;
   /** Ends the idle and disk watch. */
   stopWatch: () => void;
+  /** Process-wide shared-helper device claim released when the recording ends. */
+  scopeToken: SharedRecordingClaimToken | null;
 };
 
 export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): SimRecordingService {
@@ -543,6 +575,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
   };
   const demoEngines = deps.demoEngines ?? createDemoEngineSet({ logger: demoLogger });
   const active = new Map<string, ActiveRecording>();
+  const pendingStarts = new Set<{ laneId: string; udid: string; abortedForDeviceOff: boolean }>();
   /**
    * Stops still running, by lane. A stop leaves `active` at once, but making
    * the demo takes seconds; a second `record-stop` in that time waits for
@@ -552,6 +585,47 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
   /** A recording that ended on its own (cap, turn-end, idle, disk, helper-exited) and no `stop` has collected yet. */
   const uncollected = createUncollectedRecordingSlot<string, SimRecording, string>();
   let disposed = false;
+  let disposeStopRemote = false;
+
+  const resolveScope = (): string | null => {
+    const raw = typeof deps.sharedRecordingScope === "function"
+      ? deps.sharedRecordingScope()
+      : deps.sharedRecordingScope;
+    return typeof raw === "string" && raw.trim() ? raw : null;
+  };
+
+  const otherScopeOwner = (udid: string): SharedRecordingOwner | null => {
+    const scope = resolveScope();
+    if (!scope) return null;
+    const owner = sharedDeviceRecordings.get(scope)?.get(udid) ?? null;
+    return owner && owner.service !== service ? owner : null;
+  };
+
+  const claimScopeOwner = (udid: string, laneId: string): SharedRecordingClaimToken | null => {
+    const scope = resolveScope();
+    if (!scope) return null;
+    let byUdid = sharedDeviceRecordings.get(scope);
+    if (!byUdid) {
+      byUdid = new Map<string, SharedRecordingOwner>();
+      sharedDeviceRecordings.set(scope, byUdid);
+    }
+    const owner: SharedRecordingOwner = {
+      service,
+      laneId,
+      udid,
+      stopForDeviceOff: () => service.stopDevice({ udid, reason: "device-off" }),
+    };
+    byUdid.set(udid, owner);
+    return { scope, udid, owner };
+  };
+
+  const releaseScopeOwner = (token: SharedRecordingClaimToken | null): void => {
+    if (!token) return;
+    const byUdid = sharedDeviceRecordings.get(token.scope);
+    if (!byUdid || byUdid.get(token.udid) !== token.owner) return;
+    byUdid.delete(token.udid);
+    if (byUdid.size === 0) sharedDeviceRecordings.delete(token.scope);
+  };
 
   const notify = (laneId: string, phase: AppleRecordingPhase, recording: SimRecording): void => {
     try {
@@ -684,7 +758,24 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     zoom?: boolean;
     maxSeconds?: number;
   }): Promise<SimRecording> => {
-    const transport = requireTransport();
+    if (disposed) {
+      throw new AppleRecordingUnavailableError("The recording service has been disposed.");
+    }
+    for (const [laneId, entry] of active) {
+      if (entry.record.udid === args.udid) {
+        throw new AppleDeviceAlreadyRecordingError({ laneId, udid: args.udid });
+      }
+    }
+    for (const pending of pendingStarts) {
+      if (pending.udid === args.udid) {
+        throw new AppleDeviceAlreadyRecordingError({ laneId: pending.laneId, udid: args.udid });
+      }
+    }
+    const existingOtherOwner = otherScopeOwner(args.udid);
+    if (existingOtherOwner) {
+      throw new AppleDeviceAlreadyRecordingError({ laneId: existingOtherOwner.laneId, udid: args.udid });
+    }
+
     const id = randomUUID();
     const target = moviePath(args.laneId, id);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -695,79 +786,140 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     // The helper writes the raw recording (wall clock, nothing drawn, nothing
     // cut); the stop turns it into the demo at `target` and deletes it.
     const rawPath = rawPathFor(target);
-    const sendStart = () => transport.send({
-      type: "record-start",
-      udid: args.udid,
-      path: rawPath,
-      overlays: false,
-      fps: deps.fps ?? 30,
-      accentColor: accent(),
-      idleCompression: false,
-    });
-    let reply: Record<string, unknown>;
+    const pendingEntry = { laneId: args.laneId, udid: args.udid, abortedForDeviceOff: false };
+    let pendingOp: { transport: SimHelperTransport; release: () => void } | null = null;
+    let scopeToken: SharedRecordingClaimToken | null = null;
+    let scopeTokenTransferred = false;
     try {
-      reply = await sendStart();
-    } catch (error) {
-      if (helperErrorCode(error) !== "already-recording") throw error;
-      // The helper holds a recording on this device. If one of this service's
-      // lanes owns it, that is a real conflict, and the caller must hear
-      // which lane. If none does, the recording is an orphan: this service
-      // lost it (a `record-start` that timed out after the helper began, or a
-      // `record-stop` whose reply never arrived). Finish the orphan so that
-      // its video is not lost, then start again.
-      for (const [laneId, entry] of active) {
-        if (entry.record.udid === args.udid) {
-          throw new AppleDeviceAlreadyRecordingError({ laneId, udid: args.udid });
-        }
-      }
-      await reclaimHelperRecording(args.udid, "orphan-on-start");
-      reply = await sendStart();
-    }
-    const maxDurationMs = args.mode === "auto"
-      ? AUTO_RECORDING_MAX_MS
-      : recordingCapMsFor(args.maxSeconds);
+      pendingOp = deps.acquirePendingHelperOp?.() ?? null;
+      const transport = pendingOp?.transport ?? requireTransport();
+      pendingStarts.add(pendingEntry);
+      scopeToken = claimScopeOwner(args.udid, args.laneId);
 
-    const record: SimRecording = {
-      id,
-      laneId: args.laneId,
-      udid: args.udid,
-      chatSessionId: args.chatSessionId,
-      path: target,
-      startedAt: new Date().toISOString(),
-      endedAt: null,
-      durationMs: null,
-      bytes: null,
-      mode: args.mode,
-      proof: false,
-      label: args.label ?? null,
-      overlays,
-      idleCompression: false,
-      maxDurationMs,
-      plain,
-    };
-    writeSidecar(record);
-    const demoKey = appleDemoKey(args.laneId);
-    demoTrackRegistry.begin(demoKey, { surface: "apple", chatSessionId: args.chatSessionId, laneId: args.laneId, zoom: args.zoom === true });
-    active.set(args.laneId, {
-      record,
-      capTimer: armCap(args.laneId, maxDurationMs),
-      stopping: null,
-      rawPath,
-      stopWatch: watchDemoRecording({
-        key: demoKey,
-        rawPath,
-        logger: demoLogger,
-        onLimit: (limit) => {
-          void stopActive(args.laneId, { reason: limit }).catch((error: unknown) => {
-            warn("apple.recording.limit_stop_failed", { laneId: args.laneId, limit, error: String(error) });
+      const sendStart = () => transport.send({
+        type: "record-start",
+        udid: args.udid,
+        path: rawPath,
+        overlays: false,
+        fps: deps.fps ?? 30,
+        accentColor: accent(),
+        idleCompression: false,
+      });
+      let reply: Record<string, unknown>;
+      try {
+        reply = await sendStart();
+      } catch (error) {
+        if (disposed || pendingEntry.abortedForDeviceOff) {
+          throw new AppleRecordingUnavailableError(
+            disposed
+              ? "The recording service has been disposed."
+              : "The simulator powered off before recording finished starting.",
+          );
+        }
+        if (helperErrorCode(error) !== "already-recording") throw error;
+        // The helper holds a recording on this device. If one of this service's
+        // lanes or another open project sharing the helper owns it, that is a
+        // real conflict, and the caller must hear which lane. If none does, the
+        // recording is an orphan: this service lost it (a `record-start` that
+        // timed out after the helper began, or a `record-stop` whose reply
+        // never arrived). Finish the orphan so that its video is not lost, then
+        // start again.
+        for (const [laneId, entry] of active) {
+          if (entry.record.udid === args.udid) {
+            throw new AppleDeviceAlreadyRecordingError({ laneId, udid: args.udid });
+          }
+        }
+        const concurrentOtherOwner = otherScopeOwner(args.udid);
+        if (concurrentOtherOwner) {
+          throw new AppleDeviceAlreadyRecordingError({ laneId: concurrentOtherOwner.laneId, udid: args.udid });
+        }
+        await reclaimHelperRecording(args.udid, "orphan-on-start", transport);
+        if (disposed || pendingEntry.abortedForDeviceOff) {
+          throw new AppleRecordingUnavailableError(
+            disposed
+              ? "The recording service has been disposed."
+              : "The simulator powered off before recording finished starting.",
+          );
+        }
+        reply = await sendStart();
+      }
+      if (disposed || pendingEntry.abortedForDeviceOff) {
+        // Disposal or device power-off happened while `record-start` was in
+        // flight: send a compensating native stop using the retained lease and
+        // never publish sidecars, active entries, or timers.
+        if (pendingEntry.abortedForDeviceOff || disposeStopRemote) {
+          await transport.send({ type: "record-stop", udid: args.udid }).catch((error: unknown) => {
+            warn("apple.recording.dispose_pending_stop_failed", {
+              id,
+              udid: args.udid,
+              error: String(error),
+            });
           });
-        },
-      }),
-    });
-    uncollected.begin(args.laneId, id);
-    void reply;
-    notify(args.laneId, "started", record);
-    return record;
+        }
+        try {
+          fs.rmSync(rawPath, { force: true });
+        } catch {
+          // Best-effort cleanup of raw output from an aborted start.
+        }
+        throw new AppleRecordingUnavailableError(
+          disposed
+            ? "The recording service has been disposed."
+            : "The simulator powered off before recording finished starting.",
+        );
+      }
+
+      const maxDurationMs = args.mode === "auto"
+        ? AUTO_RECORDING_MAX_MS
+        : recordingCapMsFor(args.maxSeconds);
+
+      const record: SimRecording = {
+        id,
+        laneId: args.laneId,
+        udid: args.udid,
+        chatSessionId: args.chatSessionId,
+        path: target,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        durationMs: null,
+        bytes: null,
+        mode: args.mode,
+        proof: false,
+        label: args.label ?? null,
+        overlays,
+        idleCompression: false,
+        maxDurationMs,
+        plain,
+      };
+      writeSidecar(record);
+      const demoKey = appleDemoKey(args.laneId);
+      demoTrackRegistry.begin(demoKey, { surface: "apple", chatSessionId: args.chatSessionId, laneId: args.laneId, zoom: args.zoom === true });
+      active.set(args.laneId, {
+        record,
+        capTimer: armCap(args.laneId, maxDurationMs),
+        stopping: null,
+        rawPath,
+        stopWatch: watchDemoRecording({
+          key: demoKey,
+          rawPath,
+          logger: demoLogger,
+          onLimit: (limit) => {
+            void stopActive(args.laneId, { reason: limit }).catch((error: unknown) => {
+              warn("apple.recording.limit_stop_failed", { laneId: args.laneId, limit, error: String(error) });
+            });
+          },
+        }),
+        scopeToken,
+      });
+      scopeTokenTransferred = true;
+      uncollected.begin(args.laneId, id);
+      void reply;
+      notify(args.laneId, "started", record);
+      return record;
+    } finally {
+      pendingStarts.delete(pendingEntry);
+      if (!scopeTokenTransferred) releaseScopeOwner(scopeToken);
+      pendingOp?.release();
+    }
   };
 
   /**
@@ -803,6 +955,8 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         // still gets an end time so the drawer can show what happened rather
         // than a recording that appears to be running forever.
         warn("apple.recording.stop_failed", { laneId, reason: options.reason, error: String(error) });
+      } finally {
+        releaseScopeOwner(entry.scopeToken);
       }
 
       const stoppedAtMs = Date.now();
@@ -1090,10 +1244,11 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
   const reclaimHelperRecording = async (
     udid: string,
     reason: "orphan-on-start" | "orphan-on-stop" | "device-off" | "released",
+    transport: SimHelperTransport = requireTransport(),
   ): Promise<SimRecording | null> => {
     let reply: Record<string, unknown>;
     try {
-      reply = await requireTransport().send({ type: "record-stop", udid });
+      reply = await transport.send({ type: "record-stop", udid });
     } catch (error) {
       if (helperErrorCode(error) === "not-recording") return null;
       throw error;
@@ -1198,9 +1353,10 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
             chatSessionId: input.chatSessionId,
             mode: "auto",
           });
+          if (disposed) return;
           entry = active.get(input.laneId);
         }
-        if (!entry) return;
+        if (!entry || disposed) return;
         // The demo draws the input now, from the track; the helper records
         // the raw screen with nothing on it. The two settings still decide
         // what the demo shows: no ring without rings, no text without badges.
@@ -1217,6 +1373,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           ...(input.seconds ? { seconds: input.seconds } : {}),
         });
       } catch (error) {
+        if (disposed) return;
         warn("apple.recording.note_input_failed", { laneId: input.laneId, error: String(error) });
       }
     },
@@ -1296,11 +1453,15 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         // closes.
         const udid = args.udid?.trim();
         if (!udid || disposed || !deps.transport) return null;
-        // Another lane's recording on the same device is not this caller's
-        // to stop.
+        // Another lane's or another project's recording on the same device is
+        // not this caller's to stop.
         for (const other of active.values()) {
           if (other.record.udid === udid) return null;
         }
+        for (const pending of pendingStarts) {
+          if (pending.udid === udid) return null;
+        }
+        if (otherScopeOwner(udid)) return null;
         const reclaimed = await reclaimHelperRecording(udid, "orphan-on-stop");
         if (reclaimed && discard) {
           removeFiles(reclaimed);
@@ -1320,6 +1481,20 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       if (disposed) return null;
       const lanes = [...active].filter(([, entry]) => entry.record.udid === args.udid).map(([laneId]) => laneId);
       if (lanes.length === 0) {
+        let matchedPending = false;
+        for (const pending of pendingStarts) {
+          if (pending.udid !== args.udid) continue;
+          matchedPending = true;
+          if (args.reason === "device-off") pending.abortedForDeviceOff = true;
+        }
+        if (matchedPending) return null;
+        const other = otherScopeOwner(args.udid);
+        if (other) {
+          // If the simulator itself is powering off, let the owning project
+          // stop and finalize its recording cleanly; never steal another
+          // project's live recording merely because this project released it.
+          return args.reason === "device-off" ? other.stopForDeviceOff() : null;
+        }
         if (!deps.transport) return null;
         return reclaimHelperRecording(args.udid, args.reason);
       }
@@ -1448,6 +1623,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         if (entry.capTimer) clearTimeout(entry.capTimer);
         entry.capTimer = null;
         entry.stopWatch();
+        releaseScopeOwner(entry.scopeToken);
         demoTrackRegistry.discard(appleDemoKey(entry.record.laneId));
         // Not filed as proof: the helper died before it could finish the
         // MP4, so the file is very likely unplayable. The helper writes to
@@ -1490,25 +1666,33 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       return ended;
     },
 
-    dispose(options?: { stopRemote?: boolean }) {
+    dispose(options?: { stopRemote?: boolean; cleanupTransport?: SimHelperTransport | null }) {
       disposed = true;
+      disposeStopRemote = Boolean(options?.stopRemote);
       turnEndTargets.delete(service);
+      const stopTransport = options?.cleanupTransport ?? deps.transport;
       for (const entry of active.values()) {
         if (entry.capTimer) clearTimeout(entry.capTimer);
         entry.capTimer = null;
         entry.stopWatch();
         demoTrackRegistry.discard(appleDemoKey(entry.record.laneId));
-        if (options?.stopRemote && deps.transport) {
+        if (options?.stopRemote && stopTransport) {
           // Another open project still holds the shared helper, so it will not
           // receive `quit`: stop this project's native recording explicitly so
           // the helper finalizes the MP4 and releases the recording session.
-          void deps.transport.send({ type: "record-stop", udid: entry.record.udid }).catch((error: unknown) => {
-            warn("apple.recording.dispose_stop_failed", {
-              id: entry.record.id,
-              udid: entry.record.udid,
-              error: String(error),
+          void stopTransport.send({ type: "record-stop", udid: entry.record.udid })
+            .catch((error: unknown) => {
+              warn("apple.recording.dispose_stop_failed", {
+                id: entry.record.id,
+                udid: entry.record.udid,
+                error: String(error),
+              });
+            })
+            .finally(() => {
+              releaseScopeOwner(entry.scopeToken);
             });
-          });
+        } else {
+          releaseScopeOwner(entry.scopeToken);
         }
         // Mark the sidecar ended so the drawer does not list a recording that
         // runs forever. When this was the last project, the helper quits next

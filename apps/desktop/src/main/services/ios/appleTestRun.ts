@@ -794,7 +794,16 @@ export async function runXcodebuildTests(input: {
       windowsHide: true,
       detached: ownGroup,
     });
-    const teardown = createDetachedChildTeardown(child, { ownGroup });
+    const teardown = createDetachedChildTeardown(child, {
+      ownGroup,
+      onUnconfirmedTeardown: ({ pid }) => {
+        input.logger?.warn?.("apple.tests.teardown_unconfirmed", {
+          scheme: input.scheme,
+          deviceUdid: input.device.udid,
+          pid,
+        });
+      },
+    });
     const readOn = (): void => {
       child.stdout?.resume();
       child.stderr?.resume();

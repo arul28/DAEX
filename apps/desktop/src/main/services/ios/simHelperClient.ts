@@ -769,7 +769,7 @@ type SharedSimHelperEntry = {
 const sharedSimHelperClients = new Map<string, SharedSimHelperEntry>();
 let sharedSimHelperFactory: (options: SimHelperClientOptions) => SimHelperClient = createSimHelperClient;
 
-function sharedSimHelperKey(options: SimHelperClientOptions): string {
+export function sharedSimHelperPoolKey(options: Pick<SimHelperClientOptions, "binaryPath" | "platform">): string {
   const platform = options.platform ?? process.platform;
   const raw = options.binaryPath.trim();
   const normalized = raw ? pathKey(path.resolve(raw), platform) : "";
@@ -800,7 +800,7 @@ export function acquireSharedSimHelperClient(options: SimHelperClientOptions): S
       holderCount: () => (released ? 0 : 1),
     };
   }
-  const key = sharedSimHelperKey(options);
+  const key = sharedSimHelperPoolKey(options);
   let entry = sharedSimHelperClients.get(key);
   if (entry) {
     entry.refCount += 1;

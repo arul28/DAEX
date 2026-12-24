@@ -9,6 +9,9 @@ const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
 const STALL_CHECK_MS = 15_000;
 /** From SIGTERM on abort/cancel to SIGKILL escalation on the detached process group. */
 export const ABORT_SIGKILL_GRACE_MS = 5_000;
+/** Bounded window after SIGKILL to confirm the process group actually exited before settling. */
+export const POST_SIGKILL_CONFIRM_MS = 2_000;
+const POST_SIGKILL_POLL_MS = 50;
 
 /** A streamed command stopped because it printed nothing for its stall limit. */
 export class StalledCommandError extends Error {
@@ -20,8 +23,8 @@ export type DetachedChildTeardownHandle = {
   signal: (sig: NodeJS.Signals) => void;
   /**
    * Send SIGTERM, optionally destroy stdio streams, and escalate to SIGKILL
-   * after `graceMs` unless the child/group exits first. Resolves once teardown
-   * settles.
+   * after `graceMs` unless the child/group exits first. Resolves once process
+   * exit is confirmed or the bounded post-SIGKILL confirmation window expires.
    */
   abort: (abortOptions?: { graceMs?: number; destroyStreams?: boolean }) => Promise<void>;
   /** Cancel any armed timers and detach listeners on normal completion. */
@@ -33,8 +36,9 @@ function isPosixGroupGone(pid: number): boolean {
     process.kill(-pid, 0);
     return false;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    return code === "ESRCH" || code === "EPERM";
+    // Only ESRCH proves no process remains in the group; EPERM means at least
+    // one process still exists (or permissions prevent signaling it).
+    return (error as NodeJS.ErrnoException | null)?.code === "ESRCH";
   }
 }
 
@@ -49,44 +53,71 @@ function isPosixGroupGone(pid: number): boolean {
  */
 export function createDetachedChildTeardown(
   child: ChildProcess,
-  options: { ownGroup: boolean; graceMs?: number },
+  options: {
+    ownGroup: boolean;
+    graceMs?: number;
+    postKillConfirmMs?: number;
+    signalChildTree?: typeof signalChildProcessTree;
+    onUnconfirmedTeardown?: (detail: { pid: number | null; ownGroup: boolean }) => void;
+  },
 ): DetachedChildTeardownHandle {
-  const { ownGroup, graceMs = ABORT_SIGKILL_GRACE_MS } = options;
+  const {
+    ownGroup,
+    graceMs = ABORT_SIGKILL_GRACE_MS,
+    postKillConfirmMs = POST_SIGKILL_CONFIRM_MS,
+    signalChildTree = signalChildProcessTree,
+    onUnconfirmedTeardown,
+  } = options;
   let groupExited = false;
+  let teardownSettled = false;
   let abortKillTimer: NodeJS.Timeout | null = null;
+  let confirmInterval: NodeJS.Timeout | null = null;
+  let confirmDeadlineTimer: NodeJS.Timeout | null = null;
   let teardownPromise: Promise<void> | null = null;
   let resolveTeardown: (() => void) | null = null;
 
-  const clearAbortTimer = (): void => {
+  const clearTimers = (): void => {
     if (abortKillTimer) {
       clearTimeout(abortKillTimer);
       abortKillTimer = null;
     }
+    if (confirmInterval) {
+      clearInterval(confirmInterval);
+      confirmInterval = null;
+    }
+    if (confirmDeadlineTimer) {
+      clearTimeout(confirmDeadlineTimer);
+      confirmDeadlineTimer = null;
+    }
   };
 
-  const finishTeardown = (): void => {
-    clearAbortTimer();
+  const isExitedNow = (): boolean => {
+    if (!ownGroup) {
+      return (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
+    }
+    const pid = child.pid;
+    return typeof pid !== "number" || pid <= 0 || isPosixGroupGone(pid);
+  };
+
+  const finishTeardown = (confirmed: boolean): void => {
+    if (teardownSettled) return;
+    teardownSettled = true;
+    if (confirmed) groupExited = true;
+    clearTimers();
     child.off("exit", onChildExitOrClose);
     child.off("close", onChildExitOrClose);
+    if (!confirmed) {
+      onUnconfirmedTeardown?.({ pid: child.pid ?? null, ownGroup });
+    }
     const resolve = resolveTeardown;
     resolveTeardown = null;
     resolve?.();
   };
 
   const onChildExitOrClose = (): void => {
-    if (groupExited) {
-      finishTeardown();
-      return;
-    }
-    if (!ownGroup) {
-      groupExited = true;
-      finishTeardown();
-      return;
-    }
-    const pid = child.pid;
-    if (typeof pid !== "number" || pid <= 0 || isPosixGroupGone(pid)) {
-      groupExited = true;
-      finishTeardown();
+    if (teardownSettled) return;
+    if (groupExited || isExitedNow()) {
+      finishTeardown(true);
     }
   };
 
@@ -101,16 +132,15 @@ export function createDetachedChildTeardown(
         return;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
-        if ((code === "ESRCH" || code === "EPERM") && ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null)) {
-          groupExited = true;
-          finishTeardown();
+        if (code === "ESRCH" && ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null)) {
+          finishTeardown(true);
           return;
         }
-        // Group is unavailable or not yet formed; fall back to child tree kill.
+        // Group is unavailable, unpermitted, or not yet formed; fall back to child tree kill.
       }
     }
     try {
-      signalChildProcessTree(child, sig);
+      signalChildTree(child, sig);
     } catch {
       // Process is already gone.
     }
@@ -123,32 +153,52 @@ export function createDetachedChildTeardown(
       if (destroyStreams) destroyChildProcessStreams(child);
       return teardownPromise;
     }
+    if (teardownSettled) {
+      if (destroyStreams) destroyChildProcessStreams(child);
+      teardownPromise = Promise.resolve();
+      return teardownPromise;
+    }
     teardownPromise = new Promise<void>((resolve) => {
       resolveTeardown = resolve;
     });
     signal("SIGTERM");
     if (destroyStreams) destroyChildProcessStreams(child);
-    if (groupExited) {
-      finishTeardown();
-      return teardownPromise;
-    }
-    if (!ownGroup && ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null)) {
-      groupExited = true;
-      finishTeardown();
+    if (groupExited || isExitedNow()) {
+      finishTeardown(true);
       return teardownPromise;
     }
     abortKillTimer = setTimeout(() => {
       abortKillTimer = null;
       signal("SIGKILL");
-      groupExited = true;
-      finishTeardown();
+      if (groupExited || isExitedNow()) {
+        finishTeardown(true);
+        return;
+      }
+      // Sending SIGKILL does not guarantee immediate kernel reaping; poll
+      // briefly for confirmed exit before settling with an explicit warning.
+      confirmInterval = setInterval(() => {
+        if (isExitedNow()) finishTeardown(true);
+      }, POST_SIGKILL_POLL_MS);
+      confirmInterval.unref?.();
+      confirmDeadlineTimer = setTimeout(() => {
+        finishTeardown(isExitedNow());
+      }, postKillConfirmMs);
+      confirmDeadlineTimer.unref?.();
     }, effectiveGraceMs);
     abortKillTimer.unref?.();
     return teardownPromise;
   };
 
   const dispose = (): void => {
-    finishTeardown();
+    clearTimers();
+    child.off("exit", onChildExitOrClose);
+    child.off("close", onChildExitOrClose);
+    if (!teardownSettled) {
+      teardownSettled = true;
+      const resolve = resolveTeardown;
+      resolveTeardown = null;
+      resolve?.();
+    }
   };
 
   return { signal, abort, dispose };
@@ -162,12 +212,16 @@ export type RunStreamedCommandOptions = {
   signal?: AbortSignal;
   platform?: NodeJS.Platform;
   spawnProcess?: typeof spawn;
+  signalChildTree?: typeof signalChildProcessTree;
   /**
-   * Called on mid-run abort with a promise that resolves once the aborted child
-   * group exits or the `SIGKILL` grace window finishes, so callers can hold
-   * shared build gates and DerivedData locks during teardown.
+   * Called on mid-run abort or stall with a promise that resolves once the
+   * aborted child group is confirmed exited or the post-`SIGKILL` confirmation
+   * window finishes, so callers can hold shared build gates and DerivedData
+   * locks during teardown.
    */
   onTeardownPending?: (done: Promise<void>) => void;
+  /** Called if bounded `SIGKILL` teardown cannot confirm the process group exited. */
+  onUnconfirmedTeardown?: (detail: { pid: number | null; ownGroup: boolean }) => void;
 };
 
 /**
@@ -210,7 +264,11 @@ export function runStreamedCommand(
       windowsHide: true,
       detached: ownGroup,
     });
-    const teardown = createDetachedChildTeardown(child, { ownGroup });
+    const teardown = createDetachedChildTeardown(child, {
+      ownGroup,
+      signalChildTree: options.signalChildTree,
+      onUnconfirmedTeardown: options.onUnconfirmedTeardown,
+    });
     // UTF-8 decoded across chunks: a character split between two reads stays whole.
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
