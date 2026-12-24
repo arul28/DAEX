@@ -277,6 +277,62 @@ export function isSymlinkListTimeout(error: unknown): boolean {
 }
 
 /**
+ * Pure-Node async symlink walk used on Windows (where `/usr/bin/find` does not
+ * exist) and when explicitly invoked by cross-platform tests. Matches the
+ * Unix `find` contract: `pruneNames` skips matching directories (below `root`
+ * only when `skipRootPrune` is true), returns every symlink path found, and
+ * rejects with `SYMLINK_LIST_TIMEOUT` if `timeoutMs` expires before finishing.
+ */
+export async function listSymlinksWithNodeWalk(
+  root: string,
+  options: { pruneNames?: readonly string[]; skipRootPrune?: boolean; timeoutMs?: number } = {},
+): Promise<string[]> {
+  const pruneSet = new Set(options.pruneNames ?? []);
+  const skipRootPrune = options.skipRootPrune === true;
+  const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : null;
+  const assertNotTimedOut = (): void => {
+    if (deadline !== null && Date.now() > deadline) {
+      throw Object.assign(
+        new Error(`Listing links stopped after ${options.timeoutMs} ms.`),
+        { code: SYMLINK_LIST_TIMEOUT },
+      );
+    }
+  };
+
+  const results: string[] = [];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+  while (stack.length > 0) {
+    assertNotTimedOut();
+    const current = stack.pop()!;
+    if (current.depth === 0 && !skipRootPrune && pruneSet.has(path.basename(current.dir))) {
+      continue;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (current.depth > 0 && (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ENOTDIR")) {
+        continue;
+      }
+      throw error;
+    }
+    assertNotTimedOut();
+    for (const entry of entries) {
+      const fullPath = path.join(current.dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        results.push(fullPath);
+      } else if (entry.isDirectory()) {
+        if (!pruneSet.has(entry.name)) {
+          stack.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+      }
+    }
+  }
+  return results;
+}
+
+/**
  * Every symlink under `root`. A move calls it with no options and walks
  * everything but dependency folders, however long that takes. A read-only
  * check passes `prune` (folder names never descended into, in place of the
@@ -288,6 +344,13 @@ export function listSymlinks(
   options: { includeDependencies?: boolean; prune?: readonly string[]; timeoutMs?: number } = {},
 ): Promise<string[]> {
   const pruneNames = options.prune?.length ? options.prune : options.includeDependencies ? [] : ["node_modules"];
+  if (process.platform === "win32") {
+    return listSymlinksWithNodeWalk(root, {
+      pruneNames,
+      skipRootPrune: Boolean(options.prune?.length),
+      timeoutMs: options.timeoutMs,
+    });
+  }
   const prune = pruneNames.length
     ? ["(", ...pruneNames.flatMap((name, index) => (index === 0 ? ["-name", name] : ["-o", "-name", name])), ")", "-type", "d", "-prune", "-o"]
     : [];

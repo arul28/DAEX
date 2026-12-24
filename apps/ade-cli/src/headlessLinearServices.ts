@@ -849,6 +849,9 @@ export function createHeadlessGitHubService(
     accounting?: GithubRequestAccountingContext,
     beforeRetry?: () => void,
   ): Promise<Response> => fetchGitHub(input, init, options.fetchImpl, accounting, beforeRetry);
+  const releaseGitHubResponse = (response: Response): void => {
+    void response.body?.cancel().catch(() => {});
+  };
   const credentialStore = new EncryptedFileCredentialStore();
   const appUserAuth = createGitHubAppUserAuthService({
     credentialStore,
@@ -1344,6 +1347,7 @@ export function createHeadlessGitHubService(
       );
       if (response.ok) {
         recordGithubCredentialRepositoryAccess(candidate, repo, true);
+        releaseGitHubResponse(response);
         return {
           ok: true,
           error: null,
@@ -1653,8 +1657,10 @@ export function createHeadlessGitHubService(
         if (cached) {
           recordGithubCredentialSuccess(candidate, response.headers);
           repositoryFallback.recordSuccess(candidate);
+          releaseGitHubResponse(response);
           return { data: cached.data as T, response, linkHeader: cached.linkHeader };
         }
+        releaseGitHubResponse(response);
         delete headers["if-none-match"];
         response = await requestGitHub(
           url,

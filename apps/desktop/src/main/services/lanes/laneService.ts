@@ -2369,7 +2369,11 @@ export function createLaneService({
         `,
         [projectId, id],
       ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link));
-    } catch {
+    } catch (error) {
+      logger.warn("laneService.session_linear_issue_links_read_failed", {
+        sessionId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return [];
     }
   };
@@ -2462,7 +2466,11 @@ export function createLaneService({
         `,
         [projectId, id],
       ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link));
-    } catch {
+    } catch (error) {
+      logger.warn("laneService.session_github_issue_links_read_failed", {
+        sessionId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return [];
     }
   };
@@ -2483,7 +2491,11 @@ export function createLaneService({
         `,
         [projectId, id],
       ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link));
-    } catch {
+    } catch (error) {
+      logger.warn("laneService.session_jira_issue_links_read_failed", {
+        sessionId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return [];
     }
   };
