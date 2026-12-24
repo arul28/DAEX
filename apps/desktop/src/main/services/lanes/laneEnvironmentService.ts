@@ -1351,18 +1351,20 @@ export function createLaneEnvironmentService({
         planned.push({ ...entry, phase: entry.phase ?? "blocking" });
 
       const unreadable = [...(options?.unreadableParts ?? [])];
-      // An entry without a destination broke the setup only where its source exists: there it is left out and named.
-      // An empty destination is the lane's own folder, which takes a folder but not a file.
-      const withDest = <T extends { source: string; dest: string }>(field: string, root: string, files: T[] | undefined): T[] | undefined => {
+      // An entry that can't be copied broke the setup only where its source exists: there it is left out and named.
+      // An environment file is never a folder. A mount with an empty destination is one: it fills the lane's own folder.
+      const copyable = <T extends { source: string; dest: string }>(field: string, root: string, files: T[] | undefined): T[] | undefined => {
         const kept = files?.filter(({ source, dest }) => {
           const from = path.resolve(root, source);
-          return Boolean(dest) || !fs.existsSync(from) || (dest === "" && fs.statSync(from).isDirectory());
+          if (!fs.existsSync(from)) return true;
+          const isFolder = fs.statSync(from).isDirectory();
+          return field === "envFiles" ? Boolean(dest) && !isFolder : Boolean(dest) || (dest === "" && isFolder);
         });
         if (kept && kept.length < files!.length) unreadable.push(field);
         return kept;
       };
 
-      const envFiles = withDest("envFiles", projectRoot, config.envFiles);
+      const envFiles = copyable("envFiles", projectRoot, config.envFiles);
       if (envFiles && envFiles.length > 0) {
         plan({
           id: "env-files",
@@ -1401,7 +1403,7 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      const mountPoints = withDest("mountPoints", adeDir, config.mountPoints);
+      const mountPoints = copyable("mountPoints", adeDir, config.mountPoints);
       if (mountPoints && mountPoints.length > 0) {
         plan({
           id: "mount-points",

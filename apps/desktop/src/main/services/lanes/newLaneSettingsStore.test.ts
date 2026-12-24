@@ -6,7 +6,7 @@ import type { LaneTemplate } from "../../../shared/types";
 import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
 import { setupScriptFormFrom, setupScriptToSave } from "../../../renderer/components/settings/LaneTemplatesSection";
-import { readableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
+import { readableLaneTemplate, runnableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
 import { createLaneTemplateService } from "./laneTemplateService";
 import { createNewLaneSettingsStore, type NewLaneAccountStore } from "./newLaneSettingsStore";
 import { resolveSetupScriptConfig } from "./setupScriptConfig";
@@ -94,7 +94,7 @@ it("a template with a wrong form is refused by the name of its field, and one sa
     [["npm ci"], [["npm ci"]], []],
     [{ steps: "npm ci" }, [["npm ci"]], []],
     [{ steps: [null, ["npm ci"], { commands: ["npm test"], windowsCommands: 42 }], macosCommands: 42 }, [["npm ci"], ["npm test"]], []],
-    [{ commands: "npm ci", steps: 5 }, [["npm ci"]], ["setupScript.steps"]],
+    [{ commands: "npm ci", steps: [{ commands: [42] }] }, [["npm ci"]], ["setupScript.steps"]],
     [{ commands: "npm ci", steps: "" }, [["npm ci"]], []],
     [{ commands: "npm ci", unixCommands: 42 }, [["npm ci"]], ["setupScript.unixCommands"]],
     [{ commands: "npm test", unixCommands: "npm ci", linuxCommands: 42 }, [["npm ci"]], ["setupScript.linuxCommands"]],
@@ -103,6 +103,7 @@ it("a template with a wrong form is refused by the name of its field, and one sa
     const run = resolveSetupScriptConfig(templates.resolveTemplateAsEnvInit({ id: "old", setupScript } as never).setupScript, "linux");
     expect([run?.steps.map((step) => step.commands), run?.unreadable]).toEqual([runs, unreadable]);
   }
+  expect(runnableLaneTemplate({ id: "old", setupScript: { steps: 5 } } as never).unreadable).toEqual(["setupScript.steps"]);
   // A path set to nothing is none: an empty source is the whole project.
   expect(templates.resolveTemplateAsEnvInit({ id: "old", copyPaths: "" } as never).copyPaths).toBeUndefined();
   // Without a name it was missing in the list, and the next save of the list lost it.
