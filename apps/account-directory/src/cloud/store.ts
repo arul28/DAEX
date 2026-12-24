@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -273,6 +273,13 @@ export type ComputerRow = {
    * Kept in `cloud_computer_sign_ins`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
    */
   signed_out_at?: number | null;
+  /**
+   * True when this computer belongs to a DAEX Upstream task (`cloud_upstream_tasks`,
+   * matched by `lane_id` or `request_id`). Hydrated alongside `bot_id` by `withBotLinks`
+   * and `parseAccountSnapshot` so Upstream computers draw from the separate monthly
+   * Upstream credits before touching the account's regular monthly credits.
+   */
+  upstream?: boolean;
   /** `freed`, `inactive`, `idle_cleanup` or `plan_limit` while a delete that keeps the lane runs: closing the row writes the lane's row. */
   lane_keep_reason?: string | null;
   /** Use facts (migration 0022, `diskUsage.ts`): the last disk measure, as JSON, and when it was taken. */
@@ -359,6 +366,8 @@ export type AccountRow = {
   paid_plan_next: CloudPaidPlanId | null;
   included_milli: number;
   used_milli: number;
+  /** Settled Upstream free credits used this period (`cloud_upstream_credits`). Hydrated by `parseAccountSnapshot` / `settleAccounts`. */
+  upstream_used_milli?: number;
   period_start: number;
   period_end: number;
   stripe_customer_id: string | null;
@@ -906,14 +915,15 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   rows: T[],
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
   const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
-  const [botRes, runnerRes, signedOutById] = await Promise.all([
+  const upstreamCandidateIds = [...new Set(rows.flatMap((row) => [row.lane_id, row.request_id]).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
     env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
@@ -927,9 +937,22 @@ export async function withBotLinks<
         throw error;
       }),
     readSignedOutAt(env, idsJson),
+    upstreamCandidateIds.length > 0
+      ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))")
+          .bind(JSON.stringify(upstreamCandidateIds)).all<{ user_id: string; launch_id: string }>()
+          .catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) {
+              return { results: [] as Array<{ user_id: string; launch_id: string }> };
+            }
+            reportCloudFailure("cloud.upstream_links_read_failed", { message });
+            throw error;
+          })
+      : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
   ]);
   const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
   const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
+  const upstreamByKey = new Set((upstreamRes.results ?? []).map((task) => `${task.user_id}:${task.launch_id}`));
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
@@ -938,13 +961,19 @@ export async function withBotLinks<
     row.runner_chat_id = runner?.chat_id ?? null;
     row.runner_project_origin = runner?.project_origin ?? null;
     row.signed_out_at = signedOutById.get(row.instance_id) ?? null;
+    if (row.user_id) {
+      row.upstream = Boolean(
+        (row.lane_id && upstreamByKey.has(`${row.user_id}:${row.lane_id}`))
+        || (row.request_id && upstreamByKey.has(`${row.user_id}:${row.request_id}`)),
+      );
+    }
   }
   return rows;
 }
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1143,8 +1172,41 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
   statements.push(...spendStatements(env, computer.user_id, "compute", computeCostMicrosFor(upTo - start, shape),
     upTo, computer.instance_id + ":" + start, guard));
   if (chargedMilli > 0) {
-    statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
-      .bind(chargedMilli, upTo, computer.user_id, ...(guard?.binds ?? [])));
+    if (computer.upstream) {
+      const guardSql = guard ? ` and ${guard.sql}` : "";
+      const guardBinds = guard?.binds ?? [];
+      // Monthly Upstream free credits: draw up to the remaining monthly Upstream pool first
+      // (0 for accounts with no free plan), and spill only the overflow into `used_milli`.
+      // All three statements run in one D1 batch transaction under the same stretch guard.
+      const poolSql = `case when plan = 'free' and comp_plan is null and (free_refused_at is not null or free_github_hold is not null) then 0 else ${UPSTREAM_INCLUDED_MILLI} end`;
+      statements.push(
+        env.DB.prepare(`
+          insert or ignore into cloud_upstream_credits (user_id, period_start, used_milli, updated_at)
+          select user_id, period_start, 0, ? from cloud_accounts where user_id = ?${guardSql}
+        `).bind(upTo, computer.user_id, ...guardBinds),
+        env.DB.prepare(`
+          update cloud_accounts
+          set used_milli = used_milli + max(0, ? - max(0,
+            (${poolSql}) - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0)
+          )),
+          updated_at = ?
+          where user_id = ?${guardSql}
+        `).bind(chargedMilli, upTo, computer.user_id, ...guardBinds),
+        env.DB.prepare(`
+          update cloud_upstream_credits
+          set used_milli = min(
+            coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
+            used_milli + ?
+          ),
+          updated_at = ?
+          where user_id = ?
+            and period_start = (select period_start from cloud_accounts where user_id = ?)${guardSql}
+        `).bind(computer.user_id, chargedMilli, upTo, computer.user_id, computer.user_id, ...guardBinds),
+      );
+    } else {
+      statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
+        .bind(chargedMilli, upTo, computer.user_id, ...(guard?.binds ?? [])));
+    }
   }
   return statements;
 }
@@ -2079,9 +2141,66 @@ export function earnedLeftForLimits(account: AccountRow, liveUsed: number): numb
   return earnedBalanceMilli(account) - Math.min(earnedBalanceMilli(account), Math.max(0, pastPlan - billedExtraMilli(account)));
 }
 
-/** Live hours used in thousandths: settled plus every running stretch. */
+/** Monthly free credits reserved for DAEX Upstream tasks (100 credits under Pricing v3). */
+export const UPSTREAM_INCLUDED_MILLI = CLOUD_UPSTREAM_INCLUDED_MILLI;
+
+/** Monthly Upstream free credit allowance for `account` (0 when the account has no free plan). */
+export function upstreamIncludedMilliOf(account: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at" | "free_github_hold">): number {
+  return hasNoFreePlan(account) ? 0 : UPSTREAM_INCLUDED_MILLI;
+}
+
+/** Running Upstream stretches in thousandths, plus settled Upstream usage split into pool vs regular overflow. */
+function splitLiveUsage(account: AccountRow, computers: ComputerRow[], now: number): {
+  regularLiveMilli: number;
+  upstreamIncludedMilli: number;
+  upstreamUsedMilli: number;
+  upstreamLeftMilli: number;
+} {
+  let regularRunning = 0;
+  let upstreamRunning = 0;
+  for (const computer of computers) {
+    const running = liveMilli(computer, now);
+    if (computer.upstream) upstreamRunning += running;
+    else regularRunning += running;
+  }
+  const upstreamIncluded = upstreamIncludedMilliOf(account);
+  const settledUpstream = Math.min(upstreamIncluded, Math.max(0, account.upstream_used_milli ?? 0));
+  const poolLeftBeforeRunning = Math.max(0, upstreamIncluded - settledUpstream);
+  const upstreamCovered = Math.min(poolLeftBeforeRunning, upstreamRunning);
+  const upstreamOverflow = Math.max(0, upstreamRunning - poolLeftBeforeRunning);
+  const upstreamUsed = settledUpstream + upstreamCovered;
+  return {
+    regularLiveMilli: account.used_milli + regularRunning + upstreamOverflow,
+    upstreamIncludedMilli: upstreamIncluded,
+    upstreamUsedMilli: upstreamUsed,
+    upstreamLeftMilli: Math.max(0, upstreamIncluded - upstreamUsed),
+  };
+}
+
+/** Live Upstream free credits used so far this period (capped at `upstreamIncludedMilliOf(account)`). */
+export function liveUpstreamUsedMilli(account: AccountRow, computers: ComputerRow[], now: number): number {
+  return splitLiveUsage(account, computers, now).upstreamUsedMilli;
+}
+
+/** Live Upstream free credits remaining this period before Upstream tasks draw from regular plan credits. */
+export function liveUpstreamLeftMilli(account: AccountRow, computers: ComputerRow[], now: number): number {
+  return splitLiveUsage(account, computers, now).upstreamLeftMilli;
+}
+
+/** Account-state view of monthly free Upstream cloud credits. */
+export function upstreamCreditsOf(account: AccountRow, computers: ComputerRow[], now: number): CloudUpstreamCredits {
+  const split = splitLiveUsage(account, computers, now);
+  return {
+    includedMilli: split.upstreamIncludedMilli,
+    usedMilli: split.upstreamUsedMilli,
+    leftMilli: split.upstreamLeftMilli,
+    resetsAt: account.period_end,
+  };
+}
+
+/** Live hours used in thousandths against the regular plan/earned/extra balance (Upstream tasks draw from their own monthly pool first). */
 export function liveUsedMilli(account: AccountRow, computers: ComputerRow[], now: number): number {
-  return computers.reduce((sum, computer) => sum + liveMilli(computer, now), account.used_milli);
+  return splitLiveUsage(account, computers, now).regularLiveMilli;
 }
 
 /** Out once the plan's hours and every earned hour are used, unless extra hours are on. */
@@ -2459,8 +2578,15 @@ async function startFreshPeriod(
   const applied = (results[startStmtIndex]?.meta?.changes ?? 0) > 0;
   if (options.heldToPeriod || planGuard) {
     // This roll's start, or the one that started the next period first.
-    const current = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(account.user_id).first<AccountRow>();
+    const [accountRead, upstreamRead] = await env.DB.batch([
+      env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(account.user_id),
+      env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)")
+        .bind(account.user_id, account.user_id),
+    ]);
+    const current = (accountRead?.results as AccountRow[] | undefined)?.[0];
     if (!current) throw new Error("cloud account row missing after a period start");
+    const upstreamRow = (upstreamRead?.results as Array<{ period_start: number; used_milli: number }> | undefined)?.[0];
+    current.upstream_used_milli = upstreamRow && upstreamRow.period_start === current.period_start ? upstreamRow.used_milli : 0;
     return { account: current, applied };
   }
   const after = await env.DB.prepare("select earned_used_milli, past_due_earned_milli, included_milli from cloud_accounts where user_id = ?")
@@ -2476,6 +2602,7 @@ async function startFreshPeriod(
       earned_used_milli: after.earned_used_milli,
       past_due_earned_milli: after.past_due_earned_milli,
       used_milli: 0,
+      upstream_used_milli: 0,
       period_start: next.start,
       period_end: next.end,
       old_plan_terms: 0,

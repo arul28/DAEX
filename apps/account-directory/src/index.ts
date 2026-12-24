@@ -12,6 +12,7 @@ import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
+import { lookForRules } from "./cloud/upstream";
 import { handlePublicUpstream, isPublicUpstreamRequest, tellOwnerAboutJoins } from "./cloud/upstreamPublic";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
@@ -335,8 +336,11 @@ export default Sentry.withSentry(sentryOptions, {
         // deleted, invite budget rows past a week. Bounded per tick.
         settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
         ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
-        // Projects that ask to join DAEX Upstream: one email to the owner, at most once a day.
-        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", () => tellOwnerAboutJoins(env, event.scheduledTime))] : []),
+        // Projects that ask to join DAEX Upstream: looks for their rules files, then one email to the owner, at most once a day.
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", async () => {
+          await lookForRules(env, event.scheduledTime);
+          await tellOwnerAboutJoins(env, event.scheduledTime);
+        })] : []),
         settle("lane_shares", () => cleanupLaneShares(env)),
         // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).

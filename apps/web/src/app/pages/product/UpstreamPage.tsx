@@ -1,7 +1,8 @@
 import { Eye, GitMerge, MousePointerClick, Plus } from "lucide-react";
 import { BRAND } from "../../../../../desktop/src/shared/brand";
 import { UpstreamJoin } from "../../../../../desktop/src/shared/upstreamJoin/UpstreamJoin";
-import { ANALYTICS_FEATURE_ATTRIBUTE, MARKETING_CTA_LABELS, MARKETING_FEATURES } from "../../../lib/marketingAnalytics";
+import { ANALYTICS_FEATURE_ATTRIBUTE, MARKETING_CTA_LABELS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../../lib/marketingAnalytics";
+import { captureMarketingFeature } from "../../../lib/marketingAnalyticsBrowser";
 import { joinUpstream, useUpstreamList } from "../../../lib/upstream";
 import { useDocumentTitle } from "../../../lib/useDocumentTitle";
 import { Container, Sheet } from "../../../components/dx/Section";
@@ -23,6 +24,9 @@ function Valley({ eager }: { eager?: boolean }) {
     </div>
   );
 }
+
+/** The form sends the project by itself once the file is there, so no click says it. */
+const countSent = () => captureMarketingFeature(MARKETING_FEATURES.UPSTREAM_SUBMIT_PROJECT, MARKETING_SCREENS.PRODUCT_UPSTREAM);
 
 const Buttons = () => (
   <>
@@ -62,7 +66,7 @@ const STEPS: StageTab[] = [
 ];
 
 const QUESTIONS: Array<[string, string]> = [
-  ["What does it cost?", `Your agent uses the AI plan that you already have. The computer that it works on is part of every ${BRAND.NAME} account.`],
+  ["What does it cost?", `Your agent uses the AI plan that you already have. Every ${BRAND.NAME} account includes 100 free monthly ${BRAND.UPSTREAM_TAB_LABEL} cloud credits for any ${BRAND.UPSTREAM_TAB_LABEL} computer (any Linux size or Mac), separate from your regular monthly ${BRAND.CLOUD_NAME} credits.`],
   ["Which agents can I use?", `Claude Code, Codex, Cursor, Gemini and the other agents in ${BRAND.NAME}. You choose one for each issue.`],
   ["Does it open pull requests on its own?", "No. Your agent shows you the change and asks. After your yes, the pull request comes from your GitHub account."],
   ["Can two people take the same issue?", "No. An issue that you start is held for you, and everyone else sees that it is in progress."],
@@ -110,11 +114,11 @@ export function UpstreamPage() {
       <Sheet tone="paper" id="add">
         <Container className="py-[clamp(56px,7vw,110px)]">
           <Title
-            lines={["You run a project?", "You set the rules."]}
+            lines={["Add your project.", "You set the rules."]}
             line={
               <>
-                <span>Only the issues that you choose. Only as many as you can review. </span>
-                <span>The agent follows your CONTRIBUTING.md and runs your checks first.</span>
+                <span>Type the name of your open source project to start. </span>
+                <span>People fix only the issues that you choose.</span>
               </>
             }
           />
@@ -124,7 +128,7 @@ export function UpstreamPage() {
               send={joinUpstream}
               otter={<img src={`${IMAGES}/otter.webp`} width={104} height={104} alt="" />}
               githubProps={{ [ANALYTICS_FEATURE_ATTRIBUTE]: MARKETING_FEATURES.UPSTREAM_CREATE_RULES }}
-              submitProps={{ [ANALYTICS_FEATURE_ATTRIBUTE]: MARKETING_FEATURES.UPSTREAM_SUBMIT_PROJECT }}
+              onSent={countSent}
             />
           </div>
         </Container>

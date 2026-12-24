@@ -50,6 +50,7 @@ import {
   isProductionCloud,
   cloudEnvironmentOf,
   MOVE_GRACE_MS,
+  liveUpstreamLeftMilli,
   liveUsedMilli,
   logCloud,
   nameMachineAfterComputerStatement,
@@ -352,9 +353,17 @@ async function confirmGone(env: CloudEnv, provider: CloudProvider, gone: TickCom
 }
 
 async function accountsOf(env: CloudEnv, byUser: Map<string, unknown>): Promise<AccountRow[]> {
-  const accounts = await env.DB.prepare("select * from cloud_accounts where user_id in (select value from json_each(?))")
-    .bind(JSON.stringify([...byUser.keys()])).all<AccountRow>();
-  return accounts.results ?? [];
+  const userIdsJson = JSON.stringify([...byUser.keys()]);
+  const [accounts, upstreamCredits] = await env.DB.batch([
+    env.DB.prepare("select * from cloud_accounts where user_id in (select value from json_each(?))").bind(userIdsJson),
+    env.DB.prepare("select user_id, period_start, used_milli from cloud_upstream_credits where user_id in (select value from json_each(?))").bind(userIdsJson),
+  ]);
+  const rows = (accounts?.results ?? []) as AccountRow[];
+  const byUserPeriod = new Map(((upstreamCredits?.results ?? []) as Array<{ user_id: string; period_start: number; used_milli: number }>).map((entry) => [`${entry.user_id}:${entry.period_start}`, entry.used_milli]));
+  for (const account of rows) {
+    account.upstream_used_milli = byUserPeriod.get(`${account.user_id}:${account.period_start}`) ?? 0;
+  }
+  return rows;
 }
 
 /**
@@ -365,14 +374,18 @@ async function accountsOf(env: CloudEnv, byUser: Map<string, unknown>): Promise<
  */
 async function freshAccountAndComputers(env: CloudEnv, userId: string, owned: TickComputer[], now: number): Promise<{ account: AccountRow; phoneMilli: number } | null> {
   try {
-    const [accounts, rows, phones] = await env.DB.batch([
+    const [accounts, rows, phones, upstreamCredits] = await env.DB.batch([
       env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
       env.DB.prepare("select instance_id, status, status_changed_at, awake_since, multiplier_milli, ad_full_milli from cloud_computers where instance_id in (select value from json_each(?))")
         .bind(JSON.stringify(owned.map((computer) => computer.instance_id))),
       liveCreditPhonesRead(env.DB, userId),
+      env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)")
+        .bind(userId, userId),
     ]);
     const account = (accounts?.results as AccountRow[] | undefined)?.[0];
     if (!account) return null;
+    const upstreamRow = (upstreamCredits?.results as Array<{ period_start: number; used_milli: number }> | undefined)?.[0];
+    account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
     type Fresh = Pick<TickComputer, "instance_id" | "status" | "status_changed_at" | "awake_since" | "multiplier_milli" | "ad_full_milli">;
     const byId = new Map(((rows?.results ?? []) as Fresh[]).map((row) => [row.instance_id, row]));
     for (const computer of owned) {
@@ -448,7 +461,11 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       const runsNothing = hasNoFreePlan(account);
       await warnHours(env, account, state, used, now, runsNothing);
       if (state === "zero") {
-        const stopped = runsNothing ? owned : owned.filter((computer) => usesHours(computer.multiplier_milli));
+        const upstreamHasCredits = liveUpstreamLeftMilli(account, owned, now) > 0;
+        const stopped = owned.filter((computer) => {
+          if (computer.upstream && upstreamHasCredits) return false;
+          return runsNothing || usesHours(computer.multiplier_milli);
+        });
         blockedWhy.set(account.user_id, {
           reason: "out_of_hours",
           keep: owned.filter((computer) => !stopped.includes(computer)).map((computer) => computer.instance_id),

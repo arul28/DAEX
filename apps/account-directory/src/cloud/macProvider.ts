@@ -415,12 +415,15 @@ function macReadyStatements(env: CloudEnv, row: ComputerRow, session: MacSession
 /**
  * The whole Mac minutes the account's credits buy now: the plan's and the
  * earned ones left, at 500 a minute; with extra credits on, a full run.
+ * For an Upstream computer, its separate monthly Upstream credits count too.
  */
-export async function macCreditMinutesLeft(env: CloudEnv, userId: string, now: number): Promise<number> {
-  const { account, liveUsedMilli } = await accountWithUnsettledPhones(env, userId, now);
+export async function macCreditMinutesLeft(env: CloudEnv, userId: string, now: number, upstream = false): Promise<number> {
+  const { account, liveUsedMilli, upstreamCredits } = await accountWithUnsettledPhones(env, userId, now);
   if (!account || liveUsedMilli == null) return 0;
   if (extraActiveForLimits(account)) return MAC_RUN_MINUTES;
-  const left = Math.max(0, includedMilliOf(account) - liveUsedMilli) + earnedLeftForLimits(account, liveUsedMilli);
+  const left = Math.max(0, includedMilliOf(account) - liveUsedMilli)
+    + earnedLeftForLimits(account, liveUsedMilli)
+    + (upstream ? (upstreamCredits?.leftMilli ?? 0) : 0);
   return Math.floor(left / MAC_MILLI_PER_MINUTE);
 }
 
@@ -466,7 +469,7 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
   if ((claimed.meta?.changes ?? 0) !== 1) return retry ? "stopped" : macStatusOf((row.mac_state as CloudMacStateName | null) ?? "stopped");
   row.mac_start_token = token;
   const [creditMinutes, template] = await Promise.all([
-    macCreditMinutesLeft(env, row.user_id, now),
+    macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)),
     templateDriveFor(env, row),
   ]);
   const minutes = Math.min(MAC_RUN_MINUTES, creditMinutes);
@@ -1141,7 +1144,7 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
  */
 async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, deadline: number, now: number): Promise<void> {
   const remaining = Math.ceil((deadline - now) / 60_000);
-  const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now) - remaining);
+  const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)) - remaining);
   if (!Number.isSafeInteger(minutes) || minutes < 1) return;
   const claimed = await env.DB.prepare(`update cloud_mac_sessions set extend_deadline_at = ?
     where session_id = ? and ended_at is null and upkeep = 0

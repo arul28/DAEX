@@ -57,6 +57,9 @@ const LANE_GRACE_MS = HOUR;
 const MAX_TASKS = 1_000;
 /** The labels an issue shows. */
 const SHOWN_LABELS = 12;
+/** A project that asked before its rules file was there: DAEX looks for the file this long, and at so many projects in one go. */
+const FILE_WATCH_MS = 14 * DAY;
+const FILE_LOOKS = 20;
 /** From one address. An hour of them stays well below what all callers share (`upstream_joins`). */
 const JOINS_PER_MINUTE = 6;
 /** A start of this moment, whose launch is on its way to the server: another start of the same person does not take its issue away. */
@@ -604,7 +607,7 @@ export async function handleOwnerUpstream(env: CloudEnv, body: Record<string, un
       select p.repo, p.added_at, count(t.launch_id) as started, coalesce(sum(t.pr_state = 'merged'), 0) as merged
       from cloud_upstream_projects p left join cloud_upstream_tasks t on t.repo = p.repo group by p.repo order by p.added_at
     `).all<{ repo: string; added_at: number; started: number; merged: number }>(),
-    env.DB.prepare("select repo, asked_at from cloud_upstream_joins order by asked_at").all<{ repo: string; asked_at: number }>(),
+    env.DB.prepare("select repo, asked_at, found_at from cloud_upstream_joins order by asked_at").all<{ repo: string; asked_at: number; found_at: number | null }>(),
   ]);
   return json({ ok: true, mode: settings.upstream, users: users.results ?? [], pending: pending.results ?? [], projects: projects.results ?? [], asking: asking.results ?? [] });
 }
@@ -641,9 +644,10 @@ export async function readJoining(env: CloudEnv, repo: string, now: number): Pro
 
 /**
  * A project asks to join, on the website or in the app. It needs its rules file
- * on its default branch first: only its maintainers can put it there, so the
- * file is their yes. The owner of DAEX then approves it by hand. `userId`: null on
- * the website.
+ * on its default branch: only its maintainers can put it there, so the file is
+ * their yes. Until it is there DAEX looks for it (`lookForRules`), and nobody
+ * hears of the project. The owner of DAEX then approves it by hand. `userId`:
+ * null on the website.
  */
 export async function joinProject(request: Request, env: CloudEnv, now: number, userId: string | null): Promise<Response> {
   if (!userId && !await checkDeviceRateLimit(request, env, now, "upstream_join", JOINS_PER_MINUTE)) return tooManyRequests();
@@ -658,8 +662,27 @@ export async function joinProject(request: Request, env: CloudEnv, now: number, 
   const { facts, rules } = found;
   // It joined under another name.
   if (await env.DB.prepare("select 1 as found from cloud_upstream_projects where github_id = ?").bind(facts.id).first()) return json({ state: "joined", repo: facts.repo } satisfies CloudUpstreamJoinAnswer);
-  if (!rules) return json({ state: "no_rules", repo: facts.repo, branch: facts.branch ?? "main" } satisfies CloudUpstreamJoinAnswer);
-  const added = await env.DB.prepare("insert into cloud_upstream_joins (repo, github_id, asked_at) values (?, ?, ?) on conflict (repo) do nothing").bind(facts.repo, facts.id, now).run();
+  if (!rules) {
+    await env.DB.prepare("insert into cloud_upstream_joins (repo, github_id, asked_at, looked_at) values (?, ?, ?, ?) on conflict (repo) do update set asked_at = excluded.asked_at where found_at is null")
+      .bind(facts.repo, facts.id, now, now).run();
+    return json({ state: "no_rules", repo: facts.repo, branch: facts.branch ?? "main" } satisfies CloudUpstreamJoinAnswer);
+  }
+  const added = await env.DB.prepare("insert into cloud_upstream_joins (repo, github_id, asked_at, found_at) values (?, ?, ?, ?) on conflict (repo) do update set github_id = excluded.github_id, found_at = excluded.found_at where found_at is null")
+    .bind(facts.repo, facts.id, now, now).run();
   if (added.meta?.changes) logCloud("cloud.upstream.project_asked", { repo: facts.repo });
   return json({ state: "sent", repo: facts.repo } satisfies CloudUpstreamJoinAnswer);
+}
+
+/** Looks for the rules file of each project that asked before it was there, so nobody has to come back and ask again. Runs each hour. */
+export async function lookForRules(env: CloudEnv, now: number): Promise<void> {
+  await env.DB.prepare("delete from cloud_upstream_joins where found_at is null and asked_at < ?").bind(now - FILE_WATCH_MS).run();
+  // A new one is looked at every time, an older one less often.
+  const { results } = await env.DB.prepare("select repo from cloud_upstream_joins where found_at is null and coalesce(looked_at, 0) <= ? - (? - asked_at) / 10 order by looked_at limit ?")
+    .bind(now, now, FILE_LOOKS).all<{ repo: string }>();
+  await Promise.all((results ?? []).map(async ({ repo }) => {
+    const found = await readJoining(env, repo, now);
+    const there = !(found instanceof Response) && found.rules !== null;
+    await env.DB.prepare("update cloud_upstream_joins set looked_at = ?, found_at = ? where repo = ? and found_at is null").bind(now, there ? now : null, repo).run();
+    if (there) logCloud("cloud.upstream.project_asked", { repo });
+  }));
 }

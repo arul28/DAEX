@@ -17,8 +17,9 @@
  */
 
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
+import type { CloudUpstreamCredits } from "./contract";
 import type { PhoneRow } from "./phones";
-import { liveUsedMilli, type AccountRow, type CloudEnv, type ComputerRow } from "./store";
+import { liveUsedMilli, upstreamCreditsOf, type AccountRow, type CloudEnv, type ComputerRow } from "./store";
 
 /** What a running iPhone uses: one credit (a thousand thousandths) a minute. */
 export const PHONE_CREDIT_MILLI_PER_MINUTE = 1000;
@@ -179,28 +180,56 @@ export async function unsettledPhoneMilli(env: Pick<CloudEnv, "DB">, account: Pi
   return (await unsettledPhoneMilliByUser(env, [account], now)).get(account.user_id) ?? 0;
 }
 
-/** The 3 atomic statements behind `accountWithUnsettledPhones` (also reused by `GET /cloud/bootstrap`). */
-export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [D1PreparedStatement, D1PreparedStatement, D1PreparedStatement] {
+/** Number of D1 statements returned by `accountSnapshotStatements`. */
+export const ACCOUNT_SNAPSHOT_STATEMENT_COUNT = 5;
+
+/** The 5 atomic statements behind `accountWithUnsettledPhones` (also reused by `GET /cloud/bootstrap`). */
+export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [
+  D1PreparedStatement,
+  D1PreparedStatement,
+  D1PreparedStatement,
+  D1PreparedStatement,
+  D1PreparedStatement,
+] {
   return [
     db.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
     db.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(userId),
     liveCreditPhonesRead(db, userId),
+    db.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
+    db.prepare(`
+      select launch_id from cloud_upstream_tasks where user_id = ?
+        and launch_id in (
+          select lane_id from cloud_computers where user_id = ? and deleted_at is null and lane_id is not null
+          union
+          select request_id from cloud_computers where user_id = ? and deleted_at is null and request_id is not null
+        )
+    `).bind(userId, userId, userId),
   ];
 }
 
-/** Parse the 3 results returned by `accountSnapshotStatements` into `{ account, computers, liveUsedMilli }`. */
+/** Parse the 5 results returned by `accountSnapshotStatements` into `{ account, computers, liveUsedMilli, upstreamCredits }`. */
 export function parseAccountSnapshot(
   results: readonly (D1Result | undefined)[],
   now: number,
-): { account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null } {
-  const [accounts, computers, phones] = results;
+): { account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null; upstreamCredits: CloudUpstreamCredits | null } {
+  const [accounts, computers, phones, upstreamCreditsRes, upstreamTasksRes] = results;
   const account = (accounts?.results?.[0] as AccountRow | undefined) ?? null;
   const computerRows = (computers?.results ?? []) as ComputerRow[];
-  if (!account) return { account: null, computers: computerRows, liveUsedMilli: null };
+  const upstreamIds = new Set(((upstreamTasksRes?.results ?? []) as Array<{ launch_id: string }>).map((row) => row.launch_id));
+  for (const computer of computerRows) {
+    computer.upstream = Boolean(
+      (computer.lane_id && upstreamIds.has(computer.lane_id))
+      || (computer.request_id && upstreamIds.has(computer.request_id)),
+    );
+  }
+  if (!account) return { account: null, computers: computerRows, liveUsedMilli: null, upstreamCredits: null };
+  const upstreamRow = (upstreamCreditsRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
+  account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
   return {
     account,
     computers: computerRows,
     liveUsedMilli: liveUsedMilli(account, computerRows, now) + unsettledPhoneMilliOfRead(phones, account, now),
+    upstreamCredits: upstreamCreditsOf(account, computerRows, now),
   };
 }
 
@@ -215,7 +244,7 @@ export async function accountWithUnsettledPhones(
   env: Pick<CloudEnv, "DB">,
   userId: string,
   now: number,
-): Promise<{ account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null }> {
+): Promise<{ account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null; upstreamCredits: CloudUpstreamCredits | null }> {
   return parseAccountSnapshot(await env.DB.batch(accountSnapshotStatements(env.DB, userId)), now);
 }
 

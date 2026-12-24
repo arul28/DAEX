@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { isFreeModelId } from "../../../shared/freeModels";
+import { isFreeModel, isFreeModelId } from "../../../shared/freeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import type { AgentChatLaunchDefaults } from "../../../shared/types";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
@@ -9,9 +9,10 @@ import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog }
 import { readAccountLaunchDefaults } from "../chat/accountLaunchDefaults";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
-import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
+import { descriptorsFromAgentChatModelCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { resolveDisplayedReasoningEffort } from "../shared/ModelPicker/ReasoningEffortPicker";
-import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
+import { DEFAULT_RUNTIME_CATALOG_SCOPE, getSharedRuntimeCatalog } from "../shared/ModelPicker/runtimeCatalogCache";
+import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import type { familiesFromStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
@@ -25,7 +26,29 @@ import type { SessionLaunchModelConfig } from "../shared/SessionLaunchModelContr
  */
 export function useUpstreamLaunchSetup() {
   const { catalog, error: catalogError, retry: retryCatalog } = useCloudModelCatalog(true);
-  const models = useMemo(() => resolveAdeCloudDraftModelIds(catalog).filter((id) => !isFreeModelId(id)), [catalog]);
+  const runtimeCatalogVersion = useRuntimeCatalogVersion(DEFAULT_RUNTIME_CATALOG_SCOPE);
+  const models = useMemo(() => {
+    const cloudIds = resolveAdeCloudDraftModelIds(catalog).filter((id) => !isFreeModelId(id));
+    // Include non-local, non-free OpenCode models known to this machine's runtime
+    // catalog (e.g. OpenCode Go, OpenRouter, or connected OpenCode providers) so
+    // the OpenCode rail works on desktop even before a server snapshot names them.
+    const runtimeCatalog = getSharedRuntimeCatalog(DEFAULT_RUNTIME_CATALOG_SCOPE);
+    const localOpenCodeIds = runtimeCatalog
+      ? descriptorsFromAgentChatModelCatalog(runtimeCatalog, undefined, DEFAULT_RUNTIME_CATALOG_SCOPE).models
+          .filter((model) =>
+            model.providerRoute === "opencode"
+            && !model.deprecated
+            && !isFreeModel(model)
+            && model.family !== "ollama"
+            && model.family !== "lmstudio"
+            && !model.authTypes.includes("local"),
+          )
+          .map((model) => model.id)
+      : [];
+    return [...new Set([...cloudIds, ...localOpenCodeIds])];
+    // `runtimeCatalogVersion` invalidates `getSharedRuntimeCatalog` reads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, runtimeCatalogVersion]);
   const { recents, recordRecent } = useModelRecents();
   const { getReasoningForFamily } = useReasoningByFamily();
   const harnessPresets = useRootAppStore((state) => state.harnessPresets);
@@ -74,7 +97,13 @@ export function useUpstreamLaunchSetup() {
     const auth: ReturnType<typeof familiesFromStatus> = {};
     for (const id of models) {
       const model = resolveScopedModelDescriptor(id, DEFAULT_RUNTIME_CATALOG_SCOPE);
-      if (model) auth[isPiRoutedModel(model) ? "pi" : model.family] = "ok";
+      if (!model) continue;
+      const family = model.providerRoute === "opencode"
+        ? "opencode"
+        : isPiRoutedModel(model)
+          ? "pi"
+          : model.family;
+      auth[family] = "ok";
     }
     return auth;
   }, [models]);

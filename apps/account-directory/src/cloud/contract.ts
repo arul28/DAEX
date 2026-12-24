@@ -1280,9 +1280,12 @@ export type CloudAccountState = {
   /**
    * DAEX Upstream reaches this account (`upstream.ts`): the client shows its
    * page. `chats` are its latest tasks, so a click on one of their chats
-   * anywhere opens it on that page. Absent: it does not reach it, or an older server.
+   * anywhere opens it on that page. `credits` is the account's separate
+   * monthly free Upstream allowance (usable on any Upstream computer/Mac/iPhone
+   * before drawing from the regular monthly balance). Absent: it does not reach
+   * it, or an older server.
    */
-  upstream?: { chats: CloudUpstreamChat[] };
+  upstream?: { chats: CloudUpstreamChat[]; credits?: CloudUpstreamCredits };
   /**
    * Pricing v3: the ad price, what each computer and the iPhone cost now, and
    * the ads switch (`adPrice.ts`). Sent only when the server's `pricing_v3`
@@ -3337,6 +3340,24 @@ export type CloudUpstreamPullState = "open" | "draft" | "merged" | "closed";
 /** Which chat works on which issue. The chat and its lane have the id of the launch that made them. */
 export type CloudUpstreamChat = { laneId: string; repo: string; number: number };
 
+/**
+ * Monthly free cloud credits for DAEX Upstream tasks only (100 shown credits
+ * under Pricing v3 = 10,000 thousandths of a Medium-hour). Separate from the
+ * account's regular monthly plan credits; resets with the account's period.
+ */
+export const CLOUD_UPSTREAM_INCLUDED_MILLI = 10_000;
+
+export type CloudUpstreamCredits = {
+  /** Monthly allowance for Upstream tasks (0 when the account has no free plan). */
+  includedMilli: number;
+  /** Used so far this period from the Upstream monthly allowance (never past `includedMilli`). */
+  usedMilli: number;
+  /** Remaining this period before Upstream tasks draw from the account's regular credits. */
+  leftMilli: number;
+  /** When this monthly allowance resets (ms since epoch). */
+  resetsAt: number;
+};
+
 /** One issue this account started. */
 export type CloudUpstreamTask = {
   /** The task's lane, which has the id of the launch that made it. */
@@ -3423,7 +3444,8 @@ export type CloudUpstreamPublic = {
 export type CloudUpstreamJoin = { repo: string };
 /**
  * `sent`: the owner of DAEX looks at it. `joined`: it is in already. `no_rules`:
- * the default branch has no `.github/upstream.yml` yet, and nothing was sent.
+ * the default branch has no `.github/upstream.yml` yet, and DAEX looks for it
+ * for two weeks from now on.
  * A project that can't take work from everyone is refused (409) with the reason.
  */
 export type CloudUpstreamJoinAnswer =
