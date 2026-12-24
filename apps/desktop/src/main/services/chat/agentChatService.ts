@@ -18940,13 +18940,15 @@ export function createAgentChatService(args: {
    * means that it must not act. Its own aborted signal always means that. For a
    * background agent only the signal counts, because a Stop can spare it.
    * `interrupted` is read after the wait: a turn that Claude began by itself
-   * since an older Stop can still be in the held line.
+   * since an older Stop can still be in the held line. With the line open it is
+   * read before the wait: such a turn then clears it while the drive is silent.
    */
   const claudeStopWatch = (managed: ManagedChatSession): ((caller: { signal?: AbortSignal; agentId?: string }) => boolean) => {
     const claude = (): ClaudeRuntime | null => managed.runtime?.kind === "claude" ? managed.runtime : null;
     const stopSeq = claude()?.stopSeq;
+    const stoppedAlready = claude()?.interrupted === true && eventGates.get(managed)?.isClosed() === false;
     return ({ signal, agentId }) => signal?.aborted === true
-      || (!(agentId && signal) && (claude()?.stopSeq !== stopSeq || claude()?.interrupted === true));
+      || (!(agentId && signal) && (stoppedAlready || claude()?.stopSeq !== stopSeq || claude()?.interrupted === true));
   };
   /**
    * Claude Code gives up on most hooks after 600 seconds, and on these after 30

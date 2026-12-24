@@ -271,10 +271,12 @@ describe("a project drive that does not answer", () => {
     });
     return failSetup;
   };
-  /** A Claude turn with a message on DAEX's own queue behind it. */
-  const claudeWithQueue = async ({ service, events }: Pick<StopChat, "service" | "events">, { endsAtStop = true } = {}) => {
+  /** A Claude turn with a message on DAEX's own queue behind it, or one whose Claude stays and begins a turn by itself later. */
+  const claudeWithQueue = async ({ service, events }: Pick<StopChat, "service" | "events">, { sessionEnds = true } = {}) => {
     let releaseTurn!: () => void;
     const turn = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    let beginOwnTurn!: () => void;
+    const ownTurn = new Promise<void>((resolve) => { beginOwnTurn = resolve; });
     let streams = 0;
     vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
       send: vi.fn().mockResolvedValue(undefined),
@@ -286,10 +288,16 @@ describe("a project drive that does not answer", () => {
         }
         yield { type: "assistant", message: { id: "m", content: [{ type: "text", text: "Working." }], usage: { input_tokens: 1, output_tokens: 1 } } };
         await turn;
+        if (sessionEnds) return;
+        yield { type: "result", subtype: "error_during_execution", is_error: true, errors: [], usage: { input_tokens: 1, output_tokens: 1 } };
+        await ownTurn;
+        yield { type: "stream_event", event: { type: "message_start", message: { id: "own" } } };
+        yield { type: "assistant", message: { id: "own", content: [{ type: "text", text: "By itself." }], usage: { input_tokens: 1, output_tokens: 1 } } };
+        await new Promise(() => {});
       })()),
       close: vi.fn(() => releaseTurn()),
       interrupt: vi.fn(async () => {
-        if (endsAtStop) releaseTurn();
+        releaseTurn();
         return { still_queued: [] };
       }),
       sessionId: "sdk-queue",
@@ -298,9 +306,9 @@ describe("a project drive that does not answer", () => {
     const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
     void service.runSessionTurn({ sessionId: id, text: "work" }).catch(() => undefined);
     await vi.waitFor(() => expect(events.some((entry) => entry.sessionId === id && entry.event.type === "text")).toBe(true));
-    await service.steer({ sessionId: id, text: "queued" });
+    if (sessionEnds) await service.steer({ sessionId: id, text: "queued" });
     const delivered = () => events.filter(({ event }) => event.type === "system_notice" && /Delivering your queued/.test(event.message)).length;
-    return { id, delivered };
+    return { id, delivered, beginOwnTurn };
   };
   const stopRows: Array<[string, (chat: StopChat) => Promise<void>]> = [
     ["an idle chat: nothing to stop, and no read of the drive", async ({ service, sessionId, setDrive }) => {
@@ -522,7 +530,7 @@ describe("a project drive that does not answer", () => {
 
   it("lets no callback of Claude act after a Stop, except a background agent's that the Stop spared", async () => {
     const chat = await openCodeChat();
-    const { id } = await claudeWithQueue(chat, { endsAtStop: false });
+    const { id, beginOwnTurn } = await claudeWithQueue(chat, { sessionEnds: false });
     const { canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
       canUseTool: (tool: string, input: object, options: object) => Promise<{ behavior: string }>;
       hooks: Record<string, Array<{ hooks: Array<(input: object, toolUseId: string, options: object) => Promise<object>> }>>;
@@ -546,6 +554,16 @@ describe("a project drive that does not answer", () => {
     await expect(records).resolves.toEqual({ continue: true });
     await expect(spared).resolves.toMatchObject({ behavior: "allow" });
     expect(inPlanMode()).toBe(1);
+
+    // A Stop at rest opens the line, so Claude's own next turn starts before a late request goes on.
+    await vi.waitFor(() => expect(chat.logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything()));
+    chat.setDrive(false);
+    await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+    const late = plan({});
+    beginOwnTurn();
+    await vi.waitFor(() => expect(chat.written("status").filter((event) => event.turnStatus === "started")).toHaveLength(2));
+    chat.setDrive(true);
+    await expect(late).resolves.toMatchObject({ behavior: "deny" });
   });
 
   it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit", "the limit, for a turn with no id", "the limit, for a turn that Codex began"])(
