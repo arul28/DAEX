@@ -457,10 +457,12 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       unnamedChangeBySlotId.set(slotId, { readAtMs: Date.now(), timer: null });
       requestSlotRead(slotId);
     };
-    // Slow link, and a read of this machine is still out: the wait starts again, or one list would follow the other.
+    // A call to this machine is out: a moment for a quick one. Still out is a slow link: the wait starts again, or one list would follow the other.
+    let gapMs = last.readAtMs ? UNNAMED_CHANGE_READ_GAP_MS : deps.coalesceMs;
     const readOrWait = () => {
-      if (deps.callInFlight(slotId)) last.timer = setTimeout(readOrWait, UNNAMED_CHANGE_READ_GAP_MS);
-      else read();
+      if (!deps.callInFlight(slotId)) return read();
+      last.timer = setTimeout(readOrWait, gapMs);
+      gapMs = UNNAMED_CHANGE_READ_GAP_MS;
     };
     const waitMs = last.readAtMs + UNNAMED_CHANGE_READ_GAP_MS - Date.now();
     if (waitMs > 0) last.timer = setTimeout(readOrWait, waitMs);
