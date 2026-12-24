@@ -347,8 +347,10 @@ Only Auto runs commands in agy's terminal sandbox, and only then does
 1.5.32). The sandbox opens the workspace folders only. A lane that is a linked
 worktree keeps its Git data in the main checkout, so git in the sandbox fails
 with `not a git repository`, and agy runs it a second time outside. DAEX's lane
-guidance tells agy to run git outside on the first try
-(`antigravityWorktreeGitGuidance`). Auto still reviews each such command.
+guidance tells agy to run everyday git commands outside on the first try, and to
+ask the person before a command that changes Git settings or hooks
+(`antigravityWorktreeGitGuidance`). Auto's own review does not stop such a
+command, and the setting applies to the main checkout and every lane.
 
 Do not add the main checkout's `.git` as an `additionalDirectories` folder. agy
 write-protects `hooks`, `config` and `info` only in a workspace folder's own
