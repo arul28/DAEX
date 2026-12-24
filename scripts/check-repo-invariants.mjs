@@ -866,7 +866,7 @@ const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
 // A static import, or an `import("…")` or `require("…")` call. `typeof import("…")` and `import("…").Name` are types.
-const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']|(?<!\btypeof\s+)\bimport\(\s*["']([^"']+)["']\s*\)(?!\s*\.\s*(?!then\b)\w)/gm;
+const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']|(?<!\btypeof\s+)\bimport\(\s*["']([^"']+)["']\s*\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w)/gm;
 
 /**
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives

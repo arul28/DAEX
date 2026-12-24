@@ -9,7 +9,6 @@ import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "../../..
 import type { createLinearCredentialService } from "../../../../desktop/src/main/services/cto/linearCredentialService";
 import { createCredentialProvenanceStore } from "../../../../desktop/src/shared/credentialProvenanceStore";
 import { deviceCredentialProvenance, type CredentialProvenance } from "../../../../desktop/src/shared/types/credentialProvenance";
-import { linearTokenNeedsRefresh } from "../../../../desktop/src/main/services/cto/linearTokenRefresh";
 import { createLinearTokenRefresher } from "../../../../desktop/src/main/services/cto/linearTokenRefresher";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 
@@ -76,6 +75,8 @@ export function createHeadlessLinearCredentialService(args: {
    */
   const tokenClientIdKey = "linear.tokenClientId.v1";
   let tokenOverride: string | null = null;
+  /** The stored token that a renewal in memory replaces, when the store did not take the renewal. */
+  let unreplacedToken: string | null = null;
   let tokenDecryptionFailed = false;
 
   const readCredential = (key: string): string | null => {
@@ -140,12 +141,14 @@ export function createHeadlessLinearCredentialService(args: {
       [tokenClientIdKey]: oauth?.clientId,
     };
     tokenOverride = record.token;
+    unreplacedToken = readCredential(tokenKey);
     credentialStore.updateSync((values) => {
       for (const [key, value] of Object.entries(next)) {
         if (value?.trim()) values[key] = value.trim();
         else delete values[key];
       }
     });
+    unreplacedToken = null;
     tokenDecryptionFailed = false;
   };
 
@@ -236,15 +239,11 @@ export function createHeadlessLinearCredentialService(args: {
 
   /**
    * The connection in the store now. A sibling process can have renewed it, so
-   * a token in memory follows it. With none in memory, every read opens the
-   * store. An expired one is not followed: the one in memory can be a renewal
-   * that this process could not save.
+   * a token in memory follows it. With none in memory, every read opens the store.
    */
   const syncStoredCredential = (): LinearAccountCredential | null => {
     const stored = readStoredCredential();
-    if (stored && tokenOverride !== null && !linearTokenNeedsRefresh(stored.expiresAt, Date.now())) {
-      tokenOverride = stored.token;
-    }
+    if (stored && tokenOverride !== null && stored.token !== unreplacedToken) tokenOverride = stored.token;
     return stored;
   };
 
