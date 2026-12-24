@@ -688,14 +688,18 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
 /**
  * Whether the chat's saved copy is filed under a computer that could not
  * restore the chat (its restore moves the copy first): the chat is not there,
- * so for a message its computer is gone. Its newest settled message says so.
+ * so for a message its computer is gone. Its newest settled message says so,
+ * unless that computer saved the chat since: then it came back after all.
  */
 async function notRestoredOn(env: CloudEnv, userId: string, chatId: string, instanceId: string): Promise<boolean> {
   const last = await env.DB.prepare(`
-    select error from cloud_chat_messages where instance_id = ? and state in ('delivered', 'failed') and user_id = ? and chat_id = ?
+    select error, exists (
+      select 1 from cloud_chat_copies c where c.user_id = m.user_id and c.chat_id = m.chat_id and c.instance_id = m.instance_id and c.updated_at > m.updated_at
+    ) as came_back
+    from cloud_chat_messages m where instance_id = ? and state in ('delivered', 'failed') and user_id = ? and chat_id = ?
     order by updated_at desc limit 1
-  `).bind(instanceId, userId, chatId).first<{ error: string | null }>();
-  return last?.error === CLOUD_CHAT_NOT_RESTORED_ERROR;
+  `).bind(instanceId, userId, chatId).first<{ error: string | null; came_back: number }>();
+  return last?.error === CLOUD_CHAT_NOT_RESTORED_ERROR && !last.came_back;
 }
 
 export async function routeChatMessages(

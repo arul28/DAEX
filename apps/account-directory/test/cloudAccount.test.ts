@@ -7376,13 +7376,17 @@ describe("ADE Cloud without a computer", () => {
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId: "claim-aaaaaaaaaaaaaaaa" })).status).toBe(200);
     // Deleted, its chats kept, before it brought this one back: both messages say so, and can be sent again.
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true })).status).toBe(200);
-    expect(harness.rows("select distinct state, error from cloud_chat_messages")).toEqual([{ state: "failed", error: "This computer was deleted before the message was sent. Send it again." }]);
+    expect(harness.rows("select message_id, state, error from cloud_chat_messages order by message_id")).toEqual([
+      { message_id: "m1", state: "failed", error: "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there." },
+      { message_id: "m2", state: "failed", error: "This computer was deleted before the message was sent. Send it again." },
+    ]);
   });
 
   it.each([
-    ["before its saved copy moved there", false],
-    ["after its saved copy moved there", true],
-  ])("a computer that could not bring a chat back %s doesn't get its next message: a new one does", async (_label, moved) => {
+    ["before its saved copy moved there: a new one gets the next message", false, false],
+    ["after its saved copy moved there: a new one gets the next message", true, false],
+    ["at first, but saved it since: it gets the next message", true, true],
+  ])("a computer that could not bring a chat back %s", async (_label, moved, cameBack) => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
@@ -7401,8 +7405,12 @@ describe("ADE Cloud without a computer", () => {
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId })).status).toBe(200);
     if (moved) expect((await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/move", { toMachineKey: "key-kept", instanceId: SECOND, keepCapsule: true })).status).toBe(200);
     expect((await harness.send(OWNER, "PUT", `/cloud/instances/${SECOND}/messages/m1`, { claimId, state: "failed", error: CLOUD_CHAT_NOT_RESTORED_ERROR })).status).toBe(200);
-    expect(await send("m2")).toBe("launching");
-    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(1);
+    if (cameBack) {
+      clock += 60_000;
+      expect((await savePart(SECOND, "key-kept", 2, "{}\n")).status).toBe(200);
+    }
+    expect(await send("m2")).toBe(cameBack ? "awake" : "launching");
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(cameBack ? 0 : 1);
   });
 
   it("a lowered access level for a chat whose computer is gone waits for a new computer's image that applies it", async () => {
