@@ -784,9 +784,10 @@ for the current branch tips.
   DAEX never pushes it: the work check names it, and a free puts it on that
   branch before it commits the files. A deleted lane's save keeps it too, and a
   move keeps the old computer.
-- **A save never lets go of the only copy.** A backup whose commits are still on
-  a local branch stays, and is not replaced, until GitHub or another backup of
-  the same round has them.
+- **A save never lets go of the only copy.** It deletes backups only in a round
+  that read every project and saved all it found. It doesn't replace a backup
+  with commits that are still on a local branch until GitHub or another backup
+  of the same round has them.
 - **A lane whose folder left its branch** is clean only when the branch and the
   folder's commit are both on GitHub.
 - **A new file staged past the ignore rules** (`git add -f`) stays staged after a

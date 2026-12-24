@@ -19,6 +19,8 @@ export type UnownedBranch = {
   tip: string;
   /** Commits on it that no branch on GitHub has. */
   ahead: number;
+  /** Whether no branch on GitHub has this commit of the branch. */
+  offGithub: (commit: string) => boolean;
 };
 
 const READ_TIMEOUT_MS = 60_000;
@@ -119,8 +121,11 @@ export async function readUnownedBranches(args: {
   // Following renames takes seconds on an old branch that conflicts, so a merge without them rules those out first.
   const conflicts = async (sha: string) =>
     (await runGit(["-c", "merge.renames=false", "merge-tree", "--write-tree", base!, sha], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode !== 0;
+  // A branch that ends where it started (a commit and its revert) would read as merged, and nothing has its commits.
+  const changesFiles = async (sha: string) =>
+    (await runGit(["diff", "--quiet", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", `${base!}...${sha}`], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode === 1;
   for (const { sha, name } of base ? branches.slice(0, SQUASH_CHECKS) : []) {
-    if (!(await conflicts(sha)) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(name);
+    if (!(await conflicts(sha)) && await changesFiles(sha) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(name);
   }
-  return branches.filter(({ name }) => !merged.has(name)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size }));
+  return branches.filter(({ name }) => !merged.has(name)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit) }));
 }

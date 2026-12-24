@@ -57,6 +57,9 @@ function fakeServer() {
   const key = (machineKey: string, laneId: string) => `${machineKey}/${laneId}`;
   const api = {
     laneBackups: async (laneId?: string | null) => [...rows.values()].filter((row) => !laneId || row.laneId === laneId),
+    savedChats: async () => ({ chats: [] }),
+    savedSessions: async () => ({ sessions: [] }),
+    listComputers: async () => [],
     startLaneBackup: async (machineKey: string, laneId: string, start: { fingerprint: string; facts: CloudLaneBackupFacts }) => {
       const uploadId = `${machineKey}-${laneId}-${pending.size}`;
       pending.set(uploadId, { parts: { bundle: [], patch: [] }, start });
@@ -537,6 +540,18 @@ describe("lane backups", () => {
     expect(storedHeads()).toContain(x);
     expect(await round()).toMatchObject({ state: "current", unchanged: 2 });
     expect(writes).toEqual([]);
+    // Deleted, and a new branch on its first commit can't be saved: the stored copy is all that has that commit elsewhere.
+    git(source, "branch", "-f", "x", git(source, "commit-tree", "x^{tree}", "-p", "x", "-m", "second on x"));
+    await round();
+    const second = git(source, "rev-parse", "x");
+    git(source, "branch", "-m", "x", "gone");
+    git(source, "branch", "new", x);
+    git(source, "update-ref", "-d", "refs/heads/gone");
+    failBranch = true;
+    await round();
+    expect(storedHeads()).toContain(second);
+    failBranch = false;
+    git(source, "branch", "-m", "new", "x");
     // On GitHub: its copy goes.
     git(source, "push", "-q", origin, "x");
     expect(await round()).toMatchObject({ state: "current", failed: 0 });
