@@ -134,10 +134,22 @@ export function pendingInputSupersededByTurnStart(
 
 /**
  * Cards a later message of the person moved past, by the envelope that raised
- * them. A fact about the transcript, kept beside the envelope so a scan that
- * goes on from an earlier one (or a window joined to it) still knows it.
+ * them, with where the first such message stands. A fact about the transcript,
+ * kept beside the envelope so a scan that goes on from an earlier one (or a
+ * window joined to it) still knows it. The place keeps a second scan of the
+ * same rows from reading the message as if it came before an earlier start.
  */
-const cardsPersonSpokePast = new WeakSet<AgentChatEventEnvelope>();
+const cardsPersonSpokePast = new WeakMap<AgentChatEventEnvelope, TranscriptPlace>();
+
+type TranscriptPlace = Pick<AgentChatEventEnvelope, "sequence" | "timestamp">;
+
+/** Whether `a` is known to come after `b`: the clock says so, and the sequence too when both rows have one. */
+function comesAfter(a: TranscriptPlace, b: TranscriptPlace): boolean {
+  const later = Date.parse(a.timestamp) - Date.parse(b.timestamp);
+  return typeof a.sequence === "number" && typeof b.sequence === "number"
+    ? a.sequence > b.sequence && later >= 0
+    : later > 0;
+}
 
 /** The turn a card or a message belongs to, trimmed; null when it names none. */
 function eventTurnIdOf(envelope: AgentChatEventEnvelope): string | null {
@@ -191,7 +203,11 @@ export function applyPendingInputEvent(
       if (open.size === 0 || !isPersonTurnMessage(event)) return;
       const turnId = eventTurnIdOf(envelope);
       for (const card of open.values()) {
-        if (turnId === null || eventTurnIdOf(card) !== turnId) cardsPersonSpokePast.add(card);
+        if (turnId !== null && eventTurnIdOf(card) === turnId) continue;
+        const known = cardsPersonSpokePast.get(card);
+        if (!known || comesAfter(known, envelope)) {
+          cardsPersonSpokePast.set(card, { sequence: envelope.sequence, timestamp: envelope.timestamp });
+        }
       }
       return;
     }
@@ -199,7 +215,8 @@ export function applyPendingInputEvent(
       if (open.size === 0 || event.turnStatus !== "started" || event.silentTurn === true) return;
       const openItemIds = turnStartOpenPendingInputItemIds(event);
       for (const [itemId, card] of open) {
-        if (openItemIds ? openItemIds.has(itemId) : !cardsPersonSpokePast.has(card)) continue;
+        const spoke = cardsPersonSpokePast.get(card);
+        if (openItemIds ? openItemIds.has(itemId) : !spoke || comesAfter(spoke, envelope)) continue;
         if (pendingInputSupersededByTurnStart(card, event.turnId, openItemIds)) open.delete(itemId);
       }
       return;

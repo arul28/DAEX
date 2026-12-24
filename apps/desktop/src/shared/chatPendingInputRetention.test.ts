@@ -145,6 +145,13 @@ describe("unresolvedApprovalRequestEnvelopes", () => {
     const outliving = [asyncCard, mirroredCard, backgroundSubagentCard, applePlanCard, purchaseCard];
     expect(unresolvedApprovalRequestEnvelopes([...allCards, nextStart])).toEqual(outliving);
     expect(unresolvedApprovalRequestEnvelopes([...allCards, personMessage, oldVersionStart])).toEqual(outliving);
+    // A window joined to that scan holds the card and the start, not the message.
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, oldVersionStart])).toEqual(outliving);
+    // A message after the start closes nothing at it, however often the same rows are read.
+    const reopened = { ...blockingOld };
+    const spokeLater = [reopened, oldVersionStart, envelope(10, { type: "user_message", text: "Never mind" })];
+    expect(unresolvedApprovalRequestEnvelopes(spokeLater)).toEqual([reopened]);
+    expect(unresolvedApprovalRequestEnvelopes(spokeLater)).toEqual([reopened]);
   });
 });
 
