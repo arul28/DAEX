@@ -1022,10 +1022,13 @@ const ORIGIN_READ_TIMEOUT_MS = 3_000;
 async function readOriginForToken(root: string): Promise<string | null> {
   const fromFile = readGitOriginUrlWithoutGit(root);
   if (fromFile !== undefined) return fromFile;
-  const result = await runGit(["remote", "get-url", "origin"], {
-    cwd: root, timeoutMs: ORIGIN_READ_TIMEOUT_MS, env: GIT_ORIGIN_READ_ENV,
-  });
-  return result.exitCode === 0 && !result.timedOut && !result.stdoutTruncated ? result.stdout.trim() : null;
+  // The limit covers the wait for a free git slot too, which `timeoutMs` does not.
+  const limit = AbortSignal.timeout(ORIGIN_READ_TIMEOUT_MS);
+  const result = await Promise.race([
+    runGit(["remote", "get-url", "origin"], { cwd: root, timeoutMs: ORIGIN_READ_TIMEOUT_MS, env: GIT_ORIGIN_READ_ENV, signal: limit }),
+    new Promise<null>((resolve) => limit.addEventListener("abort", () => resolve(null), { once: true })),
+  ]);
+  return result && result.exitCode === 0 && !result.timedOut && !result.stdoutTruncated ? result.stdout.trim() : null;
 }
 
 /**

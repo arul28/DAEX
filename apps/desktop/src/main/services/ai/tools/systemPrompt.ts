@@ -7,9 +7,9 @@ import { adePromptAgentSkillRoots } from "../../skills/agentSkillRuntimeService"
 
 /**
  * Resolve the active project's code host kind from `.git/config` when `cwd` is a
- * real Git checkout on disk. `"local"` only when that file rules an origin out;
- * undefined when it cannot tell (an included or per-worktree config, an address
- * it cannot place) and for non-git paths. Runs as a chat starts: never starts git.
+ * real Git checkout on disk. `"local"` only when the config files rule an origin
+ * out; undefined when they cannot tell (an included or per-worktree config, an
+ * address it cannot place) and for non-git paths. Runs as a chat starts: never starts git.
  */
 export function resolveCodeHostKindForCwd(cwd: string | null | undefined): CodeHostKind | undefined {
   if (!cwd) return undefined;

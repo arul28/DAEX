@@ -22,7 +22,7 @@ vi.mock("node:child_process", async (importOriginal) => {
         && commandArgs[1] === "token"
         && ghAuthTokenMock.getMockImplementation()
       ) {
-        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined });
+        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
         const child = Object.assign(new EventEmitter(), {
           stdout: stream(),
           stderr: stream(),
