@@ -252,19 +252,6 @@
 
 /* ── shared modern fields (Providers, Integrations, Secrets); buttons are `.ade-modern-btn` above ── */
 
-
-/* A leading glyph tile for a row (brand logo, icon). */
-.ade-modern-glyph {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
-  color: var(--color-muted-fg);
-}
-
 /* A text field in the modern look (search, inline edits). */
 .ade-modern-field {
   height: 28px;

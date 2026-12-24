@@ -118,6 +118,8 @@ apps/desktop/resources/whisper/*
 
 .claude/scheduled_tasks.lock
 apps/web/public/images/updatedImages/
+# Raw uploads that can remain on a computer after the folder left the repository.
+apps/web/marketing-uploads/
 .derivedData/
 
 # Test debris from suites that force win32 path semantics on a POSIX host:

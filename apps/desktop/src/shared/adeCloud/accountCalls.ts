@@ -12,8 +12,7 @@
  * - No call returns a secret value: `accountSecrets` lists names only.
  */
 
-import { CloudApiError, type CloudApiClient } from "../cloudApiClient";
-import type { CloudMentionSnapshot } from "../cloudMentionSnapshot";
+import { CloudApiError, type CloudApiClient, type CloudMentionAnswer } from "../cloudApiClient";
 import { isCloudTierId, type CloudTierId } from "../cloudTiers";
 import {
   ACCOUNT_MODEL_FAVORITE_ID_MAX,
@@ -80,8 +79,8 @@ export type AdeCloudAccountCall =
   | { call: "savedSession"; machineKey: string; sessionId: string }
   /** A resting lane's saved Git summary and changed file list (`GET /cloud/git/:m/:lane`). Wakes nothing. */
   | { call: "gitSummary"; machineKey: string; laneId: string }
-  /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`). */
-  | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null }
+  /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`), or with `part` only its models. */
+  | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null; part?: "models" }
   | { call: "linearQuery"; origin: string; op: CloudLinearOp; vars?: Record<string, unknown> }
   | { call: "jiraSearch"; origin: string; jql: string; fields?: string[]; maxResults?: number; nextPageToken?: string | null }
   | { call: "jiraIssue"; origin: string; key: string }
@@ -135,7 +134,7 @@ export type AdeCloudAccountResults = {
   changeModelFavorites: AccountModelFavorites | null;
   savedSession: CloudSessionCopy | null;
   gitSummary: CloudGitSummary | null;
-  mentionSnapshot: { unchanged: true; savedAt: number } | { unchanged?: false; snapshot: CloudMentionSnapshot } | null;
+  mentionSnapshot: CloudMentionAnswer | null;
   linearQuery: CloudLinearQueryResult | null;
   jiraSearch: CloudJiraSearchResult | null;
   jiraIssue: CloudJiraIssueResult | null;
@@ -343,6 +342,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
         projectKey: required(call.projectKey, ORIGIN_MAX, "repository"),
         laneId: call.laneId ? id(call.laneId, "lane") : null,
         since: typeof call.since === "number" && Number.isFinite(call.since) ? call.since : null,
+        ...(call.part === "models" ? { part: call.part } : {}),
       });
     case "linearQuery": {
       const op = typeof call.op === "string" && (CLOUD_LINEAR_OPS as readonly string[]).includes(call.op) ? call.op as CloudLinearOp : null;

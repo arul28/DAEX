@@ -17,13 +17,14 @@ const sameSnapshot: Equal<client.ModelRegistrySnapshot, server.ModelRegistrySnap
 const sameModel: Equal<client.ModelRegistryModel, server.ModelRegistryModel> = true;
 const sameAgentRow: Equal<client.ModelRegistryAgentRow, server.ModelRegistryAgentRow> = true;
 const samePrice: Equal<client.ModelRegistryPrice, server.ModelRegistryPrice> = true;
+const sameListing: Equal<client.ModelRegistryListing, server.ModelRegistryListing> = true;
 const sameSourceStatus: Equal<client.ModelRegistrySourceStatus, server.ModelRegistrySourceStatus> = true;
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 
 describe("model registry contract (desktop client vs Worker)", () => {
   it("names the same path, schema version, attribution and price channels", () => {
-    expect([sameSnapshot, sameModel, sameAgentRow, samePrice, sameSourceStatus]).toEqual([true, true, true, true, true]);
+    expect([sameSnapshot, sameModel, sameAgentRow, samePrice, sameListing, sameSourceStatus]).toEqual([true, true, true, true, true, true]);
     expect(client.MODEL_REGISTRY_PATH).toBe(server.MODEL_REGISTRY_PATH);
     expect(isModelRegistryRequest(new URL(client.MODEL_REGISTRY_PATH, "https://directory.test/"))).toBe(true);
     expect(client.MODEL_REGISTRY_SCHEMA_VERSION).toBe(server.MODEL_REGISTRY_SCHEMA_VERSION);

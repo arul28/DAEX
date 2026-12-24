@@ -1519,6 +1519,8 @@ struct WorkSessionDestinationContent: View {
   /// machine's key, else the focused machine's.
   /// ADE Cloud's model list while this chat's cloud computer is not awake
   /// (asleep, waking, deleted); nil for any other machine and an awake one.
+  /// The picker and the newer-version offer put the models that computer saved
+  /// before it rested on top of it (`workRestingCloudCatalog`).
   var restingCloudModelCatalog: CloudModelCatalog? {
     guard let state = syncInputs.account.laneState else { return nil }
     if case .awake = state { return nil }
@@ -1533,10 +1535,24 @@ struct WorkSessionDestinationContent: View {
   var modelUpgradeCandidatesLoader: (@MainActor () async -> [String]?)? {
     let sync = syncService
     if restingCloudModelCatalog != nil || providerSignInIsAdeCloud {
+      let restingChatId = restingCloudModelCatalog == nil ? nil : sessionId
       return {
         let store = AccountCloudLaunchStore.shared
         await store.loadCatalogIfNeeded(using: sync)
-        return store.catalog.map { catalog in catalog.providers.flatMap { provider in provider.models.map(\.id) } }
+        var catalog = store.catalog
+        // Only the copy this phone holds: an opened chat asks for nothing more.
+        if let computer = restingChatId.flatMap({ sync.restingCloudMentionAddress(sessionId: $0) }),
+           let saved = await CloudAtRestStore.shared.heldSavedModels(machineKey: computer.machineKey, projectKey: computer.projectKey) {
+          catalog = workRestingCloudCatalog(
+            saved: saved,
+            cloud: catalog,
+            signIns: store.accountSignIns?.signIns ?? [],
+            // An offer never names the chat's own model.
+            currentModelId: "",
+            currentProvider: ""
+          )
+        }
+        return catalog.map { catalog in catalog.providers.flatMap { provider in provider.models.map(\.id) } }
       }
     }
     if personalChat {

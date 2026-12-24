@@ -282,9 +282,15 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
   }
 
-  /// The new chat screen opened: its next load (when DAEX Cloud is picked)
-  /// reads the account's sign-ins again, so a sign-in or key saved or removed
-  /// elsewhere since reaches the free default. Reads nothing by itself.
+  /// Returns when DAEX Cloud's list is here, or when the caller is cancelled. Reads nothing by itself.
+  func catalogArrives() async {
+    for await list in $catalog.values where list != nil { return }
+  }
+
+  /// The new chat screen, or the model picker of a chat whose computer rests,
+  /// opened: its next load reads the account's sign-ins again, so a sign-in or
+  /// key saved or removed elsewhere since reaches the free default and the
+  /// picker's list. Reads nothing by itself.
   func signInsMayHaveChanged() {
     signInsReadGeneration = nil
     signInsRevision &+= 1

@@ -1057,6 +1057,97 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
   return workModelCatalogGroups(availableModelsByProvider: byProvider, currentModelId: "", currentProvider: "")
 }
 
+/// The models to offer for a chat whose DAEX Cloud computer can't be asked: it
+/// is asleep, waking or deleted. The same rules as `mergeCloudRestingModels`
+/// in `apps/desktop/src/shared/cloudSavedModels.ts`. For each provider, and
+/// inside OpenCode for each of its own providers:
+///
+/// 1. The computer's saved list has rows: those.
+/// 2. It has none: DAEX Cloud's rows (`GET /cloud/models`).
+/// 3. The computer did not ask that provider, or its list was cut: both.
+/// 4. The account saved a key for that provider after the list: both.
+/// 5. The chat's own model is always there.
+///
+/// Never keep the result as the computer's list: it is not what the computer said.
+func workRestingCloudCatalog(
+  saved: CloudSavedModelsCompact?,
+  cloud: CloudModelCatalog?,
+  signIns: [CloudAccountSignIn],
+  currentModelId: String,
+  currentProvider: String
+) -> CloudModelCatalog {
+  let cloudProviders = cloud?.providers ?? []
+  let cloudModels = Dictionary(cloudProviders.flatMap(\.models).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  // The phone's own table, for a model that DAEX Cloud does not list (alias-aware so `anthropic/claude-opus-5-6` matches `claude-opus-5-6`).
+  let curatedModels = workCuratedModelLookup(from: workCuratedModelCatalogGroups())
+
+  /// A model with the saved name and efforts, else what DAEX Cloud or this phone knows about it.
+  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil) -> CloudCatalogModel {
+    let listed = cloudModels[id]
+    let curated = workModelLookupKeys(id).compactMap { curatedModels[$0] }.first
+    let tiers = reasoningTiers ?? listed?.reasoningTiers ?? curated?.reasoningEfforts.map(\.effort) ?? []
+    let defaultEffort = listed?.defaultReasoningEffort ?? curated?.defaultReasoningEffort
+    return CloudCatalogModel(
+      id: id,
+      displayName: displayName ?? listed?.displayName ?? curated?.displayName
+        ?? workKnownModelDisplayName(id) ?? workPrettyModelNameFromId(id.removingPercentEncoding) ?? id,
+      reasoningTiers: tiers,
+      defaultReasoningEffort: defaultEffort.flatMap { tiers.contains($0) ? $0 : nil },
+      fast: listed?.fast ?? curated?.serviceTiers.contains("fast") ?? false,
+      free: listed?.free
+    )
+  }
+
+  func savedMayLackSome(_ provider: String) -> Bool {
+    guard let saved, !saved.truncated, saved.asked?.contains(provider) == true else { return true }
+    return signIns.contains { signIn in
+      signIn.saved && signIn.providers.contains(provider) && (signIn.savedAt ?? 0) > saved.savedAt
+    }
+  }
+
+  let savedByProvider = Dictionary(grouping: saved?.models ?? [], by: \.provider)
+  let listedKeys = cloudProviders.map(\.provider)
+  let providerKeys = listedKeys + savedByProvider.keys.filter { !listedKeys.contains($0) }.sorted()
+  var providers = providerKeys.map { key -> CloudCatalogProvider in
+    let listed = cloudProviders.first { $0.provider == key }
+    let own = savedByProvider[key] ?? []
+    let ownSources = Set(own.map(\.source))
+    let takesBoth = savedMayLackSome(key)
+    let added = (listed?.models ?? []).filter { model in
+      let source = key == "opencode" ? openCodeRegistryParts(model.id)?.source : nil
+      return takesBoth || !ownSources.contains(source)
+    }
+    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers) } + added
+    var seen = Set<String>()
+    return CloudCatalogProvider(
+      provider: key,
+      label: listed?.label ?? providerLabel(key),
+      remoteSignIn: listed?.remoteSignIn ?? "device",
+      defaultModelId: listed?.defaultModelId,
+      models: rows.filter { seen.insert($0.id).inserted }
+    )
+  }
+
+  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+  if !current.isEmpty, !providers.contains(where: { $0.models.contains { $0.id == current } }) {
+    let key = workModelCatalogGroupKey(for: current, currentProvider: currentProvider)
+    let index = providers.firstIndex { $0.provider == key }
+    let listed = index.map { providers[$0] }
+    // An alias of a model that its provider lists is that model.
+    if listed?.models.contains(where: { workModelIdsEquivalent($0.id, current) }) != true {
+      let provider = CloudCatalogProvider(
+        provider: key,
+        label: listed?.label ?? providerLabel(key),
+        remoteSignIn: listed?.remoteSignIn ?? "device",
+        defaultModelId: listed?.defaultModelId,
+        models: [row(id: current)] + (listed?.models ?? [])
+      )
+      if let index { providers[index] = provider } else { providers.append(provider) }
+    }
+  }
+  return CloudModelCatalog(version: cloud?.version, providers: providers)
+}
+
 func workModelCatalogGroups(
   hostCatalog: AgentChatModelCatalog,
   currentModelId: String,
