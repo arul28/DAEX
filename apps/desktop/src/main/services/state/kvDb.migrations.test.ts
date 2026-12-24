@@ -579,7 +579,7 @@ describe("kvDb migrations - lane worktree lock schema", () => {
   it("a storage lock of a process that is gone frees its lane after two minutes, and every other lock still blocks", async () => {
     const dbPath = makeDbPath("ade-kvdb-lane-lock-holder-");
     const db = await openKvDb(dbPath, createLogger());
-    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
     try {
       await once(other, "spawn");
       const service = createLaneWorktreeLockService({ db, logger: createLogger() });

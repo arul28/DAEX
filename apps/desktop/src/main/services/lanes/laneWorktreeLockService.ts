@@ -262,8 +262,13 @@ export function createLaneWorktreeLockService({
     const rows = db.all<LaneWorktreeLockRow>("select * from lane_worktree_locks")
       .filter((row) => isExpiredLaneWorktreeLock(row, atMs));
     if (rows.length === 0) return 0;
-    // By token: another process may have taken the lane since the read.
-    for (const row of rows) db.run("delete from lane_worktree_locks where worktree_key = ? and token = ?", [row.worktree_key, row.token]);
+    // Only as it was read: another process may have taken the lane, or its holder renewed the lock, since.
+    for (const row of rows) {
+      db.run(
+        "delete from lane_worktree_locks where worktree_key = ? and token = ? and heartbeat_at = ?",
+        [row.worktree_key, row.token, row.heartbeat_at],
+      );
+    }
     logger?.debug?.("lane_worktree_lock.swept_expired", { count: rows.length });
     return rows.length;
   }
