@@ -1226,6 +1226,9 @@ extension WorkRootListScreen {
       && (remoteChat != nil || syncService.localSession(id: request.sessionId) != nil)
     if !isOnScreen {
       showLinkedPage(WorkSessionRoute(sessionId: request.sessionId, remoteChat: remoteChat))
+    } else if remoteChat == nil {
+      // Work can be made with it (`WorkLaunchChat`), which saves nothing.
+      syncService.persistOpenWorkSessionRoute(sessionId: request.sessionId)
     }
     // The chat is open: clear the request now, which also stops the outside-tap
     // watchdog. The acknowledgement below can take as long as the relay's
@@ -1245,7 +1248,7 @@ extension WorkRootListScreen {
   /// later, which is the hop that read as "flashing through screens". The
   /// open chat, the stack and the launch flag all go in one update.
   @MainActor
-  private func showLinkedPage(_ route: WorkSessionRoute) {
+  func showLinkedPage(_ route: WorkSessionRoute) {
     adeWithoutAnimation {
       openRoute = route
       if duoLayout.isWide {

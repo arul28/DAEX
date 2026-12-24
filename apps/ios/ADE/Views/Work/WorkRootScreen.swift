@@ -1789,6 +1789,13 @@ struct WorkRootListScreen: View, Equatable {
         bookkeeping.listReturned = true
         bookkeeping.listIsMoving = false
       }
+      // An outside tap closes the Hub over this tab: its chat goes on in the
+      // update that uncovers it, so the list is not seen on the way.
+      .onWorkTabChange(of: true) { active in
+        guard active != nil, path.isEmpty, duoComposeRoute == nil,
+              let chat = WorkLaunchChat.linked(syncService), openRoute != chat.route else { return }
+        showLinkedPage(chat.route)
+      }
       // A chat a launch reopened keeps the list from ever appearing, and the
       // list is what goes to a lane.
       .onWorkTabChange(of: inputs.workLaneNavigationRequestId) { requestId in

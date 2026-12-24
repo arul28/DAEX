@@ -93,9 +93,10 @@ struct WorkSavedRemoteChat: Codable, Equatable {
   let machineKey: String
 }
 
-/// The chat the last session left open, so Work opens on it with its first
-/// frame. Both of Work's views read it in the update that mounts them and must
-/// get the same page, so it is decided once and dropped on the next turn.
+/// The chat Work opens on with its first frame: the one the last session left
+/// open, or the one of a link that Work is made for (an outside tap that closes
+/// the Hub). Both of Work's views read it in the update that mounts them and
+/// must get the same page, so it is decided once and dropped on the next turn.
 @MainActor
 enum WorkLaunchChat {
   struct Restored {
@@ -114,10 +115,10 @@ enum WorkLaunchChat {
   }
 
   static func current() -> Restored? {
-    guard !isDecided else { return restored }
+    if let restored { return restored }
     guard let sync = SyncService.shared else { return nil }
+    restored = isDecided ? linked(sync) : decide(sync)
     isDecided = true
-    restored = decide(sync)
     if restored != nil {
       DispatchQueue.main.async { restored = nil }
     }
@@ -134,6 +135,7 @@ enum WorkLaunchChat {
     guard !sync.projectHubPresented else { return nil }
     let sessionId = sync.takeRestoredWorkSessionId()
     // Opened by a link: that is where the person goes.
+    if let linked = linked(sync) { return linked }
     guard sync.requestedWorkSessionNavigation == nil, sync.requestedWorkLaneNavigation == nil else { return nil }
     if let sessionId {
       if let session = sync.localSession(id: sessionId) {
@@ -162,6 +164,18 @@ enum WorkLaunchChat {
       ),
       session: workRemoteChatRow(found.chat, in: found.repo)
     )
+  }
+
+  /// The chat of an outside tap, when nothing has to be asked first. Work's own
+  /// handler then finds it on screen, and ends the request.
+  static func linked(_ sync: SyncService) -> Restored? {
+    guard !sync.projectHubPresented,
+          let request = sync.requestedWorkSessionNavigation, request.origin == .external,
+          request.laneId.flatMap(workParseRemoteLaneId) == nil,
+          sync.opensAtOnce(request), sync.navigationDestination(request) == .activeWork,
+          let session = sync.localSession(id: request.sessionId)
+    else { return nil }
+    return Restored(route: WorkSessionRoute(sessionId: request.sessionId), session: session)
   }
 
   /// `\.duoLayout` is not readable before the first frame. A wrong answer is

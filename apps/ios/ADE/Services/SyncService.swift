@@ -12810,14 +12810,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func ensureAccountMachineForNavigation(
     for request: WorkSessionNavigationRequest
   ) async -> Bool {
-    if !autoReconnectPausedByUser,
-       accountMachineIsFocused(navigationMachineKey(
-         rawMachineKey: request.accountMachineKey,
-         sessionId: request.ownerResolutionSessionId
-       )),
-       listsChat(of: request) {
-      return true
-    }
+    if opensAtOnce(request) { return true }
     guard await ensureAccountMachineForNavigation(
       request.accountMachineKey,
       sessionId: request.ownerResolutionSessionId
@@ -36494,6 +36487,12 @@ extension SyncService {
         await connection.loadOlderRosterChats(projectId: project.projectId, all: true)
       }
     }
+  }
+
+  /// This phone lists the request's chat on the computer it is attached to.
+  func opensAtOnce(_ request: WorkSessionNavigationRequest) -> Bool {
+    let owner = navigationMachineKey(rawMachineKey: request.accountMachineKey, sessionId: request.ownerResolutionSessionId)
+    return !autoReconnectPausedByUser && (owner == nil || accountMachineIsFocused(owner)) && listsChat(of: request)
   }
 
   /// This phone knows where the request's chat is.
