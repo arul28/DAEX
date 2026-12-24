@@ -706,8 +706,12 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     });
     await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
     const origSetTimeout = globalThis.setTimeout;
+    let shortenedRetrySleep = false;
     const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
-      if (ms === 5_000) return origSetTimeout(fn, 1, ...rest);
+      if (calls === 1 && !shortenedRetrySleep && ms === 5_000) {
+        shortenedRetrySleep = true;
+        return origSetTimeout(fn, 1, ...rest);
+      }
       return origSetTimeout(fn, ms, ...rest);
     }) as typeof setTimeout);
     try {
