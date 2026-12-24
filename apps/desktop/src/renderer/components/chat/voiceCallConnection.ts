@@ -307,6 +307,12 @@ export function registerPendingVoiceAttempt(attempt: PendingVoiceAttempt): () =>
   };
 }
 
+export function updatePendingVoiceAttemptName(attempt: PendingVoiceAttempt, name: string | null): void {
+  if (attempt.name === name) return;
+  attempt.name = name;
+  if (pendingAttempts.has(attempt)) reportCallActive();
+}
+
 /** The call this window is on. Its chat can be on another page, behind a tab, or closed. */
 export type LiveVoiceCall = {
   connection: VoiceConnection;
@@ -453,6 +459,8 @@ function getWebCallSyncChannel(): BroadcastChannel | null {
           webCallQueryWaiters.delete(data.id);
           waiter.resolve({ sessionId: data.sessionId, who: data.who, live: data.live !== false });
         }
+      } else if (data.type === "cancel-pending") {
+        cancelAllPendingAttempts();
       } else if (data.type === "end") {
         cancelAllPendingAttempts();
         for (const conn of new Set([...activeConnections, ...retainedInWindowCalls.values()])) {
@@ -721,6 +729,11 @@ export function closeConnection(
 function releaseSuspend(connection: VoiceConnection): void {
   connection.offSuspend?.();
   connection.offSuspend = undefined;
+}
+
+export function cancelPendingCallsInOtherWindows(): void {
+  if (isWebClientMode()) getWebCallSyncChannel()?.postMessage({ type: "cancel-pending" });
+  else window.ade?.voice?.endCallsInOtherWindows?.();
 }
 
 /** One live call per window: ends every other one, on screen or parked. */

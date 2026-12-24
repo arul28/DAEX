@@ -35,6 +35,7 @@ import {
   callInOtherWindow,
   callInTheWay,
   cancelAllPendingAttempts,
+  cancelPendingCallsInOtherWindows,
   closeConnection,
   closeOtherLiveCalls,
   executeVoiceUiAction,
@@ -52,6 +53,7 @@ import {
   startConnectionLoops,
   takeParkedCall,
   toggleCallMute,
+  updatePendingVoiceAttemptName,
   useLiveVoiceCall,
   type CodexMedia,
   type ExistingVoiceCall,
@@ -163,6 +165,7 @@ export async function confirmVoiceCallSwitch({ sessionId, botId, who, signal }: 
     });
     if (!agreed) return { agreed: false, otherWindowSessionId: null };
     cancelAllPendingAttempts();
+    if (inOtherWindow && !inOtherWindow.live) cancelPendingCallsInOtherWindows();
     for (const { id } of otherWakes()) {
       endScoutCallWake(id);
       takePendingVoiceCall({ kind: "bot", botId: id });
@@ -993,7 +996,7 @@ export function useCodexVoice({
       },
     };
     unregisterPendingRef.current = registerPendingVoiceAttempt(pending);
-    void owner.readName?.().then((name) => { pending.name = name; });
+    void owner.readName?.().then((name) => updatePendingVoiceAttemptName(pending, name));
 
     const ensureAccess = isWebClientMode() ? undefined : window.ade?.transcription?.requestMicAccess;
     if (ensureAccess) {
