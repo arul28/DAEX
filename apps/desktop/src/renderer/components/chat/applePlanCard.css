@@ -459,6 +459,11 @@
   accent-color: var(--ap-violet);
 }
 
+/* "Remember for this lane ▾": the scope is the button. */
+.ade-apple-plan-scope { gap: 5px; cursor: default; }
+.ade-apple-plan-scope .ade-apple-plan-pick-line-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; font-weight: 600; }
+.ade-apple-plan-rec[data-kind="now"] { color: var(--ap-live); background: color-mix(in srgb, var(--color-success) 16%, var(--color-card)); }
+
 .ade-apple-plan-secondary-btn,
 .ade-apple-plan-fix-btn {
   display: inline-flex;
@@ -523,6 +528,8 @@
   color: var(--color-fg);
 }
 
+.ade-apple-plan-recovery > [data-prompt-card-stop] > * { margin-left: auto; }
+
 .ade-apple-plan-recovery .ade-apple-plan-secondary-btn {
   --ap-ink: var(--color-fg);
   --ap-hair: color-mix(in srgb, var(--color-fg) 8%, transparent);
@@ -549,6 +556,42 @@
   --ap-violet: var(--color-accent-text);
 }
 
+/* Where one kind of device work runs in this chat: one line, and Change opens its panel under it. */
+.ade-device-pick-row { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.ade-device-pick-row > .ade-device-pick-change { margin-left: -5px; }
+.ade-device-pick-icon { display: grid; place-items: center; flex: none; width: 20px; height: 20px; color: var(--color-accent-text); }
+.ade-device-pick-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: calc(var(--chat-font-size, 14px) * 12.5 / 14);
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--color-fg) 66%, transparent);
+}
+.ade-device-pick-text b { font-weight: 600; color: var(--color-fg); }
+.ade-device-pick-said::before { content: "·"; margin: 0 6px; }
+.ade-device-pick-line[data-past] .ade-device-pick-row { opacity: 0.62; }
+.ade-device-pick-change {
+  flex: none;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  font: inherit;
+  font-size: calc(var(--chat-font-size, 14px) * 12.5 / 14);
+  font-weight: 600;
+  color: var(--color-accent-text);
+  cursor: pointer;
+}
+.ade-device-pick-change:hover,
+.ade-device-pick-change[aria-expanded="true"] { background: color-mix(in srgb, var(--color-accent) 14%, transparent); }
+.ade-device-pick-change:focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: 1px; }
+.ade-device-pick-panel { margin-top: 8px; }
+/* No one asks here: the close button shares the question's line. */
+.ade-device-pick-panel .ade-pc-who { position: absolute; top: 12px; right: 14px; }
+.ade-device-pick-panel .ade-pc-question { margin-top: 0; padding-right: 32px; }
+.ade-device-pick-panel .ade-pc-actions + .ade-pc-fact { margin-top: 9px; }
+.ade-device-pick-loading { display: flex; align-items: center; gap: 8px; margin: 12px 0 2px; color: var(--ap-ink-2); }
+
 /* Narrow (the smallest composer): price and time drop under the caption so every line stays on one line. */
 @container (max-width: 520px) {
   /* Title and caption take the full width; price, time and the radio share the line under them. */
@@ -571,7 +614,7 @@
 }
 
 @media (pointer: coarse) {
-  .ade-apple-plan-secondary-btn, .ade-apple-plan-remember, .ade-apple-plan-card .ade-pc-btn { min-height: 44px; }
+  .ade-apple-plan-secondary-btn, .ade-apple-plan-remember, .ade-apple-plan-card .ade-pc-btn, .ade-device-pick-change { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

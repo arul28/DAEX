@@ -4945,7 +4945,10 @@ describe("ptyService", () => {
       expect(createArgs?.resumeMetadata).toEqual(expect.objectContaining({ provider: "qwen", targetId: "uuid-3" }));
     });
 
-    it("reattaches a resumed tracked session instead of creating a duplicate terminal row", async () => {
+    it.each([
+      ["its own log", "/tmp/transcripts/session-existing.log", false],
+      ["a log in another folder", "/tmp/elsewhere/session-existing.log", true],
+    ])("reattaches a resumed tracked session with %s instead of creating a duplicate terminal row", async (_name, storedPath, moves) => {
       const { service, sessionService } = createHarness();
       sessionService.create({
         sessionId: "session-existing",
@@ -4954,7 +4957,7 @@ describe("ptyService", () => {
         tracked: true,
         title: "Codex CLI",
         startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-existing.log",
+        transcriptPath: storedPath,
         toolType: "codex",
         resumeCommand: "codex --no-alt-screen resume thread-existing",
         resumeMetadata: {
@@ -4987,7 +4990,9 @@ describe("ptyService", () => {
         sessionId: "session-existing",
         ptyId: expect.any(String),
         startedAt: expect.any(String),
+        ...(moves ? { transcriptPath: path.join("/tmp/transcripts", "session-existing.log") } : {}),
       });
+      expect(vi.mocked(fs.createWriteStream).mock.calls.map(([file]) => file)).toEqual([path.join("/tmp/transcripts", "session-existing.log")]);
       expect(sessionService.create).toHaveBeenCalledTimes(createCallsBeforeResume);
     });
 

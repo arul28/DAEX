@@ -238,14 +238,25 @@ export class AndroidEmulatorOwnersStore {
   ) {}
 
   read(): AndroidEmulatorOwnersData {
-    let text: string;
     try {
-      text = fs.readFileSync(this.filePath, "utf8");
+      return parseAndroidEmulatorOwners(fs.readFileSync(this.filePath, "utf8"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.onError?.("read", error);
-      return emptyData();
+      return this.unread(error);
     }
-    return parseAndroidEmulatorOwners(text);
+  }
+
+  /** `read` without blocking, for a status read. */
+  async load(): Promise<AndroidEmulatorOwnersData> {
+    try {
+      return parseAndroidEmulatorOwners(await fs.promises.readFile(this.filePath, "utf8"));
+    } catch (error) {
+      return this.unread(error);
+    }
+  }
+
+  private unread(error: unknown): AndroidEmulatorOwnersData {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.onError?.("read", error);
+    return emptyData();
   }
 
   /**
@@ -263,7 +274,7 @@ export class AndroidEmulatorOwnersStore {
           writeFileAtomic(this.filePath, `${JSON.stringify(data, null, 2)}\n`);
         }
         return result;
-      }, { waitMs: 2_000, label: "the Android emulator owner file", staleAfterMs: 30_000 });
+      }, { waitMs: 2_000, label: "the Android emulator owner file" });
     } catch (error) {
       this.onError?.(error instanceof ExclusiveFileLockTimeoutError ? "lock" : "write", error);
       return null;

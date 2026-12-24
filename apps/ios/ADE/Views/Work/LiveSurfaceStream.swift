@@ -950,10 +950,20 @@ struct LiveSurfacePicture: View {
 }
 
 extension View {
-  /// Fades a picture that stopped moving. A short drop is over before it shows.
-  func liveSurfaceDims(_ stopped: Bool) -> some View {
-    opacity(stopped ? 0.55 : 1)
-      .animation(stopped ? .easeInOut(duration: 0.4).delay(1) : .easeOut(duration: 0.15), value: stopped)
+  /// Fades a picture that stopped moving, and with `note` says why. A short
+  /// drop is over before it shows.
+  func liveSurfaceDims(_ stopped: Bool, note: Bool = false, offline: Bool = false) -> some View {
+    let fade: Animation = stopped ? .easeInOut(duration: 0.4).delay(1) : .easeOut(duration: 0.15)
+    return opacity(stopped ? 0.55 : 1)
+      .overlay(alignment: .top) {
+        LiveHeldPictureTag(offline: offline)
+          .padding(.top, 14)
+          .opacity(note ? 1 : 0)
+          .accessibilityHidden(!note)
+          .allowsHitTesting(false)
+      }
+      .animation(fade, value: stopped)
+      .animation(note ? .easeInOut(duration: 0.4).delay(1) : .easeOut(duration: 0.15), value: note)
   }
 }
 

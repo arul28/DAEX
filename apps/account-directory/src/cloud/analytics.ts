@@ -589,10 +589,14 @@ export function captureScoutTexts(env: CloudEnv, waitUntil: CloudWaitUntil, user
 
 /* ---- DAEX Upstream (`upstream.ts`) ---- */
 
-export type UpstreamTaskStep = "started" | "pull_open" | "merged" | "closed";
+/** `github_connected`: the person connected GitHub for the pull requests, before or in a task. */
+export type UpstreamTaskStep = "github_connected" | "started" | "pull_open" | "merged" | "closed";
 
-/** One `ade_upstream_task` per task and step, however often it is read. `launchId` is hashed into the uuid and never sent, like the project and the issue. */
-export function captureUpstreamTask(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, step: UpstreamTaskStep, launchId: string, now: number): void {
+/**
+ * One `ade_upstream_task` per task and step, however often it is read. `launchId` (for `github_connected`, the
+ * sign-in's id) is hashed into the uuid and never sent, like the project and the issue.
+ */
+export function captureUpstreamTask(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, step: UpstreamTaskStep, launchId: string, now: number): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
     await sendAnalyticsEvent(env, {
@@ -863,8 +867,9 @@ export type DaexVoiceAnalyticsEvent = {
 
 /**
  * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
- * account, route, reason, and hour) or settled usage report. Closed fields
- * only: never transcripts, prompts, keys, or interaction IDs.
+ * account, route, reason, and hour), settled usage report, or failed web
+ * connect (`webrtc`, refusals only). Closed fields only: never transcripts,
+ * prompts, keys, or interaction IDs.
  */
 export function captureDaexVoice(
   env: AnalyticsEnv,

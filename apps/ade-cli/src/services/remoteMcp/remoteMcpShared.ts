@@ -54,7 +54,7 @@ export function getSharedRemoteMcpService(logger?: RemoteMcpLogger): RemoteMcpSe
   const { settings, vault } = getMachineAccountStores(storeLogger);
   const directory = new AccountMachineDirectoryService(accountAuth(), {
     appVersion: remoteMcpAdeVersion(),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: layout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
   });
   const service = createRemoteMcpService({
     legacyStorePath: path.join(layout.secretsDir, "remote-mcp.json"),
@@ -84,11 +84,11 @@ export function getSharedRemoteMcpService(logger?: RemoteMcpLogger): RemoteMcpSe
         return userId ? { userId, email: status.email, name: status.name } : null;
       },
       oauth: () => {
-        const config = resolveAccountOAuthConfig({ env: process.env, projectRoots: [] });
+        const config = resolveAccountOAuthConfig();
         return config.issuer && config.clientId ? { issuer: config.issuer, clientId: config.clientId } : null;
       },
       attestation: () => {
-        const config = getSharedAccountAttestationConfig({ secretsDir: layout.secretsDir });
+        const config = getSharedAccountAttestationConfig();
         return config.issuer && config.jwksUrl && config.oauthClientId ? config : null;
       },
     },

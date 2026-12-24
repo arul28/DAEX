@@ -40,7 +40,7 @@ import { createRemoteLaunchBudget } from "../../lib/remoteLaunchBudget";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { SYNC_REMOTE_COMMAND_RESULT_MAX_BYTES } from "../sync/syncProtocol";
 import { codedError } from "../../../../desktop/src/shared/codedError";
-import { probeRpcLiveness, type RpcLivenessClient } from "../../../../desktop/src/shared/rpcLiveness";
+import { probeRpcLiveness, RPC_LIVENESS_PROBE_TIMEOUT_MS, type RpcLivenessClient } from "../../../../desktop/src/shared/rpcLiveness";
 import { isRuntimeTransportTimeoutError } from "../../../../desktop/src/shared/runtimeErrors";
 import {
   REMOTE_MACHINE_CALL_MAX_TIMEOUT_MS,
@@ -75,6 +75,13 @@ const IDLE_CLOSE_MS = 90_000;
  * alive (2026-11-04, box A to android-test-vm2, fixed only by a brain restart).
  */
 const HEARTBEAT_INTERVAL_MS = 20_000;
+/**
+ * Before a call that may start a cloud computer goes out on a connection that
+ * was quiet this long, one ping must come back in this time. A computer that
+ * fell asleep a moment ago closes nothing: its connection looks open.
+ */
+const SEND_CHECK_QUIET_MS = 2_000;
+const SEND_CHECK_PING_MS = 3_000;
 
 export type RemoteProjectRecord = {
   projectId: string;
@@ -123,8 +130,6 @@ export type MachineConnectionPoolOptions = {
   /** `ade/initialize` params every connection in this pool sends. */
   initializeParams: (appVersion: string) => Record<string, unknown>;
   appVersion: string;
-  /** Project roots whose account config resolves the signed-in session. */
-  projectRoots: () => string[];
   /** Who is asking, in user-facing errors: "the CTO", "agents". */
   who: string;
   /** What the target is too old to take: "CTO requests". */
@@ -364,6 +369,24 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     probeRpcLiveness(entry.client, livenessProbes);
 
   /**
+   * Whether the machine is there right now, asked just before a send, so a
+   * send never goes out on a connection that died without a close. With other
+   * calls under way on it, also ones that began meanwhile, the ping gets the
+   * full time: a miss drops them too.
+   */
+  const answersNow = async (entry: PooledConnection): Promise<boolean> => {
+    const { client } = entry;
+    if (client.isClosed()) return false;
+    const heardAt = client.lastInboundAt();
+    if (heardAt != null && Date.now() - heardAt < SEND_CHECK_QUIET_MS) return true;
+    // Any reply counts, an error from an older brain included.
+    const ping = (timeoutMs: number): Promise<boolean> => client.call("ping", {}, { timeoutMs })
+      .then(() => true, (error: unknown) => !client.isClosed() && !isRuntimeTransportTimeoutError(error));
+    if (entry.inFlight === 0 && await ping(SEND_CHECK_PING_MS)) return true;
+    return entry.inFlight > 0 && await ping(RPC_LIVENESS_PROBE_TIMEOUT_MS);
+  };
+
+  /**
    * Drop the connection unless it still answers, so the next call redials
    * instead of riding a socket that died without a close.
    */
@@ -392,7 +415,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   };
 
   const account = (): Pick<AccountAuthService, "getStatus" | "getAccessToken"> =>
-    getSharedAccountAuthService({ projectRoots: options.projectRoots });
+    getSharedAccountAuthService();
 
   /** A local read of the stored session; no network. */
   const isSignedIn = (): boolean => {
@@ -409,7 +432,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   const directory = (): AccountDirectory =>
     new AccountMachineDirectoryService(account(), {
       appVersion: options.appVersion,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: options.projectRoots }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       pairedStore: pairedStore(),
       onMachinesDropped: (dropped) => {
         const lowerKeys = new Set(dropped.map((entry) => entry.machineKey.trim().toLowerCase()).filter(Boolean));
@@ -794,6 +817,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     clearDirectory: (): void => { directoryCache = null; },
     acquire,
     liveConnection,
+    answersNow,
     /** Whether an open pooled connection to this machine exists; never dials. */
     hasLiveConnection: (machineKey: string): boolean => liveConnection(machineKey) != null,
     dropConnection,

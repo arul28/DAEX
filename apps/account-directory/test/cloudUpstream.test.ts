@@ -7,9 +7,14 @@
  * issue, and that a merged pull request counts.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { handleOwnerUpstream, refuseUpstreamRetry, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
-import type { AccountLaneIndexEntry, CloudUpstreamHome } from "../src/cloud/contract";
-import type { CloudEnv } from "../src/cloud/store";
+import { buildAccountState } from "../src/cloud/accountState";
+import { cloudModelCatalog, resetCloudModelCatalogCache } from "../src/cloud/models";
+import { lookForRules, handleOwnerUpstream, refuseUpstreamRetry, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
+import { CLOUD_UPSTREAM_INCLUDED_MILLI, type AccountLaneIndexEntry, type CloudUpstreamHome } from "../src/cloud/contract";
+import { handlePublicUpstream, tellOwnerAboutJoins } from "../src/cloud/upstreamPublic";
+import { parseUpstreamRules } from "../src/cloud/upstreamRules";
+import { loadAccount, ownedComputer, settleStatements, statusGuard, type CloudEnv } from "../src/cloud/store";
+import { handleGithubAppRequest } from "../src/githubApp/routes";
 import { sqliteD1 } from "./sqliteD1";
 
 const NOW = Date.UTC(2026, 11, 22);
@@ -227,4 +232,201 @@ it("keeps a task's repository off the person's projects on the task's own comput
   expect([...await upstreamReposOfComputer(env, "user_a", "cloud-key")]).toEqual(["kite-ui/kite"]);
   expect([...await upstreamReposOfComputer(env, "user_a", "other-cloud")]).toEqual([]);
   expect([...await upstreamReposOfComputer(env, "user_b", "cloud-key")]).toEqual([]);
+});
+
+const rulesFile = (text: string) => { github["/repos/kite-ui/kite/contents/.github/upstream.yml"] = { content: btoa(text) }; };
+
+it("keeps to the project's own rules: its labels, how many may work at once, and out when its file goes", async () => {
+  open("all");
+  github["/repos/kite-ui/kite/issues"] = [1, 5, 6].map((number) => ({ ...issue(number, "OWNER"), labels: number === 6 ? [] : [{ name: "Help Wanted" }] }));
+  for (const number of [1, 5, 6]) github[`/repos/kite-ui/kite/issues/${number}`] = (github["/repos/kite-ui/kite/issues"] as unknown[])[[1, 5, 6].indexOf(number)];
+  rulesFile("labels: # ours\n  - 'help wanted'\nopen-pull-requests: 1\n");
+  await owner({ repo: "kite-ui/kite" });
+  const seen = async (at: number) => (await home("user_b", at)).issues.map(({ number, taken }) => [number, taken?.by ?? null]);
+  expect(await seen(NOW)).toEqual([[1, null], [5, null]]);
+  expect((await take("user_b", 1, 6)).status).toBe(404);
+  // Two people at once: the second one is over the limit, on another issue too.
+  const both = await Promise.all([take("user_a", 2, 1), take("user_b", 3, 5)]);
+  expect(both.map((response) => response.status).sort()).toEqual([200, 409]);
+  expect((await seen(NOW)).map(([, by]) => by)).toContain("limit");
+
+  // Their own work fills the project: they hear that it is theirs.
+  const [first, second] = both[0]!.status === 200 ? [["user_a", 2, 1], ["user_b", 3, 5]] as const : [["user_b", 3, 5], ["user_a", 2, 1]] as const;
+  launched(first[0], first[1], "running");
+  expect(await (await take(first[0], 7, first[2])).json()).toMatchObject({ error: { code: "already_started" } });
+  // Their launch fails and another person takes the one place: a Retry waits until that place is free.
+  launched(first[0], first[1], "failed");
+  expect((await take(second[0], 8, second[2], NOW + 35 * 60_000)).status).toBe(200);
+  const retry = async (at: number) => (await refuseUpstreamRetry(env, first[0], `${LAUNCH}${first[1]}`, at))?.status ?? null;
+  expect(await retry(NOW + 36 * 60_000)).toBe(409);
+  launched(second[0], 8, "failed");
+  expect(await retry(NOW + 70 * 60_000)).toBeNull();
+  // The same person in a second tab, before that launch is on its way: the one place is taken. A second Retry does not count itself.
+  expect((await take(first[0], 9, second[2], NOW + 70 * 60_000 + 1_000)).status).toBe(409);
+  expect(await retry(NOW + 70 * 60_000 + 1_000)).toBeNull();
+
+  delete github["/repos/kite-ui/kite/contents/.github/upstream.yml"];
+  await home("user_b", NOW + 2 * HOUR); // This visit renews the kept file.
+  expect(await home("user_b", NOW + 2 * HOUR + 1)).toMatchObject({ projects: [], issues: [] });
+  expect((await take("user_b", 4, 5, NOW + 2 * HOUR + 1)).status).toBe(404);
+});
+
+it("shows everyone the open tasks without a word about who works, and takes a project only with its maintainers' file", async () => {
+  open("all");
+  const call = (path: string, body?: object) => handlePublicUpstream(new Request(`https://account.test/public/upstream${path}`, body && { method: "POST", body: JSON.stringify(body) }), env);
+  expect(await (await call("/projects", { repo: "https://github.com/kite-ui/kite/issues" })).json()).toEqual({ state: "no_rules", repo: "kite-ui/kite", branch: "main" });
+  expect((await call("/projects", { repo: "kite-ui/closed" })).status).toBe(409);
+  // Labels that DAEX can't read never mean "every issue".
+  for (const unreadable of ["labels:\n  bug\n", "- labels: [bug]\n", "labels: [bug,\n"]) expect(parseUpstreamRules(unreadable)).toHaveProperty("problem");
+  expect(parseUpstreamRules(`labels: ["area]bug", 'a, b', don't] # ours\nother:\n- kept\n`)).toEqual({ rules: { labels: ["area]bug", "a, b", "don't"], openPulls: null } });
+  rulesFile("labels:\n  bug\n");
+  expect((await call("/projects", { repo: "kite-ui/kite" })).status).toBe(409);
+  // The page was closed before the file was there: DAEX finds the file by itself, and only then hears its owner of the project.
+  await lookForRules(env, Date.now() + HOUR);
+  expect(await (await owner({})).json()).toMatchObject({ asking: [{ repo: "kite-ui/kite", found_at: null }] });
+  rulesFile("labels: [bug]");
+  await lookForRules(env, Date.now() + 2 * HOUR);
+  expect(await (await owner({})).json()).toMatchObject({ asking: [{ repo: "kite-ui/kite", found_at: expect.any(Number) }] });
+  expect(await (await call("/projects", { repo: "kite-ui/kite" })).json()).toEqual({ state: "sent", repo: "kite-ui/kite" });
+  // Asked, not joined: nothing shows before the owner says yes.
+  expect((await home("user_a")).projects).toEqual([]);
+  expect(await (await owner({})).json()).toMatchObject({ asking: [{ repo: "kite-ui/kite" }] });
+  await tellOwnerAboutJoins(env, NOW);
+
+  rulesFile("");
+  await owner({ repo: "kite-ui/kite" });
+  expect(await (await owner({})).json()).toMatchObject({ asking: [] });
+  // This route has its own clock.
+  await take("user_a", 1, 1, Date.now());
+  const list = await (await call("")).text();
+  expect(JSON.parse(list)).toMatchObject({ projects: [{ repo: "kite-ui/kite" }], tasks: [{ number: 1, taken: true }, { number: 4, taken: true }], waiting: false });
+  expect(list).not.toMatch(/user_a|assignees|"by"|launch/);
+});
+
+it("gives a computer the person's own GitHub sign-in only for a project they have a task in, and a browser never", async () => {
+  Object.assign(env, {
+    UPSTREAM_GITHUB_CLIENT_ID: "Ov23test", UPSTREAM_GITHUB_CLIENT_SECRET: "secret", GITHUB_APP_TOKEN_KEY: Buffer.alloc(32, 7).toString("base64"),
+    GITHUB_WEB_BASE_URL: "https://github.test", GITHUB_API_BASE_URL: "https://api.github.test", UPSTREAM_GITHUB_CALLBACK_ORIGIN: "https://account.test",
+  });
+  open("all");
+  await owner({ repo: "kite-ui/kite" });
+  github["/login/oauth/access_token"] = { access_token: "gho_person", expires_in: 28_800, refresh_token: "ghr_person", refresh_token_expires_in: 15_552_000 };
+  github["/user"] = { id: 42, login: "octo", created_at: "2020-01-01T00:00:00Z" };
+  const now = Date.now();
+  const callback = (init?: RequestInit, query = "") => handleGithubAppRequest(new Request(`https://account.test/github/upstream/callback${query}`, init), env as never);
+  const token = (userId: string, name: string, headers: Record<string, string> = {}) =>
+    send(userId, "/cloud/upstream/github/token", now, { method: "POST", headers, body: JSON.stringify({ repo: name, reason: "expired" }) });
+
+  const { signInId, authorizeUrl } = await (await send("user_a", "/cloud/upstream/github", now, { method: "POST", body: JSON.stringify({ client: "desktop" }) })).json() as { signInId: string; authorizeUrl: string };
+  const asked = new URL(authorizeUrl).searchParams;
+  expect([asked.get("scope"), asked.get("redirect_uri")]).toEqual(["public_repo", "https://account.test/github/upstream/callback"]);
+  const page = await (await callback(undefined, `?code=one-time-code&state=${encodeURIComponent(asked.get("state")!)}`)).text();
+  const confirm = page.match(/name="confirm" value="([^"]*)"/)![1]!;
+  await callback({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: "null" }, body: new URLSearchParams({ signIn: signInId, confirm, choice: "connect" }).toString() });
+
+  // Connected, with nothing started: no computer gets it.
+  expect((await token("user_a", "kite-ui/kite")).status).toBe(404);
+  expect((await take("user_a", 1, 1, now)).status).toBe(200);
+  expect(await (await token("user_a", "kite-ui/kite")).json()).toMatchObject({ accessToken: "gho_person", githubLogin: "octo" });
+  expect((await token("user_a", "kite-ui/other")).status).toBe(404);
+  expect((await token("user_b", "kite-ui/kite")).status).toBe(404);
+  expect((await token("user_a", "kite-ui/kite", { origin: "https://app.ade-app.dev" })).status).toBe(403);
+
+  // Disconnected: gone from the computers too, and a GitHub page still open does not bring it back.
+  const open2 = await (await send("user_a", "/cloud/upstream/github", now, { method: "POST", body: JSON.stringify({ client: "desktop" }) })).json() as { signInId: string };
+  expect((await send("user_a", "/cloud/upstream/github", now, { method: "DELETE" })).status).toBe(200);
+  expect((await token("user_a", "kite-ui/kite")).status).toBe(404);
+  expect(await (await send("user_a", `/cloud/upstream/github/sign-in?id=${open2.signInId}`, now)).json()).toMatchObject({ status: "expired" });
+});
+
+it("gives each account 100 monthly free Upstream credits separate from regular credits, overflows cleanly, and resets on a new period", async () => {
+  open("all");
+  await owner({ repo: "kite-ui/kite" });
+  const account = await loadAccount(env, "user_a", NOW);
+  expect((await take("user_a", 1, 1, NOW)).status).toBe(200);
+
+  // Fresh account sees the full 100 monthly Upstream credits (10,000 milli under Pricing v3).
+  const before = await buildAccountState(env, "user_a", NOW);
+  expect(before.upstream?.credits).toEqual({
+    includedMilli: CLOUD_UPSTREAM_INCLUDED_MILLI,
+    usedMilli: 0,
+    leftMilli: CLOUD_UPSTREAM_INCLUDED_MILLI,
+    resetsAt: account.period_end,
+  });
+  expect(before.hours.usedMilli).toBe(0);
+
+  // An awake Upstream Large computer (2,500 milli/hr) running for 2 hours uses 5,000 milli from Upstream credits and 0 from regular credits.
+  sql.exec(`
+    insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, awake_since, created_at, lane_id)
+    values ('inst-up-1', 'user_a', '${LAUNCH}1', 'vm', 4, 8, 4, 2500, 'running', ${NOW}, ${NOW}, ${NOW}, '${LAUNCH}1')
+  `);
+  const mid = await buildAccountState(env, "user_a", NOW + 2 * HOUR);
+  expect(mid.upstream?.credits).toMatchObject({ includedMilli: 10_000, usedMilli: 5_000, leftMilli: 5_000 });
+  expect(mid.hours.usedMilli).toBe(0);
+
+  // Settling those 2 hours using a RAW unhydrated `cloud_computers` row (no `.upstream` flag)
+  // still keeps cloud_accounts.used_milli at 0 and records 5,000 in cloud_upstream_credits via SQL.
+  const rawComputer1 = (await env.DB.prepare("select * from cloud_computers where instance_id = ?").bind("inst-up-1").first<NonNullable<Awaited<ReturnType<typeof ownedComputer>>>>())!;
+  expect(rawComputer1.upstream).toBeUndefined();
+  await env.DB.batch([
+    ...settleStatements(env, rawComputer1, NOW + 2 * HOUR, statusGuard(rawComputer1)),
+    env.DB.prepare("update cloud_computers set awake_since = ? where instance_id = ?").bind(NOW + 2 * HOUR, "inst-up-1"),
+  ]);
+  const loadedAfterFirst = await loadAccount(env, "user_a", NOW + 2 * HOUR);
+  expect(loadedAfterFirst.upstream_used_milli).toBe(5_000);
+  const afterFirst = await buildAccountState(env, "user_a", NOW + 2 * HOUR);
+  expect(afterFirst.upstream?.credits).toMatchObject({ usedMilli: 5_000, leftMilli: 5_000 });
+  expect(afterFirst.hours.usedMilli).toBe(0);
+
+  // Settling 3 more hours (7,500 milli) exhausts the remaining 5,000 Upstream credits and spills only 2,500 into regular used_milli.
+  const computer2 = (await ownedComputer(env, "user_a", "inst-up-1"))!;
+  expect(computer2.upstream).toBe(true);
+  await env.DB.batch([
+    ...settleStatements(env, computer2, NOW + 5 * HOUR, statusGuard(computer2)),
+    env.DB.prepare("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?").bind("inst-up-1"),
+  ]);
+  const afterOverflow = await buildAccountState(env, "user_a", NOW + 5 * HOUR);
+  expect(afterOverflow.upstream?.credits).toMatchObject({ usedMilli: 10_000, leftMilli: 0 });
+  expect(afterOverflow.hours.usedMilli).toBe(2_500);
+  const trackedOverflow = await env.DB.prepare("select overflow_milli from cloud_upstream_credits where user_id = ?").bind("user_a").first<{ overflow_milli: number }>();
+  expect(trackedOverflow?.overflow_milli).toBe(2_500);
+
+  // Rolling into the next monthly period resets Upstream credits back to the full 100.
+  const nextMonth = account.period_end + 1_000;
+  const afterRoll = await buildAccountState(env, "user_a", nextMonth);
+  expect(afterRoll.upstream?.credits).toMatchObject({ includedMilli: 10_000, usedMilli: 0, leftMilli: 10_000 });
+  expect(afterRoll.hours.usedMilli).toBe(0);
+
+  // An account with no free plan (refused free plan) receives 0 free Upstream credits.
+  sql.exec(`update cloud_accounts set free_refused_at = ${nextMonth} where user_id = 'user_a'`);
+  const refused = await buildAccountState(env, "user_a", nextMonth);
+  expect(refused.upstream?.credits).toMatchObject({ includedMilli: 0, usedMilli: 0, leftMilli: 0 });
+});
+
+it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", async () => {
+  const snapshot = {
+    schemaVersion: 1,
+    generatedAt: "2026-12-22T00:00:00Z",
+    sources: { artificialAnalysis: { fetchedAt: "2026-12-22T00:00:00Z", ok: true }, modelsDev: { fetchedAt: "2026-12-22T00:00:00Z", ok: true } },
+    models: [],
+    agents: [],
+    prices: {
+      "opencode-go": { "glm-5.3": { input: 1, output: 3 }, "deepseek-v4.1-flash": { input: 0.3, output: 1 } },
+      opencode: { "claude-sonnet-5": { input: 3, output: 15 }, "deepseek-v4.1-flash-free": { input: 0, output: 0 } },
+    },
+  };
+  const body = JSON.stringify(snapshot);
+  sql.exec(`insert into model_registry_snapshots (id, generated_at, bytes, etag, body) values (1, ${NOW}, ${body.length}, 'abc', ?)`, body);
+  resetCloudModelCatalogCache();
+  try {
+    const catalog = await cloudModelCatalog(env, "none", NOW);
+    const opencode = catalog.providers.find((provider) => provider.provider === "opencode");
+    const ids = opencode?.models.map((model) => model.id) ?? [];
+    expect(ids).toContain("opencode/opencode-go/glm-5.3");
+    expect(ids).toContain("opencode/opencode-go/deepseek-v4.1-flash");
+    expect(ids).toContain("opencode/opencode/claude-sonnet-5");
+    expect(ids).not.toContain("opencode/opencode/deepseek-v4.1-flash-free");
+  } finally {
+    resetCloudModelCatalogCache();
+  }
 });

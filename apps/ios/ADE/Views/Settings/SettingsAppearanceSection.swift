@@ -74,8 +74,8 @@ extension View {
 /// showing ADE in that mode, with a check under the one in use, as iOS's own
 /// Display settings lay it out. Appearance is per device and never syncs.
 struct SettingsAppearanceSection: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
-  @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @SavedSetting("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 

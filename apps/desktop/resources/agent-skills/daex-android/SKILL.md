@@ -7,6 +7,8 @@ description: "Android app emulator (`daex android`): find/create lane emulator, 
 
 Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`, no `--socket`) on this lane's device only. Never run raw `emulator`, `avdmanager`, `adb kill-server`, `adb emu kill`, or `adb reboot` (read-only `adb -s <serial>` is fine). Never restart adb, accept SDK licences, delete files/caches for disk space, force disk checks, or create a cloud computer. Ask the user to resolve unauthorized devices or before `start --force`.
 
+**Where it runs:** DAEX asks the person itself on one card ("Where should Android work run?") when there is a choice, and their pick covers every build, run and test, helpers included. Just run the command. While the card is open, leave Android work alone and carry on with the rest; the answer reaches you by itself. If the picked place can't do the job: `devices ask android --change --why "<reason>"`. Never suggest another computer in chat.
+
 ## Golden Loop
 1. **Check & boot** (`status` → missing SDK: report `sdk status`; `none`: `device-create --profile medium_phone` or `device-attach`; `off`: `start`; then `launch --gradle` or `install --apk`).
 2. **Observe fast & verify context** (`snapshot --no-screenshot` or `--diff` — `frameSeq`-cached; fresh `--ref`, `--identifier`, `--label`, or `--text`/`--text-match`; points are device pixels).

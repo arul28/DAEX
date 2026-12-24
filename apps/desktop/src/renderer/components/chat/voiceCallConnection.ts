@@ -2,7 +2,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 // ---------------------------------------------------------------------------
 // Module-scoped voice call connection lifecycle & canonical UI action router.
 //
-// Owns live audio media, host sync polling, 30s idle / 10m silent-ceiling
+// Owns live audio media, host sync polling, the 30s idle and 10 minute limit
 // timers, OS sleep/lock hangup, tab/pane persistence (`retainedInWindowCalls`),
 // and cross-window BroadcastChannel handoff OUTSIDE React component mount so
 // switching tabs (Work -> PRs / Lanes / Settings) never drops heartbeats or
@@ -12,13 +12,25 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatGeminiVoiceTranscriptLine,
+  AgentChatVoiceEndCause,
   AgentChatVoiceEndReason,
+  VoiceHangUpReason,
+  AppNavigationTarget,
   OpenProjectBinding,
   VoiceUiAction,
 } from "../../../shared/types";
-import type { VoiceEngine } from "../../../shared/codexVoice";
+import { create } from "zustand";
+import { BRAND } from "../../../shared/brand";
+import { VOICE_CALL_LIMIT_MS, VOICE_CALL_WARNING_MS, type VoiceEngine } from "../../../shared/codexVoice";
+import { machineIdForBinding } from "../../../shared/machineIdentity";
+import { POPOUT_ROUTE_HASH } from "../../../shared/popoutRoute";
+import { parseLoopbackUrl } from "../../../shared/remoteLoopbackUrl";
 import { captureError } from "../../../shared/sentry/capture";
-import { navigateToAppTarget, openUrlInAdeBrowser } from "../../lib/openExternal";
+import { canOpenUrlOnThisMachine, navigateToAppTarget, openUrlInAdeBrowser, tryOpenExternalUrl } from "../../lib/openExternal";
+import { focusWorkSession, openTargetInProject } from "../../lib/workSessionRequests";
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
+import { rootAppStoreApi, selectActiveProjectStateKey, type AppStoreApi } from "../../state/appStore";
+import { showToast } from "../app/toast/toastStore";
 import { nextFilesOpenNonce, requestFilesOpenInTools } from "../files/v2/filesOpenRequests";
 import { requestGitDiffOpenInTools, requestWorkTool } from "../terminals/workToolRequests";
 import type { AgentChatApi } from "./agentChatApi";
@@ -33,15 +45,29 @@ export const LEVEL_TICK_MS = 80;
 export const SPEAKING_THRESHOLD = 0.035;
 /** How long "Speaking" lingers after the model's audio drops, so it does not flicker. */
 export const SPEAKING_HOLD_MS = 450;
-/** Auto-hangup after 30s of quiet when not following a turn started during this call. */
+/**
+ * Quiet speech stays under the level meter's threshold. This is dictation's own
+ * line for sound.
+ */
+const QUIET_SPEECH_RMS = 0.006;
+/**
+ * Auto-hangup after 30s of real silence. Quiet speech, a running lookup, a
+ * followed agent turn and a reconnect are not silence. A muted microphone
+ * counts as silence when nothing else is happening.
+ */
 export const IDLE_HANGUP_MS = 30_000;
 /** Show the quiet countdown on Bar D during the final 10s before idle hangup. */
 export const IDLE_COUNTDOWN_WINDOW_MS = 10_000;
-/** Hard silent ceiling even if a followed agent turn stalls. */
-export const SILENT_CEILING_MS = 10 * 60_000;
+/** A brain that ends the call at the limit itself gets this long to do it. */
+const LIMIT_BACKUP_MS = 5_000;
 /** Keep the last completed lookup line visible on Bar D briefly before collapsing back to 1 row. */
 export const ACTIVITY_LINGER_MS = 5_000;
 export const TRANSFER_TIMEOUT_MS = 12_000;
+/** The brain ends a call it has not heard from for this long (`ORPHAN_AFTER_MS` of each engine's session). */
+const HOST_LOST_MS: Record<VoiceEngine, number> = { daex: 20_000, codex: 15_000 };
+const HOST_RECONNECTING_NOTICE_MS = 6_000;
+/** How long a chat may take to come on screen before the voice says it did not. */
+const SHOW_CHAT_WAIT_MS = 3_000;
 
 export type VoiceBarActivity = {
   kind: "lookup" | "surface" | "handoff";
@@ -80,7 +106,19 @@ export type VoiceUiPatch = {
   speaking?: boolean;
   muted?: boolean;
   idleSecondsLeft?: number | null;
+  /** Set in the last minute before the call's limit. */
+  limitSecondsLeft?: number | null;
+  /** What the person should know about the call itself: a lost link. */
+  notice?: string | null;
   ended?: { error: string | null };
+};
+
+/** Where a call belongs: the top bar leads back there, and the voice opens things there. */
+export type VoiceCallHome = {
+  /** The page of a chat that does not open in Work (a Scout's). */
+  page: AppNavigationTarget | null;
+  /** The project tab the call was made from. Null for a Scout, which has no project. */
+  store: AppStoreApi | null;
 };
 
 export type VoiceConnection = {
@@ -91,10 +129,21 @@ export type VoiceConnection = {
   laneId: string | null;
   provider?: string;
   pin: OpenProjectBinding | null;
+  offSuspend?: () => void;
+  home?: VoiceCallHome;
+  /** The chat's title or the Scout's name, once known. */
+  name?: string | null;
+  /** Reads a chat's title, which can change during the call. */
+  readName?: () => Promise<string | null>;
+  /** The chat's own call bar is on screen, so the top bar needs none. */
+  barOnScreen?: boolean;
   engine: VoiceEngine;
   fallbackFrom: VoiceEngine | null;
   token: string | null;
   startedAt: number;
+  /** Set when the brain warns of the call's limit and ends it there. Then this window only backs it up. */
+  limitMs?: number;
+  limitAnnounced?: boolean;
   /** True once setup succeeded and the call went live (prevents cancelled setups from recording completed calls). */
   wentLive: boolean;
   cancelPendingMint?: () => void;
@@ -113,6 +162,12 @@ export type VoiceConnection = {
   handoffCount: number;
   soundCues: boolean;
   lastActivityAt: number;
+  /** Last moment something held off the idle hang-up without being activity. */
+  notIdleAt?: number;
+  muted?: boolean;
+  runningLookups?: number;
+  /** The audio link to the voice service is being set up again. */
+  reconnecting?: boolean;
   followingCallTurn: boolean;
   activity: VoiceBarActivity | null;
   captions: AgentChatCodexRealtimeCaption[];
@@ -120,9 +175,12 @@ export type VoiceConnection = {
   closed: boolean;
   /** Module-owned teardown of timers/subscriptions attached to this connection. */
   stopLoops?: () => void;
+  /** Sends the usage report that still waits for the final counts of a closed call. */
+  flushSettlement?: () => void;
   endCallTimer?: number;
   onUiUpdate?: (patch: VoiceUiPatch) => void;
-  onUiAction?: (action: VoiceUiAction) => void;
+  /** The chat on screen opens what it can by itself (its own App Control and simulator drawers). */
+  onLocalAction?: (action: VoiceUiAction) => boolean;
 };
 
 /** A single-use cross-window transfer within this desktop. Never persist it or put it in a URL. */
@@ -134,6 +192,7 @@ export type ExistingVoiceCall = {
   fallbackFrom: VoiceEngine | null;
   token: string;
   startedAt: number;
+  limitMs?: number;
   channel: string;
 };
 
@@ -185,69 +244,299 @@ function rms(analyser: AnalyserNode | null, buffer: Float32Array<ArrayBuffer>): 
   return Math.sqrt(sum / buffer.length);
 }
 
+export function isMediaMuted(media: VoiceMedia): boolean {
+  return media.kind === "daex"
+    ? media.handle.isMuted()
+    : !media.stream.getAudioTracks().some((track) => track.enabled);
+}
+
+function setMediaMuted(media: VoiceMedia, muted: boolean): void {
+  if (media.kind === "daex") media.handle.setMuted(muted);
+  else media.stream.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+}
+
 export function sampleLevels(media: VoiceMedia) {
   const buffer = new Float32Array(512);
   let lastSpokeAt = -Infinity;
+  let noiseFloor = Infinity;
+  let voiced = 0;
   return () => {
-    const muted = media.kind === "daex"
-      ? media.handle.isMuted()
-      : !media.stream.getAudioTracks().some((track) => track.enabled);
+    const muted = isMediaMuted(media);
     const micAnalyser = media.kind === "daex" ? media.handle.micAnalyser : media.micAnalyser;
     const speakerAnalyser = media.kind === "daex" ? media.handle.getSpeakerAnalyser() : media.speakerAnalyser;
-    const micLevel = muted ? 0 : Math.min(1, rms(micAnalyser, buffer) / 0.2);
+    const mic = muted ? 0 : rms(micAnalyser, buffer);
+    // Speech rises and falls, a fan does not: only sound well above the room's
+    // own steady noise counts. It has to last a few ticks, so a click or the
+    // countdown's own tone does not.
+    noiseFloor = Math.min(mic, noiseFloor * 1.02 + 0.00001);
+    voiced = mic > Math.max(QUIET_SPEECH_RMS, noiseFloor * 3) ? Math.min(10, voiced + 2) : Math.max(0, voiced - 1);
     const now = performance.now();
     if (rms(speakerAnalyser, buffer) > SPEAKING_THRESHOLD) lastSpokeAt = now;
-    return { muted, micLevel, speaking: now - lastSpokeAt < SPEAKING_HOLD_MS };
+    return { muted, micLevel: Math.min(1, mic / 0.2), heard: voiced >= 8, speaking: now - lastSpokeAt < SPEAKING_HOLD_MS };
   };
 }
 
 /**
  * In-window tab/pane persistence: when a chat composer unmounts because the
  * user switched to PRs, Lanes, or Settings, its live connection parks here with
- * its sync heartbeat, idle/ceiling timers, and OS suspend handler still running.
+ * its sync heartbeat, idle/limit timers, and OS suspend handler still running.
  */
 export const retainedInWindowCalls = new Map<string, VoiceConnection>();
 export const retainedKey = (sessionId: string, machine: string) => `${sessionId}::${machine}`;
 
 const activeConnections = new Set<VoiceConnection>();
-/** Pending async startup attempts (mic acquired / minting / connecting) cancelled on sleep or pagehide. */
-const pendingStartupCancels = new Set<() => void>();
+/** A call that is being set up: microphone, session, connection. Sleep, sign-out and pagehide cancel it. */
+export type PendingVoiceAttempt = {
+  sessionId: string;
+  name: string | null;
+  isScout: boolean;
+  cancel: () => void;
+};
+const pendingAttempts = new Set<PendingVoiceAttempt>();
 /** Deferred DAEX usage/revoke settlements waiting on the 400ms completion drain; flushed synchronously on `pagehide`. */
 const pendingDeferredSettlements = new Set<() => void>();
 
+export function registerPendingVoiceAttempt(attempt: PendingVoiceAttempt): () => void {
+  pendingAttempts.add(attempt);
+  reportCallActive();
+  const offSuspend = window.ade?.voice?.onSystemSuspend?.(attempt.cancel);
+  return () => {
+    pendingAttempts.delete(attempt);
+    reportCallActive();
+    offSuspend?.();
+  };
+}
+
+export function updatePendingVoiceAttemptName(attempt: PendingVoiceAttempt, name: string | null): void {
+  if (attempt.name === name) return;
+  attempt.name = name;
+  if (pendingAttempts.has(attempt)) reportCallActive();
+}
+
+/** The call this window is on. Its chat can be on another page, behind a tab, or closed. */
+export type LiveVoiceCall = {
+  connection: VoiceConnection;
+  sessionId: string;
+  name: string | null;
+  startedAt: number;
+  muted: boolean;
+  barOnScreen: boolean;
+  /** No chat on any page shows it, so the next one to open can take it. */
+  parked: boolean;
+};
+
+export const useLiveVoiceCall = create<{ call: LiveVoiceCall | null }>()(() => ({ call: null }));
+
+function publishCall(connection: VoiceConnection): void {
+  if (!activeConnections.has(connection)) return;
+  useLiveVoiceCall.setState({
+    call: {
+      connection,
+      sessionId: connection.sessionId,
+      name: connection.name?.trim() || null,
+      startedAt: connection.startedAt,
+      muted: Boolean(connection.muted),
+      barOnScreen: Boolean(connection.barOnScreen),
+      parked: retainedInWindowCalls.get(retainedKey(connection.sessionId, connection.machine)) === connection,
+    },
+  });
+}
+
+function refreshCallName(connection: VoiceConnection): void {
+  void connection.readName?.().then((name) => {
+    if (!name || name === connection.name) return;
+    connection.name = name;
+    publishCall(connection);
+    reportCallActive();
+  });
+}
+
+export function setCallBarOnScreen(connection: VoiceConnection, onScreen: boolean): void {
+  if (Boolean(connection.barOnScreen) === onScreen) return;
+  connection.barOnScreen = onScreen;
+  publishCall(connection);
+  if (!onScreen) refreshCallName(connection);
+}
+
+/** The chat that showed the call left the page. The call goes on. */
+export function parkCall(connection: VoiceConnection): void {
+  connection.onUiUpdate = undefined;
+  connection.onLocalAction = undefined;
+  connection.barOnScreen = false;
+  retainedInWindowCalls.set(retainedKey(connection.sessionId, connection.machine), connection);
+  publishCall(connection);
+  refreshCallName(connection);
+}
+
+/** The parked call of a chat that is on a page again, or null. */
+export function takeParkedCall(key: string): VoiceConnection | null {
+  const parked = retainedInWindowCalls.get(key);
+  if (!parked || parked.closed) return null;
+  retainedInWindowCalls.delete(key);
+  publishCall(parked);
+  return parked;
+}
+
+/** Called for every change of the microphone, from the call bar, the top bar or another window. */
+export function noteCallMuted(connection: VoiceConnection, muted: boolean): void {
+  if (connection.muted === muted) return;
+  const wasMuted = Boolean(connection.muted);
+  connection.muted = muted;
+  // Unmuting is the person coming back.
+  if (wasMuted && !muted) {
+    connection.lastActivityAt = Date.now();
+    connection.onUiUpdate?.({ muted, idleSecondsLeft: null });
+  } else {
+    connection.onUiUpdate?.({ muted });
+  }
+  publishCall(connection);
+}
+
+export function toggleCallMute(connection: VoiceConnection): void {
+  if (connection.remote) {
+    noteCallMuted(connection, !connection.muted);
+    connection.remote.postMessage("toggle");
+    return;
+  }
+  if (!connection.media) return;
+  const muted = !isMediaMuted(connection.media);
+  setMediaMuted(connection.media, muted);
+  noteCallMuted(connection, muted);
+}
+
+/** A chat's title is quoted, so it reads as one thing in a sentence. */
+export function spokenCallName(name: string | null | undefined, isScout: boolean): string {
+  const text = name?.trim();
+  if (!text) return isScout ? `a ${BRAND.BOT_NOUN}` : "another chat";
+  return isScout ? text : `“${text}”`;
+}
+
+/** The call that a call with this chat would end: a live one, or one that is still connecting. */
+export function callInTheWay(sessionId: string): { who: string; live: boolean } | null {
+  for (const { sessionId: other, name, home } of activeConnections) {
+    if (other !== sessionId) return { who: spokenCallName(name, Boolean(home?.page)), live: true };
+  }
+  for (const { sessionId: other, name, isScout } of pendingAttempts) {
+    if (other !== sessionId) return { who: spokenCallName(name, isScout), live: false };
+  }
+  return null;
+}
+
+const WEB_CALL_SYNC_CHANNEL = "daex:voice-calls:v1";
+const WEB_CALL_QUERY_TIMEOUT_MS = 80;
+let webCallSyncChannel: BroadcastChannel | null = null;
+const webCallQueryWaiters = new Map<string, {
+  excludeSessionId: string;
+  resolve: (call: { sessionId: string; who: string; live: boolean }) => void;
+}>();
+
+function currentWindowCall(): { sessionId: string; who: string; live: boolean } | null {
+  const [call] = activeConnections;
+  if (call) return { sessionId: call.sessionId, who: spokenCallName(call.name, Boolean(call.home?.page)), live: true };
+  const [attempt] = pendingAttempts;
+  if (attempt) return { sessionId: attempt.sessionId, who: spokenCallName(attempt.name, attempt.isScout), live: false };
+  return null;
+}
+
+function getWebCallSyncChannel(): BroadcastChannel | null {
+  if (!isWebClientMode() || typeof BroadcastChannel === "undefined") return null;
+  if (webCallSyncChannel) return webCallSyncChannel;
+  try {
+    const channel = new BroadcastChannel(WEB_CALL_SYNC_CHANNEL);
+    channel.onmessage = ({ data }) => {
+      if (!data || typeof data !== "object") return;
+      if (data.type === "query" && typeof data.id === "string") {
+        const active = currentWindowCall();
+        if (active) channel.postMessage({ type: "reply", id: data.id, ...active });
+      } else if (
+        data.type === "reply"
+        && typeof data.id === "string"
+        && typeof data.sessionId === "string"
+        && typeof data.who === "string"
+      ) {
+        const waiter = webCallQueryWaiters.get(data.id);
+        if (waiter && data.sessionId !== waiter.excludeSessionId) {
+          webCallQueryWaiters.delete(data.id);
+          waiter.resolve({ sessionId: data.sessionId, who: data.who, live: data.live !== false });
+        }
+      } else if (data.type === "cancel-pending") {
+        cancelAllPendingAttempts();
+      } else if (data.type === "end") {
+        cancelAllPendingAttempts();
+        for (const conn of new Set([...activeConnections, ...retainedInWindowCalls.values()])) {
+          closeConnection(conn, true, "user", null, false);
+        }
+      }
+    };
+    webCallSyncChannel = channel;
+    return channel;
+  } catch {
+    return null;
+  }
+}
+
+/** The same for the app's other windows (desktop) or other browser tabs (web). */
+export async function callInOtherWindow(sessionId: string): Promise<{ sessionId: string; who: string; live: boolean } | null> {
+  if (isWebClientMode()) {
+    const channel = getWebCallSyncChannel();
+    if (!channel) return null;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const found = await new Promise<{ sessionId: string; who: string; live: boolean } | null>((resolve) => {
+      const timer = window.setTimeout(() => {
+        webCallQueryWaiters.delete(id);
+        resolve(null);
+      }, WEB_CALL_QUERY_TIMEOUT_MS);
+      webCallQueryWaiters.set(id, {
+        excludeSessionId: sessionId,
+        resolve: (call) => {
+          window.clearTimeout(timer);
+          resolve(call);
+        },
+      });
+      channel.postMessage({ type: "query", id });
+    });
+    return found;
+  }
+  const call = await window.ade?.voice?.callInOtherWindow?.().catch(() => null);
+  // The same chat's call just moves here.
+  return call && call.sessionId !== sessionId
+    ? { sessionId: call.sessionId, who: call.who, live: call.live !== false }
+    : null;
+}
+
 let musicHeld = false;
-/** The Music player on this computer is quiet from the moment the mic opens until the call ends. */
+/** The music on this computer is quiet from the moment the mic opens until the call ends. */
 function holdMusic(): void {
-  const inCall = pendingStartupCancels.size > 0 || activeConnections.size > 0;
+  const inCall = pendingAttempts.size > 0 || activeConnections.size > 0;
   if (inCall === musicHeld) return;
   musicHeld = inCall;
   void window.ade?.music?.hold(inCall).catch(() => {});
 }
 
-let offSuspend: (() => void) | undefined;
-export function registerPendingVoiceAttempt(cancel: () => void, pin?: OpenProjectBinding | null): () => void {
-  // Refresh even when the federated proxy is unchanged. The previous call
-  // might have belonged to a different computer.
-  offSuspend?.();
-  offSuspend = window.ade?.voice?.onSystemSuspend?.(suspendVoice, pin);
-  pendingStartupCancels.add(cancel);
+/** Main holds an update's restart while a call runs or connects. The web coordinates across tabs via BroadcastChannel. */
+function reportCallActive(): void {
   holdMusic();
-  return () => {
-    pendingStartupCancels.delete(cancel);
-    // The call this attempt became is added in the same moment.
-    window.setTimeout(holdMusic, 0);
-  };
+  if (isWebClientMode()) {
+    if (currentWindowCall()) getWebCallSyncChannel();
+    return;
+  }
+  const active = currentWindowCall();
+  window.ade?.app?.reportVoiceCallActive?.(Boolean(active), active ?? undefined);
 }
 
-function cancelAllPendingAttempts(): void {
-  for (const cancel of [...pendingStartupCancels]) {
-    pendingStartupCancels.delete(cancel);
+globalVoiceRecorder.callInProgress = () => activeConnections.size > 0 || pendingAttempts.size > 0;
+
+export function cancelAllPendingAttempts(): void {
+  const hadAttempts = pendingAttempts.size > 0;
+  for (const attempt of [...pendingAttempts]) {
+    pendingAttempts.delete(attempt);
     try {
-      cancel();
+      attempt.cancel();
     } catch {
       // Best-effort cancellation during sleep/pagehide.
     }
   }
+  if (hadAttempts) reportCallActive();
 }
 
 export function releaseMedia(media: VoiceMedia): void {
@@ -269,6 +558,7 @@ const ZERO_USAGE: GeminiVoiceUsageCounters = {
   cachedInputTokens: 0,
   outputAudioTokens: 0,
   outputTextTokens: 0,
+  groundedSearches: 0,
 };
 
 function settleDaexUsageAndRevoke(
@@ -331,7 +621,7 @@ function settleAndStopCall(
   }
 
   if (notifyBrain && token) {
-    void withChatPin(pin, (chatPin) => api.codex.realtimeStop({ sessionId, token }, chatPin))
+    void withChatPin(pin, (chatPin) => api.codex.realtimeStop({ sessionId, token, endReason, error }, chatPin))
       .catch((err: unknown) => reportVoiceIpcFailure("codex_stop", err, "codex"));
   }
   if (!connection.wentLive) return;
@@ -373,18 +663,13 @@ export function closeConnection(
   }
   connection.stopLoops?.();
   connection.stopLoops = undefined;
-  holdMusic();
 
   // Snapshot media, duration, and remote flag BEFORE releasing/clearing so
   // revokeToken and reportUsage always receive real DAEX session details
   // and transferred calls never double-stop.
   const capturedMedia = connection.media;
   const durationSeconds = Math.max(0, Math.round((Date.now() - connection.startedAt) / 1000));
-  const wasMuted = capturedMedia?.kind === "daex"
-    ? capturedMedia.handle.isMuted()
-    : capturedMedia
-      ? !capturedMedia.stream.getAudioTracks().some((t) => t.enabled)
-      : false;
+  const wasMuted = capturedMedia ? isMediaMuted(capturedMedia) : false;
   const hadRemote = Boolean(connection.remote);
 
   if (playCue) {
@@ -405,6 +690,8 @@ export function closeConnection(
         if (settled) return;
         settled = true;
         pendingDeferredSettlements.delete(flushSettlement);
+        connection.flushSettlement = undefined;
+        releaseSuspend(connection);
         settleDaexUsageAndRevoke(
           connection,
           capturedMedia,
@@ -414,13 +701,14 @@ export function closeConnection(
         );
       };
       pendingDeferredSettlements.add(flushSettlement);
+      connection.flushSettlement = flushSettlement;
       void capturedMedia.handle.close().catch(() => {}).finally(flushSettlement);
     } else {
       releaseMedia(capturedMedia);
     }
   }
   if (connection.remote) {
-    connection.remote.postMessage("stop");
+    connection.remote.postMessage({ type: "stop", notifyHost, endReason, error });
     connection.remote.close();
     connection.remote = undefined;
   }
@@ -430,13 +718,66 @@ export function closeConnection(
     const capturedUsage = capturedMedia?.kind === "daex" ? capturedMedia.handle.getUsage() : null;
     settleAndStopCall(connection, capturedMedia, capturedUsage, notifyHost, endReason, error, deferDaexSettlement);
   }
+  // A sign-out that comes before the usage report is out must still send it.
+  if (!deferDaexSettlement) releaseSuspend(connection);
   const notifyUi = connection.onUiUpdate;
   connection.onUiUpdate = undefined;
   notifyUi?.({ ended: { error } });
+  if (endReason === "ceiling_timeout") {
+    showToast({
+      id: "voice-call-ended",
+      tone: "info",
+      title: "Call ended",
+      message: `Calls last ${VOICE_CALL_LIMIT_MS / 60_000} minutes. Call again to keep talking.`,
+    });
+  } else if (error && connection.wentLive && !connection.barOnScreen) {
+    // The chat that would say why is not on screen.
+    showToast({ id: "voice-call-ended", tone: "warning", title: "Call ended", message: error });
+  }
+}
+
+function releaseSuspend(connection: VoiceConnection): void {
+  connection.offSuspend?.();
+  connection.offSuspend = undefined;
+}
+
+export function cancelPendingCallsInOtherWindows(): void {
+  if (isWebClientMode()) getWebCallSyncChannel()?.postMessage({ type: "cancel-pending" });
+  else window.ade?.voice?.endCallsInOtherWindows?.();
+}
+
+/** One live call per window: ends every other one, on screen or parked. */
+export function closeOtherLiveCalls(keep: VoiceConnection): void {
+  for (const conn of new Set([...activeConnections, ...retainedInWindowCalls.values()])) {
+    if (conn !== keep) closeConnection(conn, true, "user", null, false);
+  }
+  if (isWebClientMode()) getWebCallSyncChannel()?.postMessage({ type: "end" });
+  else window.ade?.voice?.endCallsInOtherWindows?.();
+}
+
+/** How to report a call the brain ended by itself. An older brain gives no cause. */
+function endedByHost(state: { endCause?: AgentChatVoiceEndCause; error: string | null }): {
+  endReason: AgentChatVoiceEndReason;
+  error: string | null;
+} {
+  if (state.endCause === "replaced") return { endReason: "error", error: "This call moved to another window or device." };
+  if (state.endCause === "unknown_session") return { endReason: "error", error: `The computer running this chat restarted ${BRAND.NAME}.` };
+  return { endReason: state.endCause ?? (state.error ? "error" : "user"), error: state.error };
+}
+
+/** For a brain that does not know the limit. ChatGPT takes no such text, so there only the call bar says it. */
+function announceLimit(connection: VoiceConnection): void {
+  if (connection.media?.kind !== "daex" || connection.reconnecting) return;
+  connection.limitAnnounced = true;
+  connection.lastActivityAt = Date.now();
+  void connection.media.handle.sendInput(
+    "queue",
+    "[DAEX UPDATE — say this briefly to the user]: This call ends in one minute. You can call back right after.",
+  ).then((sent) => { connection.limitAnnounced = sent; });
 }
 
 /**
- * Starts connection-owned level/idle/ceiling timers and host sync polling so
+ * Starts connection-owned level/idle/limit timers and host sync polling so
  * parked calls stay alive across tab/pane switches and clean up reliably even
  * if the composer is unmounted.
  */
@@ -445,45 +786,67 @@ export function startConnectionLoops(connection: VoiceConnection): void {
   connection.stopLoops?.();
   let stopped = false;
   let syncInFlight = false;
+  let lastSyncAt = Date.now();
+  let countingDown = false;
   const sample = connection.media ? sampleLevels(connection.media) : null;
 
   const tickTimer = window.setInterval(() => {
     if (stopped || connection.closed) return;
     const now = Date.now();
-    let micLevel: number | undefined;
-    let speaking: boolean | undefined;
-    if (sample) {
-      const levels = sample();
-      micLevel = levels.micLevel;
-      speaking = levels.speaking;
-      if (levels.speaking || levels.micLevel > 0.16) {
-        connection.lastActivityAt = now;
-      }
+    const levels = sample?.();
+    if (levels) {
+      noteCallMuted(connection, levels.muted);
+      if (levels.speaking || levels.micLevel > 0.16) connection.lastActivityAt = now;
     }
-    const silentMs = now - connection.lastActivityAt;
-    if (silentMs >= SILENT_CEILING_MS) {
+    if (
+      levels?.heard || connection.runningLookups
+      || connection.followingCallTurn || connection.reconnecting
+    ) {
+      connection.notIdleAt = now;
+    }
+
+    const limitLeft = connection.startedAt + (connection.limitMs ?? VOICE_CALL_LIMIT_MS) - now;
+    if (limitLeft <= (connection.limitMs ? -LIMIT_BACKUP_MS : 0)) {
       closeConnection(connection, true, "ceiling_timeout", null, true);
       return;
     }
-    let idleSecondsLeft: number | null = null;
-    if (!connection.followingCallTurn) {
-      const remaining = IDLE_HANGUP_MS - silentMs;
-      if (remaining <= 0) {
-        closeConnection(connection, true, "idle_timeout", null, true);
-        return;
-      }
-      if (remaining <= IDLE_COUNTDOWN_WINDOW_MS) {
-        idleSecondsLeft = Math.ceil(remaining / 1000);
-      }
+    const lastMinute = limitLeft <= VOICE_CALL_LIMIT_MS - VOICE_CALL_WARNING_MS;
+    if (lastMinute && !connection.limitMs && !connection.limitAnnounced) announceLimit(connection);
+    // Counted from the last moment that was not idle, so the voice still gets
+    // its 30s to report after a long lookup or agent turn.
+    const idleLeft = IDLE_HANGUP_MS - (now - Math.max(connection.lastActivityAt, connection.notIdleAt ?? 0));
+    if (idleLeft <= 0) {
+      closeConnection(connection, true, "idle_timeout", null, true);
+      return;
     }
+    const idleSecondsLeft = idleLeft <= IDLE_COUNTDOWN_WINDOW_MS ? Math.ceil(idleLeft / 1000) : null;
+
+    // A lookup can hold back the next sync. The brain waits for it too.
+    if (connection.runningLookups) lastSyncAt = now;
+    const unheardMs = now - lastSyncAt;
+    if (unheardMs >= HOST_LOST_MS[connection.engine]) {
+      closeConnection(connection, true, "error", "Lost connection to this chat's computer.", true);
+      return;
+    }
+    const notice = unheardMs >= HOST_RECONNECTING_NOTICE_MS
+      ? "Reconnecting to this chat's computer…"
+      : connection.reconnecting
+        ? "Reconnecting…"
+        : null;
+
+    const ending = idleSecondsLeft != null;
+    if (ending && !countingDown) playVoiceCue("ending", { enabled: connection.soundCues });
+    countingDown = ending;
+
     if (connection.activity && !connection.activity.running && now - connection.activity.updatedAt > ACTIVITY_LINGER_MS) {
       connection.activity = null;
       connection.onUiUpdate?.({ activity: null });
     }
     connection.onUiUpdate?.({
-      ...(micLevel !== undefined ? { micLevel } : {}),
-      ...(speaking !== undefined ? { speaking } : {}),
+      ...(levels ? { micLevel: levels.micLevel, speaking: levels.speaking } : {}),
       idleSecondsLeft,
+      limitSecondsLeft: lastMinute ? Math.max(0, Math.ceil(limitLeft / 1000)) : null,
+      notice,
     });
   }, LEVEL_TICK_MS);
 
@@ -527,7 +890,8 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         }
         connection.remote?.postMessage("attached");
         if (sync.status === "ended") {
-          closeConnection(connection, false, sync.error ? "error" : "user", sync.error, true);
+          const { endReason, error } = endedByHost(sync);
+          closeConnection(connection, false, endReason, error, true);
           return;
         }
         connection.working = sync.working;
@@ -535,10 +899,12 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.handoffCount = sync.handoffs;
         connection.onUiUpdate?.({ working: sync.working });
         if (sync.pendingInputs.length && connection.media?.kind === "daex") {
+          // Kept: a call that ends between two sends clears `connection.media`.
+          const { handle } = connection.media;
           for (const item of sync.pendingInputs) {
             if (item.seq != null && item.seq <= connection.ackedOutboundSeq) continue;
             if (item.mode === "queue") connection.lastActivityAt = Date.now();
-            const accepted = await connection.media.handle.sendInput(item.mode, item.text);
+            const accepted = await handle.sendInput(item.mode, item.text);
             if (!accepted) break;
             if (item.seq != null && item.seq > connection.ackedOutboundSeq) {
               connection.ackedOutboundSeq = item.seq;
@@ -554,7 +920,8 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.syncErrorReported = false;
         connection.remote?.postMessage("attached");
         if (state.status === "ended") {
-          closeConnection(connection, false, state.error ? "error" : "user", state.error, true);
+          const { endReason, error } = endedByHost(state);
+          closeConnection(connection, false, endReason, error, true);
           return;
         }
         connection.working = state.working;
@@ -566,16 +933,14 @@ export function startConnectionLoops(connection: VoiceConnection): void {
           connection.followingCallTurn = false;
         }
         if (!sameCaptions(connection.captions, state.captions)) {
+          connection.lastActivityAt = Date.now();
           connection.captions = state.captions;
           connection.onUiUpdate?.({ captions: state.captions });
         }
         connection.onUiUpdate?.({ working: state.working });
       }
+      lastSyncAt = Date.now();
     } catch (error) {
-      if (isWebClientMode()) {
-        closeConnection(connection, true, "error", "Lost connection to the voice session.");
-        return;
-      }
       if (!connection.syncErrorReported) {
         connection.syncErrorReported = true;
         reportVoiceIpcFailure("state_sync", error, connection.engine);
@@ -599,15 +964,30 @@ export function startConnectionLoops(connection: VoiceConnection): void {
     if (document.visibilityState === "visible") void pollHost();
   };
   document.addEventListener("visibilitychange", onVisibility);
+  // Only an unplugged or revoked microphone fires this, never our own `stop()`.
+  const onMicEnded = () => closeConnection(connection, true, "error", "Your microphone was disconnected.", true);
+  const micStream = connection.media?.kind === "daex" ? connection.media.handle.stream : connection.media?.stream;
+  const micTracks = micStream?.getAudioTracks() ?? [];
+  for (const track of micTracks) track.addEventListener("ended", onMicEnded);
 
+  // Not tied to the call's computer: on the web a sign-out has to end the call
+  // also while that computer is not connected.
+  connection.offSuspend ??= window.ade?.voice?.onSystemSuspend?.(
+    ({ reason }) => suspendCall(connection, reason),
+  );
   activeConnections.add(connection);
-  holdMusic();
+  reportCallActive();
+  publishCall(connection);
+  refreshCallName(connection);
   connection.stopLoops = () => {
     stopped = true;
     activeConnections.delete(connection);
+    if (useLiveVoiceCall.getState().call?.connection === connection) useLiveVoiceCall.setState({ call: null });
+    reportCallActive();
     window.clearInterval(tickTimer);
     window.clearInterval(syncTimer);
     document.removeEventListener("visibilitychange", onVisibility);
+    for (const track of micTracks) track.removeEventListener("ended", onMicEnded);
     unsubscribeEvents?.();
   };
 }
@@ -617,115 +997,193 @@ export function retainMediaAcrossWindows(connection: VoiceConnection, media: Voi
   const sample = sampleLevels(media);
   let lastRead = Date.now();
   let closed = false;
-  const close = () => {
+  const close = (
+    notifyHost = true,
+    endReason: AgentChatVoiceEndReason = "user",
+    error: string | null = null,
+  ) => {
     if (closed) return;
     closed = true;
     window.clearInterval(timer);
-    window.removeEventListener("pagehide", close);
+    window.removeEventListener("pagehide", onPageHide);
     if (media.kind === "codex") media.pc.onconnectionstatechange = null;
     const usage = media.kind === "daex" ? media.handle.getUsage() : null;
     releaseMedia(media);
     port.postMessage("ended");
     port.close();
-    settleAndStopCall(connection, media, usage, true, "user", null);
+    settleAndStopCall(connection, media, usage, notifyHost, endReason, error);
   };
+  const onPageHide = () => close(true, "user", null);
   const timer = window.setInterval(() => {
-    if (Date.now() - lastRead > TRANSFER_TIMEOUT_MS) close();
+    if (Date.now() - lastRead > TRANSFER_TIMEOUT_MS) close(true, "error", "The voice window went away.");
     else port.postMessage(sample());
   }, LEVEL_TICK_MS);
   port.onmessage = ({ data }) => {
-    if (data === "stop") close();
-    if (data === "attached") lastRead = Date.now();
-    if (data === "toggle") {
-      const nextMuted = !sample().muted;
-      if (media.kind === "daex") media.handle.setMuted(nextMuted);
-      else media.stream.getAudioTracks().forEach((track) => { track.enabled = !nextMuted; });
+    if (data === "stop") close(true, "user", null);
+    else if (typeof data === "object" && data && data.type === "stop") {
+      close(
+        data.notifyHost !== false,
+        typeof data.endReason === "string" ? data.endReason as AgentChatVoiceEndReason : "user",
+        typeof data.error === "string" ? data.error : null,
+      );
+    } else if (data === "attached") lastRead = Date.now();
+    else if (data === "toggle") {
+      setMediaMuted(media, !isMediaMuted(media));
+      port.postMessage(sample());
     }
   };
   if (media.kind === "codex") {
-    media.pc.onconnectionstatechange = () => { if (media.pc.connectionState === "failed") close(); };
+    media.pc.onconnectionstatechange = () => { if (media.pc.connectionState === "failed") close(true, "error", "Voice connection failed."); };
   }
-  window.addEventListener("pagehide", close);
+  window.addEventListener("pagehide", onPageHide);
 }
+
+/** Brings the call's own chat, or the Scout's page, on screen. */
+export function returnToCall({ home, sessionId, laneId, pin }: VoiceConnection): void {
+  const project = home?.store?.getState();
+  if (home?.page) {
+    void openTargetInProject(home.page, project?.projectBinding);
+    return;
+  }
+  if (inPopoutWindow()) {
+    navigateToAppTarget({ kind: "work", sessionId, laneId });
+    return;
+  }
+  focusWorkSession(sessionId, laneId, pin, project ? projectScopeKey(project) : undefined);
+  void openTargetInProject({ kind: "work" }, project?.projectBinding);
+}
+
+/** A popped-out chat has no pages and no tools: the main window opens things for it. */
+const inPopoutWindow = () => window.location.hash.startsWith(POPOUT_ROUTE_HASH);
+
+/** Routes are in the hash in the packaged app, in the path on the web. */
+const onWorkPage = () => /^#?\/work(?:[/?]|$)/.test(window.location.hash || window.location.pathname);
+
+type ProjectState = ReturnType<AppStoreApi["getState"]>;
+const projectScopeKey = (project: ProjectState) => project.projectBinding?.key?.trim() || project.project?.rootPath?.trim() || null;
+
+/** Shows the call's chat in Work, where the tools open beside it. False when it did not come on screen. */
+async function showCallInWork(connection: VoiceConnection, project: ProjectState): Promise<boolean> {
+  // The Focus grid has no tools pane.
+  const viewKey = selectActiveProjectStateKey(project);
+  const inGrid = Boolean(viewKey && project.workViewByProject[viewKey]?.workFocusGrid);
+  if (connection.barOnScreen && !inGrid && onWorkPage()) return true;
+  if (inGrid) project.setWorkViewState(viewKey, { workFocusGrid: false });
+  returnToCall(connection);
+  const giveUpAt = Date.now() + SHOW_CHAT_WAIT_MS;
+  while (!connection.closed && Date.now() < giveUpAt) {
+    await new Promise((resolve) => window.setTimeout(resolve, 200));
+    if (connection.barOnScreen && onWorkPage()) return true;
+  }
+  return false;
+}
+
+async function openInProject(target: AppNavigationTarget, connection: VoiceConnection, project: ProjectState): Promise<boolean> {
+  if (inPopoutWindow()) {
+    const result = await window.ade?.popout?.window
+      .openInMain({ kind: "target", target, projectKey: (connection.pin ?? project.projectBinding)?.key ?? null })
+      .catch(() => null);
+    return result?.ok === true;
+  }
+  await openTargetInProject(target, project.projectBinding);
+  const front = rootAppStoreApi.getState();
+  return front.projectBinding?.key === project.projectBinding?.key;
+}
+
+const PANEL_TOOLS = {
+  browser: "browser",
+  app_control: "app-control",
+  ios: "ios",
+  android: "android",
+  files: "files",
+  git: "git",
+} as const;
 
 /**
- * Canonical renderer execution for `navigate_ui` actions returned by DAEX Voice.
- * Uses DAEX's real request channels (`requestWorkTool`, `requestFilesOpenInTools`,
- * built-in browser panel, and hash routing) so every advertised action works.
+ * Carries out a `navigate_ui` action of the voice, in the project and beside
+ * the chat of the call, wherever the person is now. Null once it opened, or
+ * why it did not: the voice says that instead of "done".
  */
-export function executeVoiceUiAction(
-  action: VoiceUiAction,
-  context: {
-    sessionId?: string | null;
-    laneId: string | null;
-    pin: OpenProjectBinding | null;
-    isRetained?: () => boolean;
-    onLocalAction?: (action: VoiceUiAction) => boolean;
-  },
-): void {
-  if (context.onLocalAction?.(action)) return;
+export async function executeVoiceUiAction(connection: VoiceConnection, action: VoiceUiAction): Promise<string | null> {
+  const { home, laneId, pin } = connection;
+  const project = home?.store?.getState();
+  const popout = inPopoutWindow();
+
+  if (action.kind === "open_url") {
+    // A browser blocks a page that opens without a click.
+    if (isWebClientMode()) return "Links can't open from a call on the web. Say the address instead.";
+    if (!project || home?.page || popout) {
+      if (!canOpenUrlOnThisMachine(action.url, { runtimePin: pin }) || (!project && parseLoopbackUrl(action.url))) {
+        return "That address only works on the chat's own computer.";
+      }
+      return await tryOpenExternalUrl(action.url) ? null : "The browser did not open.";
+    }
+  }
+  if (!project) return `A call with a ${BRAND.BOT_NOUN} can only open web pages. Say where to find it instead.`;
+
+  if (action.kind === "open_pr") {
+    const opened = await openInProject(
+      action.prNumber ? { kind: "pr", prNumber: action.prNumber } : { kind: "route", route: "/prs" },
+      connection,
+      project,
+    );
+    return opened ? null : "The pull request did not open.";
+  }
+  if (action.kind === "switch_lane") {
+    const known = project.lanes.some((lane) => lane.id === action.laneId)
+      || Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
+        .some((machine) => machine.lanes.some((lane) => lane.id === action.laneId));
+    if (!known) return "That lane is not in this chat's project.";
+    const opened = await openInProject({ kind: "lane", laneId: action.laneId, machineId: machineIdForBinding(pin ?? project.projectBinding) }, connection, project);
+    return opened ? null : "The lane did not open.";
+  }
+  if (popout) {
+    if (action.kind === "open_file") {
+      const opened = await openInProject({
+        kind: "file",
+        path: action.path.replace(/\\/g, "/"),
+        ...(action.line ? { line: action.line } : {}),
+        laneId,
+        filesPin: pin,
+      }, connection, project);
+      return opened ? null : "The file did not open.";
+    }
+    return "This chat is in its own small window, which has no tools. They open once the chat is back in the main window.";
+  }
+  if (home?.page) return "That can't open beside this chat. Say where to find it instead.";
+
+  if (!await showCallInWork(connection, project)) return "This chat could not come on screen, so nothing opened.";
+  const scopeKey = projectScopeKey(project);
   switch (action.kind) {
-    case "open_url": {
-      openUrlInAdeBrowser(action.url, { runtimePin: context.pin });
-      return;
-    }
-    case "open_pr": {
-      window.location.hash = action.prNumber
-        ? `#/prs?pr=${encodeURIComponent(String(action.prNumber))}`
-        : "#/prs";
-      return;
-    }
-    case "switch_lane": {
-      window.location.hash = `#/lanes?laneId=${encodeURIComponent(action.laneId)}&focus=single`;
-      return;
-    }
-    case "open_file": {
-      const normalized = action.path.replace(/\\/g, "/");
+    case "open_url":
+      openUrlInAdeBrowser(action.url, { runtimePin: pin });
+      return null;
+    case "open_file":
       requestFilesOpenInTools({
-        path: normalized,
-        laneId: context.laneId,
-        pin: context.pin,
+        path: action.path.replace(/\\/g, "/"),
+        laneId,
+        pin,
         pathType: "file",
         ...(action.line ? { line: action.line } : {}),
+        projectScopeKey: scopeKey,
         nonce: nextFilesOpenNonce(),
       });
-      requestWorkTool("files");
-      return;
-    }
-    case "open_diff": {
-      const retained = Boolean(context.isRetained?.());
-      requestGitDiffOpenInTools(action.path ?? null, context.laneId, context.pin, { openTool: !retained });
-      if (retained && context.sessionId) {
-        navigateToAppTarget({
-          kind: "work",
-          sessionId: context.sessionId,
-          laneId: context.laneId,
-          ...(context.pin?.kind === "remote" ? { accountMachineKey: context.pin.targetId } : {}),
-        });
-      }
-      return;
-    }
-    case "open_panel": {
+      requestWorkTool("files", scopeKey);
+      return null;
+    case "open_diff":
+      requestGitDiffOpenInTools(action.path ?? null, laneId, pin, { projectScopeKey: scopeKey });
+      return null;
+    case "open_panel":
+      if (connection.onLocalAction?.(action)) return null;
+      requestWorkTool(PANEL_TOOLS[action.panel], scopeKey);
       if (action.panel === "browser") {
-        requestWorkTool("browser");
-        void window.ade?.builtInBrowser?.showPanel?.({}, context.pin ?? undefined).catch(() => {});
-      } else if (action.panel === "app_control") {
-        requestWorkTool("app-control");
-      } else if (action.panel === "ios") {
-        requestWorkTool("ios");
-      } else if (action.panel === "android") {
-        requestWorkTool("android");
-      } else if (action.panel === "files") {
-        requestWorkTool("files");
-      } else if (action.panel === "git") {
-        requestWorkTool("git");
+        void window.ade?.builtInBrowser?.showPanel?.({}, pin ?? undefined).catch(() => {});
       }
-      return;
-    }
+      return null;
   }
 }
 
-// Single window-level lifecycle listeners: end active, parked, and connecting calls on pagehide or OS sleep/lock.
+// The window goes away: end active, parked, and connecting calls.
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
     pageUnloading = true;
@@ -741,13 +1199,17 @@ if (typeof window !== "undefined") {
   window.addEventListener("pageshow", () => { pageUnloading = false; });
 }
 
-function suspendVoice(): void {
-  cancelAllPendingAttempts();
-  for (const flush of [...pendingDeferredSettlements]) {
-    try { flush(); } catch { /* A failed settlement must not leave another microphone running. */ }
-  }
-  for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
-    closeConnection(conn, true, "system_sleep", null, false, isWebClientMode());
-  }
-  retainedInWindowCalls.clear();
+/** This computer sleeps or locks, or the account that pays for this call signed out. */
+function suspendCall(connection: VoiceConnection, reason: VoiceHangUpReason): void {
+  if (reason === "switched") return closeConnection(connection, true, "user", null, false);
+  const signedOut = reason === "signed-out";
+  connection.flushSettlement?.();
+  closeConnection(
+    connection,
+    true,
+    signedOut ? "error" : "system_sleep",
+    signedOut ? `The call ended because you signed out of ${BRAND.NAME}.` : null,
+    false,
+    isWebClientMode(),
+  );
 }

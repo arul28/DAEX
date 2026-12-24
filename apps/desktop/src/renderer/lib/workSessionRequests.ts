@@ -144,6 +144,10 @@ export async function openTargetInProject(
         return;
       }
       if ((rootAppStoreApi.getState().projectBinding?.key ?? null) !== projectBinding.key) return;
+    } else if (store.isNewTabOpen) {
+      store.cancelNewTab();
+    } else if (store.showWelcome) {
+      store.setShowWelcome(false);
     }
   }
   navigateToAppTarget(target);

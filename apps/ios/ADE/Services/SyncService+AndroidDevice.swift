@@ -14,7 +14,6 @@ struct AndroidDeviceStatus: Codable, Equatable {
   /// Why this machine cannot run the emulator at all, in the host's words.
   /// Null when it can.
   var unavailable: String?
-  var sdkFound: Bool?
   /// The lane's AVD. Null when the lane has no Android device.
   var device: AndroidDeviceStatusDevice?
   var error: AndroidDeviceStatusError?

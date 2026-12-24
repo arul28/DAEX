@@ -213,6 +213,7 @@ final class ChatThreadEngineTests: XCTestCase {
     resumeKind: String? = nil,
     gap: Bool = false,
     pinned: [ChatThreadLiveEvent] = [],
+    pinnedAuthoritative: Bool = false,
     hasOlder: Bool? = false,
     tailStartOffset: Int? = nil
   ) -> ChatThreadIngest {
@@ -220,6 +221,7 @@ final class ChatThreadEngineTests: XCTestCase {
       sessionId: sessionId,
       events: events,
       pinnedEvents: pinned,
+      pinnedEventsAuthoritative: pinnedAuthoritative,
       resumed: resumed,
       resumeKind: resumeKind,
       gap: gap,
@@ -271,7 +273,7 @@ final class ChatThreadEngineTests: XCTestCase {
     let frame = await engine.flush()
 
     XCTAssertEqual(texts(frame), ["user:new question", "assistant:new answer"])
-    XCTAssertTrue(frame?.didResetHistory == true, "view must drop its anchor and pin to the bottom")
+    XCTAssertTrue(frame?.didResetHistory == true, "the rows this frame adds are not new messages")
     XCTAssertEqual(frame?.resumePoint, ChatThreadResumePoint(sinceSequence: 2, generation: 2))
 
     await engine.flushPersistence()
@@ -389,7 +391,9 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(sequences, [1], "unsequenced rows are never stored")
   }
 
-  func testHistoryInvalidatedDropsEverythingAndAsksForASnapshot() async {
+  /// The phone's copy goes at once, but the rows on screen stay until the
+  /// replacement is here: a blank thread in between is a flash and a lost place.
+  func testHistoryInvalidatedDropsTheCopyAndSwapsTheRowsWithTheReplacement() async {
     let store = makeStore()
     let signals = SignalBox()
     let engine = makeEngine(store: store, signals: signals)
@@ -400,13 +404,18 @@ final class ChatThreadEngineTests: XCTestCase {
     let frame = await engine.flush()
 
     XCTAssertTrue(signals.needsSnapshotCount >= 1)
-    XCTAssertEqual(texts(frame), [])
-    XCTAssertEqual(frame?.loadState, .loading)
-    XCTAssertTrue(frame?.didResetHistory == true)
-    XCTAssertNil(frame?.resumePoint)
+    XCTAssertEqual(texts(frame), ["user:go", "assistant:ok"])
+    XCTAssertNotEqual(frame?.didResetHistory, true)
+    let resumePoint = await engine.resumePoint
+    XCTAssertNil(resumePoint, "nothing resumes from the kept rows")
     await engine.flushPersistence()
     let sequences = await storedSequences(store)
     XCTAssertEqual(sequences, [])
+
+    await engine.ingest(snapshot([user(1, "go again"), text(2, "rewritten")], generation: 2))
+    let replaced = await engine.flush()
+    XCTAssertEqual(texts(replaced), ["user:go again", "assistant:rewritten"])
+    XCTAssertEqual(replaced?.didResetHistory, true)
   }
 
   // MARK: - 6. Steers, resolutions, retractions
@@ -443,10 +452,181 @@ final class ChatThreadEngineTests: XCTestCase {
     let engine = makeEngine()
     await engine.ingest(snapshot(
       [user(100, "later", turn: "turn-1"), text(101, "still waiting", turn: "turn-1")],
-      pinned: [approval(5, item: "approval-1")]
+      pinned: [approval(5, item: "approval-1")],
+      hasOlder: true
     ))
     let frame = await engine.flush()
     XCTAssertEqual(frame?.pendingInputs.map(\.itemId), ["approval-1"])
+    // Older paging must start from the contiguous tail window floor (100),
+    // never from the pinned approval's much older sequence (5), or rows 6..99
+    // would be skipped.
+    let olderRequest = await engine.beginOlderHostRequest()
+    XCTAssertEqual(olderRequest, .beforeSequence(100))
+    // Once paging reaches the pinned approval, it stays open once without duplicating.
+    await engine.ingest(.olderPage(ChatThreadOlderPageInput(
+      sessionId: sessionId,
+      events: [approval(5, item: "approval-1"), text(99, "earlier", item: "msg-0", turn: "turn-1")],
+      hasMore: false,
+      startOffset: 0,
+      historyGeneration: 1,
+      sessionFound: true,
+      unavailable: false,
+      failureMessage: nil
+    )))
+    let pagedFrame = await engine.flush()
+    XCTAssertEqual(pagedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
+  }
+
+  func testSequenceResumeFromCachedLogRestoresPinnedApprovalWithoutHole() async {
+    let store = makeStore()
+    // First visit receives a truncated snapshot with an older pinned card.
+    // The pinned card stays in memory so ChatLogStore holds only [100, 101].
+    let first = makeEngine(store: store)
+    await first.ingest(snapshot(
+      [user(100, "later", turn: "turn-1"), text(101, "still waiting", turn: "turn-1")],
+      generation: 1,
+      pinned: [approval(5, item: "approval-1")],
+      hasOlder: true
+    ))
+    _ = await first.flush()
+    await first.flushPersistence()
+    let persisted = await storedSequences(store)
+    XCTAssertEqual(persisted, [100, 101])
+
+    // App relaunches / thread reopens from disk and resumes by sequence.
+    // The resumed ack carries pinnedEvents for pre-window open cards.
+    let reopened = makeEngine(store: store)
+    await reopened.loadCache()
+    let cachedFrame = await reopened.flush()
+    XCTAssertEqual(cachedFrame?.cacheOrigin, .disk)
+
+    await reopened.ingest(snapshot(
+      [],
+      generation: 1,
+      resumed: true,
+      resumeKind: "sequence",
+      pinned: [approval(5, item: "approval-1")],
+      hasOlder: nil
+    ))
+    let resumedFrame = await reopened.flush()
+    XCTAssertEqual(resumedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
+    let olderRequest = await reopened.beginOlderHostRequest()
+    XCTAssertEqual(olderRequest, .beforeSequence(100))
+    await reopened.flushPersistence()
+    let persistedAfter = await storedSequences(store)
+    XCTAssertEqual(persistedAfter, [100, 101])
+  }
+
+  func testOldReceiptlessQuestionSweptWhenLaterTurnStartsUnlessHostClaimsIt() async {
+    let engine = makeEngine()
+    let oldQuestion = event(1, [
+      "type": "approval_request",
+      "itemId": "old-q-1",
+      "kind": "tool_call",
+      "requestKind": "structured_question",
+      "description": "Which route?",
+      "turnId": "turn-1",
+      "detail": [
+        "request": [
+          "requestId": "old-q-1",
+          "itemId": "old-q-1",
+          "source": "claude",
+          "kind": "question",
+          "blocking": true,
+          "turnId": "turn-1",
+          "questions": [
+            ["id": "q1", "question": "Which route?"],
+          ],
+        ],
+      ],
+    ])
+    await engine.ingest(snapshot([
+      oldQuestion,
+      event(2, ["type": "done", "status": "completed", "turnId": "turn-1"]),
+      event(3, ["type": "status", "turnStatus": "started", "turnId": "claude-idle-1", "openPendingInputItemIds": ["old-q-1"]]),
+      text(4, "Background idle work", turn: "claude-idle-1"),
+    ]))
+    let keptFrame = await engine.flush()
+    XCTAssertEqual(keptFrame?.pendingInputs.map(\.itemId), ["old-q-1"])
+
+    await engine.ingest(snapshot([
+      oldQuestion,
+      event(2, ["type": "done", "status": "completed", "turnId": "turn-1"]),
+      status(3, "started", turn: "turn-2"),
+      text(4, "Moving on in turn 2", turn: "turn-2"),
+    ]))
+    let frame = await engine.flush()
+    XCTAssertEqual(frame?.pendingInputs.map(\.itemId), [])
+    XCTAssertEqual(frame?.snapshot.pendingInputQueue.resolved(hostPendingInputItemId: "old-q-1").map(\.itemId), ["old-q-1"])
+  }
+
+  func testMirroredSubagentCardSurvivesParentTurnStartAndAuthoritativeResumeReplacesStalePinned() async {
+    let engine = makeEngine()
+    let mirroredCard = event(1, [
+      "type": "approval_request",
+      "itemId": "mirrored-child-1",
+      "kind": "tool_call",
+      "requestKind": "structured_question",
+      "description": "Pick an option",
+      "detail": [
+        "request": [
+          "requestId": "mirrored-child-1",
+          "itemId": "mirrored-child-1",
+          "source": "claude",
+          "kind": "question",
+          "blocking": true,
+          "subagent": [
+            "key": "child-session-1",
+            "name": "Worker",
+            "background": true,
+          ],
+          "questions": [
+            ["id": "q1", "question": "Pick an option"],
+          ],
+        ],
+      ],
+    ])
+    await engine.ingest(snapshot([
+      mirroredCard,
+      status(2, "started", turn: "scout-turn-2"),
+      text(3, "Scout started a new turn", turn: "scout-turn-2"),
+    ]))
+    let frame = await engine.flush()
+    XCTAssertEqual(frame?.pendingInputs.map(\.itemId), ["mirrored-child-1"])
+
+    // Authoritative empty pinnedEvents on sequence resume clears BOTH a stale
+    // pre-window pinned card AND a stale unsequenced mirrored child card that
+    // arrived via snapshot events and was answered while offline.
+    let unsequencedMirrored = event(nil, [
+      "type": "approval_request",
+      "itemId": "unsequenced-mirrored-offline",
+      "kind": "tool_call",
+      "requestKind": "structured_question",
+      "description": "Child question",
+    ], at: 101)
+    await engine.ingest(snapshot(
+      [user(100, "later", turn: "turn-3"), unsequencedMirrored],
+      generation: 1,
+      pinned: [approval(5, item: "answered-offline")],
+      hasOlder: true
+    ))
+    let withPinned = await engine.flush()
+    XCTAssertEqual(
+      Set(withPinned?.pendingInputs.map(\.itemId) ?? []),
+      Set(["answered-offline", "unsequenced-mirrored-offline"])
+    )
+
+    await engine.ingest(snapshot(
+      [],
+      generation: 1,
+      resumed: true,
+      resumeKind: "sequence",
+      pinned: [],
+      pinnedAuthoritative: true,
+      hasOlder: nil
+    ))
+    let afterResume = await engine.flush()
+    XCTAssertEqual(afterResume?.pendingInputs.map(\.itemId), [])
   }
 
   // MARK: - 8. Resolution for an approval not in the window
@@ -537,28 +717,26 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(frame?.resumePoint?.sinceSequence, 4)
   }
 
-  // MARK: - 20. Scopes
+  // MARK: - 20. One thread per chat
 
-  func testScopesKeepSeparateEnginesAndRouting() async throws {
+  func testAChatIsOneThreadWhereverItIsOpened() async throws {
     let registry = ChatThreadRegistry(store: nil)
-    let projectKey = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .project("p1"))
-    let personalKey = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .personal)
-    XCTAssertNotEqual(projectKey.logKey, personalKey.logKey)
-    let projectModel = registry.model(for: projectKey)
-    let personalModel = registry.model(for: personalKey)
-    XCTAssertFalse(projectModel === personalModel)
+    let work = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .project("p1"))
+    let hub = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .crossProject(projectId: "p1", rootPath: "/p1"))
+    XCTAssertEqual(work.logKey, hub.logKey)
+    XCTAssertNotEqual(work, ChatThreadKey(machineKey: "other", sessionId: sessionId, scope: .project("p1")))
+    let model = registry.model(for: work)
+    XCTAssertTrue(model === registry.model(for: hub))
 
-    registry.routeLive(user(1, "only in project"), key: projectKey)
+    registry.routeLive(user(1, "arrived through the hub"), key: hub)
     let deadline = Date().addingTimeInterval(3)
-    var projectFrame: ChatThreadFrame?
+    var frame: ChatThreadFrame?
     while Date() < deadline {
       try await Task.sleep(nanoseconds: 20_000_000)
-      projectFrame = await projectModel.engine.flush()
-      if !texts(projectFrame).isEmpty { break }
+      frame = await model.engine.flush()
+      if !texts(frame).isEmpty { break }
     }
-    XCTAssertEqual(texts(projectFrame), ["user:only in project"])
-    let personalFrame = await personalModel.engine.flush()
-    XCTAssertEqual(texts(personalFrame), [])
+    XCTAssertEqual(texts(frame), ["user:arrived through the hub"])
   }
 
   // MARK: - 22. Host without chatLogV2
@@ -618,6 +796,31 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(added, 10)
     let frame = await engine.flush()
     XCTAssertEqual(messages(frame).count, 15)
+  }
+
+  /// A chat left up in its history opens on that row, although the row is past
+  /// the first slice read from disk and past the newest page.
+  func testAChatLeftInItsHistoryOpensWithThatRow() async throws {
+    let store = makeStore()
+    let rows = (1...120).map { (row: Int) in user(row, "row \(row)", turn: "t\(row)") }
+    await store.append(key.logKey, events: rows.map(stored), generation: 1)
+    await store.flush()
+    let earlier = makeEngine(store: store)
+    await earlier.loadCache()
+    let shown = await earlier.flush()
+    let left = try XCTUnwrap(shown?.snapshot.timeline.first { entry in
+      if case .message(let message) = entry.payload { return message.markdown == "row 10" }
+      return false
+    })
+    XCTAssertFalse(shown?.presentation.renderEntries.contains { $0.id == left.id } ?? true)
+
+    let engine = makeEngine(store: store)
+    await engine.loadCache(
+      firstSliceEvents: 20,
+      readerPlace: ChatReaderPlace(rowId: left.id, timestamp: left.timestamp, offsetFromTop: 120)
+    )
+    let first = await engine.flush()
+    XCTAssertTrue(first?.presentation.renderEntries.contains { $0.id == left.id } ?? false)
   }
 
   // MARK: - Resumable timeline fold: fallbacks and cross-checkpoint references

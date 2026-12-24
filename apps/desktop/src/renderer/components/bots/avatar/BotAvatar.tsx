@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { captureError } from "../../../../shared/sentry/capture";
 import type { BotAvatarState, BotLook } from "../../../../shared/types/bots";
 import { cn } from "../../ui/cn";
 import {
@@ -37,7 +38,8 @@ import "./botAvatar.css";
  * - Loops (idle, thinking) run while `state` asks for them; one-shots
  *   (signature, done, failed) play once each time `state` becomes one, or
  *   when `playKey` changes, then hand back to the steady state. A change away
- *   from a loop waits for its next frame 0, so the face never jumps.
+ *   from a loop waits for its next frame 0, so the face never jumps. A new
+ *   `playKey` or a pointer is somebody who waits for an answer: it starts now.
  * - Only one avatar moves at a time per `playbackGroup` (default: the whole
  *   window); `claimBotPlayback` enforces it, newest wins.
  * - Off screen, in a hidden window, under reduced motion (the system's or
@@ -148,7 +150,7 @@ function SkinnedStill({ url, hue, size }: { url: string; hue: number; size: numb
 
 /** The still image: a plain `<img>` for `natural`, the recoloured copy for any other skin. */
 function StillImage({ look, size }: { look: BotAvatarLook; size: number }) {
-  const url = botStillUrl(look.animal, size);
+  const url = botStillUrl(look.animal, size, typeof window === "undefined" ? 1 : window.devicePixelRatio);
   const hue = botSkinHue(look.skin);
   if (hue === 0) return <img className="bot-av-still" src={url} width={size} height={size} alt="" draggable={false} decoding="async" />;
   return <SkinnedStill url={url} hue={hue} size={size} />;
@@ -212,17 +214,18 @@ function BotAvatarLive({
 }: BotAvatarProps) {
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const sheetRef = useRef<HTMLImageElement | null>(null);
-  const tier = botSheetTierFor(size, typeof window === "undefined" ? 1 : window.devicePixelRatio);
+  const tier = botSheetTierFor(size, typeof window === "undefined" ? 1 : window.devicePixelRatio, look.animal);
   const skinHue = botSkinHue(look.skin);
 
   /* ── What is asked for ── */
 
-  const [oneShot, setOneShot] = useState<{ clip: BotClip; id: number } | null>(null);
+  /** `now`: somebody asked for it, so it does not wait for a loop to end. */
+  const [oneShot, setOneShot] = useState<{ clip: BotClip; id: number; now: boolean } | null>(null);
   const oneShotRef = useRef(oneShot);
   oneShotRef.current = oneShot;
-  const playOnce = useCallback((clip: BotClip) => {
+  const playOnce = useCallback((clip: BotClip, now = false) => {
     if (botMotionReduced()) return;
-    setOneShot({ clip, id: nextPlaybackId++ });
+    setOneShot({ clip, id: nextPlaybackId++, now });
   }, []);
 
   const lastTriggerRef = useRef<{ state: BotAvatarState; playKey: unknown } | null>(null);
@@ -231,7 +234,7 @@ function BotAvatarLive({
     lastTriggerRef.current = { state, playKey };
     if (!isBotOneShotClip(state)) return;
     if (previous && previous.state === state && previous.playKey === playKey) return;
-    playOnce(state);
+    playOnce(state, previous != null && previous.playKey !== playKey);
   }, [state, playKey, playOnce]);
 
   const [entering, setEntering] = useState(() => entrance === "birth" && !botMotionReduced());
@@ -296,6 +299,7 @@ function BotAvatarLive({
   const canSee = granted && gate === "yes";
   const desired: BotClip | null = canSee ? wanted : null;
   const desiredOneShotId = desired && oneShot?.clip === desired ? oneShot.id : null;
+  const desiredNow = desiredOneShotId != null && oneShot?.now === true;
   const desiredKey = desired ? `${desired}:${desiredOneShotId ?? "loop"}` : null;
 
   /* ── What plays ── */
@@ -317,14 +321,14 @@ function BotAvatarLive({
     // A one-shot always finishes; its animationend hands over.
     if (!isBotLoopClip(current.clip)) return undefined;
     // A loop hands over on its next frame 0, so the face never jumps.
-    if (!current.running || !current.sheet) {
+    if (desiredNow || !current.running || !current.sheet) {
       start();
       return undefined;
     }
     const wait = botLoopMsToFrameZero(sheetRef.current?.getAnimations()[0], current.sheet.durationMs);
     const timer = window.setTimeout(start, Math.max(0, wait));
     return () => window.clearTimeout(timer);
-  }, [canSee, desired, desiredKey, desiredOneShotId, active]);
+  }, [canSee, desired, desiredKey, desiredNow, desiredOneShotId, active]);
 
   // Load the sheet for what plays (the URL table chunk on the first playback).
   const activeId = active?.id ?? null;
@@ -342,9 +346,11 @@ function BotAvatarLive({
         if (cancelled) return;
         setActive((current) => (current && current.id === activeId ? { ...current, sheet: { ...sheet, url } } : current));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        activeKeyRef.current = null;
+        // Keep `activeKeyRef.current` set to the failed key so a loop clip does not
+        // re-trigger an infinite retry loop until state or visibility actually changes.
+        captureError(error, { tags: { area: "bot-avatar", action: "sheet-load", animal: look.animal, clip: activeClip, tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-load"], handled: true });
         setActive((current) => (current && current.id === activeId ? null : current));
         setOneShot(null);
       });
@@ -368,10 +374,13 @@ function BotAvatarLive({
           return { ...current, running: true, delayMs: current.sheet.loop ? botLoopDelayMs(current.sheet.durationMs) : 0 };
         });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        activeKeyRef.current = null;
+        // Keep `activeKeyRef.current` set so a failed decode does not spin in a loop,
+        // and clear any failed one-shot so the avatar can resume normal animation / hovers.
+        captureError(error, { tags: { area: "bot-avatar", action: "sheet-decode", animal: look.animal, clip: activeClip ?? "", tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-decode"], handled: true });
         setActive((current) => (current && current.id === activeId ? null : current));
+        setOneShot(null);
       });
     return () => {
       cancelled = true;
@@ -420,7 +429,7 @@ function BotAvatarLive({
 
   const onPointerEnter = hoverPlays
     ? () => {
-      if (!oneShotRef.current && !offline && !exiting) playOnce("signature");
+      if (!oneShotRef.current && !offline && !exiting) playOnce("signature", true);
     }
     : undefined;
 

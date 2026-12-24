@@ -425,10 +425,10 @@ describe("two runtimes on one home", () => {
     // Spawning anyway would put two writers on one SQLite state root.
     const home = makeHome();
     await writeRuntimePidfile(home, {
-      // This process: unmistakably alive, and one reclaim can never prove is a
-      // stale runtime — the "left" outcome A11 makes fatal.
-      pid: process.pid,
-      socketPath: resolveRuntimeSocketPath(home),
+      // A live process recorded for another endpoint: one reclaim can never
+      // prove is a stale runtime — the "left" outcome A11 makes fatal.
+      pid: process.ppid,
+      socketPath: `${resolveRuntimeSocketPath(home)}.other`,
       parentPid: 7777,
       startedAt: new Date().toISOString(),
     });

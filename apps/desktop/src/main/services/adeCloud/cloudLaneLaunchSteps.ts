@@ -98,7 +98,7 @@ export type CloudLaneLaunchStartInput = {
   args: ChatLaunchArgs;
   /** The git origin of the project the person pressed Send in. */
   originUrl: string | null;
-  /** An agent's chat that started it: written on the computer, so the agent limits count it. */
+  /** An agent's chat that started it: written on the computer, so that chat may delete it. */
   madeByChat?: string | null;
   /** The kind of agent that started it, also with no chat (an automation, ADE MCP); null for a person. */
   madeByAgent?: CloudAgentMaker | null;

@@ -28,7 +28,7 @@ import { pathKeyAcrossDataFolderMove } from "../../../shared/adeDirNames";
  * computer and a change of home on another, made together, both stand.
  *
  * This module is storage only. `projectConfigService` decides what a rule is,
- * merges these rows with `.ade/local.yaml`, and owns every write.
+ * merges these rows with `local.yaml`, and owns every write.
  */
 
 /** The slice of the account settings store this module needs. */
@@ -140,7 +140,7 @@ export type AutomationAccountRow = {
 
 /**
  * A write this computer made that another computer could still overwrite
- * before seeing it: a rule moved out of `.ade/local.yaml` or newly created.
+ * before seeing it: a rule moved out of `local.yaml` or newly created.
  * Kept, with the rule, until a sync shows which write the account kept.
  */
 export type AutomationPendingConfirmation = {
@@ -159,7 +159,7 @@ type LocalState = {
   /** Run counts the account refused (signed out), by rule, to send after sign-in. */
   pendingRunCounts?: Record<string, { count: number; owner: string | null }>;
   /**
-   * Rules waiting in `.ade/local.yaml` (saved signed out, or before the first
+   * Rules waiting in `local.yaml` (saved signed out, or before the first
    * sync): the account they belong to, when, and whether it was an edit of an
    * account rule or a new rule.
    */
@@ -366,7 +366,8 @@ export function createAutomationRuleAccountStore(args: {
   ): NonNullable<LocalState["copy"]> | null => {
     const copy = state.copy;
     if (!copy || !userId) return null;
-    if (copy.accountUserId && copy.accountUserId !== userId) return null;
+    // The file must name the signed-in account: no name is not a yes.
+    if (copy.accountUserId !== userId) return null;
     if (resolved.write !== resolved.own) return null;
     if (copy.ownScope !== resolved.own) return null;
     if (copy.scope === resolved.own) return null;
@@ -392,7 +393,8 @@ export function createAutomationRuleAccountStore(args: {
       previous
       && !seen.has(previous)
       && !sameOwnRemote
-      && (!state.copy?.accountUserId || state.copy.accountUserId === accountUserId())
+      && state.copy?.accountUserId
+      && state.copy.accountUserId === accountUserId()
     ) {
       seen.add(previous);
       sources.push(previous);
@@ -514,7 +516,7 @@ export function createAutomationRuleAccountStore(args: {
       const state = readState();
       const userId = accountUserId();
       if (!userId) {
-        // Shown and run as they were; edits wait in `.ade/local.yaml`.
+        // Shown and run as they were; edits wait in `local.yaml`.
         const copy = state.copy;
         if (copy && (copy.scope === where || resolved.read.includes(copy.scope) || copy.ownScope === resolved.own)) {
           return { fingerprint: `signed-out|${copy.fingerprint}`, rows: copy.rows, signedOut: true };

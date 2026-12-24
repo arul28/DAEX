@@ -12,9 +12,8 @@ import { encodeCodedErrorMessage } from "../../../shared/codedError";
 
 import {
   getSharedAccountAuthService,
-  registerAccountConfigProjectRoot,
+  getSharedAccountDirectoryBaseUrl,
   resolveAccountOAuthConfig,
-  resolveOfficialAccountDirectoryBaseUrl,
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import {
   type AccountRefreshBroker,
@@ -67,10 +66,7 @@ import type {
   AdeAccountStatus,
 } from "../../../shared/types";
 import {
-  parseTrustedAccountDirectoryBaseUrl,
-  shouldIgnoreDevelopmentAccountDirectoryUrl,
   trustedAccountRelayBaseUrls,
-  warnDevelopmentClerkIgnored,
 } from "../../../shared/accountDirectory";
 import { createLaneShareGuestDirectory } from "../../../shared/laneShareGuestDirectory";
 import {
@@ -93,8 +89,6 @@ import { lookUpPromoOffer, type PromoOffer } from "../../../shared/promoReward";
 import { withSiteAttributionHop, withWebSignInSurface } from "../../../shared/webClientUrl";
 
 type AccountBridgeOptions = {
-  /** Resolves the active project root so CLERK_* project secrets win config. */
-  getProjectRoot: () => string | null;
   reconcileAccountOwnership?: (
     currentOwnerUserId: string | null,
     options?: AccountMachineReconciliationOptions,
@@ -159,30 +153,12 @@ type AccountBridgeOptions = {
  * Best-effort: is machine sign-in configured (CLERK issuer + client id present)?
  * Derive it from the SAME resolver `startLogin()` uses so the packaged
  * development-Clerk-ignore policy is reflected here — otherwise a stale partial
- * development secret would disable the sign-in UI even though login would fall
+ * development setting would disable the sign-in UI even though login would fall
  * back to the production defaults and succeed.
  */
-function isLoginConfigured(projectRoot: string | null): boolean {
-  const { issuer, clientId } = resolveAccountOAuthConfig({
-    env: process.env,
-    projectRoots: projectRoot ? [projectRoot] : [],
-  });
+function isLoginConfigured(): boolean {
+  const { issuer, clientId } = resolveAccountOAuthConfig();
   return Boolean(issuer && clientId);
-}
-
-/**
- * Trust boundary for the machine account bearer. `listMachines` attaches the
- * machine's account token to `${baseUrl}/account/machines`, so `baseUrl` must be
- * an origin the machine owner explicitly trusts — never one that a per-project
- * secret can point at an arbitrary host. Accept only an absolute `https:` origin
- * (or `http:` on a loopback host for local dev) and reject everything else, so
- * the bearer can only ever leave over TLS (or stay on the local machine).
- * Returns the normalized base URL (trailing slashes stripped) or null.
- */
-export function parseTrustedDirectoryBaseUrl(
-  raw: string | null | undefined,
-): string | null {
-  return parseTrustedAccountDirectoryBaseUrl(raw);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -427,36 +403,6 @@ export function describeMachinePairingRepairFailure(error: unknown): Error {
 }
 
 /**
- * Resolve the machine directory origin the account bearer may be sent to.
- *
- * Trust model: the bearer is the MACHINE's account token (machine-scoped
- * infrastructure), so where it is sent must be controlled by the machine owner
- * alone. A machine-level `ADE_ACCOUNT_DIRECTORY_URL` env override may select a
- * self-hosted directory; otherwise ADE maps the active project's official
- * Clerk issuer to its compiled Cloudflare Worker origin. Project configuration
- * can select an official issuer but cannot provide an arbitrary directory host.
- * The selected value is passed through `parseTrustedDirectoryBaseUrl`, so the
- * token is only ever attached to a trusted https (or loopback) origin.
- */
-function resolveDirectoryBaseUrl(projectRoot: string | null): string | null {
-  const machineOverride = process.env.ADE_ACCOUNT_DIRECTORY_URL;
-  if (machineOverride?.trim()) {
-    if (shouldIgnoreDevelopmentAccountDirectoryUrl(machineOverride, process.env)) {
-      warnDevelopmentClerkIgnored();
-      return resolveOfficialAccountDirectoryBaseUrl({
-        env: process.env,
-        projectRoots: projectRoot ? [projectRoot] : [],
-      });
-    }
-    return parseTrustedAccountDirectoryBaseUrl(machineOverride);
-  }
-  return resolveOfficialAccountDirectoryBaseUrl({
-    env: process.env,
-    projectRoots: projectRoot ? [projectRoot] : [],
-  });
-}
-
-/**
  * The tri-state the renderer branches on. The daemon reports it directly; a
  * runtime that predates the split reports nothing, so derive the same answer
  * from the read state rather than falling back to a flat "signed out" — that
@@ -519,6 +465,8 @@ export type AccountBridge = {
   /** What a promo code gives a new account: the account server's public lookup, with no token. */
   promoOffer(code: string): Promise<PromoOffer>;
   signOut(): AdeAccountStatus;
+  /** Waits, without stopping the app, for another process that is busy with the file a sign-out must write. */
+  waitUntilSignOutCanSave(): Promise<void>;
   /**
    * Deletes the signed-in account (`POST /account/delete`) with this
    * computer's account token, here in main, then signs out. Throws a plain
@@ -660,10 +608,6 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
   const service = () => {
     const accountService = getSharedAccountAuthService({
       secretsDir,
-      projectRoots: () => {
-        const root = options.getProjectRoot();
-        return root ? [root] : [];
-      },
       logger: options.logger,
     });
     if (!accountLifecycleBound) {
@@ -691,14 +635,13 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
     return accountService;
   };
 
-  const configured = () => isLoginConfigured(options.getProjectRoot());
   const laneShareDirectoryAccess = {
     getAccessToken: async (tokenOptions?: { forceRefresh?: boolean }) => {
       const accountService = service();
       if (!accountService.getStatus().signedIn) return null;
       return (await accountService.getAccessToken(tokenOptions)).trim() || null;
     },
-    getDirectoryBaseUrl: () => resolveDirectoryBaseUrl(options.getProjectRoot()),
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
   };
   const laneShareGuestDirectory = createLaneShareGuestDirectory({
     send: async (request) => {
@@ -759,7 +702,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
     return { ok: true, project, created: body.created === true, revived: body.revived === true };
   };
   const directoryService = () => new AccountMachineDirectoryService(service(), {
-    directoryBaseUrl: () => resolveDirectoryBaseUrl(options.getProjectRoot()),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     deviceName: () => `${BRAND.NAME} Desktop on ${os.hostname()}`,
     skipLocalTargetPrune: Boolean(options.onMachinesDropped),
   });
@@ -891,7 +834,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
           if (report.readable) {
             return toAccountStatus(
               accountService.getStatus(),
-              configured(),
+              isLoginConfigured(),
               accountService.getSessionReadState?.(),
             );
           }
@@ -904,13 +847,10 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
         }
       }
 
-      return toAccountStatus(status, configured(), readState);
+      return toAccountStatus(status, isLoginConfigured(), readState);
     },
 
     startLogin: () => {
-      // Prioritize the active project's CLERK_* secrets for config resolution.
-      const root = options.getProjectRoot();
-      if (root) registerAccountConfigProjectRoot(root, secretsDir, { prioritize: true });
       // A sign-up on that page records this app as where it came from.
       return service().startLogin().then((started) => ({
         ...started,
@@ -928,7 +868,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       }
       return {
         ...result,
-        authStatus: toAccountStatus(result.authStatus, configured()),
+        authStatus: toAccountStatus(result.authStatus, isLoginConfigured()),
       };
     },
 
@@ -940,16 +880,9 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
           `${BRAND.NAME}'s background service isn't running on this computer, so it can't sign in. Reopen ${BRAND.NAME}, then try again.`,
         );
       }
-      const root = options.getProjectRoot();
-      if (root) registerAccountConfigProjectRoot(root, secretsDir, { prioritize: true });
       try {
         return readAccountDeviceLoginStart(
-          // The brain resolves this project's CLERK_* secrets from the same
-          // root, exactly as `ade login` does.
-          await options.callBrainAccountAction(
-            "startDeviceLogin",
-            root ? { projectRoot: root } : {},
-          ),
+          await options.callBrainAccountAction("startDeviceLogin", {}),
         );
       } catch (error) {
         options.logger?.warn("account.device_login_start_failed", {
@@ -973,7 +906,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       // (`configured`, session read state) every other status call produces.
       const authStatus = toAccountStatus(
         service().getStatus(),
-        configured(),
+        isLoginConfigured(),
         service().getSessionReadState?.(),
       );
       if (progress.status === "signed_in") {
@@ -982,7 +915,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       return { ...progress, authStatus };
     },
 
-    promoOffer: async (code: string): Promise<PromoOffer> => await lookUpPromoOffer(resolveDirectoryBaseUrl(options.getProjectRoot()), code),
+    promoOffer: async (code: string): Promise<PromoOffer> => await lookUpPromoOffer(getSharedAccountDirectoryBaseUrl(), code),
 
     cancelDeviceLogin: async (sessionId: string): Promise<void> => {
       // Routed to the brain's `cancelLogin`, which cancels BOTH the loopback
@@ -1000,7 +933,11 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       const status = accountService.signOut();
       accountMachineNames.clear();
       reconcileLocalMachines(null, { signedOut: true });
-      return toAccountStatus(status, configured());
+      return toAccountStatus(status, isLoginConfigured());
+    },
+
+    waitUntilSignOutCanSave: async () => {
+      await service().waitUntilSessionWritable?.();
     },
 
     deleteAccount: async () => {
@@ -1028,10 +965,11 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       options.logger?.info("account.deleted", {});
       // The account is gone; this computer's session goes with it.
       const accountService = service();
+      await accountService.waitUntilSessionWritable?.();
       const status = accountService.signOut();
       accountMachineNames.clear();
       reconcileLocalMachines(null, { signedOut: true });
-      return toAccountStatus(status, configured());
+      return toAccountStatus(status, isLoginConfigured());
     },
 
     laneShareGuest: () => laneShareGuestDirectory,
@@ -1344,6 +1282,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       }
       // Unconditional: the brain may have signed out first on hearing the
       // removal, and this notice ("you did this here") is the right one.
+      await service().waitUntilSessionWritable?.();
       service().signOut({ reason: "removed_here", removedAt: new Date().toISOString() });
       accountMachineNames.clear();
       reconcileLocalMachines(null, { signedOut: true });

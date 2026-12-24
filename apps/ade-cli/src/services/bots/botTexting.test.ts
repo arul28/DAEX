@@ -23,13 +23,14 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   const chat = {
     sendMessage: vi.fn(async (_args: Record<string, unknown>) => ({})),
     listPendingInputs: () => ({ requests: open }),
+    isPendingInputLeftByRestart: vi.fn((_args: { sessionId: string; itemId: string }) => false),
     respondToInput: vi.fn(async (_args: Record<string, unknown>) => ({})),
     requestChatInput: vi.fn(async (_args: Record<string, any>): Promise<unknown> => ({ decision: "cancel" })),
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`. */
-  const line = { hangs: false, hung: 0 };
+  /** Questions with choices that never get an answer from the server, while `hangs`, or failing sends while `failSend`. */
+  const line = { hangs: false, hung: 0, failSend: false };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -59,6 +60,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
             line.hung += 1;
             return await new Promise(() => {});
           }
+          if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
           if (body.kind !== "typing") sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
@@ -165,11 +167,18 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t2", text: "yes" });
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
 
-    // The card went away with a restart: the text that waited behind it still reaches the scout.
+    // A restart left the card open with nobody waiting for it: the text that waited behind it still reaches the scout.
     expect(scout.chat.sendMessage).toHaveBeenCalledTimes(1);
-    scout.open.length = 0;
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
     scout.restart();
-    await vi.waitFor(() => expect(scout.chat.sendMessage.mock.calls.map(([args]) => args.text)).toEqual(["deploy it", "yes"]));
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes"]));
+
+    // Nor is an approval it left open declined by a text about something else.
+    scout.open.push({ requestId: "r2", itemId: "tool-1", source: "claude", kind: "approval", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false });
+    await scout.arrive({ id: "t3", text: "how is it going?" });
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {
@@ -224,5 +233,15 @@ describe("texting a scout from its home computer", () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await expect(setUp).resolves.toMatchObject({ status: "on" });
     expect(scout.chat.respondToDaexCard.mock.calls[0]![0]).toMatchObject({ itemId: "card-1", decision: "accept" });
+  });
+
+  it("sets a wake time while a text reply waits to be sent, so a resting computer wakes for it", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "ping" });
+    expect(scout.texting().nextWakeAt()).toBeNull();
+    scout.line.failSend = true;
+    scout.emit(read("t1"), text("Retry me.", "m1"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.texting().nextWakeAt()).toBeGreaterThan(Date.now()));
+    expect(scout.words()).toEqual([]);
   });
 });

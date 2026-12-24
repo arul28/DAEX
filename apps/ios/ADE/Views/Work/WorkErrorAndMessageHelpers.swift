@@ -1664,7 +1664,7 @@ func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvel
 /// the open card already waits and the chat says Needs you, so it is not drawn.
 func isWaitingOnYouReminder(_ event: AgentChatEvent) -> Bool {
   switch event {
-  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _):
+  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _, _):
     return reason == "waiting_on_input" && supportedActions.isEmpty
   case .codexTurnStalled(_, _, let reason, _, let recoveryOptions, _, _, _, _, _):
     return reason == "waiting_on_input" && (recoveryOptions ?? []).isEmpty
@@ -1710,6 +1710,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     subagentSpawnDepth: entry.subagentSpawnDepth,
     subagentResourceLinks: entry.subagentResourceLinks ?? [],
     subagentResumed: entry.subagentResumed,
+    subagentStandby: entry.subagentStandby,
+    subagentChildMachineName: entry.subagentChildMachineName,
     subagentReadOnly: entry.subagentReadOnly,
     apiErrorStatus: entry.apiErrorStatus,
     isLegacySubagentCompletedFrame: entry.isLegacySubagentCompletedFrame,
@@ -1731,6 +1733,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageAdeReason = entry.userMessageAdeReason
   envelope.userMessageAdeReasonLabel = entry.userMessageAdeReasonLabel
   envelope.statusSilentTurn = entry.statusSilentTurn
+  envelope.statusOpenPendingInputItemIds = entry.statusOpenPendingInputItemIds
   envelope.doneQuiet = entry.doneQuiet
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
@@ -2396,9 +2399,10 @@ func workPendingQuestionOption(from value: Any?) -> WorkPendingQuestionOption? {
     value: rawValue,
     description: optionalString(object["description"]),
     recommended: workBoolValue(object["recommended"]) ?? false,
-    preview: optionalString(object["preview"]),
+    // Untrimmed: a sketch's first line keeps its indent.
+    preview: optionalString(object["preview"]) == nil ? nil : stringValue(object["preview"]),
     previewFormat: optionalString(object["previewFormat"])
-  )
+  ).readingPickMark()
 }
 
 func workStringArrayValue(_ value: Any?) -> [String]? {
@@ -2449,7 +2453,8 @@ func workPendingQuestionEntry(
     defaultAssumption: defaultAssumption,
     impact: impact,
     multiSelect: multiSelect,
-    isSecret: isSecret
+    isSecret: isSecret,
+    placeholder: optionalString(object["placeholder"])
   )
 }
 
@@ -3324,9 +3329,67 @@ func pendingWorkInputItemIds(from transcript: [WorkChatEnvelope]) -> Set<String>
   workPendingInputSweepState(from: transcript).openItemIds
 }
 
+/// True when an approval/question card intentionally outlives a later parent
+/// turn start: non-blocking cards (Codex steering / async questions), subagent
+/// cards (scout-mirrored child cards with `turnId: nil` or background subagents),
+/// Apple plan cards (`applePlanChoice`), and purchase cards (`purchaseCard`).
+/// Mirrors `pendingInputRequestOutlivesTurnStart` in `chatPendingInputRetention.ts`.
+func workApprovalOutlivesTurnStart(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+  if let parsedQuestion, !parsedQuestion.blocking || parsedQuestion.applePlanCard != nil {
+    return true
+  }
+  if workPendingSubagent(detail: detail) != nil {
+    return true
+  }
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any]
+  else {
+    return false
+  }
+  if workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false {
+    return true
+  }
+  if let meta = request["providerMetadata"] as? [String: Any] {
+    if meta["applePlanChoice"] is [String: Any] { return true }
+    if workBoolValue(meta["purchaseCard"]) == true { return true }
+  }
+  return false
+}
+
+/// True when an approval/question card is a non-blocking device-pick card
+/// (`blocking: false` with `applePlanChoice.where`), which outlives stopped
+/// or failed turns on the host.
+func workApprovalIsDevicePickCard(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+  if let parsedQuestion, !parsedQuestion.blocking, parsedQuestion.applePlanCard?.asksWhere != nil {
+    return true
+  }
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any],
+        workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false,
+        let meta = request["providerMetadata"] as? [String: Any],
+        let applePlan = meta["applePlanChoice"] as? [String: Any]
+  else {
+    return false
+  }
+  return applePlan["where"] is [String: Any]
+}
+
+/// True when a non-silent turn start (`status: started`) supersedes an earlier
+/// blocking card from a previous turn (different or missing `turnId`). Shared
+/// by `workPendingInputSweepState` and `ChatThreadTimelineFold.WorkPendingInputFold`.
+func workPendingInputSupersededByTurnStart(cardTurnId: String?, startedTurnId: String?) -> Bool {
+  let cardTrimmed = cardTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let startedTrimmed = startedTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let cardNonEmpty = (cardTrimmed?.isEmpty == false) ? cardTrimmed : nil
+  let startedNonEmpty = (startedTrimmed?.isEmpty == false) ? startedTrimmed : nil
+  return cardNonEmpty == nil || startedNonEmpty == nil || cardNonEmpty != startedNonEmpty
+}
+
 func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPendingInputSweepState {
   var approvals: [String: String?] = [:]
   var questions: [String: String?] = [:]
+  var outlivesTurnStartItemIds = Set<String>()
+  var devicePickItemIds = Set<String>()
   // Recorded, not applied. Cleared by a re-request under the same id (a fresh
   // ask is not a swept one) and by a receipt (which deletes outright).
   var swept = Set<String>()
@@ -3339,25 +3402,42 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
   for envelope in sortedWorkChatEnvelopes(transcript) {
     switch envelope.event {
     case .approvalRequest(let description, let detail, let itemId, let turnId):
-      if pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId) != nil {
+      let parsedQuestion = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
+      if parsedQuestion != nil {
         questions.updateValue(turnId, forKey: itemId)
       } else {
         approvals.updateValue(turnId, forKey: itemId)
       }
+      if workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: parsedQuestion) {
+        outlivesTurnStartItemIds.insert(itemId)
+      } else {
+        outlivesTurnStartItemIds.remove(itemId)
+      }
+      if workApprovalIsDevicePickCard(detail: detail, parsedQuestion: parsedQuestion) {
+        devicePickItemIds.insert(itemId)
+      } else {
+        devicePickItemIds.remove(itemId)
+      }
       swept.remove(itemId)
     case .structuredQuestion(_, _, let itemId, let turnId):
       questions.updateValue(turnId, forKey: itemId)
+      outlivesTurnStartItemIds.remove(itemId)
+      devicePickItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolCall(let tool, let argsText, let itemId, _, let turnId):
       if isQuestionInputToolName(tool),
          pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId) != nil {
         questions.updateValue(turnId, forKey: itemId)
+        outlivesTurnStartItemIds.remove(itemId)
+        devicePickItemIds.remove(itemId)
         swept.remove(itemId)
       }
     case .pendingInputResolved(let itemId, _, _):
       // A hard delete, not a sweep: this is an explicit receipt.
       approvals.removeValue(forKey: itemId)
       questions.removeValue(forKey: itemId)
+      outlivesTurnStartItemIds.remove(itemId)
+      devicePickItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolResult(_, _, let itemId, _, _, _, _, _),
          .command(_, _, _, _, let itemId, _, _, _),
@@ -3365,6 +3445,25 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
       // A provider approval shares its tool call's itemId, so the tool resolving
       // moots it — but leaves no receipt, so this is evidence and not proof.
       sweep(itemId)
+    case .status(let turnStatus, _, let turnId):
+      // A later non-silent turn starting is evidence that any earlier turn's
+      // receiptless blocking card is over (older hosts could clear a
+      // restart-preserved wait without writing `pending_input_resolved`). Only
+      // a sweep — the host's `pendingInputItemId` still brings back any active
+      // card.
+      if turnStatus == "started", envelope.statusSilentTurn != true {
+        let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
+        for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+            sweep(itemId)
+          }
+        }
+        for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+            sweep(itemId)
+          }
+        }
+      }
     case .done(let status, _, _, let turnId, _, _, _):
       if status == "completed" {
         // Approvals only, and only this turn's; questions outlive their turn.
@@ -3382,8 +3481,8 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
           sweep(itemId)
         }
       } else {
-        for itemId in approvals.keys { sweep(itemId) }
-        for itemId in questions.keys { sweep(itemId) }
+        for itemId in approvals.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
+        for itemId in questions.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
       }
     default:
       continue

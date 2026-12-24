@@ -88,6 +88,11 @@ describe("copied support text", () => {
     ["token: refreshed 3 days ago", "token: refreshed 3 days ago"],
     ["api key: keychain", "api key: keychain"],
     ["key: ~/key.pem", "key: ~/key.pem"],
+    // A status inside a quoted secret is part of the secret.
+    ['password: "token: verified winter meadow" (exit 1)', "password: [redacted] (exit 1)"],
+    ['token: "password: set winter meadow" (exit 1)', "token: [redacted] (exit 1)"],
+    [String.raw`{\"password\":\"token: ok winter\",\"step\":\"sync\"} (exit 1)`, String.raw`{\"password\":[redacted],\"step\":\"sync\"} (exit 1)`],
+    [String.raw`{\"password\":\"winter mead`, String.raw`{\"password\":[redacted]`],
   ])("ends the removed part at a clear boundary: %s", (text, expected) => {
     expect(scrubSupportText(text)).toBe(expected);
     expect(scrubSupportText(expected)).toBe(expected);

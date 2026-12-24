@@ -102,6 +102,10 @@ export type FeatureAnalyticsAction =
   | "agent_signed_up"
   | "secrets_exec"
   | "card_filled_from_saved"
+  | "device_pick_ios"
+  | "device_pick_android"
+  | "device_pick_mac"
+  | "device_pick_changed"
   | "t3_import";
 
 export type FeatureAnalyticsOutcome =
@@ -113,6 +117,10 @@ export type FeatureAnalyticsOutcome =
   | "no_credit"
   | "already_redeemed"
   | "cancelled"
+  | "started"
+  | "denied"
+  | "dismissed"
+  | "blocked"
   | "failed"
   | "kept"
   | "re_asked"

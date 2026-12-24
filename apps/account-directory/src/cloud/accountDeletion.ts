@@ -1,5 +1,5 @@
 import { deleteAccountPhone } from "./phones";
-import { voiceSampleRowKey } from "../daexVoice";
+import { VOICE_FLEET_ROW, voiceSampleRowKey } from "../daexVoice";
 import { purgeRelayAccountData, type RelayAccountPurgeEnv } from "../activityRelay";
 import { deleteAllAccountChats } from "./chats";
 import { deleteAccountLaunches } from "./launches";
@@ -105,8 +105,9 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from account_lane_index_state where user_id = ?").bind(userId),
     // The model picker's favorites (model ids only).
     env.DB.prepare("delete from account_model_favorites where user_id = ?").bind(userId),
-    // DAEX Upstream: the issues it started and its place on the testers list. The pull requests are the person's own, on GitHub.
+    // DAEX Upstream: the issues it started, its monthly credits and its place on the testers list. The pull requests are the person's own, on GitHub.
     env.DB.prepare("delete from cloud_upstream_tasks where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_upstream_credits where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_upstream_testers where user_id = ?").bind(userId),
     // The spend cap's counted turns (repository addresses, providers, costs) and day counts.
     env.DB.prepare("delete from account_spend_turns where user_id = ?").bind(userId),
@@ -244,6 +245,18 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from cloud_jobs where user_id = ?").bind(userId),
     env.DB.prepare("delete from jev_bonus_days where user_id = ?").bind(userId),
     env.DB.prepare("delete from voice_usage_days where user_id in (?, ?)").bind(userId, voiceSampleRowKey(userId)),
+    // A call's open hold leaves the fleet row with its session; a call that never reported counts as spend.
+    env.DB.prepare(`
+      update voice_usage_days set
+        reserved_cost_micros = max(0, reserved_cost_micros - (
+          select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s where s.user_id = ? and s.day = voice_usage_days.day
+        )),
+        estimated_cost_micros = estimated_cost_micros + (
+          select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s
+          where s.user_id = ? and s.day = voice_usage_days.day and s.settled_at is null
+        )
+      where user_id = ? and day in (select day from voice_sessions where user_id = ?)
+    `).bind(userId, userId, VOICE_FLEET_ROW, userId),
     env.DB.prepare("delete from voice_sessions where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_power_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_delete_log where user_id = ?").bind(userId),
@@ -264,6 +277,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     // A deleted computer's bot/runner links go: they hold the account ID, and only live computers' count.
     env.DB.prepare("delete from cloud_bot_computers where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_chat_runners where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
+    env.DB.prepare("delete from cloud_computer_sign_ins where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     // Last: the day rows above tell the live computers by the account ID.
     env.DB.prepare(`
       update cloud_computers set user_id = ?, name = null, machine_key = null, request_id = null, moving_from = null,

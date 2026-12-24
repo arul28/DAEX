@@ -225,6 +225,8 @@ struct WorkActivityIndicator: View {
     hiddenLedgerItemIds: Set<String>
   ) -> Presentation? {
     let workingFallback = Presentation(label: "Working", detail: nil, tint: ADEColor.accent, kind: .working)
+    // Helpers that stand by now: what they did before is over too.
+    var parkedHelperIds: Set<String> = []
 
     for envelope in sortedTranscript.reversed() {
       switch envelope.event {
@@ -309,8 +311,9 @@ struct WorkActivityIndicator: View {
           )
         }
 
-      case .subagentStarted(_, _, _, _, let description, _, let label, _, _, let turnId):
+      case .subagentStarted(let taskId, let agentId, _, _, let description, _, let label, _, _, let turnId):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if !parkedHelperIds.isDisjoint(with: [taskId, agentId ?? taskId]) { continue }
         return Presentation(
           label: "Agent",
           detail: label?.isEmpty == false ? label : description,
@@ -318,8 +321,14 @@ struct WorkActivityIndicator: View {
           kind: .subagent
         )
 
-      case .subagentProgress(_, _, _, _, _, let summary, let toolName, let label, _, _, let turnId):
+      case .subagentProgress(let taskId, let agentId, _, let parentToolUseId, _, let summary, let toolName, let label, _, _, let turnId):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if !parkedHelperIds.isDisjoint(with: [taskId, agentId ?? taskId]) { continue }
+        if workSubagentProgressIsStandby(standby: envelope.subagentStandby, toolName: toolName, summary: summary) {
+          // Its start may carry only the id of the tool call that made it.
+          parkedHelperIds.formUnion([taskId, agentId, parentToolUseId].compactMap { $0 })
+          continue
+        }
         return Presentation(
           label: toolName.map { "Agent · \($0)" } ?? "Agent",
           detail: summary.isEmpty ? label : summary,

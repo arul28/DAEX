@@ -23,6 +23,9 @@ import { writeFileAtomic } from "../../../../desktop/src/main/services/state/dur
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
+import { readProjectFolderStates } from "./projectFolderPresence";
+import { assertProjectRootReadable } from "./projectRootAccess";
+import { copyProjectHomeFrom, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -224,9 +227,21 @@ function ensureProjectAdeDir(rootPath: string): void {
  */
 const REGISTRY_READ_CACHE_MS = 5_000;
 
-/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
 /** Written once `importStrandedSiblingList` has run in a home. */
 const SIBLING_IMPORT_MARKER = "sibling-projects-imported.json";
+
+/** The ids of the projects the import left for the next start; null when none ran. A marker of an older build left none. */
+function projectsWaitingForSiblingImport(marker: string): string[] | null {
+  if (!fs.existsSync(marker)) return null;
+  try {
+    const { waiting } = JSON.parse(fs.readFileSync(marker, "utf8")) as { waiting?: unknown };
+    return Array.isArray(waiting) ? waiting.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
 const SIBLING_HOME_NAMES = new Map<string, string>([
   [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME],
   [LEGACY_ADE_DIR_NAME, ADE_DIR_NAME],
@@ -527,8 +542,10 @@ export class ProjectRegistry {
    * other. Records come over whole (name, account links, CTO) with their
    * database records, and no project folder is touched, so one whose data is
    * gone opens to the missing-data screen, not an empty project. A marker in
-   * this home makes it once: a project removed afterwards stays removed. The
-   * other list is only read. Returns how many projects came over.
+   * this home makes it once: a project removed afterwards stays removed. It
+   * names the projects whose settings could not be copied: they wait, out of
+   * the list, for the next start. The other list is only read. Returns how
+   * many projects came over.
    */
   importStrandedSiblingList(): number {
     const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
@@ -536,7 +553,8 @@ export class ProjectRegistry {
     const siblingDir = path.join(path.dirname(this.layout.adeDir), sibling);
     if (!isRealDirectory(this.layout.adeDir) || !isRealDirectory(siblingDir)) return 0;
     const marker = path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER);
-    if (fs.existsSync(marker)) return 0;
+    const waiting = projectsWaitingForSiblingImport(marker);
+    if (waiting?.length === 0) return 0;
     let parsed: { version?: unknown; projects?: unknown };
     try {
       parsed = JSON.parse(fs.readFileSync(path.join(siblingDir, "projects.json"), "utf8")) as typeof parsed;
@@ -553,10 +571,24 @@ export class ProjectRegistry {
         catalogVisibility: stored?.catalogVisibility === "recent" || parsed.version === 1 ? "recent" : "system",
         registrationSource: isProjectRegistrationSource(stored?.registrationSource) ? stored.registrationSource : "runtime-auto",
       }, this.layout.adeDir);
-      return record ? [record] : [];
+      return record && (!waiting || waiting.includes(record.projectId)) ? [record] : [];
+    });
+    // The settings first: once a project is in the list, it opens without them.
+    const listed = new Set(this.read().projects.flatMap((known) => [known.rootPath, known.projectId]));
+    const failed: string[] = [];
+    const ready = candidates.filter((record) => {
+      if (listed.has(record.rootPath) || listed.has(record.projectId)) return false;
+      try {
+        copyProjectHomeFrom(siblingDir, record.rootPath, this.layout.adeDir);
+        return true;
+      } catch (error) {
+        failed.push(record.projectId);
+        forwardLogToSentry("warn", "project_registry.sibling_settings_not_copied", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+        return false;
+      }
     });
     const imported = this.mutate("import_sibling_list", { from: siblingDir, candidates: candidates.length }, (file) => {
-      const fresh = candidates.filter((record) =>
+      const fresh = ready.filter((record) =>
         !file.projects.some((known) => known.rootPath === record.rootPath || known.projectId === record.projectId));
       return { file: fresh.length > 0 ? { ...file, projects: [...file.projects, ...fresh] } : null, result: fresh };
     });
@@ -572,8 +604,16 @@ export class ProjectRegistry {
         // No database record there (never opened), or this home has its own.
       }
     }
-    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length })}\n`);
+    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length, waiting: failed })}\n`);
     return imported.length;
+  }
+
+  /** A project that `importStrandedSiblingList` left out because its settings could not be copied, now added by hand: they come first, or this throws. */
+  private copyWaitingSettings(projectId: ProjectId, rootPath: string): void {
+    const waiting = projectsWaitingForSiblingImport(path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER));
+    const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
+    if (!sibling || !waiting?.includes(projectId)) return;
+    copyProjectHomeFrom(path.join(path.dirname(this.layout.adeDir), sibling), rootPath, this.layout.adeDir);
   }
 
   /**
@@ -606,9 +646,11 @@ export class ProjectRegistry {
     return found;
   }
 
+  /** `hadBefore`: this computer had the project already, and only this list did not name it (`machineStateMigration.ts`). */
   add(
     rootPath: string,
     registration: ProjectRegistrationIntent = SYSTEM_PROJECT_REGISTRATION,
+    { hadBefore = false }: { hadBefore?: boolean } = {},
   ): ProjectRecord {
     const normalized = normalizeRoot(rootPath);
     if (isDisallowedProjectRoot(normalized, os.homedir(), this.layout.adeDir)) {
@@ -644,6 +686,13 @@ export class ProjectRegistry {
     const known = this.read().projects.find(matches) ?? null;
     this.assertProjectDataAvailable(known);
     ensureProjectAdeDir(normalized);
+    // Before the record: a project with a record and no folder in DAEX's home
+    // is one an older DAEX had, and the host that opens it brings its settings
+    // over (`projectHome.ts`). A new project has none to bring.
+    if (!known && !hadBefore) {
+      this.copyWaitingSettings(projectId, normalized);
+      openProjectHome(normalized, { known: false, machineDir: this.layout.adeDir });
+    }
     this.recordDatabaseIfPresent(projectId, normalized);
     // Outside the lock: it can start git, which can take seconds. The folder's
     // origin replaces the saved one, so the file follows a changed origin.
@@ -1023,6 +1072,12 @@ export class ProjectRegistry {
     });
     this.forgetDatabaseIdentity(oldId);
     this.recordDatabaseIfPresent(newId, newNormalized);
+    try {
+      relocateProjectHome(oldCandidates, newNormalized, this.layout.adeDir);
+    } catch (error) {
+      // The key in the project brings a copy of its settings at the next open.
+      forwardLogToSentry("warn", "project_home.relocate_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+    }
     this.updateAliases((aliases) => {
       for (const [from, to] of Object.entries(aliases)) {
         if (to === oldId) aliases[from] = newId;
@@ -1339,8 +1394,7 @@ export class ProjectRegistry {
    * read, a change and a rename: without the lock, two writers that overlap
    * each keep their own copy, and the second rename erases what the first one
    * added. Re-entrant in this process (a write that finds a changed id
-   * updates the aliases under the same lock). A lock older than 15 s is
-   * abandoned, since a holder only reads and writes one file.
+   * updates the aliases under the same lock).
    */
   private withRegistryLock<T>(op: string, task: (lockWaitMs: number | null) => T): T {
     const lockPath = `${this.layout.projectsPath}.lock`;
@@ -1354,7 +1408,7 @@ export class ProjectRegistry {
         } finally {
           heldRegistryLocks.delete(lockPath);
         }
-      }, { waitMs: REGISTRY_LOCK_WAIT_MS, staleAfterMs: REGISTRY_LOCK_STALE_MS, label: `the ${BRAND.NAME} project list` });
+      }, { waitMs: REGISTRY_LOCK_WAIT_MS, label: `the ${BRAND.NAME} project list` });
     } catch (error) {
       if (!(error instanceof ExclusiveFileLockTimeoutError)) throw error;
       // A holder that never lets go must not stop ADE from opening projects:
@@ -1410,14 +1464,49 @@ export class ProjectRegistry {
 }
 
 const REGISTRY_LOCK_WAIT_MS = 2_000;
-const REGISTRY_LOCK_STALE_MS = 15_000;
 const heldRegistryLocks = new Set<string>();
 
-export function assertLocalProjectDataAvailable(projectRoot: string): void {
+/**
+ * This project's folder in DAEX's home (`projectHome.ts`), found, made or
+ * brought over. Every host calls it before it reads a setting. Throws while
+ * the project's data is missing (a disk that is not connected).
+ */
+export function openLocalProjectHome(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): string {
+  const root = normalizeRoot(projectRoot);
+  return openProjectHome(root, { known: assertLocalProjectDataAvailable(root) !== null, logger });
+}
+
+/**
+ * Brings the settings of the projects over that no host opened yet, so their
+ * names and icons show, and a backup of DAEX's home holds them. One project
+ * at a time, each only when its folder answers. Never throws.
+ */
+export async function openProjectHomesInBackground(
+  registry: ProjectRegistry,
+  options: { refused: (record: ProjectRecord) => boolean; logger: NonNullable<OpenProjectHomeOptions["logger"]> },
+): Promise<void> {
+  // Without the Git addresses: they are in the project folders, and one of those may not answer.
+  for (const record of registry.list({ skipOrigins: true })) {
+    try {
+      if (options.refused(record)) continue;
+      const [state] = await readProjectFolderStates([record]);
+      if (state !== "present" || findProjectHome(record.rootPath)) continue;
+      await assertProjectRootReadable(record.rootPath);
+      openLocalProjectHome(record.rootPath, options.logger);
+    } catch (error) {
+      options.logger.warn("project_home.background_open_failed", { root: record.rootPath, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+}
+
+/** Returns the project's record, or null when this computer's list has none. */
+export function assertLocalProjectDataAvailable(projectRoot: string): ProjectRecord | null {
   assertProjectNotMovedAway(projectRoot);
   assertProjectNotBeingMoved(projectRoot);
   const registry = new ProjectRegistry();
-  registry.assertProjectDataAvailable(registry.findByRootPath(projectRoot));
+  const record = registry.findByRootPath(projectRoot);
+  registry.assertProjectDataAvailable(record);
+  return record;
 }
 
 /**

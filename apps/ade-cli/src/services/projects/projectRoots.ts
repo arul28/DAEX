@@ -338,7 +338,8 @@ onForgetResolvedAdeDirs(() => {
   registeredProjectsCache = null;
 });
 
-function adeDatabaseFingerprint(dbPath: string): { fingerprint: string; settled: boolean } | null {
+/** The database files as they are now; it changes with every write. `settled` false: written a moment ago, so another write could leave the same stamp. */
+export function adeDatabaseFingerprint(dbPath: string): { fingerprint: string; settled: boolean } | null {
   const mainStat = bigIntStatOrNull(dbPath);
   if (!mainStat) return null;
   const walStat = bigIntStatOrNull(`${dbPath}-wal`);

@@ -3,7 +3,9 @@ import type { AgentChatFileRef } from "../../shared/types";
 import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
 import type { NativeControlState } from "./draftLaunchJobs";
+import { askBeforeLeaving } from "./askBeforeLeaving";
 import { arePathsEqual } from "./pathUtils";
+import { isWebClientMode } from "./webClientMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { accountProjectListUserId } from "../state/accountProjectListClient";
 
@@ -221,6 +223,13 @@ export function clearPendingHomeOperation(accountUserId: string | null | undefin
 }
 
 let pendingHandoff: HomePromptHandoff | null = null;
+// DAEX Web: only this tab has the words and files until the project's box takes them. Reads the saved copy too: after a reload nothing else does before that box is there.
+if (isWebClientMode()) {
+  askBeforeLeaving(() => {
+    const waiting = pendingHandoff ?? restorePendingHandoffFromStorage();
+    return Boolean(waiting && (waiting.text.trim() || waiting.attachments.length));
+  });
+}
 let handoffSeq = 0;
 
 const expiredListeners = new Set<(handoff: HomePromptHandoff) => void>();

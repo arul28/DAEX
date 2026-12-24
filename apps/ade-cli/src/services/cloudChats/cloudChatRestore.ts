@@ -289,10 +289,41 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
   return null;
 }
 
+/** The chats being restored now, by id. */
+const restoring = new Map<string, Promise<CloudChatRestoreResult>>();
+/** The chats this process restored: a lane's list read before that must not restore one again over its new turns. */
+const restoredHere = new Set<string>();
+
+/** Resolves once no restore of the chat runs here, however it ended. */
+export async function chatRestoreSettled(chatId: string): Promise<void> {
+  await restoring.get(chatId)?.catch(() => undefined);
+}
+
+/**
+ * Restores one chat or CLI here. A second call for a chat being restored (two
+ * messages at once, or a message while its lane's chats come back) shares that
+ * restore. A CLI restore types its caller's own message, so it is never shared.
+ */
 export async function restoreCloudChat(
   deps: CloudChatRestoreDeps,
   args: CloudChatRestoreArgs,
 ): Promise<CloudChatRestoreResult> {
+  if (args.kind === "cli") return await restoreSaved(deps, args);
+  const running = restoring.get(args.chatId);
+  if (running) {
+    const shared = await running;
+    if (!shared.promptSent) return shared;
+  }
+  const own = restoreSaved(deps, args).finally(() => {
+    if (restoring.get(args.chatId) === own) restoring.delete(args.chatId);
+  });
+  restoring.set(args.chatId, own);
+  const result = await own;
+  restoredHere.add(args.chatId);
+  return result;
+}
+
+async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreArgs): Promise<CloudChatRestoreResult> {
   const { api, logger, machineKey } = deps;
   if (args.kind === "cli") {
     const cli = await restoreCloudCli(deps, args);
@@ -427,6 +458,7 @@ export async function restoreLaneChats(
   const { restoreCli: _cliRestore, ...chatOnly } = deps;
   let restored = 0;
   await runWithConcurrency(lost, 3, async (row) => {
+    if (restoredHere.has(row.chatId)) return;
     try {
       await restoreCloudChat(chatOnly, {
         fromMachineKey: row.machineKey,

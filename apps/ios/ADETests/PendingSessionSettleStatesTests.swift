@@ -585,6 +585,133 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
     }
   }
 
+  /// Changes the account took while the computer slept: the newest tap wins in
+  /// either order, a project switch and a relaunch keep it, the replica (which
+  /// replicates) is never written, and only the computer's answer to this very
+  /// change ends it, not an older one that arrives late.
+  @MainActor
+  func testAccountEditsForASleepingComputerFollowTheNewestTap() async throws {
+    UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1")
+    defer { UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1") }
+    try await withService { service, database in
+      func shown() async throws -> TerminalSessionSummary? { try await service.fetchSession(id: "session-1") }
+      let dbVersion = database.currentDbVersion()
+      let tap = PendingSessionSettleIntent.settle(uptime: ProcessInfo.processInfo.systemUptime, timestamp: "2026-08-10T12:00:00.000Z")
+
+      service.beginPendingSessionSettleForTesting(tap, for: "session-1")
+      service.showAccountEdit(.settled(false), for: "session-1", on: "m1")
+      var row = try await shown()
+      XCTAssertNil(row?.settledAt, "an older settle in flight must not hide a newer unsettle")
+
+      // The account answers while another project is open.
+      database.setActiveProjectId("project-2")
+      service.showAccountEdit(.settled(true), for: "session-1", on: "m1")
+      service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), for: "session-1", on: "m1")
+      database.setActiveProjectId("project-1")
+      service.resetSessionOverlaysForTesting()
+      service.accountSessionEdits = AccountSessionEdits.saved()
+      row = try await shown()
+      XCTAssertNotNil(row?.settledAt)
+      XCTAssertEqual(row?.snoozedUntil, "2100-01-01T00:00:00.000Z")
+      XCTAssertEqual(database.currentDbVersion(), dbVersion, "a stored tap would replicate over a newer one")
+
+      // "m1" is the open computer, and back.
+      let open = HostConnectionProfile(
+        hostIdentity: "m1-host", hostName: "M1", port: 8787, authKind: "paired", pairedDeviceId: nil,
+        lastRemoteDbVersion: 0, lastHostDeviceId: "m1-host", lastSuccessfulAddress: "127.0.0.1",
+        savedAddressCandidates: [], discoveredLanAddresses: [], tailscaleAddress: nil
+      )
+      service.configureReconnectProfileForTesting(open, token: "token")
+      defer {
+        service.clearReconnectProfileForTesting(open)
+        service.clearSavedProfilesForTesting()
+      }
+      service.cloudAccountKeyByFleetKey["machine:m1-host"] = "M1"
+      service.configureConnectedTransportForTesting()
+      try database.executeSqlForTesting("update terminal_sessions set snoozed_until = '2090-01-01T00:00:00.000Z' where id = 'session-1';")
+      row = try await shown()
+      XCTAssertEqual(row?.snoozedUntil, "2100-01-01T00:00:00.000Z", "a snooze from before the sleep arrived late")
+      try database.executeSqlForTesting("""
+        update terminal_sessions set settled_at = '2026-08-10T12:00:05.000Z', snoozed_until = '2100-01-01T00:00:00.000Z' where id = 'session-1';
+      """)
+      _ = try await shown()
+      XCTAssertTrue(service.accountSessionEdits.isEmpty)
+
+      // Its time runs out in another project too, so nothing keeps repainting.
+      var edits = AccountSessionEdits()
+      edits.note(.pinned(true), for: "session-1", on: "M1")
+      let copied = try XCTUnwrap(database.fetchSession(id: "session-1"))
+      XCTAssertFalse(edits.prune(against: [copied], liveMachineKey: "m1", uptime: 100))
+      XCTAssertTrue(edits.isWaitingForComputer)
+      XCTAssertFalse(
+        edits.prune(against: [], liveMachineKey: "m2", uptime: 100 + PendingSessionSettleStates.staleAfter),
+        "it slept again, and another computer's link answers nothing for it"
+      )
+      XCTAssertFalse(edits.isWaitingForComputer)
+      XCTAssertFalse(edits.prune(against: [copied], liveMachineKey: "m1", uptime: 200))
+      XCTAssertTrue(edits.prune(against: [], liveMachineKey: "m1", uptime: 200 + PendingSessionSettleStates.staleAfter))
+      XCTAssertFalse(edits.isWaitingForComputer)
+
+      service.showAccountEdit(.settled(true), for: "session-1", on: "m1")
+      service.beginPendingSessionSettleForTesting(.unsettle(uptime: ProcessInfo.processInfo.systemUptime), for: "session-1")
+      row = try await shown()
+      XCTAssertNil(row?.settledAt, "an older account settle must not hide a newer live unsettle")
+    }
+  }
+
+  /// What another device changed while the computer slept shows on the open
+  /// project's rows too, in the order the account took it.
+  @MainActor
+  func testAnotherDevicesChangesToASleepingComputerShowInTheOpenProject() async throws {
+    UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1")
+    defer { UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1") }
+    try await withService { service, database in
+      func shown() async throws -> TerminalSessionSummary? { try await service.fetchSession(id: "session-1") }
+      @MainActor func accountSays(_ fields: String, live: Bool = false) throws {
+        let json = #"{"machineKey":"M1","chatId":"session-1"\#(fields)}"#
+        let row = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(json.utf8))
+        service.showAccountChanges(in: [row], openMachineKey: "m1", live: live, resting: !live)
+      }
+      let copied = try await shown()
+      let title = try XCTUnwrap(copied?.title)
+
+      // The first read, with no live link before it: a pin the account has
+      // shows. A missing settle (an older DAEX saved the row) and a name in
+      // other words change nothing.
+      try database.executeSqlForTesting("update terminal_sessions set settled_at = '2026-08-09T12:00:00.000Z' where id = 'session-1';")
+      try accountSays(#","title":"Saved name","pinned":true"#)
+      var row = try await shown()
+      XCTAssertEqual(row?.pinned, true)
+      XCTAssertNotNil(row?.settledAt)
+      XCTAssertEqual(row?.title, title)
+      try database.executeSqlForTesting("update terminal_sessions set settled_at = null where id = 'session-1';")
+      service.accountSessionEdits = AccountSessionEdits()
+
+      // The account's own words for a chat can differ from the copy's: only a
+      // change since the last live link counts.
+      try accountSays(#","title":"Saved name""#, live: true)
+      try accountSays(#","title":"Saved name""#)
+      row = try await shown()
+      XCTAssertEqual(row?.title, title)
+
+      try accountSays(#","title":"Saved name","pinned":true,"settledAt":"2026-08-10T12:00:00.000Z""#)
+      service.accountSessionEdits = AccountSessionEdits.saved()
+      row = try await shown()
+      XCTAssertEqual(row?.pinned, true)
+      XCTAssertNotNil(row?.settledAt)
+      XCTAssertEqual(row?.title, title)
+
+      service.showAccountEdit(.settled(false), for: "session-1", on: "m1")
+      row = try await shown()
+      XCTAssertNil(row?.settledAt, "this phone's newer tap wins")
+      try accountSays(#","title":"Other name","pinned":false"#)
+      row = try await shown()
+      XCTAssertEqual(row?.title, "Other name")
+      XCTAssertEqual(row?.pinned, false, "the other device took its pin back")
+      XCTAssertNil(row?.settledAt)
+    }
+  }
+
   @MainActor
   func testFetchSessionByIdGoesThroughTheSameChokepoint() async throws {
     try await withService { service, _ in

@@ -135,6 +135,13 @@ enum CloudAtRestPreviews {
       return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.failed)))
     case "duo-lane-move-delete-failed":
       return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.deleteFailed)))
+    case "duo-lane-move-push-first":
+      return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.pushFirst)))
+    case "duo-lane-move-push-first-restarted":
+      // The app started again since: the run keeps its reason, not its rows.
+      var restarted = LaneMoveData.run(.pushFirst)
+      restarted.batch = nil
+      return AnyView(LaneMoveProgressFixture(run: restarted))
     case "duo-lane-move-tag":
       // The prompt box's machine label, as a control and as a plain label.
       return AnyView(LaneMoveTagFixture())
@@ -402,8 +409,7 @@ private struct CloudWorkFixture: View {
       lane: lane,
       chatSummary: summary,
       isArchived: false,
-      transitionNamespace: nil,
-      selectedSessionId: .constant(nil),
+      selectedSessionId: nil,
       isSelecting: false,
       isChecked: false,
       onLongPressSelect: { _ in },
@@ -619,6 +625,11 @@ private enum LaneMoveData {
                           error: failedChat ? "Mac Studio couldn't start a Kimi chat: Kimi isn't signed in there." : nil),
       ]
     )
+    let error: String? = switch phase {
+    case .deleteFailed: "\(Brand.cloudName) took the delete but the computer is still there. Check again in a minute; if it stays, delete it again."
+    case .pushFirst: "The \(ADECloudMachine.name) computer also has work from outside this lane that isn't on GitHub, so \(Brand.name) kept the computer. Push it to GitHub first."
+    default: nil
+    }
     return LaneMoveRun(
       id: "batch-fixture",
       kind: .live,
@@ -628,9 +639,9 @@ private enum LaneMoveData {
       route: route,
       computer: cloudSource.computer,
       phase: phase,
-      error: phase == .deleteFailed ? "\(Brand.cloudName) took the delete but the computer is still there. Check again in a minute; if it stays, delete it again." : nil,
+      error: error,
       startedAt: Date().addingTimeInterval(-40),
-      arrived: phase == .done || phase == .deleteFailed,
+      arrived: phase == .done || phase == .deleteFailed || phase == .pushFirst,
       batch: batch
     )
   }

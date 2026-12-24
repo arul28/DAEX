@@ -666,7 +666,6 @@ func workPreviewChatSessionView(
     queueAwareStopAvailable: true,
     transportHealth: .connected,
     composerDraftRestore: nil,
-    transitionNamespace: nil,
     actions: actions,
     actionsAvailabilityMask: actions.availabilityMask,
     resolvedSessionStatus: compactFirst ? "idle" : normalizedWorkChatSessionStatus(
@@ -879,7 +878,6 @@ func workPreviewThreadModel(
     cacheOrigin: .host,
     sessionDeleted: false,
     visibleTimelineCount: workTimelinePageSize,
-    prependedTimelineCount: 0,
     didResetHistory: false,
     isUrgent: true,
     resumePoint: nil,
@@ -1119,8 +1117,7 @@ private struct WorkReportBackMenuPreviewHost: View {
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
-            transitionNamespace: nil,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1165,8 +1162,7 @@ private struct WorkPreviewSessionListScreen: View {
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
-            transitionNamespace: nil,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1247,8 +1243,7 @@ private struct WorkRootPreviewHarness: View {
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
-                  transitionNamespace: nil,
-                  selectedSessionId: $selectedSessionId,
+                  selectedSessionId: selectedSessionId,
                   isSelecting: false,
                   isChecked: false,
                   onLongPressSelect: { _ in },
@@ -1359,10 +1354,9 @@ private struct WorkStreamGroupsPreviewHost: View {
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,
-      transitionNamespace: nil,
       compact: compact,
       showsLaneIdentity: showsLaneIdentity,
-      selectedSessionId: $selectedSessionId,
+      selectedSessionId: selectedSessionId,
       isSelecting: false,
       isChecked: false,
       onLongPressSelect: { _ in },
@@ -1401,31 +1395,30 @@ private struct WorkStreamGroupsPreviewHost: View {
           Section {
             if !collapsed(bucket) {
               ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                WorkStreamGroupItemCell(
-                  item: item,
-                  groupKey: bucket.canonicalKey,
-                  railColor: rail,
-                  isFirst: index == 0,
-                  isLast: index == items.count - 1,
-                  nextIsRow: index + 1 < items.count && items[index + 1].isRow,
-                  wide: false,
-                  rowInsets: rowInsets,
-                  onToggleMarker: toggleCollapsed
-                ) { session, layout in
-                  row(
-                    session,
-                    compact: layout.compact,
-                    showsLaneIdentity: layout.showsLane,
+                ListCell {
+                  WorkStreamGroupItemCell(
+                    item: item,
+                    groupKey: bucket.canonicalKey,
                     railColor: rail,
-                    isFirst: layout.isFirst,
-                    isLast: layout.isLast,
-                    showsDivider: layout.showsDivider,
-                    cluster: layout.cluster
-                  )
-                  .listRowInsets(rowInsets)
-                  .listRowBackground(Color.clear)
-                  .listRowSeparator(.hidden)
+                    isFirst: index == 0,
+                    isLast: index == items.count - 1,
+                    nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+                    wide: false,
+                    onToggleMarker: toggleCollapsed
+                  ) { session, layout in
+                    row(
+                      session,
+                      compact: layout.compact,
+                      showsLaneIdentity: layout.showsLane,
+                      railColor: rail,
+                      isFirst: layout.isFirst,
+                      isLast: layout.isLast,
+                      showsDivider: layout.showsDivider,
+                      cluster: layout.cluster
+                    )
+                  }
                 }
+                .workListCellTraits(insets: rowInsets)
               }
             }
           } header: {
@@ -2153,10 +2146,18 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Settings › Agents with three spend caps and spend so far. See
   /// `SpendCapPreviewHost` (`SettingsSpendCapPage.swift`).
   case settingsSpendCap = "settings-spend-cap"
-  /// Settings › Chat with no machine: the phone's own Dictation language row.
+  /// Settings › Chat with no machine.
   /// See `SettingsChatPreviewHost`.
   case settingsAppearance = "settings-appearance"
   case settingsChat = "settings-chat"
+  /// Settings › Voice, signed in. See `SettingsVoicePreviewHost`.
+  case settingsVoice = "settings-voice"
+  /// A voice call: the page talking, dialing and on a project chat, and the
+  /// pill. See `VoiceCallPreviewHost`.
+  case voiceCall = "voice-call"
+  case voiceCallDialing = "voice-call-dialing"
+  case voiceCallChat = "voice-call-chat"
+  case voiceCallPill = "voice-call-pill"
   /// The Work list's slim "Couldn't load your chats" notice. See
   /// `WorkLoadNoticePreviewHost`.
   case workLoadNotice = "work-load-notice"
@@ -2274,6 +2275,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botScreen = "bot-screen"
   case botScreenOffline = "bot-screen-offline"
   case botScreenFirst = "bot-screen-first"
+  /// A new cloud scout with two waiting messages: its computer starts, and
+  /// the start of both failed.
+  case botScreenStarting = "bot-screen-starting"
+  case botScreenStartFailed = "bot-screen-start-failed"
   case botScreenAsk = "bot-screen-ask"
   case botProfileComputer = "bot-profile-computer"
   case botProfileComputerResting = "bot-profile-computer-resting"
@@ -2336,6 +2341,15 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
   case applePlanLink = "apple-plan-link"
+  /// "Where should iPhone work run?": asked by the chat and by a helper, for
+  /// Android and a Mac app; the small line, its Change sheet, and a closed card.
+  case applePlanWhere = "apple-plan-where"
+  case applePlanWhereHelper = "apple-plan-where-helper"
+  case applePlanWhereAndroid = "apple-plan-where-android"
+  case applePlanWhereMac = "apple-plan-where-mac"
+  case devicePickLine = "device-pick-line"
+  case devicePickChange = "device-pick-change"
+  case devicePickClosed = "device-pick-closed"
   /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
   case turnErrorReconnecting = "turn-error-reconnecting"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
@@ -2485,6 +2499,16 @@ struct ADEPreviewScreenHost: View {
       }
     case .settingsChat:
       SettingsChatPreviewHost()
+    case .settingsVoice:
+      SettingsVoicePreviewHost()
+    case .voiceCall:
+      VoiceCallPreviewHost(scene: .talking)
+    case .voiceCallDialing:
+      VoiceCallPreviewHost(scene: .dialing)
+    case .voiceCallChat:
+      VoiceCallPreviewHost(scene: .chat)
+    case .voiceCallPill:
+      VoiceCallPreviewHost(scene: .pill)
     case .settingsMachinePage:
       SettingsMachinesPreviewHost(showsPage: true)
     case .settingsMachinePageFailing:
@@ -2783,7 +2807,7 @@ struct ADEPreviewScreenHost: View {
     case .hubComposer:
       HubComposerPreviewHost()
     case .personalNewChat:
-      NavigationStack { PersonalChatNewScreen() }
+      NavigationStack { PersonalChatNewScreen(draft: PersonalChatDraft()) }
     case .draftSchedule:
       WorkDraftSchedulePreviewHost()
     case .importSession:
@@ -2868,6 +2892,10 @@ struct ADEPreviewScreenHost: View {
       BotScreenPreviewScreen(variant: .ask)
     case .botScreenFirst:
       BotScreenPreviewScreen(variant: .firstMessage)
+    case .botScreenStarting:
+      BotScreenPreviewScreen(variant: .starting)
+    case .botScreenStartFailed:
+      BotScreenPreviewScreen(variant: .startFailed)
     case .botProfileComputer:
       BotScreenPreviewScreen(variant: .profileComputer)
     case .botProfileComputerResting:
@@ -2993,6 +3021,13 @@ struct ADEPreviewScreenHost: View {
     case .applePlanSimModelChoose: WorkApplePlanCardPreview(variant: "sim-model-choose")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
+    case .applePlanWhere: WorkApplePlanCardPreview(variant: "where")
+    case .applePlanWhereHelper: WorkApplePlanCardPreview(variant: "where-helper")
+    case .applePlanWhereAndroid: WorkApplePlanCardPreview(variant: "where-android")
+    case .applePlanWhereMac: WorkApplePlanCardPreview(variant: "where-mac")
+    case .devicePickLine: WorkDevicePickPreview()
+    case .devicePickChange: WorkDevicePickPreview(change: true)
+    case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     }
   }
@@ -3769,7 +3804,7 @@ struct WorkConnectivityBannerPreviewHost: View {
   @State private var seeded = false
 
   var body: some View {
-    WorkRootScreen(isTabActive: true)
+    WorkRootScreen()
       .environmentObject(drawer)
       .onAppear(perform: seed)
   }
@@ -3876,7 +3911,7 @@ struct WorkListPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }
@@ -5147,7 +5182,7 @@ struct WorkPhoneLaunchPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }
@@ -5521,6 +5556,43 @@ struct WorkApplePlanCardPreview: View {
 
 #Preview("Apple plan - choose a simulator model") {
   WorkApplePlanCardPreview(variant: "sim-model-choose")
+}
+#endif
+
+#if DEBUG
+/// `device-pick-*`: the small line in the real chat, its Change sheet, and
+/// what a closed card leaves.
+struct WorkDevicePickPreview: View {
+  let transcript: [WorkChatEnvelope]
+
+  /// Each row a minute after the last: a card's place in the chat is its time.
+  private static func row(_ sequence: Int, event: WorkChatEvent) -> WorkChatEnvelope {
+    WorkChatEnvelope(sessionId: WorkPreviewData.chatSummary.sessionId, timestamp: WorkPreviewData.iso(minutesAgo: 10 - sequence), sequence: sequence, event: event)
+  }
+
+  init(change: Bool = false, closed: Bool = false) {
+    WorkDevicePickFixtures.panel = WorkDevicePickFixtures.samplePanel()
+    WorkDevicePickFixtures.opensChange = change
+    let (question, detail) = WorkApplePlanCardFixtures.detailText("where")
+    let ask = Self.row(1, event: .userMessage(text: "Show me the sign-in screen.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true))
+    transcript = closed ? [
+      ask,
+      Self.row(2, event: .approvalRequest(description: question, detail: detail, itemId: "where-1", turnId: "turn-1")),
+      Self.row(3, event: .pendingInputResolved(itemId: "where-1", resolution: "cancelled", turnId: "turn-1")),
+      Self.row(4, event: .assistantText(text: "The code is done. I'll open it on an iPhone once you pick a place.", turnId: "turn-1", itemId: "a1")),
+    ] : [
+      ask,
+      Self.row(2, event: .adeCard(WorkDevicePickFixtures.movedLine)),
+      Self.row(3, event: .assistantText(text: "It's up on the cloud iPhone.", turnId: "turn-1", itemId: "a1")),
+      Self.row(4, event: .userMessage(text: "Use my Mac Studio from now on.", attachments: nil, turnId: "turn-2", steerId: nil, deliveryState: nil, processed: true)),
+      Self.row(5, event: .adeCard(WorkDevicePickFixtures.currentLine)),
+      Self.row(6, event: .assistantText(text: "Moved over. The sign-in screen is open on your Mac Studio.", turnId: "turn-2", itemId: "a2")),
+    ]
+  }
+
+  var body: some View {
+    NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
+  }
 }
 #endif
 

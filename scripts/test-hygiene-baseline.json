@@ -124,9 +124,6 @@
     "apps/ade-cli/src/services/projects/dataFolderRepoint.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/projects/projectRootAccessMonitor.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/projects/projectScope.test.ts": {
       "no-kitchen-sink-test": 1
     },
@@ -538,7 +535,7 @@
       "no-wall-clock-sleep": 2
     },
     "apps/desktop/src/main/services/remoteRuntime/syncRuntimeTransport.test.ts": {
-      "no-wall-clock-sleep": 3
+      "no-wall-clock-sleep": 2
     },
     "apps/desktop/src/main/services/remoteWork/remoteWorkFolders.test.ts": {
       "no-splinter-test-file": 1

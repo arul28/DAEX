@@ -50,8 +50,11 @@ if (!template.includes('<div id="root"></div>')) throw new Error("dist/index.htm
 fs.writeFileSync(path.join(dist, "spa.html"), template);
 
 const { render, PRERENDERED_PAGES } = await import(pathToFileURL(ssrEntry).href);
+const { PAGES } = await import("../worker/pages.ts");
 
 for (const page of PRERENDERED_PAGES) {
+  // Without this the page works, but a shared link shows the home page's title and picture.
+  if (page.path !== "/" && !PAGES.has(page.path)) throw new Error(`Add ${page.path} to worker/pages.ts, or the site never serves its HTML.`);
   const body = render(page.path);
   if (!body || body.length < 2000) throw new Error(`Prerender of ${page.path} came out empty.`);
   let html = template

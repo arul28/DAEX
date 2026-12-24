@@ -1,3 +1,4 @@
+import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
 import { isWorkToolShowSurface } from "../../../shared/types/workToolShow";
 import type { SyncWorkToolShowPayload } from "../../../shared/types/sync";
 import type {
@@ -239,6 +240,7 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
   ["archive.delete", ARCHIVE_DELETE_TIMEOUT_MS],
   // A `needsTools` branch variable runs a read-only agent task (3 min on the machine).
   ["chat.resolveBranchVars", 200_000],
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // A model call, a provider fork, or a merge that polls GitHub.
   ...[
     "chat.generateAutoLaneIdentity",
@@ -1053,16 +1055,26 @@ export class AdeSyncClient {
     return await promise;
   }
 
-  subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> = {}, handlers: ChatHandlers = {}): () => void {
+  /**
+   * `firstMaxBytes`: the size of the snapshot this call asks for, when a history read right after it brings the rows.
+   * A subscribe that goes out later (after a reconnect) has no such read, so it asks for `maxBytes`.
+   * `fromStart`: ask for a snapshot, and do not continue after the last row that came in.
+   */
+  subscribeChat(
+    sessionId: string,
+    opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> & { firstMaxBytes?: number; fromStart?: boolean } = {},
+    handlers: ChatHandlers = {},
+  ): () => void {
     const existing = this.chatSubscriptions.get(sessionId);
+    const { firstMaxBytes, fromStart, ...payload } = opts;
     const subscription: ChatSubscription = {
-      payload: { ...opts, sessionId },
+      payload: { ...payload, sessionId },
       handlers,
-      sinceSeq: existing?.sinceSeq ?? null,
+      sinceSeq: fromStart ? null : existing?.sinceSeq ?? null,
       bindsActiveProject: opts.projectId == null && opts.chatScope !== "personal" && opts.chatScope !== "bot",
     };
     this.chatSubscriptions.set(sessionId, subscription);
-    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription);
+    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription, false, firstMaxBytes);
     return () => this.unsubscribeChat(sessionId);
   }
 
@@ -1399,7 +1411,7 @@ export class AdeSyncClient {
     this.setHostGoingAway(goingAway);
     if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
       const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
-      this.connection.dropForHostGoingAway(summary);
+      this.connection.dropForHostGoingAway(summary, { reconnect: goingAway.reason !== "cloud_rest" });
       this.invalidateGeneration(connectionLost(summary, "disconnected", { goingAway }));
       this.emitStatus();
     }
@@ -2002,7 +2014,7 @@ export class AdeSyncClient {
     else pending.reject(new AdeSyncError(payload.message ?? "Project switch failed.", "project_switch_failed", payload));
   }
 
-  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false): void {
+  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false, maxBytes = subscription.payload.maxBytes): void {
     if (!this.connection.isConnected()) return;
     try {
       this.connection.send({
@@ -2012,6 +2024,7 @@ export class AdeSyncClient {
           : subscription.payload.projectId ?? null,
         payload: {
           ...subscription.payload,
+          ...(maxBytes != null ? { maxBytes } : {}),
           ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : {}),
         },
       });

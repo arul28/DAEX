@@ -1,7 +1,8 @@
 import { ensureDirectory, hasCompleteCheckout } from "./projectScaffoldService";
+import { hasLocalBranch } from "../git/branchSafety";
 import { runGit } from "../git/git";
-import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
-import { canonicalGitOriginUrl } from "../github/githubSshAlias";
+import { GIT_ORIGIN_READ_ENV, gitSaysNoOrigin } from "../github/gitConfigOrigin";
+import { canonicalGitOriginUrl, resolveCanonicalGitOrigin } from "../github/githubSshAlias";
 import { renameRetryingOnWindowsAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
 import { readProjectSnapshot } from "./accountProjectMetadata";
@@ -15,6 +16,8 @@ import { absoluteFolder, getDefaultFolder, setDefaultFolder } from "./defaultPro
 import { isInsideTempFolder, pathKey } from "../shared/pathCompare";
 import { accountProjectOriginUrl, type AccountProjectView } from "../../../shared/accountProject";
 import { parseCodeHostRemote, canonicalCloneUrl } from "../../../shared/codeHost";
+import { isDaexCredentialRefusal } from "../../../shared/codedError";
+import { expectedErrorKind } from "../../../shared/expectedError";
 import type { CloneProjectInput, CloneProjectResult } from "../../../shared/types";
 import { isDaexCloneUrl, type CopyPlan, type CopyRequest, type CopyStatus, type EnsureCopyRequest } from "../../../shared/projectCopyPlan";
 import type { ProductAnalyticsSurface, ProjectCopyOutcome } from "../../../shared/types/productAnalytics";
@@ -70,32 +73,58 @@ async function stat(file: string) {
   }
 }
 
-async function isVerifiedEmptyFreshClone(folder: string, remoteUrl: string): Promise<boolean> {
-  if ((await stat(path.join(folder, ".git", "index.lock"))) !== null) return false;
-  const localRefs = await runGit(["for-each-ref", "--format=%(refname)"], { cwd: folder, timeoutMs: 10_000 });
-  if (localRefs.exitCode !== 0 || localRefs.stdoutTruncated || localRefs.stdout.trim() !== "") return false;
-  const remoteRefs = await runGitWithGithubAuthFallback(
-    ["ls-remote", "--refs", "--heads", "--tags", remoteUrl],
-    { cwd: folder, timeoutMs: 15_000 },
-  );
-  return remoteRefs.exitCode === 0 && !remoteRefs.stdoutTruncated && remoteRefs.stdout.trim() === "";
+/**
+ * A finished copy of a project that had no commit then: the branch that Git
+ * sets up as a clone's last step is there, and has no commit. The project can
+ * have work by now, from another computer, also fetched or in a lane here.
+ */
+async function isCopyOfEmptyProject(folder: string): Promise<boolean> {
+  if (await stat(path.join(folder, ".git", "index.lock"))) return false;
+  const read = async (args: string[]) => {
+    const result = await runGit(args, { cwd: folder, timeoutMs: 10_000 });
+    if (result.timedOut) throw new Error("Git gave no answer.");
+    return result;
+  };
+  const branch = /^refs\/heads\/(.+)$/.exec((await read(["symbolic-ref", "--quiet", "HEAD"])).stdout.trim())?.[1];
+  // A damaged branch throws, and is no finished copy.
+  if (!branch || await hasLocalBranch(folder, branch).catch(() => true)) return false;
+  return (await read(["config", "--local", "--get", `branch.${branch}.merge`])).exitCode === 0;
 }
 
-async function matches(folder: string, aliases: Set<string>, options?: { emptyFreshCloneRemoteUrl?: string }) {
+/**
+ * Whether `folder` is a finished copy of the project. Throws when Git, or ssh
+ * for an alias, gives no answer: a "no" then would make a second copy.
+ */
+async function matches(folder: string, aliases: Set<string>) {
   const dir = await stat(folder);
   if (!dir?.isDirectory() || (process.getuid && dir.uid !== process.getuid())) return false;
   const git = path.join(folder, ".git");
   if (!(await stat(git))?.isDirectory() || !(await stat(path.join(git, "config")))?.isFile()
     || !(await stat(path.join(git, "HEAD")))?.isFile()) return false;
-  const origin = parseCodeHostRemote(canonicalGitOriginUrl((await readCheckoutOrigins(folder)).simple));
-  if (!origin || !aliases.has(origin.repoKey)) return false;
-  if (await hasCompleteCheckout(folder)) return true;
-  return Boolean(options?.emptyFreshCloneRemoteUrl) && await isVerifiedEmptyFreshClone(folder, options!.emptyFreshCloneRemoteUrl!);
+  // Only Git can answer for an origin in an included file or per-worktree config.
+  let url = (await readCheckoutOrigins(folder)).simple;
+  if (!url) {
+    const read = await runGit(["remote", "get-url", "origin"], { cwd: folder, timeoutMs: 5_000, env: GIT_ORIGIN_READ_ENV });
+    if (read.exitCode !== 0 && !read.timedOut && (gitSaysNoOrigin(read, folder) || /not a git repository/i.test(read.stderr))) return false;
+    if (read.exitCode !== 0 || read.stdoutTruncated) throw new Error("Git gave no answer.");
+    url = read.stdout.trim();
+  }
+  const { url: address, lookupFailed } = resolveCanonicalGitOrigin(url);
+  const origin = parseCodeHostRemote(address);
+  if (!origin || !aliases.has(origin.repoKey)) {
+    // An ssh alias stands for a host, never for another owner or name: an address with neither of this project's is another project.
+    const repo = /([^/:]+\/[^/:]+?)(?:\.git)?\/*$/.exec(url)?.[1]?.toLowerCase();
+    if (lookupFailed && (!repo || [...aliases].some((alias) => alias.toLowerCase().endsWith(`/${repo}`)))) throw new Error("ssh gave no answer.");
+    return false;
+  }
+  return await hasCompleteCheckout(folder, undefined, true) || await isCopyOfEmptyProject(folder);
 }
 
 async function findNearby(parents: Set<string>, aliases: Set<string>) {
   const found = new Set<string>();
   let incomplete = false;
+  /** A folder that gave no answer. */
+  let unread: string | null = null;
   const seen = new Set<string>();
   for (const parent of parents) {
     if (isInsideTempFolder(parent) || pathKey(parent) === pathKey(os.homedir()) || path.dirname(parent) === parent) continue;
@@ -114,12 +143,12 @@ async function findNearby(parents: Set<string>, aliases: Set<string>) {
       await Promise.all(Array.from({ length: 4 }, async () => {
         while (children.length) {
           const dir = children.pop()!;
-          if (await matches(dir, aliases)) found.add(dir);
+          if (await matches(dir, aliases).catch(() => { incomplete = true; unread ??= dir; return false; })) found.add(dir);
         }
       }));
     } catch { incomplete = true; }
   }
-  return { found: [...found], incomplete };
+  return { found: [...found], incomplete, unread };
 }
 
 function validName(name: string) {
@@ -132,12 +161,14 @@ export function createProjectCopyService(deps: {
   registry: ProjectCopyRegistry;
   user: () => string | null;
   clone: Clone;
+  /** Brings a folder that is here already up to date, before it is registered. Never one that is a project here: a chat or a person can work in it. */
+  refresh?: Clone;
   readAccountProjects?: ReadAccountProjectsFn;
   analytics?: FeatureAnalytics | null;
   analyticsSurface?: ProductAnalyticsSurface;
   logger?: Pick<Logger, "warn">;
 }) {
-  const { registry, user, clone, readAccountProjects = readCachedAccountProjects, analytics, analyticsSurface = "api", logger } = deps;
+  const { registry, user, clone, refresh, readAccountProjects = readCachedAccountProjects, analytics, analyticsSurface = "api", logger } = deps;
   const captureCopyOutcome = (outcome: ProjectCopyOutcome, durationMs: number): void => {
     analytics?.captureInternal({
       event: "ade_feature_used",
@@ -207,7 +238,7 @@ export function createProjectCopyService(deps: {
     for (const record of records) {
       const known = aliases.has(parseCodeHostRemote(canonicalGitOriginUrl(record.gitOriginUrl))?.repoKey ?? "");
       if (known && (!exact || pathKey(record.rootPath) === pathKey(target))) {
-        if (await matches(record.rootPath, aliases)) return finish("registered", record.rootPath);
+        if (await matches(record.rootPath, aliases).catch(() => false)) return finish("registered", record.rootPath);
         unavailable = true;
       }
       if (parents.size < 21 && (await stat(record.rootPath).catch(() => {
@@ -215,7 +246,9 @@ export function createProjectCopyService(deps: {
         return null;
       }))?.isDirectory()) parents.add(path.dirname(record.rootPath));
     }
-    if (await matches(target, aliases)) return finish("found", target, [target]);
+    const atTarget = await matches(target, aliases).catch(() => null);
+    if (atTarget) return finish("found", target, [target]);
+    if (atTarget === null) return finish("blocked", target, [], "Couldn't read the Git address of the folder that is there. Try again, or choose another folder.");
     if (!exact && !request.parentOverride) {
       parents.add(fallback);
       const scan = await findNearby(parents, aliases);
@@ -224,7 +257,9 @@ export function createProjectCopyService(deps: {
       if (scan.found.length > 1) return finish("choose", target, scan.found, "Choose an existing project folder.");
       if (unavailable || scan.incomplete) return finish("blocked", target, [], unavailable
         ? "The existing folder is unavailable. Check the drive or choose a folder."
-        : "More folders may exist. Choose a folder to continue.");
+        : scan.unread
+          ? `Couldn't read the Git address of ${scan.unread}, so it may be this project. Repair or move that folder, or choose a folder to continue.`
+          : "More folders may exist. Choose a folder to continue.");
     }
     let next = target;
     for (let suffix = 2; await stat(next); suffix++) {
@@ -272,7 +307,6 @@ export function createProjectCopyService(deps: {
     const startedAt = Date.now();
     job.done = (async () => {
       let result: CloneProjectResult = { rootPath: root };
-      const freshMatchOpts = plan.placement === "clone" ? { emptyFreshCloneRemoteUrl: plan.url } : undefined;
       if (plan.placement === "clone") {
         ensureDirectory(plan.parent);
         if (pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent) || await stat(root)) throw new Error("The destination changed. Check again.");
@@ -282,7 +316,7 @@ export function createProjectCopyService(deps: {
         try {
           const copied = await executor({ url: plan.url, parentDir: stage, name: path.basename(root) });
           check();
-          if (!(await matches(copied.rootPath, plan.aliases, freshMatchOpts)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
+          if (!(await matches(copied.rootPath, plan.aliases)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
             throw new Error("Could not verify the copy. Check the destination.");
           }
           check();
@@ -298,8 +332,11 @@ export function createProjectCopyService(deps: {
         } finally {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }
+      } else if (refresh && plan.placement === "found") {
+        update("setting_up");
+        await refresh({ url: plan.url, parentDir: path.dirname(root), name: path.basename(root) });
       }
-      if (!(await matches(root, plan.aliases, freshMatchOpts))) throw new Error("The existing checkout changed. Check again.");
+      if (!(await matches(root, plan.aliases))) throw new Error("The existing checkout changed. Check again.");
       check();
       const record = registry.add(root, { catalogVisibility: "recent", registrationSource: "desktop" });
       update("ready", { result: { ...result, projectId: record.projectId, displayName: record.displayName } });
@@ -312,8 +349,9 @@ export function createProjectCopyService(deps: {
     })().catch((error) => {
       job.error = error;
       if (job.state.stage !== "cancelled") {
-        logger?.warn("project_copy.failed", { placement: plan.placement });
-        update("failed", { reason: "Couldn't copy the project. Check access, disk space and the destination." });
+        const refused = isDaexCredentialRefusal(error);
+        logger?.warn("project_copy.failed", { placement: plan.placement, kind: refused ? "credential_refused" : expectedErrorKind(error) ?? "other" });
+        update("failed", { reason: refused ? error.message : "Couldn't copy the project. Check access, disk space and the destination." });
         captureCopyOutcome("failed", Date.now() - startedAt);
       }
     }).finally(() => {

@@ -46,7 +46,9 @@ import {
   type CloudSurveyRewardRequest,
   type CloudSurveyRewardResult,
   type CloudSurveyRewardStatus,
+  type CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 import {
   CLOUD_ACCESS_REFUSED,
   CloudProviderError,
@@ -474,6 +476,14 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "running");
     },
 
+    async signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer> {
+      const body = record(await request("POST", instancePath(id, "sign-in"), { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }));
+      const state = body?.state;
+      if (state === "needs_approval" && typeof body?.approvalUrl === "string") return { state, approvalUrl: body.approvalUrl };
+      // A state from a newer server is one to wait on.
+      return { state: state === "done" || state === "signing_in" ? state : "waking" };
+    },
+
     async stopInstance(id: string): Promise<string> {
       return statusOf(await request("POST", instancePath(id, "stop"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "stopped");
     },
@@ -525,7 +535,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async reportComputerUse(id): Promise<void> {
-      await request("POST", instancePath(id, "use"), { body: {} });
+      await request("POST", instancePath(id, "use"), { body: { busy: true } });
     },
 
     async resizeInstance(id, resources, options): Promise<string> {
@@ -726,6 +736,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       try {
         return await request("GET", `${cloudSavedChatUrl("", args.machineKey, args.chatId)}${suffix ? `?${suffix}` : ""}`) as CloudSavedChatPage;
       } catch (error) {
+        // 404 means this chat has no saved copy yet: not a failure.
+        if (error instanceof CloudProviderError && error.status === 404) return null;
         if (error instanceof CloudProviderError && error.status > 0) {
           deps.logger?.warn("cloud.saved_chat_read_failed", { status: error.status });
           return null;

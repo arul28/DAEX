@@ -133,7 +133,8 @@ export function Title({
     small: "text-[clamp(26px,2.6vw,38px)] leading-[1.06] tracking-[-0.035em]",
   }[size];
   return (
-    <div className={cn("dx-glide", center && "text-center", className)}>
+    // An inline title has its row's tabs right under it: a glide would draw it over them.
+    <div className={cn(!inline && "dx-glide", center && "text-center", className)}>
       <Tag id={id} className={cn("scroll-mt-28 font-semibold [text-wrap:balance]", sizes)}>
         {inline ? (
           <>
@@ -371,7 +372,7 @@ export function TabStage({ tabs, title, line, tone = "char", step = 55, aspect =
                     {tab.icon && <tab.icon className={cn("h-4 w-4 shrink-0", tabs.length <= 5 ? "hidden md:block" : "hidden xl:block", on && (dark ? "text-[color:var(--dx-lilac)]" : "text-[color:var(--dx-violet)]"))} />}
                     <span className="truncate">{tab.label}</span>
                     <span aria-hidden className={cn("absolute inset-x-2 bottom-1 h-[3px] overflow-hidden rounded-full", dark ? "bg-white/12" : "bg-[rgba(75,47,214,0.14)]")}>
-                      {on && <span className="dxp-tab-fill block h-full w-full rounded-full bg-[color:var(--dx-violet)] shadow-[0_0_10px_rgba(109,74,255,0.7)]" style={{ ["--i" as string]: i } as CSSProperties} />}
+                      {on && <span className="dxp-tab-fill block h-full w-full rounded-full bg-[color:var(--dx-violet)] shadow-[0_0_10px_color-mix(in_srgb,var(--dx-violet)_70%,transparent)]" style={{ ["--i" as string]: i } as CSSProperties} />}
                     </span>
                   </button>
                 );

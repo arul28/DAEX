@@ -121,7 +121,8 @@ export function registerCloudLaneLifeIpc(args: {
           : undefined;
         const keepLane = callArgs.keepLane === true;
         const onlyIfRestedAt = typeof callArgs.onlyIfRestedAt === "number" && Number.isFinite(callArgs.onlyIfRestedAt) ? callArgs.onlyIfRestedAt : undefined;
-        const deleted = await life.deleteLane({ instanceId: textArg(callArgs, "instanceId"), skipCheck: callArgs.skipCheck === true, keepChats, onlyChats, keepLane, onlyIfRestedAt }).catch((error: unknown) => {
+        const onlyBefore = typeof callArgs.onlyBefore === "number" && Number.isFinite(callArgs.onlyBefore) ? callArgs.onlyBefore : undefined;
+        const deleted = await life.deleteLane({ instanceId: textArg(callArgs, "instanceId"), skipCheck: callArgs.skipCheck === true, keepChats, onlyChats, keepLane, onlyIfRestedAt, onlyBefore }).catch((error: unknown) => {
           captureCloudLaneAnalytics(args.analytics, "desktop", "cloud_lane_deleted", "failed");
           throw error;
         });

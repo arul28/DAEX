@@ -42,7 +42,6 @@
     "src/main/services/ai/providerMachineSettings.test.ts": 24,
     "src/main/services/ai/providerStatusProbe.test.ts": 157,
     "src/main/services/ai/providerTaskRunner.test.ts": 105,
-    "src/main/services/ai/tools/bashHardening.test.ts": 15,
     "src/main/services/ai/tools/ctoOperatorTools.test.ts": 58,
     "src/main/services/ai/tools/ctoToolPacks.test.ts": 107,
     "src/main/services/ai/tools/grepSearch.test.ts": 42,

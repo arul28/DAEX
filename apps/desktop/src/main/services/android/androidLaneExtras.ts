@@ -7,12 +7,11 @@ import {
   type AndroidLaneExtraStatus,
   type AndroidPowerOffRecord,
   type AndroidRunningEmulator,
-  type AndroidSdkStatus,
 } from "../../../shared/types/androidEmulator";
 import { androidAvdDisplayName } from "../../../shared/androidDevicePresentation";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
-import { readAndroidAvd, sameAvdName } from "./androidAvds";
+import { loadAndroidAvd, readAndroidAvd, sameAvdName } from "./androidAvds";
 import type { BootedDevice } from "./androidDeviceShell";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { requireBootableAvd, type AndroidEmulatorSlotHooks, type AndroidEmulatorSlots, type AndroidStartOptions } from "./androidEmulatorLifecycle";
@@ -22,7 +21,7 @@ import type { AdeStartedEmulators, AndroidDiscoveredEmulator, AndroidEmulatorLau
 import type { AndroidEmulatorServiceDeps } from "./androidEmulatorServiceDeps";
 import type { AndroidIdleStopAnswer } from "./androidEmulatorSweep";
 import { releaseAndroidLaneExtras, type AndroidLaneDeviceRepo } from "./androidLaneRelease";
-import { androidSdkPaths, type AndroidEnv, type ReadyAndroidSdk } from "./androidSdk";
+import { androidAvdHome, type AndroidEnv, type ReadyAndroidSdk } from "./androidSdk";
 
 /*
  * A lane's EXTRA devices (`device-create --extra`), beside its own one, as
@@ -133,6 +132,10 @@ export type AndroidLaneExtrasDeps = {
   slots: AndroidEmulatorSlots;
   emit: (event: AndroidEmulatorEvent) => void;
   runningFor: (avdName: string) => AndroidDiscoveredEmulator | null;
+  /** `runningFor` without blocking, for a status read. */
+  runningNow: (avdName: string) => Promise<AndroidDiscoveredEmulator | null>;
+  /** The SDK's adb, or null without an SDK. */
+  locateAdb: () => Promise<string | null>;
   asRunning: (adbPath: string | null, emulator: AndroidDiscoveredEmulator) => Promise<AndroidRunningEmulator>;
   bootedNow: (adbPath: string | null, emulator: AndroidDiscoveredEmulator) => Promise<boolean>;
   requireSdk: (needs: { emulator: boolean }) => Promise<ReadyAndroidSdk>;
@@ -236,20 +239,19 @@ export function createAndroidLaneExtras(ctx: AndroidLaneExtrasDeps) {
     );
   };
 
-  /** The extras of a lane as `status` reads them. One discovery read per call; adb only for an unseen boot. */
-  const statuses = async (laneId: string, sdk: AndroidSdkStatus): Promise<AndroidLaneExtraStatus[]> => {
+  /** The extras of a lane as `status` reads them. adb only for an unseen boot; the SDK is never scanned. */
+  const statuses = async (laneId: string): Promise<AndroidLaneExtraStatus[]> => {
     const extras = repo.extras(laneId);
     if (extras.length === 0) return [];
-    const adbPath = sdk.root ? androidSdkPaths(sdk.root, platform).adb : null;
     return Promise.all(extras.map(async (device): Promise<AndroidLaneExtraStatus> => {
       const state = peek(laneId, device.avdName);
-      const emulator = ctx.runningFor(device.avdName);
+      const emulator = await ctx.runningNow(device.avdName);
       const running = emulator
         ? state?.transient === "starting"
           ? { ...emulator, startedByAde: true, booted: false }
-          : await ctx.asRunning(adbPath, emulator)
+          : await ctx.asRunning(await ctx.locateAdb(), emulator)
         : null;
-      const avd = sdk.avdHome ? readAndroidAvd(sdk.avdHome, device.avdName, { running: running ? [running] : [] }) : null;
+      const avd = await loadAndroidAvd(androidAvdHome(env, ctx.home), device.avdName);
       const error = state?.error ?? null;
       const derived: AndroidLaneExtraStatus["state"] = state?.transient
         ?? (running ? (running.booted ? "booted" : "starting") : error ? "crashed" : "off");

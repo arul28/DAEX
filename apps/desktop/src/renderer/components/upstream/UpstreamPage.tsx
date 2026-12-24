@@ -7,19 +7,21 @@ import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state
 import { useAppStore } from "../../state/appStore";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
-import { refreshCloudAccount, useCloudAccount, useCloudAccountReadFailed, useUpstreamReaches } from "../../state/cloudAccountStore";
+import { refreshCloudAccount, retryCloudAccountRead, useCloudAccount, useCloudAccountReadFailed, useUpstreamReaches } from "../../state/cloudAccountStore";
 import { UPSTREAM_SCENE } from "../../scene/sceneLibrary";
 import { PagePictureContext } from "../../scene/useScene";
 import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
 import { subscribeChatLaunchClosed } from "../chat/launch/chatLaunchDraftRestore";
 import { UpstreamHome } from "./UpstreamHome";
+import { useGithubReturn } from "./upstreamGithub";
 import { UpstreamMessage } from "./upstreamParts";
-import { UPSTREAM_TASKS_ROUTE, upstreamChatOfRoute, upstreamIssueOfRoute, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
+import { UPSTREAM_ADD_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamChatOfRoute, upstreamIssueOfRoute, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
 import "./upstream.css";
 
 // The issue viewer and the model picker weigh most of the page: the start page draws without them.
 const loadBrowse = () => import("./UpstreamBrowse");
 const UpstreamBrowse = lazy(() => loadBrowse().then((module) => ({ default: module.UpstreamBrowse })));
+const UpstreamAdd = lazy(() => import("./UpstreamAdd").then((module) => ({ default: module.UpstreamAdd })));
 // DAEX's whole chat, with its tools.
 const UpstreamChat = lazy(() => import("./UpstreamChat").then((module) => ({ default: module.UpstreamChat })));
 
@@ -49,6 +51,7 @@ function UpstreamPageOfAccount() {
     openNewTab();
     navigate("/work");
   };
+  useGithubReturn();
   const reaches = useUpstreamReaches();
   // Only the "not for you" message asks why; an open page does not draw again for every account read.
   const account = useCloudAccount(!reaches);
@@ -77,7 +80,9 @@ function UpstreamPageOfAccount() {
 
   const chat = upstreamChatOfRoute(pathname);
   const issue = upstreamIssueOfRoute(pathname);
-  const browsing = issue != null || pathname.startsWith(UPSTREAM_TASKS_ROUTE);
+  // The whole path: a GitHub owner can be named "addy" or "tasks".
+  const path = pathname.replace(/\/$/, "");
+  const browsing = issue != null || path === UPSTREAM_TASKS_ROUTE;
 
   // From one of these pages to another, the numbers and the states are read again: a task just started, or got merged meanwhile.
   const place = chat?.laneId ?? (browsing ? "issues" : "start");
@@ -103,15 +108,19 @@ function UpstreamPageOfAccount() {
     page = account || accountFailed
       ? (
         <UpstreamMessage
-          title={account ? `${BRAND.UPSTREAM_NAME} isn't open for your account yet` : "Couldn't read your account"}
-          action={<button type="button" className="kit-btn" onClick={goHome}>Go to Home</button>}
+          title={account ? `${BRAND.UPSTREAM_NAME} isn't available` : "Couldn't read your account"}
+          action={account
+            ? <button type="button" className="kit-btn" onClick={goHome}>Go to Home</button>
+            : <button type="button" className="kit-btn kit-btn-primary" onClick={retryCloudAccountRead}>Try again</button>}
         >
-          {account ? "A few people are trying it first." : `Check your connection and that you are signed in to ${BRAND.NAME}.`}
+          {account ? `Your ${BRAND.NAME} account can't use it right now.` : `Check your connection and that you are signed in to ${BRAND.NAME}.`}
         </UpstreamMessage>
       )
       : null;
   } else if (chat) {
     page = <UpstreamChat target={chat} home={home} onTasksMoved={retry} />;
+  } else if (path === UPSTREAM_ADD_ROUTE) {
+    page = <UpstreamAdd />;
   } else if (!home && (state.status === "failed" || state.status === "unsupported")) {
     page = (
       <UpstreamMessage

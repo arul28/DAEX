@@ -38,7 +38,6 @@ import {
   truncateDiagnosticReportBytes,
   type DiagnosticRemoteLiveReportPayload,
 } from "../../../desktop/src/shared/remoteDiagnostics";
-import { DEFAULT_ADE_ACCOUNT_DIRECTORY_URL } from "../../../desktop/src/shared/accountDirectory";
 import { getSignedInAccountAccessToken } from "../services/account/accountAuthService";
 import {
   getSharedAccountAuthService,
@@ -392,19 +391,12 @@ export async function sendDiagnosticReport(
   } = {},
 ): Promise<DiagnosticUploadResult> {
   const env = deps.env ?? process.env;
-  // Both lookups touch the machine's own config and credential store, and this
-  // command exists for machines whose state is damaged. Neither may throw: a
-  // failed send has to stay a failed send, not take the printed report with it.
-  const baseUrl = deps.baseUrl ?? (() => {
-    try {
-      return getSharedAccountDirectoryBaseUrl({ secretsDir: built.secretsDir, env });
-    } catch {
-      return DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
-    }
-  })();
+  // With no usable address the send fails, and the report goes to no other server.
+  const baseUrl = deps.baseUrl ?? getSharedAccountDirectoryBaseUrl(env) ?? "";
   const token = await (deps.getToken ?? (async () => {
     // An unreadable or absent session simply means an anonymous upload, which
-    // is exactly what the route accepts them for.
+    // is exactly what the route accepts them for. This command exists for
+    // machines whose state is damaged, so this read must not throw.
     try {
       return await getSignedInAccountAccessToken(
         getSharedAccountAuthService({ secretsDir: built.secretsDir, env }),

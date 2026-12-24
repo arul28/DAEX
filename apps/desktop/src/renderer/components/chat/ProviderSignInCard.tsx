@@ -26,7 +26,7 @@
  * button. The footer holds "Open settings" on the left and the one main
  * button on the right.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowSquareOut, SpinnerGap, X } from "@phosphor-icons/react";
 import type { KimiLoginRegion, OpenProjectBinding } from "../../../shared/types";
 import { isAntigravitySignInRunning } from "../../../shared/types/config";
@@ -872,7 +872,7 @@ export function ProviderSignInReceipt({
   machineName: string;
   sessionId: string | null;
   /** The provider's own words, folded away. */
-  details?: ReactNode;
+  details?: string;
 }) {
   const [recovered, setRecovered] = useState(false);
   useEffect(() => {
@@ -888,7 +888,8 @@ export function ProviderSignInReceipt({
   const where = signInMachineWords(machineName === THIS_MACHINE_NAME, machineName);
   const logo = (
     <span className="ade-icc-receipt-logo" style={brand.banner} data-light={brand.lightBanner ? "true" : undefined} aria-hidden>
-      <span style={{ color: brand.logo.kind === "solid" ? brand.logo.face : brand.logo.color }}>{brandMark(provider, 11)}</span>
+      {/* Its own box: an inline one adds the line's height and pushes the mark off centre. */}
+      <span style={{ display: "grid", color: brand.logo.kind === "solid" ? brand.logo.face : brand.logo.color }}>{brandMark(provider, 11)}</span>
     </span>
   );
   return (
@@ -898,7 +899,7 @@ export function ProviderSignInReceipt({
       state={recovered ? "done" : "not-done"}
       name={SPECS[provider]?.label ?? displayName}
       after={recovered ? `signed in on ${where}` : `isn't signed in on ${where}`}
-      sub={details}
+      details={details}
     />
   );
 }

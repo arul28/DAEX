@@ -32,6 +32,7 @@ import { hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import { hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
 import {
+  BATCH_SOURCE_CHECK_TIMEOUT_MS,
   HEAVY_REMOTE_READ_TIMEOUT_MS,
   remoteActionReadTimeoutMs,
   remoteReadTimeoutMs,
@@ -123,7 +124,7 @@ import { runtimeActionReplyError } from "../../../shared/runtimeActionReplyError
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import { isPeerVersionGapMessage } from "../../../shared/sentry/expectedFailure";
 import type { RemoteEventSetupPhase } from "./remoteEventSetup";
-import { isBrainStartableByUserError, type RemoteConnectInitiator, type RemoteConnectIntent } from "./remoteBrainStart";
+import type { RemoteConnectInitiator, RemoteConnectIntent } from "./remoteBrainStart";
 import { BRAND } from "../../../shared/brand";
 import { appControlFrameDemandParams } from "../../../shared/appControlFrameDemand";
 
@@ -306,6 +307,7 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["pr.reconcileOnFocus", 60_000],
   ["chat.preflightCrossMachineDestination", 60_000],
   ["chat.acceptCrossMachineHandoff", 180_000],
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // The remote daemon answers Refresh by running the same isolated ledger
   // worker a local one does, so the transport must outlive the worker's own
   // ceiling — and stay under the renderer's IPC budget for this action.
@@ -983,13 +985,15 @@ export class RemoteConnectionPool {
       if (options.initiatedBy !== "user" || this.entryInitiators.get(existing) !== "background") {
         return await existing;
       }
-      // A person's connect that joined a background dial: that dial could not
-      // start the brain. If that is why it failed, dial once more as theirs.
+      // A person's connect that joined a background dial: that dial went out
+      // before the click, maybe on a network that is gone, and could not start
+      // the brain. When it fails, dial once more as theirs. A refused key or
+      // host key only gets refused again.
       const joinedAbandoned = this.dialAbandonedCheck(target.id);
       try {
         return await existing;
       } catch (error) {
-        if (joinedAbandoned() || !isBrainStartableByUserError(error)) throw error;
+        if (joinedAbandoned() || isUserActionConnectFailure(target, error)) throw error;
         // Another person's connect may already have started that dial: join it.
         return await this.connectEntry(this.registry.get(target.id) ?? target, {
           ...options,
@@ -2280,9 +2284,14 @@ export class RemoteConnectionPool {
    * The 30 s maintenance's check of a machine's link joins one already out
    * (a call waiting on it, a call that timed out) instead of pinging again.
    * `started`: the maintenance's own check runs, and it acts on the verdict.
+   * `current`: the link it checks is still the machine's link, not a newer one.
    */
-  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean } {
-    return this.linkChecks.run(targetId, this.clientByTargetId.get(targetId) ?? null, start);
+  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean; current: () => boolean } {
+    const link = this.clientByTargetId.get(targetId) ?? null;
+    return {
+      ...this.linkChecks.run(targetId, link, start),
+      current: () => (this.clientByTargetId.get(targetId) ?? null) === link,
+    };
   }
 
   /**

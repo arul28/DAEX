@@ -50,18 +50,20 @@ import {
   type CloudBusyFacts,
   type CloudBusyTerminal,
   type CloudTimedWake,
+  type HoldCloudWork,
 } from "./cloudKeepAwake";
-import { createCloudRemoteWorkHold, type CloudWorkHolder } from "./cloudRemoteWorkHold";
+import { createCloudRemoteWorkHold } from "./cloudRemoteWorkHold";
 import { createCloudDiskGrower } from "./cloudDiskGrow";
 import { createCloudSetupUpsizer } from "./cloudSetupUpsize";
 import { CloudProviderError } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
 import { prepareCloudComputerToStop } from "./cloudPrepareStop";
-import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
+import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
-import { pushCloudComputerWork } from "./cloudPushWork";
+import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
+import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { checkPushForSecrets } from "./cloudPushSecretCheck";
 import { createCloudMacDriveCare } from "./cloudMacDriveCare";
 
@@ -957,6 +959,8 @@ describe("what another client's call counts as on a cloud computer", () => {
     ["a desktop leaves the Terminal pane open", "work_tools", "noteWatching", { tool: "terminal" }, null],
     ["an unnamed tool ping does not keep awake", "workTools", "noteWatching", {}, null],
     ["a phone polls the tools", "workTools", "getLaneState", {}, null],
+    ["a ChatGPT voice call is live", "chat", "getCodexRealtimeState", {}, "work"],
+    ["a scout's voice call hangs up", "bots", "call", { method: "chat.stopCodexRealtime" }, null],
   ])("%s", (_name, domain, action, args, kind) => {
     expect(cloudRemoteUseKind(domain, action, args)).toBe(kind);
   });
@@ -1950,7 +1954,7 @@ describe("cloud remote work hold", () => {
 
   it("holds remote work awake only once it outlasts the wait, until it answers or fails", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-remote-hold-"));
-    const hold: CloudWorkHolder = async (reason, ttlMs, run) => {
+    const hold: HoldCloudWork = async (reason, ttlMs, run) => {
       const release = holdCloudBusy(home, reason, ttlMs);
       try {
         return await run();
@@ -2310,33 +2314,35 @@ describe("cloud prepare-stop before a delete", () => {
   });
 
   /** One project runtime; `busy` turns are still running when the prepare reads it. */
-  function runtimeWith(args: { busy: () => number; onInterrupt?: () => void }) {
+  function runtimeWith(args: { busy: () => number; waiting?: boolean; onInterrupt?: () => void }) {
     return {
       agentChatService: {
-        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void }) => {
-          options?.onStopping?.("chat-1");
+        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void; keepWaitingOnPerson?: (sessionId: string) => void }) => {
+          if (args.waiting && options?.keepWaitingOnPerson) options.keepWaitingOnPerson("chat-2");
+          else options?.onStopping?.(args.waiting ? "chat-2" : "chat-1");
           args.onInterrupt?.();
           return 1;
         },
-        listBusyFacts: () => Array.from({ length: args.busy() }, () => ({ waitingOnPerson: false, lastActivityAt: 0 })),
+        listBusyFacts: () => Array.from({ length: args.busy() }, () => ({ waitingOnPerson: args.waiting === true, lastActivityAt: 0 })),
       },
       ptyService: { interruptAgentClis: () => 0 },
     } as never;
   }
 
   // The person's Sleep freezes the same way, so the lanes' backups it saves are all the computer's work when it rests.
-  it.each<[string, { forDelete: boolean; forSleep?: boolean; busy: () => number; timeoutMs: number; saveEndsAfterFreeze?: boolean }, boolean]>([
+  it.each<[string, { forDelete: boolean; forSleep?: boolean; busy: () => number; waiting?: boolean; timeoutMs: number; saveEndsAfterFreeze?: boolean }, boolean]>([
     ["confirmed for a delete: frozen until the delete", { forDelete: true, busy: () => 0, timeoutMs: 40_000 }, true],
     // Work could start once the freeze ran out, so the backups saved before that aren't all its work.
     ["a Sleep whose rest save ends after its freeze ran out: not frozen", { forDelete: false, forSleep: true, busy: () => 0, timeoutMs: 40_000, saveEndsAfterFreeze: true }, false],
     ["a turn still runs at the deadline: the server keeps it, so no freeze", { forDelete: true, busy: () => 1, timeoutMs: 1_000 }, false],
     ["confirmed for the person's Sleep: frozen until it sleeps", { forDelete: false, forSleep: true, busy: () => 0, timeoutMs: 40_000 }, true],
     ["a Sleep whose turn still runs at the deadline: no freeze, so it rests not saved", { forDelete: false, forSleep: true, busy: () => 1, timeoutMs: 1_000 }, false],
+    ["a Sleep with an open question: it stays open, so its backups never count as complete", { forDelete: false, forSleep: true, busy: () => 1, waiting: true, timeoutMs: 40_000 }, true],
     ["neither (the 0-hours stop): no freeze", { forDelete: false, busy: () => 0, timeoutMs: 40_000 }, false],
   ])("%s", async (_label, input, frozen) => {
     let refusedDuringPrepare: string | null = null;
     const result = await prepareCloudComputerToStop({
-      runtimes: [runtimeWith({ busy: input.busy, onInterrupt: () => { refusedDuringPrepare = cloudDeleteFreezeRefusal(); } })],
+      runtimes: [runtimeWith({ busy: input.busy, waiting: input.waiting, onInterrupt: () => { refusedDuringPrepare = cloudDeleteFreezeRefusal(); } })],
       timeoutMs: input.timeoutMs,
       forDelete: input.forDelete,
       forSleep: input.forSleep,
@@ -2345,19 +2351,20 @@ describe("cloud prepare-stop before a delete", () => {
           const late = Date.now() + input.timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS + 1;
           vi.spyOn(Date, "now").mockReturnValue(late);
         }
-        return { sessions: 0, git: 0 };
+        return { sessions: 0, git: 0, backups: { state: "current" } as never };
       },
     });
     const sentence = input.forDelete ? CLOUD_COMPUTER_REMOVING_SENTENCE : input.forSleep ? CLOUD_COMPUTER_SLEEPING_SENTENCE : null;
 
     expect(result.frozen).toBe(frozen);
+    expect(input.waiting ? result.backups : null).toBeNull();
     // From the start of the prepare, so nothing starts between the interrupts and the save.
     expect(refusedDuringPrepare).toBe(sentence);
     expect(cloudDeleteFreezeRefusal()).toBe(frozen ? sentence : null);
     // A computer the server never deletes takes work again on its own.
     expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS + 1)).toBeNull();
-    // The stopped chat's saved row reads Stopped while the computer rests.
-    expect(cloudChatStoppedForRest("chat-1")).toBe(true);
+    // The stopped chat's saved row reads Stopped while the computer rests; a kept question's never does.
+    expect(cloudChatStoppedForRest(input.waiting ? "chat-2" : "chat-1")).toBe(!input.waiting);
   });
 
   it("a prepare that fails part way leaves nothing frozen", async () => {
@@ -2366,6 +2373,44 @@ describe("cloud prepare-stop before a delete", () => {
     await expect(prepareCloudComputerToStop({ runtimes: [broken], timeoutMs: 40_000, forDelete: true })).rejects.toThrow("chat service gone");
 
     expect(cloudDeleteFreezeRefusal()).toBeNull();
+  });
+
+  // After a move the app deletes the computer on this answer, with no save in between.
+  it("a move's last read refuses new work from before it until the delete, and only while the computer goes", async () => {
+    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, stashes: [], lanes: [] };
+    let refusedDuringRead: string | null = null;
+    const readWork = async () => {
+      refusedDuringRead = cloudDeleteFreezeRefusal();
+      return clean;
+    };
+    // A dev server left running writes no work; an agent does, so nothing is read past it.
+    const first = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["terminal", "in_use"] }), readWork });
+    expect(refusedDuringRead).not.toBeNull();
+    expect(first.working).toBeUndefined();
+    // So does a queued message on its way to a chat, and a hold no build of this one knows.
+    for (const reason of ["chat_messages", "a_hold_from_later"]) {
+      const busy = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["terminal", reason] }), readWork });
+      expect([reason, busy.working]).toEqual([reason, true]);
+      busy.keepComputer?.();
+    }
+    const second = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["chat"] }), readWork: async () => { throw new Error("read past an agent"); } });
+    expect(second.working).toBe(true);
+
+    // The second app's answer keeps the computer; the first app's delete is still under way.
+    second.keepComputer?.();
+    expect(cloudDeleteFreezeRefusal()).not.toBeNull();
+    // So does the server's word that its own delete is off.
+    liftCloudDeleteFreeze();
+    expect(cloudDeleteFreezeRefusal()).not.toBeNull();
+    first.keepComputer?.();
+    expect(cloudDeleteFreezeRefusal()).toBeNull();
+
+    await expect(readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork: async () => { throw new Error("no git"); } })).rejects.toThrow("no git");
+    expect(cloudDeleteFreezeRefusal()).toBeNull();
+    // A delete that never comes gives the computer back on its own.
+    const last = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork });
+    expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_MOVE_DELETE_FREEZE_MS)).toBeNull();
+    last.keepComputer?.();
   });
 });
 
@@ -2390,6 +2435,12 @@ describe("cloud push-work tally reasons", () => {
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-push-work-"));
     repo("clean");
+    const left = repo("left");
+    git(left, "checkout", "-qb", "x");
+    fs.writeFileSync(path.join(left, "x.ts"), "export const x = 1;\n");
+    git(left, "add", "-A");
+    git(left, "commit", "-qm", "on no lane");
+    git(left, "checkout", "-q", "-");
     const { spawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
     spawnMock.mockImplementation(spawn);
   });
@@ -2402,12 +2453,13 @@ describe("cloud push-work tally reasons", () => {
     { id: "lane-1", name: "Fix login", branchRef: "ade/fix-login", laneType: "worktree", worktreePath: path.join(root, folder) },
   ];
   const calls: string[] = [];
-  const project = (fail: { fetch?: Error; commit?: Error; push?: Error }, folder?: string, secrets: Record<string, string> = {}) => async () =>
+  const project = (fail: { fetch?: Error; commit?: Error; push?: Error }, folder?: string, secrets: Record<string, string> = {}, main = "clean") => async () =>
     ({
+      projectRoot: path.join(root, main),
       laneService: {
         invalidateListCache() {},
         list: async () => lanes(folder),
-        readUnsavedWork: async (id: string) => ({ dirty: id === "lane-1", unpushedCommits: 0 }),
+        readUnsavedWork: async (id: string) => ({ dirty: id === "lane-1", unpushedCommits: 0, setAside: false }),
       },
       gitService: {
         fetch: async () => { if (fail.fetch) throw fail.fetch; },
@@ -2418,7 +2470,8 @@ describe("cloud push-work tally reasons", () => {
       projectSecretService: { valuesForProcess: () => secrets },
     }) as never;
 
-  it.each<[string, { fetch?: Error; commit?: Error; push?: Error }, string[]]>([
+  it.each<[string, { fetch?: Error; commit?: Error; push?: Error }, string[], string?]>([
+    ["a branch no lane names is named and never pushed", {}, ["main:clean:-", "lane-1:pushed:-", "x:unpushed:-"], "left"],
     [
       "GitHub says the repository is gone at the fetch",
       { fetch: new Error("remote: Repository not found.\nfatal: repository 'https://x-access-token:t@github.com/o/r.git/' not found") },
@@ -2463,10 +2516,10 @@ describe("cloud push-work tally reasons", () => {
       { push: new Error(" ! [rejected] ade/fix-login -> ade/fix-login (fetch first)") },
       ["main:clean:-", "lane-1:failed:-"],
     ],
-  ])("%s", async (_label, fail, expected) => {
-    const tally = await pushCloudComputerWork({ projects: [project(fail)] });
+  ])("%s", async (_label, fail, expected, main) => {
+    const tally = await pushCloudComputerWork({ projects: [project(fail, undefined, undefined, main)] });
 
-    expect(tally.lanes.map((lane) => `${lane.laneId}:${lane.state}:${lane.reason ?? "-"}`)).toEqual(expected);
+    expect(tally.lanes.map((lane) => `${lane.laneId === unownedBranchId(path.join(root, "left"), "x") ? lane.branchRef : lane.laneId}:${lane.state}:${lane.reason ?? "-"}`)).toEqual(expected);
   });
 
   it("a lane whose changes hold one of the project's secrets is neither committed nor pushed, and its index is left as it was", async () => {

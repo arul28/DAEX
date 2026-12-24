@@ -1,6 +1,6 @@
 import { Fragment, memo, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { GitMerge, Pulse, SquaresFour } from "@phosphor-icons/react";
+import { CaretRight, GitMerge, Pulse, SquaresFour } from "@phosphor-icons/react";
 import type { CloudUpstreamHome, CloudUpstreamIssue, CloudUpstreamProject, CloudUpstreamTask } from "../../../../../account-directory/src/cloud/contract";
 import { relativeWhen } from "../../lib/format";
 import { localDayKey } from "../../lib/localDay";
@@ -14,7 +14,7 @@ import ContributionSkyline, { ContributionSkylineToggle, type ContributionDay } 
 import { Dialog } from "../ui/dialog";
 import { IssueTitleText } from "../issues/IssueTitleText";
 import { UpstreamHero } from "./UpstreamHero";
-import { UpstreamCard, UpstreamProjectAvatar } from "./upstreamParts";
+import { UpstreamAddLink, UpstreamCard, UpstreamCreditsPill, UpstreamProjectAvatar } from "./upstreamParts";
 import { UpstreamTaskRow } from "./UpstreamTaskRow";
 import { UPSTREAM_TASKS_ROUTE, upstreamIssueKey, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
 import {
@@ -22,6 +22,7 @@ import {
   startableUpstreamIssues,
   suggestedUpstreamIssues,
   upstreamTaskRoute,
+  upstreamTaskWaitsForMerge,
   useReadWhenTasksMove,
   useUpstreamTasks,
   type UpstreamTaskView,
@@ -47,12 +48,16 @@ export function UpstreamHome({ home, onTasksMoved }: { home: CloudUpstreamHome; 
   useReadWhenTasksMove(tasks, onTasksMoved);
   const issues = useMemo(() => startableUpstreamIssues(home), [home]);
   const projects = useMemo(() => new Map(home.projects.map((project) => [project.repo, project])), [home.projects]);
-  const active = tasks.filter((view) => isUpstreamTaskOpen(view.state));
+  const active = tasks.filter((view) => isUpstreamTaskOpen(view.state) && !upstreamTaskWaitsForMerge(view.state));
   // A start that failed did no work.
   const worked = useMemo(() => home.tasks.filter((task) => task.launch !== "failed"), [home.tasks]);
 
   return (
     <div className="up-home">
+      <div className="up-home-top">
+        <UpstreamCreditsPill variant="header" />
+        <UpstreamAddLink />
+      </div>
       <UpstreamHero home={home} tasks={tasks} issues={issues} />
       <UpstreamCard className="ade-home-card up-working" label="Working now">
         <WelcomeCardHead icon={Pulse} title="Working now" count={active.length || null} />
@@ -111,21 +116,25 @@ function QuickTasks({ issues, projects, waiting, taken, active }: { issues: Clou
 
 // ── Merged ─────────────────────────────────────────────────────────
 
+/** What the person's pull requests came to, and the ones that a project still has to answer. */
 function Merged({ tasks, projects }: { tasks: UpstreamTaskView[]; projects: ProjectsByRepo }) {
   const navigate = useNavigate();
   const [all, setAll] = useState(false);
   const finished = tasks
     .flatMap((view) => (view.task.pull && !isUpstreamTaskOpen(view.state) ? [{ view, task: view.task, pull: view.task.pull }] : []))
     .sort((a, b) => (b.pull.closedAt ?? b.task.startedAt) - (a.pull.closedAt ?? a.task.startedAt));
+  const waiting = tasks.filter((view) => upstreamTaskWaitsForMerge(view.state));
   const merged = finished.filter(({ pull }) => pull.state === "merged");
   const counts = new Map<string, number>();
   for (const { task } of merged) counts.set(task.repo, (counts.get(task.repo) ?? 0) + 1);
   const helped = [...counts].sort((a, b) => b[1] - a[1]);
+  const waitingRows = waiting.map((view) => <UpstreamTaskRow key={view.task.laneId} view={view} project={`${projects.get(view.task.repo)?.name ?? view.task.repo} #${view.task.number}`} />);
 
   return (
     <UpstreamCard className="ade-home-card up-merged" label="Merged">
-      <WelcomeCardHead icon={GitMerge} title="Merged" action={finished.length ? { label: "See all", onClick: () => setAll(true) } : null} />
+      <WelcomeCardHead icon={GitMerge} title="Merged" action={finished.length || waiting.length ? { label: "See all", onClick: () => setAll(true) } : null} />
       {merged.length ? (
+        <>
         <div className="kit-card-body">
           <p className="up-total">
             <b className="kit-num">{merged.length.toLocaleString("en-US")}</b>
@@ -144,34 +153,67 @@ function Merged({ tasks, projects }: { tasks: UpstreamTaskView[]; projects: Proj
             })}
           </ul>
         </div>
+        {waiting.length ? (
+          <div className="up-merged-waiting-section">
+            <button type="button" className="kit-row up-waiting" onClick={() => setAll(true)}>
+              <PrStateGlyph state="open" color="var(--pr-open)" size={14} />
+              <span><b className="kit-num">{waiting.length.toLocaleString("en-US")}</b> waiting for merge</span>
+              <CaretRight size={12} aria-hidden />
+            </button>
+          </div>
+        ) : null}
+        </>
+      ) : waiting.length ? (
+        <>
+          <div className="up-merged-none">
+            <b>Nothing merged yet</b>
+          </div>
+          <div className="up-merged-waiting-section up-merged-waiting-list">
+            <div className="up-merged-subhead">
+              <PrStateGlyph state="open" color="var(--pr-open)" size={13} />
+              <span>Waiting for merge</span>
+              <span className="up-merged-subcount kit-num">{waiting.length.toLocaleString("en-US")}</span>
+            </div>
+            <FitList ariaLabel="Waiting for merge" more={{ dialog: { title: "Waiting for merge", render: () => waitingRows } }}>{waitingRows}</FitList>
+          </div>
+        </>
       ) : (
         <div className="ade-home-empty up-nothing">
           <p><b>Nothing merged yet</b>Your merged pull requests and the projects that you helped show here.</p>
         </div>
       )}
-      <Dialog open={all} onOpenChange={setAll} title="Finished tasks" width={560} maxHeight="78vh">
-        <div className="ade-fit-dialog" role="list" aria-label="Finished tasks">
-          {finished.map(({ view, task, pull }) => (
-            <button
-              key={task.laneId}
-              type="button"
-              role="listitem"
-              className="kit-row ade-welcome-item"
-              // A deleted computer took the chat with it: the pull request is what stays.
-              title={view.chat ? `Open the chat: ${task.title}` : `Open pull request #${pull.number} on GitHub`}
-              onClick={() => (view.chat ? navigate(upstreamTaskRoute(view)) : openExternalUrl(pull.url))}
-            >
-              <span className="ade-welcome-item-glyph"><PrStateGlyph state={pull.state} color={`var(--pr-${pull.state})`} size={14} /></span>
-              <span className="ade-welcome-item-text">
-                <span className="ade-welcome-item-title"><IssueTitleText>{task.title}</IssueTitleText></span>
-                <span className="ade-welcome-item-sub">{projects.get(task.repo)?.name ?? task.repo} #{task.number}</span>
-              </span>
-              <span className="ade-welcome-item-state">
-                {pull.state === "merged" ? "Merged" : "Closed"} {pull.closedAt ? relativeWhen(new Date(pull.closedAt).toISOString()) : ""}
-              </span>
-            </button>
-          ))}
-        </div>
+      <Dialog open={all} onOpenChange={setAll} title="Your pull requests" width={560} maxHeight="78vh">
+        {waiting.length ? (
+          <>
+            <p className="up-note"><b>Waiting for merge</b></p>
+            <div className="ade-fit-dialog" role="list" aria-label="Waiting for merge">{waitingRows}</div>
+            {finished.length ? <p className="up-note" data-below="true"><b>Finished</b></p> : null}
+          </>
+        ) : null}
+        {finished.length ? (
+          <div className="ade-fit-dialog" role="list" aria-label="Finished">
+            {finished.map(({ view, task, pull }) => (
+              <button
+                key={task.laneId}
+                type="button"
+                role="listitem"
+                className="kit-row ade-welcome-item"
+                // A deleted computer took the chat with it: the pull request is what stays.
+                title={view.chat ? `Open the chat: ${task.title}` : `Open pull request #${pull.number} on GitHub`}
+                onClick={() => (view.chat ? navigate(upstreamTaskRoute(view)) : openExternalUrl(pull.url))}
+              >
+                <span className="ade-welcome-item-glyph"><PrStateGlyph state={pull.state} color={`var(--pr-${pull.state})`} size={14} /></span>
+                <span className="ade-welcome-item-text">
+                  <span className="ade-welcome-item-title"><IssueTitleText>{task.title}</IssueTitleText></span>
+                  <span className="ade-welcome-item-sub">{projects.get(task.repo)?.name ?? task.repo} #{task.number}</span>
+                </span>
+                <span className="ade-welcome-item-state">
+                  {pull.state === "merged" ? "Merged" : "Closed"} {pull.closedAt ? relativeWhen(new Date(pull.closedAt).toISOString()) : ""}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : null}
       </Dialog>
     </UpstreamCard>
   );

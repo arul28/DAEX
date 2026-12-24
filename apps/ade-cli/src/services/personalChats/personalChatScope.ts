@@ -1068,6 +1068,7 @@ export class PersonalChatScope {
       ?? (await import("../../bootstrap")).createAdeRuntime;
     return await createRuntime({
       projectRoot: stateRoot,
+      ownFolderInMachineHome: true,
       workspaceRoot,
       primaryWorktreePath: workspaceRoot,
       chatRuntime: "agent",

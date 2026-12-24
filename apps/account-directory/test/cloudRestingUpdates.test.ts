@@ -1,5 +1,13 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { statusChangeStatements, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { handCopyJoinCommand } from "../src/cloud/computerCommands";
+import { runCloudMinuteCron } from "../src/cloud/cron";
+import type { CloudProvider } from "../src/cloud/provider";
+import { linuxTimedWakeCheck, prWakeComputer } from "../src/cloud/routes";
+import { statusChangeStatements, withBotLinks, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import {
   automaticUpdateTarget,
   needsFailedUpdateRollbackOnWake,
@@ -57,7 +65,7 @@ beforeEach(async () => {
     await run("insert into cloud_settings (key, value, updated_at) values (?, 'ade@70', ?)", key, NOW);
   }
 });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("a wake update whose computer went to rest", () => {
   it("is put off with no failure and tried again on the next wake", async () => {
@@ -110,6 +118,124 @@ describe("a wake update whose computer went to rest", () => {
     expect(updates).toEqual(["ade@70", "ade@70", "ade@60"]);
     expect(await computer()).toMatchObject({ template_version: "ade@60", update_state: "failed", update_reason: "rollback", update_failed_template: "ade@70" });
     expect(said("cloud.update_failed_rolling_back")).toBe(true);
+  });
+
+  it.each([
+    ["signed out: it started, so nothing is rolled back yet", { signedIn: false, sessionState: "signed_out" }, { template: "ade@70", state: "deferred", signedOut: true }],
+    ["signed out, but signed in again while it answered: the older answer isn't kept", "signs in late", { template: "ade@70", state: "deferred", signedOut: false }],
+    ["unable to read its sign-in: the version before may read it", { signedIn: false, sessionState: "unreadable" }, { template: "ade@60", state: "failed", signedOut: false }],
+    ["silent", null, { template: "ade@60", state: "failed", signedOut: false }],
+    ["not asked, as the command failed: asked again first", "fails", { template: "ade@70", state: "updating", signedOut: false }],
+    ["asleep by now: the command would wake it", "sleeps", { template: "ade@70", state: "updating", signedOut: false }],
+    ["signing in since this tick began: its restart is no failed start", "signs in", { template: "ade@70", state: "updating", signedOut: false }],
+    ["signed in a moment ago: its boot report is on its way", "signed in", { template: "ade@70", state: "updating", signedOut: false }],
+  ])("an updated computer that can't report is asked why, and is %s", async (_label, answer, expected) => {
+    await wake(NOW);
+    await setStatus("running", NOW + MINUTE, "seen_by_tick");
+    const signIn = (state: string, at: number) => run(`insert into cloud_computer_sign_ins (instance_id, user_id, sign_in_id, state, join_expires_at, created_at, updated_at)
+      select instance_id, user_id, 'again', ?, ?, ?, ? from cloud_computers where instance_id = ?`, state, NOW + 60 * MINUTE, NOW, at, ID);
+    if (answer === "signed in") await signIn("done", NOW + UPDATE_BOOT_REPORT_MS - MINUTE);
+    let commands = 0;
+    const asked = {
+      ...provider,
+      getInstance: async () => ({ status: answer === "sleeps" ? "sleeping" : "running" }) as Awaited<ReturnType<CloudProvider["getInstance"]>>,
+      exec: async () => {
+        commands += 1;
+        if (answer === "fails") throw new Error("timeout");
+        if (answer === "signs in") await signIn("joining", NOW);
+        if (answer === "signs in late") await signIn("done", NOW + UPDATE_BOOT_REPORT_MS + 1);
+        const says = answer === "signs in late" ? { signedIn: false } : typeof answer === "object" && answer;
+        return { exitCode: says ? 0 : 1, stdout: says ? JSON.stringify(says) : "", stderr: "" };
+      },
+    };
+    await runCloudAutoUpdates(env, asked, [await computer()], NOW + UPDATE_BOOT_REPORT_MS);
+
+    expect(commands).toBe(answer === "sleeps" ? 0 : 1);
+    expect(updates).toEqual(expected.template === "ade@60" ? ["ade@70", "ade@60"] : ["ade@70"]);
+    expect(await computer()).toMatchObject({ template_version: expected.template, update_state: expected.state });
+    expect(said("cloud.update_failed")).toBe(expected.state === "failed");
+    const listed = await withBotLinks(env, [await computer()]);
+    expect(listed[0]!.signed_out_at != null).toBe(expected.signedOut);
+  });
+
+  it.each([
+    ["an update is put off", [2, 3, 4], { template_version: "ade@70", update_state: "deferred" }, async () => {
+      await startCloudUpdate(env, provider, await computer(), { reason: "manual", target: "ade@70", expectsReport: true, now: NOW });
+    }],
+    ["a rollback ends as it is: nothing starts it again, or puts the failed version back", [2, 3, 4], { template_version: "ade@60", update_state: "failed", update_reason: "wake_rollback", update_error: null }, async () => {
+      await run(`update cloud_computers set previous_template = 'ade@60', update_failed_template = 'ade@70', update_state = 'failed',
+        update_reason = 'wake_rollback', update_started_at = ? where instance_id = ?`, NOW, ID);
+    }],
+    // Two real computers on 2026-12-22: silent on both versions for days, and awake for only 4 minutes at a wake.
+    ["an update that failed days ago stays as it was", [2], { template_version: "ade@60", update_state: "failed", update_reason: "rollback" }, async () => {
+      await setStatus("sleeping", NOW - 2 * MINUTE, "seen_by_tick");
+      await setStatus("running", NOW, "user");
+      await run(`update cloud_computers set previous_template = 'ade@60', update_failed_template = 'ade@65', update_state = 'failed',
+        update_reason = 'rollback', update_started_at = null, ade_version_at = ? where instance_id = ?`, NOW - 5 * 24 * 60 * MINUTE, ID);
+    }],
+  ])("is asked for its sign-in before the provider's 5-minute sleep, and once it rests %s", async (_label, askedAt, settled, begin) => {
+    // Silent for 3 minutes when its new image goes in: an answer from now on could still be the old image's.
+    await setStatus("running", NOW - 3 * MINUTE, "seen_by_tick");
+    await begin();
+    const asked: number[] = [];
+    let starts = 0;
+    let status = "running";
+    // Asked again after an answer that can be the old image's (minute 2), and one that can't read the sign-in for a
+    // moment (minute 3). A lost sign-in that counts is never asked for twice.
+    const cron = (minute: number) => runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+      now: NOW + minute * MINUTE + 1,
+      provider: {
+        ...provider,
+        listInstances: async () => [{ id: ID, status, metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        getInstance: async () => ({ id: ID, status }),
+        startInstance: async () => { starts += 1; return "running"; },
+        billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+        exec: async () => {
+          asked.push(minute);
+          return { exitCode: 0, stdout: JSON.stringify({ signedIn: false, sessionState: minute === 3 ? "unreadable" : "signed_out" }), stderr: "" };
+        },
+      } as unknown as CloudProvider,
+    });
+    for (const minute of [1, 2, 3, 4]) await cron(minute);
+    expect(asked).toEqual(askedAt);
+    status = "sleeping";
+    for (const minute of [6, 8, 21]) await cron(minute);
+    expect([asked, starts]).toEqual([askedAt, 0]);
+    expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ ...settled, status: "sleeping", update_started_at: null, signed_out_at: NOW + askedAt.at(-1)! * MINUTE + 1 });
+  });
+
+  it("the sign-in it is handed goes through on an old DAEX that a dead brain's lock blocks, and a lock in use stays", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sign-in-"));
+    try {
+      const lock = path.join(home, "secrets", "credentials.json.enc.lock");
+      // Never the real `pkill`: this one only stands in for it on the PATH.
+      fs.mkdirSync(path.join(home, "bin")), fs.mkdirSync(path.dirname(lock));
+      fs.writeFileSync(path.join(home, "bin", "pkill"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const hand = (lockAgeMs: number) => {
+        fs.writeFileSync(lock, JSON.stringify({ pid: process.pid }));
+        fs.utimesSync(lock, new Date(Date.now() - lockAgeMs), new Date(Date.now() - lockAgeMs));
+        const said = execFileSync("/bin/sh", ["-c", handCopyJoinCommand("launch-1", "code-1")], {
+          encoding: "utf8", env: { ADE_HOME: home, PATH: `${path.join(home, "bin")}:/usr/bin:/bin` },
+        });
+        return [said.trim(), fs.existsSync(lock)];
+      };
+      expect(hand(5_000)).toEqual(["handed", true]);
+      expect(hand(5 * MINUTE)).toEqual(["handed", false]);
+      expect(JSON.parse(fs.readFileSync(path.join(home, "cloud", "launch-join.json"), "utf8"))).toEqual({ launchId: "launch-1", join: "code-1" });
+
+      // A sign-in again ends what sign-in is there, which can only be another account's; a signed-out computer has none to end.
+      for (const [signedIn, ended] of [[true, true], [false, false]]) {
+        const log = path.join(home, "logout");
+        fs.rmSync(log, { force: true });
+        fs.writeFileSync(path.join(home, "bin", "ade"), `#!/bin/sh\n[ "$1" = logout ] && echo x > "${log}"\necho '${JSON.stringify({ signedIn }, null, 2)}'\n`, { mode: 0o755 });
+        expect(execFileSync("/bin/sh", ["-c", handCopyJoinCommand("launch-1", "code-1", "user_1")], {
+          encoding: "utf8", env: { ADE_HOME: home, HOME: home, PATH: `${path.join(home, "bin")}:/usr/bin:/bin` },
+        }).trim()).toBe("handed");
+        expect(fs.existsSync(log)).toBe(ended);
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("stops putting off an image that three wakes in a row never heard from", async () => {
@@ -167,6 +293,194 @@ describe("a wake update whose computer went to rest", () => {
     expect(automaticUpdateTarget(recovered, await readUpdateTargets(env), NOW + 30 * MINUTE)).toBeNull();
   });
 
+  it("is never started on its old image by a second wake between the claim and the provider's answer, and rests again when the claim fails", async () => {
+    let asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") asked.push(String(url).split("/").pop()!);
+      return Response.json({ status: "running" });
+    });
+    let failsAfterClaim = false;
+    /** Right after a claim, before anything else is written: a second wake, and then maybe a database that fails. */
+    const racing = () => {
+      let second = true;
+      return {
+        batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+        prepare: (sql: string) => {
+          const statement = env.DB.prepare(sql);
+          if (!second || !sql.includes("insert into cloud_computer_update_meta")) return statement;
+          return { bind: (...params: unknown[]) => ({ run: async () => {
+            second = false;
+            // The first wake can still fail: "awake" would drop the pull request's change.
+            expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW)).toBe("refused:computer_updating");
+            expect(asked).toEqual([]);
+            if (failsAfterClaim) throw new Error("database");
+            return await statement.bind(...params).run();
+          } }) };
+        },
+      } as unknown as CloudEnv["DB"];
+    };
+    const racedWake = async (now: number) => {
+      asked = [];
+      await prWakeComputer({ ...env, DB: racing(), AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), now);
+      return asked;
+    };
+    failsAfterClaim = true;
+    // The wake goes on without the update.
+    expect(await racedWake(NOW)).toEqual(["start"]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60", update_state: null });
+    await setStatus("sleeping", NOW + 5 * MINUTE, "user");
+    failsAfterClaim = false;
+    const later = NOW + 90 * MINUTE;
+    expect(await racedWake(later)).toEqual(["update"]);
+    // The same for a wake that goes back to the version before.
+    await setStatus("sleeping", later + 12 * MINUTE, "seen_by_tick");
+    await run("update cloud_computers set update_state = 'failed', update_failed_template = 'ade@70', update_started_at = null");
+    expect(await racedWake(later + 60 * MINUTE)).toEqual(["update"]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
+  });
+
+  it("keeps a pull request's change when another wake took the update after this one read the computer", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ status: "sleeping" }));
+    let taken = false;
+    const DB = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (taken || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          taken = true;
+          await run("update cloud_computers set status = 'updating', update_state = 'updating', update_reason = 'wake', update_started_at = ?", NOW);
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    const outcome = await prWakeComputer({ ...env, DB, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+    expect([taken, outcome]).toEqual([true, "refused:computer_updating"]);
+  });
+
+  it("goes back first, then tries a newer image, and ends usable on the version before", async () => {
+    await run(`insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
+      values ('user_1', 'free', 100000, ?, ?, ?, ?)`, NOW - 60 * MINUTE, NOW + 30 * 24 * 60 * MINUTE, NOW, NOW);
+    let starts = 0;
+    let refused: string[] = [];
+    let other: Promise<unknown> | null = null;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/start")) {
+        starts += 1;
+        if (refused.includes("start")) return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+      } else if (init?.method !== "POST" && other) {
+        await other;
+        return Response.json({ id: ID, status: "sleeping" });
+      }
+      if (String(url).endsWith("/update")) {
+        const { template } = JSON.parse(String(init?.body));
+        updates.push(template);
+        if (refused.includes(template)) return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+      }
+      return Response.json({ status: "running" });
+    });
+    const realWake = async (now: number, by = prWakeComputer) => {
+      updates = [];
+      expect(await by({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), now)).toBe("woken");
+      return updates;
+    };
+    const restsAfter = async (now: number) => {
+      await setStatus("running", now + MINUTE, "seen_by_tick");
+      await setStatus("sleeping", now + 12 * MINUTE, "seen_by_tick");
+      await tick(now + 21 * MINUTE);
+    };
+    /** A wake whose computer runs for 11 minutes, says nothing and goes to rest. */
+    const silentWake = async (now: number, by = prWakeComputer) => {
+      const installed = await realWake(now, by);
+      await restsAfter(now);
+      return installed;
+    };
+    const channelImage = (image: string) => run("update cloud_settings set value = ?", image);
+    expect(await silentWake(NOW)).toEqual(["ade@70"]);
+    // It goes back first, whatever the channel has by now, and a timed wake does it too.
+    await channelImage("ade@101");
+    expect(await silentWake(NOW + 60 * MINUTE, linuxTimedWakeCheck as unknown as typeof prWakeComputer)).toEqual(["ade@60"]);
+    // The channel was moved to an image older than the one that failed: going back is still the only way, also while that must wait.
+    await channelImage("ade@65");
+    expect(await realWake(NOW + 82 * MINUTE)).toEqual([]);
+    await restsAfter(NOW + 82 * MINUTE);
+    expect(await silentWake(NOW + 120 * MINUTE)).toEqual(["ade@60"]);
+
+    // The provider refuses the newer image, and going back with it: neither is given up.
+    await channelImage("ade@101");
+    refused = ["ade@101", "ade@60"];
+    const stale = await computer();
+    expect(await realWake(NOW + 180 * MINUTE)).toEqual(["ade@101", "ade@60"]);
+    await setStatus("sleeping", NOW + 185 * MINUTE, "user");
+    refused = ["ade@101"];
+    expect(await silentWake(NOW + 200 * MINUTE)).toEqual(["ade@60"]);
+    expect(await silentWake(NOW + 300 * MINUTE)).toEqual(["ade@101", "ade@60"]);
+
+    refused = [];
+    const newer = NOW + 400 * MINUTE;
+    expect(await realWake(newer)).toEqual(["ade@101"]);
+    expect(await computer()).toMatchObject({ template_version: "ade@101", previous_template: "ade@60", update_state: "updating" });
+    // It stays awake and silent, on the newer image and then on the one before.
+    await tick(newer + 21 * MINUTE);
+    expect(updates).toEqual(["ade@101", "ade@60"]);
+    // Asleep before it reported: the rollback ends, so nothing waits for it for good.
+    await setStatus("sleeping", newer + 23 * MINUTE, "user");
+    await tick(newer + 42 * MINUTE);
+    expect(await computer()).toMatchObject({ template_version: "ade@60", update_failed_template: "ade@101", update_started_at: null });
+    // A wake that read the row before all this can't install it again.
+    await expect(startCloudUpdate(env, provider, stale, { reason: "wake", target: "ade@101", expectsReport: true, now: newer + 43 * MINUTE })).rejects.toThrow();
+
+    starts = 0;
+    expect(await realWake(newer + 60 * MINUTE)).toEqual([]);
+    expect(starts).toBe(1);
+    expect((await recordBootReport(env, await computer(), "1.2.3", newer + 62 * MINUTE, { health: { dbHealthy: true } })).dbHealthy).toBe(true);
+    await setStatus("sleeping", newer + 70 * MINUTE, "user");
+    await channelImage("ade@102");
+
+    // Two wakes at once, and the provider refuses all that the first one asks: the second starts the computer, and does not only say so.
+    refused = ["ade@102", "start"];
+    starts = 0;
+    other = prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), newer + 80 * MINUTE).then((outcome) => {
+      refused = [];
+      return outcome;
+    });
+    expect(await realWake(newer + 80 * MINUTE)).toEqual(["ade@102"]);
+    expect([await other, starts, (await computer()).status]).toEqual(["failed", 2, "running"]);
+    other = null;
+    await setStatus("sleeping", newer + 90 * MINUTE, "user");
+    expect(await realWake(newer + 150 * MINUTE)).toEqual(["ade@102"]);
+
+    // A wake that read the row, then waited while another one brought the computer back and it reported. The
+    // provider can't say how it is: the row can, and nothing interrupts it.
+    await restsAfter(newer + 150 * MINUTE);
+    await channelImage("ade@103");
+    const back = newer + 240 * MINUTE;
+    updates = [];
+    starts = 0;
+    let first: (() => Promise<void>) | null = async () => {
+      expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), back)).toBe("woken");
+      await recordBootReport(env, await computer(), "1.2.3", back + MINUTE, { health: { dbHealthy: true } });
+      other = Promise.reject(new Error("no answer"));
+      other.catch(() => undefined);
+    };
+    const waits = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (!first || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          const run = first;
+          first = null;
+          await run?.();
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    expect(await prWakeComputer({ ...env, DB: waits, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), back)).toBe("woken");
+    expect([updates, starts]).toEqual([["ade@60"], 0]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
+  });
+
   it("blocks rollback-on-wake when persistent disk db_compat_level exceeds previous_db_compat_level and suppresses stale resting alerts", async () => {
     await wake(NOW);
     await setStatus("running", NOW + MINUTE, "seen_by_tick");
@@ -196,5 +510,13 @@ describe("a wake update whose computer went to rest", () => {
     // Inside the 5-minute cooldown right after timeout, rapid wakes fall through instead of hammering the provider.
     const cooling = await rollbackFailedRestingUpdate(env, provider, afterTimeout, startedAt + 22 * MINUTE);
     expect(cooling.outcome).toBe("cooldown");
+
+    // The provider refused the rollback of an awake computer: its next wake can still go back.
+    const failing = NOW + 120 * MINUTE;
+    await run("update cloud_computers set status = 'running', status_changed_at = ?, template_version = 'ade@70', previous_template = 'ade@60', update_state = 'updating', update_reason = 'wake', update_started_at = ?, update_failed_template = null where instance_id = ?", failing, failing, ID);
+    await runCloudAutoUpdates(env, { updateInstance: async () => { throw new Error("503"); } }, [await computer()], failing + UPDATE_BOOT_REPORT_MS);
+    await setStatus("sleeping", failing + 30 * MINUTE, "user");
+    expect(await computer()).toMatchObject({ template_version: "ade@70", update_state: "failed", update_started_at: null });
+    expect(needsFailedUpdateRollbackOnWake(await computer())).toBe(true);
   });
 });

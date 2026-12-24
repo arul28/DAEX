@@ -20,9 +20,13 @@ struct CloudLaneHeaderStateButton: View {
   /// Chat link state: when reconnecting/offline while the computer is awake,
   /// smoothly switches the status dot from green to pulsing amber.
   var connectionState: WorkChatHeaderConnectionState = .connected
+  /// Name of the scout or subject owning this computer (when it has no lane).
+  var displayName: String? = nil
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
+  @ObservedObject private var botsStore = BotsStore.shared
   @State private var open = false
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -85,6 +89,8 @@ struct CloudLaneHeaderStateButton: View {
       word = "Reconnecting…"
     } else if isAwakeOffline {
       word = "Offline"
+    } else if case .signedOut(let signingIn)? = state {
+      word = signingIn ? "Signing in" : CloudMacWords.signedOutLabel
     } else if computer.unavailable != nil && power == .trouble {
       word = CloudMacWords.unavailableLabel
     } else {
@@ -106,8 +112,15 @@ struct CloudLaneHeaderStateButton: View {
     if let shown, let fleetKey {
       let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
       let due = store.deletingSoon(instanceId: instance?.id) != nil
+      let resolvedDisplayName = nonEmptyTrimmed(displayName)
+        ?? botsStore.cloudScout(
+          instanceId: instance?.id,
+          machineKey: instance?.machineKey ?? syncService.cloudAccountMachineKey(fleetKey: fleetKey)
+        )?.name
+      let subjectName = resolvedDisplayName ?? nonEmptyTrimmed(instance?.laneName)
       let noun = shown.mac ? CloudMacWords.name : "\(Brand.cloudName) computer"
-      let accessibilityStateLabel = "\(noun), \(shown.word.lowercased())\(due ? ". Deleted soon because it isn't used" : "")"
+      let subjectPrefix = subjectName.map { "\(noun) of \($0)" } ?? noun
+      let accessibilityStateLabel = "\(subjectPrefix), \(shown.word.lowercased())\(due ? ". Deleted soon because it isn't used" : "")"
       Group {
         if inToolbar {
           // The side rail's toolbar draws its own item.
@@ -138,7 +151,8 @@ struct CloudLaneHeaderStateButton: View {
           inTerminal: inTerminal,
           turnRunning: turnRunning,
           problem: shown.problem,
-          problemRetry: shown.retry
+          problemRetry: shown.retry,
+          displayName: resolvedDisplayName
         )
       }
     }

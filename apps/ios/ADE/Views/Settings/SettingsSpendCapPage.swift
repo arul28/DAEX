@@ -313,9 +313,61 @@ struct SettingsSpendCapEditor: View {
   @State private var totalsNote: String?
   @State private var phase: Phase = .loading
   @State private var saving = false
+  /// Counts saves, so a read that was out while one ran is dropped.
+  @State private var saves = 0
   @State private var toast: ADEToastMessage?
 
   enum Phase: Equatable { case loading, ready, failed(String) }
+
+  /// The caps this editor last read, kept in `ScreenMemory` per account and
+  /// repository, so the page opens on them.
+  private struct Known {
+    var rules: [SpendCapRule]
+    var note: String?
+    var projectZone: TimeZone?
+    var allZone: TimeZone?
+    var totals: SpendCapTotals?
+    var totalsNote: String?
+    var readAt = Date()
+  }
+
+  #if DEBUG
+  init(repoKeys: [String], preview: (rules: [SpendCapRule], totals: SpendCapTotals?)?) {
+    self.repoKeys = repoKeys
+    self.preview = preview
+  }
+  #endif
+
+  init(repoKeys: [String]) {
+    self.repoKeys = repoKeys
+    guard let known: Known = ScreenMemory.shared.value("settings-spend-cap", scope: Self.memoryScope(repoKeys)) else { return }
+    _saved = State(initialValue: known.rules)
+    _rules = State(initialValue: known.rules)
+    _note = State(initialValue: known.note)
+    _projectZone = State(initialValue: known.projectZone)
+    _allZone = State(initialValue: known.allZone)
+    _timeZone = State(initialValue: known.projectZone ?? known.allZone)
+    // "Today" and "this week" may have ended since.
+    if Calendar.current.isDateInToday(known.readAt) {
+      _totals = State(initialValue: known.totals)
+      _totalsNote = State(initialValue: known.totalsNote)
+    }
+    _phase = State(initialValue: .ready)
+  }
+
+  private static func memoryScope(_ repoKeys: [String]) -> String {
+    "\(AccountService.shared.identity?.userId ?? "-")|\(repoKeys.first ?? "-")"
+  }
+
+  /// Keeps what the account holds, never an edit that is not saved.
+  private func remember(_ scope: String) {
+    guard scope == Self.memoryScope(repoKeys) else { return }
+    ScreenMemory.shared.store(
+      Known(rules: saved, note: note, projectZone: projectZone, allZone: allZone, totals: totals, totalsNote: totalsNote),
+      "settings-spend-cap",
+      scope: scope
+    )
+  }
 
   private var dirty: Bool { rules != saved }
 
@@ -355,7 +407,9 @@ struct SettingsSpendCapEditor: View {
     ) {
       VStack(alignment: .leading, spacing: 12) {
         if let note { ADESettingsNotice(message: note, tone: .neutral) }
-        if let totalsNote { Text(totalsNote).font(.system(size: 12.5)).foregroundStyle(ADEColor.textSecondary) }
+        if let totalsLine = totalsNote ?? (saved.contains(where: Self.countsDollars) ? "Reading spend so far…" : nil) {
+          Text(totalsLine).font(.system(size: 12.5)).foregroundStyle(ADEColor.textSecondary)
+        }
         if rules.isEmpty {
           ADESettingsNotice(message: "No caps set. Agents run without a spend cap.", tone: .neutral)
         }
@@ -486,7 +540,12 @@ struct SettingsSpendCapEditor: View {
   }
 
   private func spentLine(_ rule: SpendCapRule) -> String? {
-    guard let totals, rule.kind == .usdPerDay || rule.kind == .usdPerWeek else { return nil }
+    guard Self.countsDollars(rule) else { return nil }
+    let period = rule.kind == .usdPerDay ? "today" : "this week"
+    guard let totals else {
+      // A saved cap keeps this line's place until the count is read.
+      return saved.contains { $0.rowKey == rule.rowKey } ? "– of \(Self.usd(rule.limit)) spent \(period)" : nil
+    }
     let sums: SpendCapSums = switch (rule.counts, rule.kind) {
     case (.project, .usdPerDay): totals.projectDay
     case (.project, _): totals.projectWeek
@@ -495,8 +554,11 @@ struct SettingsSpendCapEditor: View {
     }
     let usd = rule.provider == "any" ? sums.usd : sums.byProvider[rule.provider]?.usd ?? 0
     let estimated = rule.provider == "any" ? sums.estimated : sums.byProvider[rule.provider]?.estimated ?? false
-    let period = rule.kind == .usdPerDay ? "today" : "this week"
     return "\(Self.usd(usd)) of \(Self.usd(rule.limit)) spent \(period)\(estimated ? " (estimated)" : "")"
+  }
+
+  private static func countsDollars(_ rule: SpendCapRule) -> Bool {
+    rule.kind == .usdPerDay || rule.kind == .usdPerWeek
   }
 
   static func usd(_ value: Double) -> String {
@@ -518,7 +580,10 @@ struct SettingsSpendCapEditor: View {
     }
     #endif
     if phase != .ready { phase = .loading }
+    let account = Self.memoryScope(repoKeys)
+    let savesBefore = saves
     do {
+      async let everywhereRead = client.read(scope: "all")
       var project: [String: Any]?
       for scope in repoKeys {
         if let value = try await client.read(scope: scope) {
@@ -526,7 +591,11 @@ struct SettingsSpendCapEditor: View {
           break
         }
       }
-      let everywhere = try await client.read(scope: "all")
+      let everywhere = try await everywhereRead
+      // The caps were on screen while this read was out. A save made
+      // meanwhile is newer, and an edit keeps the rows it started from, or
+      // Save would take another computer's change for the person's own.
+      guard account == Self.memoryScope(repoKeys), !saving, saves == savesBefore, !dirty else { return }
       let projectRules = Self.rules(project, counts: .project)
       let allRules = Self.rules(everywhere, counts: .allProjects)
       saved = projectRules + allRules
@@ -536,17 +605,21 @@ struct SettingsSpendCapEditor: View {
       allZone = (everywhere?["timeZone"] as? String).flatMap(TimeZone.init(identifier:))
       timeZone = projectZone ?? allZone
       phase = .ready
+      remember(account)
       await loadTotals()
+      remember(account)
     } catch SpendCapAccountClient.ClientError.signedOut {
       phase = .failed("Sign in to \(Brand.name) again to see the spend cap.")
     } catch {
+      // Caps read before stay; a save writes only the row the person changed.
+      guard phase != .ready else { return }
       phase = .failed("\(Brand.name) couldn't load the spend cap. Check your connection and try again.")
     }
   }
 
   @MainActor
   private func loadTotals() async {
-    guard rules.contains(where: { $0.kind == .usdPerDay || $0.kind == .usdPerWeek }), let repoKey = repoKeys.first else {
+    guard rules.contains(where: Self.countsDollars), let repoKey = repoKeys.first else {
       totals = nil
       totalsNote = nil
       return
@@ -578,6 +651,8 @@ struct SettingsSpendCapEditor: View {
   @MainActor
   private func save() async {
     saving = true
+    saves += 1
+    let account = Self.memoryScope(repoKeys)
     defer { saving = false }
     // A row keeps the zone it was saved in; a new row takes the phone's.
     let phoneZone = TimeZone.current
@@ -611,6 +686,7 @@ struct SettingsSpendCapEditor: View {
       timeZone = projectZone ?? allZone
       toast = ADEToastMessage(text: "Spend cap saved. Every computer uses it within a minute.", kind: .info)
       await loadTotals()
+      remember(account)
     } catch SpendCapAccountClient.ClientError.refused(let message) {
       toast = ADEToastMessage(text: "Couldn't save the spend cap", kind: .failure, detail: message)
     } catch {

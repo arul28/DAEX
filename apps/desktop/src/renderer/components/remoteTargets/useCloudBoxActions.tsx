@@ -94,6 +94,7 @@ const PENDING_LABELS: Record<CloudBoxPending, string> = {
   backup: "Backing up. On a big disk this takes a few minutes…",
   delete: "Deleting the computer…",
   update: "Updating. It restarts…",
+  "sign-in": "Signing in…",
   remove: `Removing it from ${BRAND.NAME}…`,
 };
 
@@ -393,6 +394,8 @@ function toastTitle(action: CloudMachineActionKind, name: string): string {
       return `Deleted ${name}`;
     case "update":
       return `Updating ${name}`;
+    case "sign-in":
+      return `${name} is signed in`;
   }
 }
 
@@ -425,7 +428,7 @@ function CloudResizeDialog({
       open
       onOpenChange={(open) => { if (!open) onCancel(); }}
       title={`Resize ${name}`}
-      description={`${name} restarts to change size. Its files stay; running chats, terminals and processes stop, and ${BRAND.NAME} on it starts again in a few seconds.`}
+      description={`${name} restarts to change size. Its files stay; running chats, terminals and processes stop, and it is usually back in a few minutes.`}
       size="sm"
       actions={[
         {

@@ -398,7 +398,6 @@ const withoutProvider = (phone: CloudPhoneSummary | null): CloudPhoneStatusView[
 const KEEP_AWAKE_READ_MS = 50_000;
 
 export type CloudPhoneStartApprovalSlot = {
-  counted: () => void;
   /** Called immediately after `phoneStart` completes on the server (before boot polling finishes). */
   started?: () => void;
   release: () => void;
@@ -1401,7 +1400,6 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 const running = await client.phoneState!(slotOpt(slot)).then((state) => state.phone?.provider, () => undefined);
                 throw new CloudPhoneError(lacksSentence((running && cloudPhoneLacks(running, needs)[0]) || needs[0]), "phone_lacks");
               });
-              if (!start.reused) approval?.counted();
               approval?.started?.();
               if (slotCancelled()) {
                 if (!start.reused) {

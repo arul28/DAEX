@@ -257,8 +257,10 @@ that left on the computer, and `SpotifyPage` says once that it moved
 media controls have no volume, so there is no slider there. On a Mac repeat is
 only on or off, and a change of shuffle, repeat or volume in Spotify itself comes
 with no message: it is read when the person comes back to DAEX. A Spotify that quits
-without a message is noticed because macOS tells DAEX that an app has quit. Search, playlists, the queue and Liked Songs are in the Spotify
-app: no system tells other apps about them.
+without a message is noticed because macOS tells DAEX that an app has quit. Between
+two albums the Mac app says Stopped and up to 0.4 seconds later the next song, so DAEX
+waits a second before it says that nothing is playing. Search, playlists, the queue and
+Liked Songs are in the Spotify app: no system tells other apps about them.
 
 **The Mac permission.** The first AppleScript makes macOS ask "DAEX wants access to
 control Spotify". So none runs until the person presses Connect Spotify or a button

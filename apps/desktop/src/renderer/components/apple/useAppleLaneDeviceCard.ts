@@ -108,7 +108,7 @@ export function useAppleLaneDeviceCard(args: {
       lastReadAtMs = Date.now();
       try {
         const listed = await api
-          .deviceList({ laneId, installed: true }, pin)
+          .deviceList({ laneId, installed: true, known: true }, pin)
           .catch(() => null);
         if (cancelled) return;
         const lane = listed?.lane ?? null;

@@ -50,11 +50,11 @@ export function AgentCliAuthCard({
   runtimeName?: string | null;
 }) {
   // The agent runs on the chat's machine, so its download is read and started there.
-  const runtimePin = useChatRuntimeScope().pin;
+  const { homePin: runtimePin, scoutRests } = useChatRuntimeScope();
   const [retrying, setRetrying] = useState(false);
   const [resolved, setResolved] = useState(false);
   const retryResetTimerRef = useRef<number | null>(null);
-  const pinnedTool = usePinnedToolStatus(agentCli.agent, runtimePin, { enabled: true });
+  const pinnedTool = usePinnedToolStatus(agentCli.agent, runtimePin, { enabled: scoutRests === undefined || runtimePin != null });
   // Retry needs a session to resend the last message into, and a copy that
   // has landed on the chat's machine.
   const canRetry = Boolean(chatSessionId) && pinnedTool.status?.state === "ready";

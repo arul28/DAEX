@@ -163,7 +163,7 @@ OAuth app still needs a computer. See
 **Account sync.** The vault and account settings reach every machine, DAEX
 Cloud included: one API key store (`provider_api_key`), Passwords and secrets,
 provider sign-ins and DAEX proxy logins as access-only copies, launch defaults
-and quick slots, and DAEX Cloud agent limits (`/cloud/limits`). A browser never
+and quick slots, and DAEX Cloud always-allow rules (`/cloud/limits`). A browser never
 reads a secret value: the push relay answers a request with an `Origin` header
 only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
 them returns a secret. Personal chats stay on their machine.
@@ -621,8 +621,7 @@ a replicated column must exist in both iOS schema halves.
 ```
 <project-root>/.ade/
 +-- .gitignore                 # tracked: `*` plus the scaffold allowlist
-+-- local.yaml                 # machine-local project config (ignored)
-+-- local.secret.yaml          # secret integration config (ignored)
++-- project-keys/<key>         # empty; names the project's folder in DAEX's home (ignored)
 +-- ade.db                     # SQLite + cr-sqlite (ignored)
 +-- worktrees/<slug>-<uuid>/   # lane worktrees (ignored)
 +-- transcripts/               # PTY transcripts and logs/main.jsonl (ignored)
@@ -635,6 +634,7 @@ a replicated column must exist in both iOS schema halves.
 
 ~/.ade/                        # stable-channel home ($ADE_HOME; alpha uses ~/.ade-alpha)
 +-- projects.json              # machine project registry (+ projects.journal.jsonl)
++-- project-data/<key>/        # each project's settings (local.yaml, ...): configuration-schema.md
 +-- global-state.json          # recent projects
 +-- personal-chats/            # state/ and workspaces/
 +-- sock/                      # ade.sock, desktop-bridge.sock
@@ -648,8 +648,12 @@ machine-local state (worktrees, caches, secrets, sockets, personal chats) that
 never leaves the device. `initializeOrRepairAdeProject(projectRoot, { mode })`
 picks `shared`, `auto` (the `openProject` default: local-only until scaffold
 files exist, with `.ade/` in `.git/info/exclude`) or `local`. No config arrives
-from a repository: a committed `.ade/ade.yaml` is carried into `local.yaml` once
-and then deleted.
+from a repository: settings are in the account and in DAEX's home, never read
+from the project folder. An open never changes a file the repository tracks
+(`trackedDataFiles.ts`). `.ade/` and `.daex/` are hidden by the exclude file
+of the repository's own git folder, also in a submodule; when git would still
+show DAEX's keys, or can't say, DAEX writes its own `.gitignore` in the data
+folder.
 
 The storage domain (`apps/desktop/src/main/services/storage/`) gates writes on
 disk pressure and runs the storage doctor; `storageLedger` declares a bounding
@@ -752,7 +756,7 @@ Entry points live under `apps/desktop/src/main/services/ai/` and
 
 | File (`services/ai/tools/`) | Domain |
 |------|--------|
-| `universalTools.ts` | Mutating tools (`bash`, `writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
+| `universalTools.ts` | Mutating tools (`writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
 | `ctoOperatorTools.ts` | CTO-only tools, registered through `createCtoRuntimeToolMap` (the `daex-cto` SDK MCP server for Claude, the `daex_cto` namespace for Codex, an HTTP MCP lease for Cursor, Droid and OpenCode). Git mutations need an explicit `laneId`. |
 | `readFileRange.ts`, `globSearch.ts`, `grepSearch.ts` | Read-only file tools. |
 | `webFetch.ts`, `webSearch.ts` | Outbound web access. |
@@ -915,7 +919,7 @@ the brain itself. The main domains:
 | `capture/` | The global capture chord and its native helper. |
 | `chat/` | Agent chat for every provider: event vocabulary, delivery, drafts and scheduled sends, turn health, the ACP host. |
 | `computerUse/` | The proof artifact broker (section 12). |
-| `config/` | `.ade/local.yaml` and lane overlays. |
+| `config/` | `local.yaml` and lane overlays. |
 | `conflicts/` | Pairwise dry-merge simulation and proposals. |
 | `cto/` | CTO identity, notes, open work, and the Linear surface. |
 | `deeplinks/` | The `daex://` and `ade://` protocol handlers, the single-instance lock, cold-start URL buffering. |
@@ -1117,6 +1121,7 @@ Swift port is a test fixture (`shared/__fixtures__/chipCases.json`). See
 | Account vault cache | `~/.ade/account-vault.json.enc` | Machine-key-encrypted `0600` |
 | Passwords & Secrets | `~/.ade/passwords/passwords.v1.enc` (+ the relay's sealed items) | Each item sealed under the account vault key |
 | Machine credential store (shared) | `.ade/secrets/credentials.json.enc` + `.machine-key` | AES-GCM file store; read by the brain, the CLI and desktop |
+| Refreshed account sign-in, until the shared store has it | `.ade/secrets/account-unsaved-session.v1.enc` | Same file format, own lock |
 | Machine credential store (Electron) | `.ade/secrets/credentials.safe.enc` | `safeStorage`; Electron only |
 | Claude, Codex credentials | the provider's own store | Inherited, never written |
 | Sync site id, device id, bootstrap token | `.ade/secrets/` | Plaintext, never synced |
@@ -1128,6 +1133,10 @@ Credential store rules (`apps/ade-cli/src/services/credentials/`):
   `sync.bootstrapToken.v1`, `github.appUserToken.v1`, ...) to the file store;
   `createRoutedCredentialStore` routes them, and `adoptFileBackedCredentials`
   moves keys an older build left in the Electron store.
+- Its lock (`desktop/src/main/services/shared/lockFile.ts`) names one run of a
+  process, not only a process id, because a cloud computer repeats its ids. A
+  synchronous caller waits 3 s at most; one that is about to spend a one-time
+  token awaits `waitUntilWritable` first.
 - Every single-key write goes through `updateCredentialKeySync`; a caller that
   needs a true compare-and-swap asks `supportsAtomicCredentialUpdate` first.
 - The shared file is sealed with the bare machine key, because the brain has no
@@ -1363,13 +1372,13 @@ settings, the vault) does not use this path; clients read it from the Workers.
 Connect races LAN, Tailscale and Relay; only `hello_ok` wins. Chat events carry
 a per-session `seq` used as a resume cursor (unique only within one runtime
 life). Writes go through `command` / `command_ack` / `command_result`. Pairing
-uses a 6-digit PIN once (`.ade/secrets/sync-pin.json`), then a per-device
+uses a 6-digit PIN once (`~/.ade/secrets/sync-pin.json`), then a per-device
 secret; the QR is a v3 URL. Details:
 [ios-companion](./features/sync-and-multi-device/ios-companion.md).
 
 ### 13.4 Secret isolation
 
-- `.ade/local.secret.yaml`, sync site id, device id and bootstrap token never
+- `local.secret.yaml` (in DAEX's home), sync site id, device id and bootstrap token never
   sync.
 - Each device keeps its pairing secret in its OS keychain. Direct pairing
   secrets survive sign-out; Relay always needs a fresh account proof.

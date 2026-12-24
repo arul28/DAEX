@@ -402,7 +402,7 @@ export function createAccountVaultStore(args: {
     remoteKey: (item) => cacheKey(item.scope, item.kind, item.key),
     decodeRow: decodeCachedItem,
     decodePending: decodePendingWrite,
-    async upload(pending) {
+    async upload(pending, abandoned) {
       const relay = args.relay!;
       const deviceId = args.getDeviceId?.() ?? null;
       let lastGatedSuperseded: { firstSeq: number; second: PendingWrite } | null = null;
@@ -470,6 +470,7 @@ export function createAccountVaultStore(args: {
             deviceId,
             ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
           }),
+          abandoned,
         });
         if (!firstResult || !sequencedPair) return firstResult;
         const { first: firstAsc, second: secondAsc } = sequencedPair;
@@ -547,6 +548,7 @@ export function createAccountVaultStore(args: {
             deviceId,
             ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
           }),
+          abandoned,
         });
         if (!secondResult) return firstResult;
         return {

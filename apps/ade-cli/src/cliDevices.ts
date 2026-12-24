@@ -24,6 +24,7 @@ import {
 } from "../../desktop/src/shared/types/deviceSources";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_MAC_NAME } from "../../desktop/src/shared/cloudMac";
+import { DEVICE_PICK_KINDS, isDevicePickKind } from "../../desktop/src/shared/devicePicks";
 import { CLOUD_COMPUTER_LIST_BUDGET_MS, CLOUD_COMPUTER_LIST_REQUEST, cloudCanRunNote, cloudCanRunOf, cloudComputerKeysOf, flagNamesOutsideFreeText, wordIndexOutsideFreeText } from "./cliMachineTargeting";
 import { cloudPhoneAbilityLines } from "./cliCloudIphone";
 import {
@@ -84,6 +85,8 @@ const MACHINE_READ_TIMEOUT_MS = 8_000;
  * that answers within it is not called away.
  */
 const MACHINE_PROJECTS_BUDGET_MS = 8_000;
+/** `daex devices ask`: reading every place, and the card's own wait. */
+const DEVICE_ASK_TIMEOUT_MS = 150_000;
 /** How long a device command waits for the chat's choice before it stops. */
 const CHOICE_READ_TIMEOUT_MS = 4_000;
 
@@ -880,7 +883,7 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     throw new CliUsageError("daex devices already lists every machine; leave out --machine.");
   }
   // Global flags are already out of the command here.
-  const { sub, first, rest, kind, os, size, otherFlags } = devicesSubcommand(parsed.command.slice(1));
+  const { sub, first, rest, kind, os, size, why, change, otherFlags } = devicesSubcommand(parsed.command.slice(1));
   if (otherFlags.length) throw new CliUsageError(`daex devices does not take ${otherFlags[0]}. daex devices --help shows its options.`);
   const print = (value: unknown, text: string) => (options.text ? `${text.endsWith("\n") ? text : `${text}\n`}` : formatOutput(value, options, undefined));
   if (sub === "use") {
@@ -888,13 +891,31 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     const result = await useDevice(options, rest.join(" "), { os, size });
     return { output: print(result.value, result.text), exitCode: 0 };
   }
+  if (sub === "ask") {
+    const work = (rest[0] ?? kind ?? "").trim().toLowerCase();
+    if (!isDevicePickKind(work) || rest.length > 1) throw new CliUsageError(`daex devices ask takes one kind: ${DEVICE_PICK_KINDS.join(", ")}.`);
+    const chat = chatIdentity();
+    if (!chat) throw new CliUsageError("daex devices ask asks a chat's person, and this terminal has no chat. Name the machine on each command instead: --machine <name>.");
+    const plan: CliPlan & { kind: "execute" } = {
+      kind: "execute",
+      label: "devices ask",
+      steps: [actionStep("result", "chat", "askDevicePick", { sessionId: chat, kind: work, ...(change ? { change } : {}), ...(why?.trim() ? { why: why.trim() } : {}) })],
+      needsLiveRuntime: "a card in this chat",
+      shapeResult: (values) => values.result,
+    };
+    const value = unwrapActionEnvelope(await executePlan(plan, { ...thisMachineOnly(options), timeoutMs: Math.max(options.timeoutMs, DEVICE_ASK_TIMEOUT_MS) }));
+    const answer = isRecord(value) ? value : {};
+    // As `daex apple plan --ask`: 3 while nobody answered, never a refusal.
+    return { output: print(value, asString(answer.message) ?? "No answer."), exitCode: answer.state === "waiting" || answer.state === "closed" ? 3 : 0 };
+  }
+  if (change || why != null) throw new CliUsageError("--change and --why apply only to daex devices ask <kind>.");
   if (os != null || size != null) throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
   if (sub === "current") {
     const result = await currentDevices(options);
     return { output: print(result.value, result.text), exitCode: 0 };
   }
   if (sub === null || rest.length) {
-    throw new CliUsageError(`daex devices: unknown command "${sub === null ? first : rest[0]}". Use daex devices [--kind <kind>], use <id> or current.`);
+    throw new CliUsageError(`daex devices: unknown command "${sub === null ? first : rest[0]}". Use daex devices [--kind <kind>], use <id>, ask <kind> or current.`);
   }
   const only = kind == null ? null : kind.trim().toLowerCase();
   if (only !== null && !isDeviceKind(only)) {

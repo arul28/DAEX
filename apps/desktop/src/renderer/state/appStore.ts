@@ -2508,7 +2508,7 @@ const RECOVERY_MESSAGE_BY_CODE: Partial<Record<AdeRecoveryErrorCode, string>> = 
   socket_owned_by_other: `Another copy of ${BRAND.NAME} is open. Quit it, then try again.`,
   project_data_missing: `${BRAND.NAME}'s data for this project is missing. Open the project to restore it or start fresh.`,
   db_path_changed: `${BRAND.NAME}'s data for this project was swapped out. Open the project to choose what to use.`,
-  project_not_git_repository: "This project's folder is no longer a Git repository. Put its .git folder back, or clone the repository again.",
+  project_not_git_repository: "This project's folder has no Git repository. If its .git folder was moved, put it back, or clone the repository again.",
 };
 
 const GENERIC_RECOVERY_MESSAGE = `${BRAND.NAME} ran into a problem with this project.`;
@@ -4348,9 +4348,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       ...(isWarmTabSwitch
         ? {
             projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
+            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
             laneSnapshots: cachedWarmLanes?.laneSnapshots ?? [],
             lanes: cachedWarmLanes?.lanes ?? [],
             // Status measured under the freshness window is current: no read
@@ -4418,9 +4416,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             projectTransition: null,
             projectTransitionError: null,
             projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
+            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
           }
         : {
             projectHydrated: true,

@@ -21,13 +21,14 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
 
   /// The focused machine while the phone is connected to it, then every live
   /// machine with a copy of the open repository, from the same source as the
-  /// Lanes tab's other-machine rows. A machine that is not live (reconnecting,
-  /// or an ADE Cloud computer that is asleep) is left out, so reading the list
-  /// never wakes it.
+  /// Lanes tab's other-machine rows. A machine that is not live (offline, or an
+  /// ADE Cloud computer that is asleep) is left out, so reading the list never
+  /// wakes it. One whose link is only dialed again after a return to the app
+  /// stays, and its rows with it.
   @MainActor
   static func everyLiveCopy(sync: SyncService) -> [ProjectCopyMachine] {
     var machines: [ProjectCopyMachine] = []
-    if sync.connectionState == .connected {
+    if sync.presentedLink.showsLive {
       machines.append(ProjectCopyMachine(id: "", name: sync.focusedMachineDisplayName, projectId: nil, rootPath: nil))
     }
     for repo in sync.listedRemoteReposForActiveProject() where sync.machineFleet?.isLive(repo.machineKey) == true {
@@ -131,6 +132,9 @@ final class EveryMachineReads<Value: Equatable> {
     for machine in machines { read(machine, sync: sync) }
   }
 
+  /// The link dropped: the next load reads again, even under the same key.
+  func expire() { loadedKey = nil }
+
   /// Reads one machine again: its Retry, or after an action on one of its rows.
   func reload(_ machineId: String, sync: SyncService) {
     guard !frozen, let machine = machines.first(where: { $0.id == machineId }) else { return }
@@ -188,8 +192,11 @@ struct EveryMachineStatusRows<Value: Equatable, Content: View>: View {
   var loadingMessage = ""
   @ViewBuilder let content: () -> Content
 
+  private var isConnected: Bool { syncService.connectionState == .connected }
+
+  /// The link is in it, so the lists are read again when it comes back.
   private var loadKey: String {
-    everyMachineLoadKey(machines, projectId: syncService.activeProjectId, reloadToken: reloadToken)
+    everyMachineLoadKey(machines, projectId: syncService.activeProjectId, reloadToken: "\(reloadToken)|\(isConnected)")
   }
 
   var body: some View {
@@ -234,6 +241,12 @@ struct EveryMachineStatusRows<Value: Equatable, Content: View>: View {
   }
 
   private func load() {
+    // While the link dials again the key is about to change once more, back to
+    // the one these lists were read under.
+    guard isConnected || syncService.presentedLink != .resuming else {
+      reads.expire()
+      return
+    }
     reads.load(machines: machines, key: loadKey, sync: syncService)
   }
 

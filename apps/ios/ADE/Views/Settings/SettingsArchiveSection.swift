@@ -333,7 +333,10 @@ struct ArchiveEverywhereSections: View {
   private func group(_ title: String, _ rows: [ArchiveEntry]) -> some View {
     let bytes = rows.reduce(0) { $0 + ($1.item.sizeBytes ?? 0) }
     return Section {
-      ForEach(rows) { entry in row(entry) }
+      ForEach(rows) { entry in
+        ListCell { row(entry) }
+          .adeSettingsListRow()
+      }
     } header: {
       ADESettingsHeader(title: title, inList: true) {
         Text(bytes > 0 ? "\(rows.count) · \(archiveBytesLabel(bytes))" : "\(rows.count)")
@@ -376,7 +379,6 @@ struct ArchiveEverywhereSections: View {
     } message: {
       Text(store.pendingForce?.message ?? "")
     }
-    .adeSettingsListRow()
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
       Button(role: .destructive) {
         store.pendingDelete = entry

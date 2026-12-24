@@ -1,6 +1,15 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
-import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
-import type { AgentChatGeminiVoiceTranscriptLine, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
+import {
+  assertVoicePayloadSize,
+  parseCodexRealtimeStateArgs,
+  parseExecuteGeminiVoiceToolArgs,
+  parseStartCodexRealtimeArgs,
+  parseStartGeminiVoiceArgs,
+  parseStopCodexRealtimeArgs,
+  parseStopGeminiVoiceArgs,
+  parseSyncGeminiVoiceArgs,
+  requireVoiceText,
+} from "./voiceCommandArgs";
 import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
 import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/workToolShow";
 import type { ShowSubscription } from "../workTools/workToolShowRequests";
@@ -33,6 +42,7 @@ import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/s
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
+import { laneSetupFailure } from "../../../../desktop/src/shared/laneSetupBackground";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
 import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
@@ -45,6 +55,7 @@ import { parseGitHubIssueListState } from "../../../../desktop/src/shared/github
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
 import type { ChatSetDeviceSourceArgs } from "../../../../desktop/src/shared/types/deviceSources";
+import type { DevicePickKind, DevicePickSetArgs } from "../../../../desktop/src/shared/devicePicks";
 import type {
   LaneLinearIssue,
   LinearIssueCreateInput,
@@ -464,6 +475,8 @@ import {
 import { createArchiveService } from "../../../../desktop/src/main/services/archive/archiveService";
 import { resolveChatCreateModel } from "../../../../desktop/src/main/services/chat/chatCreateModelResolution";
 import {
+  clientSendIdField,
+  clientSubmittedAtField,
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
@@ -923,8 +936,11 @@ type SyncRemoteCommandServiceArgs = {
 };
 
 // Live subscriptions and voice credentials must never enter either replay ledger.
-export function isLiveSessionCommand(action: string): boolean {
-  return action.includes("GeminiVoice") || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
+// A call syncs every second or two, so its commands would also push people's own
+// sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
+export function isLiveSessionCommand(action: string, args?: unknown): boolean {
+  if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
+  return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
 }
 
 export class ShowConnection {
@@ -3187,6 +3203,8 @@ function parseAgentChatSteerArgs(value: Record<string, unknown>): AgentChatSteer
     ...(includeThreadComments ? { includeThreadComments: true } : {}),
     ...guestCommentsField(includeThreadComments, value.includeGuestComments),
     ...excludedThreadCommentsField(includeThreadComments, value.excludeThreadCommentClientIds),
+    ...clientSendIdField(value.clientSendId),
+    ...clientSubmittedAtField(value.clientSubmittedAtMs),
   };
 }
 
@@ -4610,7 +4628,10 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
         laneTemplateService: args.laneTemplateService ?? null,
       },
       laneId,
-    ).catch((error: unknown) => {
+    ).then((progress) => {
+      const failure = laneSetupFailure(progress);
+      if (failure) throw new Error(failure);
+    }).catch((error: unknown) => {
       args.logger.warn("sync.lane_default_setup_failed", {
         laneId,
         templateId: args.laneTemplateService?.getDefaultTemplateId() ?? null,
@@ -5618,72 +5639,43 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
    */
   const chunkedAttachments = createChunkedAttachmentStagingRegistry();
   const voicePolicy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
-  const voiceText = (value: unknown, max = 256) => {
-    const text = requireString(value, "Missing voice parameter.");
-    if (text.length > max) throw new Error("Invalid voice parameter.");
-    return text;
-  };
   const voiceSession = (payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext) => {
-    if (!context.controller || Buffer.byteLength(JSON.stringify(payload)) > 128 * 1024) {
+    if (!context.controller) {
       throw new Error("Invalid voice request.");
     }
+    assertVoicePayloadSize(payload);
     return {
       chat: requireService(args.agentChatService, "Voice is unavailable."),
-      sessionId: voiceText(payload.sessionId),
+      sessionId: requireVoiceText(payload.sessionId),
     };
-  };
-  const transcript = (lines: unknown): AgentChatGeminiVoiceTranscriptLine[] | undefined => {
-    if (lines == null) return undefined;
-    if (!Array.isArray(lines) || lines.length > 128) throw new Error("Invalid voice transcript.");
-    return lines.map((line) => {
-      if (!isRecord(line) || (line.role !== "user" && line.role !== "assistant")
-        || typeof line.text !== "string" || line.text.length > 16_384
-        || (line.seq !== undefined && (typeof line.seq !== "number" || !Number.isSafeInteger(line.seq) || line.seq < 0))) {
-        throw new Error("Invalid voice transcript line.");
-      }
-      return { role: line.role, text: line.text, seq: line.seq };
-    });
   };
   register("chat.startGeminiVoice", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const openSurfaces = Array.isArray(payload.openSurfaces) ? payload.openSurfaces.filter(
-      (item): item is VoiceSurfaceKind => ["browser", "ios", "android", "app_control"].includes(item),
-    ).slice(0, 4) : [];
-    return chat.startGeminiVoice({
-      sessionId, openSurfaces, preferences: normalizeCodexVoicePreferences(payload.preferences),
-      fallbackFrom: payload.fallbackFrom === "codex" ? "codex" : null,
-    });
+    return chat.startGeminiVoice(parseStartGeminiVoiceArgs(sessionId, payload));
   });
   register("chat.executeGeminiVoiceTool", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const input = payload.arguments ?? {};
-    if (!isRecord(input) || Buffer.byteLength(JSON.stringify(input)) > 32_768) throw new Error("Invalid voice tool arguments.");
-    return chat.executeGeminiVoiceTool({
-      sessionId, token: voiceText(payload.token), callId: voiceText(payload.callId),
-      name: voiceText(payload.name, 128), arguments: input,
-    });
+    return chat.executeGeminiVoiceTool(parseExecuteGeminiVoiceToolArgs(sessionId, payload));
   });
   register("chat.syncGeminiVoiceState", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const seq = payload.ackOutboundSeq;
-    return chat.syncGeminiVoiceState({
-      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
-      ackOutboundSeq: typeof seq === "number" && Number.isSafeInteger(seq) ? seq : undefined,
-      userSpokeText: payload.userSpokeText ? voiceText(payload.userSpokeText, 16_384) : undefined,
-      modelSpoke: payload.modelSpoke === true,
-    });
+    return chat.syncGeminiVoiceState(parseSyncGeminiVoiceArgs(sessionId, payload));
   });
   register("chat.stopGeminiVoice", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const { endReason } = payload;
-    if (endReason != null && endReason !== "user" && endReason !== "voice" && endReason !== "idle_timeout"
-      && endReason !== "ceiling_timeout" && endReason !== "system_sleep" && endReason !== "error") {
-      throw new Error("Invalid voice stop reason.");
-    }
-    return chat.stopGeminiVoice({
-      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
-      endReason: endReason ?? undefined, error: payload.error ? voiceText(payload.error, 1024) : null,
-    });
+    return chat.stopGeminiVoice(parseStopGeminiVoiceArgs(sessionId, payload));
+  });
+  register("chat.startCodexRealtime", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.startCodexRealtime(parseStartCodexRealtimeArgs(sessionId, payload));
+  });
+  register("chat.getCodexRealtimeState", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.getCodexRealtimeState(parseCodexRealtimeStateArgs(sessionId, payload));
+  });
+  register("chat.stopCodexRealtime", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.stopCodexRealtime(parseStopCodexRealtimeArgs(sessionId, payload));
   });
   register("chat.resolveSmartLinkPreview", { viewerAllowed: true, observesAbort: true }, async (payload) => {
     const url = requireString(payload.url, "chat.resolveSmartLinkPreview requires url.");
@@ -5830,13 +5822,23 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       sessionId: requireString((payload as { sessionId?: unknown } | null)?.sessionId, "chat.getDeviceSources requires sessionId."),
     }),
   );
-  register("chat.setDeviceSource", { viewerAllowed: true, queueable: false }, async (payload) => {
+  register("chat.setDeviceSource", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const value = (payload ?? {}) as Record<string, unknown>;
-    return requireService(args.agentChatService, "Chats are not available on this machine.").setDeviceSource({
+    const chats = requireService(args.agentChatService, "Chats are not available on this machine.");
+    const choice: ChatSetDeviceSourceArgs = {
       ...(value as unknown as ChatSetDeviceSourceArgs),
       sessionId: requireString(value.sessionId, "chat.setDeviceSource requires sessionId."),
-    });
+    };
+    chats.notePersonDeviceChoice(choice);
+    return chats.setDeviceSource(choice);
   });
+  // The small line's Change panel on the phone and the web: always a person's.
+  register("chat.getDevicePick", { viewerAllowed: true }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").getDevicePick(payload as { sessionId?: string; kind?: DevicePickKind } | null),
+  );
+  register("chat.setDevicePick", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").setDevicePick((payload ?? {}) as unknown as DevicePickSetArgs),
+  );
   register("chat.handoff", { viewerAllowed: true, queueable: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").handoffSession(
       parseAgentChatHandoffArgs(payload),
@@ -8027,6 +8029,14 @@ const CLOUD_REMOTE_READS: ReadonlySet<string> = new Set([
   "saved_chats_list", "saved_chats_read",
 ]);
 /**
+ * An iPhone app from before DAEX dropped its agent limits can't read the
+ * always-allow rules (`limits`) without the fields that stood beside them, so
+ * the answer carries that app's own defaults. Nothing here reads them.
+ */
+const OLD_PHONE_LIMITS_FIELDS = {
+  unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", preset: "balanced", extraDiskMonthCents: null, allowMacStart: false,
+};
+/**
  * `invite_redeem`: the person enters someone's invite from their own phone (a controlling device only).
  * `tier_request_answer`: the person's answer to an agent's size request card in a chat of this machine.
  */
@@ -10180,8 +10190,10 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   register("cloud.previewKeptLaneRestore", { viewerAllowed: true }, async (payload) => await keptLaneCall("kept_lane_move_preview", payload));
   register("cloud.restoreKeptLane", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => await keptLaneCall("kept_lane_move", payload));
   register("cloud.getKeptLaneRestore", { viewerAllowed: true }, async (payload) => await keptLaneCall("kept_lane_move_status", payload));
-  register("cloud.read", { viewerAllowed: true }, async (payload) =>
-    await cloudCall(payload, CLOUD_REMOTE_READS), "runtime");
+  register("cloud.read", { viewerAllowed: true }, async (payload) => {
+    const answer = await cloudCall(payload, CLOUD_REMOTE_READS);
+    return asTrimmedString(payload.action) === "limits" && isRecord(answer) ? { ...OLD_PHONE_LIMITS_FIELDS, ...answer } : answer;
+  }, "runtime");
   register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
     await cloudCall(payload, CLOUD_REMOTE_WRITES), "runtime");
   register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {

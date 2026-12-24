@@ -156,8 +156,8 @@ function rejectedHttp(
  * silently posting a report somewhere else.
  *
  * The CLI does NOT go through this: it already resolves the directory origin
- * the way the brain does (project secret, machine override, else the official
- * URL for the issuer) and hands the result to `uploadDiagnosticReport`. Passing
+ * the way the brain does (the computer's environment, else the official URL
+ * for the issuer) and hands the result to `uploadDiagnosticReport`. Passing
  * it through here as well would silently redirect a self-hosted machine's
  * report — and its account token — to ADE's directory instead.
  */

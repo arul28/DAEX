@@ -19,18 +19,12 @@ import {
   isRestartResumeScheduleId,
   UPDATE_RESUME_ID_PREFIX,
 } from "./chatScheduledWork";
-import { subagentSnapshotsFromEvents } from "./chatSubagents";
+import { isRestartStopReason, subagentSnapshotsFromEvents } from "./chatSubagents";
 import { ORPHAN_BACKGROUND_SUMMARY, ORPHAN_SUBAGENT_NO_REPORT_SUMMARY } from "./chatOrphanRunReconcile";
 import { formatGb } from "./formatting";
 import { restartCauseMemory, type RestartCause, type RestartMemoryFacts } from "./restartCause";
+import type { AgentChatEventEnvelope } from "./types/chat";
 import type { UpdateRequestedBy } from "./types/remoteRuntime";
-import {
-  CHAT_STOP_REASON_BRAIN_RESTARTED,
-  CHAT_STOP_REASON_FOREIGN_BRAIN,
-  LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
-  LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
-  type AgentChatEventEnvelope,
-} from "./types/chat";
 import { BRAND } from "./brand";
 
 /** Tag written to the scheduled-work record so cancel-on-activity is scoped. */
@@ -751,14 +745,6 @@ export type RestartCancelledWork = {
   id?: string;
 };
 
-/** Stop reasons the orphan sweep stamps when the process that owned a row is gone. */
-const RESTART_STOP_REASONS: ReadonlySet<string> = new Set([
-  CHAT_STOP_REASON_BRAIN_RESTARTED,
-  CHAT_STOP_REASON_FOREIGN_BRAIN,
-  LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
-  LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
-]);
-
 /** The summaries the orphan sweep gives rows whose process died. */
 const ORPHAN_RESTART_SUMMARIES = new Set<string>([
   ORPHAN_BACKGROUND_SUMMARY,
@@ -808,7 +794,12 @@ export function collectRestartCancelledWork(
   // restart's damage. Spawn names come from `subagent_started`: a row's label
   // follows its progress ("Running Sleep 590 seconds…"), not what the agent
   // was asked to do.
-  const restartClosedIds = new Set<string>();
+  // Kept with its time: a row's own end is what counts, and a stop recorded
+  // for a helper that had already ended is no end (`isUntrueSubagentEvent`).
+  const restartClosedAt = new Set<string>();
+  // Rows whose end names another cause: the agent's process ended while the
+  // brain went on. Those were reported then, and are not this restart's.
+  const otherwiseClosedIds = new Set<string>();
   const spawnNameById = new Map<string, string>();
   // A spawned ADE chat starts as `chat:<child id>`, but its row is keyed by the
   // child's id (`agentId`), and the sweep closes it under that bare id. Both
@@ -830,8 +821,10 @@ export function collectRestartCancelledWork(
     }
     if (event.type === "subagent_result" || event.type === "scheduled_work_update") {
       const id = event.type === "subagent_result" ? event.taskId : event.id;
-      if (event.stopReason && RESTART_STOP_REASONS.has(event.stopReason) && envelope.timestamp > lastDoneAt) {
-        restartClosedIds.add(id);
+      if (isRestartStopReason(event.stopReason)) {
+        if (envelope.timestamp > lastDoneAt) restartClosedAt.add(`${id} ${envelope.timestamp}`);
+      } else if (event.stopReason) {
+        otherwiseClosedIds.add(id);
       }
     }
   }
@@ -840,8 +833,11 @@ export function collectRestartCancelledWork(
     at: string | null | undefined,
     id: string,
   ): boolean =>
-    restartClosedIds.has(id)
-    || Boolean(summary && ORPHAN_RESTART_SUMMARIES.has(summary) && (at ?? "") > lastDoneAt);
+    restartClosedAt.has(`${id} ${at ?? ""}`)
+    || Boolean(summary
+      && ORPHAN_RESTART_SUMMARIES.has(summary)
+      && !otherwiseClosedIds.has(id)
+      && (at ?? "") > lastDoneAt);
   for (const item of deriveBackgroundItems(events)) {
     const live = item.status === "running" || item.status === "scheduled";
     if (!live && !closedByRestart(item.summary, item.updatedAt, item.id)) continue;
@@ -855,6 +851,8 @@ export function collectRestartCancelledWork(
   for (const snapshot of subagentSnapshotsFromEvents(events)) {
     const live = snapshot.status === "running";
     if (!live && !closedByRestart(snapshot.summary, snapshot.endedAt, snapshot.id)) continue;
+    // A helper that stood by had nothing to lose.
+    if (snapshot.standby) continue;
     if (snapshot.id.startsWith("chat:") || spawnedChatRowIds.has(snapshot.id)) continue;
     const key = `subagent:${snapshot.id}`;
     if (seen.has(key)) continue;
@@ -887,6 +885,10 @@ export function isAwaitedCancelledWork(work: RestartCancelledWork): boolean {
  */
 export const BACKGROUND_WORK_LOST_RESUME_PROMPT =
   `Background work you were waiting on was stopped before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
+
+/** Starts a turn for a card the person answered after its agent moved on; the answer is the note before it. */
+export const CARD_ANSWER_WAKE_PROMPT =
+  "The person answered your question; the answer is in the note above. Continue with it.";
 
 /**
  * Sent as the turn that starts when a person hands a tool back to a scout that
@@ -929,7 +931,7 @@ export function buildBackgroundWorkLostNote(args: {
  *   • shutdown — same, but the wake is armed for restart recovery,
  *   • brain_restart — found by restart recovery (a crash, or a shutdown that
  *     could not record it); the recovery wake is a durable resume row,
- *   • user_stop / closed / eviction — the agent is told on its next turn and
+ *   • user_stop / closed / idle / eviction — the agent is told on its next turn and
  *     nothing starts on its own.
  */
 export type BackgroundLossCause =
@@ -940,6 +942,7 @@ export type BackgroundLossCause =
   | "explicit_restart"
   | "user_stop"
   | "closed"
+  | "idle"
   | "eviction";
 
 /** The parenthetical that says why the process ended, for the note and the notice. */
@@ -951,6 +954,7 @@ export const BACKGROUND_LOSS_CAUSE_COPY: Record<BackgroundLossCause, string> = {
   explicit_restart: "the agent session was restarted",
   user_stop: "the chat was stopped",
   closed: "the chat was closed",
+  idle: `${BRAND.NAME} closed it while the chat was idle`,
   eviction: `it was silent for hours and ${BRAND.NAME} reclaimed it`,
 };
 
@@ -959,7 +963,8 @@ export function backgroundLossCauseForTeardown(reason: string): BackgroundLossCa
   switch (reason) {
     case "idle_ttl":
     case "budget_eviction":
-      return "eviction";
+      // A cleanup that ended work the chat still claimed passes "eviction".
+      return "idle";
     case "pool_compaction":
     case "model_switch":
     case "restart":

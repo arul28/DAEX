@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   AppWindow,
+  Bot,
   ChevronRight,
   CircleDot,
   Download,
@@ -50,6 +51,7 @@ type OpenTarget =
   | { kind: "settings"; entryId: string; machineId?: string }
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
+  | { kind: "bot"; botId: string }
   | { kind: "call"; targetKind: "bot"; botId: string }
   | {
       kind: "call";
@@ -263,6 +265,10 @@ function parseQuery(search: string): OpenTarget {
       return { kind: "lane-share-link", token };
     }
   }
+  if (type === "bot") {
+    const botId = (params.get("id") ?? "").trim();
+    if (BOT_ID_RE.test(botId)) return { kind: "bot", botId };
+  }
   if (type === "call") {
     const botId = (params.get("bot") ?? "").trim();
     const sessionId = (params.get("session") ?? "").trim();
@@ -368,6 +374,8 @@ function buildAdeUrl(target: OpenTarget): string | null {
       return `${LINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
     case "lane-share-link":
       return `${LINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
+    case "bot":
+      return `${LINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
     case "call": {
       if (target.targetKind === "bot") {
         return `${LINK_SCHEME}://call/bot/${encodeURIComponent(target.botId)}`;
@@ -492,6 +500,11 @@ function describeTarget(target: OpenTarget): { title: string; summary: string; v
         title: `Join a shared lane in ${BRAND.NAME}`,
         summary: `Open in ${BRAND.NAME} to view or join this shared lane.`,
       };
+    case "bot":
+      return {
+        title: `Open your ${BRAND.BOT_NOUN} in ${BRAND.NAME}`,
+        summary: "Opens its chat, where you can answer it.",
+      };
     case "call":
       return {
         title: `Call in ${BRAND.NAME}`,
@@ -542,6 +555,12 @@ const APP_FALLBACK_MS = 2_500;
  * The old 0.8 s read as a flash with no chance to choose.
  */
 const AUTO_OPEN_MS = 1_500;
+/**
+ * Set on the history entry of a call link once its page has shown. The browser
+ * keeps it through a reload, Back and a restored tab, and none of those may
+ * dial by itself again.
+ */
+const CALL_SHOWN_STATE = "daexCallShown";
 /** `?choose=1` shows the choices even when one is remembered. */
 const CHOOSE_PARAM = "choose";
 
@@ -682,7 +701,11 @@ export function OpenPage() {
   const [preference, setPreference] = useState<OpenPreference | null>(() => readOpenPreference());
   // Only a choice remembered from an earlier visit opens on its own, after a
   // pause with Change in view. A choice made on this page has already opened.
-  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(() => (forceChoice ? null : preference));
+  // A call link does so only on the visit that opened it, never on a return.
+  const isCall = target.kind === "call";
+  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(
+    () => (forceChoice || (isCall && window.history.state?.[CALL_SHOWN_STATE]) ? null : preference),
+  );
   const [remember, setRemember] = useState(true);
   const [appAttempt, setAppAttempt] = useState<AppAttempt>("idle");
   const [attemptCount, setAttemptCount] = useState(0);
@@ -762,6 +785,10 @@ export function OpenPage() {
     setAppAttempt("idle");
   };
 
+  useEffect(() => {
+    if (isCall) window.history.replaceState({ ...window.history.state, [CALL_SHOWN_STATE]: true }, "");
+  }, [isCall]);
+
   // A remembered choice opens on its own after the pause. Without one nothing
   // launches until the person picks: a page can't tell whether an app took an
   // ade:// link (some browsers ask, some do nothing at all), so guessing would
@@ -772,12 +799,20 @@ export function OpenPage() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") changeChoice();
     };
+    // Leaving during the pause: Back can bring this same page back to life.
+    const onLeave = () => {
+      if (!isCall) return;
+      clearTimeout(timer);
+      changeChoice();
+    };
     window.addEventListener("keydown", onKey);
+    window.addEventListener("pagehide", onLeave);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pagehide", onLeave);
     };
-  }, [counting, autoOpen, autoOpenUrl]);
+  }, [counting, autoOpen, autoOpenUrl, isCall]);
 
   // Still here a while after trying the app: offer the browser and the
   // installer. A page that went to the background meanwhile handed off.
@@ -980,6 +1015,7 @@ const KIND_ICONS: Record<OpenTarget["kind"], LucideIcon> = {
   "linear-issue": CircleDot,
   "lane-share": Users,
   "lane-share-link": Users,
+  bot: Bot,
   call: Phone,
   settings: Settings,
   unknown: Link2Off,

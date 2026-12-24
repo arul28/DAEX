@@ -104,6 +104,8 @@ const MACHINE_CHAT_PAGES = 20;
 const STALE_MS = 7 * 24 * 60 * 60_000;
 /** A server move's states once it is over. */
 const MOVE_ENDED: ReadonlySet<string> = new Set(["done", "failed", "cancelled"]);
+/** What a saved copy with no lane has in place of a lane's id: a branch, or a lane's staged version. */
+const LANELESS_WORK_ID = /^(?:branch|staged):[0-9a-f]{32}$/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Where the person does it in ADE, when the caller has no chat to ask in. */
 const PERSON_PLACE = `Do it in ${BRAND.NAME}: the lane's row in Work or Lanes, or Settings › ${BRAND.CLOUD_NAME}. Or ask for it in a ${BRAND.NAME} chat, where ${BRAND.NAME} can ask you.`;
@@ -803,7 +805,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     /** Deletes a lane's saved work for good (`ade cloud backups forget <lane id>`). The server refuses it while the lane's computer still has the work. */
     async backup_forget(rawArgs?: unknown) {
       const args = record(rawArgs);
-      const laneId = UUID.exec(text(args, "laneId") ?? "")?.[0]?.toLowerCase() ?? null;
+      const laneId = [UUID, LANELESS_WORK_ID].map((id) => id.exec(text(args, "laneId") ?? "")?.[0]).find(Boolean)?.toLowerCase() ?? null;
       if (!laneId) throw new AdeExpectedError("Pass the lane id (ade cloud backups).", "user");
       const api = requireApi();
       const machineKey = text(args, "machineKey");
@@ -893,7 +895,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         personPlace: PERSON_PLACE,
       });
       return await shownInChat(approval, { running: `Cancelling ${what}…`, done: `Cancelled ${what}`, failed: `Couldn't cancel ${what}` }, async (): Promise<unknown> => {
-        if (launch) return await api.cancelLaunch(jobId, { deleteComputer: warnedInUse });
+        if (launch) return await api.cancelLaunch(jobId, { deleteComputer: warnedInUse, computerId: launch.instanceId });
         if (move) return await api.cancelMove(jobId);
         return await api.cancelCopy(jobId);
       });

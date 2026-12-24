@@ -7,6 +7,7 @@ import type {
   ChatLaunchSnapshot,
 } from "../../../shared/types";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { whenReconnected } from "./infra/reconnect";
 import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 
@@ -80,19 +81,9 @@ export function createChatLaunchNamespace(infra: AdapterInfra): AdeNamespace<"ch
       const removeEvents = events.on("chatLaunchEvent", listener);
       if (!onResync) return removeEvents;
       // Events pushed while the socket was down are gone; a reconnect is a resync.
-      const isReady = () => {
-        const status = client.getStatus();
-        return status.state === "connected" && status.readiness === "ready";
-      };
-      let ready = isReady();
-      const removeStatus = client.subscribe(() => {
-        const next = isReady();
-        const reconnected = next && !ready;
-        ready = next;
-        if (reconnected) onResync();
-      });
+      const removeReconnect = whenReconnected(client, onResync);
       return () => {
-        removeStatus();
+        removeReconnect();
         removeEvents();
       };
     },

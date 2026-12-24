@@ -287,7 +287,7 @@ struct ProviderCloudPlace: View {
 /// account or where the sign-in came from, and its state. Replaces the
 /// two-column card grid, which cut both the email and the source line.
 struct ProviderCloudProviderRow: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let tile: ProviderCloudTile
 
   var body: some View {
@@ -320,7 +320,7 @@ struct ProviderCloudProviderRow: View {
 /// One provider on ADE Cloud: its sign-in cards, "In use on ADE Cloud" or
 /// "Use on ADE Cloud", and each card's switch.
 struct ProviderCloudProviderPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var model: ProviderLoginsModel
   let provider: String
   @State private var confirming: (card: ProviderLoginsPhoneStatus.SignIn, number: Int)?
@@ -431,7 +431,7 @@ struct ProviderCloudProviderPage: View {
 /// the passes. A person who opens Claude should not look in a second place for
 /// the pass that runs Claude on a cloud computer.
 struct ProviderClaudePassesSection: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let status: ProviderLoginsPhoneStatus
 
   var body: some View {
@@ -539,7 +539,7 @@ struct ProviderMachineSignIns: View {
 /// One sign-in in the ADE account (`SignInAccountCard`): its name, where it
 /// came from, who renewed it, the place's mark or button, and its switch.
 struct ProviderSignInCardView: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   enum Badge: Equatable {
     case none
     case inUse(String)
@@ -642,6 +642,9 @@ final class ProviderLoginsModel: ObservableObject {
   private let host: ProviderAccountsHost?
   private let answersStatus: () -> Bool
   private let writable: () -> Bool
+  /// Whose status it is (account and computer), for `ScreenMemory`. Nil where
+  /// the model starts from an answer it was given.
+  private var memoryScope: () -> String? = { nil }
   private var changeWatch: AnyCancellable?
   /// Bumped by each read and write: only the newest one's answer lands.
   private var request = 0
@@ -650,7 +653,16 @@ final class ProviderLoginsModel: ObservableObject {
     self.host = host
     answersStatus = { [weak host] in host?.supportsRemoteAction("providerLogins.status") ?? false }
     writable = { [weak host] in host?.canInvokeRemoteAction("providerLogins.use") ?? false }
+    memoryScope = { [weak host] in host?.accountComputerScope }
+    if let scope = memoryScope() {
+      status = ScreenMemory.shared.value("provider-logins", scope: scope)
+    }
     watchChanges(host)
+  }
+
+  private func remember(_ scope: String?) {
+    guard let scope, scope == memoryScope(), let status else { return }
+    ScreenMemory.shared.store(status, "provider-logins", scope: scope)
   }
 
   /// Reads and writes on `readHost` (a chat's own cloud computer that
@@ -692,11 +704,13 @@ final class ProviderLoginsModel: ObservableObject {
     guard let host, supported else { return }
     request += 1
     let mine = request
+    let scope = memoryScope()
     do {
       let read = try await ProviderLoginsPhoneStatus.read(on: host)
       guard mine == request else { return }
-      status = read
-      failed = false
+      if status != read { status = read }
+      if failed { failed = false }
+      remember(scope)
     } catch {
       guard mine == request else { return }
       failed = status == nil
@@ -725,9 +739,13 @@ final class ProviderLoginsModel: ObservableObject {
     error = nil
     request += 1
     let mine = request
+    let scope = memoryScope()
     do {
       let written = try await ProviderLoginsPhoneStatus.write(method, args: args, on: host)
-      if mine == request { status = written }
+      if mine == request {
+        status = written
+        remember(scope)
+      }
     } catch {
       self.error = "\(Brand.name) couldn't change that. \(SyncUserFacingError.message(for: error))"
       ADEHaptics.error()

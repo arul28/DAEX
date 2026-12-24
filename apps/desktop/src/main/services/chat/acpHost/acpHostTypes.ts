@@ -47,6 +47,7 @@ import type {
   AgentChatWorkflowProgress,
 } from "../../../../shared/types";
 import type { SkillDeliveryMechanism } from "../../skills/skillDelivery";
+import type { QuietEvidence } from "../chatQuietWatchdog";
 export { ACP_PROVIDER_IDS, type AcpProviderId } from "../../../../shared/acpProviderMetadata";
 
 /** Media kinds an ACP agent reads from an embedded `resource` blob. Audio has its own block. */
@@ -486,6 +487,8 @@ export type AcpBackgroundItem =
   | { kind: "waiting"; toolCallId: string; name: string; title: string };
 
 export type AcpBackgroundWork = {
+  /** When this agent process opened the conversation (ms). What was written before is history. */
+  openedAt: number;
   /** A prompt is about to start: report what was written while idle. */
   turnStarting(): void;
   /** The prompt answered: report the turn's launches, then watch them. */
@@ -500,6 +503,14 @@ export type AcpBackgroundWork = {
   hasOpenWork(): boolean;
   /** Work still running in the background: open subagents and tools (a held tool is not running). */
   runningCount(): number;
+  /** What it says of one swarm worker, for the Team panel; null for one it does not watch. */
+  swarmWorkerState?(conversationId: string): "working" | "parked" | "stopped" | null;
+  /**
+   * What the agent's own records say about a turn that has shown nothing since
+   * `sinceMs`. Read when the quiet watch fires, and while its card is up.
+   * Never throws.
+   */
+  quietEvidence(sinceMs: number): QuietEvidence;
   /** The runtime is going away. Open work is reported stopped. */
   dispose(): void;
 };

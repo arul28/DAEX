@@ -56,7 +56,7 @@ export type CloudAccessDeps = {
 /** The access deps every process builds from its account service and its directory URL. */
 export function cloudAccessDepsFor(args: {
   account: () => Pick<AccountAuthService, "getStatus" | "getAccessToken"> | null | undefined;
-  directoryBaseUrl: () => string;
+  directoryBaseUrl: () => string | null;
   deviceName?: () => string | null;
   /** The ADE version this process runs, for its update track when none was saved. Default: `ADE_CLI_VERSION`. */
   runningVersion?: () => string | null;

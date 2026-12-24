@@ -1,0 +1,145 @@
+---
+title: "v1.2.153"
+description: "Release notes for DAEX v1.2.153, December 24, 2026"
+---
+
+DAEX 1.2.153 makes DAEX Cloud and chats much more reliable: cloud computers wake, back up, sign in and update without getting stuck, sent messages show at once, and a computer stays signed in after a restart. It also lets a Scout use a browser and a screen while you watch or take over, and plays live video of apps and browser tabs on iPhone, desktop and web.
+
+## New
+
+- Let a Scout finish errands in its own Browser and Screen tabs, also while DAEX is minimized or closed, and take over at any moment (#3665).
+- Watch and touch a desktop app or a browser tab as live video on iPhone, desktop and web (#3658).
+- Let an agent on your computer borrow a DAEX Cloud computer for heavy builds, tests and devices while the chat stays with you (#3664).
+- See cloud starts from your phone, DAEX Web, an agent or another computer in the desktop app, with Retry and Cancel (#3715, #3753).
+- Let a chat wait one time for a pull request, a Linear issue or a callback, without a saved automation (#3648).
+- Keep your project settings on every computer: lane templates, new-lane defaults and lane rules now follow your account (#3687).
+
+## Improved
+
+- See what a card asks at a glance, with real logos, prices and drawings on every card at the prompt box (#3666).
+- Answer an agent's questions on cards in its own color, with Back and Next and with mockups and code shown in the answer (#3676).
+- Open chats, scenes and DAEX Cloud computers faster, with resizes that finish and helpers that stand by (#3669).
+- Start new DAEX Cloud lanes on the newest DAEX, and run `daex` commands faster there (#3662).
+- See the title and model of a new cloud chat at once, and GitHub pictures in DAEX Web (#3670).
+- Open a chat in DAEX Web with one download, and keep reading while another chat loads slowly (#3711).
+- See a project change in every open app at once, also after you remove a computer (#3707).
+- Come back to the iPhone app exactly as you left it, open a chat from its notification at once, and scroll long chats without jumps (#3721).
+- See a Scout on DAEX Cloud as a normal cloud chat, with the same start line, computer card, Retry and Cancel, on desktop, web and iPhone (#3717).
+- Send the first messages to a new cloud Scout from DAEX Web and leave the tab open. They go out by themselves, in the order you typed them (#3739).
+- Keep the scheduled work of a copied project paused until you press Resume (#3687).
+- Change the lane templates of a project on two computers and keep both changes. Settings names a template that is too large for your account (#3724).
+
+## Fixed
+
+**DAEX Cloud**
+
+- Start a lane also when a file from its template is missing. The chat starts and says which file it skipped (#3695).
+- Start the agent as soon as the setup script ends, also when the script leaves a process running (#3692).
+- Get the newest code when a cloud computer starts from a saved copy, and say so when that is not possible (#3693).
+- Start a chat in a project that has no commit yet, and publish it later without a refused upload (#3691, #3706).
+- Keep a cloud computer from freezing after it wakes, and save work under `.ade` in backups (#3679).
+- Save chats before a cloud computer sleeps without a freeze, and lose no message on the way (#3708).
+- Rescue a computer that got stuck after a failed update (#3694).
+- Keep the version of a cloud computer when two starts wake it at the same moment (#3713).
+- Say when a cloud computer lost its sign-in, sign it in again, and keep its update (#3682).
+- Approve a cloud computer with the DAEX account that owns it, and change the account on the approval page (#3722).
+- Keep a chat's helpers deleted when you delete the chat while its computer sleeps (#3722).
+- Keep the CTO's cloud computer when a later start of it fails or is cancelled (#3725).
+- Cancel a cloud start on a computer that you keep, and no agent starts there. The lane stays with its files. A lane that goes away leaves no branch behind (#3729, #3736, #3740, #3745).
+- Sign a cloud computer in again and let it finish the work it had (#3725).
+- Put a cloud computer to sleep and it stays asleep, and never start it on an old version while it updates (#3724).
+- Send a message to a cloud computer in the seconds after it went to sleep. The computer starts, and the message arrives one time (#3755).
+- Save a file on a new cloud computer from your phone or DAEX Web and keep it. The free sign-in wait ends at that moment, as on desktop (#3724).
+- Read at once what is wrong when an agent saves a lane template in a form that cannot run (#3728).
+- Open, edit and use an old lane template with a wrong part. Settings no longer stops at it. A new lane runs what it can read and names the rest (#3735, #3742, #3748).
+- Bring back an empty lane after its computer was freed, also when the default branch is protected (#3724).
+- Keep commits on a branch that no lane uses, and a staged version of a file, when a cloud computer goes away. **Free up** stops and names such a branch when it is not on GitHub (#3726).
+- Keep your `git stash` entries when a cloud computer goes away, and find them in the list again on the next one (#3730).
+- Press **Free up** and keep the stashes too, and see them named before you delete a cloud computer (#3734).
+- Go on in a lane whose cloud computer is gone, and get the lane's own branch. This is also true for a lane you started from your phone or DAEX Web (#3737).
+- Go on in a chat whose cloud computer is gone while another cloud computer has its lane. The chat comes back there, and the lane keeps one computer (#3743, #3747).
+- Reach a chat after its lane moved to a new cloud computer (#3723).
+- Write to a new Scout on DAEX Cloud and get its answer. It waits for your sign-in, and messages keep their order (#3717).
+- Send several messages to a Scout whose computer sleeps and have them arrive in order. One that can't be sent stays with its reason (#3728).
+- Let a Scout on DAEX Cloud use the keys, MCP servers and connected apps of your account (#3717).
+- Start agents without a new wait each time when the sign-in of a connected tool has expired (#3728).
+- Read why a cloud start failed when a Retry of it was refused (#3723).
+- Copy a project to a new computer reliably, also when the computer is not registered yet, and say why a copy was refused (#3684, #3685).
+- Press **Start anyway** on desktop and web when only the setup of a new cloud lane failed (#3715).
+- Delete the computer of a cloud start that you cancel after it stopped, and keep one that somebody used (#3715).
+- Keep the launch and its messages when a Retry is refused, and show the reason at once (#3686).
+- Sign new computers in again after a short network error (#3659).
+- Keep the sign-in wait of a new cloud Mac free while nobody uses it (#3689).
+- Right-click a sleeping cloud chat to manage or delete it (#3656).
+
+**Chats and connections**
+
+- Show a sent message at once, and never stay on "Starting" after a computer wakes (#3680).
+- Show a computer that sleeps, wakes or has a slow network correctly, and connect at once when it is back (#3700, #3706).
+- Show helper agents as running only while they work, and keep the quiet card for a real stall (#3678).
+- Find an answer that you were typing again when you come back to its chat (#3720).
+- Find a first message that could not be sent in the chat it made, with its files (#3725).
+- Get a message back with its files when it did not arrive, and never send it two times (#3723).
+- Stop Claude or Codex in the first seconds, and your next message gets its own answer. The stopped message gets none (#3731).
+- Send Codex a second message while the first one still starts. It waits for the first one and no longer fails (#3738).
+- Send a message to a chat that already works for another window or your phone, and it arrives. It waits in the queue and no longer gets lost (#3746, #3749).
+- Watch one preview in a voice call, and only that one, until you stop or it closes (#3732).
+- Find the message that you were writing when an agent asked a question, and the choices of an answer that could not be sent (#3729).
+- Answer a question that is far back in a long chat. The chat shows it when you open it, and "Needs you" goes away when nothing waits for an answer. An open question stays through an update, a restart and a timer until you answer it (#3759, #3763, #3764, #3765).
+- Wake a chat for a pull request change also when its computer is in the middle of an update (#3729).
+- Keep a chat in Activity while its agent runs one silent command for hours (#3727).
+- Keep very long chats on the newest messages (#3662).
+- Open a project with thousands of chats in an instant after you deleted some. DAEX no longer freezes there, and the delete reaches a device that was offline (#3752).
+- Open a project with many thousands of chats on a new iPhone, or on one that was away for long. Its data now arrives in small parts and no longer stops at a packet that is too large (#3760, #3761).
+- Delete hundreds of archived chats in one step, and DAEX goes on working while they go (#3756).
+- Show no "Connection lost" bar for a move that DAEX Web makes by itself (#3673).
+- Show every live chat in Activity from the first read (#3671).
+
+**Your computer**
+
+- Stay signed in after DAEX is stopped or restarted, after a full disk and after a clock change (#3677, #3681, #3690).
+- Keep an agent and your messages when the drive answers slowly, and stop an agent also at that moment (#3709).
+- Let a running Claude or Codex agent work on through a slow drive, with its answer complete and in order. Stop works at that moment too (#3719).
+- Finish a new DAEX project also when the app closes too early (#3688).
+- Show the version that really runs after a fast update (#3675).
+- Leave the dev server of a lane alone when it uses a sync port (#3667).
+- Create a pull request with `daex prs create` in projects with a special Git setup (#3697).
+- End a test run or an automation with its command, also when the command leaves a process running (#3713).
+- Build iOS apps in several lanes at the same time. The builds wait for each other, a simulator stays on during an install, and a build that hangs no longer blocks the next one (#3751, #3757, #3758).
+- Read the whole log of an iOS test run, with its number of tests, also when the drive was slow at its end (#3730).
+- Make no second GitHub repository when Git cannot read the address of your project (#3713).
+- Push the branch that you see beside the button, also when it was never uploaded (#3725).
+- Stop the setup of a lane when you delete the lane, and see when the setup failed after a move (#3724).
+- Delete a lane again about two minutes after DAEX stopped in the middle of its delete. The lane no longer stays blocked for 15 minutes or more. DAEX also removes the files that such a stop left on your disk (#3741, #3744, #3750).
+- Keep a setting cleared when you cleared it while you were signed out (#3724).
+- Open a folder or a link during a long update as soon as the update ends (#3712).
+- Find your last project in front after a start, or read why it cannot open (#3727).
+- Move a project to GitHub completely or not at all, and find a copy that is on this computer already (#3726).
+- Host a project on this computer also when an old record names another computer (#3710).
+
+## Windows
+
+- Delete a lane, a used copy or old DAEX data, and keep the files of the folders that it links to (#3727).
+- Open the right folder, file or link after a slow update of the background service (#3698, #3706).
+
+## iOS
+
+- See the cards of agents and Scouts in the new design (#3666).
+- Watch and touch a desktop app or a browser tab live from your iPhone (#3658).
+- Answer an agent's questions with Back and Next (#3676).
+- See an open question that is far back in a long chat, and answer it (#3759, #3764).
+- Manage sleeping cloud chats, and sign a cloud computer in again (#3656, #3682).
+- See a chat settle, snooze, pin or change its name at once while its computer sleeps (#3718).
+- Press Start anyway when only the setup of a new cloud lane failed (#3714).
+- Read a failed turn as one quiet line, with Retry, Switch model and Details (#3714).
+- Connect to your cloud computer at once after a short look at another app, and let it sleep when nobody uses it (#3714).
+- Keep the PRs tab while a computer has not said yet where the project is, and finish a sign-in that needs a moment (#3714).
+
+## After the update
+
+- Update the DAEX app on each of your computers. An older app cannot bring back a `git stash` that a newer cloud computer saved (#3730).
+- Look at your paired devices and your scheduled work one time (#3687, #3710).
+- If you add a project again that you removed from DAEX before this update, it starts with the default settings. The old settings file stays in the project folder (#3687).
+- If you update directly from v1.1.4 or older, pair your phones and computers again (#3710).
+- If you use your own GitHub relay, set `ADE_GITHUB_RELAY_API_BASE_URL` in the environment of the computer. DAEX no longer reads the address from `local.secret.yaml` (#3710).
+- If you saved your own account server or sign-in service as a project secret, set `ADE_ACCOUNT_DIRECTORY_URL` and the `CLERK_*` values in the environment of the computer (#3710).

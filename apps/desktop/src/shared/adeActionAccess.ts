@@ -206,7 +206,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getCrossMachineBatchMove", "crossMachineBatchSourceChanged",
       "previewCrossMachineHandoff", "resolveSmartLinkPreview", "resolveSmartLinkImage", "resolveSourceFavicons",
       "readTranscript", "readTranscriptPage", "readToolOutput", "suggestLaneNameFromPrompt",
-      "generateAutoLaneIdentity", "resolveBranchVars", "listDeletedChats", "getDeletedChatDetail", "getDeviceSources",
+      "generateAutoLaneIdentity", "resolveBranchVars", "listDeletedChats", "getDeletedChatDetail", "getDeviceSources", "getDevicePick",
       "getRootFullAccess", "getFallbackChain",
     ],
     write: [
@@ -230,7 +230,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "acceptCrossMachineHandoff", "markCrossMachineHandoff", "startCrossMachineHandoff",
       "cancelCrossMachineHandoff", "retryCrossMachineHandoff",
       "resolveCrossMachineHandoffApproval", "acknowledgeCrossMachineHandoff", "respondToInput",
-      "clearAsk", "setDeviceSource",
+      "clearAsk", "setDeviceSource", "setDevicePick", "askDevicePick",
       "startCrossMachineBatchMove", "retryCrossMachineBatchMove", "importCrossMachineHandoffLane",
       "resolveCrossMachineBatchMoveApproval",
       "dismissPendingInput", "reloadClaudePlugins", "rewindFiles", "saveTempAttachment",
@@ -421,7 +421,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "kept_lane_move_preview", "kept_lane_move_status", "pending_approvals", "runner_status",
     ],
     write: [
-      "sleep", "wake", "resize", "delete", "invite_redeem", "phone_provider",
+      "sleep", "wake", "computer_sign_in", "resize", "delete", "invite_redeem", "phone_provider",
       "kept_lane_move",
       "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "respond_approval", "recommend",
       "runner_ensure", "runner_stop",
@@ -943,6 +943,8 @@ const REPLAY_SAFE_WRITES = new Set<string>([
   // it as it was (only its `chosenAt` moves). A cloud computer restarting
   // drops the link mid-call, and a replay beats an "outcome unknown" error.
   "chat.setDeviceSource",
+  // The same pick twice saves the same pick, and its agent is told only of a move.
+  "chat.setDevicePick",
   "file.refreshGitDecorations",
   "lane.portGetLease",
   // Single-flighted and throttled on the host; a second run is a no-op sync.
@@ -1042,6 +1044,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // grow_disk, kept_lane_move, tier_request_answer, cloud_sign_in_start/code still wake)
   "cloud.sleep",
   "cloud.wake",
+  "cloud.computer_sign_in",
   "cloud.resize",
   "cloud.delete",
   "cloud.invite_redeem",
@@ -1089,6 +1092,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.dismissPendingInput",
   "chat.clearAsk",
   "chat.setDeviceSource",
+  "chat.setDevicePick",
   "chat.saveTempAttachment",
   "chat.saveTempAttachmentPart",
   "chat.copyTempAttachment",

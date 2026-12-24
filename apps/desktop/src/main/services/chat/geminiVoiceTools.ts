@@ -14,8 +14,11 @@ import type {
   VoiceUiAction,
 } from "../../../shared/types";
 import { ADE_DIR_NAME_PATTERN } from "../../../shared/adeDirNames";
+import { stripAnsi } from "../../../shared/ansiStrip";
+import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { captureError } from "../../../shared/sentry/capture";
+import { deviceTimeZone, spendPeriodStart } from "../../../shared/spendCap";
 import type { AdeActionDomain } from "../adeActions/domains";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
@@ -23,12 +26,14 @@ import { readFileWithinRootSecure, resolvePathWithinRoot } from "../shared/utils
 import { handleLookAtSurface } from "./geminiVoiceSurface";
 import { scrubVoiceFileContent, scrubVoiceTraceText, type VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
 
-export { GEMINI_VOICE_TOOL_DECLARATIONS } from "./geminiVoiceToolSchemas";
+export { geminiVoiceToolDeclarations } from "./geminiVoiceToolSchemas";
 
 const TOOL_TIMEOUT_MS = 12_000;
 const MAX_REPO_FILE_BYTES = 512 * 1024;
 const MAX_FILE_READ_LINES = 140;
 const MAX_SEARCH_MATCHES = 20;
+/** The call's data channel drops a message over its limit (64 KB or less) without a word. */
+const MAX_RESULT_BYTES = 24 * 1024;
 
 const SECRET_FILE_BASENAME = /^(?:\.env(?:\..+)?|credentials(?:\..+)?|local\.secret\.yaml|id_(?:rsa|ed25519|ecdsa|dsa)|\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json)$/i;
 const SECRET_FILE_EXT = /\.(?:pem|p8|p12|pfx|key|jks|keystore|kdbx)$/i;
@@ -50,11 +55,15 @@ export type VoiceActionServicesMap = Partial<Record<AdeActionDomain, Record<stri
 export type GeminiVoiceToolContext = {
   sessionId: string;
   laneId: string | null;
+  /** Other Scouts' chats have this lane too, so what is this chat's own goes by the chat. */
+  laneShared?: boolean;
   worktreePath: string | null;
   projectRoot: string | null;
   projectName?: string | null;
   isScout: boolean;
   isWorking: boolean;
+  /** The caller's zone, for "today". Null uses this machine's. */
+  timeZone?: string | null;
   logger?: Pick<Logger, "warn">;
   getLiveTrace: () => VoiceLiveTraceSnapshot;
   getActionServices: () => VoiceActionServicesMap | null;
@@ -88,11 +97,53 @@ function asNumber(value: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function sinceCutoffMs(since: string): number | null {
+function sinceCutoffMs(since: string, timeZone: string | null | undefined): number | null {
   if (since !== "today" && since !== "week") return null;
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfToday = spendPeriodStart("day", Date.now(), timeZone ?? deviceTimeZone());
   return since === "today" ? startOfToday : startOfToday - 6 * 86_400_000;
+}
+
+/** Cuts every string to `maxChars` and every list to `maxItems`. */
+function shrinkResult(value: unknown, maxChars: number, maxItems: number): unknown {
+  if (typeof value === "string") return value.length > maxChars ? `${cutTextAtCodePoint(value, maxChars)}…` : value;
+  if (Array.isArray(value)) return value.slice(0, maxItems).map((item) => shrinkResult(item, maxChars, maxItems));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shrinkResult(item, maxChars, maxItems)]));
+}
+
+/**
+ * What the voice model gets back: scrubbed whole, then small enough to arrive.
+ * Long text goes first, then the ends of long lists.
+ */
+function boundToolResult(result: Record<string, unknown>): Record<string, unknown> {
+  const scrubbed = JSON.parse(JSON.stringify(result), (_key, value: unknown) =>
+    typeof value === "string" ? scrubVoiceFileContent(value, Number.POSITIVE_INFINITY) : value) as Record<string, unknown>;
+  const fits = (value: unknown): boolean => Buffer.byteLength(JSON.stringify(value)) <= MAX_RESULT_BYTES;
+  if (fits(scrubbed)) return scrubbed;
+  for (const [maxChars, maxItems] of [[1_000, 60], [600, 60], [240, 60], [120, 60], [240, 15], [120, 5]] as const) {
+    const cut = { ...(shrinkResult(scrubbed, maxChars, maxItems) as Record<string, unknown>), truncated: true };
+    if (fits(cut)) return cut;
+  }
+  return { truncated: true, error: "That result was too long. Ask for something narrower." };
+}
+
+/** The parts of a record worth saying, so a long list still fits. */
+function pickFields(value: unknown, fields: readonly string[]): unknown {
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(fields.filter((field) => record[field] != null).map((field) => [field, record[field]]));
+}
+
+const COMMENT_FIELDS = ["author", "authorIsBot", "body", "path", "line", "createdAt"] as const;
+const LANE_FIELDS = ["id", "name", "laneType", "branchRef", "baseRef", "status", "lastCommitAt", "createdAt", "archivedAt"] as const;
+const TERMINAL_FIELDS = ["terminalId", "title", "toolType", "status", "active", "exitCode", "startedAt", "endedAt", "lastOutputPreview"] as const;
+const COMMENT_CHARS = 600;
+
+function voiceComment(value: unknown): unknown {
+  const comment = pickFields(value, COMMENT_FIELDS) as Record<string, unknown>;
+  return typeof comment?.body === "string"
+    ? { ...comment, body: scrubVoiceFileContent(comment.body, COMMENT_CHARS) }
+    : comment;
 }
 
 async function callDomain(
@@ -194,7 +245,7 @@ async function handleGitRead(
     const limit = Math.min(100, Math.max(1, Math.floor(asNumber(params.limit) ?? (since === "today" ? 50 : 20))));
     const raw = await callDomain(services, "git", "listRecentCommits", { laneId, limit });
     const commits = Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
-    const cutoff = sinceCutoffMs(since);
+    const cutoff = sinceCutoffMs(since, ctx.timeZone);
     const filtered = commits.filter((c) => {
       if (cutoff == null) return true;
       const dateStr = String(c.date ?? c.authoredAt ?? c.committedAt ?? c.timestamp ?? "");
@@ -394,7 +445,7 @@ async function handlePrsAndIssuesRead(
       ? { owner: detectedRepo.owner, name: detectedRepo.name }
       : null;
     const githubRepo = repo ? `${repo.owner}/${repo.name}` : null;
-    const cutoffMs = sinceCutoffMs(since);
+    const cutoffMs = sinceCutoffMs(since, ctx.timeZone);
 
     type NormalizedPr = {
       number: number;
@@ -536,7 +587,9 @@ async function handlePrsAndIssuesRead(
     }
     const action = op === "pr_checks" ? "getChecks" : "getComments";
     const data = await callDomain(services, "pr", action, resolved.prId);
-    const items = Array.isArray(data) ? data.slice(0, 25) : data;
+    const items = Array.isArray(data)
+      ? data.slice(0, 25).map((item) => (op === "pr_comments" ? voiceComment(item) : item))
+      : data;
     const count = Array.isArray(items) ? items.length : undefined;
     return wrap(true, op === "pr_checks" ? "PR checks" : "PR comments", count != null ? `${count} items` : "loaded", {
       projectName,
@@ -548,8 +601,11 @@ async function handlePrsAndIssuesRead(
   if (op === "get_issue") {
     const reference = asString(params.reference, 80);
     if (!reference) return wrap(false, "Issue lookup", "missing ref", { error: "An issue reference is required." });
-    const issue = await callDomain(services, "issues", "get", { reference });
-    return wrap(true, `Issue ${reference}`, "loaded", { projectName, issue });
+    const issue = await callDomain(services, "issues", "get", { reference }) as Record<string, unknown> | null;
+    return wrap(true, `Issue ${reference}`, "loaded", {
+      projectName,
+      issue: Array.isArray(issue?.comments) ? { ...issue, comments: issue.comments.slice(-15).map(voiceComment) } : issue,
+    });
   }
 
   const query = asString(params.query, 120);
@@ -573,7 +629,7 @@ export async function executeGeminiVoiceTool(
 
   const wrap: WrapFn = (ok, label, detail, result, extra) => ({
     ok,
-    result,
+    result: boundToolResult(result),
     lookup: {
       id: args.callId,
       tool: args.name,
@@ -637,7 +693,11 @@ export async function executeGeminiVoiceTool(
                 const rec = item as Record<string, unknown>;
                 const name = typeof rec.name === "string" ? rec.name : "";
                 const laneType = typeof rec.laneType === "string" ? rec.laneType : null;
-                return { ...rec, name: laneDisplayName({ name, laneType }) };
+                return {
+                  ...(pickFields(rec, LANE_FIELDS) as Record<string, unknown>),
+                  name: laneDisplayName({ name, laneType }),
+                  ...(rec.linearIssue ? { linearIssue: pickFields(rec.linearIssue, ["identifier", "title", "stateName"]) } : {}),
+                };
               })
             : [];
           return wrap(true, "Lanes", `${arr.length} lanes`, { count: arr.length, lanes: arr });
@@ -675,7 +735,14 @@ export async function executeGeminiVoiceTool(
             : Array.isArray((raw as { servers?: unknown[] } | null)?.servers)
               ? (raw as { servers: unknown[] }).servers
               : [];
-          return wrap(true, "Dev servers", `${arr.length} running`, { servers: arr });
+          if (!ctx.laneShared) return wrap(true, "Dev servers", `${arr.length} running`, { servers: arr });
+          const terms = await callDomain(services, "terminal", "list", { chatSessionId: ctx.sessionId });
+          const own = new Set<unknown>([
+            ctx.sessionId,
+            ...(Array.isArray(terms) ? terms.map((term) => (term as { terminalId?: unknown }).terminalId) : []),
+          ]);
+          const servers = arr.filter((server) => own.has((server as { source?: { sessionId?: unknown } }).source?.sessionId));
+          return wrap(true, "Dev servers", `${servers.length} running`, { servers });
         }
         if (op === "probe_port") {
           const port = asNumber(params.port);
@@ -684,9 +751,15 @@ export async function executeGeminiVoiceTool(
           return wrap(true, `Port ${port}`, listening ? "open" : "closed", { port, listening: Boolean(listening) });
         }
         if (op === "list_terminals") {
-          const terms = await callDomain(services, "terminal", "list", ctx.laneId ? { laneId: ctx.laneId } : {});
+          const terms = await callDomain(services, "terminal", "list", {
+            ...(ctx.laneId ? { laneId: ctx.laneId } : {}),
+            ...(ctx.laneShared ? { chatSessionId: ctx.sessionId } : {}),
+          });
           const arr = Array.isArray(terms) ? terms : [];
-          return wrap(true, "Terminals", `${arr.length} open`, { terminals: arr });
+          return wrap(true, "Terminals", `${arr.length} open`, {
+            count: arr.length,
+            terminals: arr.slice(0, 40).map((item) => pickFields(item, TERMINAL_FIELDS)),
+          });
         }
         const terminalId = asString(params.terminalId, 120);
         if (!terminalId) return wrap(false, "Terminal log", "missing id", { error: "Provide terminalId." });
@@ -700,13 +773,16 @@ export async function executeGeminiVoiceTool(
           terminalId,
           status: typeof raw === "object" ? raw?.status ?? null : null,
           exitCode: typeof raw === "object" ? raw?.exitCode ?? null : null,
-          output: scrubVoiceFileContent(dataText, 2_400),
+          // The newest output is at the end. Colour codes go first: one inside a secret would hide it.
+          output: tailTextAtCodePoint(scrubVoiceFileContent(stripAnsi(dataText), Number.POSITIVE_INFINITY), 2_400),
         });
       }
 
       case "look_at_surface":
         return await handleLookAtSurface(
-          ctx,
+          // An app or a simulator is found by its lane: on a shared one it may be another Scout's.
+          // The browser tab is found by the chat.
+          ctx.laneShared ? { ...ctx, laneId: null } : ctx,
           services,
           (domain, action, ...callArgs) => callDomain(services, domain, action, ...callArgs),
           params,
@@ -721,8 +797,21 @@ export async function executeGeminiVoiceTool(
         if (kind === "open_file") {
           const p = asString(params.path, 300);
           if (!p || isSecretFilePath(p)) return wrap(false, "Open file", "blocked", { error: "Invalid or protected path." });
+          // The window opens its Files tool either way: it cannot tell that the file is missing,
+          // and it takes only a path from the chat's folder.
+          const root = ctx.worktreePath || ctx.projectRoot;
+          let file = p;
+          try {
+            if (root) {
+              const found = resolvePathWithinRoot(root, p, { allowMissing: false });
+              if (!fs.statSync(found).isFile()) throw new Error("not a file");
+              file = path.relative(resolvePathWithinRoot(root, "."), found).split(path.sep).join("/");
+            }
+          } catch {
+            return wrap(false, "Open file", "not found", { error: "That file is not in this chat's folder." });
+          }
           const line = asNumber(params.line);
-          uiAction = { kind: "open_file", path: p, ...(line ? { line: Math.max(1, Math.floor(line)) } : {}) };
+          uiAction = { kind: "open_file", path: file, ...(line ? { line: Math.max(1, Math.floor(line)) } : {}) };
           label = `Open ${path.basename(p)}`;
           detail = line ? `line ${Math.floor(line)}` : p;
         } else if (kind === "open_diff") {

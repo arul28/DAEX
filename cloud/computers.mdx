@@ -67,11 +67,15 @@ Before you leave, pick a permission mode that lets the agent do what the task ne
 - **Delete a lane.** This removes the lane, its computer and its chats.
 - **Move to your own computer.** Open the computer name in one of the lane's chats and pick **Move this lane to**. DAEX lists the unpushed work first.
 
+## Borrow a cloud computer for heavy work
+
+A chat on your own computer can borrow a DAEX Cloud computer for heavy builds, tests and devices. The chat and the agent stay on your machine. Ask for it, or type `@DAEX Cloud` in your message. It uses credits and counts toward your computer limit.
+
 ## Details
 
-- **How many computers.** Free allows 2 cloud computers at a time, Plus 3, Pro 10 and Max 20, asleep or not. Each cloud lane has one. When they're all in use, DAEX offers the three choices above, or a bigger plan.
+- **How many computers.** Free allows 2 cloud computers at a time, Plus 3, Pro 10 and Max 20, asleep or not. Each cloud lane has one, and so does each computer that a chat on your own machine borrows. When they're all in use, DAEX offers the three choices above, or a bigger plan.
 - **Unused computers are removed.** After 3 days on Free or 10 days on a paid plan, with a warning first (**Keep it** stops it). Files git ignores, such as `.env`, are not kept.
-- **Faster second lanes.** After your first cloud lane in a repository, DAEX saves a warm copy for free: the repository and its packages, with no keys or sign-ins. Later lanes start from it.
+- **Faster second lanes.** After your first cloud lane in a repository, DAEX saves a warm copy for free: the repository and its packages, with no keys or sign-ins. Later lanes start from it and get the newest code first. After a new DAEX version, the first lane starts without the copy, so it takes longer.
 - **Agents ask first.** An agent asks in its chat before starting a cloud lane, unless you allow it in **Settings > DAEX Cloud > What agents may do**.
 
 <CardGroup cols={2}>

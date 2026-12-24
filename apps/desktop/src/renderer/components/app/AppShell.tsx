@@ -19,6 +19,7 @@ import { useProjectSidebarShortcuts } from "./projectSidebar/useProjectSidebarSh
 import { isSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { useProjectTabShortcuts } from "./useProjectTabShortcuts";
+import { serializeStoredProjectRoute } from "./useProjectRouteOwnership";
 import { ProjectTransitionErrorAlert } from "./ProjectTransitionErrorAlert";
 import { TabBackground } from "../ui/TabBackground";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
@@ -329,25 +330,6 @@ function readKeptGithubStatus(kept: ReadonlyMap<string, GitHubStatus>, identity:
 
 function projectRouteStorageKey(projectRoot: string): string {
   return `${PROJECT_ROUTE_STORAGE_PREFIX}${projectRoot}`;
-}
-
-function serializeLocationRoute(location: ReturnType<typeof useLocation>): string | null {
-  const pathname = location.pathname || "/work";
-  const route = `${pathname}${location.search ?? ""}${location.hash ?? ""}`;
-  const allowedRoots = [
-    "/lanes",
-    "/files",
-    "/work",
-    "/prs",
-    "/history",
-    "/automations",
-    "/cto",
-    "/settings",
-  ];
-  if (!allowedRoots.some((root) => pathname === root || pathname.startsWith(`${root}/`))) {
-    return null;
-  }
-  return route;
 }
 
 function writeStoredProjectRoute(projectRoot: string, route: string): void {
@@ -1133,7 +1115,7 @@ ${githubReaderPin.key}`;
       return;
     }
 
-    const route = serializeLocationRoute(location);
+    const route = serializeStoredProjectRoute(location);
     if (route) writeStoredProjectRoute(projectRoot, route);
   }, [location, currentProjectRoot, showWelcome]);
 

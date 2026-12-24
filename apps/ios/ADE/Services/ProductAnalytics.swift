@@ -92,6 +92,8 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   case pushNotification = "push_notification"
   case pushAction = "push_action"
   case voiceDictation = "voice_dictation"
+  /// A voice call made on the phone: `started`, then `completed` or `failure`.
+  case voiceCall = "voice_call"
   case appClipHandoff = "app_clip_handoff"
   /// A person took Control of a Mac's simulator from the phone.
   case simulatorControl = "simulator_control"
@@ -1637,9 +1639,32 @@ private extension NSLock {
 }
 
 extension View {
+  /// Only while its tab is the open one: a tab built ahead (`TabsAhead`) was
+  /// seen by nobody.
   func adeAnalyticsScreen(_ screen: ADEAnalyticsScreen) -> some View {
-    onAppear {
-      ProductAnalytics.shared.captureScreen(screen)
-    }
+    modifier(AnalyticsScreen(screen: screen))
+  }
+}
+
+private struct AnalyticsScreen: ViewModifier {
+  private final class Appearance {
+    var isOnTop = false
+  }
+
+  let screen: ADEAnalyticsScreen
+  @Environment(\.tabIsActive) private var tabIsActive
+  @State private var appearance = Appearance()
+
+  func body(content: Content) -> some View {
+    content
+      .onAppear {
+        appearance.isOnTop = true
+        if tabIsActive { ProductAnalytics.shared.captureScreen(screen) }
+      }
+      .onDisappear { appearance.isOnTop = false }
+      .onChange(of: tabIsActive) { _, isActive in
+        // A page under another one in the stack hears of its tab too.
+        if isActive, appearance.isOnTop { ProductAnalytics.shared.captureScreen(screen) }
+      }
   }
 }

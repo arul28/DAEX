@@ -22,11 +22,9 @@ vi.mock("electron", () => ({
 
 // The one `ps` probe the pool uses to bind a pid to a process. Mocked at the
 // module so the tests state a start time instead of depending on this machine.
-vi.mock("../processes/processStartTime", () => ({
+vi.mock("../processes/processStartTime", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../processes/processStartTime")>(),
   readProcessStartTimeMs: vi.fn((): number | null => null),
-  // The CLI's exclusive lock imports these through the pool's module graph.
-  processStartTimeReader: () => () => null,
-  computerBootedAtMs: () => Date.now() - 60_000,
 }));
 
 import {
@@ -52,7 +50,6 @@ import {
   LOCAL_RUNTIME_ACTION_REGISTRY_TIMEOUT_MS,
   LOCAL_RUNTIME_EVENT_POLL_TIMEOUT_MS,
   LOCAL_RUNTIME_SYNC_TIMEOUT_MS,
-  localRuntimeSourceCliStartupConnectMaxMs,
 } from "./localRuntimeTimeoutPolicy";
 import { LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 
@@ -191,28 +188,31 @@ function withTsxNodeOptions(value: string | undefined, loaderPath: string): stri
   return existing ? `${existing} --import ${loaderUrl}` : `--import ${loaderUrl}`;
 }
 
-// The brain this suite spawns runs from source, like the pool's own spawn, so
-// it gets the source-CLI allowance. A ceiling, not a sleep: a healthy brain is
-// reachable in a few seconds; a loaded CI runner on Node 24 can need 15.
-const RUNTIME_SOCKET_READY_TIMEOUT_MS = localRuntimeSourceCliStartupConnectMaxMs(process.platform);
-
-async function waitForRuntimeSocket(
-  socketPath: string,
-  timeoutMs = RUNTIME_SOCKET_READY_TIMEOUT_MS,
-): Promise<void> {
-  await vi.waitFor(async () => {
-    let client: RawRuntimeSocketClient | null = null;
-    try {
-      client = await RawRuntimeSocketClient.connect(socketPath);
-      await client.request("ade/initialize", {
-        protocolVersion: "2025-06-18",
-        clientName: "local-runtime-test-readiness",
-        identity: { role: "external", callerId: "local-runtime-test-readiness" },
-      });
-    } finally {
-      client?.close();
-    }
-  }, { timeout: timeoutMs, interval: 100 });
+/**
+ * Resolves when the daemon prints that it listens, and rejects with its stderr
+ * when it ends first. It has no limit of its own: the first start from source
+ * compiles the CLI, and only the test's budget says how long that may take.
+ * When that budget ends, teardown stops the daemon, and vitest shows only a
+ * timeout. So the reason also goes to the console.
+ */
+function waitForRuntimeListening(daemon: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let stderr = "";
+    let listening = false;
+    daemon.stderr!.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+      if (listening || !stderr.includes(" brain listening on ")) return;
+      listening = true;
+      resolve();
+    });
+    daemon.once("error", reject);
+    daemon.once("close", (code, signal) => {
+      if (listening) return;
+      const reason = `The test brain ended before it listened (code ${code}, signal ${signal}):\n${stderr}`;
+      console.error(reason);
+      reject(new Error(reason));
+    });
+  });
 }
 
 /**
@@ -250,7 +250,7 @@ function startServeProcess(args: {
   const child = spawn(process.execPath, [args.cliPath, "serve", "--socket", args.socketPath, "--no-sync"], {
     cwd: args.cwd,
     env: args.env,
-    stdio: ["ignore", "ignore", "ignore"],
+    stdio: ["ignore", "ignore", "pipe"],
     detached: process.platform !== "win32",
   });
   spawnedDaemons.add(child);
@@ -935,7 +935,7 @@ describe("local runtime connection pool", () => {
     });
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3249,6 +3249,9 @@ setInterval(() => {}, 1000);
       ADE_RUNTIME_SOCKET_PATH: socketPath,
       ADE_CLI_VERSION: "1.2.3",
       ADE_RUNTIME_BUILD_HASH: expectedBuildHash!,
+      // Without it the brain serves as an agent, and the pool starts a second
+      // brain that ends with its first client.
+      ADE_DEFAULT_ROLE: "cto",
       NODE_OPTIONS: withTsxNodeOptions(originalEnv.NODE_OPTIONS, tsxLoaderPath),
     };
     const daemon = startServeProcess({
@@ -3261,7 +3264,7 @@ setInterval(() => {}, 1000);
     let secondPool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3345,7 +3348,7 @@ setInterval(() => {}, 1000);
     let secondPool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(oldDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3475,7 +3478,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3565,7 +3568,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3648,7 +3651,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(devDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3726,7 +3729,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(oldDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3848,7 +3851,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(oldDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;

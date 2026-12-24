@@ -142,5 +142,8 @@ function keptHereTitle(notice: Extract<ProjectConfigAccountNotice, { kind: "kept
   if (notice.reason === "machine_path") {
     return `${notice.label} names a folder on ${computer}, so it can't follow your account.`;
   }
+  if (notice.reason === "list_full") {
+    return `${notice.label} does not fit in your ${BRAND.NAME} account. A project's lane templates can have 16,000 characters there in all.`;
+  }
   return `${notice.label} is too large to follow your ${BRAND.NAME} account.`;
 }

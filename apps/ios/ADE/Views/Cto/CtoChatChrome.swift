@@ -42,6 +42,20 @@ final class CtoLiveModel: ObservableObject {
 
   init() {}
 
+  /// Wears the look and name this project's CTO last had, from the first frame.
+  static func remembered() -> CtoLiveModel {
+    let live = CtoLiveModel()
+    guard let sync = SyncService.shared else { return live }
+    live.offline = sync.presentedConnectionState.isHostUnreachable
+    let known: CtoSnapshot? = ScreenMemory.shared.value("cto-snapshot", scope: sync.ctoMemoryScope)
+    guard let identity = known?.identity else { return live }
+    live.look = identity.avatar
+    let name = identity.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !name.isEmpty { live.name = name }
+    live.noModel = identity.needsModelPick
+    return live
+  }
+
   var asleep: Bool { offline || noModel }
 
   /// "Idle", "Working…", "Writing…", "Waiting on you", "Asleep" (desktop `ctoStatusPhrase`).
@@ -329,119 +343,57 @@ private let ctoChipToolNames: Set<String> = [
   "scheduleWork", "cancelScheduledWork", "setScheduledWorkPaused", "trackWork", "finishWork",
 ]
 
-/// If a finished, succeeded `trackWork` call linked a chat session, returns that
-/// chat's sessionId and the item's title/description (desktop `ctoTrackedChatForEntry`).
-func ctoTrackedChat(for card: WorkToolCardModel) -> CtoTrackedChatInfo? {
-  guard ctoToolBaseName(card.toolName) == "trackWork",
-        card.status != .running,
-        !ctoToolCardFailed(card) else { return nil }
-  let result = toolResultJSONObject(card.resultText)
-  if result?["declined"] as? Bool == true || result?["cancelled"] as? Bool == true { return nil }
-  let args = toolResultJSONObject(card.argsText) ?? [:]
-  let payload = (result?["result"] as? [String: Any]) ?? (result?["item"] as? [String: Any]) ?? result
-  let link = payload?["link"] as? [String: Any]
-  if let linkKind = ctoStr(link?["kind"]), linkKind != "chat" { return nil }
-  guard let sessionId = ctoStr(link?["sessionId"]) ?? ctoStr(args["chatSessionId"]) else { return nil }
-  return CtoTrackedChatInfo(
-    sessionId: sessionId,
-    title: ctoStr(payload?["title"]) ?? ctoStr(args["title"]),
-    text: ctoStr(payload?["text"]) ?? ctoStr(args["text"])
-  )
+/// Parsed facts for one CTO bookkeeping or spawn tool card, cached per finished
+/// turn so streaming frames do not re-parse JSON or re-split tool names.
+struct CtoCardFacts {
+  let turnId: String?
+  let chip: CtoToolChip?
+  let trackedChat: CtoTrackedChatInfo?
+  let remoteSpawnSessionId: String?
 }
 
-/// Matches same-turn `trackWork(chatSessionId)` calls to started chats across
-/// local spawns and remote/DAEX Cloud spawns (desktop `deriveCtoTurnTrackedSpawns`).
-func ctoDeriveTurnTrackedSpawns(
-  entries: [WorkTimelineEntry],
-  activity: WorkTurnToolActivityIndex
-) -> CtoTurnTrackedSpawns {
-  var startedByTurn: [String: Set<String>] = [:]
-  func addStarted(turnId: String?, sessionId: String?) {
-    guard let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines), !turnId.isEmpty,
-          let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty else { return }
-    startedByTurn[turnId, default: []].insert(sid)
-  }
-
-  func scanRemoteSpawns(members: [WorkToolGroupMember], fallbackTurnId: String?) {
-    for member in members {
-      guard case .tool(let card) = member, let spawn = ctoRemoteSpawn(card) else { continue }
-      addStarted(turnId: card.turnId ?? fallbackTurnId, sessionId: spawn.remote.sessionId)
-    }
-  }
-
-  for entry in entries {
-    switch entry.payload {
-    case .subagent(let row):
-      addStarted(turnId: row.snapshot.turnId, sessionId: workChatInfoChildSessionId(row.snapshot))
-    case .subagentGrid(let model):
-      for row in model.rows {
-        addStarted(turnId: row.snapshot.turnId, sessionId: workChatInfoChildSessionId(row.snapshot))
-      }
-    case .subagentStoppedGroup(let model):
-      for row in model.rows {
-        addStarted(turnId: row.snapshot.turnId, sessionId: workChatInfoChildSessionId(row.snapshot))
-      }
-    case .toolGroup(let group):
-      scanRemoteSpawns(members: group.members, fallbackTurnId: group.turnId)
-    case .turnEndMarker(let marker):
-      scanRemoteSpawns(members: activity.completedByTurnId[marker.turnId]?.members ?? [], fallbackTurnId: marker.turnId)
-    default:
-      break
-    }
-  }
-
-  var trackedByTurnAndSession: [String: [String: CtoTrackedChatInfo]] = [:]
-  var suppressedByTurn: [String: Set<String>] = [:]
-
-  func scanTracked(members: [WorkToolGroupMember], fallbackTurnId: String?) {
-    for member in members {
-      guard case .tool(let card) = member,
-            let info = ctoTrackedChat(for: card),
-            let turnId = (card.turnId ?? fallbackTurnId)?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !turnId.isEmpty,
-            startedByTurn[turnId]?.contains(info.sessionId) == true else { continue }
-      trackedByTurnAndSession[turnId, default: [:]][info.sessionId] = info
-      suppressedByTurn[turnId, default: []].insert(info.sessionId)
-    }
-  }
-
-  for entry in entries {
-    switch entry.payload {
-    case .toolGroup(let group):
-      scanTracked(members: group.members, fallbackTurnId: group.turnId)
-    case .turnEndMarker(let marker):
-      scanTracked(members: activity.completedByTurnId[marker.turnId]?.members ?? [], fallbackTurnId: marker.turnId)
-    default:
-      break
-    }
-  }
-  return CtoTurnTrackedSpawns(trackedByTurnAndSession: trackedByTurnAndSession, suppressedSessionIdsByTurn: suppressedByTurn)
-}
-
-/// The chip for one finished state-changing CTO call, or nil while it runs
-/// (the working line names it then) and for every other tool.
-func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<String>? = nil) -> CtoToolChip? {
+/// Parses a card's args and result at most once and derives its chip (before
+/// suppression), tracked chat info, and remote spawn session id.
+private func ctoCardFacts(for card: WorkToolCardModel) -> CtoCardFacts? {
   let name = ctoToolBaseName(card.toolName)
   if name == "spawnChat" {
-    if let spawn = ctoRemoteSpawn(card) {
-      return CtoToolChip(id: card.id, kind: .started, verb: CtoChipKind.started.verb, text: spawn.title.map { ctoClipWords($0) }, failed: false, remote: spawn.remote)
+    guard card.status != .running else { return nil }
+    let result = toolResultJSONObject(card.resultText)
+    let args = toolResultJSONObject(card.argsText) ?? [:]
+    if let spawn = ctoRemoteSpawn(card, args: args, result: result) {
+      let chip = CtoToolChip(
+        id: card.id, kind: .started, verb: CtoChipKind.started.verb,
+        text: spawn.title.map { ctoClipWords($0) }, failed: false, remote: spawn.remote
+      )
+      return CtoCardFacts(turnId: card.turnId, chip: chip, trackedChat: nil, remoteSpawnSessionId: spawn.remote.sessionId)
     }
     // A local spawn that started draws its row from its subagent card. One
     // that failed, on any machine, says so in the thread.
-    guard card.status != .running, ctoToolCardFailed(card) else { return nil }
-    let title = ctoSpawnTitle(args: toolResultJSONObject(card.argsText) ?? [:], result: toolResultJSONObject(card.resultText))
-    return CtoToolChip(id: card.id, kind: .started, verb: CtoChipKind.started.failedVerb, text: title.map { ctoClipWords($0) }, failed: true)
+    guard ctoToolCardFailed(card, parsedResult: result) else { return nil }
+    let title = ctoSpawnTitle(args: args, result: result)
+    let chip = CtoToolChip(id: card.id, kind: .started, verb: CtoChipKind.started.failedVerb, text: title.map { ctoClipWords($0) }, failed: true)
+    return CtoCardFacts(turnId: card.turnId, chip: chip, trackedChat: nil, remoteSpawnSessionId: nil)
   }
   guard ctoChipToolNames.contains(name), card.status != .running else { return nil }
-  if name == "trackWork", let suppressed = suppressedTrackedSessionIds, !suppressed.isEmpty,
-     let tracked = ctoTrackedChat(for: card), suppressed.contains(tracked.sessionId) {
-    return nil
-  }
-  let args = toolResultJSONObject(card.argsText) ?? [:]
   let result = toolResultJSONObject(card.resultText)
-  let payload = (result?["result"] as? [String: Any]) ?? (result?["item"] as? [String: Any]) ?? result
   if result?["declined"] as? Bool == true || result?["cancelled"] as? Bool == true { return nil }
-  let failed = ctoToolCardFailed(card)
+  let args = toolResultJSONObject(card.argsText) ?? [:]
+  let payload = (result?["result"] as? [String: Any]) ?? (result?["item"] as? [String: Any]) ?? result
+  let failed = ctoToolCardFailed(card, parsedResult: result)
+
+  var trackedChat: CtoTrackedChatInfo? = nil
+  if name == "trackWork", !failed {
+    let link = payload?["link"] as? [String: Any]
+    let linkKind = ctoStr(link?["kind"])
+    if linkKind == nil || linkKind == "chat",
+       let sessionId = ctoStr(link?["sessionId"]) ?? ctoStr(args["chatSessionId"]) {
+      trackedChat = CtoTrackedChatInfo(
+        sessionId: sessionId,
+        title: ctoStr(payload?["title"]) ?? ctoStr(args["title"]),
+        text: ctoStr(payload?["text"]) ?? ctoStr(args["text"])
+      )
+    }
+  }
 
   let kind: CtoChipKind
   let text: String?
@@ -481,8 +433,8 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
   // A corrected tracking description can still refer to the same title and target.
   var objective = args
   if name == "trackWork", ctoStr(args["title"]) != nil { objective.removeValue(forKey: "text") }
-  let identity = try? JSONSerialization.data(withJSONObject: [name: objective], options: .sortedKeys)
-  return CtoToolChip(
+  let identity = args.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: [name: objective], options: .sortedKeys))
+  let chip = CtoToolChip(
     id: card.id,
     kind: kind,
     verb: failed ? kind.failedVerb : kind.verb,
@@ -491,29 +443,114 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
     full: text,
     fullDetail: fullDetail,
     failed: failed,
-    retryIdentity: args.isEmpty ? nil : identity
+    retryIdentity: identity
   )
+  return CtoCardFacts(turnId: card.turnId, chip: chip, trackedChat: trackedChat, remoteSpawnSessionId: nil)
+}
+
+private func ctoChips(from facts: [CtoCardFacts], suppressedTrackedSessionIds: Set<String>?) -> [CtoToolChip] {
+  facts.compactMap { fact in
+    guard let chip = fact.chip else { return nil }
+    if let tracked = fact.trackedChat,
+       let suppressed = suppressedTrackedSessionIds,
+       suppressed.contains(tracked.sessionId) {
+      return nil
+    }
+    return chip
+  }
+}
+
+/// Matches same-turn `trackWork(chatSessionId)` calls to started chats across
+/// local spawns and remote/DAEX Cloud spawns (desktop `deriveCtoTurnTrackedSpawns`).
+private func ctoDeriveTurnTrackedSpawns(
+  entries: [WorkTimelineEntry],
+  activity: WorkTurnToolActivityIndex,
+  factsForGroup: (String, [WorkToolGroupMember]) -> [CtoCardFacts]
+) -> CtoTurnTrackedSpawns {
+  var startedByTurn: [String: Set<String>] = [:]
+  func addStarted(turnId: String?, sessionId: String?) {
+    guard let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines), !turnId.isEmpty,
+          let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty else { return }
+    startedByTurn[turnId, default: []].insert(sid)
+  }
+
+  func scanRemoteSpawns(facts: [CtoCardFacts], fallbackTurnId: String?) {
+    for fact in facts {
+      guard let sessionId = fact.remoteSpawnSessionId else { continue }
+      addStarted(turnId: fact.turnId ?? fallbackTurnId, sessionId: sessionId)
+    }
+  }
+
+  for entry in entries {
+    switch entry.payload {
+    case .subagent(let row):
+      addStarted(turnId: row.snapshot.turnId, sessionId: workChatInfoChildSessionId(row.snapshot))
+    case .subagentGrid(let model):
+      for row in model.rows {
+        addStarted(turnId: row.snapshot.turnId, sessionId: workChatInfoChildSessionId(row.snapshot))
+      }
+    case .subagentStoppedGroup(let model):
+      for row in model.rows {
+        addStarted(turnId: row.snapshot.turnId, sessionId: workChatInfoChildSessionId(row.snapshot))
+      }
+    case .toolGroup(let group):
+      scanRemoteSpawns(facts: factsForGroup("group:\(group.id)", group.members), fallbackTurnId: group.turnId)
+    case .turnEndMarker(let marker):
+      let members = activity.completedByTurnId[marker.turnId]?.members ?? []
+      scanRemoteSpawns(facts: factsForGroup("turn:\(marker.turnId)", members), fallbackTurnId: marker.turnId)
+    default:
+      break
+    }
+  }
+
+  var trackedByTurnAndSession: [String: [String: CtoTrackedChatInfo]] = [:]
+  var suppressedByTurn: [String: Set<String>] = [:]
+
+  func scanTracked(facts: [CtoCardFacts], fallbackTurnId: String?) {
+    for fact in facts {
+      guard let info = fact.trackedChat,
+            let turnId = (fact.turnId ?? fallbackTurnId)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !turnId.isEmpty,
+            startedByTurn[turnId]?.contains(info.sessionId) == true else { continue }
+      trackedByTurnAndSession[turnId, default: [:]][info.sessionId] = info
+      suppressedByTurn[turnId, default: []].insert(info.sessionId)
+    }
+  }
+
+  for entry in entries {
+    switch entry.payload {
+    case .toolGroup(let group):
+      scanTracked(facts: factsForGroup("group:\(group.id)", group.members), fallbackTurnId: group.turnId)
+    case .turnEndMarker(let marker):
+      let members = activity.completedByTurnId[marker.turnId]?.members ?? []
+      scanTracked(facts: factsForGroup("turn:\(marker.turnId)", members), fallbackTurnId: marker.turnId)
+    default:
+      break
+    }
+  }
+  return CtoTurnTrackedSpawns(trackedByTurnAndSession: trackedByTurnAndSession, suppressedSessionIdsByTurn: suppressedByTurn)
 }
 
 /// A finished call that did not do what it was asked: it failed, or its result
 /// says `success: false` or carries an error.
-private func ctoToolCardFailed(_ card: WorkToolCardModel) -> Bool {
+private func ctoToolCardFailed(_ card: WorkToolCardModel, parsedResult: [String: Any]?) -> Bool {
   if card.status == .failed { return true }
-  let result = toolResultJSONObject(card.resultText)
-  return result?["success"] as? Bool == false || ctoStr(result?["error"]) != nil
+  return parsedResult?["success"] as? Bool == false || ctoStr(parsedResult?["error"]) != nil
 }
 
 /// A successful `spawnChat` that ran on another machine or ADE Cloud, read off
 /// its result; nil for a local spawn (its subagent card draws the row), a
 /// failure, or anything else. Desktop `ctoRemoteSpawnForEntry`.
-func ctoRemoteSpawn(_ card: WorkToolCardModel) -> (title: String?, remote: CtoRemoteSpawn)? {
-  guard ctoToolBaseName(card.toolName) == "spawnChat", card.status == .completed,
-        let result = toolResultJSONObject(card.resultText), result["success"] as? Bool != false
-  else { return nil }
+private func ctoRemoteSpawn(
+  _ card: WorkToolCardModel,
+  args: @autoclosure () -> [String: Any],
+  result: [String: Any]?
+) -> (title: String?, remote: CtoRemoteSpawn)? {
+  guard card.status == .completed, let result, result["success"] as? Bool != false else { return nil }
   let cloud = result["adeCloud"] as? Bool == true
   // Every ADE Cloud lane has its own computer, but the person sees one machine: ADE Cloud.
   guard let machineName = cloud ? "\(Brand.cloudName)" : ctoStr(result["machineName"]) else { return nil }
-  let args = toolResultJSONObject(card.argsText) ?? [:]
+  let args = args()
   // An ADE Cloud launch result names no provider; the model the CTO asked for does.
   let provider = ctoStr(result["provider"]) ?? ctoProviderId(modelId: result["modelId"]) ?? ctoProviderId(modelId: args["modelId"])
   return (
@@ -546,7 +583,9 @@ func ctoIsSpawnToolMember(_ member: WorkToolGroupMember) -> Bool {
   guard case .tool(let card) = member, card.status == .completed else { return false }
   let name = ctoToolBaseName(card.toolName)
   if name == "spawnChat" {
-    guard ctoRemoteSpawn(card) == nil, let result = toolResultJSONObject(card.resultText) else { return false }
+    guard let result = toolResultJSONObject(card.resultText),
+          ctoRemoteSpawn(card, args: toolResultJSONObject(card.argsText) ?? [:], result: result) == nil
+    else { return false }
     return result["success"] as? Bool != false && ctoStr(result["sessionId"]) != nil
   }
   let raw = card.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -570,18 +609,6 @@ func ctoTurnActivity(_ group: WorkToolGroupModel?) -> WorkToolGroupModel? {
   if members.count == group.members.count { return group }
   guard !members.isEmpty else { return nil }
   return WorkToolGroupModel(id: group.id, members: members, turnId: group.turnId)
-}
-
-func ctoChips(
-  for members: [WorkToolGroupMember],
-  suppressedTrackedSessionIds: Set<String>? = nil
-) -> [CtoToolChip] {
-  members.compactMap { member in
-    if case .tool(let card) = member {
-      return ctoChip(for: card, suppressedTrackedSessionIds: suppressedTrackedSessionIds)
-    }
-    return nil
-  }
 }
 
 /// One running step in plain words: "Checking PR #12", "Reading a chat".
@@ -789,18 +816,26 @@ private func ctoScheduleChip(_ snapshot: WorkScheduledWorkSnapshot) -> CtoToolCh
 
 /// The CTO thread's rows: what it hides is gone, and each run of bookkeeping
 /// rows with no message between them is one `ctoNotes` row.
-func ctoThreadEntries(
+private func ctoThreadEntries(
   _ entries: [WorkTimelineRenderEntry],
   activity: WorkTurnToolActivityIndex,
-  spawns: CtoTurnTrackedSpawns
+  spawns: CtoTurnTrackedSpawns,
+  factsForGroup: (String, [WorkToolGroupMember]) -> [CtoCardFacts]
 ) -> [WorkTimelineRenderEntry] {
   let suppressed = spawns.suppressedSessionIdsByTurn
   func chips(_ entry: WorkTimelineEntry) -> [CtoToolChip]? {
     switch entry.payload {
     case .toolGroup(let group):
-      return ctoChips(for: group.members, suppressedTrackedSessionIds: group.turnId.flatMap { suppressed[$0] })
+      return ctoChips(
+        from: factsForGroup("group:\(group.id)", group.members),
+        suppressedTrackedSessionIds: group.turnId.flatMap { suppressed[$0] }
+      )
     case .turnEndMarker(let marker):
-      return ctoChips(for: activity.completedByTurnId[marker.turnId]?.members ?? [], suppressedTrackedSessionIds: suppressed[marker.turnId])
+      let members = activity.completedByTurnId[marker.turnId]?.members ?? []
+      return ctoChips(
+        from: factsForGroup("turn:\(marker.turnId)", members),
+        suppressedTrackedSessionIds: suppressed[marker.turnId]
+      )
     default:
       return nil
     }
@@ -1655,19 +1690,70 @@ func ctoThreadHidesEntry(_ entry: WorkTimelineEntry) -> Bool {
   }
 }
 
-/// The CTO thread's visible rows, filtered once per thread frame: a cell
-/// reads them on every dequeue, and a CTO thread runs long.
+/// The CTO thread's visible rows and tracked-spawn map, filtered once per
+/// thread frame and reusing parsed per-turn facts across streamed frames.
 final class CtoVisibleEntriesCache {
   private var key: String?
-  private var entries: [WorkTimelineRenderEntry] = []
+  private var cachedEntries: [WorkTimelineRenderEntry] = []
+  private var cachedSpawns: CtoTurnTrackedSpawns = .empty
+  private var factsByGroupKey: [String: (members: [WorkToolGroupMember], facts: [CtoCardFacts])] = [:]
 
   /// `key` names one frame of one chat; nil builds every time.
-  func entries(key: String?, build: () -> [WorkTimelineRenderEntry]) -> [WorkTimelineRenderEntry] {
-    if let key, key == self.key { return entries }
-    let built = build()
+  func snapshot(
+    key: String?,
+    visibleEntries: [WorkTimelineEntry],
+    renderEntries: [WorkTimelineRenderEntry],
+    activity: WorkTurnToolActivityIndex
+  ) -> (entries: [WorkTimelineRenderEntry], spawns: CtoTurnTrackedSpawns) {
+    if let key, key == self.key {
+      return (cachedEntries, cachedSpawns)
+    }
+    var touched = Set<String>()
+    func facts(forKey groupKey: String, members: [WorkToolGroupMember]) -> [CtoCardFacts] {
+      touched.insert(groupKey)
+      return self.facts(forKey: groupKey, members: members)
+    }
+    let spawns = ctoDeriveTurnTrackedSpawns(entries: visibleEntries, activity: activity, factsForGroup: facts)
+    let builtEntries = ctoThreadEntries(renderEntries, activity: activity, spawns: spawns, factsForGroup: facts)
+    if factsByGroupKey.count != touched.count {
+      factsByGroupKey = factsByGroupKey.filter { touched.contains($0.key) }
+    }
     self.key = key
-    entries = built
-    return built
+    cachedEntries = builtEntries
+    cachedSpawns = spawns
+    return (builtEntries, spawns)
+  }
+
+  func chips(
+    forGroupId groupId: String,
+    members: [WorkToolGroupMember],
+    suppressedTrackedSessionIds: Set<String>?
+  ) -> [CtoToolChip] {
+    ctoChips(
+      from: facts(forKey: "group:\(groupId)", members: members),
+      suppressedTrackedSessionIds: suppressedTrackedSessionIds
+    )
+  }
+
+  func chips(
+    forTurnId turnId: String,
+    members: [WorkToolGroupMember],
+    suppressedTrackedSessionIds: Set<String>?
+  ) -> [CtoToolChip] {
+    ctoChips(
+      from: facts(forKey: "turn:\(turnId)", members: members),
+      suppressedTrackedSessionIds: suppressedTrackedSessionIds
+    )
+  }
+
+  private func facts(forKey groupKey: String, members: [WorkToolGroupMember]) -> [CtoCardFacts] {
+    if let existing = factsByGroupKey[groupKey], existing.members == members { return existing.facts }
+    let facts = members.compactMap { member -> CtoCardFacts? in
+      guard case .tool(let card) = member else { return nil }
+      return ctoCardFacts(for: card)
+    }
+    factsByGroupKey[groupKey] = (members: members, facts: facts)
+    return facts
   }
 }
 
@@ -1689,6 +1775,7 @@ func ctoTaskVerb(_ snapshot: WorkSubagentSnapshot) -> String {
   guard snapshot.startNotLoaded else { return "Started a new task" }
   switch snapshot.status {
   case .running: return "Working on"
+  case .standby: return "Standing by"
   case .succeeded: return "Finished"
   case .failed: return "Failed"
   case .stopped: return "Stopped"
@@ -1760,6 +1847,7 @@ struct CtoSpawnRowsView: View {
     if count(.running) > 0 { return (noun, "\(count(.running)) running", "circle.dotted", ADEColor.accent) }
     if count(.failed) > 0 { return (noun, "\(count(.failed)) failed", "exclamationmark.circle", ADEColor.warning) }
     if count(.stopped) > 0 { return (noun, "\(count(.stopped)) stopped", "stop.circle", ADEColor.textSecondary) }
+    if count(.standby) > 0 { return (noun, "\(count(.standby)) standing by", "circle.dotted", ADEColor.textSecondary) }
     return (noun, "done", "checkmark.circle", ADEColor.success)
   }
 
@@ -1823,6 +1911,7 @@ private struct CtoHelperLine: View {
   private var statusWord: String {
     switch snapshot.status {
     case .running: return "running"
+    case .standby: return "standing by"
     case .succeeded: return "done"
     case .failed: return "failed"
     case .stopped: return "stopped"

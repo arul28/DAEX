@@ -12,6 +12,8 @@ import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
+import { lookForRules } from "./cloud/upstream";
+import { handlePublicUpstream, isPublicUpstreamRequest, tellOwnerAboutJoins } from "./cloud/upstreamPublic";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
 import { settleStoppedCalls } from "./cloud/freeModelsFallback";
@@ -141,6 +143,8 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isUpdatesRequest(url)) return handleUpdatesRequest(request, env, daexUpdatesOptions(env, { waitUntil: held.waitUntil }));
   // DAEX Cloud's prices for the website (Pricing v3): public, no auth, CORS `*`.
   if (isPublicPricingRequest(url)) return handlePublicPricing(request, env);
+  // DAEX Upstream on the website: the open issues, and a project's wish to join. Public, no auth, CORS `*`.
+  if (isPublicUpstreamRequest(url)) return handlePublicUpstream(request, env, held.waitUntil);
   // Hosted PR proof media (`prProof.ts`): public unguessable read for GitHub camo and browsers.
   if (isPublicPrProofRequest(url)) return handlePublicPrProofRequest(request, url, env);
   // The oldest build each kind of install may run (the update gate). Public
@@ -197,7 +201,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isGithubAppRequest(url)) return handleGithubAppRequest(request, env, held.waitUntil);
   // Composio Platform app connections, 3-tier approvals, and MCP gateway (src/composio).
   if (isComposioRequest(url)) return handleComposioRequest(request, env);
-  return handleRequest(request, env);
+  return handleRequest(request, env, held);
 }
 
 export default Sentry.withSentry(sentryOptions, {
@@ -221,7 +225,9 @@ export default Sentry.withSentry(sentryOptions, {
       const transient = cloudflareTransientKind(error);
       const voice = isDaexVoiceRequest(new URL(request.url));
       if (!transient && voice) {
-        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt);
+        // Answered here, not rethrown: the web client needs the CORS headers.
+        Sentry.captureException(error, { tags: { "voice.route": new URL(request.url).pathname.split("/")[2] } });
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
         return voiceResponse(request, env, Response.json({ error: "voice_unavailable" }, { status: 500 }));
       }
       if (!transient) {
@@ -231,11 +237,17 @@ export default Sentry.withSentry(sentryOptions, {
       const pathname = new URL(request.url).pathname;
       logCloudflareTransient("ade-account-directory", transient, scrubString(pathname), error);
       const base = transientUnavailableResponse();
-      const corsOrigin = (isUpdatesRequest(new URL(request.url)) || isLatestReleasesRequest(new URL(request.url)))
+      const url = new URL(request.url);
+      const project = isAccountProjectRequest(url);
+      // Not every route: the web app gives a cloud launch 6 minutes after a
+      // network error, and 45 s after a 503 that it can read.
+      const corsOrigin = project || isUpdatesRequest(url) || isLatestReleasesRequest(url)
         ? matchTrustedWebClientOrigin(request.headers.get("origin"), env)
         : null;
+      // The web app shows a project error's own words.
+      const body = project ? JSON.stringify({ error: { code: "unavailable", message: "DAEX couldn't reach your account. Try again." } }) : base.body;
       const response = voice ? voiceResponse(request, env, base) : corsOrigin
-        ? new Response(base.body, {
+        ? new Response(body, {
           status: base.status,
           headers: {
             ...Object.fromEntries(base.headers.entries()),
@@ -326,6 +338,14 @@ export default Sentry.withSentry(sentryOptions, {
         // deleted, invite budget rows past a week. Bounded per tick.
         settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
         ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
+        // Projects that ask to join DAEX Upstream: looks for their rules files, then one email to the owner, at most once a day.
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", async () => {
+          try {
+            await lookForRules(env, event.scheduledTime);
+          } finally {
+            await tellOwnerAboutJoins(env, event.scheduledTime);
+          }
+        })] : []),
         settle("lane_shares", () => cleanupLaneShares(env)),
         // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).

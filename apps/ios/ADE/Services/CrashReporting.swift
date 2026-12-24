@@ -78,8 +78,11 @@ enum CrashReporting {
       options.tracePropagationTargets = firstPartyTargets
       options.enableCaptureFailedRequests = true
       options.failedRequestTargets = firstPartyTargets
+      // With both rates 0 the SDK never draws the screen. Any rate above 0
+      // draws it on the main thread all through the launch, error or not, so
+      // the choice is per launch and a chosen one keeps every error's replay.
       options.sessionReplay.sessionSampleRate = 0
-      options.sessionReplay.onErrorSampleRate = 1.0
+      options.sessionReplay.onErrorSampleRate = LaunchRecorder.thisLaunch == .sentryOnError ? 1.0 : 0
       options.sessionReplay.maskAllText = true
       options.sessionReplay.maskAllImages = true
       options.beforeBreadcrumb = { crumb in ADECrashScrubber.scrub(crumb) }
@@ -110,6 +113,8 @@ enum CrashReporting {
       scope.setTag(value: isDevelopmentRun ? "development" : distribution.releaseChannel, key: "release_channel")
       scope.setTag(value: reportEnvironment, key: "environment")
       scope.setTag(value: distribution.rawValue, key: "distribution")
+      // Lets hangs be compared between launches with and without a recorder.
+      scope.setTag(value: LaunchRecorder.thisLaunch.rawValue, key: "launch_recorder")
       if let machineID = DirectPostHogProductAnalyticsSink.machineID {
         scope.setTag(value: machineID, key: "machine_id")
       }

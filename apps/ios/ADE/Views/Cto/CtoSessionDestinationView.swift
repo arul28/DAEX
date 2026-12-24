@@ -13,6 +13,8 @@ struct CtoSessionDestinationView: View {
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
+  /// A home that signs in again (`ctoHomeOfflineCopy`).
+  @ObservedObject private var computerActions = CloudComputerActions.shared
 
   var navigationChrome: WorkSessionNavigationChrome = .pushedDetail
   var title = "CTO"
@@ -20,11 +22,34 @@ struct CtoSessionDestinationView: View {
   var live: CtoLiveModel? = nil
   var store: CtoStore? = nil
 
-  @State private var state: LoadState = .loading
+  @State private var state: LoadState
   /// The CTO's account copy, read once while its home can't answer.
   @StateObject private var accountCopy = CtoAccountCopyModel()
   @State private var ensureTask: Task<Void, Never>?
   @State private var ensured = false
+
+  init(
+    navigationChrome: WorkSessionNavigationChrome = .pushedDetail,
+    title: String = "CTO",
+    live: CtoLiveModel? = nil,
+    store: CtoStore? = nil
+  ) {
+    self.navigationChrome = navigationChrome
+    self.title = title
+    self.live = live
+    self.store = store
+    _state = State(initialValue: Self.rememberedSession().map(LoadState.ready) ?? .loading)
+  }
+
+  /// The chat this CTO had last, so its thread opens at once while
+  /// `ensureCtoSession` checks it. Only for a CTO on the machine the phone works
+  /// on: a chat on another machine has to be registered there first, and
+  /// `ensureCtoSession` does that.
+  private static func rememberedSession() -> AgentChatSessionSummary? {
+    let sync = SyncMenuSafePublisher.shared.service
+    guard sync.ctoHomeMachineKey == nil || sync.ctoHomeMachineKey == sync.focusedMachineKey else { return nil }
+    return ScreenMemory.shared.value("cto-session", scope: sync.ctoMemoryScope)
+  }
 
   var body: some View {
     content
@@ -55,7 +80,6 @@ struct CtoSessionDestinationView: View {
         initialOpeningPrompt: nil,
         initialSession: makeCtoSession(from: summary),
         initialChatSummary: summary,
-        transitionNamespace: nil,
         isLive: isLive,
         navigationChrome: navigationChrome,
         showsLaneActions: false,
@@ -66,6 +90,9 @@ struct CtoSessionDestinationView: View {
         // keeps the composer menu from offering a wait it would not honor.
         liveRedirectOnlySends: true
       )
+      // The chat opened from memory can be replaced by another one: a new
+      // thread, never the new id in the old chat's view.
+      .id(summary.sessionId)
       .environmentObject(syncService)
     }
   }
@@ -78,7 +105,7 @@ struct CtoSessionDestinationView: View {
   @ViewBuilder
   private func failureView(message: String) -> some View {
     // Offline is the asleep avatar, not a red card.
-    if syncService.connectionState.isHostUnreachable || syncService.ctoHomeIsOffline {
+    if syncService.presentedConnectionState.isHostUnreachable || syncService.ctoHomeIsOffline {
       let copy = ctoHomeOfflineCopy(sync: syncService)
       CtoStateCard(
         look: live?.look,
@@ -86,7 +113,7 @@ struct CtoSessionDestinationView: View {
         state: .asleep,
         line: copy.line,
         message: copy.message,
-        actionTitle: "Reconnect",
+        actionTitle: copy.actionTitle,
         action: {
           Task {
             await syncService.reconnectCtoHome()
@@ -117,7 +144,7 @@ struct CtoSessionDestinationView: View {
   private var isLive: Bool {
     let workStatus = syncService.status(for: .work)
     return workStatus.phase == .ready
-      && syncService.connectionState == .connected
+      && syncService.presentedConnectionState == .connected
   }
 
   /// Cancels any in-flight ensure and starts a fresh one. Without this guard,
@@ -127,22 +154,32 @@ struct CtoSessionDestinationView: View {
   private func startEnsureSession(force: Bool) {
     if !force, ensured { return }
     ensureTask?.cancel()
+    let known: AgentChatSessionSummary? = if case .ready(let summary) = state { summary } else { nil }
+    if let known { adopt(known) } else { state = .loading }
     let task = Task { @MainActor in
-      state = .loading
+      let scope = syncService.ctoMemoryScope
       do {
         let summary = try await syncService.ensureCtoSession()
         guard !Task.isCancelled else { return }
         state = .ready(summary)
         ensured = true
-        live?.sessionId = summary.sessionId
-        store?.bind(sessionId: summary.sessionId, homeMachineKey: syncService.ctoHomeMachineKey)
-        store?.ctoSession = summary
+        adopt(summary)
+        if scope == syncService.ctoMemoryScope {
+          ScreenMemory.shared.store(summary, "cto-session", scope: scope)
+        }
       } catch {
-        guard !Task.isCancelled else { return }
+        // The thread on screen stays; it says itself when it can't send.
+        guard !Task.isCancelled, known == nil else { return }
         state = .failed(error.localizedDescription)
       }
     }
     ensureTask = task
+  }
+
+  private func adopt(_ summary: AgentChatSessionSummary) {
+    if live?.sessionId != summary.sessionId { live?.sessionId = summary.sessionId }
+    store?.bind(sessionId: summary.sessionId, homeMachineKey: syncService.ctoHomeMachineKey)
+    if store?.ctoSession != summary { store?.ctoSession = summary }
   }
 
   /// Builds a lightweight `TerminalSessionSummary` from an `AgentChatSessionSummary`
@@ -183,21 +220,32 @@ struct CtoSessionDestinationView: View {
 }
 
 private extension View {
-  @ViewBuilder
   func ctoSessionNavigationChrome(mode: WorkSessionNavigationChrome, title: String) -> some View {
+    modifier(CtoSessionNavigationChrome(mode: mode, title: title))
+  }
+}
+
+private struct CtoSessionNavigationChrome: ViewModifier {
+  let mode: WorkSessionNavigationChrome
+  let title: String
+  @Environment(\.duoLayout) private var duo
+
+  func body(content: Content) -> some View {
     switch mode {
     case .pushedDetail:
-      self
+      content
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
-        .adeRootTabBarHidden()
+        // The tabs as the thread itself has them, so they don't change when it
+        // arrives.
+        .toolbar(duo.hasEdgeRail ? .automatic : .hidden, for: .tabBar)
+        .adeRootTabBarHidden(!duo.hasEdgeRail)
     case .column:
       // A column chat keeps the root tabs and has no stack to push a title
       // onto; the Work header already names it.
-      self
+      content
     case .embedded:
-      self
+      content
     }
   }
 }

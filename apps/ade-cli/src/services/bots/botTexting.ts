@@ -49,7 +49,7 @@ import { attachmentMimeTypeForPath } from "../fileAttachment";
 import { textBubbles } from "./botTextFormat";
 
 type TextEvent = Extract<CloudScoutTextEvent, { type: "text" }>;
-type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
+type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "isPendingInputLeftByRestart" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
 /** The texted scout's chat, on this computer. */
 export type BotTextingHost = { chat: Chat; sessionId: string; attachmentsDir: string };
 
@@ -206,6 +206,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let snagTimer: ReturnType<typeof setTimeout> | null = null;
   let askTimer: ReturnType<typeof setTimeout> | null = null;
   let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextOutgoingRetryAt: number | null = null;
   /** The deleted scout whose number this computer is giving back. */
   let givingBack: BotId | null = null;
   let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
@@ -286,14 +287,25 @@ export function createBotTexting(deps: BotTextingDeps) {
     const sent = await send({ botId, kind: "text", text, key });
     if (disposed || state.botId !== botId) return sent;
     if (sent === "failed") {
-      outgoingTimer ??= setTimeout(() => {
-        outgoingTimer = null;
-        flushOutgoing(botId);
-      }, OUTGOING_RETRY_MS);
-      outgoingTimer.unref?.();
+      if (!outgoingTimer) {
+        nextOutgoingRetryAt = now() + OUTGOING_RETRY_MS;
+        outgoingTimer = setTimeout(() => {
+          outgoingTimer = null;
+          nextOutgoingRetryAt = null;
+          flushOutgoing(botId);
+        }, OUTGOING_RETRY_MS);
+        outgoingTimer.unref?.();
+      }
       return sent;
     }
     state.outgoing = state.outgoing.filter((entry) => entry.key !== key);
+    if (!state.outgoing.length) {
+      if (outgoingTimer) {
+        clearTimeout(outgoingTimer);
+        outgoingTimer = null;
+      }
+      nextOutgoingRetryAt = null;
+    }
     save();
     return sent;
   };
@@ -308,6 +320,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   function flushOutgoing(botId: BotId): void {
     if (disposed || state.botId !== botId) return;
     state.outgoing = state.outgoing.filter((entry) => now() - entry.at < OUTGOING_KEEP_MS);
+    if (!state.outgoing.length) nextOutgoingRetryAt = null;
     save();
     for (const entry of state.outgoing) void sendKept(botId, entry);
   }
@@ -338,8 +351,18 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── Questions ── */
 
+  const leftByRestart = (host: BotTextingHost, request: PendingInputRequest): boolean =>
+    host.chat.isPendingInputLeftByRestart({ sessionId: host.sessionId, itemId: pendingInputItemId(request) });
+
+  /**
+   * The question the scout's chat waits on. Not a card a restart left open
+   * that a text can't answer (its subagent stopped, or it needs the app): the
+   * chat takes the text itself, and waiting for that card could hold it for good.
+   */
   const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
-    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests[0] ?? null;
+    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests.find((request) =>
+      !((mustBeInApp(request) || request.kind === "plan_approval" || request.subagent)
+        && leftByRestart(host, request))) ?? null;
 
   const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
     const itemId = pendingInputItemId(request);
@@ -541,7 +564,10 @@ export function createBotTexting(deps: BotTextingDeps) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
-        await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
+        // One a restart left open is closed by the message itself, with no "no" to the agent.
+        if (!leftByRestart(host, request)) {
+          await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
+        }
         state.asked = null;
       } else if (request.blocking !== false) {
         // The chat takes no message until this is answered: ask it (if it wasn't), and send this after.
@@ -909,6 +935,11 @@ export function createBotTexting(deps: BotTextingDeps) {
     setUp,
     /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
     hookId: (): string | null => hookId,
+    /** When a held text reply next retries (or soon while one is in flight), so a cloud computer doesn't sleep before it goes out. */
+    nextWakeAt: (): number | null => {
+      if (disposed || !currentKey || !state.outgoing.length) return null;
+      return nextOutgoingRetryAt ?? now() + 1_000;
+    },
     /**
      * `daex scouts text` from the scout's own chat. Null when that chat isn't
      * the texted scout's here.
@@ -936,6 +967,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     },
     dispose(): void {
       disposed = true;
+      nextOutgoingRetryAt = null;
       stopLine();
       for (const timer of [retryDrainTimer, snagTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
     },

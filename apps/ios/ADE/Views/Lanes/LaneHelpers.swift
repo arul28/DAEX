@@ -62,7 +62,7 @@ func laneListFilteredSnapshots(
 }
 
 func parseLaneTimestamp(_ rawValue: String) -> Date? {
-  cachedISO8601Formatter.date(from: rawValue) ?? cachedISO8601FormatterNoFractional.date(from: rawValue)
+  RemoteRosterTimestamp.parseDate(rawValue)
 }
 
 func laneListSortSnapshots(_ lhs: LaneListSnapshot, _ rhs: LaneListSnapshot) -> Bool {
@@ -678,21 +678,9 @@ func devicePresenceSymbol(for devices: [DeviceMarker]) -> String {
   return "rectangle.on.rectangle"
 }
 
-private let cachedISO8601Formatter: ISO8601DateFormatter = {
-  let f = ISO8601DateFormatter()
-  f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return f
-}()
-
 private let cachedRelativeDateFormatter: RelativeDateTimeFormatter = {
   let f = RelativeDateTimeFormatter()
   f.unitsStyle = .abbreviated
-  return f
-}()
-
-private let cachedISO8601FormatterNoFractional: ISO8601DateFormatter = {
-  let f = ISO8601DateFormatter()
-  f.formatOptions = [.withInternetDateTime]
   return f
 }()
 

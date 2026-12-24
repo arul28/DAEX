@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import type { AdeLayoutPaths } from "../../../shared/adeLayout";
 import { DELETED_LANE_KEEP_DAYS } from "../../../shared/laneCleanup";
 import { legacyChatTranscriptPaths } from "../storage/legacyChatTranscripts";
@@ -126,10 +127,11 @@ export function discardKeptChatFiles(layout: KeptChatLayout, sessionId: string):
  * tried again on the next prune.
  */
 export function pruneKeptChatFiles(
-  layout: KeptChatLayout,
+  layout: KeptChatLayout & Pick<AdeLayoutPaths, "projectRoot">,
   keep: (sessionId: string) => boolean,
   onRemoveFailed?: (sessionId: string, error: unknown) => void,
 ): number {
+  if (!isAtOwnPlace(layout.projectRoot, keptRoot(layout))) return 0;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(keptRoot(layout), { withFileTypes: true });

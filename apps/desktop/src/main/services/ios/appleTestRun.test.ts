@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess, spawn } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   isCodesignDetritusError,
   parseLastActiveTest,
@@ -282,5 +282,72 @@ describe("apple test pass/fail verdict", () => {
 
     // A build that failed leaves a bundle with no test in it: the log decides.
     expect(parseXcresultTestSummary(JSON.stringify({ result: "unknown", totalTestCount: 0, failedTests: 0, testFailures: [] }))).toBeNull();
+  });
+
+  it("aborts xcodebuild test immediately on AbortSignal, terminates the process group (SIGTERM -> SIGKILL), destroys pipes, and cleans up listeners", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "apple-test-abort-"));
+    try {
+      const derivedDataPath = path.join(root, ".ade", "cache", "ios-simulator", "DerivedData");
+      const preAborted = new AbortController();
+      preAborted.abort("cancelled before spawn");
+      const neverSpawn = vi.fn();
+      await expect(runXcodebuildTests({
+        projectRoot: root,
+        projectPath: "Demo.xcodeproj",
+        scheme: "Demo",
+        device: { udid: "SIM-1", name: "iPhone 16" },
+        derivedDataPath,
+        testArgs: {},
+        spawnProcess: neverSpawn as unknown as typeof spawn,
+        platform: "darwin",
+        signal: preAborted.signal,
+      })).rejects.toMatchObject({ name: "AbortError", message: "cancelled before spawn" });
+      expect(neverSpawn).not.toHaveBeenCalled();
+
+      // Mid-run abort: SIGTERM to detached process group, pipe destruction, immediate rejection, and SIGKILL escalation.
+      vi.useFakeTimers();
+      const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true as const);
+      try {
+        let spawnedChild!: ChildProcess;
+        const fakeSpawn = vi.fn(() => {
+          const child = new EventEmitter() as ChildProcess;
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          Object.assign(child, { pid: 424242, exitCode: null, signalCode: null });
+          child.kill = vi.fn(() => true) as unknown as ChildProcess["kill"];
+          spawnedChild = child;
+          return child;
+        }) as unknown as typeof spawn;
+
+        const controller = new AbortController();
+        const runPromise = runXcodebuildTests({
+          projectRoot: root,
+          projectPath: "Demo.xcodeproj",
+          scheme: "Demo",
+          device: { udid: "SIM-1", name: "iPhone 16" },
+          derivedDataPath,
+          testArgs: {},
+          spawnProcess: fakeSpawn,
+          platform: "darwin",
+          signal: controller.signal,
+        });
+
+        await vi.waitFor(() => expect(fakeSpawn).toHaveBeenCalledTimes(1));
+        controller.abort("lane disposed");
+
+        await expect(runPromise).rejects.toMatchObject({ name: "AbortError", message: "lane disposed" });
+        expect(killSpy).toHaveBeenCalledWith(-424242, "SIGTERM");
+        expect(spawnedChild.stdout?.destroyed).toBe(true);
+        expect(spawnedChild.stderr?.destroyed).toBe(true);
+
+        vi.advanceTimersByTime(5_000);
+        expect(killSpy).toHaveBeenCalledWith(-424242, "SIGKILL");
+      } finally {
+        killSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

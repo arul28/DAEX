@@ -387,6 +387,7 @@ export function runningSubagentRowCount(
       status: row.status,
       standby: row.standby,
       childSessionId: paneRowChildSessionId(row),
+      childMachineName: row.childMachineName,
       machineRests: options?.machineRests,
     });
     if (displayStatus === "running") count += 1;

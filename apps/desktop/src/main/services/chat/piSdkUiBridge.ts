@@ -12,6 +12,7 @@
  */
 import { waitingOnYouDescription } from "../../../shared/types/chat";
 import { QUESTION_UNANSWERED_MODEL_MESSAGE, withTypedReplyNote } from "../../../shared/pendingInputAnswers";
+import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../../shared/questionOptions";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import { PI_SHELL_TOOLS } from "../../../shared/piTools";
@@ -501,6 +502,8 @@ export const PI_ASK_USER_PARAMETERS = {
         properties: {
           label: { type: "string", description: "Short choice text shown to the user." },
           description: { type: "string", description: "What picking this choice means." },
+          recommended: { type: "boolean", description: "True on the one choice you would make." },
+          preview: { type: "string", description: OPTION_PREVIEW_TOOL_DESCRIPTION },
         },
         required: ["label"],
       },
@@ -532,6 +535,8 @@ export function piAskUserRequestFromArgs(args: unknown): PiSdkUiRequestPayload {
       value: String(index),
       label,
       ...(trimmed(entry.description) ? { description: trimmed(entry.description) } : {}),
+      ...(entry.recommended === true ? { recommended: true } : {}),
+      ...(trimmed(entry.preview) ? { preview: String(entry.preview) } : {}),
     }];
   });
   return {

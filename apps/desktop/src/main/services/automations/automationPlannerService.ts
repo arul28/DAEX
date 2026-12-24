@@ -1598,6 +1598,7 @@ export function createAutomationPlannerService({
         origin: normalized.origin,
         ...(normalized.scope ? { scope: normalized.scope } : {}),
         ...(safeTrim(normalized.originRequest) ? { originRequest: safeTrim(normalized.originRequest) } : {}),
+        ...(req.savedBy === "person" || req.savedBy === "agent" ? { savedBy: req.savedBy } : {}),
         ...(normalized.oneShot === true ? { oneShot: true } : {}),
         ...(normalized.maxRuns ? { maxRuns: normalized.maxRuns } : {}),
         mode: normalized.mode,
@@ -1620,7 +1621,7 @@ export function createAutomationPlannerService({
         ...(execution.kind === "built-in" && normalized.actions.length ? { actions: normalized.actions } : {}),
       };
       // Filed in the account when the rule can follow it (keeping its home
-      // unless the draft names one), else in `.ade/local.yaml`.
+      // unless the draft names one), else in `local.yaml`.
       const homeBefore = idRaw ? projectConfigService.get().effective.automations.find((r) => r.id === id)?.home?.deviceId ?? null : null;
       projectConfigService.saveAutomationRule(nextRule as ConfigAutomationRule, {
         home: req.draft.home,

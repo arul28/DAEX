@@ -1900,11 +1900,11 @@ describe("ADE CLI", () => {
               action,
               result: {
                 signedIn: true,
-                userId: "brain-env-user",
-                email: "brain-env@example.com",
+                userId: "headless-user",
+                email: "headless@example.com",
                 name: null,
                 expiresAt: "2026-07-14T13:00:00.000Z",
-                source: "env-token",
+                source: "device",
               },
               statusHints: {},
             };
@@ -1967,13 +1967,15 @@ describe("ADE CLI", () => {
           params: {
             action: "startDeviceLogin",
             // A headless sign-in keeps trying an account directory it can't reach yet (a fresh cloud computer).
-            args: { projectRoot: expect.any(String), ignoreEnvCredential: true, retryUnreachableForMs: 45_000 },
+            args: { ignoreEnvCredential: true, retryUnreachableForMs: 45_000 },
           },
         },
         {
           method: "account.call",
           params: { action: "pollDeviceLogin", args: { sessionId: "device-at-deadline" } },
         },
+        // The last word is the saved session, not the answer of the sign-in.
+        { method: "account.call", params: { action: "status", args: {} } },
       ]);
     } finally {
       stderrWrite.mockRestore();
@@ -2129,6 +2131,9 @@ describe("ADE CLI", () => {
         }
         if (request.method === "account.call") {
           const action = request.params?.action;
+          if (action === "status") {
+            return { domain: "account", action, result: { signedIn: true, source: "device" }, statusHints: {} };
+          }
           if (action === "startDeviceLogin") {
             return {
               domain: "account",
@@ -2207,6 +2212,7 @@ describe("ADE CLI", () => {
         "startDeviceLogin",
         "pollDeviceLogin",
         "pollDeviceLogin",
+        "status",
       ]);
 
       requests.length = 0;
@@ -2244,6 +2250,7 @@ describe("ADE CLI", () => {
     const socketPath = path.join(root, "ade.sock");
     const authorizeUrl = "https://accounts.example/authorize";
     const requests: Array<{ method: string; params?: any }> = [];
+    let signedIn = false;
     const stop = await startHeadlessRpcSocketServer({
       socketPath,
       createHandler: () => (async (request: any) => {
@@ -2267,7 +2274,7 @@ describe("ADE CLI", () => {
               domain: "account",
               action,
               result: {
-                signedIn: false,
+                signedIn,
                 userId: null,
                 email: null,
                 name: null,
@@ -2293,6 +2300,7 @@ describe("ADE CLI", () => {
             throw new Error("ADE account device login is not configured.");
           }
           if (action === "pollLogin") {
+            signedIn = true;
             return {
               domain: "account",
               action,
@@ -2348,7 +2356,7 @@ describe("ADE CLI", () => {
       const accountActions = requests
         .filter((request) => request.method === "account.call")
         .map((request) => request.params?.action);
-      expect(accountActions).toEqual(["status", "startLogin", "startDeviceLogin", "pollLogin"]);
+      expect(accountActions).toEqual(["status", "startLogin", "startDeviceLogin", "pollLogin", "status"]);
       expect(stderrWrite.mock.calls.flat().join("")).toContain(authorizeUrl);
     } finally {
       stderrWrite.mockRestore();
@@ -2374,6 +2382,7 @@ describe("ADE CLI", () => {
     const authorizeUrl = "https://accounts.example/authorize";
     const verificationUri = "https://directory.example/device";
     const requests: Array<{ method: string; params?: any }> = [];
+    let signedIn = false;
     const answer = (action: string, result: unknown) => ({ domain: "account", action, result, statusHints: {} });
     const stop = await startHeadlessRpcSocketServer({
       socketPath,
@@ -2394,7 +2403,7 @@ describe("ADE CLI", () => {
         if (request.method === "account.call") {
           const action = request.params?.action;
           if (action === "status") {
-            return answer(action, { signedIn: false, userId: null, email: null, name: null, expiresAt: null, source: null });
+            return answer(action, { signedIn, userId: null, email: null, name: null, expiresAt: null, source: null });
           }
           if (action === "startLogin") {
             return answer(action, {
@@ -2416,6 +2425,7 @@ describe("ADE CLI", () => {
           // Nobody uses the browser on this machine.
           if (action === "pollLogin") return answer(action, { status: "pending", message: null });
           if (action === "pollDeviceLogin") {
+            signedIn = true;
             return answer(action, {
               status: "signed_in",
               authStatus: { signedIn: true, email: "person@example.com", source: "device" },

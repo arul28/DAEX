@@ -301,6 +301,17 @@ final class DeepLinkRouter {
       // unknown or deleted id opens the list, with no error.
       routedCount += 1
       BotsStore.shared.requestOpen(botId: pathComponents.first)
+    case "call":
+      // `daex://call/bot/<id>` and `daex://call/session/<id>`: opens the chat and dials.
+      guard pathComponents.count == 2,
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return landOnBrokenLink() }
+      let kind = pathComponents[0].lowercased()
+      routeCall(
+        bot: kind == "bot" ? pathComponents[1] : nil,
+        session: kind == "session" ? pathComponents[1] : nil,
+        query: ADEDeepLinkURLParsing.adeQueryValues(from: components),
+        attentionItemId: attentionItemId
+      )
     case "lane-share-request":
       // `daex://lane-share-request/<id>`: a tap on a request's push (Approve
       // and Deny are its actions). Settings › Sharing lists the open requests.
@@ -417,7 +428,9 @@ final class DeepLinkRouter {
       return (.integrations, "appstore")
     case "integrations.ade-cloud-sign-ins":
       return (.adeCloud, "cloud-sign-ins")
-    case "integrations.ade-cloud", "integrations.ade-cloud-spending", "integrations.ade-cloud-agent-limits":
+    case "integrations.ade-cloud-agent-limits":
+      return (.adeCloud, CloudAlwaysAllowedRows.anchor)
+    case "integrations.ade-cloud", "integrations.ade-cloud-spending":
       return (.adeCloud, nil)
     case _ where entryId.hasPrefix("ade-cloud."):
       return (.adeCloud, nil)
@@ -441,6 +454,8 @@ final class DeepLinkRouter {
       return (.notifications, nil)
     case _ where entryId.hasPrefix("lanes-git."):
       return (.lanes, nil)
+    case "chat.voice-conversations", "agents.dictation":
+      return (.voice, nil)
     case _ where entryId.hasPrefix("chat."):
       return (.chat, nil)
     case _ where entryId.hasPrefix("appearance."):
@@ -539,6 +554,11 @@ final class DeepLinkRouter {
         accountProject: ADEDeepLinkURLParsing.accountProjectId(from: query),
         attentionItemId: attentionItemId
       )
+    case "bot":
+      routedCount += 1
+      BotsStore.shared.requestOpen(botId: query["id"])
+    case "call":
+      routeCall(bot: query["bot"], session: query["session"], query: query, attentionItemId: attentionItemId)
     case "automation-run":
       guard ADEDeepLinkURLParsing.isValidOpaqueId(query["rule"]),
             ADEDeepLinkURLParsing.isValidOpaqueId(query["id"]) else {
@@ -633,6 +653,32 @@ final class DeepLinkRouter {
       break
     }
     return true
+  }
+
+  /// Opens a chat and calls it. A link names one of the two; `VoiceCallCenter`
+  /// asks first when another call is running.
+  private func routeCall(bot: String?, session: String?, query: [String: String], attentionItemId: String?) {
+    switch (bot, session) {
+    case (let botId?, nil) where BotRegistry.isBotId(botId):
+      routedCount += 1
+      BotsStore.shared.requestOpen(botId: botId)
+      VoiceCallCenter.shared.call(.scout(botId: botId), patience: 60)
+    case (nil, let sessionId?):
+      let ownership = ADEDeepLinkURLParsing.ownership(from: query)
+      let accountProject = ADEDeepLinkURLParsing.accountProjectId(from: query)
+      // A link that lost part of itself must not dial either.
+      guard ADEDeepLinkURLParsing.isValidOpaqueId(sessionId), let scope = sessionNavigationScope(from: query),
+            ownership != .malformed, accountProject != .malformed else {
+        return landOnBrokenLink()
+      }
+      routeSession(
+        sessionId: sessionId, scope: scope, ownership: ownership,
+        accountProject: accountProject, attentionItemId: attentionItemId
+      )
+      VoiceCallCenter.shared.call(.chat(sessionId: sessionId), patience: 60)
+    default:
+      landOnBrokenLink()
+    }
   }
 
   // MARK: - Owned links (machine + project)

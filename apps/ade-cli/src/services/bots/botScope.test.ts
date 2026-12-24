@@ -48,6 +48,7 @@ function scope(args: {
   deleted?: BotId[];
   tombstoned?: BotId[];
   createRuntime: () => Promise<unknown>;
+  accountStores?: BotsScopeOptions["accountStores"];
   link?: unknown;
   onInfo?: (event: string, meta?: Record<string, unknown>) => void;
 }) {
@@ -62,7 +63,7 @@ function scope(args: {
   return new BotsScope({
     registry: registry as unknown as BotsScopeOptions["registry"],
     link: () => (args.link ?? null) as never,
-    accountStores: () => null,
+    accountStores: args.accountStores ?? (() => null),
     hostsHere: args.hostsHere,
     localDeviceId: () => "device-here",
     logger: { info: args.onInfo ?? (() => {}), warn: () => {} },
@@ -159,5 +160,63 @@ describe("a computer's bots scope", () => {
       botCopyRef({ id: DELETED, kind: "bot" }, null),
     );
     expect(offline).toEqual({ removed: 0, ok: false });
+  });
+
+  it("persists purged tombstones across restarts, syncs vault at most once per pass, and still purges leftover data", async () => {
+    const SECOND = "bot_22222222222222222222222222" as BotId;
+    const disk = machineHome([DELETED, SECOND]);
+    const items = [
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}`, revision: "1", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${SECOND}`, revision: "2", deleted: false },
+    ];
+    const tryRemove = vi.fn((_s: string, _k: string, key: string) => {
+      const target = items.find((entry) => !entry.deleted && entry.key === key);
+      if (target) target.deleted = true;
+      return "queued" as const;
+    });
+    const sync = vi.fn(async () => "ready" as const);
+    const vault = { list: () => items, tryRemove, sync };
+    const deleteBotChats = vi.fn(async () => 1);
+    const createRuntime = vi.fn(async () => ({ agentChatService: { deleteBotChats }, dispose: async () => {} }));
+
+    // One brain start, until both deleted scouts count as gone; answers how many it purged.
+    const runStart = async () => {
+      let seen = 0;
+      const bots = scope({
+        listed: [],
+        hostsHere: () => false,
+        deleted: [DELETED, SECOND],
+        tombstoned: [DELETED, SECOND],
+        accountStores: () => ({ vault } as never),
+        createRuntime,
+        onInfo: (event) => { if (event === "bots.scope_purged") seen += 1; },
+      });
+      bots.start();
+      await vi.waitFor(() => expect((bots as unknown as { purged: Set<BotId> }).purged.size).toBe(2));
+      await bots.dispose();
+      return seen;
+    };
+
+    // First start: both tombstones purged with a single vault sync for the whole pass.
+    expect(await runStart()).toBe(2);
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(deleteBotChats).toHaveBeenCalledTimes(2);
+    expect(disk.held(DELETED)).toBe(0);
+    expect(disk.held(SECOND)).toBe(0);
+
+    // Second start: already-purged tombstones are skipped (0 boots, 0 chat deletes, 0 vault syncs).
+    expect(await runStart()).toBe(0);
+    expect(createRuntime).toHaveBeenCalledTimes(1);
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(deleteBotChats).toHaveBeenCalledTimes(2);
+
+    // Third start: a leftover folder or reappearing vault copy is still purged.
+    const restoredFolder = path.join(homes[homes.length - 1]!, "bots", "workspaces", DELETED);
+    fs.mkdirSync(restoredFolder, { recursive: true });
+    items.push({ scope: "all", kind: "cto_copy", key: `bot.${SECOND}`, revision: "3", deleted: false });
+    expect(await runStart()).toBe(2);
+    expect(disk.held(DELETED)).toBe(0);
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(items.every((entry) => entry.deleted)).toBe(true);
   });
 });
