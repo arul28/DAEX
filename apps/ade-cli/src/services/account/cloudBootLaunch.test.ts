@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { createChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../../desktop/src/shared/codedError";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
@@ -1053,6 +1054,70 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       sleep: async () => {},
     } satisfies CloudBootLaunchDeps);
     expect({ cancels, restores }).toEqual({ cancels: stopped, restores: restored });
+  });
+
+  it.each([
+    { cancelled: true, sent: 0, phase: "cancelled" },
+    { cancelled: false, sent: 1, phase: "completed" },
+  ])("the first message, with a cancel in the middle of the lane's setup: $cancelled", async ({ cancelled, sent, phase }) => {
+    let state = "joined";
+    const network = () => new Promise((resolve) => setImmediate(resolve));
+    const sendMessage = vi.fn(async () => {});
+    const removed = vi.fn(async () => {});
+    // The real launch pipeline: only its lane, its setup and its chat are stand-ins.
+    const service = createChatLaunchService({
+      launchesDir: path.join(dir, "launches"),
+      logger: { ...logger, debug: () => {}, error: () => {} } as never,
+      laneService: { create: async () => ({ id: "lane-cloud-1", name: "Fix it", worktreePath: dir }), delete: removed } as never,
+      agentChatService: { createSession: async () => ({}), sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
+      fetchStartBranch: async () => ({ baseRef: "origin/main", baseSha: "a".repeat(40), fetch: "ok" }),
+      planEnvironment: () => ({ hasEnvironment: true, templateId: null, templateName: null }),
+      // The server hears the cancel inside the stage, which reports nothing until it ends.
+      runEnvironment: async () => {
+        await network();
+        if (cancelled) state = "cancelled";
+        return { laneId: "lane-cloud-1", steps: [], startedAt: "", completedAt: "", overallStatus: "completed" } as never;
+      },
+      onEnvironmentEvent: () => () => {},
+      emit: () => {},
+    });
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgsetup12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          await network();
+          return { launchId: LAUNCH, kind: "chat", state, request: { ...makeRequest(), lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" } }, stages: [] };
+        },
+        reportLaunchStages: async () => {
+          await network();
+          if (state === "cancelled") throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
+        },
+        launchMessages: async () => ({ messages: [] }),
+      }) as unknown as CloudApiClient,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: service.start,
+        get: async (launchId) => service.get({ launchId }),
+        cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
+        holdFirstMessage: service.holdFirstMessage,
+        subscribe: service.subscribe,
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
+    expect(sendMessage).toHaveBeenCalledTimes(sent);
+    expect(removed).not.toHaveBeenCalled();
+    service.dispose();
   });
 });
 
