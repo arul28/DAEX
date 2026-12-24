@@ -165,6 +165,15 @@ function needsPowerShellCallOperator(command: string): boolean {
 const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_]+)?$/u;
 
 /**
+ * PowerShell runs a script, a cmdlet or a function itself. It builds no native
+ * command line, so text escaped for one arrives changed. `Verb-Noun` counts only
+ * with its capitals: `docker-compose` is a program. `echo` is `Write-Output`.
+ */
+function isPowerShellOwnCommand(command: string): boolean {
+  return /\.ps1$/iu.test(command) || /^(?:[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*|echo|write)$/u.test(command);
+}
+
+/**
  * Where Windows PowerShell 5.1 cannot carry an argument, the line hands it the
  * whole native command line, already CRT-quoted, through an environment
  * variable after the stop-parsing token: 5.1 passes `--%` text through
@@ -176,8 +185,7 @@ const POWERSHELL_FIVE_NATIVE_ARGS_ENV = "ADE_NATIVE_ARGS";
 function commandArrayToPowerShellLine(command: readonly string[], shellPath: string | null | undefined): string {
   const [executable, ...rest] = command;
   if (executable == null) return "";
-  // PowerShell runs a `.ps1` itself: no native command line, nothing to escape for one.
-  const mode: PowerShellNativeArgMode = /\.ps1$/iu.test(executable)
+  const mode: PowerShellNativeArgMode = isPowerShellOwnCommand(executable)
     ? "standard"
     : isWindowsPowerShellFive(shellPath)
     ? "legacy-five"

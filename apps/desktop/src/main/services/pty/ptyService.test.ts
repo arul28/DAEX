@@ -10886,7 +10886,9 @@ describe("a command another machine runs here once (remoteRunOnceShellLaunch)", 
         .toEqual([null, "x", "-Force", "--save-dev", "-Dry_Run", "-Level:3"]);
       expect(run([process.execPath, "-e", "process.exit(3)"], shell).status, shell ?? "powershell").toBe(3);
     }
-    // A cmdlet reads a quoted parameter name as a value.
-    if (process.platform === "win32") expect(run(["Write-Output", "-InputObject", "a b"], null).stdout.trim()).toBe("a b");
+    // A cmdlet reads a quoted parameter name as a value, and keeps what a program's own parser would remove.
+    for (const cmdlet of process.platform === "win32" ? [["Write-Output", "-InputObject"], ["echo"]] : []) {
+      expect(run([...cmdlet, "x=\"c d\""], null).stdout.trim(), cmdlet[0]).toBe("x=\"c d\"");
+    }
   });
 });
