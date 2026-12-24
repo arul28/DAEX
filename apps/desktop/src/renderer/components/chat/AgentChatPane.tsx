@@ -25674,7 +25674,7 @@ function AgentChatPaneContent({
   const currentLiveHistoryKey = selectedSessionId
     ? `${selectedSessionId}\0${chatRuntimePinKey ?? ""}\0${chatConnectionMark}`
     : null;
-  const awaitingLiveHistoryForCutShort = Boolean(
+  const awaitingLiveHistory = Boolean(
     !chatComputerResting
     && selectedSessionId
     && (
@@ -25707,10 +25707,10 @@ function AgentChatPaneContent({
     computerResting: chatComputerResting,
     computerOn: chatCloudComputerAwake,
     changing: chatComputerChange != null || chatComputerChangeSettling,
-    awaitingLiveHistory: awaitingLiveHistoryForCutShort,
+    awaitingLiveHistory,
     events: selectedEvents,
   }), [
-    awaitingLiveHistoryForCutShort,
+    awaitingLiveHistory,
     chatScope?.busy,
     chatCloudComputer,
     chatCloudComputerAwake,
@@ -28500,6 +28500,9 @@ function AgentChatPaneContent({
             pendingInput={composerPendingInput}
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
+            pendingInputLoading={composerSessionId == null ? null
+              : !pendingInputsBySession[composerSessionId] ? "unread"
+              : awaitingLiveHistory ? "partial" : null}
             approvalResponding={pendingInput ? respondingApprovalIds.has(pendingInput.itemId) : false}
             pendingInputError={pendingInput ? pendingInputInlineErrorFor(pendingInput.itemId) : null}
             pendingInputRestoredDraft={pendingInput
