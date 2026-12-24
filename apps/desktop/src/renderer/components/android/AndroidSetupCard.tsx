@@ -18,7 +18,7 @@ import { BRAND } from "../../../shared/brand";
  * "Set up Android" (plan §5 "SDK missing"): a checklist of
  * what a boot needs, each line found or missing with its size, the install
  * folder with a pencil, "Review licences & install", "Use mine…", and the
- * install's progress in the same card. Settings › Android devices shows the
+ * install's progress in the same card. Settings › Simulators › Android emulators shows the
  * same card.
  *
  * Every call goes to the machine the pin names: the card can set up a
@@ -167,7 +167,7 @@ export function AndroidSetupCard({
   remoteMachine: boolean;
   refreshing: boolean;
   onRefresh: () => void;
-  /** `settings` drops the centring wrapper for Settings › Android devices. */
+  /** `settings` drops the centring wrapper for Settings › Simulators › Android emulators. */
   variant?: "pane" | "settings";
 }) {
   const setup = useAndroidSdkSetup(pin, variant === "settings" ? "settings" : "setup-card");

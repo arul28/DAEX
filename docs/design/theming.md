@@ -154,9 +154,8 @@ interface and terminal preferences all live in the `ade.userPreferences.v1`
 blob in this machine's localStorage and are **not** in
 `ACCOUNT_SYNCED_SETTINGS`. A laptop, a desktop and a browser each keep their own
 look; signing in on a new machine does not carry a theme over. The page is under
-Settings → Machines → This computer → Appearance, and has no copy under a remote
-machine. The Apple device options sit beside it, under This computer → Apple
-devices. They are per computer too, but they still go through the account
+Settings → Appearance, and has no copy for another computer. The options of the
+phone panes are on Settings → Simulators. They are per computer too, but they still go through the account
 store, because the brain on this computer reads the remote streaming cap and
 recording overlays from it: each computer files its own copy under the
 account-wide scope with the device in the key (`device.<syncDeviceId>.<key>`,

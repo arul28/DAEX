@@ -120,6 +120,7 @@ import {
   isAdeUsageRangePreset,
   type AdeUsageRangePreset,
   type AutoUpdatePreferences,
+  type AutoUpdatePreferencesPatch,
   type AgentChatRecoverCodexTurnArgs,
   type AgentChatRecoverCodexTurnResult,
   type AgentChatRecoverTurnArgs,
@@ -157,6 +158,7 @@ import {
   type RemoteRuntimeActionRequest,
   type ExternalSessionProvider,
 } from "../shared/types";
+import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
 import type { LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
@@ -713,6 +715,10 @@ function createMockProjectHealthReport(now: string) {
       lane("lane-spike", "perf-spike", { pr: { number: 398, state: "closed", url: null, mergedAt: null }, stale: "pr-closed", dirty: true, changedFileCount: 3, lastActivityAt: daysAgo(9) }),
       lane("lane-auth", "auth-refactor", { pr: { number: 431, state: "open", url: null, mergedAt: null }, runningSessions: 1, lastActivityAt: daysAgo(0) }),
       lane("lane-docs", "docs-pass", { unpushedCommits: 2, lastActivityAt: daysAgo(2) }),
+      lane("lane-cart", "cart-drawer", { pr: { number: 435, state: "open", url: null, mergedAt: null }, lastActivityAt: daysAgo(1) }),
+      lane("lane-coupons", "coupon-codes", { runningSessions: 2, lastActivityAt: daysAgo(0) }),
+      lane("lane-footer", "footer-links", { pr: { number: 405, state: "merged", url: null, mergedAt: daysAgo(6) }, stale: "pr-merged", lastActivityAt: daysAgo(6) }),
+      lane("lane-emails", "receipt-emails", { lastActivityAt: daysAgo(4) }),
     ],
     staleAfterDays: 14,
     projectRoot: root,
@@ -2148,12 +2154,12 @@ function browserMockHeldElsewhereConnection(): any[] {
       port: null,
       sshKeyPath: null,
       lastSeenArch: "darwin-arm64",
-      runtimeBinaryVersion: "0.0.0-browser",
+      runtimeBinaryVersion: "1.2.152",
       lastConnectedAt: Date.now() - 60_000,
     },
     state: "error",
     arch: "darwin-arm64",
-    version: "0.0.0-browser",
+    version: "1.2.152",
     route: null,
     capabilities: null,
     projects: [],
@@ -2189,7 +2195,7 @@ function browserMockOfflineMacTarget(mac: (typeof BROWSER_MOCK_OFFLINE_MACS)[num
     port: null,
     sshKeyPath: null,
     lastSeenArch: "darwin-arm64",
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: Date.now() - mac.hoursAgo * 3_600_000,
     autoConnect: true,
   };
@@ -2203,7 +2209,7 @@ function browserMockOfflineMacConnections(): any[] {
       target: browserMockOfflineMacTarget(mac),
       state: "error",
       arch: "darwin-arm64",
-      version: "0.0.0-browser",
+      version: "1.2.152",
       route: null,
       capabilities: null,
       projects: [],
@@ -2291,7 +2297,7 @@ function withOfflineMacsConnect(connect: (id: string) => Promise<any>): (id: str
 async function browserMockConnectHeldTarget(): Promise<any> {
   await new Promise((resolve) => window.setTimeout(resolve, 1_500));
   const [held] = browserMockHeldElsewhereConnection();
-  return { target: { ...held.target, lastConnectedAt: Date.now() }, arch: "darwin-arm64", version: "0.0.0-browser", projects: [] };
+  return { target: { ...held.target, lastConnectedAt: Date.now() }, arch: "darwin-arm64", version: "1.2.152", projects: [] };
 }
 
 /** `remoteRuntime.connect`, except "Use it here" on `?mockRemoteConnect=in-use`'s machine connects it after a beat. */
@@ -6082,7 +6088,7 @@ function mockCloudLaneTargets(): any[] {
     port: null,
     sshKeyPath: null,
     lastSeenArch: "linux-x64",
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: Date.now(),
   });
   // One computer under an instance-derived name, one under a prompt-derived name (the lanes' computers of `?mockCloud=plus`).
@@ -7975,6 +7981,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   }
   w.__adeBrowserMock = true;
   let mockZoomLevel = 0;
+  let mockUpdatePreferences: AutoUpdatePreferences = { ...DEFAULT_AUTO_UPDATE_PREFERENCES, accountManaged: true };
   const vitestRuntime = typeof process !== "undefined" && Boolean(process.env.VITEST);
   if (!vitestRuntime) {
     applyHostedWebZoom(zoomFactorForDisplay(getStoredZoomLevel()));
@@ -7983,7 +7990,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     deviceId: "browser-mock-device",
     siteId: "browser-mock-site",
     // `?mockSameNameMachines`: this computer and two paired ones all named "Studio Mac".
-    name: browserMockFlag("mockSameNameMachines") ? "Studio Mac" : "Browser preview",
+    name: browserMockFlag("mockSameNameMachines") ? "Studio Mac" : "Studio",
     platform: "macOS",
     deviceType: "desktop",
     createdAt: now,
@@ -8027,7 +8034,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       syncLag: null,
       lastRemoteDbVersion: 0,
       brainDeviceId: BROWSER_MOCK_LOCAL_DEVICE.deviceId,
-      hostName: "Browser preview",
+      hostName: "Studio",
       error: null,
       message: null,
       savedDraft: null,
@@ -9595,8 +9602,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       // can be previewed with ?adePlatform=win32.
       runtimeTarget: { platform: browserMockPlatform(), arch: "x64" },
       ping: resolved("pong" as const),
+      getBackgroundService: resolved({
+        manageable: true,
+        runner: "service" as const,
+        activity: { runningChats: [], otherProjectsBusy: false },
+      }),
       getInfo: resolved({
-        appVersion: "0.0.0-browser",
+        appVersion: "1.2.152",
         packageChannel: browserMockPackageChannel(),
         isPackaged: false,
         automationsEnabled: true,
@@ -9605,10 +9617,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         platform: browserMockPlatform(),
         arch: "web",
         versions: {
-          electron: "0.0.0-browser",
-          chrome: "0.0.0-browser",
-          node: "0.0.0-browser",
-          v8: "0.0.0-browser",
+          electron: "1.2.152",
+          chrome: "1.2.152",
+          node: "1.2.152",
+          v8: "1.2.152",
         },
         env: {},
         localRuntime: {
@@ -9621,8 +9633,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           runtimeMode: "primary",
           versionSkew: {
             state: "none",
-            appVersion: "0.0.0-browser",
-            runtimeVersion: "0.0.0-browser",
+            appVersion: "1.2.152",
+            runtimeVersion: "1.2.152",
             message: null,
             updatedAt: null,
           },
@@ -10085,6 +10097,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     project: {
       openRepo: resolved(MOCK_PROJECT),
       // Add project's New project makes the folder (nothing is written).
+      // Sizes for Disk space › All projects: the folder, and what DAEX keeps for it.
+      getCopySize: async (rootPath: string) => {
+        const sizes: Record<string, [number, number]> = { ADE: [6.1, 8.2], storefront: [3.4, 5.9], "docs-site": [1.2, 0.8], "ios-companion": [4.8, 2.1], dotfiles: [0.02, 0.1], "notes-api": [0.9, 0.4] };
+        const [repo, ade] = sizes[rootPath.split("/").pop() ?? ""] ?? [1.6, 0.7];
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        return { repoBytes: repo * 1024 ** 3, repoPartial: false, adeBytes: ade * 1024 ** 3, adePartial: false, platform: "darwin", measuredAt: new Date().toISOString() };
+      },
       createLocal: async ({ name, parentDir }: { name: string; parentDir: string }) => ({ rootPath: `${parentDir}/${name}` }),
       // Add project's first screen reads it to fill the folder field.
       getDefaultParentDir: resolved("/Users/ade/Projects"),
@@ -10235,7 +10254,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         port: null,
         sshKeyPath: null,
         lastSeenArch: "darwin-arm64",
-        runtimeBinaryVersion: "0.0.0-browser",
+        runtimeBinaryVersion: "1.2.152",
         lastConnectedAt: Date.now(),
       }, ...mockCloudLaneTargets(), ...browserMockOfflineMacConnections().map((entry) => entry.target)]).filter(
         (target) => !mockRemovedTargets.has(target.id) && !(target.pairedMachine?.machineKey && mockRemovedMachines.has(target.pairedMachine.machineKey)),
@@ -10253,12 +10272,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             port: null,
             sshKeyPath: null,
             lastSeenArch: "darwin-arm64",
-            runtimeBinaryVersion: "0.0.0-browser",
+            runtimeBinaryVersion: "1.2.152",
             lastConnectedAt: Date.now(),
           },
           state: "connected" as const,
           arch: "darwin-arm64",
-          version: browserMockFlag("mockHealthyMachines") ? MOCK_HEALTHY_MACHINE_VERSION : "0.0.0-browser",
+          version: browserMockFlag("mockHealthyMachines") ? MOCK_HEALTHY_MACHINE_VERSION : "1.2.152",
           // `?mockMachineDrift`: the Studio's brain was updated alone, its app was not.
           ...(browserMockFlag("mockMachineDrift") ? { appVersion: "0.0.0-app" } : {}),
           route: { kind: "tailnet" as const, endpoint: "100.64.0.2" },
@@ -10301,12 +10320,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             port: null,
             sshKeyPath: null,
             lastSeenArch: "win32-x64",
-            runtimeBinaryVersion: "0.0.0-browser",
+            runtimeBinaryVersion: "1.2.152",
             lastConnectedAt: Date.now() - 3 * 86_400_000,
           },
           state: "idle" as const,
           arch: "win32-x64",
-          version: "0.0.0-browser",
+          version: "1.2.152",
           route: null,
           capabilities: null,
           projects: [],
@@ -10341,7 +10360,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           target,
           state: "connected" as const,
           arch: "linux-x64",
-          version: "0.0.0-browser",
+          version: "1.2.152",
           route: { kind: "relay" as const, endpoint: "relay.ade-app.dev" },
           capabilities: { projects: true },
           projects: [{
@@ -10412,11 +10431,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           port: 22,
           sshKeyPath: null,
           lastSeenArch: "darwin-arm64",
-          runtimeBinaryVersion: "0.0.0-browser",
+          runtimeBinaryVersion: "1.2.152",
           lastConnectedAt: Date.now(),
         },
         arch: "darwin-arm64",
-        version: "0.0.0-browser",
+        version: "1.2.152",
         projects: [],
       }))),
       listProjects: resolvedArg([{
@@ -10663,7 +10682,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       // One value per machine; the preview keeps it for the session.
       // Settings › Chat's Smart decisions asks this; the preview has no Jev.
       jevStatus: resolved(null),
-      getContinueAfterRestart: async () => ({ enabled: browserMockContinueAfterRestart }),
+      // Settings › Repair & reset times this read, so it takes as long as a real service.
+      getContinueAfterRestart: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 6 + Math.random() * 16));
+        return { enabled: browserMockContinueAfterRestart };
+      },
       setContinueAfterRestart: async (enabled: boolean) => {
         browserMockContinueAfterRestart = enabled;
         return { enabled };
@@ -12344,6 +12367,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
     },
     agentChat: {
+      codex: { listVoices: async () => ({ voices: ["cove", "juniper", "maple"], selected: null }) },
       list: async (args: any = {}) => listMockAgentChatSummaries(args),
       listDeleted: async (args: any = {}) => listMockDeletedChats(args),
       getDeletedDetail: async (args: any) => mockDeletedChatDetail(args),
@@ -15295,7 +15319,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     updateSwitchTrack: async (target: "stable" | "beta") => ({ ok: true as const, target }),
     updateGetState: resolved({
       status: "idle",
-      currentVersion: "0.0.0",
+      currentVersion: "1.2.152",
       latestKnownVersion: null,
       version: null,
       progressPercent: null,
@@ -15357,10 +15381,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       error: "Not available in the browser preview.",
       snapshot: MOCK_KEEP_AWAKE_SNAPSHOT,
     }),
-    updateGetPreferences: resolved({ ...DEFAULT_AUTO_UPDATE_PREFERENCES }),
-    updateSetPreferences: async (
-      preferences: AutoUpdatePreferences,
-    ): Promise<AutoUpdatePreferences> => preferences,
+    updateGetPreferences: async () => mockUpdatePreferences,
+    updateSetPreferences: async (patch: AutoUpdatePreferencesPatch): Promise<AutoUpdatePreferences> => {
+      const installTiming = installTimingFromPatch(patch, mockUpdatePreferences.installTiming);
+      mockUpdatePreferences = { ...mockUpdatePreferences, installTiming, ...switchesFromInstallTiming(installTiming) };
+      return mockUpdatePreferences;
+    },
     updateGetInstallImpact: resolved({ checked: true, chats: [], cliSessions: 0, terminals: 0, connectedPhones: [] }),
     updateQuitAndInstall: resolved(true),
     updateCancelAutoApply: resolved(false),

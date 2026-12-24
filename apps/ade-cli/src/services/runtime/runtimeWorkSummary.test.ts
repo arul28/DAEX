@@ -90,6 +90,7 @@ describe("summarizeRuntimeActivity", () => {
     expect(summarizeRuntimeActivity(runtime)).toEqual({
       activeAgentTurns: 0,
       waitingOnPersonTurns: 1,
+      runningAgents: 1,
       activeWorkSessions: 0,
     });
   });

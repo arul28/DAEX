@@ -505,6 +505,7 @@ import type {
   AppMenuCommand,
   AppZoomCommand,
   AutoUpdatePreferences,
+  AutoUpdatePreferencesPatch,
   KeepAwakeFixResult,
   KeepAwakeLevel,
   KeepAwakeSnapshot,
@@ -17101,8 +17102,8 @@ const adeBridge = {
     ipcRenderer.invoke(IPC.updateGetState),
   updateGetPreferences: (): Promise<AutoUpdatePreferences> =>
     ipcRenderer.invoke(IPC.updateGetPreferences),
-  updateSetPreferences: (preferences: AutoUpdatePreferences): Promise<AutoUpdatePreferences> =>
-    ipcRenderer.invoke(IPC.updateSetPreferences, preferences),
+  updateSetPreferences: (patch: AutoUpdatePreferencesPatch): Promise<AutoUpdatePreferences> =>
+    ipcRenderer.invoke(IPC.updateSetPreferences, patch),
   updateGetInstallImpact: (): Promise<UpdateInstallImpact> =>
     ipcRenderer.invoke(IPC.updateGetInstallImpact),
   updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }): Promise<boolean> =>

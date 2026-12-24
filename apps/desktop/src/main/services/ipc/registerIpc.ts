@@ -1176,6 +1176,7 @@ import {
   resolveSharedTrafficCopContext,
   setSharedAccountRefreshBroker,
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { setDesktopInstallTiming } from "../updates/accountInstallTiming";
 import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
@@ -16230,9 +16231,11 @@ export function registerIpc({
 
   handle(
     IPC.updateSetPreferences,
-    (_event, preferences: unknown): AutoUpdatePreferences => {
-      return getCtx().autoUpdateService?.setPreferences(preferences)
-        ?? { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
+    async (_event, patch: unknown): Promise<AutoUpdatePreferences> => {
+      const { autoUpdateService, logger } = getCtx();
+      return autoUpdateService
+        ? await setDesktopInstallTiming({ patch, account: resolveSharedTrafficCopContext, autoUpdateService, logger })
+        : { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
     },
   );
 

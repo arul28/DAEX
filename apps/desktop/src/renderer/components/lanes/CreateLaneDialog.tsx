@@ -672,7 +672,7 @@ export function CreateLaneDialog({
                       : startSource ? laneStartSentence(createStart, startSource) : null}
                   </span>
                   {newLaneDefaults && startIsDefault ? (
-                    <span className="cl-default" title="New lane and daex lanes create start this way too. Change it in Settings › Lanes › New lanes.">
+                    <span className="cl-default" title="New lane and daex lanes create start this way too. Change it in Settings › Lanes & pull requests.">
                       Project default
                     </span>
                   ) : newLaneDefaults && onMakeStartDefault && startSource && isSavableDefaultLaneStart(createStart) ? (

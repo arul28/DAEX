@@ -104,7 +104,7 @@ export const PROJECT_AI_CONFIG_ACTION = { domain: "ai", action: "updateConfig" }
 type MachineScopeRule = { all: true; except: readonly string[] } | { only: readonly string[] };
 
 /**
- * The `android_emulator` actions of Settings › Android devices that belong to
+ * The `android_emulator` actions of Settings › Simulators › Android emulators that belong to
  * the machine: the SDK, its install and the machine preferences. Lanes and
  * devices need a project. The brain answers them with no project
  * (`androidMachineSettingsService.ts`).

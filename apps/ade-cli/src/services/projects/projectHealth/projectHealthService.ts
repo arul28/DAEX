@@ -1163,7 +1163,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
           area: "storage" as const,
           severity: "info" as const,
           title: `The old copy is still at ${record.originalParkedAt}`,
-          detail: `${record.originalBytes ? `${formatBytes(record.originalBytes)} you can free. ` : ""}Delete it from Settings → Location once the project works here.`,
+          detail: `${record.originalBytes ? `${formatBytes(record.originalBytes)} you can free. ` : ""}Delete it from Settings → This project once the project works here.`,
         }));
       }),
       run("network-share", "The project is on this computer's own drive", async () => {

@@ -12,7 +12,7 @@ import { useDevToolsStorage } from "./useDevToolsStorage";
 import { BRAND } from "../../../../shared/brand";
 
 /**
- * Settings › Android devices › Emulators: every emulator (AVD) on the picked
+ * Settings › Simulators › Android emulators › Emulators: every emulator (AVD) on the picked
  * machine with what it takes on disk, biggest first, and a delete for each one
  * that is not running. The Android pane's own storage list does the same for
  * one lane; this is the machine's whole list, from Settings.

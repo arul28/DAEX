@@ -941,7 +941,9 @@ from the phone, on the same two voices as the desktop
   Gemini key stays on the desktop, so the phone never uses it.
 - **iOS.** `VoiceCallCenter` owns the one call and CallKit: the lock screen, the
   Dynamic Island, AirPods and a car all control it, so there is no Live Activity
-  of ours. CallKit turns the audio session on, never the app. In China, where
+  of ours. CallKit turns the audio session on, never the app; calls start on
+  speaker when no AirPods, Bluetooth, or CarPlay device is connected, and can be
+  switched to the ear speaker at any time. In China, where
   apps may not use CallKit, the app runs the session itself. The app keeps its
   connections in the background until the call is settled.
 - **Ending.** `VoiceCallClock`: 30 seconds of real silence (talking, the voice

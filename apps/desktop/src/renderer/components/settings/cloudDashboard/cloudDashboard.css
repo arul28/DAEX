@@ -351,8 +351,9 @@ html[data-motion="reduced"] .adecd-puffs { display: none; }
 /* ───────────────────────── The page (Cloud 5) ───────────────────────── */
 
 .adecd-card { min-width: 0; }
-/* The title stays on one line; the quiet note beside it is what gives way. */
+/* The title stays on one line; the quiet note beside it gives way or wraps when marked. */
 .adecd-card .kit-card-head { gap: 8px; white-space: nowrap; }
+.adecd-card .kit-card-head:has(> .adecd-head-note[data-wrap]) { flex-wrap: wrap; row-gap: 4px; }
 .adecd-head-note {
   min-width: 0;
   margin-left: 6px;

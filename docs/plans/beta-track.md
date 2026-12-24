@@ -207,7 +207,8 @@ otherwise the newest copy's `<V>`. Every other database must be readable by
 it to false (and records whether it was on). The older build still offers the
 build it left, so the confirmation says not to install it until a newer
 version is out. A build newer than the one left turns automatic install back
-on and drops `wentBackFrom`.
+on and drops `wentBackFrom`. This pause belongs to the one computer: an
+account-wide install choice (`updates.install`) made elsewhere does not end it.
 
 Resolved gaps (Chapters 1 & 2):
 

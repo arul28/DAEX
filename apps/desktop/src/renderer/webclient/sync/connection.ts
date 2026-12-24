@@ -112,7 +112,7 @@ const FULL_INVALIDATION_TABLES = [
   "rebase",
 ] as const;
 export const INVALIDATION_ONLY_V1_HOST_UPDATE_MESSAGE =
-  `Update ${BRAND.NAME} on this computer via Settings → ${BRAND.NAME} service → Check for updates, then retry.`;
+  `Update ${BRAND.NAME} on this computer via Settings → Check for updates, then retry.`;
 
 function invalidationTables(payload: SyncInvalidationBatchPayload): Set<string> {
   if (!payload || typeof payload !== "object") return new Set(FULL_INVALIDATION_TABLES);

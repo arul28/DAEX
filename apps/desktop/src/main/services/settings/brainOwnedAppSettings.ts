@@ -3,7 +3,8 @@ import path from "node:path";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { BRAIN_OWNED_APP_SETTINGS, isBrainOwnedAppSetting, type BrainOwnedAppSetting, type DesktopAppSettingValue } from "../../../shared/desktopAppSettings";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdatePreferences } from "../../../shared/types/core";
+import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdateSwitches, type UpdateInstallTiming } from "../../../shared/types/core";
+import { installTimingFromSwitches, switchesFromInstallTiming } from "../../../shared/updateInstallTiming";
 import {
   BUILT_IN_BROWSER_SEARCH_ENGINES, BUILT_IN_BROWSER_SETTINGS_DEFAULTS,
   BUILT_IN_BROWSER_TAB_LIMIT_MAX, BUILT_IN_BROWSER_TAB_LIMIT_MIN, type BuiltInBrowserSettings,
@@ -59,7 +60,7 @@ function missing(error: unknown): Saved {
   throw error;
 }
 
-export function updateOverrides(values: Saved): Partial<AutoUpdatePreferences> {
+export function updateOverrides(values: Saved): Partial<AutoUpdateSwitches> {
   return {
     ...(values["updates.automatic"] !== undefined ? { automaticInstall: values["updates.automatic"] ?? defaults["updates.automatic"] } : {}),
     ...(values["updates.onlyWhenIdle"] !== undefined ? { onlyWhenIdle: values["updates.onlyWhenIdle"] ?? defaults["updates.onlyWhenIdle"] } : {}),
@@ -72,7 +73,7 @@ function legacyChoice(file: string, key: BrainOwnedAppSetting): DesktopAppSettin
   let state;
   try {
     state = JSON.parse(fs.readFileSync(file, "utf8")) as {
-      autoUpdatePreferences?: Partial<AutoUpdatePreferences>;
+      autoUpdatePreferences?: Partial<AutoUpdateSwitches>;
       builtInBrowserSettings?: Partial<BuiltInBrowserSettings>;
     };
   } catch (error) {
@@ -112,17 +113,31 @@ export function brainOwnedAppSettings(adeDir = path.resolve(process.env.ADE_HOME
       if (changed) writeFileAtomic(file, JSON.stringify(values), { mode: 0o600, fsync: true, renameOnly: true });
     }, { strict: true });
   };
+  const get = (key: BrainOwnedAppSetting, desktopStatePath?: () => string | null) => {
+    const saved = read()[key];
+    if (saved !== undefined) return saved ?? defaults[key];
+    const legacy = desktopStatePath?.();
+    return (legacy && legacyChoice(legacy, key)) ?? defaults[key];
+  };
   return {
     read,
     patch,
-    get(key: BrainOwnedAppSetting, desktopStatePath?: () => string | null) {
-      const saved = read()[key];
-      if (saved !== undefined) return saved ?? defaults[key];
-      const legacy = desktopStatePath?.();
-      return (legacy && legacyChoice(legacy, key)) ?? defaults[key];
-    },
+    get,
     set: (key: BrainOwnedAppSetting, value: DesktopAppSettingValue | undefined) => patch({ [key]: value }),
     clear: (key: BrainOwnedAppSetting) => patch({ [key]: undefined }),
+    getInstallTiming: (desktopStatePath?: () => string | null): UpdateInstallTiming => installTimingFromSwitches({
+      automaticInstall: get("updates.automatic", desktopStatePath) === true,
+      onlyWhenIdle: get("updates.onlyWhenIdle", desktopStatePath) === true,
+    }),
+    /** Kept as the two switches it replaced, which every build and the brain read. */
+    setInstallTiming(timing: UpdateInstallTiming) {
+      if (timing === "manual") {
+        patch({ "updates.automatic": false });
+        return;
+      }
+      const switches = switchesFromInstallTiming(timing);
+      patch({ "updates.automatic": switches.automaticInstall, "updates.onlyWhenIdle": switches.onlyWhenIdle });
+    },
     async readUpdatesPreferences() {
       return updateOverrides(await fs.promises.readFile(file, "utf8").then(parse, missing));
     },

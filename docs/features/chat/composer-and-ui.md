@@ -165,7 +165,7 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
   branch pattern's custom `{variables}`, typed or filled by **Auto-fill**,
   which runs `agentChat.resolveBranchVars` on the lane's machine). An agent
   variable left empty stays the lane agent's to fill. The dialog's quiet
-  **Change naming pattern…** link closes it and opens Settings › Lanes › New
+  **Change naming pattern…** link closes it and opens Settings › Lanes & pull requests › New
   lanes › Branch names (`lanes-git.new-lane-branch-pattern`).
 - Shelf chrome is `.ade-chat-launch-shelf` in `renderer/index.css`. Keep its
   margin and padding in that CSS rule (Tailwind arbitrary values with CSS vars

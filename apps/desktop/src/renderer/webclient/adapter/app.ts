@@ -4,6 +4,7 @@ import {
   type AppResourceUsageSnapshot,
   type AppWelcomeVideoState,
   type AutoUpdatePreferences,
+  type AutoUpdatePreferencesPatch,
   type AutoUpdateSnapshot,
   type ProjectInfo,
   type UpdateInstallImpact,
@@ -316,11 +317,11 @@ export const webUpdateMethods = {
       autoApplySuppressedUntil: null,
     };
   },
-  async updateGetPreferences() {
+  async updateGetPreferences(): Promise<AutoUpdatePreferences> {
     return { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
   },
-  async updateSetPreferences(preferences: AutoUpdatePreferences) {
-    return preferences;
+  async updateSetPreferences(_patch: AutoUpdatePreferencesPatch): Promise<AutoUpdatePreferences> {
+    return { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
   },
   async updateGetInstallImpact(): Promise<UpdateInstallImpact> {
     // A browser installs nothing and cannot see what a machine is running.

@@ -636,7 +636,7 @@ export function pushWorkGithubProblem(lanes: ReadonlyArray<{ state: string; reas
 export function pushWorkGithubMessage(problem: "refused" | "unreachable", outcome: "kept" | "unknown"): string {
   if (problem === "refused") {
     return outcome === "kept"
-      ? "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › GitHub) can't reach it. Fix that, then try again."
+      ? "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › Integrations › GitHub) can't reach it. Fix that, then try again."
       : "GitHub refused this computer access to the lane's repository, so DAEX can't tell what isn't on GitHub.";
   }
   return outcome === "kept"

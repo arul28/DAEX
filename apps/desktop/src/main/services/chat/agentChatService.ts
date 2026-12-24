@@ -79684,7 +79684,7 @@ export function createAgentChatService(args: {
     const apiKey = getCursorSdkApiKey();
     if (!apiKey) {
       throw new Error(
-        "Cursor SDK chat requires a Cursor API key. Add a Cursor key in Settings > AI Providers or set CURSOR_API_KEY.",
+        "Cursor SDK chat requires a Cursor API key. Add a Cursor key in Settings > Providers or set CURSOR_API_KEY.",
       );
     }
 
@@ -81754,7 +81754,7 @@ export function createAgentChatService(args: {
     const apiKey = getCursorSdkApiKey();
     if (!apiKey) {
       throw new Error(
-        "Cursor Cloud requires a Cursor API key. Add a Cursor key in Settings > AI Providers or set CURSOR_API_KEY.",
+        "Cursor Cloud requires a Cursor API key. Add a Cursor key in Settings > Providers or set CURSOR_API_KEY.",
       );
     }
 
@@ -84239,10 +84239,10 @@ export function createAgentChatService(args: {
             }
           })();
           const signInMessage = token.off
-            ? `${serverName} needs a sign-in, but ${registryName} is off here in ${BRAND.NAME}'s MCP servers. Turn it on in Settings → MCP servers, then start a new chat.`
+            ? `${serverName} needs a sign-in, but ${registryName} is off here in ${BRAND.NAME}'s MCP servers. Turn it on in Settings → Integrations → MCP servers, then start a new chat.`
             : token.registryConfigured
-              ? `${serverName} needs a sign-in. Sign in to ${registryName} from Settings → MCP servers, then start a new chat.`
-              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → MCP servers: Import, or Add with ${shownUrl}) and sign in once — every agent will use it.`;
+              ? `${serverName} needs a sign-in. Sign in to ${registryName} from Settings → Integrations → MCP servers, then start a new chat.`
+              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → Integrations → MCP servers: Import, or Add with ${shownUrl}) and sign in once — every agent will use it.`;
           const key = `${chatId}:${serverUrl || serverName}`;
           if (!copilotMcpAuthNotices.has(key)) {
             copilotMcpAuthNotices.add(key);
@@ -84255,7 +84255,7 @@ export function createAgentChatService(args: {
           copilotMcpAuthNotices.add(key);
           emitChatEvent(target, {
             type: "system_notice", noticeKind: "warning", severity: "warning",
-            message: `${serverName} needs a sign-in. Sign in from Settings → MCP servers, then reconnect the chat.`,
+            message: `${serverName} needs a sign-in. Sign in from Settings → Integrations → MCP servers, then reconnect the chat.`,
           });
         }
         return { kind: "cancelled" };

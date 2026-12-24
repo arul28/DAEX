@@ -12,7 +12,7 @@ import { GIB } from "../shared/appleDeviceSettings";
 import { mockDelay, mockParam } from "./browserMockAndroidUtil";
 
 /*
- * The browser preview's machine preferences (Settings › Android devices):
+ * The browser preview's machine preferences (Settings › Simulators › Android emulators):
  * one in-memory set per machine, keyed by the pin (none = this machine), as
  * each brain keeps its own. A write to this machine emits
  * `android.preferences.changed` (the mock's one event bus has no machines).

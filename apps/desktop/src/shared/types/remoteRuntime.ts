@@ -1,4 +1,4 @@
-import type { ProjectIcon } from "./core";
+import type { ProjectIcon, UpdateWaitingFor } from "./core";
 import type { SyncPairingHostIdentity, UpdateBlockHolder } from "./sync";
 
 import type { SlowLinkPreference, SlowLinkStatus } from "../slowLinkMode";
@@ -159,6 +159,10 @@ export type RemoteRuntimeConnectResult = {
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** The update that machine downloaded and has not installed yet. Null when none, or its brain is older. */
+  updateReadyVersion?: string | null;
+  /** Why it has not. */
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
@@ -430,6 +434,10 @@ export type RemoteRuntimeConnectionStatus = {
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** The update that machine downloaded and has not installed yet. Null when none, or its brain is older. */
+  updateReadyVersion?: string | null;
+  /** Why it has not. */
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;

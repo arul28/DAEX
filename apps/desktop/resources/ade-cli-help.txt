@@ -2211,7 +2211,7 @@ Android Emulator
 
   Only the user installs the SDK, accepts Google's licences, stops an
   install or picks the SDK folder, in the DAEX desktop app: the setup card in
-  the Android tool, or Settings › Android devices. DAEX never accepts a
+  the Android tool, or Settings › Simulators › Android emulators. DAEX never accepts a
   licence. `sdk install`, `sdk use` and `sdk cancel` refuse a terminal.
   The user also installs and removes system images, in the device picker's
   System images. `sdk install --image <id>` and `sdk remove --image <id>`

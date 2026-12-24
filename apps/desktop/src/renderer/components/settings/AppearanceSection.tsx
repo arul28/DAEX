@@ -19,7 +19,6 @@ import {
 } from "../../state/appStore";
 import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
 import { usePageKeydown } from "../app/usePageKeydown";
-import { FOCUS_GRID_MAX_CHATS_OPTIONS } from "../../state/appearanceStore";
 import type {
   ChatChromeTint,
   ChatShellGeometry,
@@ -58,7 +57,6 @@ import { backdropThemeFromScene } from "../../scene/scenePalette";
 import { MiniChrome, SANS_FONT_LABELS, UserSceneThumb, gradientSceneBackground } from "./appearanceArt";
 import { AppearanceScheduleSettings } from "./AppearanceScheduleSettings";
 import { SharedSettingsButton } from "./where/SharedSettingsButton";
-import { NewChatPageSettings } from "../projectDashboard/NewChatPageSettings";
 import { setStreamerMode, useStreamerMode, useStreamerModeWindowOnly } from "../../lib/streamerMode";
 import "./AppearanceSection.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
@@ -74,29 +72,6 @@ import { BRAND } from "../../../shared/brand";
  * small ADE window painted with the real theme tokens and the active scene.
  * On a narrow window the preview moves above the choices.
  */
-
-export const COPY_POSITION_META: Record<CodeBlockCopyButtonPosition, { label: string; hint: string }> = {
-  top: { label: "Top", hint: "Pinned to the corner" },
-  bottom: { label: "Bottom", hint: "Easier after scrolling" },
-  auto: { label: "Auto-float", hint: "Follows the viewport" },
-};
-
-export const TRANSCRIPT_DENSITY_LABEL: Record<ChatTranscriptDensity, string> = {
-  compact: "Compact",
-  comfortable: "Comfortable",
-  spacious: "Spacious",
-};
-
-export const CHAT_CHROME_TINT_LABEL: Record<ChatChromeTint, string> = {
-  neutral: "No tint",
-  colored: "Colored",
-};
-
-export const SHELL_GEOMETRY_LABEL: Record<ChatShellGeometry, string> = {
-  soft: "Soft",
-  default: "Default",
-  sharp: "Sharp",
-};
 
 const SANS_SPECIMENS: { value: InterfaceSansFont; label: string; stack: string }[] = [
   { value: "geist", label: SANS_FONT_LABELS.geist, stack: '"Geist", system-ui, sans-serif' },
@@ -298,28 +273,6 @@ export function AppearanceSection() {
               </div>
               <SettingsToggle label="Streamer mode" checked={streamerMode} onChange={setStreamerMode} />
             </div>
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="new-chat-page" title="New chat page" hint="Where the prompt box goes, and widgets for this project.">
-            <NewChatPageSettings />
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="focus-grid-chats" title="Focus grid">
-            <ModernRow
-              title="Chats per page"
-              hint="Automatic fits as many as stay readable."
-              control={(
-                <SettingsSelect
-                  ariaLabel="Focus grid chats per page"
-                  value={interfacePreferences.focusGridMaxChats == null ? "auto" : String(interfacePreferences.focusGridMaxChats)}
-                  onChange={(next) => setInterfacePreferences({ focusGridMaxChats: next === "auto" ? null : Number(next) })}
-                  options={[
-                    { value: "auto", label: "Automatic" },
-                    ...FOCUS_GRID_MAX_CHATS_OPTIONS.map((count) => ({ value: String(count), label: `Up to ${count}` })),
-                  ]}
-                />
-              )}
-            />
           </ModernSection>
 
           <ModernSection group="Terminal" anchor="terminal-text" title="Terminal" hint="Work terminals, lane shells and the chat drawer.">
