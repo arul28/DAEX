@@ -136,25 +136,26 @@ ssh -S "$CTL" -O exit root@colab 2>/dev/null || true
 When a `ControlMaster` socket (`$CTL`) is already open, route `rsync` and `ssh` through `-S "$CTL"` instead of opening a second `ProxyCommand` (which hits `HTTP 429`):
 
 ```bash
-# Cleanest way to upload tracked repo source (respects .gitignore, skips .env/keys):
+# 1. Sync current working tree (includes uncommitted edits, honors .gitignore AND !exceptions
+#    such as tracked lockfiles, and keeps local secrets off Colab). Uses active ControlMaster ($CTL):
+git ls-files -z --cached --others --exclude-standard \
+  | python3 -c 'import os,sys; [sys.stdout.buffer.write(p+b"\0") for p in sys.stdin.buffer.read().split(b"\0") if p and os.path.lexists(p)]' \
+  | rsync -rlz --from0 --files-from=- \
+      --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' --exclude='.ade' \
+      -e "ssh -S $CTL" ./ root@colab:/content/work/
+
+# 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits):
 git archive --format=tar HEAD \
   | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
 
-# Directory tar upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
-# requires no active ControlMaster if using bare `colab ssh`, or pipe to `ssh -S "$CTL" root@colab`):
+# 3. Non-git directory tar upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
+#    requires no active ControlMaster if using bare `colab ssh`, or pipe to `ssh -S "$CTL" root@colab`):
 COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
   --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
   -C ./my-dir -cf - . \
   | colab ssh -s "$SESS" -- 'mkdir -p /content/work && tar -C /content/work -xf -'
 
-# Incremental rsync over an active ControlMaster socket (-rlz avoids macOS 501:staff ownership,
-# --filter=':- .gitignore' + explicit excludes keep local secrets off Colab):
-rsync -rlz --filter=':- .gitignore' --exclude='.git' --exclude='node_modules' --exclude='.ade' \
-  --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
-  -e "ssh -S $CTL" \
-  ./my-dir/ root@colab:/content/work/
-
-# Pull artifacts back (always create the local directory first so extraction never fails):
+# 4. Pull artifacts back (always create the local directory first so extraction never fails):
 mkdir -p ./local-out
 ssh -S "$CTL" root@colab 'tar -C /content/out -cf - .' | tar -C ./local-out -xf -
 ```
