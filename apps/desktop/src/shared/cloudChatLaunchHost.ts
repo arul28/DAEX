@@ -293,7 +293,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     const { snapshot } = record;
     if (held.get(snapshot.launchId) !== record) return;
     snapshot.sequence += 1;
-    // One this app only found ended when the server says so, not when this app first saw it.
+    // The list shows this time: for one this app only found, when it ended.
     snapshot.updatedAt = (!record.launch && snapshot.endedAt) || nowIso();
     snapshot.queuedMessages = [...record.brainQueued, ...stillHere(record)];
     emit({ type: "launch-updated", launch: served(record) }, record);
@@ -365,14 +365,14 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     record.chatReadyAt = null;
   };
 
-  const fail = (record: HeldLaunch, error: unknown): void => {
+  const fail = (record: HeldLaunch, error: unknown, endedAt = nowIso()): void => {
     const { snapshot } = record;
     const sentence = messageOf(error);
     const stage = failingChatLaunchStage(snapshot);
     if (stage) setChatLaunchStage(snapshot, stage, "failed", nowIso(), { error: sentence });
     snapshot.phase = "failed";
     snapshot.error = sentence;
-    snapshot.endedAt = nowIso();
+    snapshot.endedAt = endedAt;
     if (error instanceof LaunchFailure) {
       if (error.refusal) snapshot.cloud.refusal = error.refusal;
       if (error.fix) snapshot.cloud.fix = error.fix;
@@ -608,18 +608,20 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     }
     if (server.state === "failed") {
       const failure = new LaunchFailure(cloudLaunchFailureSentence(server));
+      // One this app only found can have failed long before this app saw it.
+      const failedAt = record.launch ? undefined : new Date(server.updatedAt).toISOString();
       if (record.launch && moved) deps.onStartFailed?.(null);
       if (!state.instanceId || !cloudLaunchAgentBegan(server)) {
         // Its lane is there: the card offers to start without the setup, and only that press reaches the computer (`startNow`).
         snapshot.laneCreated = cloudLaunchSetupFailed(server);
-        fail(record, failure);
+        fail(record, failure, failedAt);
         return true;
       }
       // Its agent began: the computer's own launch is the one to hold, so Retry reaches the computer.
       const { attempt } = record;
       if (changed) publish(record);
       void bind(record).then(() => {
-        if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure);
+        if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure, failedAt);
       });
       return true;
     }
@@ -1036,7 +1038,6 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (!snapshot) return;
     const record = hold(snapshot, { launch: null, sources: null, pin: null });
     take(record, server);
-    if (record.snapshot.endedAt) record.snapshot.endedAt = new Date(server.updatedAt).toISOString();
     // These rows ended before this tab looked, so it has no times for them.
     for (const stage of record.snapshot.stages) if (isFinishedStage(stage) || stage.status === "failed") stage.startedAt = stage.endedAt = null;
     publish(record);
