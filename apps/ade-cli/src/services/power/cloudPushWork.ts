@@ -4,7 +4,8 @@
  * counted, since its branch is usually the default one, and so is a local
  * branch that no lane names (`unownedBranches.ts`) and a staged version that a
  * lane's files no longer hold. Before a push commits such a lane's files, that
- * version is put on a branch of its own, which is never pushed.
+ * version is put on a branch of its own, which is never pushed. Stashes are
+ * only counted, since no push carries one: the caller saves or names them.
  */
 
 import type { AdeRuntime } from "../../bootstrap";
@@ -16,6 +17,7 @@ import { readStagedVersionCommit, stagedBranchName } from "../../../../desktop/s
 import { localBranchNamesOfLaneRef } from "../../../../desktop/src/shared/laneBaseResolution";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
+import { STASH_ID_PREFIX, readStashes } from "../cloudChats/cloudLaneBackup";
 import { freezeCloudComputerForMoveDelete } from "./cloudDeleteFreeze";
 import { MOVE_DELETE_WAITS_FOR } from "./cloudKeepAwake";
 import { checkPushForSecrets, type PushSecretCheck } from "./cloudPushSecretCheck";
@@ -69,7 +71,7 @@ export type CloudPushWorkFailReason = "github_refused" | "github_unreachable" | 
  * lane it couldn't read is `failed`. An older ADE left it out; its `clean`
  * primary lane may still hold unpushed commits, so the server trusts only this.
  */
-export type CloudPushWorkResult = { readsRemotes: true; pushed: number; failed: number; skipped: number; lanes: CloudPushWorkLane[] };
+export type CloudPushWorkResult = { readsRemotes: true; pushed: number; failed: number; skipped: number; stashes: number; lanes: CloudPushWorkLane[] };
 
 const GITHUB_REFUSED_KINDS: ReadonlySet<string> = new Set(["auth_failed", "permission_denied", "repository_not_found"]);
 const GITHUB_UNREACHABLE = /could not resolve host|failed to connect|connection (timed out|refused|reset)|timed out|network is unreachable/i;
@@ -184,7 +186,7 @@ export async function pushCloudComputerWork(args: {
       args.logger?.warn("cloud.push_work_identity_failed", { error: errorText(error) });
     });
   }
-  const tally: CloudPushWorkResult = { readsRemotes: true, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+  const tally: CloudPushWorkResult = { readsRemotes: true, pushed: 0, failed: 0, skipped: 0, stashes: 0, lanes: [] };
   for (const load of args.projects) {
     try {
       const runtime = await load();
@@ -271,6 +273,7 @@ export async function pushCloudComputerWork(args: {
       for (const { name, tip, ahead } of branches) {
         tally.lanes.push({ laneId: unownedBranchId(runtime.projectRoot, name, tip), laneName: name, branchRef: name, primary: false, dirty: false, ahead, state: "unpushed" });
       }
+      tally.stashes += (await readStashes(runtime.projectRoot)).length;
     } catch (error) {
       // A project that couldn't be read wasn't saved; the tally must not say it was.
       tally.failed += 1;
@@ -279,6 +282,41 @@ export async function pushCloudComputerWork(args: {
   }
   args.logger?.info("cloud.push_work", { pushed: tally.pushed, failed: tally.failed, skipped: tally.skipped, check: args.check === true });
   return tally;
+}
+
+/**
+ * The answer of `work-state`: the stashes as one more line, so that each app, an older one too, names them before a
+ * delete. The server's free leaves the line out by its id (`frees.ts`): the computer saved its stashes with the push.
+ */
+export function withStashLine(tally: CloudPushWorkResult): CloudPushWorkResult {
+  if (tally.stashes === 0) return tally;
+  const laneName = `${tally.stashes} ${tally.stashes === 1 ? "stash" : "stashes"}, only on this computer`;
+  return { ...tally, lanes: [...tally.lanes, { laneId: `${STASH_ID_PREFIX}all`, laneName, branchRef: "", primary: false, dirty: true, ahead: 0, state: "unpushed" }] };
+}
+
+/** `ade cloud push-work` answers within 150 s in all (`buildCloudPushWorkPlan`). */
+const PUSH_WITH_SAVE_MS = 130_000;
+
+/**
+ * The end of a push: a free deletes the computer after it, so its stashes are saved now. One that can never be stored
+ * stops nothing (`cloudLaneBackup.ts`); a save that didn't go through counts as failed, so the computer stays.
+ */
+export async function saveStashesAfterPush(
+  tally: CloudPushWorkResult,
+  startedAt: number,
+  save: ((budgetMs: number) => Promise<{ backups: { state: string } | null }>) | null,
+  logger?: Logger,
+): Promise<CloudPushWorkResult> {
+  if (tally.stashes === 0 || tally.failed > 0) return tally;
+  const leftMs = Math.max(5_000, Math.min(60_000, startedAt + PUSH_WITH_SAVE_MS - Date.now()));
+  let timer: NodeJS.Timeout | undefined;
+  const saved = await Promise.race([
+    save?.(leftMs).catch(() => null) ?? null,
+    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), leftMs); }),
+  ]).finally(() => clearTimeout(timer));
+  if (saved?.backups?.state === "current") return tally;
+  logger?.warn("cloud.push_work_stashes_unsaved", { stashes: tally.stashes });
+  return { ...tally, failed: 1 };
 }
 
 /**

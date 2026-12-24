@@ -279,7 +279,8 @@ async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Ste
   const github = githubFailure(tally.lanes);
   if (github) return github;
   if (tally.failed > 0) return { kind: "fail", error: "DAEX couldn't read every project on this computer, so it stays. Try again." };
-  const left = tally.lanes.filter((lane) => lane.state === "unpushed" || lane.state === "failed");
+  // The computer saved its stashes with the push, so they don't keep it.
+  const left = tally.lanes.filter((lane) => (lane.state === "unpushed" || lane.state === "failed") && !lane.laneId.startsWith("branch:stash-"));
   const lanes = left.filter((lane) => !isBranchWithoutLane(lane));
   if (left.length > 0 && lanes.length === 0) return { kind: "fail", error: branchesWithoutLaneError(left) };
   if (left.length > 0) return { kind: "fail", error: `Work changed on this computer while DAEX pushed it${laneNamesOf(lanes)}, so it stays. Try again.` };

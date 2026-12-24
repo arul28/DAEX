@@ -10302,6 +10302,13 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     expect(await keptLanes()).toEqual([expect.objectContaining({ laneId: "lane-1", branchRef: "ade/fix-login" })]);
   });
 
+  it("frees a computer whose stashes were saved with the push", async () => {
+    shell.check = JSON.stringify({ pushed: 0, failed: 0, skipped: 0, stashes: 1, lanes: [lane("clean"), lane("unpushed", { laneId: "branch:stash-all", laneName: "1 stash, only on this computer", branchRef: "", dirty: true })] });
+    expect((await start()).status).toBe(201);
+    await drive();
+    expect(await record()).toEqual(expect.objectContaining({ state: "done", laneKept: true, error: null }));
+  });
+
   it("deleting the kept lane deletes its chats under every computer they were filed under, and no other lane's", async () => {
     harness.env.CLOUD_CHATS = memoryBucket();
     expect((await start()).status).toBe(201);

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
+import { pushCloudComputerWork, saveStashesAfterPush, withStashLine } from "../power/cloudPushWork";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
 import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
@@ -678,6 +679,20 @@ describe("lane backups", () => {
     expect([git(target, "show", ":README.md"), fs.readFileSync(path.join(target, "README.md"), "utf8"), fs.readFileSync(path.join(target, "two.txt"), "utf8")]).toEqual(["two staged", "two edited\n", "two untracked\n"]);
     await restore();
     expect(list(target)).toEqual(list(source).slice(3));
+  }, TEST_TIMEOUT_MS);
+
+  it("a push counts the stashes and fails when they were not saved, so a free keeps the computer", async () => {
+    const { source } = seedOrigin();
+    write(source, "README.md", "an idea\n");
+    git(source, "stash", "push", "-q");
+    const project = { projectRoot: source, laneService: { invalidateListCache: () => {}, list: async () => [] }, gitService: {} };
+    const tally = await pushCloudComputerWork({ projects: [async () => project as never] });
+    expect(tally).toMatchObject({ stashes: 1, failed: 0 });
+    const end = (state: string) => saveStashesAfterPush(tally, Date.now(), async () => ({ backups: { state } }));
+    expect(await end("current")).toEqual(tally);
+    expect(await end("failed")).toMatchObject({ failed: 1 });
+    // The server's free knows the line by this id.
+    expect(withStashLine(tally).lanes.at(-1)).toMatchObject({ laneId: "branch:stash-all", laneName: "1 stash, only on this computer", state: "unpushed" });
   }, TEST_TIMEOUT_MS);
 
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {

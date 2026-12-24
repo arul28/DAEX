@@ -135,7 +135,7 @@ const READ_ENV: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROM
  */
 const KEPT_COMMITS_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}kept-`;
 /** A stash, named by its commit. */
-const STASH_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}stash-`;
+export const STASH_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}stash-`;
 const STASH_TITLE = "Stash: ";
 /** An entry of its own for work that no lane's backup carries. It comes back as a branch. */
 const isBranchCopy = (laneId: string): boolean => laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) || laneId.startsWith(STAGED_VERSION_ID_PREFIX);
@@ -355,7 +355,7 @@ const savedFilesOf = (cwd: string, save: DeletedLaneSnapshot): Promise<string> =
   save.baseCommit ? readSavedTreeSha({ repoPath: cwd, commit: save.commit, base: save.baseCommit }) : git(cwd, ["rev-parse", `${save.commit}^{tree}`]);
 
 /** The repository's stashes, the newest first, each with git's own words for it. */
-async function readStashes(cwd: string): Promise<Array<{ tip: string; words: string }>> {
+export async function readStashes(cwd: string): Promise<Array<{ tip: string; words: string }>> {
   const listed = (await git(cwd, ["stash", "list", "--format=%H %gs"], GIT_NO_LAZY_FETCH_ENV)).split("\n")
     .map((line) => ({ tip: line.split(" ", 1)[0]!, words: line.slice(line.indexOf(" ") + 1) })).filter(({ tip }) => SHA.test(tip));
   return [...new Map(listed.map((stash) => [stash.tip, stash])).values()];
