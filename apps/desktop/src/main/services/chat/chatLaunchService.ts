@@ -132,7 +132,7 @@ type AgentChatServiceLike = {
   emitAdeCard: (args: { sessionId: string; card: AdeCardPayload }) => Promise<void>;
   subscribeToEvents: (callback: (event: AgentChatEventEnvelope) => void) => () => void;
   generateAutoLaneIdentity?: (args: AgentChatSuggestLaneNameArgs) => Promise<AutoLaneIdentitySuggestion>;
-  getChatTranscript?: (args: { sessionId: string; limit?: number }) => Promise<{ entries: Array<{ role: string; text?: string; displayText?: string }> }>;
+  getChatTranscript?: (args: { sessionId: string; limit?: number }) => Promise<{ entries: Array<{ role: string }> }>;
 };
 
 export type ChatLaunchBaseResolution = {
@@ -1687,14 +1687,6 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       .map((record) => cloneSnapshot(record.snapshot))
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
 
-  /** Whether a launch's chat holds, or waits for, anything but the launch's own first message (unread counts as yes). */
-  const chatHoldsMore = async (record: LaunchRecord, sessionId: string): Promise<boolean> => {
-    const opening = record.chat?.message;
-    const transcript = await deps.agentChatService.getChatTranscript?.({ sessionId, limit: 2 }).catch(() => null);
-    return record.snapshot.queuedMessages.length > 0 || !transcript || transcript.entries.length > 1 || transcript.entries.some((entry) =>
-      entry.role !== "user" || (entry.displayText ?? entry.text)?.trim() !== (opening?.displayText ?? opening?.text)?.trim());
-  };
-
   /**
    * Delete whatever a cancelled launch created. Flags flip only once their
    * deletion succeeded. `final` is false for the pass that runs while the
@@ -1702,7 +1694,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
    * expected (the lane is still being made) and the pass after the pipeline
    * settles tries again, so only a final failure is an error.
    */
-  const cleanupCancelled = async (record: LaunchRecord, opts: { final: boolean; keepLane?: boolean }): Promise<string[]> => {
+  const cleanupCancelled = async (record: LaunchRecord, opts: { final: boolean; keepLane: boolean }): Promise<string[]> => {
     const failures: string[] = [];
     // Closed kinds for the log: the failure text holds paths and branch names.
     const failureKinds: string[] = [];
@@ -1716,7 +1708,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       if (!expectedErrorKind(error)) unexpectedFailure = true;
     };
     const sessionId = record.snapshot.sessionId;
-    if (record.snapshot.sessionCreated && sessionId && !(opts.keepLane && await chatHoldsMore(record, sessionId))) {
+    if (record.snapshot.sessionCreated && sessionId && !opts.keepLane) {
       try {
         await deps.agentChatService.deleteSession({ sessionId });
         record.snapshot.sessionCreated = false;
@@ -1753,7 +1745,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     return failures;
   };
 
-  /** `keepLane`: the person cancelled the launch elsewhere (DAEX Cloud), so a finished lane stays, and a chat with a person's message too. */
+  /** `keepLane`: the person cancelled the launch elsewhere (DAEX Cloud). Only the start stops; a finished lane and its chat stay. */
   const cancel = async (args: ChatLaunchIdArgs, { keepLane = false }: { keepLane?: boolean } = {}): Promise<ChatLaunchSnapshot | null> => {
     const launchId = requireLaunchId(args?.launchId);
     const record = records.get(launchId);
