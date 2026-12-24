@@ -4070,6 +4070,13 @@ final class WorkComposerPastingTextView: UITextView {
   var onTraitsChange: (() -> Void)?
   /// The field's placeholder, sized with the text on a text size change.
   weak var placeholderLabel: UILabel?
+  /// False while the composer is locked. `isEditable` stays true for the life
+  /// of the view: writing it makes UIKit resign the field, and a resign inside
+  /// a SwiftUI update hung the app (Sentry ADE-IOS-3S).
+  var allowsEditing: () -> Bool = { true }
+  /// The field was laid out at another width (first layout, rotation, fold).
+  var onWidthChange: (() -> Void)?
+  private var laidOutWidth: CGFloat = 0
   private var traitRegistration: (any UITraitChangeRegistration)?
 
   private var pastedImages: [UIImage] {
@@ -4093,7 +4100,22 @@ final class WorkComposerPastingTextView: UITextView {
     }
   }
 
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    guard bounds.width != laidOutWidth else { return }
+    laidOutWidth = bounds.width
+    onWidthChange?()
+  }
+
+  override var accessibilityTraits: UIAccessibilityTraits {
+    get { allowsEditing() ? super.accessibilityTraits : super.accessibilityTraits.union(.notEnabled) }
+    set { super.accessibilityTraits = newValue }
+  }
+
   override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+    if action == #selector(paste(_:)) || action == #selector(cut(_:)), !allowsEditing() {
+      return false
+    }
     if action == #selector(paste(_:)),
        onPasteImages != nil,
        UIPasteboard.general.hasImages {
@@ -4103,6 +4125,7 @@ final class WorkComposerPastingTextView: UITextView {
   }
 
   override func paste(_ sender: Any?) {
+    guard allowsEditing() else { return }
     let images = pastedImages
     if !images.isEmpty,
        onPasteImages?(images) == true {
@@ -4126,7 +4149,8 @@ final class WorkComposerPastingTextView: UITextView {
   }
 
   override func cut(_ sender: Any?) {
-    guard let serializeRange, selectedRange.length > 0, isEditable else {
+    guard allowsEditing() else { return }
+    guard let serializeRange, selectedRange.length > 0 else {
       super.cut(sender)
       return
     }
@@ -4134,6 +4158,104 @@ final class WorkComposerPastingTextView: UITextView {
     // Through the normal input path, so the delegate sees the deletion and an
     // attachment pill takes its attachment with it.
     deleteBackward()
+  }
+}
+
+/// Counts edits to a composer field's storage, so a measured height is known to
+/// be for the text on screen.
+private final class WorkComposerStorageEdits: NSObject, NSTextStorageDelegate {
+  private(set) var count = 0
+
+  func textStorage(
+    _ textStorage: NSTextStorage,
+    didProcessEditing editedMask: NSTextStorage.EditActions,
+    range editedRange: NSRange,
+    changeInLength delta: Int
+  ) {
+    count &+= 1
+  }
+}
+
+/// How tall a composer field's text is. SwiftUI asks for the size several times
+/// in one layout pass, so each answer is kept until the text, the width or the
+/// font changes.
+@MainActor
+private final class WorkComposerFieldMeasure {
+  private struct Key: Equatable {
+    let edits: Int
+    let width: CGFloat
+    let fontSize: CGFloat
+  }
+
+  private let edits = WorkComposerStorageEdits()
+  private var key: Key?
+  private var height: CGFloat = 0
+
+  func attach(to storage: NSTextStorage) {
+    storage.delegate = edits
+  }
+
+  func textHeight(of textView: UITextView, width: CGFloat) -> CGFloat {
+    let next = Key(edits: edits.count, width: width, fontSize: textView.font?.pointSize ?? 0)
+    if next != key {
+      key = next
+      height = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+    }
+    return height
+  }
+
+  /// The size SwiftUI gives the field, in the same pass that shows its text.
+  func size(
+    for proposal: ProposedViewSize,
+    of textView: UITextView,
+    heights: ClosedRange<CGFloat>
+  ) -> CGSize {
+    let proposed = proposal.width ?? textView.bounds.width
+    // A stack probes with no width and with an endless one. Neither is the
+    // width the field gets, so they are not worth a measurement.
+    let width = min(max(proposed, 0), UIView.layoutFittingExpandedSize.width)
+    guard width > 1, width < UIView.layoutFittingExpandedSize.width else {
+      return CGSize(width: width, height: min(max(height, heights.lowerBound), heights.upperBound))
+    }
+    let fitting = textHeight(of: textView, width: width)
+    return CGSize(width: width, height: min(max(fitting, heights.lowerBound), heights.upperBound))
+  }
+}
+
+/// The composer field at its own height, cut from the top to one whole line as
+/// the card folds. The text is never laid out again for the fold, and the
+/// height moves with the fold's animation.
+struct WorkComposerFoldedFieldLayout: Layout {
+  /// 0 is open, 1 is folded.
+  var fold: CGFloat
+  let foldedHeight: CGFloat
+
+  @MainActor
+  init(collapsed: Bool) {
+    fold = collapsed ? 1 : 0
+    // Exactly one whole line, without the 8pt slack the field adds to its own
+    // limit: that slack sliced the next line across the bottom of the card.
+    foldedHeight = workComposerFoldedFieldHeight(lineHeight: workComposerBodyFont().lineHeight)
+  }
+
+  var animatableData: CGFloat {
+    get { fold }
+    set { fold = newValue }
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let field = subviews.first else { return .zero }
+    let size = field.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+    let folded = min(size.height, foldedHeight)
+    return CGSize(width: size.width, height: max(0, size.height + (folded - size.height) * fold))
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(
+      at: bounds.origin,
+      anchor: .topLeading,
+      proposal: ProposedViewSize(width: bounds.width, height: nil)
+    )
   }
 }
 
@@ -4205,13 +4327,15 @@ private final class WorkComposerPillInteractionController: NSObject, UIContextMe
           UIPasteboard.general.string = token
         })
       }
-      children.append(UIAction(
-        title: attachmentId == nil ? "Remove" : "Remove attachment",
-        image: UIImage(systemName: "trash"),
-        attributes: .destructive
-      ) { _ in
-        self?.engine?.removePill(at: range)
-      })
+      if (self?.textView as? WorkComposerPastingTextView)?.allowsEditing() ?? true {
+        children.append(UIAction(
+          title: attachmentId == nil ? "Remove" : "Remove attachment",
+          image: UIImage(systemName: "trash"),
+          attributes: .destructive
+        ) { _ in
+          self?.engine?.removePill(at: range)
+        })
+      }
       return UIMenu(children: children)
     }
   }
@@ -4288,7 +4412,6 @@ private func workComposerMakeTextKit1TextView() -> (WorkComposerPastingTextView,
 struct WorkPlainComposerTextView: UIViewRepresentable {
   @Binding var text: String
   @Binding var isFocused: Bool
-  @Binding var measuredHeight: CGFloat
   let placeholder: String
   var acceptsPastedImages = true
   var onPasteImages: (([UIImage]) -> Void)? = nil
@@ -4332,6 +4455,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
 
     context.coordinator.textView = textView
     context.coordinator.attach(to: textView)
+    context.coordinator.measure.attach(to: textStorage)
     context.coordinator.applyHooks(to: textView)
     context.coordinator.applyPlaceholder(placeholder)
     context.coordinator.engine.load(text)
@@ -4351,6 +4475,10 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     context.coordinator.updateHeight()
   }
 
+  func sizeThatFits(_ proposal: ProposedViewSize, uiView textView: UITextView, context: Context) -> CGSize? {
+    context.coordinator.measure.size(for: proposal, of: textView, heights: minHeight...maxHeight)
+  }
+
   @MainActor
   final class Coordinator: NSObject, UITextViewDelegate {
     var parent: WorkPlainComposerTextView
@@ -4361,6 +4489,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     private var interactions: WorkComposerPillInteractionController?
     private var placeholderLabel: UILabel?
     private let focusScheduler = WorkComposerFocusScheduler()
+    fileprivate let measure = WorkComposerFieldMeasure()
 
     init(_ parent: WorkPlainComposerTextView) {
       self.parent = parent
@@ -4377,6 +4506,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       textView.serializeRange = { [weak engine] range in engine?.serialize(range: range) ?? "" }
       textView.onPasteText = { [weak engine] text in engine?.pasteText(text) ?? false }
       textView.onTraitsChange = { [weak engine] in engine?.rerenderPills(attachmentsOnly: false) }
+      textView.onWidthChange = { [weak self] in self?.updateHeight() }
     }
 
     func applyHooks(to textView: UITextView) {
@@ -4399,6 +4529,7 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       if textView.markedTextRange == nil { engine.userDidEdit() }
       engine.publishNow()
       updatePlaceholderVisibility()
+      textView.invalidateIntrinsicContentSize()
       updateHeight()
     }
 
@@ -4460,18 +4591,14 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       placeholderLabel?.isHidden = (textView?.textStorage.length ?? 0) > 0
     }
 
+    /// The field scrolls only when the text is taller than it may grow.
     func updateHeight() {
       guard let textView else { return }
       let width = textView.bounds.width
       guard width > 0 else { return }
-      let fitting = textView.sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height
-      let clamped = min(max(fitting, parent.minHeight), parent.maxHeight)
-      textView.isScrollEnabled = fitting > parent.maxHeight
-      if abs(parent.measuredHeight - clamped) > 0.5 {
-        DispatchQueue.main.async { [weak self] in
-          self?.parent.measuredHeight = clamped
-        }
-      }
+      let fitting = measure.textHeight(of: textView, width: width)
+      let scrolls = fitting > parent.maxHeight
+      if textView.isScrollEnabled != scrolls { textView.isScrollEnabled = scrolls }
     }
   }
 
@@ -4490,7 +4617,6 @@ struct WorkComposerTextView: UIViewRepresentable {
   @ObservedObject var controller: WorkComposerSuggestionController
   let canCompose: Bool
   let placeholder: String
-  @Binding var measuredHeight: CGFloat
   var acceptsPastedImages = true
   var onPasteImages: (([UIImage]) -> Void)? = nil
   /// Staged attachments. Every attachment is a pill in the draft; deleting
@@ -4501,9 +4627,9 @@ struct WorkComposerTextView: UIViewRepresentable {
   /// Tapping an image or file pill opens the attachment preview.
   var onOpenAttachment: ((UUID) -> Void)? = nil
   var maxLines = 6
-  /// Folded composer. The field keeps its measured height and is clipped to one
-  /// line by the SwiftUI frame above it; here it only means "pin the draft to
-  /// its first line", so the clip never lands mid-scroll.
+  /// Folded composer. The field keeps its own height and is clipped to one line
+  /// by `WorkComposerFoldedFieldLayout` around it; here it only means "pin the
+  /// draft to its first line", so the clip never lands mid-scroll.
   var collapsed = false
   /// Called when the field's own scroll pan is a fold swipe. Observing the text
   /// view's recognizer rather than adding one is what keeps the fold from
@@ -4552,6 +4678,7 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     context.coordinator.textView = textView
     context.coordinator.attach(to: textView)
+    context.coordinator.measure.attach(to: textStorage)
     context.coordinator.applyHooks(to: textView)
     context.coordinator.observeFoldPan(on: textView)
     // Route committed suggestions straight to the live text view.
@@ -4565,28 +4692,34 @@ struct WorkComposerTextView: UIViewRepresentable {
       coordinator?.engine.highlightModelPill(at: location, segment: segment)
     }
 
-    context.coordinator.engine.load(draftState.text)
+    context.coordinator.duringSwiftUIUpdate { $0.engine.load(draftState.text) }
     context.coordinator.applyPlaceholder(placeholder)
-    context.coordinator.applyFocusRequest(draftState.isFocused, to: textView)
+    context.coordinator.applyFocusRequest(canCompose && draftState.isFocused, to: textView)
     context.coordinator.updateHeight()
     return textView
   }
 
   func updateUIView(_ textView: UITextView, context: Context) {
     context.coordinator.parent = self
-    context.coordinator.applyEditable(canCompose, to: textView)
     context.coordinator.applyHooks(to: textView)
     context.coordinator.applyPlaceholder(placeholder)
 
     // Reflect outside changes to the source of truth (dictation insert,
     // send-clear, restore-unsent, a stash) and to the staged attachments.
-    if context.coordinator.engine.syncFromSwiftUI() {
+    let textChanged = context.coordinator.duringSwiftUIUpdate { $0.engine.syncFromSwiftUI() }
+    if textChanged {
       context.coordinator.updatePlaceholderVisibility()
-      context.coordinator.detectTrigger()
+      context.coordinator.detectTriggerAfterUpdate()
     }
-    context.coordinator.applyFocusRequest(draftState.isFocused, to: textView)
+    // A locked field gives up the keyboard here and nowhere else, one turn
+    // after this update (see `WorkComposerFocusScheduler`).
+    context.coordinator.applyFocusRequest(canCompose && draftState.isFocused, to: textView)
     context.coordinator.updateHeight()
     context.coordinator.pinFoldedOffset(on: textView)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, uiView textView: UITextView, context: Context) -> CGSize? {
+    context.coordinator.measure.size(for: proposal, of: textView, heights: minHeight...maxHeight)
   }
 
   @MainActor
@@ -4601,6 +4734,12 @@ struct WorkComposerTextView: UIViewRepresentable {
     private var placeholderLabel: UILabel?
     private var triggerInputTraitsActive = false
     private let focusScheduler = WorkComposerFocusScheduler()
+    fileprivate let measure = WorkComposerFieldMeasure()
+    /// SwiftUI is updating the field. Replacing the text there moves the caret,
+    /// and what a caret move starts (published values, a keyboard reload) must
+    /// not run inside the update.
+    private var isInSwiftUIUpdate = false
+    private var detectionScheduled = false
     /// Whether the pan that is running started with the draft scrolled to its
     /// top. Dragging down inside a draft the reader has scrolled into is that
     /// draft scrolling, not a fold.
@@ -4633,6 +4772,26 @@ struct WorkComposerTextView: UIViewRepresentable {
         return consumed
       }
       textView.onTraitsChange = { [weak engine] in engine?.rerenderPills(attachmentsOnly: false) }
+      textView.onWidthChange = { [weak self] in self?.updateHeight() }
+      textView.allowsEditing = { [weak self] in self?.parent.canCompose ?? false }
+    }
+
+    func duringSwiftUIUpdate<Result>(_ work: (Coordinator) -> Result) -> Result {
+      isInSwiftUIUpdate = true
+      defer { isInSwiftUIUpdate = false }
+      return work(self)
+    }
+
+    /// Looks for a trigger once the update that changed the text is over.
+    func detectTriggerAfterUpdate() {
+      guard !detectionScheduled else { return }
+      detectionScheduled = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.detectionScheduled = false
+        guard self.textView?.markedTextRange == nil else { return }
+        self.detectTrigger()
+      }
     }
 
     func applyHooks(to textView: UITextView) {
@@ -4705,31 +4864,7 @@ struct WorkComposerTextView: UIViewRepresentable {
       focusScheduler.apply(isFocused, to: textView)
     }
 
-    /// Turning editing off on a focused text view makes UIKit resign it, and
-    /// resigning from inside a SwiftUI update re-enters the view graph: an
-    /// AttributeGraph cycle that blocked the main thread until the watchdog
-    /// killed the app. Off-while-focused waits for the update to finish.
-    /// Writing the same value is skipped too: it is not free.
-    private var editableUpdateScheduled = false
 
-    func applyEditable(_ editable: Bool, to textView: UITextView) {
-      guard textView.isEditable != editable else { return }
-      guard !editable, textView.isFirstResponder else {
-        textView.isEditable = editable
-        return
-      }
-      guard !editableUpdateScheduled else { return }
-      editableUpdateScheduled = true
-      DispatchQueue.main.async { [weak self, weak textView] in
-        guard let self else { return }
-        self.editableUpdateScheduled = false
-        guard let textView else { return }
-        let wanted = self.parent.canCompose
-        if textView.isEditable != wanted {
-          textView.isEditable = wanted
-        }
-      }
-    }
 
     private func applyPromptInputTraits(protectingTrigger: Bool) {
       guard let textView else { return }
@@ -4739,6 +4874,8 @@ struct WorkComposerTextView: UIViewRepresentable {
       textView.autocorrectionType = protectingTrigger ? .no : .yes
       textView.autocapitalizationType = protectingTrigger ? .none : .sentences
       textView.spellCheckingType = protectingTrigger ? .no : .yes
+      // Reached from UIKit callbacks and deferred turns only, never from inside
+      // a SwiftUI update: the reload asks the responder chain, as a resign does.
       if textView.isFirstResponder {
         textView.reloadInputViews()
       }
@@ -4746,11 +4883,17 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     // MARK: Delegate
 
+    /// The locked composer refuses the caret here, and typed text below.
+    func textViewShouldBeginEditing(_ textView: UITextView) -> Bool {
+      parent.canCompose
+    }
+
     func textView(
       _ textView: UITextView,
       shouldChangeTextIn range: NSRange,
       replacementText text: String
     ) -> Bool {
+      guard parent.canCompose else { return false }
       // Typing right after a pill must not inherit its attachment attribute.
       textView.typingAttributes = engine.baseAttributes
       return !engine.interceptsDeletion(range: range, replacement: text)
@@ -4766,15 +4909,16 @@ struct WorkComposerTextView: UIViewRepresentable {
       }
       engine.publishNow()
       updatePlaceholderVisibility()
+      textView.invalidateIntrinsicContentSize()
       updateHeight()
-      if textView.markedTextRange == nil {
+      if textView.markedTextRange == nil, !isInSwiftUIUpdate {
         detectTrigger()
       }
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
-      if textView.markedTextRange == nil {
+      if textView.markedTextRange == nil, !isInSwiftUIUpdate {
         detectTrigger()
       }
     }
@@ -4820,7 +4964,7 @@ struct WorkComposerTextView: UIViewRepresentable {
     }
 
     func commit(_ suggestion: WorkComposerSuggestion, replacing range: NSRange) {
-      guard let textView else { return }
+      guard let textView, parent.canCompose else { return }
       guard NSMaxRange(range) <= textView.textStorage.length else { return }
       let insertion = NSMutableAttributedString(attributedString: engine.pillString(for: suggestion))
       insertion.append(NSAttributedString(string: " ", attributes: engine.baseAttributes))
@@ -4928,7 +5072,7 @@ struct WorkComposerTextView: UIViewRepresentable {
     /// pill is rebuilt through the engine, so every other pill and attachment
     /// in the draft is left alone and the caret stays put.
     func rewriteModelChip(range: NSRange, with token: String) {
-      guard let textView,
+      guard let textView, parent.canCompose,
             NSMaxRange(range) <= textView.textStorage.length,
             let existing = textView.textStorage.attribute(
               .workComposerPillToken,
@@ -4949,7 +5093,10 @@ struct WorkComposerTextView: UIViewRepresentable {
       guard let textView else { return }
       if placeholderLabel == nil {
         let label = UILabel()
-        label.numberOfLines = 0
+        // One line with an ellipsis: the field is one line tall while it is
+        // empty, so a second line would only be cut.
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
         label.font = workComposerBodyFont()
         label.adjustsFontForContentSizeCategory = false
         (textView as? WorkComposerPastingTextView)?.placeholderLabel = label
@@ -4958,7 +5105,7 @@ struct WorkComposerTextView: UIViewRepresentable {
         textView.addSubview(label)
         NSLayoutConstraint.activate([
           label.leadingAnchor.constraint(equalTo: textView.leadingAnchor),
-          label.trailingAnchor.constraint(lessThanOrEqualTo: textView.trailingAnchor),
+          label.widthAnchor.constraint(lessThanOrEqualTo: textView.frameLayoutGuide.widthAnchor),
           label.topAnchor.constraint(equalTo: textView.topAnchor),
         ])
         placeholderLabel = label
@@ -4971,18 +5118,14 @@ struct WorkComposerTextView: UIViewRepresentable {
       placeholderLabel?.isHidden = (textView?.textStorage.length ?? 0) > 0
     }
 
+    /// The field scrolls only when the text is taller than it may grow. Its
+    /// height is `sizeThatFits`.
     func updateHeight() {
       guard let textView else { return }
       let width = textView.bounds.width
       guard width > 0 else { return }
-      let fitting = textView.sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height
-      let clamped = min(max(fitting, parent.minHeight), parent.maxHeight)
-      textView.isScrollEnabled = fitting > parent.maxHeight
-      if abs(parent.measuredHeight - clamped) > 0.5 {
-        DispatchQueue.main.async { [weak self] in
-          self?.parent.measuredHeight = clamped
-        }
-      }
+      let scrolls = measure.textHeight(of: textView, width: width) > parent.maxHeight
+      if textView.isScrollEnabled != scrolls { textView.isScrollEnabled = scrolls }
     }
   }
 

@@ -422,7 +422,9 @@ Cancel. `check-repo-invariants.mjs` refuses it.
 `ADEKitButtonStyle(prominent: true, brand:)` fills a provider's own primary
 button (Linear sign-in) with its brand colour; every other primary button is
 the accent. `adeGlassCard` and `adeInsetField` remain only for the Work
-composer and chat cards; everything else uses the kit card and field.
+composer and chat cards; everything else uses the kit card and field. Both are
+solid fills with a hairline: glass is for controls that float, never for
+something that scrolls.
 
 The usage headroom rule is `ADEUsagePressure` in `ADEUsageDesign.swift`
 (amber at 20% left, red at 5%), the mirror of `usageLeftLevel`.

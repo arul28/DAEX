@@ -35,15 +35,20 @@ struct LinearPaneSheet: View {
   /// Shown inside the Work tools pane rather than as a sheet: no close button
   /// of its own, and attaching does not close a sheet that is not there.
   private let embedded: Bool
+  /// Presented as the full-screen window. A sheet that is still open when the
+  /// phone unfolds has no room for the three panes and stays one stack.
+  private let isWindow: Bool
 
   init(
     syncService: SyncService,
     attachSessionId: String? = nil,
-    embedded: Bool = false
+    embedded: Bool = false,
+    isWindow: Bool = false
   ) {
-    _store = StateObject(wrappedValue: LinearPaneStore(sync: syncService))
+    _store = StateObject(wrappedValue: LinearPaneStore(sync: syncService, remembersFilters: true))
     self.attachSessionId = attachSessionId
     self.embedded = embedded
+    self.isWindow = isWindow
   }
 
   /// The chat "Attach issue" targets. Explicit in the pane; the global sheet
@@ -70,8 +75,10 @@ struct LinearPaneSheet: View {
     .task {
       guard !started else { return }
       started = true
-      await store.start()
+      // A linked issue does not wait for the list under it.
+      async let list: Void = store.start()
       await consumePendingDeepLink()
+      await list
     }
     .onChange(of: syncService.requestedLinearIssueNavigation?.id) { _, id in
       guard id != nil else { return }
@@ -79,30 +86,22 @@ struct LinearPaneSheet: View {
     }
   }
 
-  /// The Duo's inner display, held landscape, gets desktop's three panes
-  /// (views rail, issues, detail) in place of the pushed stack. The Work tools
-  /// pane's copy stays one column.
-  @ViewBuilder
+  /// The Duo's inner display gets desktop's three panes (views rail, issues,
+  /// detail) in place of the pushed stack. The Work tools pane's copy stays one
+  /// column.
   private var paneBody: some View {
-    if duo.isWide && !embedded && !isDisconnected {
-      DuoLinearWindow(store: store, path: $path, onClose: close) {
+    DuoLinearWindow(
+      store: store,
+      path: $path,
+      showsColumns: isWindow && duo.isWide && !embedded && !isDisconnected
+    ) {
+      if isDisconnected {
+        connectPrompt
+      } else {
         issueList
-      } destination: { route in
-        routeDestination(route)
       }
-    } else {
-      NavigationStack(path: $path) {
-        Group {
-          if isDisconnected {
-            connectPrompt
-          } else {
-            issueList
-          }
-        }
-        .navigationDestination(for: LinearRoute.self) { route in
-          routeDestination(route)
-        }
-      }
+    } destination: { route in
+      routeDestination(route)
     }
   }
 

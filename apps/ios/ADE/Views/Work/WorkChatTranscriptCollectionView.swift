@@ -37,6 +37,9 @@ struct WorkChatTranscriptRow: Identifiable, Hashable {
   /// was stored under the wrong key and answered from the cache afterwards,
   /// so the card drew over the row above and under the prompt box.
   var measuresLive = false
+  /// When the row's entry happened: how the nearest row is found once the one
+  /// the reader was on is gone. Not something the row draws.
+  var time: String? = nil
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.revision == rhs.revision && lhs.measuresLive == rhs.measuresLive
@@ -64,6 +67,16 @@ struct WorkChatTranscriptUpdates {
   }
 
   mutating func cancel() { pending = nil }
+
+  var hasPending: Bool { pending != nil }
+
+  /// The newest message on screen (the working line and the gutter are not one).
+  var lastEntryRowId: String? {
+    lastRows.last { row in
+      if case .entry = row.kind { return true }
+      return false
+    }?.id
+  }
 
   mutating func take() -> Frame? {
     defer { pending = nil }
@@ -184,12 +197,12 @@ extension EnvironmentValues {
 // MARK: - Height cache
 
 /// `(rowId, revision, width)`. `revision` is the row's effective revision:
-/// its own content revision combined with the transcript-wide one (card
-/// expansion, bubble width, live/offline) — both move independently, so they
-/// are hashed together rather than summed. Streaming state, in-flight actions
-/// and the viewport height are per-row inputs already folded into the row's
-/// own revision, so a keyboard show/hide re-measures only the rows that read
-/// the viewport height.
+/// its own content revision combined with the transcript-wide one (the
+/// provider, and the text size the heights were measured at) — both move
+/// independently, so they are hashed together rather than summed. Streaming
+/// state, proof, in-flight actions and the viewport height are per-row inputs
+/// already folded into the row's own revision, so a keyboard show/hide
+/// re-measures only the rows that read the viewport height.
 struct WorkChatTranscriptHeightKey: Hashable {
   let rowId: String
   let revision: Int
@@ -211,19 +224,29 @@ struct WorkChatTranscriptHeightKey: Hashable {
 /// back into view at the same width and revision is restored to the height the
 /// layout already believes it has, so the pass produces no content-size change
 /// and nothing under the reader moves.
+///
+/// Owned by the chat (`ChatThreadModel.transcriptHeights`), so a chat opened
+/// again, or drawn by a new view after a fold, lays out with known heights.
 final class WorkChatTranscriptHeightCache {
   private var heights: [WorkChatTranscriptHeightKey: CGFloat] = [:]
+  /// Rows that changed size with no new revision: something inside them opened
+  /// or loaded, which a new view starts without.
+  private var resizedByContent = Set<WorkChatTranscriptHeightKey>()
+
   func height(for key: WorkChatTranscriptHeightKey) -> CGFloat? {
     heights[key]
   }
 
-  func store(_ height: CGFloat, for key: WorkChatTranscriptHeightKey) {
+  func store(_ height: CGFloat, for key: WorkChatTranscriptHeightKey, resizedByContent resized: Bool = false) {
     guard height > 0 else { return }
+    if resized, let known = heights[key], abs(known - height) > 0.5 { resizedByContent.insert(key) }
     heights[key] = height
   }
 
-  func removeAll() {
-    heights.removeAll(keepingCapacity: true)
+  /// The view that drew the rows is gone, and what its rows held open with it.
+  func viewClosed() {
+    for key in resizedByContent { heights[key] = nil }
+    resizedByContent.removeAll()
   }
 
   /// Drop every entry no live row can ask for again.
@@ -266,18 +289,33 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
   /// safe area.
   override var safeAreaInsets: UIEdgeInsets { .zero }
 
-  /// True from a configure until the run loop turns: the hosting view
-  /// invalidates its size while it renders freshly configured content, and
-  /// that content is exactly what the cache entry for this key measured. In a
-  /// bench run every one of those re-measures (135 of 135) returned the cached
-  /// height; tripling the measure count for nothing.
+  /// True from a configure until the cell's first layout pass finishes (and
+  /// the run loop turns), with a short fallback: `UIHostingConfiguration`
+  /// invalidates its intrinsic size while laying out freshly configured content
+  /// that was already measured into `heightCache`. Releasing on the first
+  /// `DispatchQueue.main.async` after configure fired before prefetched cells
+  /// laid out, causing ~75 redundant mid-scroll re-measures per fling.
   private var settlingConfiguration = false
+  private var hasLaidOutSinceConfigure = false
+  private var settleGeneration = 0
 
   override func invalidateIntrinsicContentSize() {
     if !settlingConfiguration {
       contentSizeInvalidated = true
     }
     super.invalidateIntrinsicContentSize()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if settlingConfiguration, !hasLaidOutSinceConfigure, bounds.width > 0 {
+      hasLaidOutSinceConfigure = true
+      let gen = settleGeneration
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.settleGeneration == gen else { return }
+        self.settlingConfiguration = false
+      }
+    }
   }
 
   /// See `WorkChatTranscriptCellTurnMeasures`: the cap that keeps a re-ask
@@ -300,10 +338,14 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
   func didConfigure() {
     contentSizeInvalidated = false
     turnMeasures.configured()
-    guard !settlingConfiguration else { return }
     settlingConfiguration = true
-    DispatchQueue.main.async { [weak self] in
-      self?.settlingConfiguration = false
+    hasLaidOutSinceConfigure = false
+    settleGeneration &+= 1
+    let gen = settleGeneration
+    // Safety fallback if a configured cell never runs `layoutSubviews`.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+      guard let self, self.settleGeneration == gen else { return }
+      self.settlingConfiguration = false
     }
   }
 
@@ -315,7 +357,6 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
        cacheKey.width == layoutAttributes.frame.width,
        let cached = heightCache?.height(for: cacheKey) {
       ScrollDiagnostics.shared.count(.transcriptCellCacheHit)
-      Self.noteResize(from: layoutAttributes.frame.height, to: cached)
       let attributes = layoutAttributes
       attributes.frame.size.height = cached
       return attributes
@@ -328,11 +369,13 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
       attributes.frame.size.height = held
       return attributes
     }
-    if contentSizeInvalidated { ScrollDiagnostics.shared.count(.transcriptCellRemeasure) }
+    let resizedByContent = contentSizeInvalidated
+    if resizedByContent { ScrollDiagnostics.shared.count(.transcriptCellRemeasure) }
     contentSizeInvalidated = false
     let measureStart = CACurrentMediaTime()
-    let measured = ScrollDiagnostics.shared.measure(.transcriptCellMeasure) {
-      super.preferredLayoutAttributesFitting(layoutAttributes)
+    let measured = layoutAttributes
+    measured.frame.size.height = ScrollDiagnostics.shared.measure(.transcriptCellMeasure) {
+      height(atWidth: width)
     }
     measured.frame.size.height = turnMeasures.record(measured.frame.height, width: width)
     scheduleTurnEnd()
@@ -347,22 +390,20 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
       ])
     }
     if let cacheKey, cacheKey.width == measured.frame.width {
-      heightCache?.store(measured.frame.height, for: cacheKey)
+      heightCache?.store(measured.frame.height, for: cacheKey, resizedByContent: resizedByContent)
     }
-    Self.noteResize(from: layoutAttributes.frame.height, to: measured.frame.height)
     return measured
   }
 
-  /// Bumped whenever a cell answers self-sizing with a height other than the
-  /// one the layout had: the only event UIKit compensates in `contentOffset`.
-  /// The visible-jump probe reads it to tell that compensation apart from the
-  /// reader's own momentum.
-  static private(set) var resizeCount = 0
-
-  private static func noteResize(from old: CGFloat, to new: CGFloat) {
-    guard abs(old - new) > 0.5 else { return }
-    resizeCount &+= 1
+  /// The height the row draws at in a column this wide.
+  func height(atWidth width: CGFloat) -> CGFloat {
+    systemLayoutSizeFitting(
+      CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+      withHorizontalFittingPriority: .required,
+      verticalFittingPriority: .fittingSizeLevel
+    ).height
   }
+
 }
 
 /// A collection view that says when it has finished laying out.
@@ -392,6 +433,10 @@ final class WorkChatTranscriptCollectionViewBody: UICollectionView {
 final class WorkChatTranscriptScroller {
   fileprivate weak var controller: WorkChatTranscriptController?
 
+  /// Newer rows are on their way in: where the reader is says nothing yet about
+  /// how much is above them.
+  var awaitsRows: Bool { controller?.awaitsRows == true }
+
   /// Where the reader is right now, for the product decisions that need it
   /// outside a scroll frame (continuing an automatic history pull that landed
   /// no rows, and therefore produced no layout pass to observe).
@@ -402,9 +447,25 @@ final class WorkChatTranscriptScroller {
     controller?.jumpToLatest(animated: animated, reason: reason)
   }
 
-  func scrollRowIntoView(id: String, reason: String) {
+  /// Before the bubble of a new send: what an earlier one showed says nothing
+  /// about it (that one may have failed, or was never waited for).
+  func sendStarts() {
+    controller?.sentBubbleShown = false
+  }
+
+  /// A send the machine accepted. Its bubble already brought the thread down
+  /// when it was sent (`showSentMessage`); only a send that shows no bubble of
+  /// its own still has to.
+  func messageAccepted(animated: Bool) {
+    guard controller?.takeShownSend() != true else { return }
+    scrollToLatest(animated: animated, reason: "composer-sent")
+  }
+
+  /// `forKeyboard`: something in the row took the focus. Brought into view now
+  /// and again with the keyboard, in the keyboard's own animation.
+  func scrollRowIntoView(id: String, forKeyboard: Bool = false, reason: String) {
     controller?.drainPendingRows(forScroll: true)
-    controller?.scrollRowIntoView(id: id, reason: reason)
+    controller?.scrollRowIntoView(id: id, forKeyboard: forKeyboard, reason: reason)
   }
 
   func scrollToRow(id: String, reason: String) {
@@ -420,11 +481,6 @@ final class WorkChatTranscriptScroller {
           let indexPath = controller.dataSource?.indexPath(for: id),
           let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
     return max(0, collectionView.contentSize.height - frame.maxY)
-  }
-
-  /// A new session (or the same one re-seeded): open following, at the tail.
-  func resetForNewSession() {
-    controller?.resetForNewSession()
   }
 
   /// A card finished expanding or collapsing.
@@ -457,16 +513,23 @@ final class WorkChatTranscriptScroller {
 /// writer, which is where 88% of this transcript's measured displacement came
 /// from.
 struct WorkChatTranscriptCollectionView: UIViewControllerRepresentable {
+  /// Whose rows these are. Holds the measured heights and the reader's place.
+  let thread: ChatThreadModel
   let rows: [WorkChatTranscriptRow]
-  /// Bumped when anything shared by every row changes (card expansion, live
-  /// state, bubble width). Part of every row's height-cache key.
+  /// Bumped when anything shared by every row changes. Part of every row's
+  /// height-cache key.
   let contentRevision: Int
   /// Bumped when live interaction state that rows draw changes (host live,
   /// host unreachable, an action in flight). Reconfigures only the visible
   /// cells and is deliberately NOT part of any height-cache key: these flip
   /// enabled/disabled states, not layout, so no row is re-measured for them.
   var interactionRevision: Int = 0
+  /// `ChatThreadFrame.catchUpCount` of the frame these rows are from.
+  var catchUpCount: Int = 0
   let topInset: CGFloat
+  /// The part of the top inset, from the screen edge, where nothing of the
+  /// thread shows (0...1). It fades in over the rest.
+  var topFadeSolidEnd: CGFloat = 0.45
   let bottomInset: CGFloat
   let scroller: WorkChatTranscriptScroller
   /// The row's view, or nil when the row is not in the model the SwiftUI side
@@ -482,26 +545,36 @@ struct WorkChatTranscriptCollectionView: UIViewControllerRepresentable {
   /// count now on screen. Feeds the `thread.open.firstPaint` and
   /// `thread.delta.onScreen` signposts.
   var onRowsApplied: ((Int) -> Void)? = nil
+  /// The reader stays on the last message they saw, with this many rows below
+  /// it that arrived while the app was away.
+  var onMissedRowsBelow: ((Int) -> Void)? = nil
 
   func makeUIViewController(context: Context) -> WorkChatTranscriptController {
     let controller = WorkChatTranscriptController()
-    controller.rowContent = rowContent
-    controller.onFollowChange = onFollowChange
-    controller.onGeometryChange = onGeometryChange
-    controller.onViewportChange = onViewportChange
-    controller.onRowsApplied = onRowsApplied
-    scroller.controller = controller
+    connect(controller)
     return controller
   }
 
-  func updateUIViewController(_ controller: WorkChatTranscriptController, context: Context) {
+  private func connect(_ controller: WorkChatTranscriptController) {
     scroller.controller = controller
     controller.rowContent = rowContent
     controller.onFollowChange = onFollowChange
     controller.onGeometryChange = onGeometryChange
     controller.onViewportChange = onViewportChange
     controller.onRowsApplied = onRowsApplied
-    controller.setContentInsets(top: topInset, bottom: bottomInset)
+    controller.onMissedRowsBelow = onMissedRowsBelow
+    controller.bind(thread)
+  }
+
+  func updateUIViewController(_ controller: WorkChatTranscriptController, context: Context) {
+    connect(controller)
+    controller.topFadeSolidEnd = topFadeSolidEnd
+    if context.transaction.animation != nil, controller.insetsDiffer(top: topInset, bottom: bottomInset) {
+      context.animate { controller.setContentInsets(top: topInset, bottom: bottomInset) }
+    } else {
+      controller.setContentInsets(top: topInset, bottom: bottomInset)
+    }
+    controller.catchUpCount = catchUpCount
     controller.enqueue(
       rows: rows,
       contentRevision: contentRevision,
@@ -530,8 +603,12 @@ final class WorkChatTranscriptController: UIViewController {
   enum Section: Hashable { case main }
 
   private(set) var collectionView: UICollectionView!
+  private let layout = WorkChatTranscriptLayout()
   var dataSource: UICollectionViewDiffableDataSource<Section, String>!
-  let heightCache = WorkChatTranscriptHeightCache()
+  /// The chat on screen. It owns the measured heights and the reader's place;
+  /// this controller is only the view that draws it now.
+  private(set) var thread: ChatThreadModel?
+  private(set) var heightCache = WorkChatTranscriptHeightCache()
 
   var follow = WorkChatFollowState.initial
 
@@ -543,10 +620,12 @@ final class WorkChatTranscriptController: UIViewController {
   var onGeometryChange: ((WorkChatTranscriptGeometry) -> Void)?
   var onViewportChange: ((CGSize) -> Void)?
   var onRowsApplied: ((Int) -> Void)?
+  var onMissedRowsBelow: ((Int) -> Void)?
 
   private var updates = WorkChatTranscriptUpdates()
   var rowsById: [String: WorkChatTranscriptRow] { updates.rowsById }
   var orderedRowIds: [String] { updates.orderedRowIds }
+  var awaitsRows: Bool { updates.hasPending }
   var contentRevision = 0
   var interactionRevision = 0
   var hasAppliedFirstNonEmptySnapshot = false {
@@ -571,7 +650,37 @@ final class WorkChatTranscriptController: UIViewController {
   /// something the next layout pass can restore to, not something captured
   /// once per update.
   var liveAnchor: Anchor?
+  /// The place being put back right now: a chat opening where it was left, a
+  /// new size, rows that replaced the ones on screen. Asserted in every layout
+  /// pass of the turn, because each pass measures rows around the place and
+  /// moves it again; after that turn `liveAnchor` keeps it.
+  var heldPlace: ChatReaderPlace?
+  private var heldPlaceReleaseScheduled = false
+  var geometryIsOnItsWay = false
+  /// What a reader at the tail saw when the app left the screen.
+  struct LastSeen {
+    let newestRowId: String
+    let place: ChatReaderPlace
+  }
+  var lastSeen: LastSeen?
+  var catchUpCount = 0
+  private var appliedCatchUpCount: Int?
+  /// The reader sent a message from up in the history: the apply that brings
+  /// its bubble goes to it.
+  var jumpsWithNextRows = false
+  var sentBubbleShown = false
+  /// The keyboard or a rotation is moving: an inset that changes meanwhile
+  /// moves with it.
+  private var insetMotion: InsetMotion?
+  private var keyboardIsUp = false
+  /// A row whose text field took the focus, to bring up with the keyboard.
+  var revealWithKeyboard: String?
   var settleWorkItem: DispatchWorkItem?
+  /// Set while a tap on the status bar takes the reader to the top. There is no
+  /// finger and no fling, so nothing else says the offset is on its way: a row
+  /// kept in place meanwhile would pull the reader back to it.
+  var topArrivalWorkItem: DispatchWorkItem?
+  var isGoingToTop: Bool { topArrivalWorkItem != nil }
   /// Where the tail was the last time the reader, with the finger already up,
   /// was on it. Nil while a finger is down and once the reader leaves it. See
   /// `readerIsAtEnd`.
@@ -594,21 +703,22 @@ final class WorkChatTranscriptController: UIViewController {
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     ScrollDiagnostics.shared.enter(.thread)
+    hasAppeared = true
+    takeThreadBack()
+    schedulePremeasure()
   }
 
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
+    hasAppeared = false
     ScrollDiagnostics.shared.scrollEnded(diagnosticsScrollKey)
     ScrollDiagnostics.shared.leave(.thread)
   }
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    var configuration = UICollectionLayoutListConfiguration(appearance: .plain)
-    configuration.showsSeparators = false
-    configuration.backgroundColor = .clear
-    let layout = UICollectionViewCompositionalLayout.list(using: configuration)
-
+    layout.rowIds = { [weak self] in self?.laidOutRowIds ?? [] }
+    layout.measuredHeights = { [weak self] ids, width in self?.measuredHeights(of: ids, width: width) ?? [] }
     let collectionView = WorkChatTranscriptCollectionViewBody(
       frame: .zero,
       collectionViewLayout: layout
@@ -642,6 +752,19 @@ final class WorkChatTranscriptController: UIViewController {
     ])
     self.collectionView = collectionView
     installEdgeFades()
+    let center = NotificationCenter.default
+    center.addObserver(
+      self, selector: #selector(keyboardWillChangeFrame(_:)),
+      name: UIResponder.keyboardWillChangeFrameNotification, object: nil
+    )
+    center.addObserver(
+      self, selector: #selector(appDidEnterBackground),
+      name: UIApplication.didEnterBackgroundNotification, object: nil
+    )
+    center.addObserver(
+      self, selector: #selector(appWillEnterForeground),
+      name: UIApplication.willEnterForegroundNotification, object: nil
+    )
 
     let registration = UICollectionView.CellRegistration<WorkChatTranscriptCell, String> {
       [weak self] cell, _, rowId in
@@ -672,7 +795,7 @@ final class WorkChatTranscriptController: UIViewController {
   @discardableResult
   func configure(_ cell: WorkChatTranscriptCell, rowId: String) -> Bool? {
     guard let row = rowsById[rowId] else { return nil }
-    // The list layout gives every item the full container width, so the
+    // The layout gives every item the full container width, so the
     // collection view's own width is the measurement width — the cell's is
     // still zero the first time it is configured.
     let width = collectionView.bounds.width
@@ -692,7 +815,7 @@ final class WorkChatTranscriptController: UIViewController {
       rowId: rowId,
       width: width,
       rowRevision: row.revision,
-      contentRevision: contentRevision
+      contentRevision: heightRevision
     )
     cell.backgroundConfiguration = .clear()
     let content = resolved ?? AnyView(EmptyView())
@@ -712,11 +835,87 @@ final class WorkChatTranscriptController: UIViewController {
     return resolved != nil
   }
 
+  /// What every row's height depends on besides the row: the shared content
+  /// revision, and the text size (heights outlive this view, and the text size
+  /// can change while the chat is closed).
+  var heightRevision: Int {
+    var hasher = Hasher()
+    hasher.combine(contentRevision)
+    hasher.combine(traitCollection.preferredContentSizeCategory.rawValue)
+    hasher.combine(traitCollection.legibilityWeight.rawValue)
+    hasher.combine(traitCollection.displayScale)
+    return hasher.finalize()
+  }
+
+  /// Takes over a chat: its heights, and its reader's place. Called on every
+  /// update; only another chat (or the same one held by a new model) does work.
+  func bind(_ thread: ChatThreadModel) {
+    guard self.thread !== thread else { return }
+    let replacesChat = self.thread != nil
+    if replacesChat { leaveThread() }
+    self.thread = thread
+    thread.transcript = self
+    heightCache = thread.transcriptHeights
+    openThread()
+    if replacesChat {
+      emit { [weak self] in
+        guard let self else { return }
+        self.onFollowChange?(self.follow.following)
+      }
+    }
+  }
+
+  /// A chat opens at its newest message, or on the row its reader left.
+  private func openThread() {
+    hasAppliedFirstNonEmptySnapshot = false
+    animatingToLatest = false
+    settleWorkItem?.cancel()
+    settleWorkItem = nil
+    stopGoingToTop()
+    releasedTailOffsetY = nil
+    liveAnchor = nil
+    lastSeen = nil
+    appliedCatchUpCount = nil
+    jumpsWithNextRows = false
+    revealWithKeyboard = nil
+    premeasureAttempted.removeAll()
+    heldPlace = thread?.readerPlace
+    follow = WorkChatFollowState(following: heldPlace == nil)
+    followPinNeeded = follow.following
+  }
+
+  /// Another view drew this chat while this one was covered (the Hub over the
+  /// tabs). The chat's moves go to the view on screen again, and it stands
+  /// where the reader is now.
+  private func takeThreadBack() {
+    guard let thread, thread.transcript !== self else { return }
+    thread.transcript = self
+    stopGoingToTop()
+    guard let place = thread.readerPlace else {
+      if !follow.following { showNewest() }
+      return
+    }
+    if follow.following { applyFollowEvent(.jumpToRow, reason: "place-taken-back") }
+    heldPlace = place
+    if hasAppliedFirstNonEmptySnapshot { assertHeldPlace(reason: "place-taken-back") }
+    schedulePremeasure()
+  }
+
+  private func leaveThread() {
+    // A scroll that had not come to rest has not saved its place yet.
+    if !follow.following, follow.inUserSession || isGoingToTop { saveReaderPlace() }
+    heightCache.viewClosed()
+    thread?.proofBoxes.viewClosed()
+    if thread?.transcript === self { thread?.transcript = nil }
+  }
+
   func teardown() {
     updates.cancel()
     settleWorkItem?.cancel()
     settleWorkItem = nil
-    heightCache.removeAll()
+    leaveThread()
+    stopGoingToTop()
+    premeasureTicker.stop()
     sizingCell?.removeFromSuperview()
     sizingCell = nil
   }
@@ -727,10 +926,16 @@ final class WorkChatTranscriptController: UIViewController {
   /// measure themselves as they scroll in: that measure (up to ~18 ms for a
   /// long markdown answer on an iPhone 16 Pro) is the largest main-thread cost
   /// inside a scroll. While the reader is idle, the rows around the viewport
-  /// are measured one per run-loop turn into the same height cache the cells
-  /// read, keyed by (rowId, revision, width), so they scroll in as cache hits.
+  /// are measured a few milliseconds per display frame into the same height
+  /// cache the cells read, keyed by (rowId, revision, width), so they scroll in
+  /// as cache hits. It starts once the chat is on screen: before that it would
+  /// take the frames of the push that is still bringing it in. Not during a
+  /// scroll: a row on screen measures and draws in one go, so measuring it
+  /// first would do half of that twice.
   var sizingCell: WorkChatTranscriptCell?
-  var premeasureScheduled = false
+  private let premeasureTicker = WorkChatPremeasureTicker()
+  private var hasAppeared = false
+  static let premeasureBudget: CFTimeInterval = 0.002
   /// Rows whose content did not resolve for the sizing cell; retried after the
   /// next apply.
   var premeasureSkipped = Set<String>()
@@ -745,45 +950,93 @@ final class WorkChatTranscriptController: UIViewController {
   /// up into), and below it.
   let premeasureRadiusAbove = 150
   let premeasureRadiusBelow = 40
-  /// Tests compare a pre-measured transcript against one that measures only
-  /// on screen.
-  var premeasureEnabled = true
 
   var isReaderScrolling: Bool {
     collectionView.isTracking || collectionView.isDragging || collectionView.isDecelerating
   }
 
   func schedulePremeasure() {
-    guard premeasureEnabled, !premeasureScheduled else { return }
-    premeasureScheduled = true
-    DispatchQueue.main.async { [weak self] in self?.premeasureStep() }
+    guard hasAppeared else { return }
+    premeasureTicker.start { [weak self] in self?.premeasureStep() ?? false }
   }
 
-  func premeasureStep() {
-    premeasureScheduled = false
-    guard isViewLoaded, view.window != nil, !isReaderScrolling, !animatingToLatest else { return }
+  /// One frame's worth. False when there is nothing left to do now.
+  private func premeasureStep() -> Bool {
+    guard isViewLoaded, view.window != nil, !isReaderScrolling, !isGoingToTop, !animatingToLatest
+    else { return false }
     let width = collectionView.bounds.width
-    guard width > 0, let rowId = nextRowToPremeasure(width: width) else { return }
-    let cell = sizingCell ?? makeSizingCell()
-    if configure(cell, rowId: rowId) == true {
-      cell.frame = CGRect(x: 0, y: 0, width: width, height: 44)
-      // The same fit the list layout asks a cell for: width fixed at the
-      // column, height free. (A bare `preferredLayoutAttributesFitting` on a
-      // cell outside the layout fits the width too.)
-      let size = ScrollDiagnostics.shared.measure(.transcriptPremeasure) {
-        cell.systemLayoutSizeFitting(
-          CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
-          withHorizontalFittingPriority: .required,
-          verticalFittingPriority: .fittingSizeLevel
-        )
+    guard width > 0 else { return false }
+    let started = CACurrentMediaTime()
+    var moved = false
+    var left = true
+    repeat {
+      guard let index = nextRowToPremeasure(width: width) else {
+        left = false
+        break
       }
-      if let key = cell.cacheKey {
-        heightCache.store(size.height, for: key)
+      let rowId = orderedRowIds[index]
+      if let height = measureOffScreen(rowId, width: width) {
+        if height > 0, layout.setHeight(height, ofRow: rowId, at: index) { moved = true }
+      } else {
+        premeasureSkipped.insert(rowId)
       }
-    } else {
-      premeasureSkipped.insert(rowId)
+    } while CACurrentMediaTime() - started < Self.premeasureBudget
+    // The layout pass this asks for keeps the reader where they are.
+    if moved { layout.invalidateLayout(with: UICollectionViewLayoutInvalidationContext()) }
+    if !left { revealBufferedHistoryIfNeeded() }
+    return left
+  }
+
+  /// Reveals one buffered page while idle so pre-measuring can prepare it
+  /// before a fling reaches it. Only edits the overlay: never triggers host
+  /// loads or `olderRevealRequested`, and never grows the window at the tail
+  /// while a turn streams.
+  private func revealBufferedHistoryIfNeeded() {
+    guard hasAppliedFirstNonEmptySnapshot, heldPlace == nil, !awaitsRows,
+          let thread, let frame = thread.untrackedFrame,
+          frame.presentation.hiddenCount > 0,
+          !frame.isStreamingTurn || !follow.following,
+          !follow.following || !currentGeometry.contentFitsViewport,
+          thread.overlays.visibleTimelineCount <= frame.visibleTimelineCount
+    else { return }
+    let visible = collectionView.indexPathsForVisibleItems.map(\.item)
+    guard let firstVisible = visible.min(), firstVisible < premeasureRadiusAbove else { return }
+    let nextVisibleCount = frame.visibleTimelineCount + workTimelinePageSize
+    thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
+  }
+
+  /// The rows the collection view holds now. `orderedRowIds` is a step ahead
+  /// of it while new rows go in.
+  private var laidOutRowIds: [String] {
+    guard let collectionView, collectionView.numberOfSections > 0 else { return [] }
+    return orderedRowIds.count == collectionView.numberOfItems(inSection: 0)
+      ? orderedRowIds
+      : dataSource.snapshot().itemIdentifiers
+  }
+
+  private func measuredHeights(of ids: [String], width: CGFloat) -> [CGFloat?] {
+    let heightRevision = heightRevision
+    return ids.map { id in
+      guard let row = rowsById[id], !row.measuresLive else { return nil }
+      return heightCache.height(for: WorkChatTranscriptHeightKey(
+        rowId: id, width: width, rowRevision: row.revision, contentRevision: heightRevision
+      ))
     }
-    schedulePremeasure()
+  }
+
+  /// A row's height, measured in the sizing cell and kept in the height cache.
+  /// Nil when the row has no content to measure yet.
+  private func measureOffScreen(_ rowId: String, width: CGFloat) -> CGFloat? {
+    let cell = sizingCell ?? makeSizingCell()
+    guard configure(cell, rowId: rowId) == true else { return nil }
+    cell.frame = CGRect(x: 0, y: 0, width: width, height: 44)
+    let height = ScrollDiagnostics.shared.measure(.transcriptPremeasure) {
+      cell.height(atWidth: width)
+    }
+    if let key = cell.cacheKey {
+      heightCache.store(height, for: key)
+    }
+    return height
   }
 
   func makeSizingCell() -> WorkChatTranscriptCell {
@@ -799,10 +1052,11 @@ final class WorkChatTranscriptController: UIViewController {
 
   /// Nearest unmeasured row to the viewport, above first (the reader scrolls
   /// up into history far more than down).
-  func nextRowToPremeasure(width: CGFloat) -> String? {
+  private func nextRowToPremeasure(width: CGFloat) -> Int? {
     let visible = collectionView.indexPathsForVisibleItems.map(\.item)
     guard let first = visible.min(), let last = visible.max() else { return nil }
-    func needsMeasure(_ index: Int, below: Bool) -> String? {
+    let heightRevision = heightRevision
+    func needsMeasure(_ index: Int, below: Bool) -> Int? {
       guard index >= 0, index < orderedRowIds.count else { return nil }
       let rowId = orderedRowIds[index]
       // A live-measured row is never hosted in the sizing cell: a second
@@ -813,17 +1067,16 @@ final class WorkChatTranscriptController: UIViewController {
         rowId: rowId,
         width: width,
         rowRevision: row.revision,
-        contentRevision: contentRevision
+        contentRevision: heightRevision
       )
       guard heightCache.height(for: key) == nil, premeasureAttempted.insert(key).inserted else {
         return nil
       }
-      return rowId
+      return index
     }
     for distance in 1...premeasureRadiusAbove {
-      if let rowId = needsMeasure(first - distance, below: false) { return rowId }
-      if distance <= premeasureRadiusBelow,
-         let rowId = needsMeasure(last + distance, below: true) { return rowId }
+      if let index = needsMeasure(first - distance, below: false) { return index }
+      if distance <= premeasureRadiusBelow, let index = needsMeasure(last + distance, below: true) { return index }
     }
     return nil
   }
@@ -842,9 +1095,9 @@ final class WorkChatTranscriptController: UIViewController {
   ///
   /// Not the native `UIScrollEdgeElementContainerInteraction`: the chrome is
   /// SwiftUI floating above this representable, and stand-in containers
-  /// registered for it produced no visible effect. A gradient layer is also
-  /// cheaper than a mask: it blends once and adds no offscreen pass while
-  /// the transcript scrolls under it.
+  /// registered for it produced no visible effect. Nor a mask, in SwiftUI or
+  /// here: that draws the whole thread offscreen on every scrolled frame, and
+  /// a gradient layer of the canvas colour looks the same and blends once.
   func installEdgeFades() {
     let top = WorkChatEdgeFadeView(edge: .top)
     let bottom = WorkChatEdgeFadeView(edge: .bottom)
@@ -868,18 +1121,262 @@ final class WorkChatTranscriptController: UIViewController {
     bottomEdgeFade = bottom
   }
 
+  /// See `WorkChatTranscriptCollectionView.topFadeSolidEnd`.
+  var topFadeSolidEnd: CGFloat = 0.45 {
+    didSet {
+      guard topFadeSolidEnd != oldValue else { return }
+      topEdgeFade?.solidEnd = topFadeSolidEnd
+    }
+  }
+
+  // MARK: Insets
+
+  struct InsetMotion {
+    let endsAt: CFTimeInterval
+    let options: UIView.AnimationOptions
+    /// The keyboard lifts what is being read with it; a rotation does not.
+    let liftsReader: Bool
+  }
+
+  @objc private func keyboardWillChangeFrame(_ notification: Notification) {
+    guard let info = notification.userInfo,
+          let end = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+          let screen = view.window?.windowScene?.screen
+    else { return }
+    keyboardIsUp = end.height > 0 && end.minY < screen.bounds.height - 1
+    let duration = info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0
+    guard duration > 0 else { return }
+    let curve = info[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? 7
+    insetMotion = InsetMotion(
+      endsAt: CACurrentMediaTime() + duration,
+      options: UIView.AnimationOptions(rawValue: curve << 16),
+      liftsReader: true
+    )
+  }
+
+  override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+    super.viewWillTransition(to: size, with: coordinator)
+    // The new insets are measured a moment after the new size.
+    insetMotion = InsetMotion(
+      endsAt: CACurrentMediaTime() + coordinator.transitionDuration,
+      options: .curveEaseInOut,
+      liftsReader: false
+    )
+  }
+
+  func insetsDiffer(top: CGFloat, bottom: CGFloat) -> Bool {
+    guard isViewLoaded else { return false }
+    return abs(collectionView.contentInset.top - top) > 0.01
+      || abs(collectionView.contentInset.bottom - bottom) > 0.01
+  }
+
   func setContentInsets(top: CGFloat, bottom: CGFloat) {
-    guard isViewLoaded else { return }
+    guard insetsDiffer(top: top, bottom: bottom) else { return }
+    if !keyboardIsUp, bottom > 9 {
+      thread?.restingBottomInset = bottom
+      ChatThreadModel.lastRestingBottomInset = bottom
+    }
     let insets = UIEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
-    guard collectionView.contentInset != insets else { return }
-    let wasFollowing = follow.following
+    guard let motion = insetMotion, motion.endsAt > CACurrentMediaTime(),
+          view.window != nil, lastBoundsSize.height > 0
+    else {
+      writeInsets(insets, liftsReader: false)
+      return
+    }
+    UIView.animate(
+      withDuration: motion.endsAt - CACurrentMediaTime(),
+      delay: 0,
+      options: motion.options.union([.beginFromCurrentState, .allowUserInteraction])
+    ) {
+      self.writeInsets(insets, liftsReader: motion.liftsReader)
+      // Inside the animation, so rows on their way out stay until it ends. It
+      // configures cells, like an apply does (see `isApplyingRows`).
+      let wasApplying = WorkChatTranscriptCollectionView.isApplyingRows
+      WorkChatTranscriptCollectionView.isApplyingRows = true
+      self.view.layoutIfNeeded()
+      WorkChatTranscriptCollectionView.isApplyingRows = wasApplying
+    }
+  }
+
+  /// The inset and the offset it asks for, in one step: the thread and the
+  /// prompt box over it never part.
+  private func writeInsets(_ insets: UIEdgeInsets, liftsReader: Bool) {
+    let before = collectionView.contentOffset.y
+    let rise = insets.bottom - collectionView.contentInset.bottom
+    layoutWorkDepth += 1
     collectionView.contentInset = insets
     collectionView.verticalScrollIndicatorInsets = insets
-    topEdgeBandHeight?.constant = top
-    bottomEdgeBandHeight?.constant = bottom
-    if wasFollowing {
-      followPinNeeded = true
+    layoutWorkDepth -= 1
+    topEdgeBandHeight?.constant = insets.top
+    bottomEdgeBandHeight?.constant = insets.bottom
+    if follow.following { followPinNeeded = true }
+    // The offset under a finger or a running fling is the reader's.
+    guard hasAppliedFirstNonEmptySnapshot, lastBoundsSize.height > 0,
+          !isReaderScrolling, !follow.inUserSession, !isGoingToTop, !animatingToLatest
+    else { return }
+    if follow.following {
+      performScrollWrite(.pinToBottom(animated: false), reason: "inset-follow")
+    } else if liftsReader {
+      if let rowId = revealWithKeyboard {
+        revealWithKeyboard = nil
+        performScrollWrite(.revealRow(rowId, animated: false), reason: "inset-reveal")
+      } else if abs(rise) > 0.5 {
+        performScrollWrite(.setOffset(before + rise), reason: "inset-lift")
+      }
+      heldPlace = nil
+      liveAnchor = captureAnchor()
+      saveReaderPlace()
+    } else {
+      holdReaderPlace()
+      assertHeldPlace(reason: "inset-place")
     }
+  }
+
+  // MARK: Away from the app
+
+  @objc private func appDidEnterBackground() {
+    // iOS may end the app before a fling comes to rest and saves its place.
+    if !follow.following, follow.inUserSession || isGoingToTop { saveReaderPlace() }
+    guard follow.following, view.window != nil,
+          let newest = updates.lastEntryRowId, let anchor = captureAnchor()
+    else {
+      lastSeen = nil
+      return
+    }
+    lastSeen = LastSeen(newestRowId: newest, place: place(of: anchor))
+  }
+
+  /// Rows can also land while the app is in the background, before it is
+  /// suspended.
+  @objc private func appWillEnterForeground() {
+    if stayOnLastSeen() { assertHeldPlace(reason: "last-seen") }
+  }
+
+  /// The reader was at the tail and more than a screen came in while the app
+  /// was away. Going to the new tail would skip all of it: they stay on what
+  /// they saw last, with the way down on screen.
+  private func stayOnLastSeen() -> Bool {
+    guard let lastSeen, follow.following, !follow.inUserSession,
+          let missed = messagesPastOneScreen(below: lastSeen.newestRowId)
+    else { return false }
+    self.lastSeen = nil
+    applyFollowEvent(.missedMoreThanAScreen, reason: "catch-up")
+    heldPlace = lastSeen.place
+    thread?.setReaderPlace(lastSeen.place)
+    emit { [weak self] in self?.onMissedRowsBelow?(missed) }
+    return true
+  }
+
+  // MARK: The reader's place
+
+  func saveReaderPlace() {
+    guard !follow.following, let anchor = liveAnchor ?? captureAnchor() else { return }
+    thread?.setReaderPlace(place(of: anchor))
+  }
+
+  private func place(of anchor: Anchor) -> ChatReaderPlace {
+    ChatReaderPlace(
+      rowId: anchor.rowId,
+      // A row that is not a message (the working line) is below the newest one.
+      timestamp: anchor.time ?? updates.lastRows.last { $0.time != nil }?.time,
+      offsetFromTop: Double(anchor.offsetFromViewportTop),
+      topInset: Double(collectionView.contentInset.top)
+    )
+  }
+
+  /// Hold the row the reader is on through whatever moves next. Their saved
+  /// place, not a new sample: turning a phone and turning it back then lands on
+  /// the same row at the same height.
+  func holdReaderPlace() {
+    guard heldPlace == nil else { return }
+    heldPlace = thread?.readerPlace ?? liveAnchor.map { place(of: $0) }
+  }
+
+  func assertHeldPlace(reason: String) {
+    guard let place = heldPlace, !follow.following, !isReaderScrolling else { return }
+    let bounds = collectionView.bounds
+    // Not until there is a size, and the rows the place is in: the first apply
+    // of a chat has neither.
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    guard updates.lastEntryRowId != nil else {
+      performScrollWrite(.setOffset(minContentOffsetY), reason: "place-waiting")
+      return
+    }
+    guard let index = rowIndex(holding: place),
+          let attributes = collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))
+    else {
+      // Nothing left to go by: a chat with no place is at its newest message.
+      jumpToLatest(animated: false, reason: "place-lost")
+      return
+    }
+    let insets = collectionView.contentInset
+    var offset = CGFloat(place.offsetFromTop)
+    // A row that began below the header must not begin under a taller one.
+    if let top = place.topInset, place.offsetFromTop >= top - 0.5 { offset = max(offset, insets.top) }
+    // A place taken on a taller screen can be below the end of this one.
+    offset = min(offset, max(insets.top, bounds.height - insets.bottom - 44))
+    performScrollWrite(.setOffset(attributes.frame.minY - offset), reason: reason)
+    let rowId = orderedRowIds[index]
+    liveAnchor = Anchor(
+      rowId: rowId,
+      rowMinY: attributes.frame.minY,
+      offsetFromViewportTop: offset,
+      time: rowsById[rowId]?.time
+    )
+    releaseHeldPlaceAfterThisTurn()
+  }
+
+  private func releaseHeldPlaceAfterThisTurn() {
+    guard !heldPlaceReleaseScheduled else { return }
+    heldPlaceReleaseScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.heldPlaceReleaseScheduled = false
+      guard self.heldPlace != nil else { return }
+      self.collectionView.layoutIfNeeded()
+      self.heldPlace = nil
+      if !self.follow.following { self.liveAnchor = self.captureAnchor() }
+      self.publishGeometry()
+    }
+  }
+
+  /// The place's own row, or the first one from the same moment on.
+  private func rowIndex(holding place: ChatReaderPlace) -> Int? {
+    if let index = orderedRowIds.firstIndex(of: place.rowId) { return index }
+    guard let time = place.timestamp else { return nil }
+    var last: Int?
+    for (index, rowId) in orderedRowIds.enumerated() {
+      guard let rowTime = rowsById[rowId]?.time else { continue }
+      if rowTime >= time { return index }
+      last = index
+    }
+    return last
+  }
+
+  /// How many messages came in below `rowId`, when they are more than one
+  /// screen; nil when they fit.
+  private func messagesPastOneScreen(below rowId: String) -> Int? {
+    let insets = collectionView.contentInset
+    let room = collectionView.bounds.height - insets.top - insets.bottom
+    let width = collectionView.bounds.width
+    guard room > 0, width > 0, let index = orderedRowIds.firstIndex(of: rowId) else { return nil }
+    var height: CGFloat = 0
+    var count = 0
+    for next in orderedRowIds[(index + 1)...] {
+      guard let row = rowsById[next] else { continue }
+      if case .entry = row.kind { count += 1 }
+      guard height <= room, !row.measuresLive else { continue }
+      let key = WorkChatTranscriptHeightKey(
+        rowId: next, width: width, rowRevision: row.revision, contentRevision: heightRevision
+      )
+      height += heightCache.height(for: key) ?? measureOffScreen(next, width: width) ?? 0
+    }
+    return height > room && count > 0 ? count : nil
+  }
+
+  func takeShownSend() -> Bool {
+    defer { sentBubbleShown = false }
+    return sentBubbleShown
   }
 
   // MARK: Snapshot
@@ -926,16 +1423,34 @@ final class WorkChatTranscriptController: UIViewController {
       layoutWorkDepth -= 1
     }
 
+    let caughtUp = appliedCatchUpCount.map { $0 != catchUpCount } ?? false
+    appliedCatchUpCount = catchUpCount
     // Against the row order that is still on screen: the anchor is a row the
     // reader can see, and resolving it after the list is replaced would map
     // its index onto whatever the insert put there.
-    let anchor = follow.following ? nil : captureAnchor()
+    var anchor = heldPlace == nil && !follow.following && !isGoingToTop ? captureAnchor() : nil
+    let followAnchor = heldPlace == nil && follow.following && !isGoingToTop
+      && hasAppliedFirstNonEmptySnapshot && !currentGeometry.contentFitsViewport
+      ? captureAnchor() : nil
     let previousContentHeight = collectionView.contentSize.height
+    // Not among the next rows (a turn that folded, a rewritten history): the
+    // first row under it that is still there keeps the place, or else the
+    // nearest one in time.
+    let anchorIsLost = anchor.map { lost in !incoming.contains { $0.id == lost.rowId } } ?? false
+    if anchorIsLost, let lost = anchor {
+      let next = Set(incoming.map(\.id))
+      anchor = visibleAnchors().first { $0.rowMinY > lost.rowMinY && next.contains($0.rowId) } ?? lost
+    }
 
     contentRevision = revision
     interactionRevision = nextInteractionRevision
+    let previousLastEntry = updates.lastEntryRowId
     let change = updates.replace(with: incoming)
     let changedRowIds = change.changed
+    let hasNewMessage = updates.lastEntryRowId != previousLastEntry
+    if caughtUp { _ = stayOnLastSeen() }
+    // From here on the reader sees messages as they come.
+    if caughtUp || (hasNewMessage && UIApplication.shared.applicationState == .active) { lastSeen = nil }
     var snapshot: NSDiffableDataSourceSnapshot<Section, String>
     if change.incremental {
       snapshot = dataSource.snapshot()
@@ -952,7 +1467,7 @@ final class WorkChatTranscriptController: UIViewController {
       snapshot.appendItems(orderedRowIds, toSection: .main)
     }
     if !change.incremental || revisionChanged || !changedRowIds.isEmpty {
-      heightCache.prune(keeping: rowsById, contentRevision: revision)
+      heightCache.prune(keeping: rowsById, contentRevision: heightRevision)
     }
     let nextIds = orderedRowIds
     let unresolved = unresolvedRowIds.filter { rowsById[$0] != nil }
@@ -979,8 +1494,13 @@ final class WorkChatTranscriptController: UIViewController {
         for _ in reconfigure { ScrollDiagnostics.shared.count(.transcriptReconfigure) }
       }
     }
+    let heldAnchor = anchor ?? (!change.incremental ? followAnchor.flatMap { rowsById[$0.rowId] != nil ? $0 : nil } : nil)
     ScrollDiagnostics.shared.measure(.transcriptSnapshotApply) {
+      isCommittingRows = true
+      layout.heldRow = heldAnchor.map { ($0.rowId, $0.offsetFromViewportTop) }
       dataSource.apply(snapshot, animatingDifferences: false)
+      layout.heldRow = nil
+      isCommittingRows = false
     }
     // A settled follower pins from handleLayoutPass after UIKit measures.
     // First paint, active gestures and reader anchors need geometry now.
@@ -1019,18 +1539,28 @@ final class WorkChatTranscriptController: UIViewController {
           reason: isFirstContent ? "initial-content" : "content-append"
         )
       }
+    } else if heldPlace != nil {
+      assertHeldPlace(reason: isFirstContent ? "initial-place" : "place")
     } else if let anchor {
-      // Content inserted or resized above the reader. Put the anchored row
-      // back where it was; UIKit already compensated whatever it measured
-      // itself, and this covers the rest.
-      if !restoreAnchorIfMoved(anchor, reason: "anchor-restore", shiftDuringUserScroll: true) {
+      if anchorIsLost, !isReaderScrolling {
+        heldPlace = place(of: anchor)
+        assertHeldPlace(reason: "place-nearest")
+        saveReaderPlace()
+      } else if !restoreAnchorIfMoved(anchor, reason: "anchor-restore", shiftDuringUserScroll: true) {
+        // Content inserted or resized above the reader. The restore puts the
+        // anchored row back where it was; UIKit already compensated whatever
+        // it measured itself, and this covers the rest.
         liveAnchor = captureAnchor()
       }
+    }
+    if jumpsWithNextRows, hasNewMessage {
+      jumpsWithNextRows = false
+      jumpToLatest(animated: !UIAccessibility.isReduceMotionEnabled, reason: "message-sent")
     }
     lastContentHeight = collectionView.contentSize.height
     // Judged once the apply's own restore has run: the layout pass inside it
     // is an intermediate state, never composited.
-    checkJumpProbe()
+    scheduleJumpProbe()
     premeasureSkipped.removeAll()
     if premeasureAttempted.count > 4096 { premeasureAttempted.removeAll() }
     lastChangedRowIds = Set(changedRowIds)
@@ -1058,6 +1588,7 @@ final class WorkChatTranscriptController: UIViewController {
   }
 
   var jumpProbe: JumpProbe?
+  var jumpProbeScheduled = false
   /// Offset the reader moved since `jumpProbe` was taken (see
   /// `noteObservedOffset`).
   var userScrollSinceProbe: CGFloat = 0
@@ -1067,15 +1598,11 @@ final class WorkChatTranscriptController: UIViewController {
   /// row or one of our writes, never the reader.
   var layoutWorkDepth = 0
   var isApplyingSnapshot = false
+  /// While the data source takes the new rows: `orderedRowIds` is already the
+  /// new order, the layout may still be the old one.
+  var isCommittingRows = false
 
   var lastFingerY: CGFloat?
-  /// Offset points per millisecond of the running fling, seeded by UIKit's
-  /// release velocity and followed frame by frame.
-  var momentumVelocity: CGFloat = 0
-  var lastObservedAt: CFTimeInterval = 0
-  var lastSeenResizeCount = 0
-  var momentumEstimatedSinceProbe = false
-
 }
 
 // MARK: - Edge fade
@@ -1086,6 +1613,12 @@ final class WorkChatTranscriptController: UIViewController {
 final class WorkChatEdgeFadeView: UIView {
   private let edge: UIRectEdge
   private let gradient = CAGradientLayer()
+  /// Top edge only: how far down the band (0...1) the canvas is solid. The
+  /// thread is gone under the clock and the header's capsules, and comes back
+  /// over the rest of the band.
+  var solidEnd: CGFloat = 0.45 {
+    didSet { if solidEnd != oldValue { refreshColors() } }
+  }
 
   init(edge: UIRectEdge) {
     self.edge = edge
@@ -1118,14 +1651,204 @@ final class WorkChatEdgeFadeView: UIView {
 
   @objc private func refreshColors() {
     let canvas = UIColor(workChatCanvasBackground).resolvedColor(with: traitCollection)
-    let strong: CGFloat = UIAccessibility.isReduceTransparencyEnabled ? 0.97 : 0.86
-    let middle: CGFloat = UIAccessibility.isReduceTransparencyEnabled ? 0.9 : 0.55
+    let isOpaque = UIAccessibility.isReduceTransparencyEnabled
     // Listed from the screen edge inward.
-    let stops: [(CGFloat, CGFloat)] = [(0, strong), (0.45, middle), (1, 0)]
+    let stops: [(CGFloat, CGFloat)] = edge == .top
+      ? [(0, 1), (solidEnd, 1), ((1 + solidEnd) / 2, isOpaque ? 0.75 : 0.64), (1, 0)]
+      : [(0, isOpaque ? 0.97 : 0.86), (0.45, isOpaque ? 0.9 : 0.55), (1, 0)]
     let ordered = edge == .top ? stops : stops.reversed().map { (1 - $0.0, $0.1) }
     gradient.colors = ordered.map { canvas.withAlphaComponent($0.1).cgColor }
     gradient.locations = ordered.map { NSNumber(value: Double($0.0)) }
     gradient.startPoint = CGPoint(x: 0.5, y: 0)
     gradient.endPoint = CGPoint(x: 0.5, y: 1)
+  }
+}
+
+// MARK: - Pre-measure ticker
+
+/// Runs one piece of idle work per display frame until it says there is none.
+@MainActor
+final class WorkChatPremeasureTicker {
+  private var link: CADisplayLink?
+  private var step: (() -> Bool)?
+
+  func start(_ step: @escaping () -> Bool) {
+    self.step = step
+    if let link {
+      link.isPaused = false
+      return
+    }
+    let link = CADisplayLink(target: Proxy(owner: self), selector: #selector(Proxy.tick))
+    link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    // Not in `.common`: it waits out a scroll by itself.
+    link.add(to: .main, forMode: .default)
+    self.link = link
+  }
+
+  func stop() {
+    link?.invalidate()
+    link = nil
+    step = nil
+  }
+
+  private func tick() {
+    if step?() != true { link?.isPaused = true }
+  }
+
+  /// A display link keeps its target alive; this one does not keep the owner.
+  @MainActor
+  private final class Proxy: NSObject {
+    weak var owner: WorkChatPremeasureTicker?
+    init(owner: WorkChatPremeasureTicker) { self.owner = owner }
+    @objc func tick() { owner?.tick() }
+  }
+}
+
+// MARK: - Idle first-open pre-warm
+
+/// Prepares first-time chat transcript and chrome view/font metadata in small
+/// `.default`-mode slices while the Work list sits idle after launch. Starts
+/// no subscriptions, reads, or focus and retains nothing after each slice.
+@MainActor
+enum WorkChatFirstOpenPrewarm {
+  private static var started = false
+  private static var cancelled = false
+  private static var task: Task<Void, Never>?
+
+  static func scheduleIfNeeded() {
+    guard !started, !cancelled else { return }
+    started = true
+    task = Task { @MainActor in
+      // Let the Work list settle before doing any idle work.
+      try? await Task.sleep(for: .milliseconds(1_000))
+      guard !cancelled, !Task.isCancelled else { return }
+      let steps: [@MainActor () -> Void] = [
+        warmCellAndLayout,
+        warmMarkdownParse,
+        warmInlineMarkdown,
+        warmMarkdownView,
+        warmCodeBlock,
+        warmTable,
+        warmUserAndTurnEnd,
+        warmHeaderAndChrome,
+      ]
+      for work in steps {
+        guard !cancelled, !Task.isCancelled else { break }
+        await runInDefaultRunLoopMode {
+          guard !cancelled else { return }
+          work()
+        }
+        try? await Task.sleep(for: .milliseconds(40))
+      }
+      task = nil
+    }
+  }
+
+  static func cancel() {
+    cancelled = true
+    task?.cancel()
+    task = nil
+  }
+
+  private static func runInDefaultRunLoopMode(_ block: @escaping @MainActor () -> Void) async {
+    await withCheckedContinuation { continuation in
+      let rl = CFRunLoopGetMain()
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) {
+        MainActor.assumeIsolated {
+          block()
+        }
+        continuation.resume()
+      }
+      CFRunLoopWakeUp(rl)
+    }
+  }
+
+  private static func measureTemporaryCell<Content: View>(width: CGFloat = 370, @ViewBuilder _ content: () -> Content) {
+    let cell = WorkChatTranscriptCell(frame: CGRect(x: 0, y: 0, width: width, height: 44))
+    cell.contentConfiguration = UIHostingConfiguration { content().ignoresSafeArea() }
+      .margins(.horizontal, 16)
+      .margins(.vertical, WorkChatTranscriptController.rowSpacing / 2)
+    _ = cell.height(atWidth: width)
+    cell.contentConfiguration = nil
+  }
+
+  private static func warmCellAndLayout() {
+    let layout = WorkChatTranscriptLayout()
+    let cv = WorkChatTranscriptCollectionViewBody(frame: CGRect(x: 0, y: 0, width: 370, height: 600), collectionViewLayout: layout)
+    cv.layoutIfNeeded()
+    measureTemporaryCell {
+      Text("Warm").font(WorkChatTypography.body)
+    }
+  }
+
+  private static func warmMarkdownParse() {
+    _ = parseMarkdownBlocks("Warm **bold** text.")
+    _ = markdownAttributedString("Warm **bold** and *italic* prose.", intermediate: false)
+  }
+
+  private static func warmInlineMarkdown() {
+    measureTemporaryCell {
+      WorkInlineMarkdownText(text: "Warm **bold** prose.")
+    }
+  }
+
+  private static func warmMarkdownView() {
+    measureTemporaryCell {
+      WorkMarkdownRenderer(markdown: "Warm **bold** and *italic* prose.")
+    }
+  }
+
+  private static func warmCodeBlock() {
+    measureTemporaryCell {
+      WorkMarkdownRenderer(markdown: "```swift\nlet x = 1\n```")
+    }
+  }
+
+  private static func warmTable() {
+    measureTemporaryCell {
+      WorkMarkdownRenderer(markdown: "| A | B |\n| - | - |\n| 1 | 2 |")
+    }
+  }
+
+  private static func warmUserAndTurnEnd() {
+    let marker = WorkTurnEndMarker(
+      turnId: "warm",
+      time: "2026-01-01T00:00:00Z",
+      workedDurationLabel: "2s",
+      status: "completed",
+      terminalReasonLabel: nil,
+      provider: "claude",
+      modelLabel: "Claude",
+      modelId: nil
+    )
+    measureTemporaryCell {
+      VStack(alignment: .leading, spacing: 8) {
+        WorkUserMessageRowLayout {
+          Text("Warm").font(WorkChatTypography.body).padding(12)
+        }
+        WorkTurnEndMarkerView(marker: marker)
+      }
+    }
+  }
+
+  private static func warmHeaderAndChrome() {
+    measureTemporaryCell {
+      VStack(spacing: 8) {
+        WorkChatGlassHeader(title: "Warm", subtitle: "Studio", onBack: {}) {
+          EmptyView()
+        }
+        HStack {
+          ADEComposerSendButton(
+            enabled: false,
+            sending: false,
+            accessibilityLabelText: "Send",
+            systemImageName: "arrow.up",
+            minimumTapTargetSize: 40,
+            diameter: 34
+          ) {}
+          WorkJumpToLatestPill(count: 1) {}
+        }
+      }
+    }
   }
 }

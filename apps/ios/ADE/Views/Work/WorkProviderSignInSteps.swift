@@ -33,7 +33,7 @@ func providerSignInQRImage(_ text: String) -> UIImage? {
 
 /// The three steps, each with its state, and the approve step's controls.
 struct ProviderSignInStepList: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var controller: WorkProviderSignInController
   @Binding var code: String
   /// The chat card is narrower and quieter than the sheet.
@@ -240,7 +240,7 @@ struct ProviderSignInStepList: View {
 /// for the machine the phone drives. The end states are "Signed in as …", or
 /// in red "This is B, not A" with Keep B and Try again.
 struct ProviderSignInSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let provider: String
   let machineName: String
   /// The account the person means to sign in as (a sign-in again), or nil.

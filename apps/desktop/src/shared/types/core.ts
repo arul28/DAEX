@@ -925,6 +925,8 @@ export type AppNavigationTarget =
       kind: "files-external";
       /** Absolute local path requested by Finder/Open With or a native OS drop. */
       path: string;
+      /** The file is inside a project, and main sent it to a window for that project. */
+      inProject?: true;
     };
 
 /**

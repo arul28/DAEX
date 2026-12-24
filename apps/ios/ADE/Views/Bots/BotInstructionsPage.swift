@@ -24,9 +24,10 @@ struct BotInstructionsPage: View {
         BotWakeLine(bot: bot) { await model.loadIdentity(bot, sync: syncService) }
       } else {
         ADESettingsSection("Standing instructions", hint: "Read on every turn") {
-          // Fills once the identity is read; nil keeps it locked till then.
+          // Fills once this page read the identity; nil keeps it locked till
+          // then. Remembered text could be older than what Save would replace.
           CtoInstructionsEditor(
-            source: model.identity.map { $0.systemPromptExtension ?? "" },
+            source: instructionsRead ? model.identity.map { $0.systemPromptExtension ?? "" } : nil,
             placeholder: "Post a summary in the chat every Friday.",
             minHeight: 220,
             save: save
@@ -115,10 +116,12 @@ struct BotInstructionsPage: View {
       }
     }
     .scrollDismissesKeyboard(.interactively)
-    .task {
-      if model.identity == nil { await model.loadIdentity(bot, sync: syncService) }
+    .task(id: home.live) {
+      if !instructionsRead { await model.loadIdentity(bot, sync: syncService) }
     }
   }
+
+  private var instructionsRead: Bool { model.isFixture || model.readParts.contains("identity") }
 
   @MainActor
   private func save(_ text: String) async -> Bool {

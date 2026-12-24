@@ -3,6 +3,11 @@ import SwiftUI
 
 private let linearPaneLog = Logger(subsystem: "com.ade.ios", category: "linear")
 
+/// "My issues" with nobody to ask for: Linear would send everybody's.
+private struct LinearViewerUnknownError: LocalizedError {
+  var errorDescription: String? { "Couldn't tell which issues are yours. Try again in a moment." }
+}
+
 /// What a group header draws in front of its title.
 enum LinearGroupIcon: Hashable {
   case state(String)
@@ -83,6 +88,9 @@ func linearIssueFallbackSearch(identifier: String) -> LinearIssueFallbackSearch 
 @MainActor
 protocol LinearPaneSyncing: AnyObject {
   var linearConnectionStatus: LinearConnectionStatus? { get }
+  /// Whose issues these are (the open project), for the pane's memory. Nil
+  /// keeps none.
+  var linearMemoryScope: String? { get }
   func attachedLinearIssueIds() -> Set<String>
   func fetchLinearQuickView() async throws -> LinearQuickView
   func fetchLinearIssuePickerData() async throws -> LinearIssuePickerData
@@ -100,6 +108,7 @@ protocol LinearPaneSyncing: AnyObject {
 }
 
 extension LinearPaneSyncing {
+  var linearMemoryScope: String? { nil }
   var linearMaxPagesPerLoad: Int { 10 }
 
   func fetchLinearViewPreferences(viewType: String, customViewId: String?) async throws -> LinearDisplayPreferences? {
@@ -115,7 +124,93 @@ extension LinearPaneSyncing {
   }
 }
 
-extension SyncService: LinearPaneSyncing {}
+extension SyncService: LinearPaneSyncing {
+  var linearMemoryScope: String? { screenScope }
+}
+
+/// What the Linear pane last showed in one project, kept in `ScreenMemory` so
+/// the pane opens on its issues and the read under it only corrects them. One
+/// object, shared by the pane and the issue picker: after a sign-out drops it,
+/// a store still open writes into its own copy and nothing comes back.
+@MainActor
+final class LinearPaneMemory {
+  struct Filters: Hashable {
+    var query = ""
+    var assignedToMe = false
+    var statePreset: LinearPaneStore.StatePreset = .all
+    var projectId: String?
+    var priority: Int?
+  }
+
+  struct Page {
+    var issues: [NormalizedLinearIssue] = []
+    var pageInfo = LinearIssueSearchResultPageInfo(hasNextPage: false, endCursor: nil)
+  }
+
+  var pickerData: LinearIssuePickerData?
+  var quickView: LinearQuickView?
+  var attachedIssueIds: Set<String> = []
+  /// The person's display settings, per view type.
+  var preferences: [String: LinearDisplayPreferences] = [:]
+  /// The pane's own last filters. The picker always opens on every issue.
+  var paneFilters: Filters?
+  var groupCollapseOverrides: [String: Bool] = [:]
+  /// The row the pane's list was left on.
+  let place = ListPlace()
+  private var pages = RecentValues<Filters, Page>(limit: 6)
+  private var comments = RecentValues<String, [LinearIssueComment]>(limit: 30)
+
+  static func shared(scope: String?) -> LinearPaneMemory {
+    guard let scope else { return LinearPaneMemory() }
+    if let kept = ScreenMemory.shared.value("linear-pane", scope: scope, as: LinearPaneMemory.self) { return kept }
+    let memory = LinearPaneMemory()
+    ScreenMemory.shared.store(memory, "linear-pane", scope: scope)
+    return memory
+  }
+
+  func page(_ filters: Filters) -> Page? { pages[filters] }
+
+  /// Searches are not kept: the pane never opens on one.
+  func remember(_ page: Page, for filters: Filters) {
+    guard filters.query.isEmpty else { return }
+    pages.remember(page, for: filters)
+  }
+
+  func comments(issueId: String) -> [LinearIssueComment]? { comments[issueId] }
+
+  func remember(comments read: [LinearIssueComment], issueId: String) {
+    comments.remember(read, for: issueId)
+  }
+
+  /// Linear was disconnected, or another workspace answers now.
+  func forgetWorkspace() {
+    pickerData = nil
+    quickView = nil
+    place.topRow = nil
+    preferences = [:]
+    paneFilters = nil
+    groupCollapseOverrides = [:]
+    pages.removeAll()
+    comments.removeAll()
+  }
+}
+
+/// The part of `issues` a filter keeps, worked out here while Linear is asked:
+/// the list narrows at once instead of showing the old filter's rows, or none.
+func linearIssuesMatching(
+  _ filters: LinearPaneMemory.Filters,
+  viewerId: String?,
+  in issues: [NormalizedLinearIssue]
+) -> [NormalizedLinearIssue] {
+  let stateTypes = filters.statePreset.stateTypes
+  return issues.filter { issue in
+    if filters.assignedToMe, issue.assigneeId != viewerId || viewerId == nil { return false }
+    if let stateTypes, !stateTypes.contains(issue.stateType ?? "") { return false }
+    if let projectId = filters.projectId, issue.projectId != projectId { return false }
+    if let priority = filters.priority, issue.priority != priority { return false }
+    return true
+  }
+}
 
 /// Backing store for the global Linear pane: holds the filter selection and the
 /// person's Linear display settings, drives the `cto.searchLinearIssues` /
@@ -164,11 +259,18 @@ final class LinearPaneStore: ObservableObject {
   @Published private(set) var attachedIssueIds: Set<String> = []
   @Published private(set) var phase: Phase = .idle
   @Published private(set) var loadingMore = false
+  /// The first pages are being read again. Issues on screen stay meanwhile.
+  @Published private(set) var reloading = false
   @Published private(set) var hasNextPage = false
   /// The last "load more" failed or brought no new issue, so the list footer
   /// waits for a tap instead of paging again on its own.
   @Published private(set) var loadMoreStalled = false
+  /// Why the last load failed. With issues still on screen it is a notice over
+  /// them; they stay.
   @Published private(set) var errorMessage: String?
+  /// The groups the person opened or closed. Kept here, not in the list, so
+  /// they survive the list moving between one column and two.
+  @Published private(set) var groupCollapseOverrides: [String: Bool] = [:]
 
   // Display (Linear's own view preferences)
   @Published private(set) var displayPreferences: LinearDisplayPreferences = .linearDefault {
@@ -186,6 +288,9 @@ final class LinearPaneStore: ObservableObject {
 
   private let pageSize = 100
   private let maxPagesPerRequest = 10
+  /// Pages one reload of a longer list reads at most: the 2,000 issues the list
+  /// pages to on its own, and inside the account's 30 requests a minute.
+  private let maxPagesPerReload = 20
   private var endCursor: String?
   private var searchGeneration = 0
   private var reloadTask: Task<Void, Never>?
@@ -196,12 +301,87 @@ final class LinearPaneStore: ObservableObject {
   /// change Linear refused survives switching tabs and back.
   private var sessionPreferences: [String: LinearDisplayPreferences] = [:]
   private var preferencesWriteGeneration = 0
+  private let memory: LinearPaneMemory
+  private let memoryScope: String?
+  private let remembersFilters: Bool
+  /// The row the list was left on: the pane's own is kept for its next open.
+  let place: ListPlace
+  /// The filters whose issues `issues` holds. Nil while it holds none.
+  private var shownFilters: LinearPaneMemory.Filters?
 
-  init(sync: any LinearPaneSyncing) {
+  /// `remembersFilters`: the pane opens on the filters it was closed with.
+  init(sync: any LinearPaneSyncing, remembersFilters: Bool = false) {
     self.sync = sync
+    self.remembersFilters = remembersFilters
+    memoryScope = sync.linearMemoryScope
+    memory = LinearPaneMemory.shared(scope: memoryScope)
+    place = remembersFilters ? memory.place : ListPlace()
+    pickerData = memory.pickerData
+    quickView = memory.quickView
+    attachedIssueIds = memory.attachedIssueIds
+    groupCollapseOverrides = memory.groupCollapseOverrides
+    if remembersFilters, let filters = memory.paneFilters {
+      assignedToMe = filters.assignedToMe
+      statePreset = filters.statePreset
+      projectId = filters.projectId
+      priority = filters.priority
+    }
+    showRememberedIssues()
   }
 
-  var viewerId: String? { quickView?.viewer?.id ?? quickView?.connection.viewerId }
+  private var filters: LinearPaneMemory.Filters {
+    LinearPaneMemory.Filters(
+      query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+      assignedToMe: assignedToMe,
+      statePreset: statePreset,
+      projectId: projectId,
+      priority: priority
+    )
+  }
+
+  /// False after the phone moved to another project under an open store: its
+  /// answers belong to that one.
+  private var ownsAnswers: Bool { sync.linearMemoryScope == memoryScope }
+
+  /// Puts the current filters' last known issues on screen: the ones this
+  /// filter showed before, or the matching part of the whole list. A search
+  /// keeps the rows it started from until Linear answers it.
+  private func showRememberedIssues() {
+    let wanted = filters
+    guard wanted != shownFilters, wanted.query.isEmpty else { return }
+    // Another filter's list starts at its top.
+    if shownFilters != nil { place.topRow = nil }
+    if let known = sessionPreferences[viewType] ?? memory.preferences[viewType], known != displayPreferences {
+      displayPreferences = known
+    }
+    if let page = memory.page(wanted) {
+      show(page, for: wanted)
+      phase = .loaded
+    } else if let all = memory.page(LinearPaneMemory.Filters()) {
+      let rows = linearIssuesMatching(wanted, viewerId: viewerId, in: all.issues)
+      show(LinearPaneMemory.Page(issues: rows), for: wanted)
+      phase = .loading
+    } else if shownFilters != nil {
+      show(LinearPaneMemory.Page(), for: nil)
+      phase = .loading
+    }
+  }
+
+  private func show(_ page: LinearPaneMemory.Page, for filters: LinearPaneMemory.Filters?) {
+    if issues != page.issues { issues = page.issues }
+    endCursor = page.pageInfo.endCursor
+    hasNextPage = page.pageInfo.hasNextPage
+    shownFilters = filters
+  }
+
+  func setGroup(_ id: String, collapsed: Bool) {
+    groupCollapseOverrides[id] = collapsed
+    memory.groupCollapseOverrides = groupCollapseOverrides
+  }
+
+  var viewerId: String? {
+    [quickView?.viewer?.id, quickView?.connection.viewerId].compactMap { $0 }.first { !$0.isEmpty }
+  }
 
   var workspaceTitle: String {
     quickView?.organization?.name
@@ -239,19 +419,46 @@ final class LinearPaneStore: ObservableObject {
 
   // MARK: Loads
 
-  /// First load when the pane opens: catalog + quick view, the attached-issue
-  /// set, the display settings, then every page matching the current filters.
+  /// First load when the pane opens: the attached-issue set, then the catalog,
+  /// the quick view and every page matching the current filters, side by side.
   func start() async {
+    await load(comparingWith: quickView)
+  }
+
+  /// After a connect or a disconnect: nothing the old connection brought stays.
+  func restartAfterConnectionChange() async {
+    forgetWorkspace()
+    await load(comparingWith: nil)
+  }
+
+  private func load(comparingWith known: LinearQuickView?) async {
     refreshAttachedIssueIds()
+    // "My issues" need the quick view first, and read it themselves (`reload`).
+    let viewerFirst = assignedToMe && viewerId == nil
     await withTaskGroup(of: Void.self) { group in
       group.addTask { await self.loadCatalog() }
-      group.addTask { await self.loadQuickView() }
+      if !viewerFirst { group.addTask { _ = await self.loadQuickView(comparingWith: known) } }
+      group.addTask { await self.reload() }
     }
-    await reload()
+  }
+
+  private func forgetWorkspace() {
+    memory.forgetWorkspace()
+    pickerData = nil
+    // It names the person "My issues" are asked for.
+    quickView = nil
+    if projectId != nil { projectId = nil }
+    sessionPreferences = [:]
+    preferencesViewType = nil
+    groupCollapseOverrides = [:]
+    show(LinearPaneMemory.Page(), for: nil)
+    phase = .loading
   }
 
   func refreshAttachedIssueIds() {
-    attachedIssueIds = sync.attachedLinearIssueIds()
+    let ids = sync.attachedLinearIssueIds()
+    if ids != attachedIssueIds { attachedIssueIds = ids }
+    memory.attachedIssueIds = ids
   }
 
   /// Resolves a single issue by its identifier (e.g. `ENG-123`) for the deep-link
@@ -265,16 +472,42 @@ final class LinearPaneStore: ObservableObject {
       ?? result.issues.first
   }
 
+  // A failed read keeps the last answer: it says nothing about the catalog or
+  // the connection.
   private func loadCatalog() async {
-    pickerData = try? await sync.fetchLinearIssuePickerData()
+    guard let read = try? await sync.fetchLinearIssuePickerData() else { return }
+    if read != pickerData { pickerData = read }
+    if ownsAnswers { memory.pickerData = read }
   }
 
-  private func loadQuickView() async {
-    quickView = try? await sync.fetchLinearQuickView()
+  /// `known`: the connection the issues on screen came from. When another one
+  /// answers now, they go and everything loads again. Returns why a read failed.
+  private func loadQuickView(comparingWith known: LinearQuickView?) async -> Error? {
+    let read: LinearQuickView
+    do { read = try await sync.fetchLinearQuickView() } catch { return error }
+    let changed = known.map { Self.isAnotherWorkspace($0, read) } ?? false
+    if changed { forgetWorkspace() }
+    quickView = read
+    if ownsAnswers { memory.quickView = read }
+    guard changed else { return nil }
+    await loadCatalog()
+    await reload()
+    return nil
   }
 
-  /// Debounced reload for live filter/search changes.
+  private static func isAnotherWorkspace(_ before: LinearQuickView, _ now: LinearQuickView) -> Bool {
+    if before.connection.connected != now.connection.connected { return true }
+    let organizations = (before.organization?.id ?? before.connection.organizationId, now.organization?.id ?? now.connection.organizationId)
+    if let old = organizations.0, let new = organizations.1, old != new { return true }
+    let viewers = (before.viewer?.id ?? before.connection.viewerId, now.viewer?.id ?? now.connection.viewerId)
+    if let old = viewers.0, let new = viewers.1, old != new { return true }
+    return false
+  }
+
+  /// Debounced reload for live filter/search changes. What the phone already
+  /// knows about the new filter shows now.
   func scheduleReload() {
+    showRememberedIssues()
     reloadTask?.cancel()
     reloadTask = Task { [weak self] in
       try? await Task.sleep(nanoseconds: 250_000_000)
@@ -286,33 +519,60 @@ final class LinearPaneStore: ObservableObject {
   func reload() async {
     searchGeneration += 1
     let generation = searchGeneration
-    endCursor = nil
+    reloading = true
+    defer { if generation == searchGeneration { reloading = false } }
     loadMoreStalled = false
-    phase = .loading
-    errorMessage = nil
-    // The display settings come first: their order decides which issues the
+    showRememberedIssues()
+    let asked = filters
+    if remembersFilters {
+      memory.paneFilters = asked
+      memory.paneFilters?.query = ""
+    }
+    // An answer already on screen, even an empty one, stays there meanwhile.
+    let showsAnswer = shownFilters == asked && memory.page(asked) != nil
+    if !showsAnswer {
+      phase = .loading
+      errorMessage = nil
+    }
+    // "My issues" are asked for by the person's id, which the quick view brings.
+    var viewerFailure: Error?
+    if asked.assignedToMe, viewerId == nil {
+      viewerFailure = await loadQuickView(comparingWith: quickView)
+      guard generation == searchGeneration else { return }
+    }
+    // Settings not read yet come first: their order decides which issues the
     // first pages bring.
     await loadDisplayPreferencesIfNeeded()
     guard generation == searchGeneration else { return }
     do {
-      let result = try await loadAllPages(after: nil)
+      try Task.checkCancellation()
+      if asked.assignedToMe, viewerId == nil { throw viewerFailure ?? LinearViewerUnknownError() }
+      // A list the person paged further is read as far as it goes: a shorter
+      // answer would take away the row they are on.
+      let result = try await loadAllPages(after: nil, atLeast: showsAnswer ? issues.count : 0)
       guard generation == searchGeneration else { return }
-      issues = result.issues
-      endCursor = result.pageInfo.endCursor
-      hasNextPage = result.pageInfo.hasNextPage
+      let page = LinearPaneMemory.Page(issues: result.issues, pageInfo: result.pageInfo)
+      show(page, for: asked)
+      if ownsAnswers { memory.remember(page, for: asked) }
+      errorMessage = nil
       phase = .loaded
     } catch is CancellationError {
       return
     } catch {
       guard generation == searchGeneration else { return }
-      issues = []
       errorMessage = SyncUserFacingError.message(for: error)
-      phase = .failed
+      if showsAnswer || (shownFilters == asked && !issues.isEmpty) {
+        phase = .loaded
+      } else {
+        show(LinearPaneMemory.Page(), for: nil)
+        phase = .failed
+      }
     }
   }
 
   func loadMore() async {
-    guard hasNextPage, !loadingMore, let cursor = endCursor else { return }
+    // A page asked for while the first ones load again would mix two reads.
+    guard hasNextPage, !loadingMore, !reloading, let cursor = endCursor else { return }
     loadingMore = true
     let generation = searchGeneration
     do {
@@ -323,6 +583,9 @@ final class LinearPaneStore: ObservableObject {
         endCursor = result.pageInfo.endCursor
         hasNextPage = result.pageInfo.hasNextPage
         loadMoreStalled = issues.count <= countBefore
+        if let shownFilters, ownsAnswers {
+          memory.remember(LinearPaneMemory.Page(issues: issues, pageInfo: result.pageInfo), for: shownFilters)
+        }
       }
     } catch is CancellationError {
       // A newer reload superseded this paging request.
@@ -338,6 +601,9 @@ final class LinearPaneStore: ObservableObject {
     let fallback = linearIssueFallbackSearch(identifier: identifier)
     query = fallback.query
     assignedToMe = fallback.assignedToMe
+    statePreset = .all
+    projectId = nil
+    priority = nil
     scheduleReload()
   }
 
@@ -345,7 +611,7 @@ final class LinearPaneStore: ObservableObject {
     var args = LinearIssueSearchArgs()
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty { args.query = trimmed }
-    if assignedToMe, let viewerId, !viewerId.isEmpty { args.assigneeId = viewerId }
+    if assignedToMe, let viewerId { args.assigneeId = viewerId }
     args.stateTypes = linearStateTypesToRequest(statePreset.stateTypes, showCompletedIssues: displayPreferences.showCompletedIssues)
     args.projectId = projectId
     args.priority = priority
@@ -358,14 +624,17 @@ final class LinearPaneStore: ObservableObject {
     return args
   }
 
-  private func loadAllPages(after initialCursor: String?) async throws -> LinearIssueSearchResult {
+  /// `atLeast`: reads on past the usual pages of one load to this many issues.
+  private func loadAllPages(after initialCursor: String?, atLeast: Int = 0) async throws -> LinearIssueSearchResult {
     var loaded: [NormalizedLinearIssue] = []
     var cursor = initialCursor
     var pageInfo = LinearIssueSearchResultPageInfo(hasNextPage: true, endCursor: cursor)
     var seenCursors = Set<String>()
     var pagesLoaded = 0
 
-    while pageInfo.hasNextPage && pagesLoaded < min(maxPagesPerRequest, sync.linearMaxPagesPerLoad) {
+    let usualPages = min(maxPagesPerRequest, sync.linearMaxPagesPerLoad)
+    while pageInfo.hasNextPage,
+          pagesLoaded < usualPages || (loaded.count < atLeast && pagesLoaded < maxPagesPerReload) {
       try Task.checkCancellation()
       if let cursor {
         guard seenCursors.insert(cursor).inserted else {
@@ -394,25 +663,46 @@ final class LinearPaneStore: ObservableObject {
 
   /// Reads Linear's display settings when the tab's view type changed since
   /// the last read. A change made on this phone this session wins; with no
-  /// answer (older brain, the account path, an error) Linear's defaults hold.
+  /// answer (older brain, the account path, an error) the last ones read hold,
+  /// or Linear's defaults.
   private func loadDisplayPreferencesIfNeeded() async {
     let type = viewType
     guard preferencesViewType != type else { return }
     preferencesViewType = type
     if let session = sessionPreferences[type] {
-      displayPreferences = session
+      if session != displayPreferences { displayPreferences = session }
       return
     }
+    guard let known = memory.preferences[type] else {
+      await readDisplayPreferences(type, orElse: .linearDefault)
+      return
+    }
+    if known != displayPreferences { displayPreferences = known }
+    // The issues need not wait for settings that rarely change: they load
+    // again only when Linear's new ones would bring other issues.
+    Task {
+      await readDisplayPreferences(type, orElse: known)
+      guard preferencesViewType == type, displayPreferences.ordering != known.ordering
+        || displayPreferences.orderingDirection != known.orderingDirection
+        || displayPreferences.showCompletedIssues != known.showCompletedIssues
+      else { return }
+      await reload()
+    }
+  }
+
+  private func readDisplayPreferences(_ type: String, orElse fallback: LinearDisplayPreferences) async {
     let fetched: LinearDisplayPreferences?
     do {
       fetched = try await sync.fetchLinearViewPreferences(viewType: type, customViewId: nil)
     } catch {
-      linearPaneLog.notice("linear display_read failed; using defaults error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      linearPaneLog.notice("linear display_read failed; keeping known or defaults error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       fetched = nil
     }
     // A newer tab switch already moved on; its own read decides.
     guard preferencesViewType == type, sessionPreferences[type] == nil else { return }
-    displayPreferences = fetched ?? .linearDefault
+    let next = fetched ?? fallback
+    if next != displayPreferences { displayPreferences = next }
+    if let fetched, ownsAnswers { memory.preferences[type] = fetched }
     displaySaveNotice = nil
   }
 
@@ -463,6 +753,7 @@ final class LinearPaneStore: ObservableObject {
           self.sessionPreferences[type] = nil
           self.displayPreferences = result.preferences
         }
+        if self.ownsAnswers { self.memory.preferences[type] = result.preferences }
       } else {
         self.displaySaveNotice = "Saved in \(Brand.name) only"
       }

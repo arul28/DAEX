@@ -105,15 +105,32 @@ struct SettingsAppUpdateRow: View {
 struct SettingsHostDiagnosticsSection: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  @State private var budget: SettingsGitHubBudget?
-  @State private var searchIndex: SettingsSearchIndexStatus?
-  @State private var proxyStatus: SettingsProxyStatus?
-  @State private var loaded = false
+  /// What the computer reported last (`ScreenMemory`), so the rows open in
+  /// place.
+  private struct Known {
+    var budget: SettingsGitHubBudget?
+    var searchIndex: SettingsSearchIndexStatus?
+    var proxyStatus: SettingsProxyStatus?
+  }
 
+  @State private var known: Known?
+  @State private var loadedScope: String
+
+  init(syncService: SyncService) {
+    self.syncService = syncService
+    let scope = syncService.settingsScope
+    _loadedScope = State(initialValue: scope)
+    _known = State(initialValue: ScreenMemory.shared.value("settings-diagnostics", scope: scope))
+  }
+
+  private var budget: SettingsGitHubBudget? { known?.budget }
+  private var searchIndex: SettingsSearchIndexStatus? { known?.searchIndex }
+  private var proxyStatus: SettingsProxyStatus? { known?.proxyStatus }
+  private var loaded: Bool { known != nil }
   private var connected: Bool { syncService.connectionState == .connected }
 
   var body: some View {
-    if connected {
+    if syncService.presentedLink.showsLive {
       ADESettingsSection("Host diagnostics", symbol: "waveform.path.ecg", tint: .violet) {
         ADESettingsRows {
           if let budget {
@@ -142,13 +159,18 @@ struct SettingsHostDiagnosticsSection: View {
         }
       }
       .task(id: "\(connected):\(syncService.activeProjectId ?? "-")") {
+        guard connected else { return }
         await loadDiagnostics()
       }
     }
   }
 
   private func loadDiagnostics() async {
-    loaded = false
+    let scope = syncService.settingsScope
+    if loadedScope != scope {
+      known = ScreenMemory.shared.value("settings-diagnostics", scope: scope)
+      loadedScope = scope
+    }
     let hasProject = syncService.activeProjectId != nil
     async let b: SettingsGitHubBudget? = (hasProject && syncService.supportsRemoteAction("github.getRequestBudget"))
       ? (try? await syncService.fetchGitHubRequestBudget()) : nil
@@ -156,10 +178,16 @@ struct SettingsHostDiagnosticsSection: View {
       ? (try? await syncService.fetchSearchIndexStatus()) : nil
     async let p: SettingsProxyStatus? = syncService.supportsRemoteAction("proxy.status")
       ? (try? await syncService.fetchProxyStatus()) : nil
-    budget = await b
-    searchIndex = await s
-    proxyStatus = await p
-    loaded = true
+    let (nextBudget, nextIndex, nextProxy) = await (b, s, p)
+    guard !Task.isCancelled, scope == syncService.settingsScope else { return }
+    // A part that did not answer keeps its last value.
+    let next = Known(
+      budget: nextBudget ?? known?.budget,
+      searchIndex: nextIndex ?? known?.searchIndex,
+      proxyStatus: nextProxy ?? known?.proxyStatus
+    )
+    known = next
+    ScreenMemory.shared.store(next, "settings-diagnostics", scope: scope)
   }
 
   private func budgetLabel(_ b: SettingsGitHubBudget) -> String {

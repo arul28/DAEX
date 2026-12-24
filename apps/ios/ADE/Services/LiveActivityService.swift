@@ -167,6 +167,49 @@ struct AccountActivityTokenRegistrationStore {
     }
 }
 
+/// Questions to ActivityKit. Each waits for a system process, which can take
+/// seconds, so none is asked on the main actor. What an answer means for the
+/// account is decided there, when it arrives and not when it was asked.
+enum LiveActivitySystem {
+    struct Answer: Sendable {
+        let enabled: Bool
+        /// Nil while Live Activities are off, and until iOS made one.
+        let pushToStartToken: String?
+    }
+
+    static func answer() async -> Answer {
+        await ask {
+            guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+                return Answer(enabled: false, pushToStartToken: nil)
+            }
+            let token = Activity<ADEAgentRunsAttributes>.pushToStartToken
+            return Answer(enabled: true, pushToStartToken: token?.adePushHexString)
+        }
+    }
+
+    static func areActivitiesEnabled() async -> Bool {
+        await ask { ActivityAuthorizationInfo().areActivitiesEnabled }
+    }
+
+    static func authorization() async -> ActivityAuthorizationInfo {
+        await ask { ActivityAuthorizationInfo() }
+    }
+
+    static func activities() async -> [Activity<ADEAgentRunsAttributes>] {
+        await ask { Activity<ADEAgentRunsAttributes>.activities }
+    }
+
+    /// Not a detached task: a question that hangs would hold one of the few
+    /// threads that every task shares.
+    private static func ask<T>(_ question: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: question())
+            }
+        }
+    }
+}
+
 /// Bridges ActivityKit's push-token machinery to ADE's push relays so the
 /// "agent runs" Live Activity is driven entirely by remote pushes:
 ///
@@ -192,6 +235,12 @@ final class LiveActivityService {
     private var authorizationUpdatesTask: Task<Void, Never>?
     private var perActivityTokenTasks: [String: Task<Void, Never>] = [:]
     private var started = false
+    /// Until a launch's first answer, content for an activity waits: whether
+    /// Live Activities are on is not known yet (`refreshLocalContent`).
+    private var awaitsFirstAnswer = true
+    /// Tokens `pushToStartTokenUpdates` handed over. One that came while an
+    /// answer was on its way is newer than the token in that answer.
+    private var pushToStartTokensReceived = 0
     private var accountObserversSuspended = false
     private var accountReconciliationInFlight = false
     private var accountReconciliationPending = false
@@ -205,24 +254,55 @@ final class LiveActivityService {
     // MARK: - Lifecycle
 
     /// Begin observing push-to-start and per-activity tokens. Idempotent — safe
-    /// to call from pairing success and every foreground transition.
+    /// to call from pairing success and every foreground transition. Waits for
+    /// nothing: a launch calls it before its first frame.
     func start() {
         observeAuthorizationUpdates()
-        PushNotificationService.shared.updateLiveActivitiesAuthorization(
-            ActivityAuthorizationInfo().areActivitiesEnabled
-        )
-        startActivityObserversIfAuthorized()
+        let tokensReceived = pushToStartTokensReceived
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let answer = await LiveActivitySystem.answer()
+            await self?.take(answer, tokensReceived: tokensReceived)
+        }
     }
 
-    private func startActivityObserversIfAuthorized() {
+    /// `start`, for a caller whose next step needs the observers and the token.
+    private func startAndWait() async {
+        observeAuthorizationUpdates()
+        let tokensReceived = pushToStartTokensReceived
+        take(await LiveActivitySystem.answer(), tokensReceived: tokensReceived)
+    }
+
+    private func take(_ answer: LiveActivitySystem.Answer, tokensReceived: Int) {
+        PushNotificationService.shared.updateLiveActivitiesAuthorization(answer.enabled)
+        awaitsFirstAnswer = false
+        guard answer.enabled else {
+            if !started { pendingLocalItems = nil }
+            return
+        }
+        if let token = answer.pushToStartToken, tokensReceived == pushToStartTokensReceived {
+            PushNotificationService.shared.updateLiveActivityPushToStartToken(token)
+        }
+        installActivityObservers()
+    }
+
+    private func installActivityObservers() {
         guard !started else { return }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         started = true
-        publishCurrentPushToStartToken()
         observePushToStartToken()
         observeActivityUpdates()
+        startLocalUpdates()
+        // Listed after the observers, so an activity made in between is not
+        // missed.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let activities = await LiveActivitySystem.activities()
+            await self?.takeRunning(activities)
+        }
+    }
+
+    /// The activities that were already running when the observers came up.
+    private func takeRunning(_ activities: [Activity<ADEAgentRunsAttributes>]) {
         var shouldReconcileAccountActivity = false
-        for activity in Activity<ADEAgentRunsAttributes>.activities {
+        for activity in activities {
             if activity.attributes.isAccountWide {
                 switch accountWideActivityObservationAction(
                     phase: AccountService.shared.phase,
@@ -258,10 +338,7 @@ final class LiveActivityService {
     /// Re-asserts observers, re-reports live tokens, ends every machine-scoped
     /// activity, and keeps exactly one account-wide activity.
     func handleForegroundTransition() async {
-        start()
-        if ActivityAuthorizationInfo().areActivitiesEnabled {
-            publishCurrentPushToStartToken()
-        }
+        await startAndWait()
         await endMachineScopedActivities(immediate: true)
         await retryPendingAccountWideTokenRegistration()
         await reconcileAccountWideActivityTarget()
@@ -271,11 +348,10 @@ final class LiveActivityService {
     /// account boundary. This covers launch ordering where ActivityKit starts
     /// before cached account restoration finishes.
     func handleAccountSignIn() async {
-        start()
+        // Before the first wait: a sign-out during it suspends them again, and
+        // that must stand.
         accountObserversSuspended = false
-        if ActivityAuthorizationInfo().areActivitiesEnabled {
-            publishCurrentPushToStartToken()
-        }
+        await startAndWait()
         await retryPendingAccountWideTokenRegistration()
         await reconcileAccountWideActivityTarget()
     }
@@ -296,7 +372,7 @@ final class LiveActivityService {
     /// still has work on other machines; its aggregate activity must survive.
     func endMachineScopedActivities(immediate: Bool = false) async {
         let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .default
-        for activity in Activity<ADEAgentRunsAttributes>.activities
+        for activity in await LiveActivitySystem.activities()
         where !activity.attributes.isAccountWide {
             await activity.end(nil, dismissalPolicy: policy)
             perActivityTokenTasks[activity.id]?.cancel()
@@ -358,26 +434,25 @@ final class LiveActivityService {
 
     private func observeAuthorizationUpdates() {
         guard authorizationUpdatesTask == nil else { return }
-        let authorization = ActivityAuthorizationInfo()
-        authorizationUpdatesTask = Task { @MainActor [weak self] in
+        // Detached, as the observers below, so a busy launch does not hold up
+        // the first look at what iOS sends.
+        authorizationUpdatesTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let authorization = await LiveActivitySystem.authorization()
             for await enabled in authorization.activityEnablementUpdates {
-                PushNotificationService.shared.updateLiveActivitiesAuthorization(enabled)
-                guard let self else { return }
-                if enabled {
-                    self.startActivityObserversIfAuthorized()
-                    self.publishCurrentPushToStartToken()
-                } else {
-                    self.suspendActivityObservers()
-                }
+                await self?.activitiesTurned(on: enabled)
             }
+            // The updates end with the object that sends them.
+            withExtendedLifetime(authorization) {}
         }
     }
 
-    private func publishCurrentPushToStartToken() {
-        guard let token = Activity<ADEAgentRunsAttributes>.pushToStartToken else { return }
-        PushNotificationService.shared.updateLiveActivityPushToStartToken(
-            token.adePushHexString
-        )
+    private func activitiesTurned(on enabled: Bool) {
+        PushNotificationService.shared.updateLiveActivitiesAuthorization(enabled)
+        if enabled {
+            start()
+        } else {
+            suspendActivityObservers()
+        }
     }
 
     private func suspendActivityObservers() {
@@ -393,49 +468,60 @@ final class LiveActivityService {
 
     private func observePushToStartToken() {
         pushToStartTask?.cancel()
-        pushToStartTask = Task {
+        pushToStartTask = Task.detached(priority: .userInitiated) { [weak self] in
             for await tokenData in Activity<ADEAgentRunsAttributes>.pushToStartTokenUpdates {
-                PushNotificationService.shared.updateLiveActivityPushToStartToken(tokenData.adePushHexString)
+                await self?.pushToStartTokenArrived(tokenData.adePushHexString)
             }
         }
     }
 
+    private func pushToStartTokenArrived(_ token: String) {
+        // Live Activities were turned off while it was on its way.
+        guard !Task.isCancelled else { return }
+        pushToStartTokensReceived += 1
+        PushNotificationService.shared.updateLiveActivityPushToStartToken(token)
+    }
+
     private func observeActivityUpdates() {
         activityUpdatesTask?.cancel()
-        activityUpdatesTask = Task { @MainActor [weak self] in
+        activityUpdatesTask = Task.detached(priority: .userInitiated) { [weak self] in
             for await activity in Activity<ADEAgentRunsAttributes>.activityUpdates {
-                if activity.attributes.isAccountWide {
-                    switch accountWideActivityObservationAction(
-                        phase: AccountService.shared.phase,
-                        accountObserversSuspended: self?.accountObserversSuspended == true
-                    ) {
-                    case .waitForAccount:
-                        // A push-to-start wake commonly races cached Clerk
-                        // restoration. Ending here loses the activity before
-                        // ActivityKit can hand us its update token.
-                        continue
-                    case .observe:
-                        guard accountWideActivityMatchesCurrentOwnership(
-                            attributesEpoch: activity.attributes.ownershipEpoch,
-                            contentEpoch: activity.content.state.ownershipEpoch,
-                            currentOwnership: AccountService.shared.attentionDeviceOwnership
-                        ) else {
-                            await activity.end(nil, dismissalPolicy: .immediate)
-                            continue
-                        }
-                        self?.scheduleAccountWideActivityReconciliation(
-                            preferredActivityId: activity.id
-                        )
-                        continue
-                    case .end:
-                        await activity.end(nil, dismissalPolicy: .immediate)
-                        continue
-                    }
-                }
-                // Machine-scoped: an older brain's duplicate. End it at once.
-                await activity.end(nil, dismissalPolicy: .immediate)
+                await self?.activityArrived(activity)
             }
         }
+    }
+
+    private func activityArrived(_ activity: Activity<ADEAgentRunsAttributes>) async {
+        if activity.attributes.isAccountWide {
+            switch accountWideActivityObservationAction(
+                phase: AccountService.shared.phase,
+                accountObserversSuspended: accountObserversSuspended
+            ) {
+            case .waitForAccount:
+                // A push-to-start wake commonly races cached Clerk
+                // restoration. Ending here loses the activity before
+                // ActivityKit can hand us its update token.
+                return
+            case .observe:
+                guard accountWideActivityMatchesCurrentOwnership(
+                    attributesEpoch: activity.attributes.ownershipEpoch,
+                    contentEpoch: activity.content.state.ownershipEpoch,
+                    currentOwnership: AccountService.shared.attentionDeviceOwnership
+                ) else {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                    return
+                }
+                scheduleAccountWideActivityReconciliation(
+                    preferredActivityId: activity.id
+                )
+                return
+            case .end:
+                await activity.end(nil, dismissalPolicy: .immediate)
+                return
+            }
+        }
+        // Machine-scoped: an older brain's duplicate. End it at once.
+        await activity.end(nil, dismissalPolicy: .immediate)
     }
 
     private func observePushToken(for activity: Activity<ADEAgentRunsAttributes>) {
@@ -588,8 +674,16 @@ final class LiveActivityService {
     private func reconcileAccountWideActivityTargetOnce(
         preferredActivityId: String?
     ) async {
-        let allAccountActivities = Activity<ADEAgentRunsAttributes>.activities.filter {
+        let allAccountActivities = await LiveActivitySystem.activities().filter {
             $0.attributes.isAccountWide
+        }
+        // Signed out during that wait: the sign-out ends them, and a token
+        // report from here would be written after it cleared the account's.
+        guard accountWideActivityObservationAction(
+            phase: AccountService.shared.phase,
+            accountObserversSuspended: accountObserversSuspended
+        ) == .observe else {
+            return
         }
         let currentOwnership = AccountService.shared.attentionDeviceOwnership
         let activities = allAccountActivities.filter {
@@ -674,11 +768,19 @@ final class LiveActivityService {
         // Empty is a real frame. After restart the hash is nil, and an empty
         // account feed must replace persisted Live Activity rows rather than
         // leave last session's lock screen up until a non-empty update arrives.
-        guard started else { return }
+        //
+        // With Live Activities off nothing is kept: the rows could outlast the
+        // account they belong to.
+        guard started || awaitsFirstAnswer else { return }
         // Latest-wins: an older pending set is worthless the moment a newer one
-        // arrives, so it is replaced rather than queued.
+        // arrives, so it is replaced rather than queued. A launch's first set
+        // waits here until the observers are up; a sign-out drops it.
         pendingLocalItems = items
-        guard localUpdateTask == nil else { return }
+        startLocalUpdates()
+    }
+
+    private func startLocalUpdates() {
+        guard started, pendingLocalItems != nil, localUpdateTask == nil else { return }
 
         localUpdateTask = Task { @MainActor [weak self] in
             // Drain in a loop rather than one-shot. Clearing the task handle
@@ -729,11 +831,14 @@ final class LiveActivityService {
             Date().timeIntervalSince($0) >= Self.localRefreshInterval
         } ?? true
         guard hash != lastLocalContentHash || refreshDue else { return }
-        // Read after the dedupe: `activities` decodes every activity's content
-        // on this (main) thread, and running it on every feed tick, about once
-        // a second, held the main thread for 28 s once (ADE-IOS-2S).
-        let activities = Activity<ADEAgentRunsAttributes>.activities
+        // Read after the dedupe: `activities` decodes every activity's content,
+        // and running it on every feed tick, about once a second, held the main
+        // thread for 28 s once (ADE-IOS-2S).
+        let activities = await LiveActivitySystem.activities()
             .filter { $0.attributes.isAccountWide && $0.activityState == .active }
+        // Sign-out cancels this loop; the rows then belong to the account that
+        // left.
+        guard !Task.isCancelled else { return }
         guard !activities.isEmpty else {
             // No account-wide activity to write: the 1 s floor still applies to
             // the next read, and the hash is cleared, so an activity a push

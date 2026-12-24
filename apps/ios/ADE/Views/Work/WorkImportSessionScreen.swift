@@ -165,7 +165,7 @@ struct WorkImportSessionScreen: View {
       machineKey: nil,
       name: name,
       symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: name),
-      isLive: syncService.connectionState == .connected
+      isLive: syncService.presentedLink.showsLive
     )]
   }
 
@@ -347,6 +347,7 @@ struct WorkImportSessionScreen: View {
     // circle; back lives in the page header instead (and, on the compact
     // preview step, goes back to the list).
     .navigationBarBackButtonHidden(true)
+    .adeInteractiveSwipeBack(isEnabled: !compactDetailShown && importingSessionId == nil)
     .modifier(WorkImportBackItem(
       title: compactDetailShown ? "Sessions" : "Back",
       disabled: importingSessionId != nil,

@@ -57,12 +57,13 @@ struct WorkToolsSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.duoLayout) private var duoLayout
   @Environment(\.liveStageClose) private var stageClose
   @Environment(\.liveSecondary) private var secondary
-  /// The Duo's outer display, upright: its trailing column is the edge rail.
-  @State private var displayHasEdgeRail = false
 
   @State private var state: WorkToolsLaneState?
+  /// The lane `state` was read for.
+  @State private var stateLaneId: String?
   @State private var loaded = false
   @State private var frame: UIImage?
   @State private var loadedFramePath: String?
@@ -138,7 +139,7 @@ struct WorkToolsSheet: View {
   @State private var answeredHttpAuthId: String?
   /// Lay the watched page out at Phone size (the default) or Desktop layout.
   /// Kept across launches.
-  @AppStorage("ade.workTools.browserPhoneSize") private var browserPhoneSize = true
+  @SavedSetting("ade.workTools.browserPhoneSize") private var browserPhoneSize = true
   /// The width and height of the live page's stage in points: what the remote
   /// viewport is sized from.
   @State private var contentWidth: CGFloat = 0
@@ -199,7 +200,7 @@ struct WorkToolsSheet: View {
   /// DEBUG fixture: the live tab's page failed to load, with this reason.
   var previewLiveLoadError: String? = nil
   /// DEBUG fixture: initial Phone (`true`) or Desktop (`false`) layout without
-  /// touching persisted `@AppStorage`.
+  /// touching persisted `@SavedSetting`.
   var previewInitialPhoneSize: Bool? = nil
   /// DEBUG fixture: simulates a host viewport blocker note.
   var previewViewportNote: String? = nil
@@ -253,7 +254,7 @@ struct WorkToolsSheet: View {
   }
 
   /// Current Phone (`true`) vs Desktop (`false`) selection (isolated from
-  /// `@AppStorage` in DEBUG preview fixtures).
+  /// `@SavedSetting` in DEBUG preview fixtures).
   private var activeBrowserPhoneSize: Bool {
     #if DEBUG
     if previewLiveBrowser {
@@ -320,6 +321,7 @@ struct WorkToolsSheet: View {
       key: surfaceKey,
       inControl: browserInControl,
       update: updateSurface,
+      dropHeldPage: dropHeldPage,
       onControlLost: { loss in
         // Never taken back from the other device without a press.
         if loss == .taken { lostGivenControl = givenControlKey }
@@ -403,12 +405,23 @@ struct WorkToolsSheet: View {
       surface.setVisible(false)
       return
     }
-    guard livePollKey != nil, let liveTabId else {
-      surface.stop()
+    let target = liveTabId.map { LiveSurfaceTarget.browserTab(laneId: laneId, tabId: $0) }
+    guard livePollKey != nil, let target else {
+      // What the computer can do is known only while it is connected: through
+      // a drop the page stays as it was.
+      if surface.target != target || syncService.isLaneMachineConnected(laneId: laneId) { surface.stop() }
       return
     }
     surface.setVisible(true)
-    surface.start(.browserTab(laneId: laneId, tabId: liveTabId), using: syncService)
+    surface.start(target, using: syncService)
+  }
+
+  /// Another project or account now: a page kept through a drop is not theirs.
+  private func dropHeldPage() {
+    guard !surface.isLive || scenePhase == .background else { return }
+    surface.stop()
+    dropLiveFrame()
+    updateSurface()
   }
 
   /// The watched tab's pending HTTP sign-in, while this phone may answer it.
@@ -460,10 +473,10 @@ struct WorkToolsSheet: View {
           // On the Duo's outer display the bar's trailing items are the edge
           // rail: close there as an ×, like the other screens, and leave the
           // top to the content (each card already names the tool).
-          .navigationTitle(displayHasEdgeRail || tool == .browser ? "" : (tool == .macDesktop && state?.macDesktop?.linuxDesktop != nil ? "Linux" : (tool == .macDesktop && state?.macDesktop?.windowsDesktop != nil ? "Windows" : tool.title)))
+          .navigationTitle(duoLayout.hasEdgeRail || tool == .browser ? "" : (tool == .macDesktop && state?.macDesktop?.linuxDesktop != nil ? "Linux" : (tool == .macDesktop && state?.macDesktop?.windowsDesktop != nil ? "Windows" : tool.title)))
           .navigationBarTitleDisplayMode(.inline)
           .toolbar {
-            if displayHasEdgeRail {
+            if duoLayout.hasEdgeRail {
               ToolbarItem(placement: .topBarTrailing) {
                 Button { dismiss() } label: {
                   Image(systemName: "xmark")
@@ -475,11 +488,6 @@ struct WorkToolsSheet: View {
                 Button("Done") { dismiss() }
               }
             }
-          }
-          .onGeometryChange(for: Bool.self) { proxy in
-            workDisplayHasEdgeRail(proxy)
-          } action: { hasRail in
-            if displayHasEdgeRail != hasRail { displayHasEdgeRail = hasRail }
           }
       }
     }
@@ -520,6 +528,8 @@ struct WorkToolsSheet: View {
         host: stage,
         surface: surface,
         still: liveFrameTabId == liveTabId ? liveFrame : nil,
+        connected: previewBrowserFixtures || syncService.isLaneMachineConnected(laneId: laneId),
+        offline: !syncService.laneMachineShowsLive(laneId: laneId),
         standIn: browserStandIn,
         laneId: laneId,
         title: info?.title ?? tab?.title,
@@ -598,7 +608,10 @@ struct WorkToolsSheet: View {
         action: supportsDevServers ? (.tabs, "Dev servers", "server.rack") : nil
       )
     }
+    let showsPage = surface.showsLive || (liveFrame != nil && liveFrameTabId == tabId)
+    let waiting = WorkToolsBrowserStandIn(title: "Waiting for \(syncService.laneMachineName(laneId: laneId))…", busy: true)
     guard supportsLiveBrowser else {
+      guard syncService.laneMachineShowsLive(laneId: laneId) else { return showsPage ? nil : waiting }
       return WorkToolsBrowserStandIn(
         title: "No live view",
         detail: "Update \(Brand.name) on \(syncService.laneMachineName(laneId: laneId)) to watch its browser here."
@@ -613,10 +626,8 @@ struct WorkToolsSheet: View {
           : nil
       )
     }
-    if surface.showsLive || (liveFrame != nil && liveFrameTabId == tabId) { return nil }
-    if syncService.connectionState != .connected {
-      return WorkToolsBrowserStandIn(title: "Waiting for \(syncService.laneMachineName(laneId: laneId))…", busy: true)
-    }
+    if showsPage { return nil }
+    if !syncService.laneMachineShowsLive(laneId: laneId) { return waiting }
     let url = visibleTabs.first { $0.id == tabId }?.url
     let site = url.flatMap { URL(string: $0)?.host } ?? "the page"
     return WorkToolsBrowserStandIn(title: "Opening \(site)…", busy: true)
@@ -1263,7 +1274,7 @@ struct WorkToolsSheet: View {
   }
 
   private var noDesktopMessage: String {
-    syncService.isCloudLane(laneId) && !syncService.isLaneMachineConnected(laneId: laneId)
+    syncService.isCloudLane(laneId) && !syncService.laneMachineShowsLive(laneId: laneId)
       ? "Not connected to \(ADECloudMachine.name). If it's off, send a message to start it."
       : "Tools run on the desktop. Open \(Brand.name) on your computer to see them here."
   }
@@ -1765,13 +1776,20 @@ struct WorkToolsSheet: View {
     // drop the action while the sheet is open — and a 3s timer must not keep
     // putting an unknown command on the wire.
     guard syncService.supportsWorkToolsState(laneId: laneId) else {
+      dropStateOfAnotherLane()
       loaded = true
       return
     }
     let next = try? await syncService.fetchWorkToolsLaneState(laneId: laneId)
     guard !Task.isCancelled else { return }
-    // One lost answer must not end a live view, or the control it carries.
-    if next != nil || stage == nil { state = next }
+    if let next {
+      state = next
+      stateLaneId = laneId
+    } else {
+      // One read that failed is a slow link or a dropped connection. Without
+      // the last state the cards would go, with their pictures and the scroll.
+      dropStateOfAnotherLane()
+    }
     loaded = true
     if tool == .browser, syncService.supportsWorkToolsDevServers(laneId: laneId) {
       // The poll takes the list the lane state carries (no scan on the host);
@@ -1804,6 +1822,10 @@ struct WorkToolsSheet: View {
     macDesktopRefreshTick += 1
   }
 
+  private func dropStateOfAnotherLane() {
+    if stateLaneId != laneId { state = nil }
+  }
+
   private func loadFrameIfNeeded() async {
     guard let path = latestObservation?.path else {
       frame = nil
@@ -1831,7 +1853,8 @@ struct WorkToolsSheet: View {
     // about the file, not the link, so re-asking every 3s would spin forever.
     guard unreadableFramePath != path else { return }
     let cacheKey = "work-tools-observation::\(path)"
-    if let cached = ADEImageCache.shared.cachedImage(for: cacheKey) {
+    if let cached = await workSavedProofImage(cacheKey) {
+      guard !Task.isCancelled else { return }
       frame = cached
       loadedFramePath = path
       unreadableFramePath = nil
@@ -1846,17 +1869,19 @@ struct WorkToolsSheet: View {
       return
     }
     guard !Task.isCancelled else { return }
-    guard
-      let preview,
-      let data = Self.decodeDataUrl(preview.dataUrl),
-      let image = UIImage(data: data)
-    else {
+    // Megabytes of base64 and pixels, on every new frame: not on the main thread.
+    let data = await Task.detached(priority: .userInitiated) {
+      preview.flatMap { Self.decodeDataUrl($0.dataUrl) }
+    }.value
+    var image: UIImage?
+    if let data { image = await workStoredProofImage(data, cacheKey: cacheKey) }
+    guard !Task.isCancelled else { return }
+    guard let image else {
       // The host answered and had nothing to give: the file is gone, over the
       // size cap, or not an image type it serves. A retry cannot change that.
       unreadableFramePath = path
       return
     }
-    ADEImageCache.shared.store(data, for: cacheKey)
     frame = image
     loadedFramePath = path
     unreadableFramePath = nil
@@ -1867,12 +1892,12 @@ struct WorkToolsSheet: View {
   /// Retina full-screen capture while bounding what a malformed or oversized
   /// payload can make the phone allocate. This decode runs on every poll while
   /// the sheet is open, so an unbounded one is a repeatable allocation.
-  private static let observationPreviewMaxBytes = 8 * 1024 * 1024
+  private nonisolated static let observationPreviewMaxBytes = 8 * 1024 * 1024
 
   /// Splits a `data:<mime>;base64,<payload>` URL. The host only ever sends this
   /// shape, but a malformed one must produce no image rather than a crash — and
   /// the size is checked before the bytes are allocated.
-  static func decodeDataUrl(_ dataUrl: String) -> Data? {
+  nonisolated static func decodeDataUrl(_ dataUrl: String) -> Data? {
     guard dataUrl.hasPrefix("data:"), let commaIndex = dataUrl.firstIndex(of: ",") else { return nil }
     let payload = String(dataUrl[dataUrl.index(after: commaIndex)...])
     return WorkChatAttachmentImagePreview.base64DecodedImageData(

@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - Brain
 
 struct CtoBrainPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared

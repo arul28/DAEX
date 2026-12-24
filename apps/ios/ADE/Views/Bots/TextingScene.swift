@@ -12,13 +12,15 @@ enum TextingColor {
 }
 
 struct TextingSky: View {
+  /// `TextingSkyStrip` is its lower part alone, for a low scene.
+  var image = "TextingSky"
   /// The same sky in one color: an agent's own.
   var tint: Color?
 
   var body: some View {
     (tint ?? Color(red: 0x17 / 255, green: 0x12 / 255, blue: 0x3F / 255))
       .overlay {
-        Image("TextingSky")
+        Image(image)
           .resizable()
           .scaledToFill()
           .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .bottom)

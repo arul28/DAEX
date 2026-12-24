@@ -22,7 +22,7 @@ private struct LaneShareShareItem: Identifiable {
 }
 
 struct LaneShareSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -530,19 +530,13 @@ struct LaneShareCollaboratorAvatar: View {
   let collaborator: LaneShareCollaborator
   var size: CGFloat = 26
 
+  private var imageURL: URL? {
+    collaborator.avatarUrl.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+  }
+
   var body: some View {
-    Group {
-      if let url = collaborator.avatarUrl.flatMap(URL.init(string:)), url.scheme == "https" {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().scaledToFill()
-          } else {
-            LaneShareMonogramView(name: "@\(collaborator.login)", seed: collaborator.login.lowercased(), size: size)
-          }
-        }
-      } else {
-        LaneShareMonogramView(name: "@\(collaborator.login)", seed: collaborator.login.lowercased(), size: size)
-      }
+    ADEAvatarImage(url: imageURL) {
+      LaneShareMonogramView(name: "@\(collaborator.login)", seed: collaborator.login.lowercased(), size: size)
     }
     .frame(width: size, height: size)
     .clipShape(Circle())
@@ -680,10 +674,11 @@ struct LaneShareHeaderButton: View {
 }
 
 extension View {
-  /// Reads the lane machine's share list when a chat of the lane opens, at
-  /// most once a minute per machine (`LaneShareStatusStore.staleAfter`).
+  /// Reads the lane machine's share list when a chat of the lane opens, or its
+  /// computer connects under it, at most once a minute per machine
+  /// (`LaneShareStatusStore.staleAfter`).
   func laneShareStatusRefresh(laneId: String?, sync: SyncService) -> some View {
-    task(id: "\(laneId ?? "")|\(sync.activeProjectId ?? "")") {
+    task(id: "\(laneId ?? "")|\(sync.activeProjectId ?? "")|\(sync.canAskForLiveRequests())") {
       guard let laneId, !laneId.isEmpty,
             let target = sync.laneShareTarget(laneId: laneId, laneName: "", isPrimary: false) else { return }
       LaneShareStatusStore.shared.refreshIfStale(target.machine, sync: sync)

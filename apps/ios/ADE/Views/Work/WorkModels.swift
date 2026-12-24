@@ -2741,6 +2741,37 @@ func workDecodedProofImage(_ data: Data) -> UIImage? {
   return UIImage(cgImage: image)
 }
 
+func workDecodedProofImageOffMain(_ data: Data) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { workDecodedProofImage(data) }.value
+}
+
+func workProofImageCacheKey(_ artifact: ComputerUseArtifactSummary) -> String {
+  "work-artifact::\(artifact.id)::\(artifact.uri)"
+}
+
+/// The decoded picture if it is still in memory. No disk and no decoding, so a
+/// row may ask for its first frame.
+func workKeptProofImage(_ cacheKey: String) -> UIImage? {
+  ADEImageCache.shared.peek(cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// A picture this phone saved before, read and decoded off the main thread.
+func workSavedProofImage(_ cacheKey: String) async -> UIImage? {
+  await ADEImageCache.shared.decodedImage(for: cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// Saves a proof's bytes and decodes them, off the main thread. Nil, and
+/// nothing saved, when they are not a picture.
+func workStoredProofImage(_ data: Data, cacheKey: String) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { () -> UIImage? in
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) > 0
+    else { return nil }
+    ADEImageCache.shared.store(data, for: cacheKey)
+    return await workSavedProofImage(cacheKey) ?? workDecodedProofImage(data)
+  }.value
+}
+
 /// A fresh temp file for one load of a stored video. Each load gets its own,
 /// so a stale load that deletes its file never deletes the one on screen.
 func workArtifactVideoTempURL(artifactId: String, fileExtension: String) -> URL {

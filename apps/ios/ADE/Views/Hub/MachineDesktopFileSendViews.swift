@@ -86,7 +86,7 @@ private struct MachineDesktopFileSendFlow: ViewModifier {
 
 /// How the send goes, in the viewer's message place.
 struct MachineDesktopFileStatus: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let status: MachineDesktopFileSend.Status
   let onCancel: () -> Void
   let onDismiss: () -> Void

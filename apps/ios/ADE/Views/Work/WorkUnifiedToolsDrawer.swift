@@ -333,7 +333,7 @@ struct WorkUnifiedToolsDrawer: View {
     case .git:
       WorkDrawerGitTabView(laneId: laneId, lanes: lanes)
     case .files:
-      FilesRootScreen(isTabActive: true, preferredLaneId: laneId.isEmpty ? nil : laneId, embeddedInPane: true)
+      FilesRootScreen(preferredLaneId: laneId.isEmpty ? nil : laneId, embeddedInPane: true)
     case .proof:
       WorkProofSheet(
         artifacts: artifacts,
