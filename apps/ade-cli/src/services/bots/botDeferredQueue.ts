@@ -40,7 +40,11 @@ export type BotDeferredQueue = {
   remove(botId: string, requestId: string): boolean;
   /** Removes one or all queued person-start entries for one scout, returning how many were removed and how many remain for that scout. */
   removePersonStarts(botId: string, clientSendId?: string | null): { ok: boolean; removed: number; left: number };
-  /** Tries every kept entry once; an entry leaves only when taken or dropped. One flush at a time. */
+  /**
+   * Tries every kept entry once; an entry leaves only when taken or dropped.
+   * One flush at a time: a second call waits for the one that runs. A person's
+   * message never passes an earlier one that still waits for the same scout.
+   */
   flush(): Promise<void>;
 };
 
@@ -129,26 +133,29 @@ export function createBotDeferredQueue(args: {
     return { ok: true, removed, left };
   };
 
-  let flushing = false;
-  const flush = async (): Promise<void> => {
-    if (flushing || args.isDisposed()) return;
+  const flushOnce = async (): Promise<void> => {
     const entries = read();
     if (!entries.length) return;
-    flushing = true;
-    try {
-      const gone: DeferredAsk[] = [];
-      for (const entry of entries) {
-        const outcome = await args.attempt(entry).catch((): DeferredAttempt => "kept");
-        if (outcome !== "kept") gone.push(entry);
-      }
-      if (!gone.length) return;
-      // Read again: asks kept meanwhile stay. Only the very entries tried
-      // leave (same request and same time), never a newer keep of the request.
-      const left = read().filter((entry) => !gone.some((done) => sameRequest(done, entry) && done.at === entry.at));
-      write(left);
-    } finally {
-      flushing = false;
+    const gone: DeferredAsk[] = [];
+    const startWaits = new Set<string>();
+    for (const entry of entries) {
+      if (entry.personStart && startWaits.has(entry.ask.botId)) continue;
+      const outcome = await args.attempt(entry).catch((): DeferredAttempt => "kept");
+      if (outcome !== "kept") gone.push(entry);
+      else if (entry.personStart) startWaits.add(entry.ask.botId);
     }
+    if (!gone.length) return;
+    // Read again: asks kept meanwhile stay. Only the very entries tried
+    // leave (same request and same time), never a newer keep of the request.
+    const left = read().filter((entry) => !gone.some((done) => sameRequest(done, entry) && done.at === entry.at));
+    write(left);
+  };
+
+  let flushing: Promise<void> | null = null;
+  const flush = (): Promise<void> => {
+    if (args.isDisposed()) return Promise.resolve();
+    flushing ??= Promise.resolve().then(flushOnce).finally(() => { flushing = null; });
+    return flushing;
   };
 
   return { read, keep, remove, removePersonStarts, flush };

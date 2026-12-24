@@ -446,13 +446,18 @@ function hydrateWebPendingStarts(): void {
       return;
     }
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || parsed.v !== 2 || parsed.userId !== userId || !parsed.bots || typeof parsed.bots !== "object") {
+    // The build before this one kept the scouts at the top level and named no
+    // account. The same tab wrote them within the hour, so they stay.
+    const bots = parsed && typeof parsed === "object" && !Array.isArray(parsed) && !("v" in parsed)
+      ? parsed
+      : parsed?.v === 2 && parsed.userId === userId ? parsed.bots : null;
+    if (!bots || typeof bots !== "object") {
       window.sessionStorage.removeItem(WEB_PENDING_STORAGE_KEY);
       return;
     }
     const cutoff = Date.now() - WEB_PENDING_MAX_AGE_MS;
     let hydratedAny = false;
-    for (const [botId, value] of Object.entries(parsed.bots as Record<string, unknown>)) {
+    for (const [botId, value] of Object.entries(bots as Record<string, unknown>)) {
       if (!Array.isArray(value)) continue;
       const existing = webPendingStarts.get(botId as BotId) ?? [];
       const seenIds = new Set(existing.map((entry) => entry.clientSendId));
@@ -478,6 +483,8 @@ function hydrateWebPendingStarts(): void {
       }
     }
     if (hydratedAny) ensureWebPendingFlushListener();
+    // Under this account from now on, whichever build wrote them.
+    persistWebPendingStarts();
   } catch {
     // Ignore unreadable sessionStorage state.
   }
@@ -561,7 +568,7 @@ async function dropHeldStarts(botId: BotId, messageId: string | null): Promise<b
 }
 
 let webFlushAttached = false;
-const webFlushingBots = new Set<BotId>();
+const webFlushes = new Map<BotId, Promise<void>>();
 /** Count of in-flight web `botLaunchStart` sends per scout, so a history read meanwhile never says that nothing waits. */
 const inFlightWebLaunchSends = new Map<BotId, number>();
 
@@ -626,69 +633,70 @@ async function startWebLaunchFor(botId: BotId, messageId: string): Promise<boole
   }
 }
 
-async function flushWebPendingStartsFor(botId: BotId): Promise<void> {
+function flushWebPendingStartsFor(botId: BotId): Promise<void> {
   ensureWebPendingHydrated();
-  if (webFlushingBots.has(botId)) return;
-  const queued = webPendingStarts.get(botId);
-  if (!queued?.length) return;
-  webFlushingBots.add(botId);
-  try {
-    while (true) {
-      const current = webPendingStarts.get(botId);
-      const next = current?.[0];
-      if (!next) break;
-      // Re-read the scout's current home & session on every iteration so a
-      // mid-flush move never sends a queued message to its former computer.
-      const snap = botsSnapshot();
-      const bot = snap.byId.get(botId);
-      if (!bot) {
-        if (snap.load === "ready") {
-          webPendingStarts.delete(botId);
-          persistWebPendingStarts();
-        }
-        break;
-      }
-      const home = bot.home?.kind === "cloud" ? bot.home : null;
-      const machineKey = home?.machineKey ?? null;
-      const sessionId = bot.status?.sessionId ?? null;
-      if (!machineKey || !sessionId) break;
-      try {
-        const result = await window.ade.bots.call<unknown>(
-          { botId, method: "chat.send", args: { sessionId, text: next.text, clientSendId: next.clientSendId } },
-          // Named as a cloud home, so the account's queue takes it while the computer is not connected here.
-          { machineId: machineKey, cloudInstanceId: home?.instanceId ?? null },
-        );
-        if (isBotComputerGoneSend(result)) {
-          await clearDeadCloudHome(botId);
-          noteBotSendQueued(botId);
-          try {
-            await startWebLaunchFor(botId, next.clientSendId);
-          } catch (launchError) {
-            forgetBotSendQueued(botId);
-            console.warn("[bots] relaunching deleted cloud computer failed", { botId, error: launchError });
-          }
-          break;
-        }
-        assertSendTaken(result);
-        if (isBotQueuedSend(result)) {
-          noteBotSendQueued(botId);
-          noteAdeCloudQueuedSend(
-            { machineKey, chatId: sessionId },
-            { state: "sent", messageId: result.messageId, wake: result.wake },
-            { text: next.text, provider: null, modelId: null },
-          );
-        }
-        const remaining = (webPendingStarts.get(botId) ?? []).filter((entry) => entry.clientSendId !== next.clientSendId);
-        if (remaining.length) webPendingStarts.set(botId, remaining);
-        else webPendingStarts.delete(botId);
+  const running = webFlushes.get(botId);
+  if (running) return running;
+  if (!webPendingStarts.get(botId)?.length) return Promise.resolve();
+  const flush = Promise.resolve().then(() => sendWebPendingStarts(botId)).finally(() => { webFlushes.delete(botId); });
+  webFlushes.set(botId, flush);
+  return flush;
+}
+
+async function sendWebPendingStarts(botId: BotId): Promise<void> {
+  while (true) {
+    const current = webPendingStarts.get(botId);
+    const next = current?.[0];
+    if (!next) break;
+    // Re-read the scout's current home & session on every iteration so a
+    // mid-flush move never sends a queued message to its former computer.
+    const snap = botsSnapshot();
+    const bot = snap.byId.get(botId);
+    if (!bot) {
+      if (snap.load === "ready") {
+        webPendingStarts.delete(botId);
         persistWebPendingStarts();
-      } catch {
-        // Keep in queue and try again on the next bots registry update.
+      }
+      break;
+    }
+    const home = bot.home?.kind === "cloud" ? bot.home : null;
+    const machineKey = home?.machineKey ?? null;
+    const sessionId = bot.status?.sessionId ?? null;
+    if (!machineKey || !sessionId) break;
+    try {
+      const result = await window.ade.bots.call<unknown>(
+        { botId, method: "chat.send", args: { sessionId, text: next.text, clientSendId: next.clientSendId } },
+        // Named as a cloud home, so the account's queue takes it while the computer is not connected here.
+        { machineId: machineKey, cloudInstanceId: home?.instanceId ?? null },
+      );
+      if (isBotComputerGoneSend(result)) {
+        await clearDeadCloudHome(botId);
+        noteBotSendQueued(botId);
+        try {
+          await startWebLaunchFor(botId, next.clientSendId);
+        } catch (launchError) {
+          forgetBotSendQueued(botId);
+          console.warn("[bots] relaunching deleted cloud computer failed", { botId, error: launchError });
+        }
         break;
       }
+      assertSendTaken(result);
+      if (isBotQueuedSend(result)) {
+        noteBotSendQueued(botId);
+        noteAdeCloudQueuedSend(
+          { machineKey, chatId: sessionId },
+          { state: "sent", messageId: result.messageId, wake: result.wake },
+          { text: next.text, provider: null, modelId: null },
+        );
+      }
+      const remaining = (webPendingStarts.get(botId) ?? []).filter((entry) => entry.clientSendId !== next.clientSendId);
+      if (remaining.length) webPendingStarts.set(botId, remaining);
+      else webPendingStarts.delete(botId);
+      persistWebPendingStarts();
+    } catch {
+      // Keep in queue and try again on the next bots registry update.
+      break;
     }
-  } finally {
-    webFlushingBots.delete(botId);
   }
 }
 
@@ -1176,6 +1184,8 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       await sendFirst(args);
       return;
     }
+    // Messages this window still keeps were typed first, so they go first.
+    if (isWebClientMode()) await flushWebPendingStartsFor(botId);
     if (home.resting && home.machineKey && home.sessionId && !hasFiles(args)) {
       // Plain words for a resting home: the account's queue keeps them and
       // wakes the computer, which sends them. Only the chat and the text go

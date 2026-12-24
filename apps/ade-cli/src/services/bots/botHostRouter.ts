@@ -87,6 +87,7 @@ import { createSyncArtifactReads } from "../sync/syncFileRequests";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { getModelById, resolveChatProviderForDescriptor } from "../../../../desktop/src/shared/modelRegistry";
 import { providerSupportsLiveRedirect } from "../../../../desktop/src/shared/types/chat";
+import { assertSendTaken } from "../../../../desktop/src/shared/chatQueueFull";
 import { projectAttachmentsDir } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
 import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachment";
 import { declaresImage, saveFileTempAttachment } from "../personalChats/personalChatScope";
@@ -1144,10 +1145,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     }
     // The person's own words (a scout the person made): no `sentBy`, so the
     // chat shows and treats it as the person's message.
-    await host.chat.sendMessage(
+    // A full queue drops it: the caller hears that, and keeps the words.
+    assertSendTaken(await host.chat.sendMessage(
       { sessionId, text: text.slice(0, BOT_ASK_MAX_TEXT_CHARS), clientSendId: clientSendId ?? `botstart:${botId}` } as never,
       { ...(clientSendId ? { routeActiveToSteer: true } : {}), awaitDispatch: false } as never,
-    );
+    ));
     return { started: true, sessionId };
   };
 
@@ -1937,10 +1939,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           const sessionId = await scoutSessionId(entry.ask.botId, host, { create: true }) as string;
           const sendId = entry.clientSendId || entry.ask.requestId;
           if (await hasStoredClientSendId(entry.ask.botId, host, sessionId, sendId)) return true;
-          await host.chat.sendMessage(
+          assertSendTaken(await host.chat.sendMessage(
             { sessionId, text: entry.ask.text.slice(0, BOT_ASK_MAX_TEXT_CHARS), clientSendId: sendId } as never,
             { routeActiveToSteer: true, awaitDispatch: false } as never,
-          );
+          ));
           return true;
         }).catch((error: unknown) => {
           logger.warn("bots.person_start_local_send_failed", { botId: entry.ask.botId, error: errorText(error) });
@@ -2033,6 +2035,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
     }
     if (!(await deps.cloudApi())) throw new BotCallError(`Sign in to ${BRAND.NAME} to reach ${bot.name} on ${BRAND.CLOUD_NAME}.`, "home_offline");
+    // Messages still kept here were typed first, so they go first.
+    if (heldStarts(botId).length) await flushDeferred();
     const sent = await sendPersonStart(bot, resolution.home, text, requestId);
     if (sent.outcome === "gone") {
       await clearGoneCloudHome(bot.id, resolution.home);

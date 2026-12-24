@@ -632,9 +632,19 @@ describe("asks kept for a resting cloud home", () => {
     });
 
     // Once the new computer publishes its status row, the held message goes to the new chat.
+    // One that fails for a moment keeps its place: the message typed after it never goes first.
     bots.get(SCOUT)!.status = { sessionId: "new-chat", homeDeviceId: "device-new" };
+    sendChatMessage.mockRejectedValueOnce(new Error("network"));
     await router.flushDeferred();
-    expect(sent).toEqual([{ machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" }]);
+    expect(sent).toEqual([]);
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "And then this", clientSendId: "send-2" } },
+      person,
+    );
+    expect(sent).toEqual([
+      { machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" },
+      { machineKey: "machine-new", sessionId: "new-chat", text: "And then this" },
+    ]);
     expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
   });
 
@@ -669,5 +679,11 @@ describe("asks kept for a resting cloud home", () => {
       expect.objectContaining({ sessionId: "chat-1", text: "Second msg", clientSendId: "send-2" }),
       expect.objectContaining({ routeActiveToSteer: true }),
     );
+
+    // A full queue drops the message: the caller must not read it as sent, or it deletes its copy.
+    sendMessage.mockResolvedValueOnce({ queued: false, reason: "queue_full" } as never);
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Third msg", clientSendId: "send-3" } }, person),
+    ).rejects.toThrow("queue is full");
   });
 });
