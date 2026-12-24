@@ -115,6 +115,7 @@
  *     the logs (`antigravityChildWork.ts`, `antigravitySubagentTranscript.ts`).
  */
 
+import path from "node:path";
 import {
   capability,
   capabilityAbsent,
@@ -144,6 +145,7 @@ import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
 import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
+import { gitCommonDirOf } from "../../../projects/worktreeParent";
 
 /** Config option ids the agent implements (`set_config_option`). */
 export const ANTIGRAVITY_CONFIG_OPTION_IDS = ["mode", "model", "thought_level"] as const;
@@ -268,6 +270,29 @@ export function takeAntigravityGoalMarkers(
  * answers with `<!-- GOAL_CANCELLED -->`.
  */
 export const ANTIGRAVITY_GOAL_STOP_MESSAGE = "Stop the current goal. I'll take it from here.";
+
+/**
+ * How git runs in an Auto chat whose lane is a linked worktree. Auto runs
+ * commands in agy's terminal sandbox, which opens only the workspace folders;
+ * the lane's Git data is in the main checkout, so git there fails with "not a
+ * git repository" and agy runs it again outside, through Auto's own review.
+ * With this it goes outside on the first try (live, 1.5.32). For Auto only: the
+ * other modes ask before a command, and there it only splits one ask into two.
+ *
+ * Never pass the shared `.git` as an `additionalDirectories` folder instead.
+ * agy keeps `hooks`, `config` and `info` read-only only in a workspace folder's
+ * own `.git`: with the shared one added, a sandboxed command could write all
+ * three, and the next git command runs what they name outside the sandbox. agy
+ * also loads the main checkout's `AGENTS.md` and skills for that folder.
+ *
+ * Null for a main checkout, whose `.git` is in the workspace, and outside a
+ * repository.
+ */
+export function antigravityWorktreeGitGuidance(laneWorktreePath: string): string | null {
+  const commonGitDir = gitCommonDirOf(laneWorktreePath);
+  if (!commonGitDir || commonGitDir === path.join(laneWorktreePath, ".git")) return null;
+  return "This folder is a linked Git worktree: its Git data is outside the folders your terminal sandbox can open, so git in the sandbox fails with `not a git repository`. Run git with `BypassSandbox` set to true on the first try, in a command of its own, and keep every other command in the sandbox.";
+}
 
 /** The flags every `agy acp` launch takes. */
 export const ANTIGRAVITY_ACP_ARGS: readonly string[] = ["acp", "--disable-telemetry"];

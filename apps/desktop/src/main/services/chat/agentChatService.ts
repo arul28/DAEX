@@ -2027,6 +2027,7 @@ import { inspectLocalProvider } from "../ai/localModelDiscovery";
 import { resolveDroidExecutable } from "../ai/droidExecutable";
 import { PI_ROUTE_PROVIDER_ID } from "./harnessRouteLaunch";
 import { checkKimiWindowsPrerequisites, resolveAcpExecutable } from "../ai/acpExecutables";
+import { findWindowsGitBash } from "../ai/windowsGitBash";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
 import { AcpConnectionClosedError } from "./acpHost/acpConnection";
@@ -2106,7 +2107,7 @@ import {
 import { devinDirectoryStatus } from "./devinCloudDirectory";
 import { syncCloudLaneMirror } from "../lanes/cloudLaneMirror";
 import { devinCloudAcpSessionId, devinCloudBareSessionId } from "./acpHost/acpDialects/devinCloud";
-import { ANTIGRAVITY_GOAL_STOP_MESSAGE, takeAntigravityGoalMarkers } from "./acpHost/acpDialects/antigravity";
+import { ANTIGRAVITY_GOAL_STOP_MESSAGE, antigravityWorktreeGitGuidance, takeAntigravityGoalMarkers } from "./acpHost/acpDialects/antigravity";
 import {
   applyPersistedAcpModelCatalogsAsync,
   buildLiveAcpModelDescriptors,
@@ -41237,6 +41238,14 @@ export function createAgentChatService(args: {
   const laneGuidanceKey = (threadId: string | null | undefined, text: string): string =>
     `${threadId?.trim() || "pending"}::${directiveTextFingerprint(text.trim())}`;
 
+  /** An ACP agent's lane guidance. One text for both channels, so a session that heard it is not told twice. */
+  const acpLaneGuidanceText = (managed: ManagedChatSession): string => [
+    buildAdeGuidanceForLane(managed.laneWorktreePath, managed.session, spawnSelfReportOpts(managed.session)),
+    managed.session.provider === "antigravity" && resolveAcpPermissionMode(managed.session) === "auto"
+      ? antigravityWorktreeGitGuidance(managed.laneWorktreePath)
+      : null,
+  ].filter(Boolean).join("\n");
+
   const undeliveredLaneGuidance = (
     managed: ManagedChatSession,
     threadId: string | null | undefined,
@@ -48500,11 +48509,7 @@ export function createAgentChatService(args: {
       // every session it opens; the turn below then finds it delivered.
       ...(dialect.systemPromptMeta && !devinCloud && !isPersonalSession(managed.session)
         ? {
-            systemPromptAppend: buildAdeGuidanceForLane(
-              managed.laneWorktreePath,
-              managed.session,
-              spawnSelfReportOpts(managed.session),
-            ),
+            systemPromptAppend: acpLaneGuidanceText(managed),
           }
         : {}),
       logger,
@@ -49376,11 +49381,7 @@ export function createAgentChatService(args: {
         acpLaneGuidance = undeliveredLaneGuidance(
           managed,
           runtime.session.sessionId,
-          buildAdeGuidanceForLane(
-            managed.laneWorktreePath,
-            managed.session,
-            spawnSelfReportOpts(managed.session),
-          ),
+          acpLaneGuidanceText(managed),
         );
         // The person's text goes first and the guidance after a `---` rule, as
         // on a CLI's first message (`workTabCliPrompt`): an agent names its
@@ -61115,30 +61116,15 @@ export function createAgentChatService(args: {
     refreshCodexRateLimits(managed, runtime);
   };
 
-  const stringifyClaudeToolOutput = (output: unknown): string => {
-    if (typeof output === "string") return output;
-    try {
-      return JSON.stringify(output, null, 2);
-    } catch {
-      return String(output);
-    }
-  };
-
-  const buildClaudeTrimmedToolOutput = (input: HookInput): {
-    originalBytes: number;
-    trimmedBytes: number;
-    updatedToolOutput: string;
-  } | null => {
-    if (input.hook_event_name !== "PostToolUse") return null;
-    const text = stringifyClaudeToolOutput(input.tool_response);
+  /** `text` cut to its first and last part, or as given when it is under the limit. */
+  const trimClaudeToolText = (toolName: string, text: string): string => {
     const originalBytes = Buffer.byteLength(text, "utf8");
-    if (originalBytes <= CLAUDE_TOOL_OUTPUT_TRIM_THRESHOLD_BYTES) return null;
-
+    if (originalBytes <= CLAUDE_TOOL_OUTPUT_TRIM_THRESHOLD_BYTES) return text;
     const halfPreviewChars = Math.floor(CLAUDE_TOOL_OUTPUT_TRIM_PREVIEW_CHARS / 2);
     const head = text.slice(0, halfPreviewChars);
-    const tail = text.slice(Math.max(halfPreviewChars, text.length - halfPreviewChars));
-    const updatedToolOutput = [
-      `[DAEX] Large ${input.tool_name} tool output trimmed before model context.`,
+    const tail = text.slice(-halfPreviewChars);
+    return [
+      `[DAEX] Large ${toolName} tool output trimmed before model context.`,
       `Original size: ${originalBytes} bytes. Retained first and last ${halfPreviewChars} characters.`,
       "",
       "----- BEGIN FIRST PREVIEW -----",
@@ -61151,12 +61137,49 @@ export function createAgentChatService(args: {
       tail,
       "----- END LAST PREVIEW -----",
     ].join("\n");
+  };
 
-    return {
-      originalBytes,
-      trimmedBytes: Buffer.byteLength(updatedToolOutput, "utf8"),
-      updatedToolOutput,
+  /**
+   * A tool result with its very long text cut, in the shape the tool gave it.
+   * Claude Code checks `updatedToolOutput` against the tool's own output type
+   * (live, 2.1.354): for a built-in tool a plain string is a hook error and the
+   * original goes through, Bash included, and for an MCP tool a string is
+   * taken but replaces the images too. So only text that reaches the model is
+   * cut: an MCP result's text and a shell's `stdout`/`stderr`. Read, Edit and
+   * images pass as they are: Claude Code limits their text itself, and
+   * the rest of their size (image data, the file before an edit) is not text
+   * the model reads.
+   */
+  const buildClaudeTrimmedToolOutput = (input: HookInput): {
+    originalBytes: number;
+    trimmedBytes: number;
+    updatedToolOutput: unknown;
+  } | null => {
+    if (input.hook_event_name !== "PostToolUse") return null;
+    let originalBytes = 0;
+    let trimmedBytes = 0;
+    const trim = (text: string): string => {
+      const trimmed = trimClaudeToolText(input.tool_name, text);
+      if (trimmed !== text) {
+        originalBytes += Buffer.byteLength(text, "utf8");
+        trimmedBytes += Buffer.byteLength(trimmed, "utf8");
+      }
+      return trimmed;
     };
+    const response: unknown = input.tool_response;
+    let updatedToolOutput: unknown;
+    if (typeof response === "string") {
+      updatedToolOutput = trim(response);
+    } else if (Array.isArray(response)) {
+      updatedToolOutput = response.map((block) => (
+        block?.type === "text" && typeof block.text === "string" ? { ...block, text: trim(block.text) } : block
+      ));
+    } else {
+      const shell = response as { stdout?: unknown; stderr?: unknown; isImage?: unknown } | null | undefined;
+      if (typeof shell?.stdout !== "string" || typeof shell.stderr !== "string" || shell.isImage === true) return null;
+      updatedToolOutput = { ...shell, stdout: trim(shell.stdout), stderr: trim(shell.stderr) };
+    }
+    return originalBytes ? { originalBytes, trimmedBytes, updatedToolOutput } : null;
   };
 
   /**
@@ -62056,6 +62079,10 @@ export function createAgentChatService(args: {
         message: "Auto mode may ask you more often on this route, because Claude's safety check usually can't run through it.",
       });
     }
+    // On Windows, Claude Code runs commands in PowerShell when it finds no Git
+    // Bash, so it gets the one Pi and Kimi use. The person's own path stays.
+    const windowsGitBash = claudeEnv.CLAUDE_CODE_GIT_BASH_PATH?.trim() ? null : findWindowsGitBash({ env: claudeEnv });
+    if (windowsGitBash) Object.assign(claudeEnv, { CLAUDE_CODE_GIT_BASH_PATH: windowsGitBash });
     const claudeExecutable = resolveClaudeCodeExecutable({ env: claudeEnv });
     // Callers await the download first; still none means it failed, is not
     // available for this machine, or downloads are off here.
