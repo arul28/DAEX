@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
 import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
@@ -615,6 +615,69 @@ describe("lane backups", () => {
     git(next, "remote", "set-url", "origin", "https://github.com/acme/web.git");
     await restoreUnownedBranches({ api: server.api, instanceId: "box3", machineKey: "key-newer", laneId: LANE, formerMachineKey: "key-new", projectRoot: next, logger });
     expect(git(next, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n")).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
+  }, TEST_TIMEOUT_MS);
+
+  it("stashes are stored and come back as stashes, in order; one taken out of the list stays out, and one that can't be stored doesn't stop the round", async () => {
+    const { origin, source } = seedOrigin();
+    git(source, "switch", "-q", "main");
+    const stash = (dir: string, words: string, text: string) => {
+      write(dir, "README.md", `${text} staged\n`);
+      git(dir, "add", "README.md");
+      write(dir, "README.md", `${text} edited\n`);
+      write(dir, `${text}.txt`, `${text} untracked\n`);
+      git(dir, "stash", "push", "-q", "-u", "-m", words);
+    };
+    const list = (dir: string) => git(dir, "stash", "list", "--format=%H %gs").split("\n").filter(Boolean);
+    const roundOf = (dir: string, machineKey: string) => runLaneBackups({
+      api: server.api, instanceId: machineKey, machineKey, logger, mayGoOn: () => true, retryPauseMs: 0,
+      lanes: async () => ({
+        complete: true,
+        lanes: [{ laneId: LANE, laneName: "own", worktreePath: dir, branch: "main", isProjectFolder: true, projectKey: "github.com/acme/web" }],
+        projects: [{ rootPath: dir, projectKey: "github.com/acme/web", laneRefs: ["main"] }],
+      }),
+    });
+    const server = fakeServer();
+    stash(source, "older idea", "one");
+    stash(source, "newer idea", "two");
+    // Git LFS keeps the file itself outside the commit, so a copy would lack it.
+    write(source, ".gitattributes", "*.bin filter=lfs\n");
+    write(source, "big.bin", "version https://git-lfs.github.com/spec/v1\n");
+    git(source, "add", ".gitattributes");
+    git(source, "-c", "filter.lfs.clean=cat", "stash", "push", "-q", "-u", "-m", "can't be stored");
+    // The same with the rule only in the staged version.
+    write(source, ".gitattributes", "*.bin filter=lfs\n");
+    write(source, "big.bin", "version https://git-lfs.github.com/spec/v1\n");
+    git(source, "-c", "filter.lfs.clean=cat", "add", "-A");
+    write(source, ".gitattributes", "# none\n");
+    write(source, "big.bin", "a plain file\n");
+    git(source, "stash", "push", "-q", "-m", "can't be stored either");
+
+    // One that can't be read for a moment is not stored yet, so the computer stays until it is.
+    const staged = git(source, "rev-parse", "stash@{2}^2");
+    const object = path.join(source, ".git/objects", staged.slice(0, 2), staged.slice(2));
+    fs.renameSync(object, `${object}.away`);
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "failed", saved: 1, failed: 1 });
+    fs.renameSync(`${object}.away`, object);
+    // The same for a full account, which can get space again.
+    const { startLaneBackup } = server.api;
+    server.api.startLaneBackup = async () => { throw new CloudApiError("The account is full.", "backup_account_full", 413); };
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "failed", unchanged: 1, failed: 1 });
+    server.api.startLaneBackup = startLaneBackup;
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", saved: 1, unchanged: 1, failed: 0 });
+    // The patch starts at the commit it was made on, not at an empty project.
+    expect([...server.rows.values()].map((row) => row.baseSha)).toEqual([git(source, "rev-parse", "main"), git(source, "rev-parse", "main")]);
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", unchanged: 2 });
+
+    const target = copyBranchClone(origin);
+    git(target, "switch", "-q", "main");
+    git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
+    const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    await restore();
+    expect(list(target)).toEqual(list(source).slice(2));
+    git(target, "stash", "pop", "-q", "--index");
+    expect([git(target, "show", ":README.md"), fs.readFileSync(path.join(target, "README.md"), "utf8"), fs.readFileSync(path.join(target, "two.txt"), "utf8")]).toEqual(["two staged", "two edited\n", "two untracked\n"]);
+    await restore();
+    expect(list(target)).toEqual(list(source).slice(3));
   }, TEST_TIMEOUT_MS);
 
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {

@@ -16,6 +16,10 @@
  *   commits that nothing else keeps (`git switch -c x`, a commit, and back) is
  *   one more entry, through the path of a lane whose folder is gone. Its id is
  *   `branch:<hash>` and its name is the branch.
+ * - **A stash** (`git stash`) is a commit no branch has, so it is one more entry,
+ *   `branch:stash-<hash>`, and comes back in the list of stashes (an older DAEX
+ *   makes a branch of it). One that can't be stored is left out with a log line:
+ *   it never keeps the computer.
  * - **A staged version** that was edited further (`readStagedVersionCommit`):
  *   neither the last commit nor the files hold it, so it is one more entry,
  *   `staged:<hash>`: one commit on the lane's last commit, which comes back as
@@ -94,6 +98,7 @@ import {
   readSavedTreeSha,
   readStagedVersionCommit,
   refuseUnportablePaths,
+  UnportableWorkError,
   stagedBranchName,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
@@ -129,6 +134,9 @@ const READ_ENV: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROM
  * commit, so nothing ever replaces it. It goes once GitHub or another entry has them.
  */
 const KEPT_COMMITS_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}kept-`;
+/** A stash, named by its commit. */
+const STASH_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}stash-`;
+const STASH_TITLE = "Stash: ";
 /** An entry of its own for work that no lane's backup carries. It comes back as a branch. */
 const isBranchCopy = (laneId: string): boolean => laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) || laneId.startsWith(STAGED_VERSION_ID_PREFIX);
 
@@ -148,6 +156,8 @@ export type BackupLane = {
   projectKey: string | null;
   /** A branch no lane names, as just read: with a saved copy of the same commits, nothing more is read. */
   unowned?: UnownedBranch;
+  /** A stash's commit, saved as `branch`. No such branch is here. */
+  stash?: string;
   /** A lane's staged version (`readStagedVersionCommit`), saved as this commit on `branch`. No such branch is here. */
   stagedCommit?: string;
 };
@@ -344,6 +354,19 @@ async function readCommitWork(cwd: string, branch: string, tip: string, base: Gi
 const savedFilesOf = (cwd: string, save: DeletedLaneSnapshot): Promise<string> =>
   save.baseCommit ? readSavedTreeSha({ repoPath: cwd, commit: save.commit, base: save.baseCommit }) : git(cwd, ["rev-parse", `${save.commit}^{tree}`]);
 
+/** The repository's stashes, the newest first, each with git's own words for it. */
+async function readStashes(cwd: string): Promise<Array<{ tip: string; words: string }>> {
+  const listed = (await git(cwd, ["stash", "list", "--format=%H %gs"], GIT_NO_LAZY_FETCH_ENV)).split("\n")
+    .map((line) => ({ tip: line.split(" ", 1)[0]!, words: line.slice(line.indexOf(" ") + 1) })).filter(({ tip }) => SHA.test(tip));
+  return [...new Map(listed.map((stash) => [stash.tip, stash])).values()];
+}
+
+/** A stash is a merge of the commit it was made on, its staged version and its untracked files. Only the first is a commit of the person's. */
+async function readStashWork(cwd: string, branch: string, tip: string, base: GithubBase): Promise<LaneWorkRead> {
+  const [read, parents] = await Promise.all([readCommitWork(cwd, branch, tip, base), git(cwd, ["rev-parse", `${tip}^@`])]);
+  return { ...read, clean: false, ahead: Math.max(0, read.ahead - parents.split("\n").length) };
+}
+
 /** The same for the files a reclaim set aside in git (`saveDeletedLaneSnapshot`, kind "freed") before it removed the folder. */
 async function readSetAsideWork(cwd: string, save: DeletedLaneSnapshot & { baseCommit: string }, branch: string | null, base: GithubBase): Promise<LaneWorkRead> {
   const tip = save.baseCommit;
@@ -366,6 +389,7 @@ async function readSetAsideWork(cwd: string, save: DeletedLaneSnapshot & { baseC
  */
 async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: LaneWorkRead | null; staged: string | null; leftOut: string | null }> {
   if (lane.stagedCommit && lane.branch) return { read: await readCommitWork(lane.worktreePath, lane.branch, lane.stagedCommit, base), staged: null, leftOut: null };
+  if (lane.stash && lane.branch) return { read: await readStashWork(lane.worktreePath, lane.branch, lane.stash, base), staged: null, leftOut: null };
   // By the commit the list of branches found: the name can be one git can't be asked for.
   if (lane.unowned) return { read: await readCommitWork(lane.worktreePath, lane.unowned.name, lane.unowned.tip, base), staged: null, leftOut: null };
   const folder = lane.folderGone ? null : await readFolderWork(lane, base);
@@ -410,9 +434,13 @@ export async function packLaneBackup(lane: BackupLane, read: LaneWorkRead): Prom
     : await git(cwd, ["commit-tree", read.workingTree, "-p", tip, "-m", SNAPSHOT_MESSAGE], SNAPSHOT_IDENTITY);
   let files = 0;
   try {
-    files = (await refuseUnportablePaths(cwd, tip, snapshot, read.base.shas)).length;
+    // A stash is a merge, and git lists no files for one: they are what it changes in the commit it was made on.
+    // Its staged version and its untracked files are commits with `.gitattributes` of their own.
+    if (lane.stash) for (const part of [tip, ...(await git(cwd, ["rev-parse", `${tip}^@`])).split("\n")]) await refuseUnportablePaths(cwd, part, null, read.base.shas);
+    files = (await (lane.stash ? refuseUnportablePaths(cwd, `${tip}^1`, tip, read.base.shas) : refuseUnportablePaths(cwd, tip, snapshot, read.base.shas))).length;
   } catch (error) {
-    throw new LaneBackupRefused(`${error instanceof Error ? error.message : String(error)} ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`, "failed");
+    if (!(error instanceof UnportableWorkError)) throw error;
+    throw new LaneBackupRefused(`${error.message} ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`, "failed");
   }
   const head = snapshot ?? tip;
   // The commits only this lane has, and the GitHub commits they build on (the bundle's prerequisites).
@@ -420,7 +448,10 @@ export async function packLaneBackup(lane: BackupLane, read: LaneWorkRead): Prom
   const unpushed = listed.filter((line) => !line.startsWith("-"));
   const prerequisites = listed.filter((line) => line.startsWith("-")).map((line) => line.slice(1));
   // The patch starts at the last commit GitHub has: the parent of the oldest commit only this lane has.
-  const oldest = unpushed[0];
+  // A stash's untracked files are a commit with no parent, so there only the line of commits it was made on counts.
+  const oldest = lane.stash
+    ? (await git(cwd, ["rev-list", "--first-parent", "--reverse", "--stdin"], undefined, 64 * 1024 * 1024, revsNotOnGithub(head, read.base))).split("\n", 1)[0]
+    : unpushed[0];
   if (!oldest) throw new Error(`${BRAND.NAME} found nothing to save after all.`);
   const baseSha = (await resolveCommit(cwd, `${oldest}^`)) ?? EMPTY_TREE_SHA;
   const ref = `refs/ade-backup/${refKey(lane.laneId)}/head`;
@@ -643,7 +674,11 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas, mayGoOn: deps.mayGoOn });
         const atRisk = new Set([...found.map(({ name }) => name), ...project.laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref))]);
         settled.set(await commonDirOf(project.rootPath), (name) => !atRisk.has(name));
-        branches = [...branches, ...found.map((unowned): BackupLane => (
+        // The oldest stash first: they come back in the order they were saved in.
+        const stashes = (await readStashes(project.rootPath)).reverse().map(({ tip, words }): BackupLane => (
+          { laneId: `${STASH_ID_PREFIX}${refKey(`${path.resolve(project.rootPath)}\0${tip}`)}`, laneName: `${STASH_TITLE}${words}`, worktreePath: project.rootPath, folderGone: true, branch: `stash-${tip.slice(0, 8)}`, projectKey: project.projectKey, stash: tip }
+        ));
+        branches = [...branches, ...stashes, ...found.map((unowned): BackupLane => (
           { laneId: unownedBranchId(project.rootPath, unowned.name, unowned.tip), laneName: unowned.name, worktreePath: project.rootPath, folderGone: true, branch: `refs/heads/${unowned.name}`, projectKey: project.projectKey, unowned }
         ))];
       } catch (error) {
@@ -746,6 +781,12 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     await upload(lane.laneId, read.fingerprint, await packLaneBackup(lane, read));
   };
   const fail = (lane: BackupLane, report: CloudBackupLaneReport, error: unknown): void => {
+    if (lane.stash && (error instanceof LaneBackupRefused || (error instanceof CloudApiError && error.code === "backup_too_large"))) {
+      // Another try changes nothing, and such a stash alone never keeps a computer. A full account can get space.
+      reports.splice(reports.indexOf(report), 1);
+      logger.warn("cloud.stash_not_saved", { laneId: lane.laneId, error: errorText(error).slice(0, 200) });
+      return;
+    }
     if (error instanceof LaneBackupRefused) {
       report.state = error.state;
       report.reason = error.message;
@@ -1216,8 +1257,8 @@ async function isOnLocalBranch(cwd: string, commit: string): Promise<boolean> {
   return read.exitCode === 0 && Boolean(read.stdout.trim());
 }
 
-/** Makes the local branch `branch`, which is not here, at the backup's commits. Never moves one that appeared meanwhile. */
-async function makeBranchFromBackup(args: { api: CloudApiClient; cwd: string; backup: CloudLaneBackup; branch: string }): Promise<void> {
+/** Makes the local branch `branch`, which is not here, at the backup's commits (null: puts them in the list of stashes). Never moves one that appeared meanwhile. */
+async function makeBranchFromBackup(args: { api: CloudApiClient; cwd: string; backup: CloudLaneBackup; branch: string | null }): Promise<void> {
   const { cwd, backup } = args;
   const content = await readBackupBundleParts(args.api, backup.machineKey, backup.laneId, backup.bundleParts);
   if (content.byteLength !== backup.bundleBytes) throw new Error("This lane's saved work arrived damaged.");
@@ -1233,7 +1274,8 @@ async function makeBranchFromBackup(args: { api: CloudApiClient; cwd: string; ba
     if (heads.length !== 1 || heads[0]![0] !== (backup.snapshotSha ?? backup.headSha)) throw new Error("This lane's saved work doesn't match its record.");
     await git(cwd, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", bundlePath, `+${heads[0]![1]}:${tempRef}`]);
     // Create only: an empty old value never moves a branch that appeared meanwhile.
-    await git(cwd, ["update-ref", `refs/heads/${args.branch}`, backup.headSha, ""]);
+    if (args.branch) await git(cwd, ["update-ref", `refs/heads/${args.branch}`, backup.headSha, ""]);
+    else await git(cwd, ["stash", "store", "--quiet", "-m", (backup.laneName ?? "").replace(STASH_TITLE, "") || "stash", backup.headSha]);
   } finally {
     await runGit(["update-ref", "-d", tempRef], { cwd, timeoutMs: 15_000 });
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1285,14 +1327,27 @@ export async function restoreUnownedBranches(args: {
       // The lane's own staged version is known by its id, also when its save couldn't read the project's address. That
       // of another lane waits for that lane: a computer that took it would let go of the copy the lane still needs.
       const isKept = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(KEPT_COMMITS_ID_PREFIX);
+      const isStash = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(STASH_ID_PREFIX);
       // Its own, and those of an older computer that it brought back and never saved again itself.
       const copies = (await api.laneBackups(null, oldKey)).filter((entry) => (entry.machineKey === oldKey || entry.restoredByMachineKey === oldKey)
         && (entry.laneId === stagedVersionId(laneId) || (entry.laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) && projectKeys.has(entry.projectKey))))
-        // Kept commits last: the branch that has them may be back by then.
-        .sort((a, b) => Number(isKept(a)) - Number(isKept(b)));
+        // Kept commits last: the branch that has them may be back by then. Stashes in their old order.
+        .sort((a, b) => Number(isKept(a)) - Number(isKept(b)) || Number(isStash(a)) - Number(isStash(b)) || (isStash(a) ? a.savedAt - b.savedAt : 0));
+      const settle = async (backup: CloudLaneBackup): Promise<void> => {
+        if (args.instanceId) await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
+        else await api.forgetLaneBackup(backup.machineKey, backup.laneId);
+        logger.info("cloud.branch_restored", { laneId: backup.laneId, commits: backup.commits });
+      };
       for (const backup of copies) {
         try {
           if (!backup.branchRef) continue;
+          if (isStash(backup)) {
+            // This computer brought it back before: when it is gone now, the person took it out of the list.
+            if (backup.restoredByMachineKey === args.machineKey) continue;
+            if (!(await readStashes(cwd)).some(({ tip }) => tip === backup.headSha)) await makeBranchFromBackup({ api, cwd, backup, branch: null });
+            await settle(backup);
+            continue;
+          }
           const isPerson = !isKept(backup) && backup.laneId !== stagedVersionId(laneId);
           let branch: string | null = null;
           let isHere = isKept(backup) && await isOnLocalBranch(cwd, backup.headSha);
@@ -1309,9 +1364,7 @@ export async function restoreUnownedBranches(args: {
             continue;
           }
           if (branch) await makeBranchFromBackup({ api, cwd, backup, branch });
-          if (args.instanceId) await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
-          else await api.forgetLaneBackup(backup.machineKey, backup.laneId);
-          logger.info("cloud.branch_restored", { laneId: backup.laneId, commits: backup.commits });
+          await settle(backup);
         } catch (error) {
           logger.warn("cloud.branch_restore_failed", { laneId: backup.laneId, error: errorText(error).slice(0, 200) });
         }
