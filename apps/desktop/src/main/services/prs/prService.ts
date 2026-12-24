@@ -7692,6 +7692,7 @@ export function createPrService({
         checksStatus,
         checksReason: checksRollup.reason,
         checksMissingRequired: checksRollup.missingRequiredContexts,
+        ...(checkRunsFetchFailed ? { checksUnread: true as const } : {}),
         reviewStatus,
         isMergeable,
         mergeConflicts: mergeConflicts === true,

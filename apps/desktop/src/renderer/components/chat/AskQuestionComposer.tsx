@@ -166,10 +166,23 @@ function openAnswersKey(chatId: string, request: PendingInputRequest): string {
   return JSON.stringify([chatId, request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
 }
 
-function keepOpenAnswers(key: string, state: AskQuestionDraftState): void {
+function keepOpenAnswers(key: string, questions: PendingInputRequest["questions"], state: AskQuestionDraftState): void {
+  const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
+  const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
   openAnswers.delete(key);
-  openAnswers.set(key, state);
+  openAnswers.set(key, { picksById: open(state.picksById), notesById: open(state.notesById), page: state.page });
   if (openAnswers.size > OPEN_ANSWERS_KEPT) openAnswers.delete(openAnswers.keys().next().value!);
+}
+
+/**
+ * For a host whose card can go away while its answer is on the way (a CLI's):
+ * keeps what was sent until it arrives, so a card opened again after a failure
+ * still has it.
+ */
+export function keepAnswersUntilSent(chatId: string, request: PendingInputRequest, state: AskQuestionDraftState, sent: Promise<boolean>): void {
+  const key = openAnswersKey(chatId, request);
+  keepOpenAnswers(key, request.questions, state);
+  void sent.then((arrived) => { if (arrived) openAnswers.delete(key); });
 }
 
 /** One answer: its picture when it has one, the real thing it names, its words, and the key that picks it. */
@@ -393,9 +406,7 @@ export function AskQuestionComposer({
     if (error || answerFailed) closedKeyRef.current = null;
     if (!openKey || closedKeyRef.current === openKey) return;
     if (page === 0 && Object.keys(picksById).length === 0 && !openAnswers.has(openKey)) return;
-    const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
-    const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
-    keepOpenAnswers(openKey, { picksById: open(picksById), notesById: open(notesById), page });
+    keepOpenAnswers(openKey, questions, { picksById, notesById, page });
   }, [answerFailed, error, notesById, openKey, page, picksById, questions]);
   const [closerValue, setCloserValue] = useState<string | null>(null);
   const [viewedValue, setViewedValue] = useState<string | null>(null);

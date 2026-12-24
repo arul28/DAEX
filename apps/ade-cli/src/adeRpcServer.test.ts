@@ -908,6 +908,21 @@ describe("adeRpcServer", () => {
     expect(runtime.fileService.stopWatching).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    ["running", { status: "in_progress", conclusion: null }, { headSha: "head", checksStatus: "passing" }, "pending"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "head", checksStatus: "passing" }, "passing"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "head", checksStatus: "not_run" }, "not_run"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "earlier", checksStatus: "passing" }, "pending"],
+    ["green", { status: "completed", conclusion: "success" }, { headSha: "head", checksStatus: "passing", checksUnread: true }, "pending"],
+    ["green", { status: "completed", conclusion: "success" }, null, "pending"],
+  ])("pr_get_checks: %s rows %o with the status %o answer %s", async (_rows, check, status, expected) => {
+    const { runtime } = createRuntime();
+    Object.assign(runtime.prService, { getHeadChecks: async () => ({ headSha: "head", checks: [{ name: "ci", ...check }] }), getStatus: async () => status ?? Promise.reject(new Error("no answer")) });
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(handler, { role: "cto" });
+    expect((await callTool(handler, "pr_get_checks", { prId: "pr-1" })).checksStatus).toBe(expected);
+  });
+
   it("never reports unreadable review threads as none, and lists outdated open threads", async () => {
     const { runtime } = createRuntime();
     const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });

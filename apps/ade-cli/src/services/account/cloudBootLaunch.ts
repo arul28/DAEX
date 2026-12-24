@@ -919,6 +919,16 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         startFetched: (project.freshClone === true || project.snapshotSync?.ok === true) && Date.now() - fetchedAt < START_FETCH_STANDS_MS,
       }));
       const launches = await deps.launches(project.projectId);
+      // The clone, the files and a sign-in take minutes. A launch cancelled meanwhile starts nothing on a computer the
+      // person keeps. A read that fails stops nothing.
+      const latest = await api.launchStatus(launchId).catch((error: unknown) => {
+        logger.warn("cloud_boot_launch.last_status_read_failed", { launchId, error: errorText(error) });
+        return null;
+      });
+      if (latest?.state === "cancelled") {
+        writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
+        return;
+      }
       await launches.start(args);
       if (continuing && request.chat) {
         pendingContinue = {

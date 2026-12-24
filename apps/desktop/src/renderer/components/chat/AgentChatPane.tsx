@@ -6994,8 +6994,8 @@ function AgentChatPaneContent({
   /** Bounded per-session count of automatic immediate older-page fetches triggered to heal a clipped leading reply. */
   const clippedHealAttemptsBySessionRef = useRef<Map<string, number>>(new Map());
   /**
-   * `(sessionId, pinKey, connectionMark)` keys that have settled a live
-   * (non-saved-copy) history read in this pane. Suppresses false `"stopped"`
+   * `(sessionId, pinKey, connectionMark)` keys that have settled a history
+   * read in this pane, a saved copy's too. Suppresses false `"stopped"`
    * cut-short banners while an awake cloud chat renders a stale cached tail
    * ahead of `chat.openBundle`.
    */
@@ -12131,9 +12131,7 @@ function AgentChatPaneContent({
       ));
       const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
-      if (!isAccountAnsweredPin(historyPin)) {
-        markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
-      }
+      markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
       if (merged === existing) {
@@ -13565,9 +13563,7 @@ function AgentChatPaneContent({
       const freshMs = cacheNeedsImmediateReconcile ? 0 : remaining();
       if (freshMs > 0) {
         historyReadDueRef.current = false;
-        if (!isAccountAnsweredPin(pin)) {
-          markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
-        }
+        markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
@@ -25801,7 +25797,8 @@ function AgentChatPaneContent({
     !chatComputerResting
     && selectedSessionId
     && (
-      isAccountAnsweredPin(chatRuntimePin)
+      // The saved copy is all there is once the computer was deleted.
+      (isAccountAnsweredPin(chatRuntimePin) && !chatComputerGone)
       || syncPendingBySession[selectedSessionId] === true
       || (currentLiveHistoryKey != null && !settledLiveHistoryKeys.has(currentLiveHistoryKey))
     ),

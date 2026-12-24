@@ -836,9 +836,19 @@ async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, ho
   await settleWake(env, claimed, "hooks-account", outcome);
 }
 
-/** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
+/**
+ * The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under
+ * `pr_wake`. A computer another wake or an update holds is not awake yet, and
+ * that wake can fail: `refused:computer_updating` keeps the change for later.
+ */
 export function prWakeComputer(env: CloudEnv): RestingComputerWake {
-  return (row, now) => wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+  return async (row, now) => {
+    const outcome = await wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+    // `woken` too: a wake that lost the update to another one only knows that the other still runs.
+    if (outcome !== "awake" && outcome !== "woken") return outcome;
+    const status = (await ownedComputer(env, row.user_id, row.instance_id))?.status ?? "";
+    return status === "updating" || isRestingStatus(status) ? "refused:computer_updating" : outcome;
+  };
 }
 
 /**
@@ -1640,7 +1650,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
           ? "cold"
           : "none";
     track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
-    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
+    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, update_reason: null, update_started_at: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (isOriginTimeoutError(error)) {
       // Cloudflare in front of Agent 37 cuts synchronous creates at ~120 s with

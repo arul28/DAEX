@@ -15,7 +15,8 @@ import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { ChatSubagentsPanel } from "../chat/ChatSubagentsPanel";
 import { ChatComputerUsePanel } from "../chat/ChatComputerUsePanel";
 import { ChatActionsDrawerPanel } from "../chat/ChatActionsDrawerPanel";
-import { AskQuestionComposer } from "../chat/AskQuestionComposer";
+import { AskQuestionComposer, keepAnswersUntilSent } from "../chat/AskQuestionComposer";
+import type { AskQuestionDraftState } from "../chat/closingPendingInputs";
 import {
   ProjectSecretRequestComposer,
   projectSecretKeepAnswers,
@@ -647,9 +648,11 @@ function CliCard({
       />
     );
   }
-  const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>) => {
+  const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>, picked?: AskQuestionDraftState) => {
     setAnswerFailed(false);
-    void onAnswer(request, decision, answers).then((arrived) => setAnswerFailed(!arrived));
+    const sent = onAnswer(request, decision, answers);
+    if (picked) keepAnswersUntilSent(sessionId, request, picked, sent);
+    void sent.then((arrived) => setAnswerFailed(!arrived));
   };
   return (
     <AskQuestionComposer
@@ -657,7 +660,7 @@ function CliCard({
       request={request}
       responding={responding}
       answerFailed={answerFailed}
-      onSubmit={(answers) => { sendAnswer("accept", answers); }}
+      onSubmit={(answers, picked) => { sendAnswer("accept", answers, picked); }}
       onDecline={() => { sendAnswer("decline"); }}
     />
   );

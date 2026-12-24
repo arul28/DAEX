@@ -310,7 +310,8 @@ describe("a wake update whose computer went to rest", () => {
           if (!second || !sql.includes("insert into cloud_computer_update_meta")) return statement;
           return { bind: (...params: unknown[]) => ({ run: async () => {
             second = false;
-            await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+            // The first wake can still fail: "awake" would drop the pull request's change.
+            expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW)).toBe("refused:computer_updating");
             expect(asked).toEqual([]);
             if (failsAfterClaim) throw new Error("database");
             return await statement.bind(...params).run();
@@ -336,6 +337,25 @@ describe("a wake update whose computer went to rest", () => {
     await run("update cloud_computers set update_state = 'failed', update_failed_template = 'ade@70', update_started_at = null");
     expect(await racedWake(later + 60 * MINUTE)).toEqual(["update"]);
     expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
+  });
+
+  it("keeps a pull request's change when another wake took the update after this one read the computer", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ status: "sleeping" }));
+    let taken = false;
+    const DB = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (taken || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          taken = true;
+          await run("update cloud_computers set status = 'updating', update_state = 'updating', update_reason = 'wake', update_started_at = ?", NOW);
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    const outcome = await prWakeComputer({ ...env, DB, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+    expect([taken, outcome]).toEqual([true, "refused:computer_updating"]);
   });
 
   it("goes back first, then tries a newer image, and ends usable on the version before", async () => {

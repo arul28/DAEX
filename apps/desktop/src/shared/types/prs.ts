@@ -178,6 +178,8 @@ export type PrStatus = {
   checksReason?: string | null;
   /** See `PrSummary.checksMissingRequired`. */
   checksMissingRequired?: string[] | null;
+  /** The checks couldn't be read: the three above are the saved ones, maybe of an earlier commit. */
+  checksUnread?: true;
   reviewStatus: PrReviewStatus;
   isMergeable: boolean;
   mergeConflicts: boolean;
