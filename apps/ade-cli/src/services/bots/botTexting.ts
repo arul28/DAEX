@@ -742,7 +742,7 @@ export function createBotTexting(deps: BotTextingDeps) {
             answeredEarly += 1;
             reply(botId, message.text.trim(), `early:${message.key}`);
           }
-          message = { key: id, text: "", ended: false, owed: state.owed };
+          message = { key: id, text: "", ended: false, owed: state.owed && event.phase !== "commentary" };
         }
         message.text += event.text;
         message.key ||= id;
