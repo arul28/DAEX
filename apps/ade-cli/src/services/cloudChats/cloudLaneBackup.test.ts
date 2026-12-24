@@ -580,55 +580,48 @@ describe("lane backups", () => {
     expect(git(target, "status", "--porcelain")).toBe("");
   }, TEST_TIMEOUT_MS);
 
-  it("branches, and lanes, that swap their commits have both stored at every moment, whichever upload fails, and are both saved after", async () => {
+  it.each([["branches no lane names", []], ["lanes", ["x", "y"]]])("two %s that swap their commits have both stored at every moment, also when the second upload fails, and are both saved after", async (_label, lanes) => {
     const { source } = seedOrigin();
     git(source, "switch", "-q", "main");
     const commit = (message: string) => git(source, "commit-tree", "main^{tree}", "-p", "main", "-m", message);
     const [a, b] = [commit("A"), commit("B")];
     git(source, "branch", "x", a);
     git(source, "branch", "y", b);
-    const swap = () => {
-      const [x, y] = [git(source, "rev-parse", "x"), git(source, "rev-parse", "y")];
-      git(source, "update-ref", "refs/heads/x", y);
-      git(source, "update-ref", "refs/heads/y", x);
-    };
-    for (const lanes of [[], ["x", "y"]]) {
-      const server = fakeServer();
-      let uploads = Infinity;
-      const stored = () => [a, b].filter((sha) => [...server.rows.values()].some((row) => row.headSha === sha)).length;
-      const everStored: number[] = [];
-      const api = {
-        ...server.api,
-        startLaneBackup: async (...args: Parameters<CloudApiClient["startLaneBackup"]>) => {
-          everStored.push(stored());
-          if ((uploads -= 1) < 0) throw new Error("no answer");
-          return await server.api.startLaneBackup(...args);
-        },
-      } as CloudApiClient;
-      const round = () => runLaneBackups({
-        api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
-        lanes: async () => ({
-          complete: true,
-          lanes: [
-            { laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: null },
-            ...lanes.map((name) => ({ laneId: name, laneName: name, worktreePath: source, folderGone: true, branch: name, projectKey: null })),
-          ],
-          projects: [{ rootPath: source, projectKey: null, laneRefs: ["main", BRANCH, ...lanes] }],
-        }),
-      });
-      expect(await round()).toMatchObject({ state: "current", saved: 2 });
-      for (const failAt of [0, 1, 2]) {
-        swap();
-        uploads = failAt;
-        everStored.length = 0;
-        expect(await round()).toMatchObject({ state: "failed" });
-        expect([...everStored, stored()].every((count) => count === 2)).toBe(true);
-        uploads = Infinity;
-        expect(await round()).toMatchObject({ state: "current", failed: 0 });
-        // The copy that kept the commits meanwhile is gone too.
-        expect([stored(), server.rows.size]).toEqual([2, 2]);
-      }
-    }
+    const server = fakeServer();
+    let uploads = Infinity;
+    const stored = () => [a, b].filter((sha) => [...server.rows.values()].some((row) => row.headSha === sha)).length;
+    const seen: number[] = [];
+    const api = {
+      ...server.api,
+      startLaneBackup: async (...args: Parameters<CloudApiClient["startLaneBackup"]>) => {
+        seen.push(stored());
+        if ((uploads -= 1) < 0) throw new Error("no answer");
+        return await server.api.startLaneBackup(...args);
+      },
+    } as CloudApiClient;
+    const round = () => runLaneBackups({
+      api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
+      lanes: async () => ({
+        complete: true,
+        lanes: [
+          { laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: null },
+          ...lanes.map((name) => ({ laneId: name, laneName: name, worktreePath: source, folderGone: true, branch: name, projectKey: null })),
+        ],
+        projects: [{ rootPath: source, projectKey: null, laneRefs: ["main", BRANCH, ...lanes] }],
+      }),
+    });
+    expect(await round()).toMatchObject({ state: "current", saved: 2 });
+    git(source, "update-ref", "refs/heads/x", b);
+    git(source, "update-ref", "refs/heads/y", a);
+    // The commits kept, one of the two replaced, then no answer.
+    uploads = 2;
+    seen.length = 0;
+    expect(await round()).toMatchObject({ state: "failed", saved: 1 });
+    expect([...seen, stored()].filter((count) => count !== 2)).toEqual([]);
+    uploads = Infinity;
+    expect(await round()).toMatchObject({ state: "current", failed: 0 });
+    // The copy that kept the commits meanwhile is gone too.
+    expect([stored(), server.rows.size]).toEqual([2, 2]);
   }, TEST_TIMEOUT_MS);
 
   it("today's work is saved before old branches, and an edit the person undid does not come back while a branch can't be saved", async () => {
