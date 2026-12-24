@@ -223,8 +223,13 @@ export function clearPendingHomeOperation(accountUserId: string | null | undefin
 }
 
 let pendingHandoff: HomePromptHandoff | null = null;
-/** Words or files that only this tab has, until the project's box takes them. */
-const holdsPrompt = () => Boolean(pendingHandoff && (pendingHandoff.text.trim() || pendingHandoff.attachments.length));
+// DAEX Web: only this tab has the words and files until the project's box takes them. Reads the saved copy too: after a reload nothing else does before that box is there.
+if (isWebClientMode()) {
+  askBeforeLeaving(() => {
+    const waiting = pendingHandoff ?? restorePendingHandoffFromStorage();
+    return Boolean(waiting && (waiting.text.trim() || waiting.attachments.length));
+  });
+}
 let handoffSeq = 0;
 
 const expiredListeners = new Set<(handoff: HomePromptHandoff) => void>();
@@ -286,7 +291,6 @@ export function queueHomePromptHandoff(input: {
     ...(input.onLaunchRejected ? { onLaunchRejected: input.onLaunchRejected } : {}),
   };
   pendingHandoff = entry;
-  if (isWebClientMode()) askBeforeLeaving(holdsPrompt);
   persistPendingHandoff(entry);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
