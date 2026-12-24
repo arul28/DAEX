@@ -667,7 +667,8 @@ describe("asks kept for a resting cloud home", () => {
       sent.push(body.text);
     });
     const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
-    const { router, stateDir } = setup(rows, null, { cloudApi: { sendChatMessage } });
+    const cloud: { cloudApi: unknown } = { cloudApi: { sendChatMessage } };
+    const { router, stateDir } = setup(rows, null, cloud);
     const start = (text: string) => router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId: `id-${text}` } }, person);
     const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
 
@@ -722,6 +723,29 @@ describe("asks kept for a resting cloud home", () => {
     answer = () => null;
     await router.flushDeferred();
     expect(sent.slice(-2)).toEqual(["six", "seven"]);
+
+    // The place counts from the moment a message comes in, also when the account's sign-in is slow for it.
+    answer = () => new Error("network");
+    const api = cloud.cloudApi;
+    let signedIn = (_api: unknown): void => {};
+    cloud.cloudApi = new Promise((resolve) => { signedIn = resolve; });
+    const eighth = start("eight");
+    await vi.advanceTimersByTimeAsync(0);
+    cloud.cloudApi = api;
+    const ninth = start("nine");
+    await vi.advanceTimersByTimeAsync(0);
+    signedIn(api);
+    await Promise.all([eighth, ninth]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["eight", "nine"]);
+
+    // A full list takes no more and says so. No kept or refused message is dropped for another.
+    const full = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ refused?: string; ask: { requestId: string } }>;
+    const waiting = full.find((entry) => !entry.refused)!;
+    fs.writeFileSync(file, JSON.stringify([...full, ...Array.from({ length: 198 }, (_, index) => ({ ...waiting, ask: { ...waiting.ask, requestId: `more-${index}` } }))]));
+    await expect(start("ten")).rejects.toThrow("nothing was sent");
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+    expect((await read()).held).toHaveLength(200);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person);
 
     for (const clientSendId of ["id-one", "id-three"]) await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId } }, person);
     expect(await read()).toEqual({ held: [] });

@@ -2016,8 +2016,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     if (!result.accepted) throw new Error(result.message);
   };
 
-  /** The last send of each scout in `queuePersonStart`: the next one waits for it. */
+  /** The last send of each scout in `queuePersonStart`: the next one waits until it has its place. */
   const personStartTurns = new Map<BotId, Promise<unknown>>();
+  type PersonStartAnswer = { delivery: "queued_cloud"; launchId: string | null };
 
   /**
    * The person's first message to a new scout on a resting DAEX Cloud home
@@ -2025,13 +2026,31 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * person's own queued message (what their `chat.send` queues), not as an
    * ask. A home with no chat yet (a new computer) gets it once its home and
    * chat are written; the computer is started meanwhile.
+   *
+   * One at a time for each scout, from the moment it comes in: the next one
+   * goes on once this one is sent, refused or kept, so it can't pass it. It
+   * does not wait for the start of a computer (`answer`), which takes minutes.
    */
   const queuePersonStart = async (
     botId: BotId,
     text: string,
     clientSendId?: string | null,
     requestedLaunchId?: string | null,
-  ): Promise<{ delivery: "queued_cloud"; launchId: string | null }> => {
+  ): Promise<PersonStartAnswer> => {
+    const at = now();
+    const turn = (personStartTurns.get(botId) ?? Promise.resolve())
+      .then(() => placePersonStart(botId, text, at, clientSendId, requestedLaunchId));
+    personStartTurns.set(botId, turn.catch(() => undefined));
+    return await (await turn).answer;
+  };
+
+  const placePersonStart = async (
+    botId: BotId,
+    text: string,
+    at: number,
+    clientSendId?: string | null,
+    requestedLaunchId?: string | null,
+  ): Promise<{ answer: PersonStartAnswer | Promise<PersonStartAnswer> }> => {
     const resolution = resolve(botId);
     if (resolution.kind !== "cloud") throw new BotCallError(`That ${BRAND.BOT_NOUN} doesn't live on ${BRAND.CLOUD_NAME}.`, "bot_not_hosted_here");
     const bot = resolution.bot;
@@ -2046,46 +2065,37 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       : personStartMessageId(bot.id, requestId);
     const entry: DeferredAsk = {
       ask: { ...agentStartAsk(botId, text), requestId },
-      at: now(),
+      at,
       personStart: true,
       ...(clientSendId ? { clientSendId } : {}),
     };
-    if (!machineKey || !sessionId) {
+    const keep = (): PersonStartAnswer => {
+      const stored = keptForLater(entry, false);
+      if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
+      return { delivery: "queued_cloud", launchId: null };
+    };
+    // Kept before its first wait, so it has its place while the computer starts.
+    const keepAndStart = async (): Promise<PersonStartAnswer> => {
       const stored = await relaunchAndDefer(entry, bot, false, { surfaceLaunchError: true, launchId: requestedLaunchId, adProofMessageId });
       if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
       return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
-    }
+    };
+    if (!machineKey || !sessionId) return { answer: keepAndStart() };
     if (!(await deps.cloudApi())) throw new BotCallError(`Sign in to ${BRAND.NAME} to reach ${bot.name} on ${BRAND.CLOUD_NAME}.`, "home_offline");
-    // One at a time: a message that comes while an earlier one is out waits for its answer, so it can't pass it.
-    const turn = (personStartTurns.get(botId) ?? Promise.resolve()).then(async (): Promise<{ delivery: "queued_cloud"; launchId: string | null }> => {
-      // Messages still kept here were typed first, so this one is kept behind them, and the next pass (2 s) sends them all in order.
-      // Not tried here: a server that doesn't answer would hold the person for each kept message's whole time limit.
-      if (heldStarts(botId).length) {
-        const stored = keptForLater(entry, false);
-        if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
-        return { delivery: "queued_cloud", launchId: null };
-      }
-      const sent = await sendPersonStart(bot, resolution.home, text, requestId);
-      if (sent.outcome === "gone") {
-        await clearGoneCloudHome(bot.id, resolution.home);
-        const stored = await relaunchAndDefer(entry, bot, false, { surfaceLaunchError: true, launchId: requestedLaunchId, adProofMessageId });
-        if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
-        return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
-      }
-      if (sent.outcome === "refused") {
-        throw new BotCallError(sent.message, sent.code);
-      }
-      // Sent again after a refusal: the refused copy is over.
-      if (sent.outcome === "sent") deferred.remove(botId, requestId);
-      // Not taken now: kept here and sent when the scout's home or status changes.
-      if (sent.outcome === "failed") {
-        const stored = keptForLater(entry, false);
-        if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
-      }
-      return { delivery: "queued_cloud", launchId: null };
-    });
-    personStartTurns.set(botId, turn.catch(() => undefined));
-    return await turn;
+    // Messages still kept here were typed first, so this one is kept behind them, and the next pass (2 s) sends them all in order.
+    // Not tried here: a server that doesn't answer would hold the person for each kept message's whole time limit.
+    if (heldStarts(botId).length) return { answer: keep() };
+    const sent = await sendPersonStart(bot, resolution.home, text, requestId);
+    if (sent.outcome === "gone") {
+      await clearGoneCloudHome(bot.id, resolution.home);
+      return { answer: keepAndStart() };
+    }
+    if (sent.outcome === "refused") throw new BotCallError(sent.message, sent.code);
+    // Sent again after a refusal: the refused copy is over.
+    if (sent.outcome === "sent") deferred.remove(botId, requestId);
+    // Not taken now: kept here and sent when the scout's home or status changes.
+    if (sent.outcome === "failed") return { answer: keep() };
+    return { answer: { delivery: "queued_cloud", launchId: null } };
   };
 
   type PersonStartSendOutcome =

@@ -372,6 +372,7 @@ const webPendingStarts = new Map<BotId, WebPendingStartEntry[]>();
 const WEB_PENDING_STORAGE_KEY = "daex.webPendingBotStarts.v1";
 const WEB_PENDING_MAX_AGE_MS = 60 * 60_000;
 const WEB_PENDING_MAX_PER_BOT = 20;
+const WEB_RETRY_MS = 60_000;
 const WAITED_AN_HOUR = `${BRAND.NAME} couldn't deliver this message within an hour.`;
 
 /** Kept messages that will not be sent, each with why, until the person puts the words back or drops them. The brain keeps the desktop's; this tab keeps the web's. */
@@ -405,10 +406,10 @@ async function readBrainHeld(botId: BotId): Promise<BrainHeld[]> {
   const pages = handedOnListeners.get(botId);
   const shown = shownHeldStarts.get(botId) ?? [];
   const handedOn = shown.filter((each) => each.taken && !held.some((entry) =>
-    entry.clientSendId ? entry.clientSendId === heldEnvelopeSendId(each.envelope) : entry.text === each.text));
+    entry.clientSendId ? entry.clientSendId === heldBubbleId(each.envelope) : entry.text === each.text));
   if (pages?.size && handedOn.length) {
     shownHeldStarts.set(botId, shown.filter((each) => !handedOn.includes(each)));
-    noteHandedOn(botId, handedOn.flatMap((each) => heldEnvelopeSendId(each.envelope) ?? []));
+    noteHandedOn(botId, handedOn.flatMap((each) => heldBubbleId(each.envelope) ?? []));
   }
   return held;
 }
@@ -449,8 +450,21 @@ function ensureWebPendingAccountWatch(): void {
   });
 }
 
+let webRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** While this tab keeps a message it is tried once a minute: a server that comes back changes nothing in the scouts list. Ends the hour too. */
+function ensureWebRetry(): void {
+  if (webRetryTimer !== null || webPendingStarts.size === 0) return;
+  webRetryTimer = setTimeout(() => {
+    webRetryTimer = null;
+    for (const botId of [...webPendingStarts.keys()]) void flushWebPendingStartsFor(botId);
+    ensureWebRetry();
+  }, WEB_RETRY_MS);
+}
+
 function persistWebPendingStarts(): void {
   if (!isWebClientMode() || typeof window === "undefined") return;
+  ensureWebRetry();
   try {
     if (webPendingStarts.size === 0 && refusedSends.size === 0) {
       webPendingPersistDeferred = false;
@@ -612,7 +626,7 @@ async function dropHeldStarts(botId: BotId, messageId: string | null): Promise<b
       { machineId: THIS_MACHINE_ID },
     );
     if (typeof answer?.left === "number" && answer.left > 0) {
-      const shown = (shownHeldStarts.get(botId) ?? []).filter((each) => heldEnvelopeSendId(each.envelope) !== clientSendId);
+      const shown = (shownHeldStarts.get(botId) ?? []).filter((each) => heldBubbleId(each.envelope) !== clientSendId);
       if (shown.length) shownHeldStarts.set(botId, shown);
       else shownHeldStarts.delete(botId);
       return false;
@@ -753,7 +767,7 @@ async function sendWebPendingStarts(botId: BotId): Promise<void> {
       noteHandedOn(botId, [next.clientSendId]);
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
-      // Anything but a refusal for good: kept, and tried again on the next bots registry update.
+      // Anything but a refusal for good: kept, and tried again in a minute or on the next bots registry update.
       if (typeof code !== "string" || !FINAL_QUEUE_REFUSAL_CODES.has(code)) break;
       refuseWebPending(botId, next, (error as Error).message);
     }
@@ -860,8 +874,9 @@ const HELD_HAND_ON_GAP_MS = 1_000;
 /** The Cancel id of a kept message whose own id this window does not know: its time. */
 const HELD_AT_ID_PREFIX = "held-at:";
 
-function heldEnvelopeSendId(envelope: AgentChatEventEnvelope): string | null {
-  return envelope.event.type === "user_message" ? envelope.event.clientSendId ?? null : null;
+/** The id a waiting bubble's Cancel names: the message's own, also where the bubble carries no send id. */
+function heldBubbleId(envelope: AgentChatEventEnvelope): string | null {
+  return envelope.event.type === "user_message" ? cloudQueuedBubbleMessageId(envelope.event) : null;
 }
 
 /**
@@ -975,28 +990,24 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
   const heldNow = new Set<string>();
 
   /**
-   * The first messages this computer's brain still keeps for the scout
-   * (`chat.heldStart`, from its kept asks on disk), as queued bubbles. Read
-   * with the history, so the bubble is there again after the page reopens.
-   * Only while resting: a live home's chat has them (`settleQueuedOnLive`
-   * reads it live, for whether one still waits).
+   * The messages this computer's brain (`chat.heldStart`, from its kept asks
+   * on disk) or this tab still keeps for the scout, as queued bubbles. Read
+   * with the history, so each bubble is there again after the page reopens,
+   * also in a live chat: that one does not have them yet.
    */
-  /** `waiting`: the account's queue still holds a message for the chat (its rows are the pane's own). */
-  const readHeld = async (sessionId: string, live = false): Promise<{ envelopes: AgentChatEventEnvelope[]; waiting: boolean }> => {
-    if (!home.resting && !live) return { envelopes: [], waiting: false };
+  const readKeptHere = async (sessionId: string): Promise<AgentChatEventEnvelope[]> => {
+    let held: AgentChatEventEnvelope[] = [];
     if (isWebClientMode()) {
       ensureWebPendingHydrated();
-      const webQueued = webPendingStarts.get(botId) ?? [];
-      heldNow.clear();
-      if (webQueued.length) {
-        for (const entry of webQueued) heldNow.add(entry.clientSendId);
-        return { envelopes: webQueued.map((entry) => ({ ...entry.envelope, sessionId })), waiting: true };
+      held = (webPendingStarts.get(botId) ?? []).map((entry) => ({ ...entry.envelope, sessionId }));
+    } else {
+      let kept: BrainHeld[];
+      try {
+        kept = await readBrainHeld(botId);
+      } catch {
+        // An older brain, or none: nothing is known to wait here.
+        return [];
       }
-      return await readAccountQueue(sessionId);
-    }
-    let held: AgentChatEventEnvelope[] = [];
-    try {
-      const kept = await readBrainHeld(botId);
       const shown = [...(shownHeldStarts.get(botId) ?? [])];
       held = kept.map((entry) => {
         // The bubble this window showed when it sent these words: the same one again.
@@ -1006,24 +1017,29 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
         // Otherwise display only, so no send id: an id here would read as delivered
         // to the pane and hide the queue row the same message gets once it is handed on.
         // Its Cancel still names it.
-        return heldEnvelope(sessionId, entry.text, entry.at, null, true, typeof entry.clientSendId === "string" ? entry.clientSendId : null);
+        const envelope = heldEnvelope(sessionId, entry.text, entry.at, null, true, typeof entry.clientSendId === "string" ? entry.clientSendId : null);
+        // Shown from now on, so it goes when the message is handed on.
+        shownHeldStarts.set(botId, [...(shownHeldStarts.get(botId) ?? []), { text: entry.text, at: Date.now(), envelope, taken: true }]);
+        return envelope;
       });
-      heldNow.clear();
-      for (const envelope of held) {
-        const messageId = envelope.event.type === "user_message" ? cloudQueuedBubbleMessageId(envelope.event) : null;
-        if (messageId) heldNow.add(messageId);
-      }
       if (!held.length) {
         const fresh = (shownHeldStarts.get(botId) ?? []).filter((each) => Date.now() - each.at < SHOWN_HELD_START_KEEP_MS);
         if (fresh.length) shownHeldStarts.set(botId, fresh);
         else shownHeldStarts.delete(botId);
       }
-    } catch {
-      // An older brain, or none (the hosted web client): the account's queue below, if anything.
     }
-    if (held.length) return { envelopes: held, waiting: false };
+    heldNow.clear();
+    for (const envelope of held) {
+      const messageId = heldBubbleId(envelope);
+      if (messageId) heldNow.add(messageId);
+    }
+    return held;
+  };
+  /** What waits for the scout, here or in the account's queue. `waiting`: that queue still holds a message for the chat (its rows are the pane's own). */
+  const readHeld = async (sessionId: string): Promise<{ envelopes: AgentChatEventEnvelope[]; waiting: boolean }> => {
+    const kept = await readKeptHere(sessionId);
     // Handed on already: the account's queue keeps it for the scout's chat until its computer takes it.
-    return await readAccountQueue(sessionId);
+    return kept.length ? { envelopes: kept, waiting: isWebClientMode() } : await readAccountQueue(sessionId);
   };
   /**
    * The account's queue for the scout's chat: one chat on one computer (its
@@ -1105,7 +1121,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
           });
           if (gen !== settleGeneration || home.resting || sessionId !== paneSessionId || !isBotSendQueued(botId)) return;
         }
-        const { envelopes, waiting } = await readHeld(sessionId, true);
+        const { envelopes, waiting } = await readHeld(sessionId);
         if (gen !== settleGeneration || home.resting || sessionId !== paneSessionId) return;
         if (waiting) return;
         if (!stillWaits(envelopes, waiting)) {
@@ -1238,6 +1254,8 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
   };
 
   const retryHeldSends = async (): Promise<void> => {
+    // Awake: nothing to start, and what is kept is tried by itself.
+    if (!home.resting) return;
     const { envelopes } = await readHeld(paneSessionId);
     // One start serves every kept message: the newest is sent again under its own id.
     const newest = envelopes.filter((envelope) => envelope.event.type === "user_message" && envelope.event.deliveryState === "queued").at(-1);
@@ -1462,8 +1480,13 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
         } as AgentChatEventHistorySnapshot);
       }
       const history = await call<AgentChatEventHistorySnapshot>("getEventHistory", args);
+      // Only a cloud scout's messages are kept here; they are not in its chat yet.
+      // Read last: one sent on during the history read must not show as waiting.
+      const kept = botsSnapshot().byId.get(botId)?.home?.kind === "cloud" ? await readKeptHere(args.sessionId) : [];
+      const fresh = kept.filter((envelope) => !savedChatHas(history?.events ?? [], envelope));
+      if (fresh.length) noteBotSendQueued(botId);
       void settleQueuedOnLive(args.sessionId);
-      return history;
+      return history && fresh.length ? { ...history, events: [...history.events, ...fresh] } : history;
     },
     getEventHistoryPage: async (args: { sessionId: string; beforeOffset: number }): Promise<AgentChatEventHistoryPage> => {
       if (home.resting) {

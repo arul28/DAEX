@@ -60,6 +60,7 @@ it("a template with a wrong form is refused by the name of its field, and one sa
   expect(save({ setupScript: "npm install" })).toThrow(/"setupScript"/);
   expect(save({ setupScript: { commands: "npm install" } })).toThrow(/"setupScript"/);
   expect(save({ copyPaths: [".vscode"] })).toThrow(/"copyPaths"/);
+  expect(save({ setupScript: { steps: [{ id: 123, commands: ["npm install"] }] } })).toThrow(/"setupScript"/);
   expect(templates.listTemplates()).toEqual([]);
   save({ copyPaths: [{ source: ".vscode" }], setupScript: { commands: ["npm install"], linuxCommands: [] }, portRange: { start: 3000, end: 3099 } })();
   expect(templates.listTemplates()).toHaveLength(1);

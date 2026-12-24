@@ -26,6 +26,7 @@ export type DeferredAttempt = "taken" | "dropped" | "kept" | { refused: string }
 
 const DEFERRED_FILE = "deferred-asks.json";
 const DEFERRED_MAX_AGE_MS = 24 * 60 * 60_000;
+/** So many may wait at once; one more is not taken, and its sender is told. None that is here is dropped for another. */
 const DEFERRED_MAX = 200;
 const WAITED_A_DAY = `${BRAND.NAME} tried for a day and couldn't deliver this message.`;
 
@@ -41,7 +42,7 @@ export type BotDeferredQueue = {
   read(): DeferredAsk[];
   /** One scout's messages from the person that will not be sent, each with why (`refused`), oldest first. */
   refused(botId: string): DeferredAsk[];
-  /** Keeps one entry, in place of any for the same scout and request. False when it could not be written. */
+  /** Keeps one entry, in place of any for the same scout and request. False when it could not be written, or too many wait. */
   keep(entry: DeferredAsk): boolean;
   /** True while this very entry (same request, same time) is kept: false once the person took it back. */
   holds(entry: DeferredAsk): boolean;
@@ -107,7 +108,7 @@ export function createBotDeferredQueue(args: {
   const write = (entries: DeferredAsk[]): boolean => {
     try {
       fs.mkdirSync(args.stateDir, { recursive: true, mode: 0o700 });
-      writeFileAtomic(file, JSON.stringify(entries.slice(-DEFERRED_MAX)), { mode: 0o600 });
+      writeFileAtomic(file, JSON.stringify(entries), { mode: 0o600 });
       return true;
     } catch (error) {
       logger.warn("bots.deferred_asks_write_failed", { error: errorText(error) });
@@ -123,6 +124,7 @@ export function createBotDeferredQueue(args: {
       // Preserve order and original timestamp when a retry updates an already-held entry.
       entries[existingIndex] = { ...entry, at: entries[existingIndex]!.at };
     } else {
+      if (entries.filter((existing) => !existing.refused).length >= DEFERRED_MAX) return false;
       entries.push(entry);
     }
     return write(entries);

@@ -17,6 +17,7 @@ const objectWith = (fields: Record<string, (value: unknown) => boolean>, require
   isObject(value) && Object.entries(fields).every(([field, ok]) => (value[field] == null ? !required.includes(field) : ok(value[field])));
 const commandLists = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map((field) => [field.commandsKey, listOf(isText)]));
 const scriptPaths = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map((field) => [field.scriptKey, isText]));
+const stepFields = { ...commandLists, id: isText, label: isText, group: isText, phase: (value: unknown) => value === "blocking" || value === "background", timeoutMs: Number.isFinite };
 const fromTo = listOf(objectWith({ source: isText, dest: isText }, ["source", "dest"]));
 
 /** The right form of each field: one written another way would be saved, and then run nothing or break the lane's setup. */
@@ -29,7 +30,7 @@ const TEMPLATE_FORMS: Record<string, { ok: (value: unknown) => boolean; form: st
   copyPaths: { ok: listOf(objectWith({ source: isText, dest: isText }, ["source"])), form: '[{ "source": ".vscode/settings.json" }]' },
   portRange: { ok: objectWith({ start: Number.isFinite, end: Number.isFinite }, ["start", "end"]), form: '{ "start": 3000, "end": 3099 }' },
   envVars: { ok: (value) => isObject(value) && Object.values(value).every(isText), form: '{ "NODE_ENV": "development" }' },
-  setupScript: { ok: objectWith({ ...commandLists, ...scriptPaths, steps: listOf(objectWith(commandLists)) }), form: '{ "commands": ["npm install"] }' },
+  setupScript: { ok: objectWith({ ...commandLists, ...scriptPaths, steps: listOf(objectWith(stepFields)) }), form: '{ "commands": ["npm install"] }' },
 };
 
 /** `before`: the saved template. A field that is as it was saved is not refused, so an old template can still be edited. */
