@@ -136,6 +136,7 @@ export async function signInUrlFrom(response: Response): Promise<URL> {
 export function deviceConfirmationRequest(
   userCode: string,
   headers: Record<string, string> = {},
+  fields: Record<string, string> = {},
 ): Request {
   return new Request("https://directory.test/device", {
     method: "POST",
@@ -144,7 +145,7 @@ export function deviceConfirmationRequest(
       origin: "https://directory.test",
       ...headers,
     },
-    body: new URLSearchParams({ user_code: userCode }),
+    body: new URLSearchParams({ user_code: userCode, ...fields }),
   });
 }
 

@@ -73,16 +73,20 @@ export function cloudReleaseHoldCommand(reason: "move" | "copy"): string {
 /** Whether its brain is signed in. Only a running brain answers. */
 export const SIGN_IN_STATUS_COMMAND = 'export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade auth status --json 2>/dev/null';
 
+/** Signs out the account that is signed in, when one is. Never fails the command it is part of. */
+const SIGN_OUT_OTHER_ACCOUNT_COMMAND = `if (${SIGN_IN_STATUS_COMMAND}) | grep -Eq '"signedIn": *true'; then (export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade logout >/dev/null 2>&1) || true; fi`;
+
 /**
- * `SIGN_IN_STATUS_COMMAND`'s output read; null when no brain answered, or one that can't read its saved sign-in
+ * `SIGN_IN_STATUS_COMMAND`'s output read; the sign-in of another account than `ownerId`, the computer's, is not its
+ * own. Null when no brain answered, one that didn't say whose sign-in it has, or one that can't read its saved sign-in
  * (`unreadable`). That can pass by itself with the sign-in still good, so it never asks for a new one. When it
  * stays, DAEX there sets the file aside as it saves any other key, and reads as signed out from then on.
  */
-export function readSignInAnswer(stdout: string): "signed_in" | "signed_out" | null {
+export function readSignInAnswer(stdout: string, ownerId: string): "signed_in" | "signed_out" | null {
   try {
-    const status = JSON.parse(stdout.trim()) as { signedIn?: unknown; sessionState?: unknown } | null;
+    const status = JSON.parse(stdout.trim()) as { signedIn?: unknown; userId?: unknown; sessionState?: unknown } | null;
     if (typeof status?.signedIn !== "boolean") return null;
-    if (status.signedIn) return "signed_in";
+    if (status.signedIn) return typeof status.userId !== "string" ? null : status.userId === ownerId ? "signed_in" : "signed_out";
     return status.sessionState === "unreadable" ? null : "signed_out";
   } catch {
     return null;
@@ -691,15 +695,20 @@ export function copiedComputerMetadata(source: Record<string, string>, extra: Re
  * 1.2.153 waits for the process number in it for ever, and saves no sign-in.
  * A save takes no minute, so a younger lock is one in use and stays.
  * Prints `handed`. The command holds the code: never logged, never kept.
+ * `signInOf`: the account of a computer that only signs in again
+ * (`computerSignIn.ts`), so it goes on with its own launch after that. A
+ * sign-in it has by then is another account's, and ends first: a computer on
+ * an older DAEX takes any sign-in for its own and would never ask for one.
  */
-export function handCopyJoinCommand(launchId: string, joinCode: string): string {
-  const file = JSON.stringify({ launchId, join: joinCode });
+export function handCopyJoinCommand(launchId: string, joinCode: string, signInOf?: string): string {
+  const file = JSON.stringify({ launchId, join: joinCode, signInOf });
   return [
     "umask 077",
     'd="$ADE_HOME/cloud"; mkdir -p "$d"',
     `printf %s '${base64Of(file)}' | base64 -d > "$d/launch-join.json.tmp" && chmod 600 "$d/launch-join.json.tmp" && mv -f "$d/launch-join.json.tmp" "$d/launch-join.json" || exit 1`,
     'rm -f "$ADE_HOME/logs/cloud-sign-in.log" "$ADE_HOME/logs/cloud-sign-in.pid" "$ADE_HOME/brain.paused"',
     cloudReleaseHoldCommand("copy"),
+    ...(signInOf ? [SIGN_OUT_OTHER_ACCOUNT_COMMAND] : []),
     'pkill -f "serve --socket $ADE_HOME/sock/ade.sock" || true',
     'find "$ADE_HOME/secrets" -maxdepth 1 -name credentials.json.enc.lock -mmin +1 -delete 2>/dev/null || true',
     "echo handed",
