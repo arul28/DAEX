@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { closeConnection, startConnectionLoops, type VoiceConnection } from "./voiceCallConnection";
+import { closeConnection, noteCallMuted, startConnectionLoops, type VoiceConnection } from "./voiceCallConnection";
 
 /** One level per 80 ms tick: about a second of quiet speech, then a short pause. */
 const quietSpeech = (tick: number) => (tick % 16 < 12 ? 0.012 : 0.001);
@@ -91,6 +91,7 @@ describe("when a call ends by itself", () => {
   it.each([
     ["silence", {}],
     ["a fan running", { level: () => 0.02 }],
+    ["a muted microphone with nothing running", { muted: true }],
   ])("ends after 30 seconds of %s", async (_name, options) => {
     const call = startCall(options);
     connection = call.connection;
@@ -102,8 +103,8 @@ describe("when a call ends by itself", () => {
 
   it.each([
     ["the person speaks quietly", { level: quietSpeech }],
-    ["the call is muted", { muted: true }],
     ["an agent works on the answer", { followed: true }],
+    ["an agent works on the answer while muted", { muted: true, followed: true }],
   ])("goes on for minutes while %s, up to the 10 minute limit", async (_name, options) => {
     const call = startCall(options);
     connection = call.connection;
@@ -144,8 +145,25 @@ describe("when a call ends by itself", () => {
     expect(call.endReason()).toBe("ceiling_timeout");
   });
 
-  it("ends with a reason once the chat's computer is gone longer than the brain waits", async () => {
+  it("gives a muted call a fresh 30 seconds when unmuted during the countdown", async () => {
+    let muted = true;
     const call = startCall({ muted: true });
+    connection = call.connection;
+    if (connection.media?.kind === "daex") {
+      connection.media.handle.isMuted = () => muted;
+    }
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(connection.closed).toBe(false);
+    muted = false;
+    noteCallMuted(connection, false);
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(connection.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(call.endReason()).toBe("idle_timeout");
+  });
+
+  it("ends with a reason once the chat's computer is gone longer than the brain waits", async () => {
+    const call = startCall({ level: quietSpeech });
     connection = call.connection;
     call.geminiSync.mockRejectedValue(new Error("the window was closed"));
     await vi.advanceTimersByTimeAsync(22_000);

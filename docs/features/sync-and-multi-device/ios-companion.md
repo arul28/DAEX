@@ -773,8 +773,10 @@ from the phone, on the same two voices as the desktop
   of ours. CallKit turns the audio session on, never the app. In China, where
   apps may not use CallKit, the app runs the session itself. The app keeps its
   connections in the background until the call is settled.
-- **Ending.** `VoiceCallClock`: 30 seconds of real silence (talking, a lookup, a
-  followed agent turn and a muted microphone are not silence), or 10 minutes. A
+- **Ending.** `VoiceCallClock`: 30 seconds of real silence (talking, the voice
+  speaking, a lookup, a followed agent turn and a reconnect are not silence; a
+  muted microphone with nothing running counts as silence, and unmuting resets
+  it), or 10 minutes. A
   brain that sends `limitMs` warns and ends by itself; for an older one the
   phone does both.
 - **Recents and contacts.** Each Scout has an address of its own

@@ -18,8 +18,9 @@ struct VoiceCallFace: Equatable {
   var doing: String {
     if phase == .connecting { return "Calling…" }
     if speaking { return "Speaking" }
+    if working { return "Working" }
     if muted { return "Muted" }
-    return working ? "Working" : "Listening"
+    return "Listening"
   }
 
   var tint: Color { look?.tintColor ?? ADEColor.accent }

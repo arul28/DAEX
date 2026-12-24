@@ -282,7 +282,15 @@ final class VoiceCallSession: ObservableObject, Identifiable {
     self.muted = muted
     peer?.setMuted(muted)
     // Unmuting is the person coming back.
-    clock.notIdle(at: Date())
+    if !muted {
+      clock.notIdle(at: Date())
+      if countingDown {
+        countingDown = false
+        if notice?.hasPrefix("Muted and quiet.") == true || notice?.hasPrefix("Nobody is talking.") == true {
+          notice = nil
+        }
+      }
+    }
   }
 
   private func startLoops() {
@@ -313,8 +321,8 @@ final class VoiceCallSession: ObservableObject, Identifiable {
     if voice > VoiceSpeechMeter.voiceThreshold { lastVoiceAt = now }
     let isSpeaking = now.timeIntervalSince(lastVoiceAt) < 0.6
     if isSpeaking != speaking { speaking = isSpeaking }
-    // Muted, a lookup, a followed agent turn and a reconnect are not silence.
-    if heard || isSpeaking || muted || runningLookups > 0 || followingTurn || reconnecting { clock.notIdle(at: now) }
+    // Quiet speech, the voice speaking, a lookup, a followed agent turn and a reconnect are not silence.
+    if heard || isSpeaking || runningLookups > 0 || followingTurn || reconnecting { clock.notIdle(at: now) }
 
     // A lookup can hold back the next sync. The computer waits for it too.
     if runningLookups > 0 { lastSyncAt = now }
@@ -334,7 +342,7 @@ final class VoiceCallSession: ObservableObject, Identifiable {
     switch clock.verdict(now: now) {
     case .hangUp(let reason): return end(reason)
     case .quiet(let seconds):
-      next = "Nobody is talking. Ending in \(seconds)s"
+      next = muted ? "Muted and quiet. Ending in \(seconds)s" : "Nobody is talking. Ending in \(seconds)s"
       ending = true
     case .lastMinute(let seconds): next = "Ending in \(seconds)s, at the 10 minute limit"
     case .keep: break

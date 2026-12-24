@@ -815,9 +815,10 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
 - Connection-owned loops (`voiceCallConnection.ts`) stay attached across
   tab/pane switches (`retainedInWindowCalls`). A call ends:
-  - after 30 seconds of real silence. Quiet speech, mute, a running lookup, a
-    followed turn and a reconnect hold it off. One soft tone marks the last 10
-    seconds.
+  - after 30 seconds of real silence. Quiet speech, the voice speaking, a
+    running lookup, a followed turn and a reconnect hold it off; a muted
+    microphone with nothing else running does not (unmuting resets it). One soft
+    tone marks the last 10 seconds.
   - after 10 minutes, always (`VOICE_CALL_LIMIT_MS`). At 9 minutes the voice
     says so, and the call bar counts "Ends in 42s" in place of the time. A brain
     that sends `limitMs` warns and ends the call itself; the client only backs

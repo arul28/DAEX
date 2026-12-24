@@ -284,7 +284,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
               onClick={voice.stayOnCall}
               className="min-w-0 flex-1 truncate text-left text-amber-300/85 hover:text-amber-200"
             >
-              Ending in <span className="font-mono tabular-nums">{voice.idleSecondsLeft}s</span> · Speak or click to stay
+              Ending in <span className="font-mono tabular-nums">{voice.idleSecondsLeft}s</span> · {voice.muted ? "Unmute or click to stay" : "Speak or click to stay"}
             </button>
           ) : voice.notice ? (
             <span className="min-w-0 flex-1 truncate tabular-nums text-amber-300/85">{voice.notice}</span>

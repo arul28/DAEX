@@ -52,7 +52,8 @@ export const SPEAKING_HOLD_MS = 450;
 const QUIET_SPEECH_RMS = 0.006;
 /**
  * Auto-hangup after 30s of real silence. Quiet speech, a running lookup, a
- * followed agent turn, a muted microphone and a reconnect are not silence.
+ * followed agent turn and a reconnect are not silence. A muted microphone
+ * counts as silence when nothing else is happening.
  */
 export const IDLE_HANGUP_MS = 30_000;
 /** Show the quiet countdown on Bar D during the final 10s before idle hangup. */
@@ -371,8 +372,15 @@ export function takeParkedCall(key: string): VoiceConnection | null {
 /** Called for every change of the microphone, from the call bar, the top bar or another window. */
 export function noteCallMuted(connection: VoiceConnection, muted: boolean): void {
   if (connection.muted === muted) return;
+  const wasMuted = Boolean(connection.muted);
   connection.muted = muted;
-  connection.onUiUpdate?.({ muted });
+  // Unmuting is the person coming back.
+  if (wasMuted && !muted) {
+    connection.lastActivityAt = Date.now();
+    connection.onUiUpdate?.({ muted, idleSecondsLeft: null });
+  } else {
+    connection.onUiUpdate?.({ muted });
+  }
   publishCall(connection);
 }
 
@@ -678,7 +686,6 @@ export function startConnectionLoops(connection: VoiceConnection): void {
   let stopped = false;
   let syncInFlight = false;
   let lastSyncAt = Date.now();
-  let wasMuted = false;
   let countingDown = false;
   const sample = connection.media ? sampleLevels(connection.media) : null;
 
@@ -690,11 +697,8 @@ export function startConnectionLoops(connection: VoiceConnection): void {
       noteCallMuted(connection, levels.muted);
       if (levels.speaking || levels.micLevel > 0.16) connection.lastActivityAt = now;
     }
-    // Unmuting is the person coming back.
-    if (wasMuted && !connection.muted) connection.lastActivityAt = now;
-    wasMuted = Boolean(connection.muted);
     if (
-      levels?.heard || connection.muted || connection.runningLookups
+      levels?.heard || connection.runningLookups
       || connection.followingCallTurn || connection.reconnecting
     ) {
       connection.notIdleAt = now;
