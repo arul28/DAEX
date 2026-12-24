@@ -2708,6 +2708,10 @@ function resolveClaudeAgentSdkVersion(): string {
 const CLAUDE_AGENT_SDK_VERSION = resolveClaudeAgentSdkVersion();
 const CLAUDE_AGENT_SDK_API = "v1_query";
 const CLAUDE_POST_RESULT_DRAIN_TIMEOUT_MS = 1_000;
+/** How long a turn holds text that may be the end of a stopped message (`claudeMessageOwner`). */
+const CLAUDE_HELD_TEXT_LIMIT_MS = 10_000;
+/** In `stoppedMessageIds`: a turn that Claude began by itself, after background work. No message names it. */
+const CLAUDE_OWN_TURN = "claude-own-turn";
 /** The project kv key (plus the session id) that holds the send id a restored ADE Cloud CLI already has. */
 const CLOUD_RESTORE_CLI_SENT_KEY_PREFIX = "cloud_restore.cli_sent:";
 const CLAUDE_UNATTENDED_APPROVAL_MESSAGE = "This automation run has nobody to approve tools, so this call was refused. Keep going with what you are allowed to do, and say in your final message what you could not do.";
@@ -4569,7 +4573,11 @@ type ClaudeRuntime = {
   preserveQueuedSteersOnInterrupt?: boolean;
   runQueueAfterStop?: boolean;
   /** The turn that began last. After a Stop the next one can begin while the stopped one still waits for its start. */
-  latestTurn?: { returnUnsentContext: () => void };
+  latestTurn?: { turnId: string; returnUnsentContext: () => void };
+  /** The messages Claude got, until it says that they ended. */
+  openMessageIds: Set<string>;
+  /** Messages a Stop ended whose `result` Claude still sends, and `CLAUDE_OWN_TURN` (`claudeMessageOwner`). */
+  stoppedMessageIds: Set<string>;
   /**
    * Stash for Task-tool inputs captured at the assistant tool_use boundary,
    * keyed by the Task tool_use_id. Lets the `system:task_*` system-message
@@ -8403,6 +8411,12 @@ function codexThreadIdentityEnv(env: NodeJS.ProcessEnv): Record<string, string> 
 const CODEX_INLINE_COMMAND_TIMEOUT_MS = 10_000;
 const CODEX_STALL_RECONCILE_TIMEOUT_MS = 10_000;
 const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
+/** How long Codex has to name the turn of a shell command after it took the command: 2 s was too short for a busy one. */
+const CODEX_SHELL_TURN_START_TIMEOUT_MS = CODEX_REQUEST_TIMEOUT_MS;
+/** What a Cursor start throws when a Stop came during it. */
+const CURSOR_START_STOPPED = "Cursor session interrupted.";
+/** How long a message waits for a Stop that still runs in its chat. */
+const STOP_WAIT_LIMIT_MS = 10_000;
 const CODEX_SUBAGENT_INTERRUPT_FALLBACK_MS = 1_000;
 const CODEX_ARCHIVE_REQUEST_TIMEOUT_MS = 3_000;
 /** The longest a chat delete waits for one of its steps (`awaitDeleteStep`). */
@@ -11734,10 +11748,12 @@ function writtenClaudeSessionId(runtime: { sdkSessionId: string | null; unwritte
  */
 function pushClaudeMessage<TMessage>(
   managed: { claudeFreshThreadPending?: boolean },
-  runtime: { unwrittenWarmSessionId: string | null },
+  runtime: { unwrittenWarmSessionId: string | null; openMessageIds: Set<string> },
   pump: { push: (message: TMessage) => void },
   message: TMessage,
 ): void {
+  const messageId = asRecord(message)?.uuid;
+  if (typeof messageId === "string") runtime.openMessageIds.add(messageId);
   runtime.unwrittenWarmSessionId = null;
   managed.claudeFreshThreadPending = false;
   pump.push(message);
@@ -19292,6 +19308,12 @@ export function createAgentChatService(args: {
    */
   const turnsShownBeforeRuntime = new Map<string, ShownTurnBeforeRuntime>();
   /**
+   * Codex turns that still start. A Stop moves one into `turnsShownBeforeRuntime`,
+   * and only then do later messages wait for it; without a Stop, a second
+   * message is steered, queued or refused as during any Codex turn.
+   */
+  const codexTurnStarts = new Map<string, ShownTurnBeforeRuntime>();
+  /**
    * Sends whose pre-turn async work (`prepareSessionLaunch`, `spendCap`,
    * `providerLoginGate`, effort moves) is still running before the provider
    * marks the session active or registers `turnsShownBeforeRuntime`. A second
@@ -19309,6 +19331,8 @@ export function createAgentChatService(args: {
     handedOff: boolean;
   };
   const pendingTurnStarts = new Map<string, PendingTurnStart>();
+  /** The Stops that run now, by session id; each settles and never rejects (`waitForRunningStop`). */
+  const stopsRunning = new Map<string, Promise<void>>();
   /** Released Pi workers still holding their chat's session-file lease. */
   const piWorkerExits = createPiWorkerExitTracker({ maxWaitMs: PI_WORKER_EXIT_WAIT_MS });
   /** Interrupt arrived while `ensureCursorSdkRuntime` was still acquiring the SDK worker. */
@@ -30036,6 +30060,12 @@ export function createAgentChatService(args: {
     noteLiveTurn(projectRoot, `chat:${managed.session.id}`, true);
   };
 
+  const newShownTurn = (turnId: string): ShownTurnBeforeRuntime => {
+    let release!: () => void;
+    const settled = new Promise<void>((resolve) => { release = resolve; });
+    return { turnId, stopped: false, settled, release };
+  };
+
   /**
    * Shows a turn (its message, `started`, the working row) before its provider
    * process is ready, as Claude, Codex, Cursor and Droid do: an ACP agent, Muse,
@@ -30058,9 +30088,7 @@ export function createAgentChatService(args: {
     if (turnsShownBeforeRuntime.has(sessionId) || runtimeMidTurn(managed) || managed.session.status === "active") {
       return false;
     }
-    let release!: () => void;
-    const settled = new Promise<void>((resolve) => { release = resolve; });
-    turnsShownBeforeRuntime.set(sessionId, { turnId, stopped: false, settled, release });
+    turnsShownBeforeRuntime.set(sessionId, newShownTurn(turnId));
     setSessionActive(managed);
     emitUserMessage();
     emitChatEvent(managed, { type: "status", turnStatus: "started", turnId }, { optimisticTurnStart: true });
@@ -30131,6 +30159,40 @@ export function createAgentChatService(args: {
     }
   };
 
+  /** Codex accepts an interrupt a moment before it ends the turn, so its Stop runs until that turn has ended. */
+  const stopStillRuns = (sessionId: string): boolean => {
+    if (stopsRunning.has(sessionId)) return true;
+    const runtime = managedSessions.get(sessionId)?.runtime;
+    return runtime?.kind === "codex" && isInterruptedCodexTurn(runtime, runtime.activeTurnId);
+  };
+
+  /**
+   * A message that comes while a Stop still runs waits for it, or the rest of
+   * that Stop (Claude's reset, Codex's late interrupt) would hit the message's
+   * own turn. The client shows the message meanwhile. A Stop that hangs holds
+   * nothing for longer than `STOP_WAIT_LIMIT_MS`: a Codex turn that has not
+   * ended by then ends here, or it would refuse the message.
+   */
+  const waitForRunningStop = async (sessionId: string): Promise<void> => {
+    const deadline = Date.now() + STOP_WAIT_LIMIT_MS;
+    while (stopStillRuns(sessionId)) {
+      const stop = stopsRunning.get(sessionId) ?? sleepMs(10);
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        logger.warn("agent_chat.send_stop_wait_timed_out", { sessionId, timeoutMs: STOP_WAIT_LIMIT_MS });
+        const managed = managedSessions.get(sessionId);
+        const runtime = managed?.runtime;
+        if (managed && runtime?.kind === "codex" && isInterruptedCodexTurn(runtime, runtime.activeTurnId)) {
+          endStoppedCodexTurn(managed, runtime, runtime.activeTurnId, "Interrupted by user; Codex did not end the turn");
+        }
+        return;
+      }
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([stop, new Promise<void>((resolve) => { timer = setTimeout(resolve, left); })]);
+      clearTimeout(timer);
+    }
+  };
+
   const claimPendingTurnStartHandle = (sessionId: string): PendingTurnStartHandle => {
     const token = Symbol("pendingTurnStart");
     let release!: () => void;
@@ -30159,8 +30221,12 @@ export function createAgentChatService(args: {
    * once, and the start that is still running sends nothing when it resolves.
    */
   const stopTurnShownBeforeRuntime = (managed: ManagedChatSession): void => {
-    const entry = turnsShownBeforeRuntime.get(managed.session.id);
+    const codexStart = codexTurnStarts.get(managed.session.id);
+    if (codexStart) turnsShownBeforeRuntime.set(managed.session.id, codexStart);
+    const entry = codexStart ?? turnsShownBeforeRuntime.get(managed.session.id);
     if (!entry || entry.stopped) return;
+    // Codex has the message already: its turn ends under its own id (`stopRequestedDuringTurnStart`).
+    if (codexStart && managed.runtime?.kind === "codex" && (managed.runtime.awaitingTurnStart || managed.runtime.activeTurnId)) return;
     entry.stopped = true;
     // A stopped turn starts no hidden review: drop its correction before the
     // idle mark, which is where the review is scheduled.
@@ -40671,6 +40737,29 @@ export function createAgentChatService(args: {
     }
   };
 
+  /** Before each request that gives Codex a message: a Stop during the start already ended its turn. */
+  const assertCodexStartNotStopped = (managed: ManagedChatSession): void => {
+    if (turnsShownBeforeRuntime.get(managed.session.id)?.stopped) throw codexResumeStoppedError();
+  };
+
+  /**
+   * A Stop that arrived before the turn existed had nothing to stop
+   * (`stopRequestedDuringTurnStart`); the turn has an id now, so carry it out.
+   * That Stop settled the queue by its own mode. The chat's next message waits
+   * for this start, so it runs after the stopped turn has ended.
+   */
+  const stopStartedCodexTurn = async (managed: ManagedChatSession): Promise<void> => {
+    try {
+      await interrupt({ sessionId: managed.session.id, mode: "stop_only" });
+      await waitForHostedTurnToSettleAfterInterrupt(managed, managed.session.id);
+    } catch (error) {
+      logger.warn("agent_chat.codex_stop_after_turn_start_failed", {
+        sessionId: managed.session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   const sendCodexMessage = async (
     managed: ManagedChatSession,
     args: {
@@ -40699,6 +40788,8 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     runtime.skillCatalogSettle ??= settleCodexSkillCatalog(managed, runtime);
     await runtime.skillCatalogSettle;
+    // No command below waits before its request, so this holds for `/review` and a shell command too.
+    assertCodexStartNotStopped(managed);
     const attachments = args.attachments ?? [];
     const resolvedAttachments = args.resolvedAttachments ?? attachments.map((attachment) => ({
       ...attachment,
@@ -41102,6 +41193,7 @@ export function createAgentChatService(args: {
         completeInlineCodexSlash(usageError);
         return;
       }
+      runtime.stopRequestedDuringTurnStart = false;
       runtime.awaitingTurnStart = true;
       let reviewResult: { turn?: { id?: string } };
       try {
@@ -41126,6 +41218,7 @@ export function createAgentChatService(args: {
         }
         runtime.activeTurnId = reviewTurnId;
         scheduleCodexNoFirstEventWatchdog(managed, runtime, reviewTurnId);
+        if (runtime.stopRequestedDuringTurnStart) await stopStartedCodexTurn(managed);
       }
       return;
     }
@@ -41148,7 +41241,10 @@ export function createAgentChatService(args: {
         completeInlineCodexSlash("This Codex app-server cannot run unsandboxed user shell commands.");
         return;
       }
-      if (!skipTurnStartForActiveComposerCommand) runtime.awaitingTurnStart = true;
+      if (!skipTurnStartForActiveComposerCommand) {
+        runtime.stopRequestedDuringTurnStart = false;
+        runtime.awaitingTurnStart = true;
+      }
       try {
         const shellResult = await runtime.request<{ turn?: { id?: string } }>("thread/shellCommand", {
           threadId: managed.session.threadId,
@@ -41166,8 +41262,21 @@ export function createAgentChatService(args: {
         }
         const shellTurnId = typeof shellResult.turn?.id === "string" ? shellResult.turn.id : null;
         if (!shellTurnId) {
-          runtime.awaitingTurnStart = false;
-          completeInlineCodexSlash();
+          // Codex answers `{}` and names the turn in the `turn/started` that
+          // follows, which takes it as this chat's turn (0.177).
+          const giveUpAt = performance.now() + CODEX_SHELL_TURN_START_TIMEOUT_MS;
+          while (runtime.awaitingTurnStart && managed.runtime === runtime && performance.now() < giveUpAt) await sleepMs(10);
+          if (runtime.awaitingTurnStart) {
+            if (managed.runtime !== runtime) throw new Error("Codex stopped before the command started.");
+            runtime.awaitingTurnStart = false;
+            completeInlineCodexSlash(runtime.stopRequestedDuringTurnStart
+              ? "Codex did not say which turn runs this command, so Stop could not end it. It can still be running."
+              : undefined);
+            return;
+          }
+          markDispatched();
+          persistChatState(managed);
+          if (runtime.stopRequestedDuringTurnStart && runtime.activeTurnId) await stopStartedCodexTurn(managed);
           return;
         }
         runtime.awaitingTurnStart = false;
@@ -41177,6 +41286,7 @@ export function createAgentChatService(args: {
         } else {
           runtime.activeTurnId = shellTurnId;
           scheduleCodexNoFirstEventWatchdog(managed, runtime, shellTurnId);
+          if (runtime.stopRequestedDuringTurnStart) await stopStartedCodexTurn(managed);
         }
       } catch (error) {
         runtime.awaitingTurnStart = false;
@@ -41477,6 +41587,7 @@ export function createAgentChatService(args: {
       // span in which a queued `turn/started` is taken as this turn.
       const daybreakArgs = await codexDaybreakTurnArgs(managed, runtime);
       const reviewerArgs = await codexTurnReviewerArgs(managed, runtime, codexPolicy);
+      assertCodexStartNotStopped(managed);
       runtime.awaitingTurnStart = true;
       runtime.pendingTurnPlanningApprovalGuarded = planningApprovalGuarded;
       runtime.openingPrompt = {
@@ -41563,17 +41674,7 @@ export function createAgentChatService(args: {
           turnId,
         });
       }
-      // A Stop that arrived before the turn existed had nothing to stop; the
-      // turn has an id now, so carry it out.
-      if (stopRequestedDuringStart) {
-        void interrupt({ sessionId: managed.session.id, mode: DEFAULT_AGENT_CHAT_STOP_MODE }).catch((error) => {
-          logger.warn("agent_chat.codex_stop_after_turn_start_failed", {
-            sessionId: managed.session.id,
-            turnId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-      }
+      if (stopRequestedDuringStart) await stopStartedCodexTurn(managed);
     }
     persistChatState(managed);
   };
@@ -42793,6 +42894,44 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * After a Stop, Claude still sends the rest of the stopped message, and one
+   * `result` for it. The next turn must not take them as its own: that result
+   * would end it without its answer. The result names the message that Claude
+   * worked on, which can be a steer. Only the names a Stop ended count as
+   * stopped; any other name is newer, and ends the watch. A turn that Claude
+   * began by itself has no name, only an `origin`. "unknown" is text without a
+   * name that comes before Claude says which message it works on (the real
+   * field of `command_lifecycle` is `state`, recorded with Claude 2.1).
+   */
+  const claudeMessageOwner = (runtime: ClaudeRuntime, msg: SDKMessage): "own" | "stopped" | "unknown" => {
+    const { openMessageIds: open, stoppedMessageIds: stopped } = runtime;
+    const record = msg as unknown as Record<string, unknown>;
+    if (record.type === "command_lifecycle") {
+      const messageId = stringOrNull(record.command_uuid);
+      if (messageId && record.state === "started" && !stopped.has(messageId)) stopped.clear();
+      if (messageId && (record.state === "completed" || record.state === "cancelled" || record.state === "discarded")) open.delete(messageId);
+      return "own";
+    }
+    const isResult = msg.type === "result";
+    if (!isResult && (!stopped.size || (msg.type !== "assistant" && msg.type !== "user" && msg.type !== "stream_event"))) return "own";
+    const named = readClaudeUserMessageUuid(record);
+    if (isResult && named) open.delete(named);
+    if (!stopped.size) return "own";
+    const id = named ?? (isResult && asRecord(record.origin)?.kind ? CLAUDE_OWN_TURN : null);
+    if (id && stopped.has(id)) {
+      if (isResult) stopped.delete(id);
+      return "stopped";
+    }
+    // An older Claude names nothing: its `result` counts as the turn's own.
+    if (named || isResult) {
+      stopped.clear();
+      return "own";
+    }
+    // A background helper's messages have no name either, and belong to no turn's text.
+    return record.parent_tool_use_id ? "own" : "unknown";
+  };
+
   const handleClaudeIdleMessage = async (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
@@ -42800,6 +42939,7 @@ export function createAgentChatService(args: {
     state: ClaudeIdleTurnState,
   ): Promise<void> => {
     const record = msg as unknown as Record<string, unknown>;
+    claudeMessageOwner(runtime, msg);
     if (claudePluginUi.ingest(managed.session.id, runtime.query, msg)) return;
     const messageSessionId = compactString(record.session_id);
     if (messageSessionId && runtime.sdkSessionId !== messageSessionId) {
@@ -44104,6 +44244,7 @@ export function createAgentChatService(args: {
     let undispatchedTurnContext: ConsumedTurnContextPrefix | null = null;
     let messageSent = false;
     const thisTurn = {
+      turnId,
       returnUnsentContext: (): void => {
         if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
         undispatchedTurnContext = null;
@@ -44112,9 +44253,11 @@ export function createAgentChatService(args: {
     // This turn carries the context that a stopped one took and never sent.
     runtime.latestTurn?.returnUnsentContext();
     runtime.latestTurn = thisTurn;
+    /** A Stop ended this turn, and a newer one may run: Claude and the runtime are then that one's. */
+    const turnStopped = (): boolean => runtime.interrupted || runtime.latestTurn !== thisTurn;
     /** After each wait before the send: a turn that a Stop ended must not start, reset or reach Claude. */
     const assertNotStopped = (): void => {
-      if (runtime.interrupted || runtime.latestTurn !== thisTurn) throw new Error("Claude turn interrupted before its message was sent.");
+      if (turnStopped()) throw new Error("Claude turn interrupted before its message was sent.");
     };
 
     try {
@@ -44382,8 +44525,32 @@ export function createAgentChatService(args: {
       };
 
       let modUiDrainStartedAt: number | null = null;
+      /** Text that came before Claude said whose it is; `replayed` is what counts as this turn's. */
+      const held: SDKMessage[] = [];
+      const replayed: SDKMessage[] = [];
+      let holdLimit: Promise<"limit"> | null = null;
+      let holdOver = false;
+      let reading: ReturnType<typeof readNextClaudeTurnMessage> | null = null;
       while (true) {
-        const nextMessage = await readNextClaudeTurnMessage();
+        if (!replayed.length) {
+          reading ??= readNextClaudeTurnMessage();
+          // Claude that never says whose text it is must not keep the person waiting for it.
+          if (held.length && holdLimit && await Promise.race([reading.then(() => null, () => null), holdLimit]) === "limit") {
+            holdOver = true;
+            replayed.push(...held.splice(0));
+            // If the turn ends before it takes this read, the next reader does.
+            runtime.pendingPostResultNext = reading as Promise<IteratorResult<SDKMessage, void>>;
+            runtime.pendingPostResultNextSettledAt = null;
+          }
+        }
+        let nextMessage: Awaited<ReturnType<typeof readNextClaudeTurnMessage>>;
+        if (replayed.length) nextMessage = { done: false, value: replayed.shift()! };
+        else {
+          const read = reading!;
+          reading = null;
+          if (runtime.pendingPostResultNext === read && !resultSeen) runtime.pendingPostResultNext = null;
+          nextMessage = await read;
+        }
         if (!nextMessage) {
           logger.debug("agent_chat.claude_post_result_drain_timeout", {
             sessionId: managed.session.id,
@@ -44392,10 +44559,16 @@ export function createAgentChatService(args: {
           });
           break;
         }
-        if (nextMessage.done) break;
+        if (nextMessage.done) {
+          if (!held.length || turnStopped()) break;
+          runtime.stoppedMessageIds.clear();
+          replayed.push(...held.splice(0));
+          continue;
+        }
         const hold = holdClaudeReader(managed);
         if (hold) await hold;
         const msg = nextMessage.value;
+        const owner = claudeMessageOwner(runtime, msg);
         if (chatSendTiming.isOpen(managed.session.id)) {
           const msgType = (msg as { type?: unknown; subtype?: unknown }).subtype;
           chatSendTiming.noteFirstSdkMessage(
@@ -44409,7 +44582,7 @@ export function createAgentChatService(args: {
         // end. So mod messages share one window, counted from the first.
         // A query this loop still reads after its teardown is no longer the chat's own.
         if (claudePluginUi.ingest(managed.session.id, runtime.query === sessionQuery ? sessionQuery : null, msg)) {
-          if (runtime.interrupted) break;
+          if (turnStopped()) break;
           if (timeoutError) throw timeoutError;
           if (resultSeen) {
             // A monotonic clock: a wall-clock step must not stretch the window.
@@ -44423,9 +44596,20 @@ export function createAgentChatService(args: {
         if (pendingWorkerShutdownReason && !(msg.type === "system" && msgSubtype === "worker_shutting_down")) {
           pendingWorkerShutdownReason = null;
         }
-        if (runtime.interrupted) break;
+        if (turnStopped()) break;
         if (timeoutError) {
           throw timeoutError;
+        }
+        if (owner === "stopped" || (owner === "unknown" && !holdOver)) {
+          if (owner === "unknown") {
+            held.push(msg);
+            holdLimit ??= new Promise((resolve) => { setTimeout(() => resolve("limit"), CLAUDE_HELD_TEXT_LIMIT_MS).unref?.(); });
+          } else if (msg.type === "result") held.length = 0;
+          continue;
+        }
+        if (held.length && !runtime.stoppedMessageIds.size) {
+          replayed.push(...held.splice(0), msg);
+          continue;
         }
         bumpClaudeIdleDeadline();
         markFirstStreamEvent(msg.type);
@@ -44466,6 +44650,10 @@ export function createAgentChatService(args: {
           logStalePostResultTailDiscard(msg);
           continue;
         }
+
+        // Claude goes on at once with its next answer (to a steer that interrupted
+        // this turn, or by itself): this turn shows all of it, up to its own result.
+        if (resultSeen && msg.type === "stream_event" && msg.event.type === "message_start" && !msg.parent_tool_use_id) resultSeen = false;
 
         // system:init — capture data silently (no UI emission)
         if (msg.type === "system" && (msg as any).subtype === "init") {
@@ -46216,9 +46404,8 @@ export function createAgentChatService(args: {
       if (onBackendDispatched) {
         throw new Error("Claude ended the stream before acknowledging the prompt.");
       }
-
       // ── Turn completion ──
-      if (pendingWorkerShutdownReason && !runtime.interrupted) {
+      if (pendingWorkerShutdownReason && !turnStopped()) {
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "warning",
@@ -46241,6 +46428,12 @@ export function createAgentChatService(args: {
         );
       }
       dropFinishedForegroundClaudeTasks(managed, runtime, turnId);
+      // The Stop wrote this turn's end; the rest below is the newer turn's.
+      if (runtime.latestTurn !== thisTurn) {
+        flushOpenClaudeToolUses("interrupted");
+        flushClaudeStructuredActivities("interrupted");
+        return;
+      }
       // ADE's extra-usage stop ends "failed", like a rejected quota, also when
       // its fallback had to mark the turn interrupted to reap the query.
       const finalStatus: ClaudeTerminalStatus = runtime.interrupted && !extraUsageReap
@@ -46410,7 +46603,9 @@ export function createAgentChatService(args: {
       // wait for the next send instead of being lost with this one.
       thisTurn.returnUnsentContext();
       // A newer turn runs: Claude, the queue and the rest of the runtime are its own.
-      if (!messageSent && runtime.latestTurn !== thisTurn) {
+      if (runtime.latestTurn !== thisTurn) {
+        flushOpenClaudeToolUses("interrupted");
+        flushClaudeStructuredActivities("interrupted");
         if (failedBeforeBackendDispatch) throw error;
         return;
       }
@@ -53888,6 +54083,19 @@ export function createAgentChatService(args: {
     });
     persistChatState(managed);
     settleCodexTurnSideEffects(managed, runtime, interruptedTurnId, "interrupted");
+  };
+
+  /** Ends a stopped turn that Codex does not end, with its process: the next message starts a new one. */
+  const endStoppedCodexTurn = (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    turnId: string | null,
+    summary: string,
+  ): void => {
+    // Its process went, or a waiting message ended it first.
+    if (managed.runtime !== runtime) return;
+    finishCodexTurnInterruptedLocally(managed, runtime, turnId, summary);
+    teardownRuntime(managed, "handle_close");
   };
 
   const emitClaudeSubagentStarted = (
@@ -62855,6 +63063,9 @@ export function createAgentChatService(args: {
     }
     assertCurrentStart(sessionQuery);
     runtime.query = sessionQuery;
+    // A new Claude owes nothing for the messages of the last one.
+    runtime.openMessageIds.clear();
+    runtime.stoppedMessageIds.clear();
     runtime.queryOpenedAt = Date.now();
     if (!usedWarm) {
       // A resumed Claude SDK session can retain the permission mode stored in
@@ -63797,6 +64008,8 @@ export function createAgentChatService(args: {
       backgroundingBashToolUseIds: new Set(),
       stopSeq: 0,
       stopClearedQueue: false,
+      openMessageIds: new Set(),
+      stoppedMessageIds: new Set(),
       taskToolInputByToolUseId: new Map(),
       subagentLabelById: new Map(),
       subagentSpawnNameById: new Map(),
@@ -76617,6 +76830,13 @@ export function createAgentChatService(args: {
   const emitDispatchedSendFailure = (prepared: PreparedSendMessage, error: unknown): void => {
     // The provider path already emitted this turn's error/failed/done set.
     if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error)) return;
+    // A Stop ended the turn it showed. A Codex process that never answered still goes.
+    if (turnsShownBeforeRuntime.get(prepared.sessionId)?.stopped) {
+      if (prepared.managed.runtime?.kind === "codex" && isCodexAppServerUnresponsiveError(error)) {
+        teardownRuntime(prepared.managed, "handle_close", { codexAppServerUnresponsive: true });
+      }
+      return;
+    }
     try {
       emitManagedSendFailure(prepared.managed, error, prepared.turnId);
     } catch (reportError) {
@@ -78567,7 +78787,7 @@ export function createAgentChatService(args: {
     const throwIfCursorSetupInterrupted = (): void => {
       if (!cursorRuntimeSetupInterruptRequested.get(managed)) return;
       cursorRuntimeSetupInterruptRequested.delete(managed);
-      throw new Error("Cursor session interrupted.");
+      throw new Error(CURSOR_START_STOPPED);
     };
 
     const persisted = readPersistedState(managed.session.id);
@@ -78670,7 +78890,7 @@ export function createAgentChatService(args: {
       cursorRuntimeSetupInterruptRequested.delete(managed);
       const errorMessage = readErrorMessage(error);
       if (
-        errorMessage !== "Cursor session interrupted."
+        errorMessage !== CURSOR_START_STOPPED
         && errorMessage !== "Cursor session closed during setup."
       ) {
         if (isCursorRuntimeAuthError(error)) {
@@ -79612,7 +79832,10 @@ export function createAgentChatService(args: {
 
     },
   ): Promise<CursorSdkTurnOutcome> => {
+    const stopsBefore = managed.requestedStops;
     const runtime = await ensureCursorSdkRuntime(managed);
+    // A Stop while DAEX checked the model of a ready Cursor: the turn below would clear that mark.
+    if (!args.resumeOfTurnId && managed.requestedStops !== stopsBefore) throw new Error(CURSOR_START_STOPPED);
     const validation = validateSessionReadyForTurn(managed);
     if (!validation.ready) {
       throw new Error(validation.reason);
@@ -80274,7 +80497,8 @@ export function createAgentChatService(args: {
       // just log), so the terminal set is guaranteed here instead.
       if (!isCursorTurnAlreadyReported(error)) {
         markSessionIdleWithFreshCache(managed);
-        emitCursorTurnFailed(managed, turn, classifyCursorTurnFailure(managed, error));
+        if (readErrorMessage(error) === CURSOR_START_STOPPED) emitCursorTurnInterrupted(managed, turn);
+        else emitCursorTurnFailed(managed, turn, classifyCursorTurnFailure(managed, error));
         persistChatState(managed);
         markCursorTurnReported(error);
       }
@@ -80309,6 +80533,20 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     try {
       await runCursorSdkTurnWithRecovery(managed, args);
+    } catch (error) {
+      // Stopped during the start: the shown turn ends as stopped, with no error card.
+      if (args.turnId && args.optimisticCursorTurnStart && readErrorMessage(error) === CURSOR_START_STOPPED
+        && !isCursorTurnAlreadyReported(error)) {
+        setSessionIdle(managed);
+        emitCursorTurnInterrupted(managed, {
+          turnId: args.turnId,
+          turnModel: managed.session.model,
+          turnModelId: managed.session.modelId,
+        });
+        persistChatState(managed);
+        markCursorTurnReported(error);
+      }
+      throw error;
     } finally {
       // A compaction that was skipped or failed early draws no divider, and
       // Compact first would sit out its whole wait for one.
@@ -83781,8 +84019,11 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const turnId = args.turnId ?? randomUUID();
     let runtime: DroidRuntime;
+    const stopsBefore = managed.requestedStops;
     try {
       runtime = await ensureDroidRuntime(managed);
+      // A Stop while a ready Droid took its settings: the turn below would clear that mark.
+      if (managed.requestedStops !== stopsBefore) throw new Error("Droid session interrupted.");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (msg === "Droid session interrupted." || msg === "Droid session closed during setup.") {
@@ -84144,6 +84385,46 @@ export function createAgentChatService(args: {
     ));
   };
 
+  /**
+   * A Stop while the message waited for its sign-in: no process runs yet that
+   * could stop. The message shows, its turn ends, and the agent never gets it.
+   */
+  const endSendStoppedAtSignIn = (prepared: PreparedSendMessage): void => {
+    const { managed } = prepared;
+    const turnId = prepared.turnId ?? randomUUID();
+    // The Stop left its mark for the start that does not come: the next one is not stopped.
+    for (const marks of [cursorRuntimeSetupInterruptRequested, droidRuntimeSetupInterruptRequested, piRuntimeSetupInterruptRequested]) marks.delete(managed);
+    if (prepared.optimisticCursorTurnStart || prepared.optimisticDroidTurnStart) {
+      setSessionIdle(managed);
+      prepared.onDispatched?.();
+    } else {
+      emitPreparedUserMessage(managed, {
+        text: prepared.submittedText,
+        displayText: prepared.visibleText,
+        attachments: prepared.attachments,
+        contextAttachments: prepared.contextAttachments,
+        metadata: prepared.metadata,
+        turnId,
+        ...(prepared.steerId ? { steerId: prepared.steerId } : {}),
+        laneDirectiveKey: prepared.laneDirectiveKey,
+        onDispatched: prepared.onDispatched,
+      });
+    }
+    emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
+    emitChatEvent(managed, {
+      type: "done",
+      turnId,
+      status: "interrupted",
+      model: managed.session.model,
+      ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+    });
+    persistChatState(managed);
+    if (!prepared.onBackendDispatched) return;
+    const error = new AdeExpectedError("Stopped before the turn started. Send again to continue.", "user");
+    markCursorTurnReported(error);
+    throw error;
+  };
+
   const executePreparedSendMessageInner = async (prepared: PreparedSendMessage): Promise<void> => {
     const {
       sessionId,
@@ -84183,7 +84464,11 @@ export function createAgentChatService(args: {
         if (loginLines) emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message, ...(providerLogin ? { providerLogin } : {}) });
       },
     });
+    const stopsBefore = managed.requestedStops;
     const loginOutcome = loginGate ? await loginGate : null;
+    if (loginGate && managed.requestedStops !== stopsBefore && (loginLines || optimisticCursorTurnStart || optimisticDroidTurnStart)) {
+      return endSendStoppedAtSignIn(prepared);
+    }
     if (loginGate && !prepared.optimisticCodexTurnStart && !prepared.optimisticCursorTurnStart && !prepared.optimisticDroidTurnStart) {
       assertChildNoteReady(managed, metadata);
     }
@@ -84629,6 +84914,7 @@ export function createAgentChatService(args: {
         }
       }
 
+      assertCodexStartNotStopped(managed);
       recordTurnReasoningEffort(managed);
       await sendCodexMessage(managed, {
         promptText,
@@ -85525,6 +85811,7 @@ export function createAgentChatService(args: {
     // during an active turn keeps rejecting immediately so it cannot race
     // replay restoration.
     const callerTurnStart = options?.pendingTurnStart ?? null;
+    if (stopStillRuns(managed.session.id)) await waitForRunningStop(managed.session.id);
     if (options?.routeActiveToSteer) {
       if (hasTurnStartInFlight(managed.session.id, callerTurnStart?.token)) {
         await waitForTurnStartInFlight(managed.session.id, callerTurnStart?.token);
@@ -85786,8 +86073,11 @@ export function createAgentChatService(args: {
     const isCodexGoalControlMessage =
       prepared.managed.session.provider === "codex"
       && isCodexGoalSlashInput(prepared.submittedText);
+    let codexStart: ShownTurnBeforeRuntime | null = null;
     if (prepared.managed.session.provider === "codex" && !isCodexGoalControlMessage) {
       prepared.optimisticCodexTurnStart = true;
+      codexStart = newShownTurn(randomUUID());
+      codexTurnStarts.set(prepared.sessionId, codexStart);
       emitPreparedUserMessage(prepared.managed, {
         text: prepared.submittedText,
         displayText: prepared.visibleText,
@@ -85868,6 +86158,10 @@ export function createAgentChatService(args: {
       emitDispatchedSendFailure(prepared, error);
       options?.onDispatchFailed?.();
     }).finally(() => {
+      if (codexStart) {
+        if (codexTurnStarts.get(prepared.sessionId) === codexStart) codexTurnStarts.delete(prepared.sessionId);
+        settleTurnShownBeforeRuntime(prepared.managed, codexStart.turnId);
+      }
       activeTurnStart?.release();
       if (prepared.managed.turnAcceptedAt === turnAcceptedAt) clearTurnAccepted(prepared.managed);
     });
@@ -86576,6 +86870,7 @@ export function createAgentChatService(args: {
       return { steerId, queued: false };
     }
 
+    if (stopStillRuns(sessionId)) await waitForRunningStop(sessionId);
     // A turn still starting has no busy runtime to steer: wait for it.
     if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId);
     const managed = ensureManagedSession(sessionId);
@@ -90681,22 +90976,25 @@ export function createAgentChatService(args: {
     if (args.expectedTurnId === undefined) takeBackIncoming();
     // Stop also cancels a keychain retry that is waiting to run.
     if (stopped) settlePendingClaudeKeychainRetry(stopped);
-    // Never throws; the sweep is a local scheduler write.
-    if (internalOptions.cancelAutoResume) {
-      await autoResume.cancelForSession(args.sessionId, "stopped");
-      // A chain's armed retry went with the resume: it is not spent.
-      chatFallbackChains.forgetFailureRetry(args.sessionId);
-    }
-    // A caller that named the turn it may stop: still that turn, after the await above.
-    if (args.expectedTurnId !== undefined) {
-      const named = managedSessions.get(args.sessionId);
-      if (named) assertExpectedTurn(named, args.expectedTurnId);
-      takeBackIncoming();
-    }
-    const result = await interruptProviderTurn(
-      { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
-      internalOptions,
-    );
+    const stopThisChat = async (): Promise<AgentChatInterruptResult> => {
+      // Never throws; the sweep is a local scheduler write.
+      if (internalOptions.cancelAutoResume) {
+        await autoResume.cancelForSession(args.sessionId, "stopped");
+        // A chain's armed retry went with the resume: it is not spent.
+        chatFallbackChains.forgetFailureRetry(args.sessionId);
+      }
+      // A caller that named the turn it may stop: still that turn, after the await above.
+      if (args.expectedTurnId !== undefined) {
+        const named = managedSessions.get(args.sessionId);
+        if (named) assertExpectedTurn(named, args.expectedTurnId);
+        takeBackIncoming();
+      }
+      return await interruptProviderTurn(
+        { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
+        internalOptions,
+      );
+    };
+    const result = await noteStopRunning(args.sessionId, stopThisChat());
     if (!stopModeStopsChildren(mode)) return { ...result, mode };
     let stoppedChildChatCount = 0;
     const children = [...managedSessions.values()].filter((child) =>
@@ -90727,7 +91025,20 @@ export function createAgentChatService(args: {
     return { ...result, mode, stoppedChildChatCount };
   };
 
-  const interruptProviderTurn = async (
+  /** Messages that come from now on wait until `stop` has settled (`waitForRunningStop`). */
+  const noteStopRunning = (sessionId: string, stop: Promise<AgentChatInterruptResult>): Promise<AgentChatInterruptResult> => {
+    const settled = Promise.allSettled([stopsRunning.get(sessionId), stop]).then(() => {
+      if (stopsRunning.get(sessionId) === settled) stopsRunning.delete(sessionId);
+    });
+    stopsRunning.set(sessionId, settled);
+    return stop;
+  };
+
+  const interruptProviderTurn = (
+    ...stopArgs: Parameters<typeof runProviderStop>
+  ): Promise<AgentChatInterruptResult> => noteStopRunning(stopArgs[0].sessionId, runProviderStop(...stopArgs));
+
+  const runProviderStop = async (
     { sessionId, mode: rawMode = "stop_and_clear" }: AgentChatInterruptArgs,
     internalOptions: {
       requireClaudeProviderInterrupt?: boolean;
@@ -91200,13 +91511,12 @@ export function createAgentChatService(args: {
             turnId: interruptedTurnId,
             error: error instanceof Error ? error.message : String(error),
           });
-          finishCodexTurnInterruptedLocally(
+          endStoppedCodexTurn(
             managed,
             runtime,
             interruptedTurnId,
             "Interrupted by user before Codex app-server acknowledged the interrupt",
           );
-          teardownRuntime(managed, "handle_close");
           return result;
         }
         // A review is stopped through the task inside it, but stays known by its own id.
@@ -91230,13 +91540,12 @@ export function createAgentChatService(args: {
             turnId: interruptedTurnId,
             error: retryError instanceof Error ? retryError.message : String(retryError),
           });
-          finishCodexTurnInterruptedLocally(
+          endStoppedCodexTurn(
             managed,
             runtime,
             reviewTurnId ?? interruptedTurnId,
             "Interrupted by user before Codex app-server acknowledged the interrupt",
           );
-          teardownRuntime(managed, "handle_close");
           return result;
         }
       }
@@ -91358,6 +91667,9 @@ export function createAgentChatService(args: {
     void openEventGate(managed);
     runtime.spareBackgroundOnInterrupt = !stopModeStopsBackground(mode);
     runtime.stopSeq += 1;
+    for (const messageId of runtime.openMessageIds) runtime.stoppedMessageIds.add(messageId);
+    runtime.openMessageIds.clear();
+    if (runtime.busy && runtime.activeTurnId !== runtime.latestTurn?.turnId) runtime.stoppedMessageIds.add(CLAUDE_OWN_TURN);
     runtime.stopClearedQueue = stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue;
     // Claude Code drops a detached WebFetch/WebSearch on any interrupt, even in
     // the stop modes that spare background jobs.
@@ -91402,6 +91714,10 @@ export function createAgentChatService(args: {
     }
     const normalizedInterrupt = normalizeClaudeInterruptReceipt(interruptResponse);
     const preserveQueryForQueuedMessages = normalizedInterrupt.stillQueuedUuids.length > 0;
+    // Claude runs these next: the Stop did not end them.
+    for (const messageId of normalizedInterrupt.stillQueuedUuids) {
+      if (runtime.stoppedMessageIds.delete(messageId)) runtime.openMessageIds.add(messageId);
+    }
     const providerCancelledUuids = normalizedInterrupt.cancelledUuids;
     // Resetting the query reaps the Claude process and orphans every still-open
     // task. That is correct for background-killing Stop; it is the opposite of
@@ -92358,7 +92674,7 @@ export function createAgentChatService(args: {
       } catch (error) {
         // The runtime could not open, or a Stop ended its setup; the turn stays resumable.
         const stopped = cursorRuntimeSetupInterruptRequested.get(managed) === true
-          || readErrorMessage(error) === "Cursor session interrupted.";
+          || readErrorMessage(error) === CURSOR_START_STOPPED;
         cursorRuntimeSetupInterruptRequested.delete(managed);
         releaseChat();
         const message = stopped ? "Stopped before Cursor picked the turn up." : readErrorMessage(error);
@@ -108498,14 +108814,19 @@ export function createAgentChatService(args: {
       };
     }
     // As a send does: a removed account's chat moves with its conversation
-    // first. Awaited only when there is something to wait for, so every other
-    // turn registers before it yields and a shutdown still finds it.
+    // first, and a Stop that still runs ends first. Awaited only when there is
+    // something to wait for, so every other turn registers before it yields
+    // and a shutdown still finds it.
     const switching = accountSwitchesInFlight.get(sessionId);
     const moveDue = removedAccountMoveDue(managed);
-    if (switching || moveDue) {
+    const stopping = stopStillRuns(sessionId);
+    if (switching || moveDue || stopping) {
       await switching?.catch(() => undefined);
       const moveRefusal = moveDue ? await moveChatOffRemovedAccount(managed) : null;
+      if (stopping) await waitForRunningStop(sessionId);
       if (serviceDisposed) throw new Error(`Chat session '${sessionId}' was closed during shutdown.`);
+      // Closed during the wait: this turn must not open it again.
+      if (stopping && managed.closed) throw new AdeExpectedError(`Chat session '${sessionId}' was closed.`, "user");
       if (moveRefusal) throw new AdeExpectedError(moveRefusal, "user");
     }
     if (sessionTurnCollectors.has(sessionId)) {

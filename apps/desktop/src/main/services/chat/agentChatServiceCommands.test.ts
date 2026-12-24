@@ -434,24 +434,33 @@ describe("createAgentChatService", () => {
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
     });
 
-    it("settles idle user shell when thread/shellCommand has no turn id", async () => {
+    it.each([
+      ["names its turn after 5 s", "shell-1"],
+      ["never names its turn", null],
+    ])("settles an idle user shell when Codex answers with no turn id and %s", async (_how, shellTurnId) => {
       pin149();
       mockState.codexResponseOverrides.set("thread/shellCommand", {});
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "!pwd",
-      }, { awaitDispatch: true });
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Continue after the shell command.",
-      }, { awaitDispatch: true });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const ends = () => events.flatMap(({ event }) => event.type === "done" ? [event.turnId] : []);
+      const notify = (method: string, turn: object) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turn } });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        await service.sendMessage({ sessionId, text: "!pwd" });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(ends()).toEqual([]);
+        if (shellTurnId) {
+          notify("turn/started", { id: shellTurnId, status: "inProgress" });
+          await vi.advanceTimersByTimeAsync(100);
+          notify("turn/completed", { id: shellTurnId, status: "completed" });
+        }
+        await vi.advanceTimersByTimeAsync(26_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(ends()).toEqual([shellTurnId ?? expect.any(String)]);
+      await service.sendMessage({ sessionId, text: "Continue after the shell command." }, { awaitDispatch: true });
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
     });
 

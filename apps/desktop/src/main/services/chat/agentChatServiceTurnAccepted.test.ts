@@ -9,6 +9,7 @@ import { createStorageSendHold, HELD_SEND_LIMIT_MS } from "./chatStorageWait";
 import { setUnansweringRoots, StorageNotAnsweringError } from "../state/unansweringRoots";
 import { TURN_ACCEPTED_START_TIMEOUT_MS } from "./agentChatService";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 type ChatService = ReturnType<typeof createService>["service"];
@@ -680,4 +681,245 @@ describe("a project drive that does not answer", () => {
       }
     },
   );
+});
+
+// Mac Studio, 2026-12-23: after a Stop in the first second, the agent still
+// answered the stopped message, or the next message got no answer.
+describe("a Stop, and the next message at once", () => {
+  const stopChat = async (agent: { provider: "claude" | "codex" | "opencode"; model: string; modelId?: string }) => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", ...agent });
+    const written = <T extends AgentChatEventEnvelope["event"]["type"]>(type: T) => events
+      .flatMap(({ event }) => event.type === type ? [event as Extract<AgentChatEventEnvelope["event"], { type: T }>] : []);
+    return { service, sessionId, written, ends: () => written("done").map((event) => event.status) };
+  };
+
+  it.each([
+    { moment: "before the thread exists", text: "first", waitsIn: "thread/start" },
+    { moment: "while it takes the message", text: "first", waitsIn: "turn/start", stops: "turn-1" },
+    { moment: "with a shell command that waits for the skill list", text: "!first", waitsIn: "skills/list" },
+    { moment: "while it takes a shell command", text: "!first", waitsIn: "thread/shellCommand", stops: "shell-1" },
+    { moment: "while it takes a review", text: "/review prompt first", waitsIn: "review/start", stops: "turn-1" },
+    { moment: "in a turn that it ends a moment after it accepts the interrupt", text: "first", stops: "turn-1" },
+  ])("Codex, stopped $moment: only the next message is answered", async ({ text, waitsIn, stops }) => {
+    mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.177.4" });
+    const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
+    if (waitsIn === "skills/list") {
+      // An earlier chat saw a skill, so this one waits for its own Codex to list it.
+      mockState.codexResponseOverrides.set("skills/list", { skills: [{ name: "one-skill" }] });
+      const earlier = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.sendMessage({ sessionId: earlier.id, text: "earlier" }, { awaitDispatch: true });
+      mockState.codexRequestPayloads.length = 0;
+    }
+    const asked = () => mockState.codexRequestPayloads
+      .filter((payload) => ["turn/start", "review/start", "thread/shellCommand"].includes(String(payload.method)))
+      .map((payload) => `${payload.method} ${JSON.stringify(payload.params).includes("second") ? "second" : "first"}`);
+    const order: string[] = [];
+    mockState.codexResponseOverrides.set("turn/interrupt", (payload) => {
+      const { turnId } = payload.params as { turnId: string };
+      setTimeout(() => {
+        order.push(`${turnId} ended after ${asked().length} request`);
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "interrupted" } } });
+      }, 20);
+      return {};
+    });
+    // A real Codex answers a shell command with nothing, and names its turn right after.
+    mockState.codexResponseOverrides.set("thread/shellCommand", {});
+    if (waitsIn) mockState.delayedCodexMethods.add(waitsIn);
+    await service.sendMessage({ sessionId, text }, { awaitDispatch: !waitsIn });
+    // Codex is asked for its skills twice: as it starts, and for this message once the thread exists.
+    if (waitsIn) await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(waitsIn === "skills/list" ? 2 : 1));
+    const stopping = service.interrupt({ sessionId });
+    const next = service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
+    await stopping;
+    mockState.delayedCodexMethods.clear();
+    mockState.flushCodexResponses();
+    if (stops === "shell-1") {
+      setTimeout(() => mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: stops, status: "inProgress" } } }), 5);
+    }
+    await next;
+
+    expect(asked()).toEqual([...(stops ? [`${waitsIn ?? "turn/start"} first`] : []), "turn/start second"]);
+    // The stopped turn has ended before the next one starts, on the same thread.
+    expect(order).toEqual(stops ? [`${stops} ended after 1 request`] : []);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/start")).toHaveLength(1);
+    expect(ends()).toEqual(["interrupted"]);
+    expect(written("error")).toEqual([]);
+  });
+
+  it.each([
+    { codex: "never ends the turn", sender: "message", waitMs: 10_000, end: "interrupted" },
+    { codex: "never ends the turn", sender: "automation", waitMs: 10_000, end: "interrupted" },
+    { codex: "goes", sender: "message", waitMs: 0, end: "failed" },
+  ])("Codex accepts the Stop and $codex: the next $sender is answered after $waitMs ms", async ({ codex, sender, waitMs, end }) => {
+    const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
+    const started = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
+    mockState.codexResponseOverrides.set("turn/interrupt", {});
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+    const process = vi.mocked(spawn).mock.results.at(-1)!.value as { on: ReturnType<typeof vi.fn> };
+    await service.interrupt({ sessionId });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const next = sender === "message"
+        ? service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true })
+        : new Promise<void>((resolve, reject) => {
+          service.runSessionTurn({ sessionId, text: "second", onDispatched: resolve }).catch(reject);
+        });
+      if (codex === "goes") {
+        for (const [event, listener] of process.on.mock.calls) if (event === "exit") listener(1, null);
+      } else {
+        await vi.advanceTimersByTimeAsync(waitMs - 100);
+        expect(started()).toHaveLength(1);
+      }
+      await vi.advanceTimersByTimeAsync(200);
+      await next;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(started().map((payload) => JSON.stringify(payload.params).includes("second"))).toEqual([false, true]);
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn-2", status: "completed" } } });
+    await vi.waitFor(() => expect(ends()).toEqual([end, "completed"]));
+    expect(written("error").map((event) => event.message)).toEqual(codex === "goes" ? [expect.stringContaining("exited")] : []);
+  });
+
+  it("an automation that waits for a Stop does not open a chat that the person closes meanwhile", async () => {
+    const { service, sessionId } = await stopChat({ provider: "codex", model: "gpt-5.4" });
+    mockState.codexResponseOverrides.set("turn/interrupt", {});
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+    await service.interrupt({ sessionId });
+    const automation = service.runSessionTurn({ sessionId, text: "second" }).catch((error: Error) => error.message);
+    await service.dispose({ sessionId });
+    expect(await automation).toContain("was closed");
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("ended");
+  });
+
+  it.each([
+    { provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" },
+    { provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" },
+  ] as const)("$provider, stopped while a cloud computer fetches its sign-in: only the next message runs", async (agent) => {
+    const { service, sessionId, written, ends } = await stopChat(agent);
+    const gate = holdTurnsAtSignInGate();
+    await service.sendMessage({ sessionId, text: "first" });
+    await service.interrupt({ sessionId });
+    gate.release();
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted"]));
+    await service.sendMessage({ sessionId, text: "second" });
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(written("user_message").map((event) => event.text)).toEqual(["first", "second"]);
+    expect(written("status").filter((event) => event.turnStatus === "started")).toHaveLength(1);
+  });
+
+  /** A Claude chat whose stream the test writes, stopped after it said "one. " and before Claude sent the rest. */
+  const stoppedClaude = async (options: { steer?: boolean } = {}) => {
+    const queue: object[] = [];
+    let wake = () => {};
+    const emit = (...messages: object[]) => { queue.push(...messages); wake(); };
+    let streams = 0;
+    const send = vi.fn(async (_message: string | { uuid?: string }) => undefined);
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      send,
+      stream: vi.fn(() => (async function* () {
+        streams += 1;
+        yield { type: "system", subtype: "init", session_id: "sdk-stop", slash_commands: [] };
+        while (streams > 1) {
+          while (queue.length) yield queue.shift();
+          await new Promise<void>((resolve) => { wake = resolve; });
+        }
+      })()),
+      close: vi.fn(),
+      interrupt: vi.fn(async () => ({ still_queued: [] })),
+      sessionId: "sdk-stop",
+      setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const chat = await stopChat({ provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    const { service, sessionId, written } = chat;
+    const idOf = (text: string) => written("user_message").find((event) => event.text === text)?.messageId;
+    const says = (text: string, owner?: string) => ({
+      type: "stream_event", ...(owner ? { user_message_uuid: owner } : {}),
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    });
+    const ended = (owner?: string, how: "whole" | "steered" | "stopped" = "whole") => ({
+      type: "result", ...(owner ? { user_message_uuid: owner } : {}), usage: { input_tokens: 1, output_tokens: 1 },
+      ...(how === "stopped" ? { subtype: "error_during_execution", is_error: true, errors: [] } : { subtype: "success", is_error: false }),
+      ...(how === "whole" ? {} : { terminal_reason: "aborted_streaming" }),
+    });
+    const shown = () => written("text").map((event) => event.text).join("");
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+    emit(says("one. ", idOf("first")));
+    await vi.waitFor(() => expect(shown()).toBe("one. "));
+    // A steer that interrupts ends the first message; Claude then works on, and names, the steer.
+    let stopped = idOf("first");
+    if (options.steer) {
+      await service.steer({ sessionId, text: "steer", dispatchMode: "interrupt" });
+      emit(ended(stopped, "steered"));
+      stopped = send.mock.calls.flatMap(([message]) => typeof message === "string" ? [] : [message.uuid]).at(-1);
+      emit(says("steered. ", stopped));
+      await vi.waitFor(() => expect(shown()).toBe("one. steered. "));
+    }
+    // The stopped turn still waits for Claude's next message when the new one starts.
+    await service.interrupt({ sessionId });
+    await service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
+    return { ...chat, emit, says, ended, shown, send, first: stopped, second: idOf("second") };
+  };
+  const interruptedNote = { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } };
+
+  // Each order is one that a real Claude 2.1 sent (recorded 2026-12-23), or an older Claude that names nothing.
+  it.each([
+    "comes late", "comes late and names a steer", "never comes", "comes without a name", "never comes, and the new turn's result names a steer",
+  ])("Claude: the next answer is whole when the stopped message's result %s", async (result) => {
+    const { service, sessionId, written, ends, emit, says, ended, shown, first, second } = await stoppedClaude({ steer: result.endsWith("names a steer") && result.startsWith("comes") });
+    if (result.startsWith("comes late")) emit(says("one, again", first), says("more of one"), ended(first, "stopped"), { type: "command_lifecycle", state: "started", command_uuid: second });
+    else emit(interruptedNote);
+    if (result === "comes without a name") emit(says("two"), says(" and more"), ended());
+    else if (result.startsWith("never comes, ")) emit(says("two"), says(" and more"), ended("a-steer-that-joined-the-turn"));
+    else emit(says("two"), says(" and more", second), ended(second));
+
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(shown().replace("steered. ", "")).toBe("one. two and more");
+    expect(written("error")).toEqual([]);
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
+  });
+
+  // Recorded the same day: the steer's answer starts within a second of the result it interrupted, and then Claude thinks.
+  it("Claude: a steer that interrupts the new message is answered whole", async () => {
+    const { service, sessionId, ends, emit, says, ended, shown, second, send } = await stoppedClaude();
+    vi.useFakeTimers();
+    try {
+      emit(interruptedNote, { type: "command_lifecycle", state: "started", command_uuid: second });
+      await service.steer({ sessionId, text: "steer", dispatchMode: "interrupt" });
+      const steer = send.mock.calls.flatMap(([message]) => typeof message === "string" ? [] : [message.uuid]).at(-1);
+      emit(ended(second, "stopped"), { type: "command_lifecycle", state: "started", command_uuid: steer });
+      await vi.advanceTimersByTimeAsync(900);
+      const message = { id: "msg-steer", role: "assistant", content: [{ type: "text", text: "steered and more" }] };
+      emit({ type: "stream_event", user_message_uuid: steer, event: { type: "message_start", message: { id: message.id } } });
+      await vi.advanceTimersByTimeAsync(3_000);
+      emit(says("steered", steer), says(" and more", steer), { type: "assistant", user_message_uuid: steer, message }, ended(steer));
+      await vi.advanceTimersByTimeAsync(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(shown()).toBe("one. steered and more");
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
+  });
+
+  it("Claude: text with no name shows after 10 s, and a late result still ends nothing", async () => {
+    const { ends, emit, says, ended, shown, first, second } = await stoppedClaude();
+    vi.useFakeTimers();
+    try {
+      emit(interruptedNote, says("two"));
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(shown()).toBe("one. ");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(shown()).toBe("one. two");
+      emit(ended(first, "stopped"), says(" and more"), ended(second));
+      await vi.advanceTimersByTimeAsync(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(shown()).toBe("one. two and more");
+  });
 });
