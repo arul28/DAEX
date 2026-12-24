@@ -17686,22 +17686,27 @@ final class SyncService: ObservableObject {
     )
   }
 
-  /// The phone's own copy of a session, with none of the taps shown over it.
-  func copiedSession(id: String) -> TerminalSessionSummary? {
-    database.fetchSession(id: id)
-  }
-
   /// A change the account took for a computer that isn't awake. The focused
   /// computer's rows are this phone's own copy, so show it on them too until
   /// that computer is back and makes the change itself. Shown, never written:
   /// that copy replicates, and an older tap here would undo a newer one made
-  /// on another device. `row` is that copy as read at the tap: by the time the
-  /// account answers, another project can be open and the row out of reach.
-  func showAccountEdit(_ edit: CloudSessionEdit, on row: TerminalSessionSummary?) {
-    guard let row else { return }
+  /// on another device.
+  func showAccountEdit(_ edit: CloudSessionEdit, for sessionId: String) {
     // The newest tap wins over one still in flight when the computer left.
-    if case .settled = edit { pendingSessionSettleStates.forget(row.id) }
-    accountSessionEdits.note(edit, on: row)
+    if case .settled = edit { pendingSessionSettleStates.forget(sessionId) }
+    accountSessionEdits.note(edit, for: sessionId)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+  }
+
+  /// The account's chat list was read again: what other devices changed while
+  /// the open computer sleeps shows on its rows here too.
+  func showAccountChanges(in listed: [CloudSavedChatRow], openMachineKey: String, live: Bool, resting: Bool) {
+    var next = accountSessionEdits
+    let changed = next.hear(listed, openMachineKey: openMachineKey, live: live, resting: resting) {
+      database.fetchSession(id: $0)
+    }
+    accountSessionEdits = next
+    guard changed else { return }
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
   }
 

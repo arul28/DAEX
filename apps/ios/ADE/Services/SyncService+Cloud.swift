@@ -1334,12 +1334,11 @@ extension SyncService {
       && focusedAccountKey?.lowercased() == machineKey.lowercased()
       && connectionState == .connected
     if hasLiveHost { return false }
-    let atTap = copiedSession(id: sessionId)
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
     if result.chatIds.contains(sessionId) {
       showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
-      showAccountEdit(.settled(settled), on: atTap)
+      showAccountEdit(.settled(settled), for: sessionId)
       objectWillChange.send()
       resolveCloudMachineKeys()
       return true
@@ -1348,7 +1347,7 @@ extension SyncService {
     // moved. Only an already-asked-for row is handled here; otherwise the live
     // command gets its chance rather than reporting a settle that never landed.
     let already = settled ? row.settledAt != nil : row.settledAt == nil
-    if already { showAccountEdit(.settled(settled), on: atTap) }
+    if already { showAccountEdit(.settled(settled), for: sessionId) }
     return already
   }
 
@@ -1374,7 +1373,6 @@ extension SyncService {
   /// session's own computer takes the change (it is live, or not a cloud one).
   func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
     guard let saved = savedCloudSession(rowId) else { return false }
-    let atTap = copiedSession(id: saved.sessionId)
     guard let client = await cloudServerClient() else {
       throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
     }
@@ -1384,7 +1382,7 @@ extension SyncService {
       throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
     }
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
-    showAccountEdit(edit, on: atTap)
+    showAccountEdit(edit, for: saved.sessionId)
     return true
   }
 
@@ -1602,6 +1600,14 @@ extension SyncService {
       cloudSavedChatChanges = cloudSavedChatChanges.filter { $0.tick > startTick }
       for (_, change) in cloudSavedChatChanges {
         for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
+      }
+      if let machineKey = focusedMachineKey.flatMap({ cloudAccountMachineKey(fleetKey: $0) }) {
+        showAccountChanges(
+          in: cloudSavedChats,
+          openMachineKey: machineKey,
+          live: canSendLiveRequests(),
+          resting: isCloudMachineResting(accountMachineKey: machineKey)
+        )
       }
     }
     guard instances != nil || chats != nil else { return }
