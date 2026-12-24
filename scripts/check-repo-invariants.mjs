@@ -38,6 +38,9 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
+ *  13. Every D1 migration has a number of its own.
+ *  14. A top-level function whose name starts with `_` has a caller. ESLint's
+ *      unused check skips `_` names, so a leftover test hook stays unseen.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -1428,6 +1431,81 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/** Numbers two applied migrations already share. Never add to this list: a rename would run one again. */
+const SHARED_D1_MIGRATION_NUMBERS = {
+  "apps/account-directory/migrations": new Set(["0070", "0071", "0072", "0074", "0090", "0094", "0108", "0116", "0151"]),
+};
+
+/**
+ * Wrangler applies D1 migrations in file name order. Two branches that both take
+ * the next number then run in an order neither was tested in.
+ */
+export function checkD1MigrationNumbers(root = DEFAULT_ROOT) {
+  const errors = [];
+  const appsDir = path.join(root, "apps");
+  for (const app of fs.existsSync(appsDir) ? fs.readdirSync(appsDir).sort() : []) {
+    const rel = `apps/${app}/migrations`;
+    const dir = path.join(root, rel);
+    if (!fs.existsSync(dir)) continue;
+    const byNumber = new Map();
+    for (const file of fs.readdirSync(dir).sort()) {
+      const number = /^(\d+).*\.sql$/.exec(file)?.[1];
+      if (number) byNumber.set(number, [...(byNumber.get(number) ?? []), file]);
+    }
+    for (const [number, files] of byNumber) {
+      if (files.length > (SHARED_D1_MIGRATION_NUMBERS[rel]?.has(number) ? 2 : 1)) {
+        errors.push(`${rel}: ${files.join(", ")} share the number ${number}. Give the new migration the next free number.`);
+      }
+    }
+  }
+  return errors;
+}
+
+/** `_` functions that already have no caller. Never add to this list; delete the function and its entry. */
+const UNCALLED_UNDERSCORE_FUNCTIONS = new Set([
+  "__resetAgentTurnCompletionSoundDebounce",
+  "__resetDialogRequestsForTests",
+  "__resetGlossaryCacheForTests",
+  "__resetHostedWebZoomForTests",
+  "__resetLaneGitActionRuntimeForTests",
+  "__resetStagedBoardMovesForTest",
+  "__setOpenCodeInventoryPersistencePathForTests",
+  "__testClearDeviceModelCache",
+]);
+
+/** Lines `git grep` finds in tracked and new files under `root`; none is an empty list. */
+function gitGrep(root, args) {
+  try {
+    return execFileSync("git", ["grep", "--untracked", ...args], {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    }).split(/\r?\n/).filter(Boolean);
+  } catch (err) {
+    if (err.status === 1) return [];
+    throw err;
+  }
+}
+
+export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
+  const declared = new Map();
+  for (const line of gitGrep(root, ["-nE", "^(export )?(async )?function[*]? *_", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+    const [, file, lineNumber, name] = /^(.+?):(\d+):.*?function\*? *(_[\w$]*)/.exec(line);
+    if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, `${file}:${lineNumber}`);
+  }
+  if (declared.size === 0) return [];
+  const mentions = new Map();
+  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
+  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].flatMap((ext) => [`apps/*.${ext}`, `packages/*.${ext}`, `scripts/*.${ext}`]);
+  for (const name of gitGrep(root, ["-howF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
+    mentions.set(name, (mentions.get(name) ?? 0) + 1);
+  }
+  return [...declared]
+    .filter(([name]) => (mentions.get(name) ?? 0) < 2)
+    .map(([name, at]) => `${at}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1457,6 +1535,8 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
     ...checkSettingsMap(root),
+    ...checkD1MigrationNumbers(root),
+    ...checkUnderscoreFunctionsHaveCallers(root),
   ];
 }
 

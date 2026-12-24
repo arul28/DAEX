@@ -12,10 +12,11 @@ describe("check-test-hygiene", () => {
     assert.deepEqual(analyzeTestSource(src), { "no-source-file-read": 1 });
   });
 
-  it("allows reading fixture JSON or generated temp YAML config files", () => {
+  it("allows reading fixture JSON, generated temp YAML config files, and DAEX's own Files API", () => {
     const src = `
       const data = fs.readFileSync(path.join(tmpDir, "fixture.json"), "utf8");
       const cfg = fs.readFileSync(path.join(tmpDir, "local.yaml"), "utf8");
+      const viaApi = await adapter.ade.files.readFile({ workspaceId: "primary", path: "src/app.ts" });
       expect(JSON.parse(data).ok).toBe(true);
       expect(cfg).toContain("mode:");
     `;
@@ -173,6 +174,22 @@ describe("check-test-hygiene", () => {
     assert.equal(regressed.grown.length, 2);
   });
 
+  it("counts each table row as a test, and only real test calls", () => {
+    const rows = (count) => Array.from({ length: count }, (_, i) => `[${i}, () => "a, b"],`).join("\n");
+    const isSplinter = (src) => "no-splinter-test-file" in analyzeTestSource(src, "scripts/foo.test.mjs");
+    for (const [name, src, expected] of [
+      ["a two-row table", `it.each([\n${rows(2)}\n])("case %s", () => {});`, true],
+      ["a three-row table", `it.each([\n${rows(3)}\n])("case %s", () => {});`, false],
+      ["a typed table", `it.each<[number, (a: string) => void]>([\n${rows(3)}\n])("case %s", () => {});`, false],
+      ["a named table", `const CASES: Array<[number, () => string]> = [\n${rows(3)}\n];\nit.each(CASES)("case %s", () => {});`, false],
+      ["an unreadable table", `it.each(importedCases)("case %s", () => {});`, true],
+      ["one call beside text that looks like tests", `it("one", () => { /a/.test(b); }); // it(1) it(2)\nconst s = "it(3)";`, true],
+      ["three modified calls", `it.concurrent("a", f); it.skipIf(win)("b", f); test("c", (t) => t.test("d", f));`, false],
+    ]) {
+      assert.equal(isSplinter(src), expected, name);
+    }
+  });
+
   it("flags new tsx tests, splinter files, kitchen-sink files, and Swift UI/sleep bloat", () => {
     const splinterTsx = `
       it("one", () => expect(1).toBe(1));
@@ -184,9 +201,10 @@ describe("check-test-hygiene", () => {
     });
 
     const kitchenSink = `${"it(\"case\", () => expect(1).toBe(1));\n".repeat(1600)}`;
-    assert.deepEqual(analyzeTestSource(kitchenSink, "apps/desktop/src/Big.test.ts"), {
-      "no-kitchen-sink-test": 1,
-    });
+    const before = analyzeTestSource(kitchenSink, "apps/desktop/src/Big.test.ts");
+    assert.deepEqual(before, { "no-kitchen-sink-test": 1600 });
+    const oneMoreLine = analyzeTestSource(`${kitchenSink}\n`, "apps/desktop/src/Big.test.ts");
+    assert.equal(compareHygieneCounts({ big: before }, { big: oneMoreLine }).grown.length, 1);
 
     const swiftBloat = `
       import SwiftUI

@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   checkAgentSkillFreshness,
   checkAppVersionReads,
+  checkD1MigrationNumbers,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
@@ -355,6 +356,27 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors.join("\n"), /missing-helper\.ts.*attachWorkerErrorHandlers/);
       assert.match(errors.join("\n"), /window-worker\.ts.*attachWorkerErrorHandlers/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a D1 migration number used twice, and a third file on an already shared number", () => {
+    const dir = makeTempDir();
+    try {
+      const add = (app, file) => {
+        fs.mkdirSync(path.join(dir, "apps", app, "migrations"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "apps", app, "migrations", file), "SELECT 1;\n");
+      };
+      for (const file of ["0070_a.sql", "0070_b.sql", "0154_a.sql"]) add("account-directory", file);
+      add("push-relay", "0070_a.sql");
+      assert.deepEqual(checkD1MigrationNumbers(dir), []);
+      add("account-directory", "0070_c.sql");
+      add("account-directory", "0154_b.sql");
+      add("push-relay", "0070_b.sql");
+      const errors = checkD1MigrationNumbers(dir);
+      assert.equal(errors.length, 3);
+      assert.match(errors[1], /0154_a\.sql, 0154_b\.sql/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
