@@ -22,7 +22,7 @@ export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, 
 import { isCliMainArgv } from "./lib/cliDelegation";
 import { parseCoordinatePair, parseDragPath } from "./lib/cliDragPath";
 import { focusedSubcommandHelp } from "./cliFocusedHelp";
-import { readShellStartScript, shellEscapeToken, shellStartLine } from "./cliShellScript";
+import { readShellStartScript, refuseTypedControlCharacters, shellEscapeToken, shellStartLine } from "./cliShellScript";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
@@ -12453,7 +12453,8 @@ function eventWaitStep(args: string[], sessionId: string, event: string, targets
 function unwatchAllChatPrsPlan(sessionId: string): CliPlan {
   const listed = (values: JsonObject): JsonObject[] => {
     const watches = unwrapActionEnvelope(values.watches);
-    return Array.isArray(watches) ? watches.filter(isRecord) : [];
+    if (!Array.isArray(watches)) throw new CliToolError("Could not read this chat's pull request watches, so nothing was stopped.", watches);
+    return watches.filter(isRecord);
   };
   const stopKey = (watch: JsonObject): string => `stop:${asString(watch.prId)}`;
   return {
@@ -13465,6 +13466,8 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
       ]) ?? process.env.ADE_CHAT_SESSION_ID,
     );
     const script = readShellStartScript(args, startupCommandArgs != null);
+    // A work copy's command starts from its words, with no typed line.
+    if (startupCommandArgs && !inWorkCopy) refuseTypedControlCharacters(startupCommandArgs);
     const startupCommand = startupCommandArgs
       // Another machine's system is known once it is reached (`withRemoteShellArgs`).
       ? shellStartLine(startupCommandArgs, { windows: !remote && process.platform === "win32" })

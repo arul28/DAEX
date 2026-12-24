@@ -158,10 +158,11 @@ function needsPowerShellCallOperator(command: string): boolean {
 }
 
 /**
- * `-Force`, `--save-dev`: a program gets it the same with or without quotes,
- * but a cmdlet reads a quoted `"-Force"` as a value and never sets the switch.
+ * `-Force`, `--save-dev`, `-ErrorAction:Stop`: a program gets it the same with
+ * or without quotes, but a cmdlet or a script reads a quoted `"-Force"` as a
+ * value and never sets the switch.
  */
-const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9-]*$/u;
+const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_]+)?$/u;
 
 /**
  * Where Windows PowerShell 5.1 cannot carry an argument, the line hands it the
@@ -175,7 +176,10 @@ const POWERSHELL_FIVE_NATIVE_ARGS_ENV = "ADE_NATIVE_ARGS";
 function commandArrayToPowerShellLine(command: readonly string[], shellPath: string | null | undefined): string {
   const [executable, ...rest] = command;
   if (executable == null) return "";
-  const mode: PowerShellNativeArgMode = isWindowsPowerShellFive(shellPath)
+  // PowerShell runs a `.ps1` itself: no native command line, nothing to escape for one.
+  const mode: PowerShellNativeArgMode = /\.ps1$/iu.test(executable)
+    ? "standard"
+    : isWindowsPowerShellFive(shellPath)
     ? "legacy-five"
     : /\.(?:cmd|bat)$/iu.test(executable) ? "legacy-pwsh" : "standard";
   const head = needsPowerShellCallOperator(executable)
