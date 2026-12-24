@@ -725,6 +725,8 @@ export type CloudMachine = {
    * server's units; worded with `CloudUnitWords.milli`. Absent from an older server.
    */
   usedMilli?: number | null;
+  /** The scout this computer was made for (`CloudInstance.botId`). Absent for any other computer. */
+  botId?: string;
   /** The local chat borrowing this computer as a runner, or null. */
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */

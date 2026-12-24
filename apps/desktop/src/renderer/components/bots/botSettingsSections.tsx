@@ -17,7 +17,7 @@ import { useBotProjectOptions } from "./botProjectOptions";
 import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { createBotAgentChatApi, getBotActiveLaunchId, subscribeBotActiveLaunch } from "./botAgentChatApi";
-import { ScoutCloudSizeRow } from "./ScoutCloudSize";
+import { isUnmadeCloudHome, ScoutCloudSizeRow, useScoutCloudComputer } from "./ScoutCloudSize";
 import { TextingSection } from "./BotTexting";
 import { useScoutTextingAsk, useScoutTexts, type ScoutTextingAsk } from "./scoutTexts";
 import { botLookTintVar } from "./botTheme";
@@ -139,7 +139,8 @@ function ComputerSection({
   const signedOutId = useBotSignedOutComputer(home);
   const launchId = useSyncExternalStore(subscribeBotActiveLaunch, () => getBotActiveLaunchId(bot.id));
   // No computer yet: nothing rests, it is made by the first message.
-  const unmade = bot.home?.kind === "cloud" && !bot.home.instanceId && !bot.home.machineKey;
+  const computer = useScoutCloudComputer(bot, bot.home?.kind === "cloud");
+  const unmade = isUnmadeCloudHome(bot.home) && !computer;
   const starting = unmade && launchId != null;
   const statusLine = home.kind === "none"
     ? "Choose a computer so it can start working."

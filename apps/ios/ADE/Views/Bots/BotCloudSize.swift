@@ -48,22 +48,18 @@ struct BotCloudSizeRow: View {
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @State private var managing: String?
   @State private var error: String?
+  @State private var saving = false
 
-  private var computer: CloudServerInstance? {
-    guard case let .cloud(instanceId, _, machineKey, _, _, _) = bot.home else { return nil }
-    let boxes = syncPublishes.service.cloudServerInstances
-    if let id = nonEmptyTrimmed(instanceId), let box = boxes.first(where: { $0.id == id }) { return box }
-    guard let key = nonEmptyTrimmed(machineKey)?.lowercased() else { return nil }
-    return boxes.first { $0.machineKey?.lowercased() == key }
-  }
+  private var computer: CloudServerInstance? { bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       ADESettingsRows {
-        if bot.home?.isUnmadeCloud == true {
-          BotCloudSizePick(sizeId: bot.home?.cloudSizeId ?? cloudDefaultStartSizeId) { sizeId in Task { await save(sizeId) } }
-        } else if let computer {
+        if let computer {
           madeRow(computer)
+        } else if bot.home?.isUnmadeCloud == true {
+          BotCloudSizePick(sizeId: bot.home?.cloudSizeId ?? cloudDefaultStartSizeId) { sizeId in Task { await save(sizeId) } }
+            .disabled(saving)
         } else {
           Text("Reading its size…")
             .font(.subheadline)
@@ -80,9 +76,7 @@ struct BotCloudSizeRow: View {
   }
 
   private func madeRow(_ computer: CloudServerInstance) -> some View {
-    let tier = computer.resources.flatMap {
-      cloudPhoneTier(type: computer.type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudPhoneTiers(cloudStore.account?.catalog))
-    }
+    let tier = computer.cloudTier(cloudStore.account?.catalog)
     return Button { managing = computer.id } label: {
       HStack(spacing: 12) {
         if let tier {
@@ -106,14 +100,70 @@ struct BotCloudSizeRow: View {
 
   @MainActor
   private func save(_ sizeId: String) async {
-    guard case let .cloud(_, _, _, name, _, chosenAt) = bot.home, bot.home?.isUnmadeCloud == true else { return }
+    guard !saving else { return }
+    saving = true
     error = nil
-    let home = BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: name, sizeId: sizeId, chosenAt: chosenAt)
+    defer { saving = false }
+    let sync = syncPublishes.service
+    guard let client = await sync.cloudServerClient() else {
+      error = sync.cloudSignInProblem("change its size")
+      return
+    }
     do {
+      // Asked now: another device may have started it, and a size saved then would name one it doesn't have.
+      if try await client.activeBotLaunches(botId: bot.id).contains(where: { !$0.failed }) {
+        error = "Its computer is already starting. Change the size once it's ready."
+        return
+      }
+      guard let latest = BotsStore.shared.bot(bot.id)?.home, latest.isUnmadeCloud,
+            case let .cloud(_, _, _, name, _, chosenAt) = latest else { return }
+      let home = BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: name, sizeId: sizeId, chosenAt: chosenAt)
       try await BotsStore.shared.write(BotRegistryWrite(part: .home, botId: bot.id, value: home.json))
     } catch let failure {
       error = failure.localizedDescription
     }
+  }
+}
+
+/// The scout's kept computer on the Computer page's move: it goes back to that
+/// one, so there is no size to pick.
+struct BotCloudSizeKept: View {
+  let computer: CloudServerInstance
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+
+  var body: some View {
+    HStack(spacing: 12) {
+      if let tier = computer.cloudTier(cloudStore.account?.catalog) {
+        BotCloudSizeFacts(tier: tier, title: "Goes back to its \(tier.label) computer", later: nil, refusal: nil)
+      } else {
+        CloudKindLogo(mac: false, size: 20)
+        Text("Goes back to its computer").foregroundStyle(ADEColor.textPrimary)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+  }
+}
+
+extension BotSummary {
+  /// The scout's own DAEX Cloud computer: the one its home names, else the one
+  /// made for it (its home doesn't name it yet, or it moved away and the
+  /// computer is still there; the server hands that one back instead of
+  /// making another).
+  func cloudComputer(in boxes: [CloudServerInstance]) -> CloudServerInstance? {
+    if case let .cloud(instanceId, _, machineKey, _, _, _) = home, home?.isUnmadeCloud == false {
+      if let id = nonEmptyTrimmed(instanceId), let box = boxes.first(where: { $0.id == id }) { return box }
+      guard let key = nonEmptyTrimmed(machineKey)?.lowercased() else { return nil }
+      return boxes.first { $0.machineKey?.lowercased() == key }
+    }
+    return boxes.first { $0.botId == id }
+  }
+}
+
+extension CloudServerInstance {
+  func cloudTier(_ catalog: CloudPhoneAccount.Catalog?) -> CloudPhoneTier? {
+    resources.flatMap { cloudPhoneTier(type: type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudPhoneTiers(catalog)) }
   }
 }
 

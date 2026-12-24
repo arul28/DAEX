@@ -21,6 +21,11 @@ struct BotMovePage: View {
     fixtureHomes ?? syncPublishes.service.botHomeChoices(fleet: machineFleet).filter { $0.live || $0.isCloud }
   }
 
+  /// Moved off DAEX Cloud before, and its computer is still there: it goes back to that one.
+  private var keptComputer: CloudServerInstance? {
+    bot.home?.isCloud == true ? nil : bot.cloudComputer(in: syncPublishes.service.cloudServerInstances)
+  }
+
   private func isCurrent(_ choice: BotHomeChoice) -> Bool {
     switch bot.home {
     case .machine(let deviceId, _, _, _):
@@ -87,7 +92,9 @@ struct BotMovePage: View {
       ) {
         ADESettingsRows {
           ForEach(choices) { choice in choiceRow(choice) }
-          if picked?.isCloud == true, !cloudPhoneTiers(cloudStore.account?.catalog).isEmpty {
+          if picked?.isCloud == true, let keptComputer {
+            BotCloudSizeKept(computer: keptComputer)
+          } else if picked?.isCloud == true, !cloudPhoneTiers(cloudStore.account?.catalog).isEmpty {
             BotCloudSizePick(sizeId: cloudSizeId) { cloudSizeId = $0 }
               .disabled(busy)
           }
@@ -95,7 +102,7 @@ struct BotMovePage: View {
       }
 
       if bot.home?.isCloud == true {
-        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true ? "Its computer starts with your first message." : nil) {
+        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
           BotCloudSizeRow(bot: bot)
         }
       }
@@ -114,7 +121,7 @@ struct BotMovePage: View {
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: tint))
-        .disabled(picked == nil || busy || (picked?.isCloud == true && cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil))
+        .disabled(picked == nil || busy || (picked?.isCloud == true && keptComputer == nil && cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil))
       }
     }
   }
@@ -172,7 +179,7 @@ struct BotMovePage: View {
     busy = true
     error = nil
     defer { busy = false }
-    let next = picked.home(cloudSizeId: cloudSizeId)
+    let next = picked.home(cloudSizeId: keptComputer?.cloudTier(cloudStore.account?.catalog)?.id ?? cloudSizeId)
     let previousHome = bot.home
     let fromHome: [String: Any]? = previousHome.map { prior in
       var dict: [String: Any] = [:]

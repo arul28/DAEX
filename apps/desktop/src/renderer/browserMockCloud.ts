@@ -173,6 +173,8 @@ type LaneSpec = {
   createdAgoMs: number;
   unpushed?: boolean;
   pr?: "open" | "merged" | null;
+  /** The scout it was made for. */
+  botId?: string;
 };
 
 const SHAPES = {
@@ -241,6 +243,7 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
     ignoredFiles: { checkedAt: now - 3 * HOUR, paths: [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
     update: { channel: "stable", image: "ade@42", target: "ade@42", auto: true, state: "auto", error: null, updatedAtMs: now - 2 * DAY },
     lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: "github.com/acme/web" } : null,
+    ...(spec.botId ? { botId: spec.botId } : {}),
     // `&mockCloudSignedOut=k3j9x0a1`: this computer runs, but lost its sign-in.
     ...(param("mockCloudSignedOut") === spec.id ? { signedOut: true } : {}),
   };
@@ -805,7 +808,9 @@ export function applyBrowserMockCloud(ade: any): void {
   const macLaneParam = param("mockMacLane") as CloudMacStateName | null;
   const macLaneState = macLaneParam && macLaneParam in CLOUD_MAC_STATE_SENTENCES ? macLaneParam : null;
   // `?mockScoutComputer`: Research Scout's own computer (`i-mockscout01`) is on the account too.
-  if (param("mockScoutComputer") != null) fix.lanes.push({ id: "i-mockscout01", lane: null, tier: "small", diskGb: 4, state: "running", lastActiveAgoMs: 60_000, createdAgoMs: 5 * HOUR });
+  // `=<scout id>`: a Medium made for that scout, which its home doesn't name.
+  const scoutComputer = param("mockScoutComputer");
+  if (scoutComputer != null) fix.lanes.push({ id: "i-mockscout01", lane: null, tier: scoutComputer ? "medium" : "small", botId: scoutComputer || undefined, diskGb: 4, state: "running", lastActiveAgoMs: 60_000, createdAgoMs: 5 * HOUR });
   const machines = fix.lanes.map((spec) => {
     const box = machine(spec, now);
     if (!macLaneState || spec.lane !== "checkout-redesign") return box;

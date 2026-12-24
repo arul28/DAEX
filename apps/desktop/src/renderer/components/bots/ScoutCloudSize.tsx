@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../shared/adeCloud";
+import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState, type CloudMachine } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import { cloudAdsViewOf, cloudPricingOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
@@ -8,11 +8,11 @@ import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import type { BotHome, BotSummary } from "../../../shared/types/bots";
 import { ipcErrorMessage } from "../../lib/format";
-import { writeBotPart } from "../../state/botsStore";
+import { botsSnapshot, writeBotPart } from "../../state/botsStore";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { CloudTierChangeDialog } from "../cloudLane/CloudTierChangeDialog";
-import { useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { ModernRow, ModernRows } from "../settings/primitives";
 
@@ -33,6 +33,34 @@ export function scoutCloudSizeOf(home: BotHome | null): CloudTierId {
 /** Why a computer of this size can't start now, in a few words; null when it can. */
 export function scoutCloudSizeBlock(account: CloudAccountState | null, sizeId: CloudTierId): string | null {
   return cloudLaneStartBlock(account, { newLane: false, sizeId, personMessage: true })?.short ?? null;
+}
+
+/** A DAEX Cloud home that names no computer yet. */
+export function isUnmadeCloudHome(home: BotHome | null): boolean {
+  return home?.kind === "cloud" && !home.instanceId && !home.machineKey;
+}
+
+/**
+ * The scout's own DAEX Cloud computer: the one its home names, else the one
+ * made for it (its home doesn't name it yet, or it moved away and the computer
+ * is still there; the server hands that one back instead of making another).
+ * Undefined while the list is read.
+ */
+export function useScoutCloudComputer(bot: BotSummary, on: boolean): CloudMachine | null | undefined {
+  const { result, loadError } = useCloudMachines(on);
+  if (!result) return on && !loadError ? undefined : null;
+  if (result.state !== "ok") return null;
+  const home = bot.home?.kind === "cloud" && !isUnmadeCloudHome(bot.home) ? bot.home : null;
+  return result.machines.find((entry) => home
+    ? entry.instanceId === home.instanceId || sameMachineKey(entry.machineKey ?? null, home.machineKey)
+    : entry.botId === bot.id) ?? null;
+}
+
+/** Whether DAEX Cloud is making this scout's computer now, from any of the person's devices. */
+async function scoutComputerStarting(botId: string): Promise<boolean> {
+  const listed = await window.ade?.adeCloud?.accountCall?.({ call: "activeLaunches", botId });
+  if (!listed?.ok) throw new Error(`Couldn't reach ${BRAND.CLOUD_NAME}. Try again.`);
+  return (listed.result?.launches ?? []).some((launch) => launch.bot?.botId === botId && launch.state !== "failed" && launch.state !== "cancelled");
 }
 
 function useSizeFacts(account: CloudAccountState | null) {
@@ -88,32 +116,61 @@ export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false
   );
 }
 
+/** The scout's kept computer in the Move sheet: it goes back to that one, so there is no size to pick. */
+export function ScoutCloudSizeKept({ account, machine }: { account: CloudAccountState | null; machine: CloudMachine }) {
+  const { tiers, price } = useSizeFacts(account);
+  const tier = cloudTierOfMachine(machine, tiers);
+  return (
+    <div className="ade-scout-size" data-testid="bot-move-cloud-kept">
+      <MachinePlatformLogo platform="linux" size={18} />
+      <div className="min-w-0 flex-1">
+        <div className="text-[12.5px] font-medium text-fg">{tier ? `${tier.label} · ${tier.cpu} CPU · ${tier.memoryGb} GB` : "Its cloud computer"}</div>
+        <div className="text-[11px] text-[var(--kit-text-3)]">
+          {["Goes back to its computer", tier ? price(tier) : null].filter(Boolean).join(". ")}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** The Size row of a scout's Computer settings: the pick before its computer exists, else what it runs on now. */
 export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting: boolean }) {
   const home = bot.home?.kind === "cloud" ? bot.home : null;
-  const made = Boolean(home?.instanceId || home?.machineKey);
   const account = useCloudAccount(home != null);
-  const { result } = useCloudMachines(made);
+  const machine = useScoutCloudComputer(bot, home != null);
   const { tiers, words, priced, price } = useSizeFacts(account);
   const [error, setError] = useState<string | null>(null);
   const [changing, setChanging] = useState(false);
+  const [saving, setSaving] = useState(false);
   if (!home) return null;
 
-  const machine = made && result?.state === "ok"
-    ? result.machines.find((entry) => entry.instanceId === home.instanceId || sameMachineKey(entry.machineKey ?? null, home.machineKey)) ?? null
-    : null;
+  const made = machine != null || !isUnmadeCloudHome(home);
   const tier = made
     ? machine ? cloudTierOfMachine(machine, tiers) : null
     : tiers.find((entry) => entry.id === scoutCloudSizeOf(home)) ?? null;
   const specs = tier ? `Linux · ${tier.cpu} CPU · ${tier.memoryGb} GB · ${price(tier)}` : null;
   const hint = error
     ? <span style={{ color: "var(--kit-crit)" }}>{error}</span>
-    : specs ?? (made && result && !machine ? `Couldn't read its size from ${BRAND.CLOUD_NAME}.` : "Reading its size…");
+    : specs ?? (made && machine === null ? `Couldn't read its size from ${BRAND.CLOUD_NAME}.` : "Reading its size…");
 
-  const pick = (sizeId: CloudTierId) => {
+  const pick = async (sizeId: CloudTierId) => {
     setError(null);
-    void writeBotPart({ part: "home", botId: bot.id, value: { ...home, sizeId } })
-      .catch((err) => setError(ipcErrorMessage(err) || "Couldn't save."));
+    setSaving(true);
+    try {
+      // Asked now: another device may have started it, and a size saved then would name one it doesn't have.
+      if (await scoutComputerStarting(bot.id)) {
+        void refreshCloudMachines();
+        setError("Its computer is already starting. Change the size once it's ready.");
+        return;
+      }
+      const latest = botsSnapshot().byId.get(bot.id)?.home ?? null;
+      if (latest?.kind !== "cloud" || !isUnmadeCloudHome(latest)) return;
+      await writeBotPart({ part: "home", botId: bot.id, value: { ...latest, sizeId } });
+    } catch (err) {
+      setError(ipcErrorMessage(err) || "Couldn't save.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -128,7 +185,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
               type="button"
               className="kit-btn"
               data-size="sm"
-              disabled={!machine}
+              disabled={!machine || starting}
               onClick={() => setChanging(true)}
               data-testid="bot-settings-size-button"
             >
@@ -139,8 +196,8 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
               <CloudSizeButton
                 tiers={tiers}
                 tierId={scoutCloudSizeOf(home)}
-                onChoose={pick}
-                disabled={starting}
+                onChoose={(sizeId) => void pick(sizeId)}
+                disabled={starting || saving || machine === undefined}
                 hoursLeftMilli={account ? cloudHoursLeftMilli(account) : null}
                 words={words}
                 priced={priced}
