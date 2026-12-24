@@ -594,16 +594,27 @@ final class ChatThreadEngineTests: XCTestCase {
     let frame = await engine.flush()
     XCTAssertEqual(frame?.pendingInputs.map(\.itemId), ["mirrored-child-1"])
 
-    // Authoritative empty pinnedEvents on sequence resume clears a stale
-    // pre-window pinned card that was answered while offline.
+    // Authoritative empty pinnedEvents on sequence resume clears BOTH a stale
+    // pre-window pinned card AND a stale unsequenced mirrored child card that
+    // arrived via snapshot events and was answered while offline.
+    let unsequencedMirrored = event(nil, [
+      "type": "approval_request",
+      "itemId": "unsequenced-mirrored-offline",
+      "kind": "tool_call",
+      "requestKind": "structured_question",
+      "description": "Child question",
+    ], at: 101)
     await engine.ingest(snapshot(
-      [user(100, "later", turn: "turn-3")],
+      [user(100, "later", turn: "turn-3"), unsequencedMirrored],
       generation: 1,
       pinned: [approval(5, item: "answered-offline")],
       hasOlder: true
     ))
     let withPinned = await engine.flush()
-    XCTAssertEqual(withPinned?.pendingInputs.map(\.itemId), ["answered-offline"])
+    XCTAssertEqual(
+      Set(withPinned?.pendingInputs.map(\.itemId) ?? []),
+      Set(["answered-offline", "unsequenced-mirrored-offline"])
+    )
 
     await engine.ingest(snapshot(
       [],

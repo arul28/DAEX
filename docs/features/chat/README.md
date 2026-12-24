@@ -184,7 +184,8 @@ failure remains inspectable in the work log.
   initial tail misses an older unresolved card, the brain and sync tail readers
   scan up to 64 MiB of pre-tail transcript bytes incrementally
   (`scanTranscriptPendingInputEnvelopesBeforeOffset`) so Desktop, Web, and iOS
-  (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes) receive
+  (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes for clients
+  advertising `chatLogV2PinnedEventsV1` when the scan is complete) receive
   open cards on open; paging older history in an attached pane also re-derives
   pending inputs. Old receiptless cards superseded by a later non-silent turn
   start are swept unless the turn start stamped them in
