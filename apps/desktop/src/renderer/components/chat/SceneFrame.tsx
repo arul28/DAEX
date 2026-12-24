@@ -55,6 +55,7 @@ import {
 } from "./sceneDocumentCache";
 import { loadSceneFontFaceCss, sceneFontFaceCssNow, sceneProtocolFontFaceCss } from "./sceneFonts";
 import { rememberLocalSceneStill } from "./sceneLocalCache";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { readSceneStill, rememberSceneStill } from "./sceneStillStore";
 import { claimThreeFrameSlot, loadSceneThreeSource, sceneThreeSourceNow } from "./sceneThree";
 import { useSceneTheme } from "./sceneTheme";
@@ -186,6 +187,7 @@ export function SceneFrame({
   // rather than taken as a prop: the value is session-constant.
   const chatScope = useChatRuntimeScope();
   const { sessionId, pin, laneId } = chatScope;
+  const [openedUnder] = useState(accountReadStamp);
   // Filing goes through this computer's main process into the bound local
   // project, so a chat on another machine would never see the still in its
   // drawer. Offer the button only where it can land.
@@ -774,7 +776,8 @@ export function SceneFrame({
         const capturedTheme = sceneThemeSignature(themeRef.current);
         setStill(dataUrl);
         setPictureTheme(capturedTheme);
-        if (scopeKey) {
+        // Another computer's chat belongs to the account it was opened under: no later one keeps its picture.
+        if (scopeKey && (!chatScope.isRemote || isAccountReadCurrent(openedUnder))) {
           rememberSceneStill(scopeKey, { dataUrl, theme: capturedTheme });
           rememberLocalSceneStill(scopeKey, capturedTheme, dataUrl, { isRemote: chatScope.isRemote });
         }

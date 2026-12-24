@@ -7263,6 +7263,13 @@ export function createLaneService({
       return row ? { id: row.id, name: row.name, color: row.color ?? null } : null;
     },
 
+    /** The one lane a DAEX Cloud computer holds, when it is archived: the computer takes no new work until it is restored. */
+    getArchivedCloudComputerLane(): { name: string } | null {
+      if (!cloudComputerLaneRuleApplies() || cloudComputerIsForMainCheckout()) return null;
+      const lanes = cloudComputerOwnLanes();
+      return lanes.length === 1 && lanes[0]!.status === "archived" ? { name: lanes[0]!.name ?? "" } : null;
+    },
+
     async list(args: ListLanesArgs = {}): Promise<LaneSummary[]> {
       return await listLanes(args);
     },
