@@ -35,8 +35,8 @@ import {
  *   this computer's copy came from the account (`mirrored`); a value this
  *   computer never shared still moves.
  * - A value from the account that a person clears while signed out is noted
- *   (`cleared`) and deleted in that account at its next move, unless another
- *   computer saved it after that.
+ *   (`cleared`) and deleted in that account at its next move, unless the
+ *   account holds another value by then: a change this computer never showed stays.
  * - A value with a credential-shaped key, a folder on this computer, or over
  *   the size cap stays in the file, with a notice that says why.
  * - Signed out, no account store, or a project with no remote: none of
@@ -56,7 +56,7 @@ export type ProjectConfigAccountBackend = {
   /** False when the delete was refused. */
   remove(scope: string, key: string): unknown;
   /** The rows of a scope, to find a collection's items. */
-  list(scope: string): ReadonlyArray<{ key: string; changedAt?: string | null; updatedAt?: string }>;
+  list(scope: string): ReadonlyArray<{ key: string }>;
   /** Keys some computer deleted, so a stale copy does not come back. */
   deletedKeys(scope: string): ReadonlyArray<{ key: string }>;
   /** Changes whenever the rows may have changed; absent means the store cannot say. */
@@ -65,7 +65,7 @@ export type ProjectConfigAccountBackend = {
 
 type PendingConflict = { row: string; localValue: unknown };
 /** A value from the account that was cleared here while nobody was signed in. */
-type ClearedRow = { row: string; value: unknown; at: number };
+type ClearedRow = { row: string; value: unknown };
 /** A value this computer's move wrote to a row the account did not have. */
 type FirstWrite = { row: string; value: unknown; at: number };
 
@@ -544,7 +544,7 @@ export function createProjectConfigAccountLayer(args: {
       const gone = isCleared(key, key.read(candidate));
       if (gone && (before === undefined || key.takenOffRow || !stillMirrored(saved, key, before))) continue;
       cleared = cleared.filter((entry) => entry.row !== key.row);
-      if (gone) cleared = [...cleared, { row: key.row, value: before, at: Date.now() }];
+      if (gone) cleared = [...cleared, { row: key.row, value: before }];
     }
     if (isDeepStrictEqual(cleared, saved.cleared)) return () => {};
     const noted = saveState({ ...saved, cleared });
@@ -554,7 +554,11 @@ export function createProjectConfigAccountLayer(args: {
     return () => { writeState(saved); };
   };
 
-  /** Deletes in the account what was cleared here while signed out. The newer change wins; a refused delete is tried again. */
+  /**
+   * Deletes in the account what was cleared here while signed out, but only the very value that was
+   * cleared: another one is a change this computer never showed. No times, since two computers'
+   * clocks can differ. A refused delete is tried again.
+   */
   const deleteCleared = (target: Target, saved: LayerState, file: ProjectConfigFile): void => {
     if (saved.cleared.length === 0) return;
     const keys = [...homedKeys, ...(target.hasRepo ? keysFor(target, [file]) : [])];
@@ -565,9 +569,7 @@ export function createProjectConfigAccountLayer(args: {
       if (!key || (here !== undefined && !stillMirrored(saved, key, here))) return false;
       const row = key.home ? rowInEffect(target, saved, key, undefined) : { ...rowAnswer(target, key.row), key: key.row };
       if (!row || row.scope === null || row.value === undefined) return false;
-      const stored = target.backend.list(row.scope).find((candidate) => candidate.key === row.key);
-      const changedAt = Date.parse(stored?.changedAt ?? stored?.updatedAt ?? "");
-      if (Number.isNaN(changedAt) ? !isDeepStrictEqual(key.coerce(row.value), entry.value) : changedAt > entry.at) return false;
+      if (!isDeepStrictEqual(key.coerce(row.value), key.coerce(entry.value))) return false;
       const home = key.home ? homeRow(key) : null;
       const remove = (scope: string, at: string) => attempt(() => target.backend.remove(scope, at));
       return !(key.home ? home !== null && writeHomed(target, key, home, undefined, undefined, remove) : removeRow(target, key.row));
@@ -997,7 +999,7 @@ const asConflicts = (value: unknown): PendingConflict[] => Array.isArray(value)
   ? value.filter((entry): entry is PendingConflict => isRecord(entry) && typeof entry.row === "string")
   : [];
 const asCleared = (value: unknown): ClearedRow[] => Array.isArray(value)
-  ? value.filter((entry): entry is ClearedRow => isRecord(entry) && typeof entry.row === "string" && typeof entry.at === "number")
+  ? value.filter((entry): entry is ClearedRow => isRecord(entry) && typeof entry.row === "string")
   : [];
 
 const RULE_MEMO_MS = 5_000;

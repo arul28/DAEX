@@ -564,7 +564,7 @@ describe("projectConfigService - settings that follow the account", () => {
     expect([...other.rows.entries()]).toEqual([[`${SCOPE}|prs.pollIntervalSeconds`, 45]]);
   });
 
-  it("a setting cleared while signed out is deleted in the account it came from, and a newer save elsewhere wins", () => {
+  it("a setting cleared while signed out is deleted in the account it came from, and a change it never showed stays, whatever the clocks say", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: 1_000_000 });
     try {
       const store = makeAccountStore();
@@ -579,7 +579,8 @@ describe("projectConfigService - settings that follow the account", () => {
         delete local.github.prPollingIntervalSeconds;
         delete local.issueTrackers;
       });
-      vi.setSystemTime(3_000_000);
+      // Saved after that, on a computer whose clock is behind.
+      vi.setSystemTime(1_500_000);
       a.edit((local) => { local.issueTrackers.jira.projectKeys = ["API"]; });
 
       // Another account signs in here first: nothing of it is deleted.
