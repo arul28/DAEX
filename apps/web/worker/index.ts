@@ -6,10 +6,8 @@ import region from "../api/region.ts";
 import { FALLBACK_CACHE_CONTROL } from "../api/releaseAssets.ts";
 import { staticFile, type Assets } from "./assets.ts";
 import { gravityPixelProxy } from "./gravity.ts";
+import { PAGES } from "./pages.ts";
 
-const PAGES = new Set([
-  "/pricing", "/ios", "/desktop", "/web", "/cloud", "/ios-apps", "/models", "/scouts", "/testing", "/prs",
-]);
 const SHORTCUTS = new Set(["/welcome", "/quickstart", "/key-concepts", "/changelog", "/lanes/overview", "/sdk/overview"]);
 const SITE = "https://daex.dev";
 const DOCS = "https://ade-ac1c6011.mintlify.dev";
