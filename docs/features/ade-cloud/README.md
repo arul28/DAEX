@@ -599,6 +599,11 @@ Codex CLIs restore a native capsule (`forkCapsules.ts`); other providers replay
 the saved transcript. The new computer moves the saved copy to its machine key
 (`POST /cloud/chats/:m/:c/move`, `/cloud/sessions/:m/:s/move`). One continue
 launch per lane and chat (`cloud_launches_continue`); a second send joins it.
+When a live computer already has the lane (a cancelled continue whose computer
+the person used), a chat's message goes to that computer instead (`laneTargetOf`
+in `chatMessages.ts`), and it restores the chat into the lane before it sends
+(`restoreChat` in `cloudChatMessageQueue.ts`). Only a computer that reported
+`chat_restore` and made the lane; else, and for a CLI, a new computer.
 Brain side: [cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md#continue-on-a-new-daex-cloud-computer).
 
 ### A new chat with nothing signed in

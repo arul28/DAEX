@@ -29,7 +29,7 @@ import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
 import { startCloudUpdate } from "../src/cloud/updates";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
-import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
+import { CLOUD_CHAT_NOT_RESTORED_ERROR, CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
 import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
@@ -7332,6 +7332,85 @@ describe("ADE Cloud without a computer", () => {
     // A send after it starts a new launch: the failed one no longer holds the chat.
     const third = await send("m3");
     expect([third.status, ((await third.json()) as { wake: { launchId: string } }).wake.launchId]).toEqual([201, expect.not.stringMatching(wake.launchId)]);
+  });
+
+  it.each<[string, { features?: string; checkout?: string; launchedAgo?: number; indexed?: boolean; deleted?: boolean; scout?: boolean }, boolean]>([
+    ["a live computer that has the lane and restores chats takes the message", {}, true],
+    ["one that can't restore a chat gets nothing: a new computer, as before", { features: "chat_queue,chat_controls" }, false],
+    ["one whose launch ended before the lane was made gets nothing", { checkout: "running" }, false],
+    ["one that made the lane long ago and still lists it takes the message", { launchedAgo: DAY, indexed: true }, true],
+    ["one that made the lane long ago and lists it no more (deleted there) gets nothing", { launchedAgo: DAY }, false],
+    ["a deleted one gets nothing", { deleted: true }, false],
+    ["a scout's computer gets nothing", { scout: true }, false],
+  ])("a chat whose computer is gone, its lane on another computer: %s", async (_label, { features = "chat_queue,chat_restore", checkout = "done", launchedAgo = 0, indexed, deleted, scout }, taken) => {
+    harness.env.CLERK_SECRET_KEY = "sk_test";
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER);
+    const lane = { lane_id: LANE, lane_name: "Fix the login page", lane_project_origin: "https://github.com/acme/widgets", lane_branch: "ade/fix-login" };
+    seedComputer(harness, { machine_key: "key-gone", ...lane });
+    expect((await savePart(INSTANCE, "key-gone", 1, "{}\n")).status).toBe(200);
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW, INSTANCE);
+    // The cancelled continue's computer, which the person used: it stayed.
+    seedComputer(harness, { instance_id: SECOND, machine_key: "key-kept", ade_features: features, ade_version_at: NOW, ...lane, ...(deleted ? { deleted_at: NOW, status: "deleted" } : {}) });
+    provide(harness, SECOND);
+    if (scout) harness.insert("cloud_bot_computers", { instance_id: SECOND, user_id: OWNER, bot_id: "scout-1", launched: 1, created_at: NOW });
+    harness.insert("cloud_launches", {
+      launch_id: "3e0c5a8d-9b1f-4c7e-8a2d-6f4b1d0e9c73", user_id: OWNER, state: "cancelled", kind: "chat", instance_id: SECOND, lane_id: LANE,
+      continue_machine_key: "key-gone", continue_chat_id: "c1", stages_json: JSON.stringify([{ id: "checkout", status: checkout }]), created_at: NOW - launchedAgo, updated_at: NOW - launchedAgo, expires_at: NOW + DAY,
+    });
+    if (indexed) harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-kept", lane_id: LANE, name: "Fix the login page", updated_at: NOW });
+    const send = async (messageId: string) => {
+      const response = await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId, text: "Go on." });
+      return [response.status, ((await response.json()) as { wake?: { state: string } }).wake?.state];
+    };
+
+    const sent = await Promise.all([send("m1"), send("m2")]);
+    expect(sent).toEqual(taken ? [[201, "awake"], [201, "awake"]] : [[201, "launching"], [201, "launching"]]);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(taken ? 0 : 1);
+    if (!taken) return;
+    // The same message again answers with the computer it went to.
+    expect(await send("m1")).toEqual([200, "awake"]);
+    const listed = (await (await harness.send(OWNER, "GET", `/cloud/instances/${SECOND}/messages`)).json()) as { messages: Array<{ messageId: string; machineKey: string; chatId: string; laneId: string | null }> };
+    expect(listed.messages.map((message) => [message.messageId, message.machineKey, message.chatId, message.laneId]).sort()).toEqual([["m1", "key-gone", "c1", LANE], ["m2", "key-gone", "c1", LANE]]);
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId: "claim-aaaaaaaaaaaaaaaa" })).status).toBe(200);
+    // Deleted, its chats kept, before it brought this one back: both messages say so, and can be sent again.
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true })).status).toBe(200);
+    expect(harness.rows("select message_id, state, error from cloud_chat_messages order by message_id")).toEqual([
+      { message_id: "m1", state: "failed", error: "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there." },
+      { message_id: "m2", state: "failed", error: "This computer was deleted before the message was sent. Send it again." },
+    ]);
+  });
+
+  it.each([
+    ["before its saved copy moved there: a new one gets the next message", false, false],
+    ["after its saved copy moved there: a new one gets the next message", true, false],
+    ["at first, but saved it since: it gets the next message", true, true],
+  ])("a computer that could not bring a chat back %s", async (_label, moved, cameBack) => {
+    harness.env.CLERK_SECRET_KEY = "sk_test";
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER);
+    const lane = { lane_id: LANE, lane_name: "Fix the login page", lane_project_origin: "https://github.com/acme/widgets", lane_branch: "ade/fix-login" };
+    seedComputer(harness, { machine_key: "key-gone", ...lane });
+    expect((await savePart(INSTANCE, "key-gone", 1, "{}\n")).status).toBe(200);
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW, INSTANCE);
+    seedComputer(harness, { instance_id: SECOND, machine_key: "key-kept", ade_features: "chat_queue,chat_restore", ade_version_at: NOW, ...lane });
+    provide(harness, SECOND);
+    harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-kept", lane_id: LANE, name: "Fix the login page", updated_at: NOW });
+    const send = async (messageId: string) => ((await (await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId, text: "Go on." })).json()) as { wake: { state: string } }).wake.state;
+
+    expect(await send("m1")).toBe("awake");
+    const claimId = "claim-aaaaaaaaaaaaaaaa";
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId })).status).toBe(200);
+    if (moved) expect((await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/move", { toMachineKey: "key-kept", instanceId: SECOND, keepCapsule: true })).status).toBe(200);
+    expect((await harness.send(OWNER, "PUT", `/cloud/instances/${SECOND}/messages/m1`, { claimId, state: "failed", error: CLOUD_CHAT_NOT_RESTORED_ERROR })).status).toBe(200);
+    if (cameBack) {
+      clock += 60_000;
+      expect((await savePart(SECOND, "key-kept", 2, "{}\n")).status).toBe(200);
+    }
+    expect(await send("m2")).toBe(cameBack ? "awake" : "launching");
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(cameBack ? 0 : 1);
   });
 
   it("a lowered access level for a chat whose computer is gone waits for a new computer's image that applies it", async () => {

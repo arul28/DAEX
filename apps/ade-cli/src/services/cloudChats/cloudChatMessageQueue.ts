@@ -25,6 +25,7 @@
 import path from "node:path";
 import {
   CLOUD_CHAT_MESSAGE_TTL_MS,
+  CLOUD_CHAT_NOT_RESTORED_ERROR,
   type CloudChatMessageAttachment,
   type CloudComputerQueuedMessage,
 } from "../../../../account-directory/src/cloud/contract";
@@ -44,6 +45,7 @@ import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/ty
 import type { ExternalWakeDeliveryResult, ExternalWakeUndeliveredReason } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import type { HoldCloudWork } from "../power/cloudKeepAwake";
+import { chatRestoreSettled } from "./cloudChatRestore";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
 
 type Logger = {
@@ -74,6 +76,12 @@ export type CloudChatQueueDeps = {
    * Null when no project here has the chat.
    */
   locateChat: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
+  /**
+   * The chat is not on this computer, but its lane may be (the account sent the
+   * message here so the lane keeps one computer): restores the chat's saved
+   * copy into that lane, with its own id. Null when the lane is not here.
+   */
+  restoreChat?: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
   /** The chat's provider here; null when the chat is gone. */
   chatProvider: (projectId: string, sessionId: string) => Promise<string | null>;
   /** The chat's current model, for a message that names none: a free model needs no sign-in. */
@@ -342,9 +350,20 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         await api.reportComputerMessage(instanceId, messageId, { ...report, claimId });
       };
       let located: LocatedCloudChat | null | undefined;
+      let notHere = "This chat is not on its computer any more. Send the message again.";
       const locate = async (): Promise<LocatedCloudChat | null> => {
         if (located === undefined) {
-          located = await deps.locateChat(first).catch((error: unknown) => {
+          const find = async (): Promise<LocatedCloudChat | null> => {
+            // A chat being restored has its row before its history: not here until that ended.
+            await chatRestoreSettled(sessionId);
+            const here = await deps.locateChat(first);
+            if (here || !first.laneId || first.targetKind === "cli" || !deps.restoreChat) return here;
+            return await deps.restoreChat(first).catch((error: unknown) => {
+              notHere = CLOUD_CHAT_NOT_RESTORED_ERROR;
+              throw error;
+            });
+          };
+          located = await find().catch((error: unknown) => {
             logger.warn("cloud.chat_queue_locate_failed", { ...logMeta, error: errorText(error) });
             return null;
           });
@@ -369,7 +388,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         },
         beforeSend: async (message, claimId) => {
           const where = await locate();
-          if (!where) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
+          if (!where) return { kind: "failed", error: notHere };
           if ("wait" in where) return { kind: "stop" };
           const chatId = targetSessionId(where);
           const sessionKind = await kindOf(where.projectId, chatId);

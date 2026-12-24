@@ -169,6 +169,8 @@ export type CloudChatUploader = {
   uploadSubagentCopy(parentSessionId: string, copy: { chatId: string; text: string; title: string | null; lastActivityAt: string | null }): Promise<boolean | null>;
   /** The chats of this project the server holds a saved copy of (at least one part sent), each with its copy's `generation`. */
   savedChats(): Array<{ id: string; generation: number }>;
+  /** The chat was deleted here and the server hasn't confirmed it. */
+  deletePending(sessionId: string): boolean;
   dispose(): void;
 };
 
@@ -253,6 +255,11 @@ export function savedCloudChats(): Map<string, number> {
   const chats = new Map<string, number>();
   for (const uploader of uploaders) for (const { id, generation } of uploader.savedChats()) chats.set(id, generation);
   return chats;
+}
+
+/** Whether the chat was deleted on this computer and the server doesn't know yet: its saved copy must not come back. */
+export function cloudChatDeletePending(sessionId: string): boolean {
+  return [...uploaders].some((uploader) => uploader.deletePending(sessionId));
 }
 
 /** The restored chat's upload goes on from `seq` in the project that holds it (`CloudChatUploader.adoptRestored`). */
@@ -1248,6 +1255,9 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     },
     savedChats() {
       return disposed ? [] : Object.entries(state.chats).filter(([, entry]) => entry.seq > 0).map(([id, entry]) => ({ id, generation: entry.generation ?? 0 }));
+    },
+    deletePending(sessionId) {
+      return !disposed && state.deletes.some((item) => item.chatId === sessionId);
     },
     dispose() {
       disposed = true;
