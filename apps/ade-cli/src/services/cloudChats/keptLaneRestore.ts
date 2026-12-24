@@ -726,7 +726,6 @@ export async function restoreKeptLaneBranch(args: {
       idFree ? { laneId: kept.laneId, origin: "move" } : { origin: "move" },
     );
   }
-  await restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger });
   // The backups are filed under the kept lane's id, whatever this lane's id is.
   const outcome = await restoreLaneBackupIfNeeded({
     api,
@@ -736,7 +735,9 @@ export async function restoreKeptLaneBranch(args: {
     worktreePath: lane.worktreePath,
     projectRoot,
     logger,
-  });
+  }).finally(() =>
+    // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger }));
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
   return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs" };
 }

@@ -10,8 +10,10 @@ import { gitStdoutOrThrow, runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { hasLocalBranch } from "../git/branchSafety";
+import { writeFirstCommit } from "../git/firstCommit";
 import { copyGitIndex } from "../git/privateIndex";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { foldsCase } from "../../../shared/pathCase";
 import { isVolatileAdeRuntimePath, volatileAdeRuntimePaths } from "../../../shared/adeLayout";
@@ -403,12 +405,12 @@ export async function readStagedVersionCommit(args: { worktreePath: string; head
   const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
   const realIndex = path.resolve(topLevel, await gitOut(topLevel, ["rev-parse", "--git-path", "index"]));
   if (!fs.existsSync(realIndex)) return null;
-  const head = await resolveCommit(topLevel, args.head ?? "HEAD");
+  let head = await resolveCommit(topLevel, args.head ?? "HEAD");
   if (!head) {
     const branch = args.head ? "" : (await gitOut(topLevel, ["symbolic-ref", "HEAD"])).replace(/^refs\/heads\//, "");
-    if (!branch || await hasLocalBranch(topLevel, branch)) throw new Error(`${BRAND.NAME} couldn't read the last commit.`);
-    // Nothing committed yet: there is no commit to put it on, and the caller names one when it can.
-    return null;
+    // A branch with nothing committed yet: on the first commit that every computer can make.
+    if (!branch || await hasLocalBranch(topLevel, branch) || !await writeFirstCommit(topLevel)) throw new Error(`${BRAND.NAME} couldn't read the last commit.`);
+    head = FIRST_COMMIT.oid;
   }
   const tempDir = makeTempDir();
   try {

@@ -801,7 +801,7 @@ for the current branch tips.
   `prepare-stop --for-delete`, which freezes new turns and terminals
   (`cloudDeleteFreeze.ts`) so nothing is written after the save.
 - **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
-  unless the lane has its own diverging work. Before that,
+  unless the lane has its own diverging work. After that,
   `restoreUnownedBranches` makes the old computer's other branches again from
   its backups of the same project. A branch that exists is never touched, a
   failure never stops the lane, and such a backup goes as a lane's does: marked

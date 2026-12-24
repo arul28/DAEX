@@ -82,8 +82,10 @@ export async function readUnownedBranches(args: {
     throw new Error(`${BRAND.NAME} couldn't read every branch of this project.`);
   }
   const refs = listed.lines.map((line) => ({ sha: line.slice(0, line.indexOf(" ")), ref: line.slice(line.indexOf(" ") + 1) }));
-  const owned = new Set(args.laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref)));
   const heads = refs.filter(({ ref }) => ref.startsWith("refs/heads/")).map(({ sha, ref }) => ({ sha, name: ref.slice("refs/heads/".length) }));
+  const names = new Set(heads.map(({ name }) => name));
+  // A stored `origin/x` can be the local branch of that very name. The lane's own save reads the first that is there, and only that one.
+  const owned = new Set(args.laneRefs.map((ref) => localBranchNamesOfLaneRef(ref).find((name) => names.has(name))));
   const free = heads.filter(({ name }) => !owned.has(name));
   if (free.length === 0) return [];
 

@@ -765,8 +765,9 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         return;
       }
       // The server lets go of the copies this one replaces. Two branches that swapped names would wait for each other
-      // for good: at its second try a branch goes on. Its old commits are still here, and their own entry follows.
-      if (!(entry.again && lane.unowned) && await replacesOnlyCopy(lane, read.tip)) {
+      // for good: at its second try a branch goes on. Its old commits are still here, and their own entry follows,
+      // unless something couldn't be saved in this round: then that entry may be the one.
+      if (!(entry.again && lane.unowned && summary.failed === 0) && await replacesOnlyCopy(lane, read.tip)) {
         if (entry.again) throw new LaneBackupRefused(leftOut ?? ONLY_COPY_SENTENCE, "failed");
         // A lane further on may save those commits: once more after the others.
         queue.push({ ...entry, again: true });
