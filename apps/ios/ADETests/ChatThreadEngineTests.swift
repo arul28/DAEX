@@ -543,6 +543,15 @@ final class ChatThreadEngineTests: XCTestCase {
     await engine.ingest(snapshot([
       oldQuestion,
       event(2, ["type": "done", "status": "completed", "turnId": "turn-1"]),
+      event(3, ["type": "status", "turnStatus": "started", "turnId": "claude-idle-1", "openPendingInputItemIds": ["old-q-1"]]),
+      text(4, "Background idle work", turn: "claude-idle-1"),
+    ]))
+    let keptFrame = await engine.flush()
+    XCTAssertEqual(keptFrame?.pendingInputs.map(\.itemId), ["old-q-1"])
+
+    await engine.ingest(snapshot([
+      oldQuestion,
+      event(2, ["type": "done", "status": "completed", "turnId": "turn-1"]),
       status(3, "started", turn: "turn-2"),
       text(4, "Moving on in turn 2", turn: "turn-2"),
     ]))

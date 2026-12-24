@@ -126,10 +126,17 @@ describe("unresolvedApprovalRequestEnvelopes", () => {
       },
     });
     const silentStart = envelope(7, { type: "status", turnStatus: "started", turnId: "turn-silent", silentTurn: true });
-    const nextStart = envelope(8, { type: "status", turnStatus: "started", turnId: "turn-2" });
+    const liveStampedStart = envelope(8, {
+      type: "status",
+      turnStatus: "started",
+      turnId: "claude-idle-1",
+      openPendingInputItemIds: ["old-blocking"],
+    });
+    const nextStart = envelope(9, { type: "status", turnStatus: "started", turnId: "turn-2" });
 
     const allCards = [blockingOld, asyncCard, mirroredCard, backgroundSubagentCard, applePlanCard, purchaseCard];
     expect(unresolvedApprovalRequestEnvelopes([...allCards, silentStart])).toEqual(allCards);
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, liveStampedStart])).toEqual(allCards);
     expect(unresolvedApprovalRequestEnvelopes([...allCards, nextStart])).toEqual([
       asyncCard,
       mirroredCard,

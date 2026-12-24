@@ -1300,6 +1300,7 @@ import {
   pendingInputSupersededByTurnStart,
   resolvePreWindowUnresolvedApprovals,
   retainUnresolvedApprovalRequests,
+  turnStartOpenPendingInputItemIds,
   unresolvedApprovalRequestEnvelopes,
 } from "../../../shared/chatPendingInputRetention";
 import {
@@ -21169,15 +21170,17 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
   ): { ok: true; envelopes: AgentChatEventEnvelope[] } | { ok: false; envelopes: [] } => {
     try {
-      const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed);
+      const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed, {
+        throwOnAuthoritativeError: true,
+      });
       if (!transcriptPath) {
         // Distinguish a genuinely absent transcript from an existing file whose
-        // stat/metadata read failed (e.g. a Windows file lock or an archive
-        // above the transparent-gunzip ceiling): never clear a saved wait on an
-        // unread file.
+        // stat/metadata/realpath read failed (e.g. a Windows file lock or an
+        // archive above the transparent-gunzip ceiling): never clear a saved
+        // wait on an unread file.
         const anyCandidateExists = transcriptPathCandidatesForSessionId(managed.session.id, managed).some((candidate) => {
-          const plain = resolveReadableChatPath(candidate, "agent_chat.transcript_read_skipped_path_outside_ade");
-          const gzip = resolveReadableChatPath(`${candidate}.gz`, "agent_chat.transcript_read_skipped_path_outside_ade");
+          const plain = resolveContainedChatPath(candidate, "agent_chat.transcript_read_skipped_path_outside_ade", true);
+          const gzip = resolveContainedChatPath(`${candidate}.gz`, "agent_chat.transcript_read_skipped_path_outside_ade", true);
           return Boolean((plain && fs.existsSync(plain)) || (gzip && fs.existsSync(gzip)));
         });
         return anyCandidateExists ? { ok: false, envelopes: [] } : { ok: true, envelopes: [] };
@@ -21614,8 +21617,11 @@ export function createAgentChatService(args: {
   const resolveBestTranscriptPathForSessionId = (
     sessionId: string,
     managed?: ManagedChatSession | null,
+    options?: { throwOnAuthoritativeError?: boolean },
   ): string | null => {
     let best: TranscriptPathCandidate | null = null;
+    let bestCandidateIndex = Number.POSITIVE_INFINITY;
+    let firstReadError: { error: unknown; candidateIndex: number } | null = null;
     const candidates = transcriptPathCandidatesForSessionId(sessionId, managed);
     for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
       const candidatePath = candidates[candidateIndex]!;
@@ -21647,6 +21653,7 @@ export function createAgentChatService(args: {
         };
         if (!best || isBetterTranscriptPathCandidate(candidate, best)) {
           best = candidate;
+          bestCandidateIndex = candidateIndex;
         }
         // The dedicated `.ade/transcripts/chat` file is the authoritative,
         // uncapped source once it contains real events. Avoid opening legacy
@@ -21655,9 +21662,17 @@ export function createAgentChatService(args: {
         if (candidateIndex === 0 && candidate.envelopeCount > 0 && !candidate.hasCapNotice) {
           break;
         }
-      } catch {
+      } catch (error) {
+        firstReadError ??= { error, candidateIndex };
         // try next candidate
       }
+    }
+    if (
+      options?.throwOnAuthoritativeError
+      && firstReadError
+      && (!best || firstReadError.candidateIndex < bestCandidateIndex)
+    ) {
+      throw firstReadError.error;
     }
     if (best) rememberResolvedTranscriptPath(sessionId, best.path);
     return best?.path ?? null;
@@ -22285,8 +22300,8 @@ export function createAgentChatService(args: {
     const bufferExisting = eventHistoryBySession.get(sessionId) ?? [];
     let merged = mergeEnvelopeStreams(transcriptHistory.envelopes, bufferExisting).filter(isParentVisibleTranscriptEnvelope);
     const mergedLengthBeforeResponseCap = merged.length;
-    const unresolvedFromDroppedPrefix = merged.length > CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION
-      ? unresolvedApprovalRequestEnvelopes(merged.slice(0, merged.length - CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION))
+    const droppedPrefix = merged.length > CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION
+      ? merged.slice(0, merged.length - CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION)
       : [];
     if (merged.length > CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION) {
       merged = merged.slice(-CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION);
@@ -22320,10 +22335,12 @@ export function createAgentChatService(args: {
     // out deletes the card from every client while this service goes on
     // counting the session as blocked. Re-admitted in place, past both budgets
     // (or, for callers that asked, reported separately as `pinnedEvents`).
-    const preWindowCandidates = [
-      ...(args.extraUnresolvedBeforeWindow ?? []),
-      ...unresolvedFromDroppedPrefix,
-    ];
+    const preWindowCandidates = droppedPrefix.length > 0
+      ? unresolvedApprovalRequestEnvelopes([
+          ...(args.extraUnresolvedBeforeWindow ?? []),
+          ...droppedPrefix,
+        ])
+      : (args.extraUnresolvedBeforeWindow ?? []);
     const preWindowUnresolved = resolvePreWindowUnresolvedApprovals(preWindowCandidates, parentVisibleMerged);
     const retained = retainUnresolvedApprovalRequests(parentVisibleMerged, budgeted);
     if (args.windowOut) args.windowOut.events = budgeted;
@@ -22452,8 +22469,10 @@ export function createAgentChatService(args: {
         const itemId = typeof event.targetItemId === "string" ? event.targetItemId.trim() : "";
         if (itemId.length) pending.delete(itemId);
       } else if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
+        const openItemIds = turnStartOpenPendingInputItemIds(event);
         for (const [itemId, card] of pending) {
-          if (pendingInputSupersededByTurnStart(card, event.turnId)) {
+          if (openItemIds?.has(itemId)) continue;
+          if (pendingInputSupersededByTurnStart(card, event.turnId, openItemIds)) {
             pending.delete(itemId);
           }
         }
@@ -33404,6 +33423,38 @@ export function createAgentChatService(args: {
         }
       }
     }
+    // Stamp any still-open pending-input cards onto a non-silent turn start so
+    // history retention, restart hydration, sync resumes, and client sweeps
+    // never drop a card that remained live when an idle turn, scheduled wake,
+    // or promoted wake began.
+    if (
+      decoratedEvent.type === "status"
+      && decoratedEvent.turnStatus === "started"
+      && decoratedEvent.silentTurn !== true
+    ) {
+      const openIds = new Set<string>();
+      if (Array.isArray(decoratedEvent.openPendingInputItemIds)) {
+        for (const id of decoratedEvent.openPendingInputItemIds) {
+          if (typeof id === "string" && id.trim().length > 0) openIds.add(id.trim());
+        }
+      }
+      for (const request of collectPendingInputRequests(managed)) {
+        const id = (request.itemId ?? request.requestId ?? "").trim();
+        if (id.length > 0) openIds.add(id);
+      }
+      if (managed.awaitingInputAtLoad === true && managed.awaitingInputAtLoadItemIds) {
+        for (const id of managed.awaitingInputAtLoadItemIds) {
+          const trimmed = id.trim();
+          if (trimmed.length > 0) openIds.add(trimmed);
+        }
+      }
+      if (openIds.size > 0) {
+        decoratedEvent = {
+          ...decoratedEvent,
+          openPendingInputItemIds: [...openIds],
+        };
+      }
+    }
     // A card that outlived its turn still ends the hold on a reaction wake:
     // answering it is the last thing that changes, and there is no turn left
     // to settle. Re-arm the wake here.
@@ -35227,10 +35278,15 @@ export function createAgentChatService(args: {
         );
       if (!isSilentTurnStart && managed.awaitingInputAtLoad === true) {
         const persistentIds = managed.awaitingInputAtLoadPersistentItemIds;
+        const liveIds = new Set(
+          collectPendingInputRequests(managed)
+            .map((req) => (req.itemId ?? req.requestId ?? "").trim())
+            .filter((id) => id.length > 0),
+        );
         const allIds = [...(managed.awaitingInputAtLoadItemIds ?? [])];
-        const supersededIds = allIds.filter((id) => !persistentIds?.has(id));
-        const hasKeptPersistent = allIds.some((id) => Boolean(persistentIds?.has(id)));
-        if (!hasKeptPersistent) {
+        const supersededIds = allIds.filter((id) => !persistentIds?.has(id) && !liveIds.has(id));
+        const hasKept = allIds.some((id) => Boolean(persistentIds?.has(id)) || liveIds.has(id));
+        if (!hasKept) {
           endLoadedWait(managed);
         } else {
           for (const supersededItemId of supersededIds) {
@@ -35242,6 +35298,7 @@ export function createAgentChatService(args: {
           if (
             supersededItemId
             && !isProviderWaitingOnCard(managed, supersededItemId)
+            && !liveIds.has(supersededItemId)
             && !managed.pendingInputSettlementResolvedIds?.has(supersededItemId)
           ) {
             emitPendingInputResolved(managed, {
@@ -35252,7 +35309,7 @@ export function createAgentChatService(args: {
             closedAny = true;
           }
         }
-        if (!closedAny && !hasKeptPersistent) {
+        if (!closedAny && !hasKept) {
           clearWaitingOnYouAttention(managed);
           persistChatState(managed);
         }
@@ -93793,9 +93850,23 @@ export function createAgentChatService(args: {
       && verifiedNoTranscriptCard
       && loadedOrPersistedAwaiting
       && !foreignRuntimeOwner
-      && row.attentionSource === "provider_structured"
     ) {
-      sessionService.clearAttentionRequest(row.id, "provider_structured");
+      // If the transcript could not be read at load (e.g. a transient Windows
+      // file lock), `awaitingInputAtLoad` was kept with no tracked ids; now
+      // that a clean read confirms no open card exists, clear the in-memory
+      // flag too so the roster and held scout asks unblock.
+      if (
+        liveManaged
+        && liveManaged.awaitingInputAtLoad === true
+        && !liveManaged.awaitingInputAtLoadItemIds?.size
+      ) {
+        endLoadedWait(liveManaged);
+        clearWaitingOnYouAttention(liveManaged);
+        persistChatState(liveManaged);
+      }
+      if (row.attentionSource === "provider_structured") {
+        sessionService.clearAttentionRequest(row.id, "provider_structured");
+      }
     }
     const hasLiveCodexServiceTier = liveSession
       ? Object.prototype.hasOwnProperty.call(liveSession, "codexServiceTier")

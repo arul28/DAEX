@@ -1733,6 +1733,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageAdeReason = entry.userMessageAdeReason
   envelope.userMessageAdeReasonLabel = entry.userMessageAdeReasonLabel
   envelope.statusSilentTurn = entry.statusSilentTurn
+  envelope.statusOpenPendingInputItemIds = entry.statusOpenPendingInputItemIds
   envelope.doneQuiet = entry.doneQuiet
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
@@ -3424,12 +3425,13 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
       // a sweep — the host's `pendingInputItemId` still brings back any active
       // card.
       if turnStatus == "started", envelope.statusSilentTurn != true {
-        for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) {
+        let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
+        for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
           if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
             sweep(itemId)
           }
         }
-        for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) {
+        for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
           if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
             sweep(itemId)
           }

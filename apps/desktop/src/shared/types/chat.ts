@@ -2260,6 +2260,13 @@ export type AgentChatEvent =
        * `resume_turn`). It sends no prompt, so it has no user message of its own.
        */
       resumedFromTurnId?: string;
+      /**
+       * On `started` only: pending-input `itemId`s still live on the host when
+       * this turn started (e.g. an open DAEX `requestChatInput` or Codex plan
+       * card when a Claude idle turn or scheduled wake began). History
+       * retention, restart load, and client sweeps must not supersede these.
+       */
+      openPendingInputItemIds?: string[];
     }
   | {
       type: "delegation_state";

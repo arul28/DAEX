@@ -1242,10 +1242,17 @@ describe("resolvePendingInputs", () => {
       },
     });
     const silentStart = envelope({ type: "status", turnStatus: "started", turnId: "turn-silent", silentTurn: true });
+    const liveStampedStart = envelope({
+      type: "status",
+      turnStatus: "started",
+      turnId: "claude-idle-1",
+      openPendingInputItemIds: ["ask-old-1"],
+    });
     const nextTurnStart = envelope({ type: "status", turnStatus: "started", turnId: "turn-2" });
 
-    // A silent wake does not sweep an open question.
+    // A silent wake or a turn start that explicitly keeps the card open does not sweep it.
     expect(resolved([oldQuestion, turnCompleted, silentStart])).toEqual(["ask-old-1"]);
+    expect(resolved([oldQuestion, turnCompleted, liveStampedStart])).toEqual(["ask-old-1"]);
     // A later non-silent turn sweeps it unless the host summary actively claims it.
     expect(resolved([oldQuestion, turnCompleted, nextTurnStart])).toEqual([]);
     expect(resolved([oldQuestion, turnCompleted, nextTurnStart], { pendingInputItemId: "ask-old-1" }))

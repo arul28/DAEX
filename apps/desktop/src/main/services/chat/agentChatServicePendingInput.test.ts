@@ -1687,6 +1687,7 @@ describe("createAgentChatService", () => {
       const first = createService();
       const superseded = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       const gone = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const unreadableAtLoad = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
       fs.mkdirSync(transcriptDir, { recursive: true });
       const cardId = "superseded-card-1";
@@ -1737,6 +1738,11 @@ describe("createAgentChatService", () => {
         goneRow.attentionRequestedAt = "2026-12-23T08:15:00.000Z";
       }
 
+      const unreadableGzPath = path.join(transcriptDir, `${unreadableAtLoad.id}.jsonl.gz`);
+      fs.rmSync(path.join(transcriptDir, `${unreadableAtLoad.id}.jsonl`), { force: true });
+      fs.writeFileSync(unreadableGzPath, Buffer.from("not-valid-gzip"));
+      writePersistedChatState(unreadableAtLoad.id, { ...readPersistedChatState(unreadableAtLoad.id), awaitingInput: true, eventSequence: 2 });
+
       const afterEvents: AgentChatEventEnvelope[] = [];
       const restarted = createService({
         laneService: first.laneService,
@@ -1749,6 +1755,23 @@ describe("createAgentChatService", () => {
       const roster = await restarted.listRosterLiveSessions();
       expect(roster.find((entry) => entry.sessionId === gone.id)?.awaitingInput).not.toBe(true);
       expect(first.sessionService.get(gone.id)?.attentionSource).not.toBe("provider_structured");
+
+      // An unreadable transcript at load keeps awaitingInput in memory, then clears both
+      // summary and roster once the transcript becomes readable with no open card.
+      restarted.listPendingInputs({ sessionId: unreadableAtLoad.id });
+      await expect(restarted.getSessionSummary(unreadableAtLoad.id)).resolves.toMatchObject({ awaitingInput: true });
+      expect((await restarted.listRosterLiveSessions()).find((entry) => entry.sessionId === unreadableAtLoad.id)?.awaitingInput).toBe(true);
+      fs.rmSync(unreadableGzPath, { force: true });
+      fs.writeFileSync(
+        path.join(transcriptDir, `${unreadableAtLoad.id}.jsonl`),
+        [
+          { sessionId: unreadableAtLoad.id, timestamp: "2026-12-23T08:15:00.000Z", sequence: 1, event: { type: "approval_request", itemId: "resolved-later", kind: "tool_call", description: "Done", turnId: "turn-1" } },
+          { sessionId: unreadableAtLoad.id, timestamp: "2026-12-23T08:15:02.000Z", sequence: 2, event: { type: "pending_input_resolved", itemId: "resolved-later", resolution: "accepted", turnId: "turn-1" } },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        "utf8",
+      );
+      await expect(restarted.getSessionSummary(unreadableAtLoad.id)).resolves.not.toMatchObject({ awaitingInput: true });
+      expect((await restarted.listRosterLiveSessions()).find((entry) => entry.sessionId === unreadableAtLoad.id)?.awaitingInput).not.toBe(true);
 
       // Starting a new turn (e.g. side-chat delivery) closes the superseded card cleanly with a receipt.
       await restarted.sendMessage({ sessionId: superseded.id, text: "Side chat update: proceed anyway." }, { awaitDispatch: true });
@@ -1872,6 +1895,106 @@ describe("createAgentChatService", () => {
 
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();
+    });
+
+    it("preserves a live DAEX question card across a Claude idle turn, window trimming, sync resume, and restart", async () => {
+      installRealTranscriptParser();
+      const events: AgentChatEventEnvelope[] = [];
+      let resolveInit!: () => void;
+      const initYielded = new Promise<void>((resolve) => { resolveInit = resolve; });
+      let finishTurn1!: () => void;
+      const turn1Gate = new Promise<void>((resolve) => { finishTurn1 = resolve; });
+      let startIdle!: () => void;
+      const idleGate = new Promise<void>((resolve) => { startIdle = resolve; });
+      let closeStream!: () => void;
+      const streamDone = new Promise<void>((resolve) => { closeStream = resolve; });
+      const usage = { input_tokens: 1, output_tokens: 1 };
+
+      const stream = vi.fn(() => (async function* () {
+        yield { type: "system", subtype: "init", session_id: "sdk-live-idle-1", slash_commands: [] };
+        resolveInit();
+        await turn1Gate;
+        yield { type: "assistant", uuid: "a1", message: { id: "m1", content: [{ type: "text", text: "Asked; ending turn 1" }], usage } };
+        yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-live-idle-1", usage };
+        await idleGate;
+        for (let i = 0; i < 12; i += 1) {
+          yield { type: "assistant", uuid: `idle-${i}`, message: { id: `idle-m${i}`, content: [{ type: "tool_use", id: `tool-${i}`, name: "Bash", input: { command: `echo ${i}` } }], usage } };
+          yield { type: "user", message: { content: [{ type: "tool_result", tool_use_id: `tool-${i}`, content: `ok-${i}` }] } };
+        }
+        yield { type: "assistant", uuid: "idle-end", message: { id: "idle-m-end", content: [{ type: "text", text: "Finished idle work" }], usage } };
+        yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-live-idle-1", usage };
+        await streamDone;
+      })());
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream,
+        close: vi.fn(() => closeStream()),
+        sessionId: "sdk-live-idle-1",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as never);
+
+      const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5" });
+      const turnPromise = first.service.runSessionTurn({ sessionId: session.id, text: "Start work" });
+      await initYielded;
+      await waitForEvent(events, (entry): entry is AgentChatEventEnvelope => entry.event.type === "status" && entry.event.turnStatus === "started");
+
+      const askPromise = first.service.requestChatInput({ chatSessionId: session.id, title: "Choose route", body: "Which approach?" });
+      const cardEvent = await waitForEvent(
+        events,
+        (entry): entry is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }> } =>
+          entry.event.type === "approval_request",
+      );
+      const cardItemId = cardEvent.event.itemId;
+      finishTurn1();
+      await turnPromise;
+      expect(first.service.listPendingInputs({ sessionId: session.id }).requests.map((r) => r.itemId)).toEqual([cardItemId]);
+
+      startIdle();
+      await waitForEvent(events, (entry): entry is AgentChatEventEnvelope =>
+        entry.event.type === "done" && typeof entry.event.turnId === "string" && entry.event.turnId.startsWith("claude-idle-"));
+
+      const idleStarted = events.find((entry) =>
+        entry.event.type === "status" && entry.event.turnStatus === "started" && String(entry.event.turnId ?? "").startsWith("claude-idle-"));
+      expect(idleStarted?.event.type === "status" ? idleStarted.event.openPendingInputItemIds : undefined).toEqual([cardItemId]);
+
+      const hasCard = (list: readonly AgentChatEventEnvelope[] | undefined): boolean =>
+        Boolean(list?.some((entry) => entry.event.type === "approval_request" && entry.event.itemId === cardItemId));
+      await expect(first.service.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true, pendingInputItemId: cardItemId });
+      expect(hasCard((await first.service.getChatEventHistory(session.id, { maxEvents: 10 })).events)).toBe(true);
+      expect(hasCard((await first.service.getChatEventHistory(session.id, { maxEvents: 10, separatePinnedEvents: true })).pinnedEvents)).toBe(true);
+      expect(hasCard(await first.service.listUnresolvedPendingInputEnvelopes(session.id))).toBe(true);
+
+      // Simulate brain restart with the flushed transcript & awaitingInput:true still on disk.
+      await flushAllQueuedTranscriptWrites();
+      expect(readPersistedChatState(session.id)?.awaitingInput).toBe(true);
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "sdk-live-idle-1", slash_commands: [] };
+          yield { type: "assistant", uuid: "after-1", message: { id: "after-m1", content: [{ type: "text", text: "Got your answer." }], usage } };
+          yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-live-idle-1", usage };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-live-idle-1",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as never);
+
+      const restarted = createService({ laneService: first.laneService, sessionService: first.sessionService, onEvent: (e: AgentChatEventEnvelope) => afterEvents.push(e) }).service;
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true, pendingInputItemId: cardItemId });
+      await restarted.respondToInput({ sessionId: session.id, itemId: cardItemId, decision: "accept", answers: { answer: "Option A" } });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "user_message", text: expect.stringContaining("Option A"), metadata: { pendingInputAnswer: { itemId: cardItemId } } }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: cardItemId, resolution: "accepted" }),
+      }));
+      restarted.forceDisposeAll();
+      closeStream();
+      first.service.forceDisposeAll();
+      await askPromise.catch(() => {});
     });
   });
 });

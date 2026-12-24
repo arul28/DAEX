@@ -3,7 +3,10 @@ import {
   parseAgentChatTranscript,
   parseTranscriptLineEnvelope,
 } from "../../../shared/chatTranscript";
-import { pendingInputSupersededByTurnStart } from "../../../shared/chatPendingInputRetention";
+import {
+  pendingInputSupersededByTurnStart,
+  turnStartOpenPendingInputItemIds,
+} from "../../../shared/chatPendingInputRetention";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   readHistoryFileRange,
@@ -1070,8 +1073,10 @@ export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
         const itemId = typeof event.targetItemId === "string" ? event.targetItemId.trim() : "";
         if (itemId.length) unresolved.delete(itemId);
       } else if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
+        const openItemIds = turnStartOpenPendingInputItemIds(event);
         for (const [itemId, card] of unresolved) {
-          if (pendingInputSupersededByTurnStart(card, event.turnId)) {
+          if (openItemIds?.has(itemId)) continue;
+          if (pendingInputSupersededByTurnStart(card, event.turnId, openItemIds)) {
             unresolved.delete(itemId);
           }
         }

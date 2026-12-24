@@ -194,12 +194,13 @@ struct ChatThreadTimelineFold {
         sweep(itemId)
       case .status(let turnStatus, _, let turnId):
         if turnStatus == "started", envelope.statusSilentTurn != true {
-          for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) {
+          let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
+          for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
             if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
               sweep(itemId)
             }
           }
-          for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) {
+          for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
             if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
               sweep(itemId)
             }

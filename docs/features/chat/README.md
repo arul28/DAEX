@@ -187,7 +187,9 @@ failure remains inspectable in the work log.
   (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes) receive
   open cards on open; paging older history in an attached pane also re-derives
   pending inputs. Old receiptless cards superseded by a later non-silent turn
-  start are swept unless the host's `pendingInputItemId` claims them.
+  start are swept unless the turn start stamped them in
+  `openPendingInputItemIds` (cards still live when a background idle turn or
+  scheduled wake began) or the host's `pendingInputItemId` claims them.
 - **No phantom "Needs you" when a card is gone.** Without a live runtime waiter,
   a restart-preserved wait (`awaitingInputAtLoad` / `persisted.awaitingInput`)
   only holds while an unresolved blocking card actually exists in the

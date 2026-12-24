@@ -33,17 +33,52 @@ export function pendingInputRequestOutlivesTurnStart(
 }
 
 /**
+ * Pending-input `itemId`s explicitly kept open by the host when a non-silent
+ * `status: started` turn began (e.g. a live DAEX `requestChatInput` or Codex
+ * plan card while an idle background turn or scheduled wake starts).
+ */
+export function turnStartOpenPendingInputItemIds(
+  event: Record<string, unknown> | null | undefined,
+): ReadonlySet<string> | null {
+  const raw = event && typeof event === "object"
+    ? (event as { openPendingInputItemIds?: unknown }).openPendingInputItemIds
+    : undefined;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const set = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length > 0) set.add(trimmed);
+  }
+  return set.size > 0 ? set : null;
+}
+
+/**
  * True when a non-silent turn start (`status: started`) supersedes an earlier
  * card from a previous turn (different or missing `turnId`). Cards that
- * intentionally outlive later turns (`pendingInputRequestOutlivesTurnStart`)
- * are never superseded.
+ * intentionally outlive later turns (`pendingInputRequestOutlivesTurnStart`) or
+ * were explicitly stamped in `status.openPendingInputItemIds` are never
+ * superseded.
  */
 export function pendingInputRequestSupersededByTurnStart(
   request: PendingInputRequest | Record<string, unknown> | null | undefined,
   fallbackTurnId: string | null | undefined,
   startedTurnId: string | null | undefined,
+  openItemIds?: ReadonlySet<string> | null,
+  fallbackItemId?: string | null,
 ): boolean {
   if (pendingInputRequestOutlivesTurnStart(request)) return false;
+  if (openItemIds && openItemIds.size > 0) {
+    const rawItemId = request && typeof request === "object" && !Array.isArray(request)
+      ? ((request as Record<string, unknown>).itemId ?? (request as Record<string, unknown>).requestId)
+      : undefined;
+    const cardItemId = typeof rawItemId === "string" && rawItemId.trim().length
+      ? rawItemId.trim()
+      : typeof fallbackItemId === "string" && fallbackItemId.trim().length
+        ? fallbackItemId.trim()
+        : null;
+    if (cardItemId && openItemIds.has(cardItemId)) return false;
+  }
   const rawCardTurnId = request && typeof request === "object" && !Array.isArray(request)
     ? (request as Record<string, unknown>).turnId
     : undefined;
@@ -76,6 +111,7 @@ export function pendingInputEnvelopeOutlivesTurnStart(
 export function pendingInputSupersededByTurnStart(
   cardEnvelope: AgentChatEventEnvelope,
   startedTurnId: string | null | undefined,
+  openItemIds?: ReadonlySet<string> | null,
 ): boolean {
   if (!isPendingInputRequestEnvelope(cardEnvelope)) return false;
   const detail = cardEnvelope.event.type === "approval_request" ? cardEnvelope.event.detail : undefined;
@@ -86,6 +122,8 @@ export function pendingInputSupersededByTurnStart(
     request && typeof request === "object" && !Array.isArray(request) ? request as Record<string, unknown> : null,
     cardEnvelope.event.turnId,
     startedTurnId,
+    openItemIds,
+    cardEnvelope.event.itemId,
   );
 }
 
@@ -133,8 +171,10 @@ export function unresolvedApprovalRequestEnvelopes(
       continue;
     }
     if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
+      const openItemIds = turnStartOpenPendingInputItemIds(event);
       for (const [itemId, card] of unresolved) {
-        if (pendingInputSupersededByTurnStart(card, event.turnId)) {
+        if (openItemIds?.has(itemId)) continue;
+        if (pendingInputSupersededByTurnStart(card, event.turnId, openItemIds)) {
           unresolved.delete(itemId);
         }
       }
