@@ -93863,6 +93863,9 @@ export function createAgentChatService(args: {
         endLoadedWait(liveManaged);
         clearWaitingOnYouAttention(liveManaged);
         persistChatState(liveManaged);
+        if (liveManaged.deferredChildNotes?.length && continueAfterThisRestart()) {
+          scheduleChildNotes(liveManaged);
+        }
       }
       if (row.attentionSource === "provider_structured") {
         sessionService.clearAttentionRequest(row.id, "provider_structured");
