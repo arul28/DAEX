@@ -18,7 +18,7 @@ import {
   type ModelRegistryEnv,
 } from "../src/modelRegistry";
 import { isModelRegistrySnapshot, type ModelRegistrySnapshot } from "../../desktop/src/shared/routerRegistry";
-import { FakeD1Database } from "./fakeD1";
+import { DirectoryD1 } from "./directoryD1";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 
 /**
@@ -255,17 +255,17 @@ function sources(overrides: Partial<Record<"models" | "leaderboard" | "agents" |
   return { fetchImpl, calls };
 }
 
-function makeEnv(overrides: Partial<ModelRegistryEnv> = {}): ModelRegistryEnv & { DB: FakeD1Database } {
+function makeEnv(overrides: Partial<ModelRegistryEnv> = {}): ModelRegistryEnv & { DB: DirectoryD1 } {
   return {
-    DB: new FakeD1Database(),
+    DB: new DirectoryD1(),
     CLERK_JWKS_URL: jwksEndpoint(),
     CLERK_ISSUER: ISSUER,
     CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
     ...overrides,
-  } as ModelRegistryEnv & { DB: FakeD1Database };
+  } as ModelRegistryEnv & { DB: DirectoryD1 };
 }
 
-function newest(env: { DB: FakeD1Database }): ModelRegistrySnapshot {
+function newest(env: { DB: DirectoryD1 }): ModelRegistrySnapshot {
   return JSON.parse(env.DB.modelRegistrySnapshots.at(-1)!.body) as ModelRegistrySnapshot;
 }
 
@@ -380,7 +380,7 @@ describe("runModelRegistryCron", () => {
     await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources().fetchImpl });
     const stored = env.DB.modelRegistrySnapshots.at(-1)!;
     const { listings: _listings, ...before } = JSON.parse(stored.body) as ModelRegistrySnapshot;
-    stored.body = JSON.stringify(before);
+    env.DB.write("update model_registry_snapshots set body = ? where id = ?", JSON.stringify(before), stored.id);
 
     const down = sources({ modelsDev: 500 });
     const ran: number[] = [];

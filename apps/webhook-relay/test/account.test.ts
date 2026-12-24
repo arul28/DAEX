@@ -1,6 +1,7 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { clearGitHubRepoAuthCacheForTests, handleRequest, verifyAccountToken, type RelayEnv } from "../src/relay";
+import { sqliteD1 } from "./sqliteD1";
 
 type RepositoryRow = {
   repository_key: string;
@@ -18,7 +19,6 @@ type RepositoryRow = {
 };
 
 type GitHubEventRow = {
-  event_seq: number;
   event_id: string;
   github_event: string;
   github_delivery: string | null;
@@ -40,7 +40,6 @@ type LinearOrganizationRow = {
 };
 
 type LinearEventRow = {
-  event_seq: number;
   org_id: string;
   event_id: string;
   event_type: string;
@@ -50,228 +49,29 @@ type LinearEventRow = {
   account_id: string | null;
 };
 
-class FakeStatement {
-  private values: unknown[] = [];
+/** The relay's D1 on the real schema, with the stored rows the assertions read as properties. */
+class AccountD1 {
+  private readonly data = sqliteD1();
 
-  constructor(
-    private readonly sql: string,
-    private readonly db: FakeAccountD1,
-  ) {}
+  readonly prepare = this.data.DB.prepare;
+  readonly batch = this.data.DB.batch;
+  readonly insert = this.data.insert;
+  readonly write = this.data.exec;
 
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
+  get repositories() {
+    return this.data.stored<RepositoryRow>("github_app_repositories");
   }
 
-  async first<T>(): Promise<T | null> {
-    return this.db.first<T>(this.sql, this.values);
+  get githubEvents() {
+    return this.data.stored<GitHubEventRow>("github_events");
   }
 
-  async all<T>(): Promise<{ results: T[] }> {
-    return { results: this.db.all<T>(this.sql, this.values) };
+  get linearOrganizations() {
+    return this.data.stored<LinearOrganizationRow>("linear_organizations");
   }
 
-  async run(): Promise<{ success: boolean }> {
-    this.db.run(this.sql, this.values);
-    return { success: true };
-  }
-}
-
-class FakeAccountD1 {
-  repositories: RepositoryRow[] = [];
-  githubEvents: GitHubEventRow[] = [];
-  linearOrganizations: LinearOrganizationRow[] = [];
-  linearEvents: LinearEventRow[] = [];
-
-  prepare(sql: string): FakeStatement {
-    return new FakeStatement(sql, this);
-  }
-
-  first<T>(sql: string, values: unknown[]): T | null {
-    if (sql.includes("json_extract(payload_json, '$.hook.events')") || sql.includes("where github_event = 'meta'")) {
-      return null;
-    }
-    if (sql.includes("from github_app_repositories")) {
-      const repositoryKey = String(values[0]);
-      const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
-      if (!row || (sql.includes("installed = 1") && row.installed !== 1)) return null;
-      return (sql.includes("select account_id")
-        ? { account_id: row.account_id, account_verified_at: row.account_verified_at }
-        : row) as T;
-    }
-    if (sql.includes("select webhook_secret") && sql.includes("from linear_organizations")) {
-      const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
-      return row ? ({ webhook_secret: row.webhook_secret, account_id: row.account_id } as T) : null;
-    }
-    if (sql.includes("select account_id") && sql.includes("from linear_organizations")) {
-      const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
-      return row
-        ? ({ account_id: row.account_id, account_verified_at: row.account_verified_at } as T)
-        : null;
-    }
-    if (sql.includes("from github_events")) {
-      const repositoryFullName = String(values[0]).toLowerCase();
-      const accountId = sql.includes("account_id = ?") ? String(values[1]) : null;
-      const eventId = String(values.at(-1));
-      const row = this.githubEvents.find((entry) => (
-        entry.repository_full_name.toLowerCase() === repositoryFullName
-        && entry.event_id === eventId
-        && (accountId == null || entry.account_id === accountId)
-      ));
-      return row ? ({ event_seq: row.event_seq, event_id: row.event_id } as T) : null;
-    }
-    if (sql.includes("from linear_events")) {
-      const organizationId = String(values[0]);
-      const accountId = sql.includes("account_id = ?") ? String(values[1]) : null;
-      const eventId = String(values.at(-1));
-      const row = this.linearEvents.find((entry) => (
-        entry.org_id === organizationId
-        && entry.event_id === eventId
-        && (accountId == null || entry.account_id === accountId)
-      ));
-      return row ? ({ event_seq: row.event_seq, event_id: row.event_id } as T) : null;
-    }
-    return null;
-  }
-
-  all<T>(sql: string, values: unknown[]): T[] {
-    if (sql.includes("from github_app_repositories")) {
-      const accountId = String(values[0]);
-      return this.repositories
-        .filter((row) => row.account_id === accountId)
-        .sort((left, right) => left.repository_full_name.localeCompare(right.repository_full_name)) as T[];
-    }
-    if (sql.includes("from github_events")) {
-      const repositoryFullName = String(values[0]).toLowerCase();
-      const accountId = sql.includes("account_id = ?") ? String(values[1]) : null;
-      const limit = Number(values.at(-1));
-      return this.githubEvents
-        .filter((row) => (
-          row.repository_full_name.toLowerCase() === repositoryFullName
-          && (accountId == null || row.account_id === accountId)
-        ))
-        .sort((left, right) => right.event_seq - left.event_seq)
-        .slice(0, limit) as T[];
-    }
-    if (sql.includes("from linear_organizations")) {
-      const accountId = String(values[0]);
-      return this.linearOrganizations.filter((row) => row.account_id === accountId) as T[];
-    }
-    if (sql.includes("from linear_events")) {
-      const organizationId = String(values[0]);
-      const accountId = sql.includes("account_id = ?") ? String(values[1]) : null;
-      const limit = Number(values.at(-1));
-      return this.linearEvents
-        .filter((row) => row.org_id === organizationId && (accountId == null || row.account_id === accountId))
-        .sort((left, right) => right.event_seq - left.event_seq)
-        .slice(0, limit) as T[];
-    }
-    return [];
-  }
-
-  run(sql: string, values: unknown[]): void {
-    if (sql.includes("insert into linear_organizations")) {
-      const [organizationId, secret, registeredAt, updatedAt, accountId, verifiedAt] = values;
-      const existing = this.linearOrganizations.find((row) => row.org_id === organizationId);
-      if (existing) {
-        existing.webhook_secret = String(secret);
-        existing.updated_at = String(updatedAt);
-        if (
-          existing.account_id == null
-          && accountId != null
-          && existing.unlinked_account_id !== String(accountId)
-        ) {
-          existing.account_id = String(accountId);
-          existing.account_verified_at = verifiedAt == null ? null : String(verifiedAt);
-          existing.unlinked_account_id = null;
-        } else if (accountId != null && existing.account_id === String(accountId)) {
-          existing.account_verified_at = verifiedAt == null ? existing.account_verified_at : String(verifiedAt);
-        }
-      } else {
-        this.linearOrganizations.push({
-          org_id: String(organizationId),
-          webhook_secret: String(secret),
-          registered_at: String(registeredAt),
-          updated_at: String(updatedAt),
-          account_id: accountId == null ? null : String(accountId),
-          account_verified_at: verifiedAt == null ? null : String(verifiedAt),
-          unlinked_account_id: null,
-        });
-      }
-      return;
-    }
-    if (sql.includes("update github_app_repositories set account_verified_at = ?")) {
-      const [verifiedAt, repositoryKey, accountId] = values;
-      const row = this.repositories.find((entry) => entry.repository_key === String(repositoryKey));
-      if (row && row.account_id === String(accountId)) {
-        row.account_verified_at = String(verifiedAt);
-      }
-      return;
-    }
-    if (sql.includes("update linear_organizations set account_verified_at = ?")) {
-      const [verifiedAt, orgId, accountId] = values;
-      const row = this.linearOrganizations.find((entry) => entry.org_id === String(orgId));
-      if (row && row.account_id === String(accountId)) {
-        row.account_verified_at = String(verifiedAt);
-      }
-      return;
-    }
-    if (sql.includes("update github_app_repositories set account_id = ?")) {
-      const accountId = values[0];
-      const verifiedAt = sql.includes("account_verified_at = ?") ? String(values[1]) : null;
-      const repositoryKey = sql.includes("account_verified_at = ?") ? values[2] : values[1];
-      const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
-      if (row && row.account_id == null && row.unlinked_account_id !== String(accountId)) {
-        row.account_id = String(accountId);
-        row.account_verified_at = verifiedAt;
-        row.unlinked_account_id = null;
-      }
-      return;
-    }
-    if (sql.includes("update github_events") && sql.includes("set account_id = ?")) {
-      const [accountId, repositoryFullName, repositoryKey, mappedAccountId] = values;
-      const repository = this.repositories.find((entry) => entry.repository_key === repositoryKey);
-      if (repository?.account_id !== mappedAccountId) return;
-      for (const row of this.githubEvents) {
-        if (row.account_id == null && row.repository_full_name.toLowerCase() === String(repositoryFullName).toLowerCase()) {
-          row.account_id = String(accountId);
-        }
-      }
-      return;
-    }
-    if (sql.includes("update linear_events") && sql.includes("set account_id = ?")) {
-      const [accountId, organizationId, mappedOrganizationId, mappedAccountId] = values;
-      const organization = this.linearOrganizations.find((row) => row.org_id === mappedOrganizationId);
-      if (organization?.account_id !== mappedAccountId) return;
-      for (const row of this.linearEvents) {
-        if (row.account_id == null && row.org_id === organizationId) row.account_id = String(accountId);
-      }
-      return;
-    }
-    if (sql.includes("set unlinked_account_id = account_id, account_id = null")) {
-      const accountId = String(values[0]);
-      const rows = sql.includes("github_app_repositories") ? this.repositories : this.linearOrganizations;
-      for (const row of rows) {
-        if (row.account_id === accountId) {
-          row.unlinked_account_id = accountId;
-          row.account_id = null;
-        }
-      }
-      return;
-    }
-    if (sql.includes("set account_id = null where account_id = ?")) {
-      const accountId = String(values[0]);
-      const rows = sql.includes("github_app_repositories")
-        ? this.repositories
-        : sql.includes("github_events")
-          ? this.githubEvents
-          : sql.includes("linear_organizations")
-            ? this.linearOrganizations
-            : this.linearEvents;
-      for (const row of rows) {
-        if (row.account_id === accountId) row.account_id = null;
-      }
-    }
+  get linearEvents() {
+    return this.data.stored<LinearEventRow>("linear_events");
   }
 }
 
@@ -319,20 +119,20 @@ async function mintToken(
   return token.sign(signingKey);
 }
 
-function makeEnv(): RelayEnv & { DB: FakeAccountD1 } {
+function makeEnv(): RelayEnv & { DB: AccountD1 } {
   return {
-    DB: new FakeAccountD1(),
+    DB: new AccountD1(),
     GITHUB_WEBHOOK_SECRET: "github-secret",
     GITHUB_API_BASE_URL: "https://github.test",
     LINEAR_API_BASE_URL: "https://linear.test/graphql",
     CLERK_JWKS_URL: jwksUrl,
     CLERK_ISSUER: ISSUER,
     CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
-  } as unknown as RelayEnv & { DB: FakeAccountD1 };
+  } as unknown as RelayEnv & { DB: AccountD1 };
 }
 
-function seedRepository(db: FakeAccountD1, accountId: string | null): void {
-  db.repositories.push({
+function seedRepository(db: AccountD1, accountId: string | null): void {
+  db.insert("github_app_repositories", {
     repository_key: "acme/repo",
     repository_full_name: "acme/repo",
     owner: "acme",
@@ -342,12 +142,13 @@ function seedRepository(db: FakeAccountD1, accountId: string | null): void {
     installed: 1,
     last_seen_at: "2026-07-15T00:00:00.000Z",
     removed_at: null,
+    source_event: "installation",
     account_id: accountId,
     account_verified_at: accountId ? new Date().toISOString() : null,
     unlinked_account_id: null,
   });
-  db.githubEvents.push({
-    event_seq: 1,
+  db.insert("github_events", {
+    project_id: "github-app",
     event_id: "github-delivery-1",
     github_event: "pull_request",
     github_delivery: "github-delivery-1",
@@ -359,8 +160,8 @@ function seedRepository(db: FakeAccountD1, accountId: string | null): void {
   });
 }
 
-function seedLinear(db: FakeAccountD1, accountId: string | null): void {
-  db.linearOrganizations.push({
+function seedLinear(db: AccountD1, accountId: string | null): void {
+  db.insert("linear_organizations", {
     org_id: "org-1",
     webhook_secret: "linear-secret",
     registered_at: "2026-07-15T00:00:00.000Z",
@@ -369,8 +170,7 @@ function seedLinear(db: FakeAccountD1, accountId: string | null): void {
     account_verified_at: accountId ? new Date().toISOString() : null,
     unlinked_account_id: null,
   });
-  db.linearEvents.push({
-    event_seq: 1,
+  db.insert("linear_events", {
     org_id: "org-1",
     event_id: "linear-delivery-1",
     event_type: "Issue",
@@ -557,8 +357,7 @@ describe("account integration re-keying", () => {
   it("stamps account mappings, isolates account lists, supports both auth keys, and revokes only account access", async () => {
     const env = makeEnv();
     seedRepository(env.DB, null);
-    env.DB.linearEvents.push({
-      event_seq: 1,
+    env.DB.insert("linear_events", {
       org_id: "org-1",
       event_id: "linear-delivery-1",
       event_type: "Issue",
@@ -587,16 +386,14 @@ describe("account integration re-keying", () => {
     expect(env.DB.githubEvents[0]?.account_id).toBe("user_1");
     expect(env.DB.linearOrganizations[0]?.account_id).toBe("user_1");
     expect(env.DB.linearEvents[0]?.account_id).toBe("user_1");
-    env.DB.githubEvents.push({
+    env.DB.insert("github_events", {
       ...env.DB.githubEvents[0]!,
-      event_seq: 2,
       event_id: "github-delivery-other-account",
       github_delivery: "github-delivery-other-account",
       account_id: "user_2",
     });
-    env.DB.linearEvents.push({
+    env.DB.insert("linear_events", {
       ...env.DB.linearEvents[0]!,
-      event_seq: 2,
       event_id: "linear-delivery-other-account",
       account_id: "user_2",
     });
@@ -745,8 +542,7 @@ describe("account integration re-keying", () => {
   it("does not authorize account event reads after the GitHub App is removed", async () => {
     const env = makeEnv();
     seedRepository(env.DB, "user_1");
-    env.DB.repositories[0]!.installed = 0;
-    env.DB.repositories[0]!.removed_at = "2026-07-15T00:00:00.000Z";
+    env.DB.write("update github_app_repositories set installed = 0, removed_at = '2026-07-15T00:00:00.000Z'");
     stubLegacyApis();
     const accountToken = await mintToken("user_1");
     const providerCallsBeforeRead = vi.mocked(fetch).mock.calls.length;
@@ -770,10 +566,8 @@ describe("account integration re-keying", () => {
     // Expire both mappings (even if webhook-updated `last_seen_at` / `updated_at` are fresh).
     const staleTimestamp = new Date(Date.now() - 7 * 60 * 60_000).toISOString();
     const freshWebhookTimestamp = new Date().toISOString();
-    env.DB.repositories[0]!.account_verified_at = null;
-    env.DB.repositories[0]!.last_seen_at = freshWebhookTimestamp;
-    env.DB.linearOrganizations[0]!.account_verified_at = staleTimestamp;
-    env.DB.linearOrganizations[0]!.updated_at = freshWebhookTimestamp;
+    env.DB.write("update github_app_repositories set account_verified_at = null, last_seen_at = ?", freshWebhookTimestamp);
+    env.DB.write("update linear_organizations set account_verified_at = ?, updated_at = ?", staleTimestamp, freshWebhookTimestamp);
 
     // Account-only reads must fail closed once unverified/expired.
     expect((await handleRequest(request("/github/repos/acme/repo/events", { accountToken }), env)).status).toBe(401);
