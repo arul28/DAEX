@@ -78,6 +78,8 @@ struct PendingSessionSettleIntent: Equatable {
   /// commands for one session can be queued together, and the first replay's
   /// completion must not resolve the second's intent.
   fileprivate var queuedOperationId: String?
+  /// Set when the account took the change for a computer that isn't awake.
+  fileprivate var acceptedByAccount = false
 
   struct Baseline: Equatable {
     var settledAt: String?
@@ -207,6 +209,24 @@ struct PendingSessionSettleStates: Equatable {
     return nextToken
   }
 
+  /// The account took this change while the session's own computer sleeps. The
+  /// computer has not seen it, so it stays outstanding, also across a project
+  /// or computer switch, until `startAccountWindows` sees that computer again.
+  mutating func markAcceptedByAccount(for sessionId: String, token: UInt64) {
+    guard intents[sessionId]?.token == token else { return }
+    intents[sessionId]?.acceptedByAccount = true
+  }
+
+  /// Rows read from a live host: their computer is back and makes the change
+  /// itself now, so each becomes an ordinary intent that waits for its row.
+  mutating func startAccountWindows(for sessions: [TerminalSessionSummary], uptime: TimeInterval) {
+    for session in sessions where intents[session.id]?.acceptedByAccount == true {
+      intents[session.id]?.acceptedByAccount = false
+      intents[session.id]?.awaitingResponse = false
+      intents[session.id]?.startedAtUptime = uptime
+    }
+  }
+
   /// Drop an intent because its command failed. The row snaps back to whatever
   /// the host actually has, which is the honest answer.
   ///
@@ -264,8 +284,11 @@ struct PendingSessionSettleStates: Equatable {
   /// Forget everything in flight — used when the ground the overlay refers to
   /// moves, e.g. a project or host switch, where the session ids it holds no
   /// longer describe what is on screen.
-  mutating func removeAll() {
-    intents.removeAll()
+  ///
+  /// `keepingAccountAccepted` for a project switch: the account holds those
+  /// changes, so coming back must still show them.
+  mutating func removeAll(keepingAccountAccepted: Bool = false) {
+    intents = keepingAccountAccepted ? intents.filter { $0.value.acceptedByAccount } : [:]
   }
 
   /// Hold every deadline open because the host is unreachable.

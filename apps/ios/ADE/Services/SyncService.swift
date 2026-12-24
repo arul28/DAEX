@@ -9220,7 +9220,7 @@ final class SyncService: ObservableObject {
     let scopeChanged = previousProjectId != nextProjectId || previousRootPath != nextRootPath
     if scopeChanged {
       resetCtoAttentionForProjectScopeChange()
-      resetPendingSessionSettleStates()
+      resetPendingSessionSettleStates(keepingAccountAccepted: true)
       resetPendingAttentionClearStates()
       cancelAllTerminalSnapshotRecovery()
       terminalStream.requestTokens.removeAll()
@@ -16143,7 +16143,7 @@ final class SyncService: ObservableObject {
     // are local guesses about lifecycle columns, while this is host state the
     // database round-trip dropped. Keeping it ahead of the early return is what
     // makes the chip survive a quiet phone with no overlays in flight.
-    let sessions = applyAccountSettles(to: applySessionParentIdentityKeys(to: rows))
+    let sessions = applySessionParentIdentityKeys(to: rows)
     guard !pendingSessionOverlaysAreEmpty else { return sessions }
     prunePendingSessionOverlays(against: sessions)
     // Settle first, attention second. The two write disjoint column sets, and
@@ -16159,8 +16159,7 @@ final class SyncService: ObservableObject {
   }
 
   private func overlayLocalSession(_ row: TerminalSessionSummary) -> TerminalSessionSummary {
-    let identified = applySessionParentIdentityKey(to: row)
-    let session = applyAccountSettles(to: [identified]).first ?? identified
+    let session = applySessionParentIdentityKey(to: row)
     guard !pendingSessionOverlaysAreEmpty else { return session }
     prunePendingSessionOverlays(against: [session])
     return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: session))
@@ -16295,6 +16294,8 @@ final class SyncService: ObservableObject {
     // looking calm for as long as the phone stayed offline.
     if !canSendLiveRequests() {
       pendingSessionSettleStates.holdBackstop(uptime: uptime)
+    } else {
+      pendingSessionSettleStates.startAccountWindows(for: sessions, uptime: uptime)
     }
     var repaint = pendingSessionSettleStates.prune(against: sessions, uptime: uptime)
     if pendingAttentionClearStates.prune(against: sessions, uptime: uptime) {
@@ -17171,11 +17172,6 @@ final class SyncService: ObservableObject {
   /// immediate without a replicating write. Never persisted.
   private var pendingSessionSettleStates = PendingSessionSettleStates()
 
-  /// Settles the account took while the chat's own computer slept, until that
-  /// computer is back. Unlike the ones above, a project switch keeps them: the
-  /// account has the change. Never persisted.
-  var accountSettles: [String: PendingSessionSettleIntent] = [:]
-
   /// The local session overlays that promise a staleness deadline, and so need a
   /// timer to keep that promise. Two today; the sweeper below is written once
   /// for both rather than transcribed per overlay, which is how the two copies
@@ -17298,7 +17294,7 @@ final class SyncService: ObservableObject {
     }
   }
 
-  private func resetPendingSessionSettleStates() {
+  func resetPendingSessionSettleStates(keepingAccountAccepted: Bool = false) {
     // Cancelling here is the deliberate half of unifying the two resets: the
     // attention-clear reset always did, this one did not, and "did not" was the
     // wrong side. A reset empties the map, so the armed timer can only wake,
@@ -17306,7 +17302,8 @@ final class SyncService: ObservableObject {
     // down. On the unpair path that read happens against a host that is gone.
     cancelSessionOverlayBackstopSweep(.settle)
     guard !pendingSessionSettleStates.isEmpty else { return }
-    pendingSessionSettleStates.removeAll()
+    pendingSessionSettleStates.removeAll(keepingAccountAccepted: keepingAccountAccepted)
+    scheduleSessionOverlayBackstopSweep(.settle)
     // The project-switch caller reloads everything anyway; the unpair caller
     // does not, so repaint here rather than relying on the caller.
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
@@ -17625,7 +17622,7 @@ final class SyncService: ObservableObject {
       timestamp: iso8601WithFractionalSecondsFormatter.string(from: Date())
     )
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: true) {
-      rememberAccountSettle(intent, for: sessionId)
+      showAccountSettle(intent, for: sessionId)
       return
     }
     var args: [String: Any] = ["sessionIds": [sessionId]]
@@ -17655,7 +17652,7 @@ final class SyncService: ObservableObject {
   func unsettleSession(sessionId: String) async throws {
     let intent = PendingSessionSettleIntent.unsettle(uptime: ProcessInfo.processInfo.systemUptime)
     if try await settleSavedCloudChatIfApplicable(sessionId: sessionId, settled: false) {
-      rememberAccountSettle(intent, for: sessionId)
+      showAccountSettle(intent, for: sessionId)
       return
     }
     try await sendSessionSettleCommand(
@@ -17671,32 +17668,13 @@ final class SyncService: ObservableObject {
   }
 
   /// The account took a settle for a computer that isn't awake. The focused
-  /// computer's rows are this phone's own copy, so remember it for them.
-  private func rememberAccountSettle(_ intent: PendingSessionSettleIntent, for sessionId: String) {
+  /// computer's rows are this phone's own copy, so show it on them too until
+  /// that computer is back and answers. Shown, never written: the host owns
+  /// the settle columns.
+  private func showAccountSettle(_ intent: PendingSessionSettleIntent, for sessionId: String) {
     guard database.fetchSession(id: sessionId) != nil else { return }
-    accountSettles[sessionId] = intent
-    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
-  }
-
-  /// Shows the remembered settles while their computer sleeps, also after a
-  /// switch to another project or computer and back. Shown, never written: the
-  /// host owns the settle columns. Once the computer is back it makes the
-  /// change itself, so each becomes an ordinary settle that waits for its answer.
-  private func applyAccountSettles(to sessions: [TerminalSessionSummary]) -> [TerminalSessionSummary] {
-    guard !accountSettles.isEmpty else { return sessions }
-    guard connectionState == .connected else {
-      return sessions.map { accountSettles[$0.id]?.applied(to: $0) ?? $0 }
-    }
-    for session in sessions {
-      guard let intent = accountSettles.removeValue(forKey: session.id) else { continue }
-      let token = beginPendingSessionSettle(intent, for: session.id)
-      pendingSessionSettleStates.restartBackstop(
-        for: session.id,
-        token: token,
-        uptime: ProcessInfo.processInfo.systemUptime
-      )
-    }
-    return sessions
+    let token = beginPendingSessionSettle(intent, for: sessionId)
+    pendingSessionSettleStates.markAcceptedByAccount(for: sessionId, token: token)
   }
 
   /// Set (or clear, with `nil`) the tri-state settle override. `"active"` is the
