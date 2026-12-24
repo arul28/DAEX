@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { adeCloudLaneComputersNow, adeCloudRunnersNow, subscribeAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { adeCloudCloudComputersNow, adeCloudLaneComputersNow, adeCloudRunnersNow, subscribeAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 
 /**
@@ -38,10 +38,11 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** The computer's state as the lane/runner index last read it, to tell when a read shows the change. */
+/** The computer's state as the index last read it, to tell when a read shows the change. */
 function stateNow(instanceId: string): string {
   const computer = adeCloudLaneComputersNow().find((entry) => entry.instanceId === instanceId)
-    ?? adeCloudRunnersNow().find((entry) => entry.instanceId === instanceId);
+    ?? adeCloudRunnersNow().find((entry) => entry.instanceId === instanceId)
+    ?? adeCloudCloudComputersNow().find((entry) => entry.instanceId === instanceId)?.facts;
   return computer ? `${computer.state}\u0001${computer.macPhase ?? ""}\u0001${computer.signedOut ? 1 : 0}` : "";
 }
 

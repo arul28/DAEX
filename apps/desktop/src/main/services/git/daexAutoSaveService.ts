@@ -155,7 +155,7 @@ export function createDaexAutoSaveService(deps: {
   analytics?: FeatureAnalytics | null;
   analyticsSurface?: ProductAnalyticsSurface;
   onSkippedFilesNote?: (args: {
-    kind: "local" | "files" | "branch";
+    kind: "files" | "branch";
     laneId: string;
     skippedLargeFiles: string[];
     skippedSecretFiles: string[];
@@ -460,7 +460,6 @@ export function createDaexAutoSaveService(deps: {
           ? "Saved locally only. Git history may contain a secret. Review it before syncing."
           : "Saved locally only. DAEX could not sync the recovery copy. Check your connection and sign-in.";
         deps.logger?.warn("daex_auto_save.saved_local", { laneId: args.laneId, reason });
-        deps.onSkippedFilesNote?.({ laneId: args.laneId, skippedLargeFiles, skippedSecretFiles, kind: "local", note: error });
         return { status: "saved_local", reason, treeSha, headSha, commitSha: snapshotCommitSha,
           localRef, error, skippedLargeFiles, skippedSecretFiles };
       };

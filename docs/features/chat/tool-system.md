@@ -15,7 +15,7 @@ DAEX's `ask_user` and approval-gated built-ins.
 | `apps/desktop/src/main/services/ai/tools/toolDeadline.ts` | Tool budgets and timeouts (`runAdeToolWithDeadline`, the `*_MS` constants). |
 | `apps/desktop/src/main/services/ai/tools/systemPrompt.ts` | `buildCodingAgentSystemPrompt`: the harness prompt; `normalizeToolName`; `PR_ISSUE_TOOL_NAMES`. |
 | `apps/desktop/src/main/services/ai/tools/macDesktopPrompt.ts` | `buildMacDesktopDirective` and the per-OS screen lines. |
-| `apps/desktop/src/main/services/ai/tools/universalTools.ts` | `createUniversalToolSet` (read/edit/write/bash/grep/glob/web/todo/askUser) and shared types (`PermissionMode`, `AskUserToolInput`). No production chat path calls `createUniversalToolSet` today; only the types are used. |
+| `apps/desktop/src/main/services/ai/tools/universalTools.ts` | `createUniversalToolSet` (read/edit/write/grep/glob/web/todo/askUser) and shared types (`PermissionMode`, `AskUserToolInput`). No production chat path calls `createUniversalToolSet` today; only the types are used. |
 | `apps/desktop/src/main/services/chat/piSdkUiBridge.ts` | Pi's `ask_user` (`createPiAskUserTool`), the approval gate (`createPiApprovalGate`), `withPiApproval`. |
 | `apps/desktop/src/shared/cliLaunch.ts` | `piToolsForPermissionMode` (Pi CLI allowlist) and `piSdkToolPolicyForPermissionMode` (Pi chat policy). |
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | `createCtoRuntimeToolMap`, `createCtoAdvertisedToolMap`, `HTTP_MCP_TOOL_SETS`, `buildClaudeSdkMcpServer`, `refreshCodexDynamicTools`, `ensureHttpMcpLeases`, `executeAdeTool`. |

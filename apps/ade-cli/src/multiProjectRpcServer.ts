@@ -90,6 +90,7 @@ import {
 import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
@@ -123,7 +124,10 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { assertStorageAnswering, whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
+import { addProjectFolder } from "./services/projects/renamedFolder";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -251,7 +255,6 @@ import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
-import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import { snapshotNotUpdated, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
@@ -1204,7 +1207,7 @@ function readOptionalString(value: unknown): string | undefined {
 }
 
 /**
- * Icon writes go through `.ade/local.yaml`, which would recreate a project
+ * Icon writes go through `local.yaml`, which would recreate a project
  * folder that was moved, deleted or unplugged.
  */
 function assertProjectFolderPresent(rootPath: string): void {
@@ -1651,7 +1654,7 @@ function runProjectIconWorker(root: string, mode: RemoteProjectIconRecordMode, c
  * with it: measured, a dev brain answering a lane list every 3 s started 24
  * such processes a minute. An answer is reused while the same signature the
  * in-process resolver trusts still holds (the folders it scans, the project's
- * `.ade/local.yaml` icon setting, the icon file itself). Past its age limit
+ * `local.yaml` icon setting, the icon file itself). Past its age limit
  * an answer whose signature still holds is served while one worker re-checks
  * in the background, so a list never waits on a cold worker for an icon it
  * already has. The stats are async: a project on a dead network mount must
@@ -1696,7 +1699,7 @@ async function projectIconSignature(rootPath: string, sourcePath: string | null)
     rootPath,
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
-    path.join(resolveProjectAdeDir(rootPath), "local.yaml"),
+    projectSettingsFile(rootPath) ?? "",
     ...(sourcePath ? [sourcePath] : []),
   ];
   return (await Promise.all(watched.map(statStamp))).join("|");
@@ -5986,6 +5989,12 @@ export function createMultiProjectRpcRequestHandler(
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
       }
+      // A lane's folder is found by its files, so a drive that does not answer
+      // would make a project look like none. The CLI's call waits, and an
+      // agent's command goes on when the drive answers.
+      if (params.requireRegistered === true && await whenStorageAnswers(rootPath, { timeoutMs: HELD_SEND_LIMIT_MS }) === "timeout") {
+        assertStorageAnswering(rootPath);
+      }
       // The CLI's lookup of the folder it runs in: a folder no person added is
       // refused, never registered (`daex projects add` is the explicit way).
       if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
@@ -5996,7 +6005,7 @@ export function createMultiProjectRpcRequestHandler(
         );
       }
       const requestedName = readRequestedProjectDisplayName(params);
-      const added = await withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
+      const added = await withRequestedDisplayName(await addProjectFolder(projectRegistry, rootPath, readProjectRegistrationIntent(params)), requestedName);
       // A caller that only needs the project id (the desktop opening a project)
       // asks for no icon: resolving one starts a worker process, and a cold one
       // held every project open for up to its 750 ms budget. Every other
@@ -6024,7 +6033,7 @@ export function createMultiProjectRpcRequestHandler(
       // the project list included); only a new folder is registered here.
       const record = known
         ?? projectRegistry.findByRootPath(folder)
-        ?? projectRegistry.add(folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+        ?? await addProjectFolder(projectRegistry, folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
       const answer = await addRegisteredProjectToAccount(record);
       if (!answer.ok) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, answer.message, { code: answer.code });
       return answer;

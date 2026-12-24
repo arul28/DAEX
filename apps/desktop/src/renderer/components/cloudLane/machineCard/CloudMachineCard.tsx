@@ -274,6 +274,7 @@ export function CloudMachineCard({
   facts,
   model,
   idle,
+  idleDetail,
   now,
   statusFailed,
   loading,
@@ -287,6 +288,8 @@ export function CloudMachineCard({
   facts: CloudMachineFacts;
   model: CloudLaneStatusModel;
   idle: CloudIdleCleanupEntry | null;
+  /** Override for the idle-cleanup detail sentence (scouts and runners do not push a lane to GitHub). */
+  idleDetail?: string;
   now: number;
   statusFailed: boolean;
   loading: boolean;
@@ -418,7 +421,7 @@ export function CloudMachineCard({
             tone={held ? "crit" : "warn"}
             icon={<Clock size={13} weight="bold" />}
             title={held ? "Kept: its work couldn't be saved" : `Unused: ${idleCleanupWhen(idle.deletesAt, now)}`}
-            detail={held ? heldIdleSentences(held, now) : `${BRAND.NAME} pushes its work to GitHub first. Keep it to reset its unused days.`}
+            detail={held ? heldIdleSentences(held, now) : (idleDetail ?? `${BRAND.NAME} pushes its work to GitHub first. Keep it to reset its unused days.`)}
             actions={[
               ...(actions.onKeep ? [{ label: "Keep this computer", onClick: actions.onKeep, variant: "solid" as const }] : []),
               ...(held && actions.onDeleteAnyway ? [{ label: "Delete anyway", onClick: actions.onDeleteAnyway, variant: "secondary" as const }] : []),

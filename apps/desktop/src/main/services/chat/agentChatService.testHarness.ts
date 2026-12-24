@@ -371,8 +371,8 @@ vi.mock("node:child_process", () => ({
     if (command === "/usr/bin/security") {
       // The Claude keychain check. No pid, so the reaper signals no real group.
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -389,8 +389,8 @@ vi.mock("node:child_process", () => ({
     }
     if (command === "/usr/bin/osascript" && args.some((a) => a.includes("SecKeychainGetStatus"))) {
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -606,18 +606,26 @@ vi.mock("@opencode/client", () => ({
         integration: { list: vi.fn(async () => ({ data: [] })) },
         plugin: { list: vi.fn(async () => ({ data: [{ id: "builtin" }] })) },
         event: {
-          subscribe: vi.fn(async function* ({ signal }: { signal?: AbortSignal } = {}) {
+          subscribe: vi.fn(async function* ({ signal, onActivity }: { signal?: AbortSignal; onActivity?: () => void } = {}) {
+            // Like the real client: a stream that never reports activity is
+            // reconnected after 10 s, which a slow run of a test file reaches.
+            onActivity?.();
             yield { type: "server.connected", data: {} };
             while (!signal?.aborted) {
               const event = eventQueue.length > 0
                 ? eventQueue.shift()
                 : await new Promise<any>((resolve) => {
-                  const onAbort = () => resolve(null);
-                  signal?.addEventListener("abort", onAbort, { once: true });
-                  eventWaiters.push((next) => {
+                  const waiter = (next: any) => {
                     signal?.removeEventListener("abort", onAbort);
                     resolve(next);
-                  });
+                  };
+                  // A closed stream must not take an event the next one needs.
+                  const onAbort = () => {
+                    eventWaiters.splice(eventWaiters.indexOf(waiter), 1);
+                    resolve(null);
+                  };
+                  signal?.addEventListener("abort", onAbort, { once: true });
+                  eventWaiters.push(waiter);
                 });
               if (!event) return;
               yield event;

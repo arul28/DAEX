@@ -19,6 +19,8 @@ export type EditRow = {
   settled_at: number | null;
   deleted_at: number | null;
   deleted_with: string | null;
+  /** 1: a subagent that can be in another project than the chat it was deleted with (`maybeInOtherProjects`). */
+  other_project: number | null;
   taken_at: number | null;
   updated_at: number;
 };
@@ -85,6 +87,19 @@ export async function pendingValuesAtSave(
 export async function editedSinceSave(env: Pick<CloudEnv, "DB">, keys: UserKeys, userId: string, machineKey: string, sessionId: string, editedAt: number | null): Promise<SummaryPatch | null> {
   const row = await pendingEdit(env, userId, machineKey, sessionId);
   return row && row.updated_at !== editedAt ? await editValues(keys, row) : null;
+}
+
+/**
+ * Puts what the pending edits say now into the settled column of these saved
+ * chats. One statement reads and writes, so of two devices at once the last
+ * word stands. An edit its computer has done is in the row that computer saves.
+ */
+export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, chatIds: string[]): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_chat_copies set settled_at = nullif(e.settled_at, 0) from cloud_session_edits e
+    where cloud_chat_copies.user_id = ? and cloud_chat_copies.machine_key = ? and cloud_chat_copies.chat_id in (select value from json_each(?))
+      and e.user_id = cloud_chat_copies.user_id and e.machine_key = cloud_chat_copies.machine_key and e.session_id = cloud_chat_copies.chat_id and e.settled_at is not null
+  `).bind(userId, machineKey, JSON.stringify(chatIds)).run();
 }
 
 /**

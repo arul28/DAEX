@@ -997,9 +997,11 @@ export function createApplyPass(s: SyncShared) {
     // Never on an own computer: the sync down writes sign-ins only.
     if (signedOutSince()) return;
     const envProviders = takeover ? null : providers;
-    if (policy.savedKeysAndEnv && (!envProviders || SAVED_KEYS.some((spec) => spec.provider && envProviders.has(spec.provider)))) {
+    const savedKeyMatchesEnvPass = (spec: (typeof SAVED_KEYS)[number]): boolean =>
+      !envProviders || spec.providers.some((reader) => envProviders.has(reader));
+    if (policy.savedKeysAndEnv && SAVED_KEYS.some(savedKeyMatchesEnvPass)) {
       for (const spec of SAVED_KEYS) {
-        if (envProviders && (!spec.provider || !envProviders.has(spec.provider))) continue;
+        if (!savedKeyMatchesEnvPass(spec)) continue;
         const want = spec.provider ? wants.get(spec.provider) : null;
         // Copilot's key never goes into the brain's env: the launch helper gives it to Copilot processes only (G1 Q3).
         // An old value apply set here leaves.
@@ -1021,7 +1023,9 @@ export function createApplyPass(s: SyncShared) {
     }
     // A provider whose variable now differs from before this pass (set, changed, or taken away) restarts when idle.
     for (const spec of SAVED_KEYS) {
-      if (env[spec.env] !== envBefore.get(spec.env)) changed.add(spec.provider ?? spec.id);
+      if (env[spec.env] !== envBefore.get(spec.env)) {
+        for (const reader of spec.providers) changed.add(reader);
+      }
     }
 
     if (signedOutSince()) return;

@@ -222,6 +222,17 @@ describe("a wake update whose computer went to rest", () => {
       expect(hand(5_000)).toEqual(["handed", true]);
       expect(hand(5 * MINUTE)).toEqual(["handed", false]);
       expect(JSON.parse(fs.readFileSync(path.join(home, "cloud", "launch-join.json"), "utf8"))).toEqual({ launchId: "launch-1", join: "code-1" });
+
+      // A sign-in again ends what sign-in is there, which can only be another account's; a signed-out computer has none to end.
+      for (const [signedIn, ended] of [[true, true], [false, false]]) {
+        const log = path.join(home, "logout");
+        fs.rmSync(log, { force: true });
+        fs.writeFileSync(path.join(home, "bin", "ade"), `#!/bin/sh\n[ "$1" = logout ] && echo x > "${log}"\necho '${JSON.stringify({ signedIn }, null, 2)}'\n`, { mode: 0o755 });
+        expect(execFileSync("/bin/sh", ["-c", handCopyJoinCommand("launch-1", "code-1", "user_1")], {
+          encoding: "utf8", env: { ADE_HOME: home, HOME: home, PATH: `${path.join(home, "bin")}:/usr/bin:/bin` },
+        }).trim()).toBe("handed");
+        expect(fs.existsSync(log)).toBe(ended);
+      }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
@@ -280,6 +291,71 @@ describe("a wake update whose computer went to rest", () => {
     expect(recovered).toMatchObject({ template_version: "ade@60", update_failed_template: "ade@70", update_started_at: null });
     expect(needsFailedUpdateRollbackOnWake(recovered)).toBe(false);
     expect(automaticUpdateTarget(recovered, await readUpdateTargets(env), NOW + 30 * MINUTE)).toBeNull();
+  });
+
+  it("is never started on its old image by a second wake between the claim and the provider's answer, and rests again when the claim fails", async () => {
+    let asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") asked.push(String(url).split("/").pop()!);
+      return Response.json({ status: "running" });
+    });
+    let failsAfterClaim = false;
+    /** Right after a claim, before anything else is written: a second wake, and then maybe a database that fails. */
+    const racing = () => {
+      let second = true;
+      return {
+        batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+        prepare: (sql: string) => {
+          const statement = env.DB.prepare(sql);
+          if (!second || !sql.includes("insert into cloud_computer_update_meta")) return statement;
+          return { bind: (...params: unknown[]) => ({ run: async () => {
+            second = false;
+            // The first wake can still fail: "awake" would drop the pull request's change.
+            expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW)).toBe("refused:computer_updating");
+            expect(asked).toEqual([]);
+            if (failsAfterClaim) throw new Error("database");
+            return await statement.bind(...params).run();
+          } }) };
+        },
+      } as unknown as CloudEnv["DB"];
+    };
+    const racedWake = async (now: number) => {
+      asked = [];
+      await prWakeComputer({ ...env, DB: racing(), AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), now);
+      return asked;
+    };
+    failsAfterClaim = true;
+    // The wake goes on without the update.
+    expect(await racedWake(NOW)).toEqual(["start"]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60", update_state: null });
+    await setStatus("sleeping", NOW + 5 * MINUTE, "user");
+    failsAfterClaim = false;
+    const later = NOW + 90 * MINUTE;
+    expect(await racedWake(later)).toEqual(["update"]);
+    // The same for a wake that goes back to the version before.
+    await setStatus("sleeping", later + 12 * MINUTE, "seen_by_tick");
+    await run("update cloud_computers set update_state = 'failed', update_failed_template = 'ade@70', update_started_at = null");
+    expect(await racedWake(later + 60 * MINUTE)).toEqual(["update"]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
+  });
+
+  it("keeps a pull request's change when another wake took the update after this one read the computer", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ status: "sleeping" }));
+    let taken = false;
+    const DB = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (taken || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          taken = true;
+          await run("update cloud_computers set status = 'updating', update_state = 'updating', update_reason = 'wake', update_started_at = ?", NOW);
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    const outcome = await prWakeComputer({ ...env, DB, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+    expect([taken, outcome]).toEqual([true, "refused:computer_updating"]);
   });
 
   it("goes back first, then tries a newer image, and ends usable on the version before", async () => {
@@ -373,6 +449,36 @@ describe("a wake update whose computer went to rest", () => {
     other = null;
     await setStatus("sleeping", newer + 90 * MINUTE, "user");
     expect(await realWake(newer + 150 * MINUTE)).toEqual(["ade@102"]);
+
+    // A wake that read the row, then waited while another one brought the computer back and it reported. The
+    // provider can't say how it is: the row can, and nothing interrupts it.
+    await restsAfter(newer + 150 * MINUTE);
+    await channelImage("ade@103");
+    const back = newer + 240 * MINUTE;
+    updates = [];
+    starts = 0;
+    let first: (() => Promise<void>) | null = async () => {
+      expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), back)).toBe("woken");
+      await recordBootReport(env, await computer(), "1.2.3", back + MINUTE, { health: { dbHealthy: true } });
+      other = Promise.reject(new Error("no answer"));
+      other.catch(() => undefined);
+    };
+    const waits = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (!first || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          const run = first;
+          first = null;
+          await run?.();
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    expect(await prWakeComputer({ ...env, DB: waits, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), back)).toBe("woken");
+    expect([updates, starts]).toEqual([["ade@60"], 0]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
   });
 
   it("blocks rollback-on-wake when persistent disk db_compat_level exceeds previous_db_compat_level and suppresses stale resting alerts", async () => {

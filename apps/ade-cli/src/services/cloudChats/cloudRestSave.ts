@@ -135,6 +135,8 @@ export type CloudRestSaveOptions = {
   reason: string;
   /** The idle step: false once someone used the computer, so the save stops early. */
   stillIdle?: () => boolean;
+  /** Only the lane backups: a push waits for them, and the rest could use up its time. */
+  backupsOnly?: boolean;
 };
 
 export type CloudRestSaveDeps = {
@@ -976,7 +978,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // 1. The chats' last parts, before anything else: they are what a person reads first.
     const flushMs = Math.max(2_000, Math.min(45_000, Math.floor((deadline - Date.now()) / 3)));
-    await deps.flushChats(flushMs).catch((error: unknown) => {
+    if (!options.backupsOnly) await deps.flushChats(flushMs).catch((error: unknown) => {
       logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
     });
 
@@ -994,6 +996,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         return null;
       });
     }
+    if (options.backupsOnly) return report;
 
     const projectKeyOf = new Map<AdeRuntime, string | null>();
     const projectKey = (runtime: AdeRuntime): string | null => {

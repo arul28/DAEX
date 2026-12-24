@@ -151,7 +151,7 @@ final class DeviceSignInApprovalModel: NSObject, ObservableObject, ASWebAuthenti
 /// already has the account, so the person approves here and types no password
 /// on the other computer.
 struct DeviceSignInApprovalSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let request: DeviceSignInRequest
   let onDismiss: () -> Void
 

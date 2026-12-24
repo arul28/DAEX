@@ -73,7 +73,7 @@ export function McpServerRequestComposer({
   /** The chat's provider: the agent that ran the command, which the card names. */
   chatProvider?: string | null;
 }) {
-  const scope = useChatRuntimeScope();
+  const { homePin } = useChatRuntimeScope();
   const { server } = card;
   const entry = cardCatalogueEntry(card);
   const brand = entry ? mcpCatalogueBrand(entry) : null;
@@ -118,8 +118,8 @@ export function McpServerRequestComposer({
   // runs this chat.
   const settingsEntryId = entry && !entry.native && server.name === entry.id ? mcpCatalogueSettingsEntryId(entry.id) : "mcp.servers";
   const openSettings = useCallback(() => {
-    navigateToAppTarget({ kind: "settings", entryId: settingsEntryId, machineId: chatSettingsMachineId(scope) });
-  }, [scope, settingsEntryId]);
+    navigateToAppTarget({ kind: "settings", entryId: settingsEntryId, machineId: chatSettingsMachineId({ pin: homePin }) });
+  }, [homePin, settingsEntryId]);
 
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn, responding, onDecline });
 

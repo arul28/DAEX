@@ -7,6 +7,7 @@ import {
   type SettingValuesDeps,
 } from "../settings/settingValuesService";
 import { CLOUD_DEFAULT_TIER_SETTING_KEY } from "../../../shared/cloudTiers";
+import { whenStorageAnswers } from "../state/unansweringRoots";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
 import type { ProviderMachineSettingsUpdate } from "../../../shared/providerMachineSettings";
 import { markFeatureFound } from "../onboarding/featureFound";
@@ -336,6 +337,7 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { createAccountProjectMetadata } from "../projects/accountProjectMetadata";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
+import { inspectLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BOT_SETTING_SCOPE, ctoBotIdFor, ctoBotScopeFor, parseBotRows } from "../../../shared/botRegistry";
 import { isBotId, type BotRegistryChange, type BotRegistryParse } from "../../../shared/types/bots";
@@ -377,7 +379,7 @@ import { buildPasswordsDomainService } from "../passwords/passwordsDomain";
 import { buildMessagesDomain, type MessagesBridge } from "../messagesIntegration/messagesDomain";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import { buildComposioAppsDomain } from "../composio/composioAppsDomain";
-import { readComposioActiveCache, writeComposioActiveCache } from "../composio/composioAppsCache";
+import { readComposioActiveCache, registerComposioAppsWarm, writeComposioActiveCache } from "../composio/composioAppsCache";
 import { createMacAppsService } from "../macApps/macAppsService";
 import { buildMacAppsDomain } from "../macApps/macAppsDomain";
 import { getOrCreateLocalAccountMachineIdentity } from "../account/localMachineIdentity";
@@ -1530,6 +1532,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         runtime: _followsProvider,
         ...messageFields
       } = message;
+      // A new chat is written before its message: both wait for a drive that
+      // does not answer, for less than the desktop's 60 s for this call.
+      const until = Date.now() + 45_000;
+      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: 45_000 });
       const session = await agentChatService.createSession(create as never);
       const sessionId = session.id;
       try {
@@ -1545,7 +1551,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ...withoutHostOnlyChatMetadata(record),
           sessionId,
           text: readSendText(record),
-        } as never);
+        } as never, { holdUntil: until });
       } catch (sendError) {
         await agentChatService.deleteSession({ sessionId }).catch((cleanupError: unknown) => {
           runtime.logger.warn("agent_chat.create_and_send_cleanup_failed", {
@@ -6328,6 +6334,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),
+    inspectProjectOrigin: async () => (runtime.projectRoot ? await inspectLocalProjectOrigin(runtime.projectRoot) : null),
     // The size the person picked for new lanes (Settings, the composer's size
     // button), synced through the account settings. No store: can't read it.
     savedDefaultTier: runtime.accountSettingsStore
@@ -6543,9 +6550,8 @@ const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;
 /** After the brain's first action call: soon, then again for an account still loading its sign-in. */
 const COMPOSIO_STARTUP_WARM_DELAYS_MS = [5_000, 60_000];
-const composioStartupWarmScheduled = new Set<string>();
 
-/** The account client and cache warm-up the Composio domain and its startup warm-up share. */
+/** The account client the Composio domain and its startup warm-up share. */
 function composioAccountParts(runtime: AccountDomainRuntime) {
   const layout = resolveMachineAdeLayout();
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
@@ -6560,23 +6566,7 @@ function composioAccountParts(runtime: AccountDomainRuntime) {
       }
     },
   });
-  const warmActiveCache = () => {
-    if (!signedIn()) return;
-    const now = Date.now();
-    const lastWarm = composioWarmSyncByHome.get(layout.adeDir) ?? 0;
-    const cached = readComposioActiveCache(layout.adeDir);
-    if (now - lastWarm > COMPOSIO_WARM_SYNC_TTL_MS && now - cached.updatedAt > COMPOSIO_WARM_SYNC_TTL_MS) {
-      composioWarmSyncByHome.set(layout.adeDir, now);
-      void client.listConnections(false)
-        .then((res) => writeComposioActiveCache(layout.adeDir, res.connections))
-        .catch((error: unknown) => {
-          runtime.logger?.warn?.("composio.warm_cache_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-    }
-  };
-  return { layout, client, warmActiveCache };
+  return { layout, client };
 }
 
 /**
@@ -6588,22 +6578,59 @@ function composioAccountParts(runtime: AccountDomainRuntime) {
  * every `getAdeActionDomainServices` as well as by the domain's builder: a
  * project's domains are built lazily, and a computer may never read this one.
  */
-function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): void {
+export function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): (options?: { force?: boolean }) => Promise<void> | null {
   // The home alone (remembered): the full layout also builds Windows pipe paths, on every call.
   const adeDir = resolveMachineAdeDir();
-  if (composioStartupWarmScheduled.has(adeDir)) return;
-  composioStartupWarmScheduled.add(adeDir);
-  const { warmActiveCache } = composioAccountParts(runtime);
-  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+  const existing = composioStartupWarmRunners.get(adeDir);
+  if (existing) return existing;
+  const { layout, client } = composioAccountParts(runtime);
+  const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
+  let inFlight: Promise<void> | null = null;
+  const warmNow = (options?: { force?: boolean }): Promise<void> | null => {
+    if (!signedIn()) return null;
+    if (inFlight) return inFlight;
+    const now = Date.now();
+    const lastWarm = composioWarmSyncByHome.get(layout.adeDir) ?? 0;
+    const cached = readComposioActiveCache(layout.adeDir);
+    if (!options?.force && !(now - lastWarm > COMPOSIO_WARM_SYNC_TTL_MS && now - cached.updatedAt > COMPOSIO_WARM_SYNC_TTL_MS)) {
+      return null;
+    }
+    composioWarmSyncByHome.set(layout.adeDir, now);
+    const task = client.listConnections(false)
+      .then((res) => {
+        writeComposioActiveCache(layout.adeDir, res.connections);
+      })
+      .catch((error: unknown) => {
+        runtime.logger?.warn?.("composio.warm_cache_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        if (inFlight === task) inFlight = null;
+      });
+    inFlight = task;
+    return task;
+  };
+  composioStartupWarmRunners.set(adeDir, warmNow);
+  registerComposioAppsWarm(adeDir, warmNow);
+  if (signedIn()) void warmNow();
+  runtime.accountAuthService?.onSignedIn?.(() => {
+    void warmNow({ force: true });
+  });
+  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(() => void warmNow(), delay).unref?.();
+  return warmNow;
 }
+const composioStartupWarmRunners = new Map<string, (options?: { force?: boolean }) => Promise<void> | null>();
 
 function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
-  scheduleComposioStartupWarm(runtime);
-  const { layout, client, warmActiveCache } = composioAccountParts(runtime);
+  const warmNow = scheduleComposioStartupWarm(runtime);
+  const { layout, client } = composioAccountParts(runtime);
   return toService(buildComposioAppsDomain({
     adeHome: layout.adeDir,
     client,
-    warmActiveCache,
+    warmActiveCache: () => {
+      void warmNow();
+    },
     requestChatInput: runtime.agentChatService ? (input) => runtime.agentChatService!.requestChatInput(input) : null,
     wakeChatOnApproval: runtime.agentChatService
       ? async (chatSessionId, prompt) => {

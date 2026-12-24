@@ -39,7 +39,7 @@ import { deleteAllAccountPrProof } from "./prProof";
 import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, showPendingSettles, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -661,10 +661,7 @@ export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyR
 async function showEditSinceSave(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, chatId: string, editedAt: number | null): Promise<void> {
   const values = await editedSinceSave(env, keys, userId, machineKey, chatId, editedAt);
   if (!values) return;
-  if (values.settledAt !== undefined) {
-    await env.DB.prepare("update cloud_chat_copies set settled_at = ? where user_id = ? and machine_key = ? and chat_id = ?")
-      .bind(values.settledAt ? Date.parse(values.settledAt) : null, userId, machineKey, chatId).run();
-  }
+  if (values.settledAt !== undefined) await showPendingSettles(env, userId, machineKey, [chatId]);
   const row = await copyRow(env, userId, machineKey, chatId);
   if (row) await patchChatSummary(env, keys, row, () => pendingValues(env, keys, userId, machineKey, chatId));
 }

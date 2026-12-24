@@ -2,12 +2,10 @@ import { useState } from "react";
 import { useInRouterContext, useNavigate } from "react-router-dom";
 import { WarningCircle } from "@phosphor-icons/react";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { noticeTone } from "../ui/notice";
+import { CHAT_QUIET_LINK_CLASS as LINK_CLASS, ChatDetailsText } from "./chatCardPrimitives";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
-
-const LINK_CLASS = "rounded px-1 text-fg/55 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40";
 
 /**
  * A failed turn in the transcript: one line, no box. The tone glyph and title
@@ -43,7 +41,6 @@ export function TurnFailureLine({
   const [retryPending, setRetryPending] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const { copy, copied } = useCopyToClipboard();
   const details = [presentation.body, presentation.nextAction, presentation.technicalDetail]
     .map((part) => part?.trim() ?? "")
     .filter((part, index, parts) => part && parts.indexOf(part) === index)
@@ -94,16 +91,7 @@ export function TurnFailureLine({
           {retryError}
         </span>
       ) : null}
-      {detailsOpen && details ? (
-        <div className="ml-5 flex items-start gap-2 border-l border-(color:--kit-rule) pl-2.5">
-          <pre className="max-h-40 min-w-0 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-(color:--kit-text-2)">
-            {details}
-          </pre>
-          <button type="button" className={LINK_CLASS} onClick={() => void copy(details)}>
-            {copied ? "Copied" : "Copy"}
-          </button>
-        </div>
-      ) : null}
+      {detailsOpen && details ? <ChatDetailsText text={details} className="ml-5" /> : null}
     </div>
   );
 }

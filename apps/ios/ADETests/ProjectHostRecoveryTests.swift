@@ -121,7 +121,7 @@ final class ProjectHostRecoveryTests: XCTestCase {
   }
 
   func testDomainFailureCopyDropsHydrationJargon() {
-    let status = SyncDomainStatus(phase: .failed, lastError: "Timed out loading fresh data.", lastHydratedAt: nil)
+    let status = SyncDomainStatus(phase: .failed, lastError: "Timed out loading fresh data.")
     XCTAssertEqual(status.inlineHydrationFailureNotice(for: .work)?.title, "Couldn't load your chats")
     XCTAssertEqual(status.inlineHydrationFailureNotice(for: .lanes)?.title, "Couldn't load your lanes")
   }
@@ -213,7 +213,7 @@ final class ProjectHostRecoveryTests: XCTestCase {
 
   func testInlineHydrationFailureKeepsRawTextOutOfTheBody() {
     let raw = "sync.listLanes failed: ECONNRESET at 127.0.0.1:8787"
-    let status = SyncDomainStatus(phase: .failed, lastError: raw, lastHydratedAt: nil)
+    let status = SyncDomainStatus(phase: .failed, lastError: raw)
     let notice = status.inlineHydrationFailureNotice(for: .lanes)
     XCTAssertEqual(notice?.title, "Couldn't load your lanes")
     XCTAssertEqual(notice?.technicalDetail, raw)
@@ -226,7 +226,7 @@ final class ProjectHostRecoveryTests: XCTestCase {
   }
 
   func testBlankHydrationErrorLeavesNoEmptyTechnicalFold() {
-    let status = SyncDomainStatus(phase: .failed, lastError: "  \n ", lastHydratedAt: nil)
+    let status = SyncDomainStatus(phase: .failed, lastError: "  \n ")
     let notice = status.inlineHydrationFailureNotice(for: .prs)
     XCTAssertNil(notice?.technicalDetail)
     XCTAssertEqual(

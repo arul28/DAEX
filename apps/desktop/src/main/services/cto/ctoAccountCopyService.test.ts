@@ -158,7 +158,9 @@ describe("ctoAccountCopyService across machines", () => {
 
   it("routines that wait for the new home's CTO thread come from the account's copy, whatever the folder's file lists", async () => {
     const account = createAccount();
-    const routines = [{ title: "Check", prompt: "Check builds", cron: "0 9 * * *" }];
+    const check = { title: "Check", prompt: "Check builds", cron: "0 9 * * *" };
+    const shared = { title: "Again", prompt: "Check issues", cron: "0 8 * * *" };
+    const routines = [check, shared];
     const old = createMachine("device-a", account);
     old.sources.routines = routines;
     await old.service.save("turn_ended");
@@ -166,7 +168,13 @@ describe("ctoAccountCopyService across machines", () => {
     let thread = false;
     const landed: unknown[] = [];
     const next = createMachine("device-b", account, undefined, {
-      replaceRoutines: async (list) => { if (thread) landed.push(list); return thread; },
+      replaceRoutines: async (list, key) => {
+        if (thread) {
+          landed.push(list);
+          next.sources.routines = key ? [...next.sources.routines, ...list] : list;
+        }
+        return thread;
+      },
     });
     await next.service.adopt({ home: homeOn(next.deviceId) });
     const waiting = path.join(next.adeDir, "cto", "carried-routines.json");
@@ -184,12 +192,18 @@ describe("ctoAccountCopyService across machines", () => {
     }
     expect(landed).toEqual([]);
     expect(fs.existsSync(waiting)).toBe(true);
-    next.reach.synced = "ready";
-    await next.service.save("session_ready");
-    expect(account.copy()).toMatchObject({ routines });
-    await next.service.applyCarriedRoutines();
-    expect(landed).toEqual([routines]);
-    expect(fs.existsSync(waiting)).toBe(false);
+    // The copy comes with a save, or came with the account's own sync before it. A routine
+    // made here since stays, and one that is here already is not doubled.
+    const madeHere = { title: "News", prompt: "Read the news", cron: "0 7 * * *" };
+    for (const notPulled of [true, false]) {
+      Object.assign(next.reach, { synced: "ready", notPulled });
+      next.sources.routines = [madeHere, shared];
+      fs.writeFileSync(waiting, "{}", "utf8");
+      await next.service.save("session_ready");
+      expect(landed.splice(0)).toEqual([[check]]);
+      expect(account.copy()?.routines).toEqual([madeHere, shared, check]);
+      expect(fs.existsSync(waiting)).toBe(false);
+    }
 
     // A project whose CTO has no copy in the account has nothing waiting.
     const fresh = createMachine("device-c", createAccount(), undefined, {
@@ -198,7 +212,7 @@ describe("ctoAccountCopyService across machines", () => {
     fs.mkdirSync(path.join(fresh.adeDir, "cto"), { recursive: true });
     fs.writeFileSync(path.join(fresh.adeDir, "cto", "carried-routines.json"), JSON.stringify({ routines }), "utf8");
     await fresh.service.applyCarriedRoutines();
-    expect(landed).toHaveLength(1);
+    expect(landed).toEqual([]);
     await fresh.service.save("turn_ended");
     expect(fs.existsSync(path.join(fresh.adeDir, "cto", "carried-routines.json"))).toBe(false);
   });
@@ -258,6 +272,44 @@ describe("ctoAccountCopyService across machines", () => {
     expect(rebuilt.service.takenRecord()?.transcript).toBe("none");
     expect(rebuilt.memory.readNotes("project")).toContain("Edited during outage");
     expect(rebuilt.service.isTakenForCurrentHome()).toBe(true);
+    expect(outcomes).toEqual(["failed", "completed"]);
+  });
+
+  it("a recovery broken off before the scout moved away and back holds no save", async () => {
+    const account = createAccount();
+    const original = createMachine("device-a", account);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(original.deviceId));
+    original.memory.writeNotes("project", "- Original note");
+    original.sources.sourceChat = { sessionId: "old" };
+    original.sources.tail = "Original tail";
+    await original.service.save("turn_ended");
+
+    let ready = false;
+    const outcomes: string[] = [];
+    const rebuilt = createMachine(original.deviceId, account, undefined, {
+      importConversation: async () => {
+        if (!ready) throw new Error("offline");
+        return { outcome: "full", imported: 1, totalEvents: 1 };
+      },
+      onRecovery: (outcome) => { outcomes.push(outcome); },
+    });
+    await rebuilt.service.save("session_ready");
+    expect(rebuilt.service.routineHoldReason()).toBeTruthy();
+    ready = true;
+
+    const other = createMachine("device-b", account);
+    await other.service.adopt({ home: homeOn(other.deviceId) });
+    other.memory.writeNotes("project", "- Note from B");
+    tick();
+    await other.service.save("turn_ended");
+    expect(account.copy()?.ownerDeviceId).toBe(other.deviceId);
+
+    await rebuilt.service.adopt({ home: homeOn(rebuilt.deviceId) });
+    rebuilt.memory.writeNotes("project", "- Note from B\n- New note on A");
+    tick();
+    await rebuilt.service.save("turn_ended");
+    expect(account.copy()).toMatchObject({ ownerDeviceId: rebuilt.deviceId, projectNotes: expect.stringContaining("New note on A") });
+    expect(rebuilt.service.routineHoldReason()).toBeNull();
     expect(outcomes).toEqual(["failed", "completed"]);
   });
 
@@ -453,6 +505,30 @@ describe("ctoAccountCopyService across machines", () => {
     expect(a.memory.readNotes("project")).not.toContain("months ago");
     expect(account.copy()?.ownerDeviceId).toBe("device-a");
     expect(account.copy()?.projectNotes).toContain("Freeze starts Friday");
+  });
+
+  it("a second take-in after a move that brought only the chat's tail never holds the turns", async () => {
+    const account = createAccount();
+    const old = createMachine("device-old", account);
+    old.sources.tail = "Last conversation";
+    old.sources.sourceChat = { sessionId: "old-chat" };
+    tick();
+    await old.service.save("turn_ended");
+
+    // The old computer is gone: its tail lands, and nothing more can be read from it.
+    const importConversation = vi.fn(async ({ copy }: { copy: { tail: string } }) => (copy.tail
+      ? { outcome: "tail" as const, imported: 1, totalEvents: 1 }
+      : { outcome: "none" as const, imported: 0, totalEvents: 0 }));
+    const cloud = createMachine("device-cloud", account, undefined, { importConversation });
+    const home = homeOn("device-cloud");
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, home);
+    const move = { home, fromHome: { deviceId: "device-old", sessionId: "old-chat" } };
+    expect(await cloud.service.adopt(move)).toMatchObject({ restored: true, transcript: "tail" });
+    // A new cloud computer asks twice: its registry write hosts the scout, then its own first boot does.
+    await cloud.service.adopt(move);
+    expect(importConversation).toHaveBeenCalledTimes(2);
+    await expect(cloud.service.homeGate("Atlas")).resolves.toEqual({ ok: true });
+    await cloud.service.dispose();
   });
 
   it("carries rules, skills and what the person undid, and leaves skills out whole when they don't fit", async () => {

@@ -1,14 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { COMPUTER_DELETED_SENTENCE } from "../../../shared/cloudLaunchCard";
 import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
+import { createFoundCloudLaunches } from "./foundCloudLaunches";
 import { CloudProviderError } from "./cloudProvider";
 import HANDED_OFF_RECORD from "./__fixtures__/handedOffCloudLaunch.json";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
+import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../../../shared/types";
 
 const LAUNCH_ID = HANDED_OFF_RECORD.snapshot.launchId;
 const INSTANCE_ID = HANDED_OFF_RECORD.snapshot.cloud.instanceId;
@@ -1012,5 +1014,112 @@ describe("desktop auto-approval for needs_approval cloud launches", () => {
     } finally {
       fs.rmSync(recordsDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("launches other devices sent (foundCloudLaunches.ts)", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const ORIGIN = "github.com/acme/app";
+  const PHONE = "11111111-1111-4111-8111-111111111111";
+  const OWN = "22222222-2222-4222-8222-222222222222";
+  const BINDING = { kind: "remote", key: "remote:box:p1", targetId: "box", projectId: "p1", rootPath: "/work/app", displayName: "app", runtimeName: "box" };
+
+  /** What the account server answers for a launch another device sent. */
+  function launchOnServer(launchId: string, over: Partial<CloudLaunchRecord> = {}): CloudLaunchRecord {
+    return {
+      launchId, kind: "chat", state: "running", laneId: launchId, laneName: "Fix it", sessionId: null, instanceId: "box-1", projectOrigin: ORIGIN,
+      sizeId: "small", error: null, createdAt: 1, updatedAt: 1,
+      request: { sizeId: "small", lane: { id: launchId, name: "Fix it" }, chat: { prompt: "Fix the login", provider: "claude", modelId: "claude-sonnet-5-6" } },
+      stages: [["computer", "done"], ["join", "done"], ["clone", "done"], ["lane", "done"], ["environment", "running"], ["agent", "pending"]].map(([id, status]) => ({ id, status })),
+      ...over,
+    } as unknown as CloudLaunchRecord;
+  }
+
+  it("follows a start another device sent, reaches its computer after a failed setup only on a press, and keeps nothing for another account", async () => {
+    let server = launchOnServer(PHONE);
+    let user = "me";
+    let sequence = 0;
+    let computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
+    const cancels: Array<string | null> = [];
+    const events: ChatLaunchEvent[] = [];
+    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
+    const callChatAction = vi.fn(async (_binding: unknown, action: string) => (action === "getLaunch" && server.state === "running" ? null : {
+      ...last()!, cloud: undefined, sequence: ++sequence, laneCreated: true, phase: action === "startLaunchNow" ? "running" : "failed",
+    }) as unknown as ChatLaunchSnapshot);
+    const connectMachine = vi.fn(async () => ({ ok: true, address: { kind: "remote", machineKey: "k1", targetId: "box", name: "box" } }) as const);
+    const forgetMachineConnections = vi.fn();
+    const dropFiles = vi.fn();
+    const found = createFoundCloudLaunches({
+      creator: {
+        directoryBaseUrl: () => "https://account.example",
+        getAccountToken: async () => "token",
+        getAccountUserId: () => user,
+        client: async () => ({ listInstances: async () => computers, getAccount: async () => null }),
+        fetch: async (url: string, init?: RequestInit) => {
+          const { pathname, searchParams } = new URL(url);
+          if (init?.method === "DELETE") cancels.push(searchParams.get("deleteComputer"), searchParams.get("computer"));
+          const body = pathname.endsWith("/messages") ? { messages: [] }
+            : pathname.includes(PHONE) ? server
+              : { launches: [server, launchOnServer(OWN), launchOnServer("33333333-3333-4333-8333-333333333333", { projectOrigin: "github.com/acme/other" })] };
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      } as never,
+      logger: { info: () => undefined, warn: () => undefined },
+      emit: (event) => events.push(event),
+      isOwn: (launchId) => launchId === OWN,
+      connectMachine,
+      dropFiles,
+      sameRepository: (a, b) => a === b,
+      forgetMachineConnections,
+      listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
+      resolveBinding: async () => BINDING as never,
+      callChatAction,
+      subscribeChatLaunchEvents: async () => () => undefined,
+      uploadAttachment: vi.fn(),
+    });
+    const failedSetup = (instanceId: string, updatedAt: number) => launchOnServer(PHONE, {
+      state: "failed", updatedAt, instanceId, error: "npm ci failed",
+      stages: launchOnServer(PHONE).stages.map((stage) => (stage.id === "environment" ? { ...stage, status: "failed", error: "npm ci failed" } : stage)),
+    });
+
+    // The list never waits for the account server: the launch comes as an event. This app's own launch and another project's don't.
+    expect(found.list(ORIGIN)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(found.list(ORIGIN)).toMatchObject([{ launchId: PHONE, phase: "running", prompt: { text: "Fix the login" } }]);
+    expect(new Set(events.map((event) => (event.type === "launch-updated" ? event.launch.launchId : event.launchId)))).toEqual(new Set([PHONE]));
+    expect(connectMachine).toHaveBeenLastCalledWith("k1", { background: true });
+
+    // Its setup failed: said at once, and nothing reaches for the computer, which can sleep by now, until the person does.
+    server = failedSetup("box-1", 2);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(last()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { handedOff: false } });
+    connectMachine.mockClear();
+    found.lookAgain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connectMachine).not.toHaveBeenCalled();
+    await found.startNow({ launchId: PHONE });
+    expect(connectMachine.mock.calls).toEqual([["k1", { background: false, forceWakeCheck: true }]]);
+    expect(callChatAction).toHaveBeenLastCalledWith(BINDING, "startLaunchNow", { args: { launchId: PHONE } });
+    expect(last()).toMatchObject({ phase: "running", cloud: { handedOff: true } });
+
+    // It fails again, and the phone's Retry moves it to a new computer. The first one was kept for its work, so its connection stays.
+    await found.retry({ launchId: PHONE });
+    expect(last()).toMatchObject({ phase: "failed" });
+    computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
+    server = failedSetup("box-2", 4);
+    // A yes to delete the first computer's work, given on the old card, names that one: the server keeps the second one's.
+    await found.cancel({ launchId: PHONE, deleteComputer: true });
+    expect(cancels).toEqual(["1", "box-1"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(forgetMachineConnections).not.toHaveBeenCalled();
+    expect(dropFiles).toHaveBeenCalledWith(PHONE);
+
+    // Another account signed in, in a terminal: nothing of the one before stays.
+    user = "somebody else";
+    expect(found.owns(PHONE)).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
+    found.dispose();
   });
 });

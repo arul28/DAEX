@@ -303,6 +303,15 @@ final class CtoStore: ObservableObject {
     isFixture = false
   }
 
+  /// Starts from what this project's CTO last showed (`ScreenMemory`).
+  static func remembered() -> CtoStore {
+    let store = CtoStore()
+    if let scope = SyncService.shared?.ctoMemoryScope {
+      store.snapshot = ScreenMemory.shared.value("cto-snapshot", scope: scope)
+    }
+    return store
+  }
+
   init(
     fixtureSnapshot: CtoSnapshot? = nil,
     fixtureMemory: CtoMemory?,

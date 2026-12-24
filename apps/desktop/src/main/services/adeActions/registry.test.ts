@@ -713,12 +713,8 @@ function makeLane(overrides: Partial<LaneSummary> & Pick<LaneSummary, "id" | "na
 describe("runtime lane snapshot actions", () => {
   it("runs lane delete with env teardown and port release in the runtime action domain", async () => {
     const lane = makeLane({ id: "lane-delete", name: "Delete me" });
-    // `buildLaneEnvTeardown` builds a closure whenever the lane resolves an
-    // env-init config at all; this one has a compose stack to bring down.
-    const envInitConfig = {
-      dependencies: ["npm install"],
-      docker: { composePath: "docker-compose.yml" },
-    };
+    // Set up from a lane template alone: no env-init config names its steps, and
+    // the delete must still stop a setup that runs.
     const cleanupLaneEnvironment = vi.fn(async () => undefined);
     const release = vi.fn();
     const deleteLane = vi.fn(async (_args, opts?: { teardownEnv?: () => Promise<void> }) => {
@@ -736,7 +732,7 @@ describe("runtime lane snapshot actions", () => {
         })),
       },
       laneEnvironmentService: {
-        resolveEnvInitConfig: vi.fn(() => envInitConfig),
+        resolveEnvInitConfig: vi.fn(() => undefined),
         cleanupLaneEnvironment,
       },
       portAllocationService: {
@@ -764,7 +760,7 @@ describe("runtime lane snapshot actions", () => {
       { laneId: lane.id, force: true, deleteBranch: false },
       { teardownEnv: expect.any(Function) },
     );
-    expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, envInitConfig);
+    expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, undefined);
     expect(release).toHaveBeenCalledWith(lane.id);
   });
 

@@ -26,11 +26,10 @@ struct MachinesCloudSummary: Equatable {
   }
 
   var subtitle: String {
-    guard computerCount > 0 else { return "No cloud computers yet · wakes when you send work" }
     if awakeCount > 0 {
       return "\(awakeCount) awake · wakes when you send it work"
     }
-    return "Asleep · wakes when you send it work"
+    return "Wakes when you start work"
   }
 
   @MainActor

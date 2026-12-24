@@ -46,7 +46,12 @@ extension ChatThreadEngine {
     ingestDiagnostics.lastSnapshotHostSupportsChatLogV2 = input.hostSupportsChatLogV2
     ingestDiagnostics.liveEventsSinceSnapshot = 0
     loadFailure = nil
+    if !input.resumed {
+      awaitingReplacement = false
+      catchUpCount &+= 1
+    }
     if input.sessionFound == false {
+      awaitingReplacement = false
       clearLog()
       sessionDeleted = true
       hostSnapshotReceived = true
@@ -195,6 +200,8 @@ extension ChatThreadEngine {
 
   func applyLive(_ events: [ChatThreadLiveEvent]) {
     guard !sessionDeleted else { return }
+    // The replacement never came, but the host talks again: show what it sends.
+    if awaitingReplacement, loadFailure != nil { awaitingReplacement = false }
     ingestDiagnostics.liveEventCount += events.count
     ingestDiagnostics.liveEventsSinceSnapshot += events.count
     var outcomes: [InsertOutcome] = []
@@ -327,8 +334,13 @@ extension ChatThreadEngine {
     if wasAwaitingBoundary { pendingUrgent = true }
   }
 
+  /// The log is no longer the host's history: nothing resumes from it, and the
+  /// disk copy goes. The rows already drawn stay until the snapshot the caller
+  /// asks for replaces them (`awaitingReplacement`).
   func invalidate(reason: String, notify: Bool) {
     chatThreadLog.notice("thread invalidate key=\(self.key.description, privacy: .public) reason=\(reason, privacy: .public)")
+    let keepsRows = !sessionDeleted && !(lastFrame?.snapshot.timeline.isEmpty ?? true)
+    let viewWork = pendingTimeline
     clearLog()
     generation = nil
     hostSnapshotReceived = false
@@ -342,7 +354,9 @@ extension ChatThreadEngine {
     enqueuePersist(.drop)
     pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
     pendingTranscript = .full
-    pendingTimeline = .rebuild
+    // Kept rows only fold what the view already asked for.
+    pendingTimeline = keepsRows ? viewWork : .rebuild
+    awaitingReplacement = keepsRows
     pendingUrgent = true
     metadataRevision &+= 1
     if notify {

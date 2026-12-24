@@ -187,15 +187,16 @@ export function cloudLaneJobFor(
  * goes to the account's queue while the job holds sends). The chat's own
  * binding finds its lane computer (the one it is on, or the one a move
  * started from); its lane id finds the lane's job while the binding names a
- * computer this window never reached, or one a move replaced.
+ * computer this window never reached, or one a move replaced. A scout's chat
+ * has neither: `instanceId` names its computer.
  */
-export function useChatCloudLaneJob(binding: OpenProjectBinding | null, laneId: string | null): CloudLaneJobSnapshot | null {
+export function useChatCloudLaneJob(binding: OpenProjectBinding | null, laneId: string | null, instanceId: string | null = null): CloudLaneJobSnapshot | null {
   const lane = useAdeCloudLaneForBinding(binding);
   const { computers } = useAdeCloudLaneComputers();
-  const onCloud = lane != null || (laneId != null && (binding?.kind === "remote" || computers.some((computer) => computer.laneId === laneId)));
+  const onCloud = instanceId != null || lane != null || (laneId != null && (binding?.kind === "remote" || computers.some((computer) => computer.laneId === laneId)));
   const all = useCloudLaneJobs(onCloud);
   if (!onCloud) return null;
-  return cloudLaneJobFor(all, { instanceId: lane?.instanceId ?? null, laneId: lane?.laneId ?? laneId });
+  return cloudLaneJobFor(all, { instanceId: instanceId ?? lane?.instanceId ?? null, laneId: lane?.laneId ?? laneId });
 }
 
 // ---------------------------------------------------------------------------

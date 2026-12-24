@@ -2090,7 +2090,7 @@ export function registerIpc({
   projectTabDrag?: ProjectTabDragService | null;
   switchProjectFromDialog: (
     selectedPath: string,
-    options?: { trustGitOwnership?: boolean; webContentsId?: number | null },
+    options?: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean },
   ) => Promise<ProjectInfo>;
   /**
    * Roots main has tried to open. Read-only here: main.ts is the single
@@ -5638,7 +5638,7 @@ export function registerIpc({
       if (!rootPath) return getCtx().project;
       const ctx = getCtx();
       if (ctx.hasUserSelectedProject && rootPath === ctx.project.rootPath) return ctx.project;
-      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id });
+      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id, savedProject: true });
     } catch (error) {
       return surfaceCodedError(error);
     }
@@ -14260,6 +14260,7 @@ export function registerIpc({
       runtimeBridge.removeTargetsForMachine({ machineKey: machine.machineKey, hostname: machine.instanceId });
     },
     pairMachine: (machineKey) => accountBridge.pairMachine(machineKey),
+    connectMachine: machineConnector.connect,
     remote: runtimeBridge.remoteForMain,
     analytics: productAnalyticsService ?? null,
     // C4: the account's GitHub sign-in, checked before a computer is made.

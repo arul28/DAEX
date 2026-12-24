@@ -122,10 +122,10 @@ func machineMemoryProcessCount(_ count: Int) -> String {
 // MARK: - Sync commands
 
 extension SyncService {
-  /// Whether the machine behind `fleetKey` is reachable right now. A resting
+  /// Whether the machine behind `fleetKey` can be asked. A resting
   /// DAEX Cloud computer is not, and nothing here ever wakes or dials one.
   func machineMemoryStressReachable(fleetKey: String) -> Bool {
-    if fleetKey == focusedMachineKey { return canSendLiveRequests() }
+    if fleetKey == focusedMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(fleetKey) == true
   }
 

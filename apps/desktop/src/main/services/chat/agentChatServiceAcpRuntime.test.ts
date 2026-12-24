@@ -23,11 +23,13 @@ import {
   writePersistedChatState,
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
+import http from "node:http";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, test, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createDraft } from "./draftService";
 import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
+import { registerComposioAppsWarm, writeComposioActiveCache } from "../composio/composioAppsCache";
 
 
 // ---------------------------------------------------------------------------
@@ -1652,6 +1654,43 @@ describe("acp chat runtime", () => {
     await harness.service.sendMessage({ sessionId, text: "again" });
     await vi.waitFor(() => expect(turnsDone()).toBe(4));
     expect(serversPerStart).toHaveLength(starts);
+  });
+
+  it("opens no apps bridge, and shows no error, for a chat that closes while its start waits for the connected apps", async () => {
+    const machineAdeHome = path.join(tmpRoot, "apps-home");
+    let appsKnown = () => {};
+    let asked = false;
+    const warm = new Promise<void>((resolve) => { appsKnown = resolve; });
+    registerComposioAppsWarm(machineAdeHome, () => { asked = true; return warm; });
+    const agent = createMockAcpAgent();
+    agent.on("session/new", respondWithSession("acp-1"));
+    agent.on("session/close", () => ({ result: {} }));
+    const pool = createAcpSessionPool();
+    acpTeardown.push(() => pool.disposeAll("test teardown"));
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+      machineAdeHome,
+      callAppsMcp: async () => ({}),
+    });
+    acpTeardown.push(() => { void service.disposeAll(); });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "grok", model: "grok-4.6", modelId: "xai/grok-4-6" });
+    const opened = vi.spyOn(http, "createServer");
+    acpTeardown.push(() => opened.mockRestore());
+
+    const sent = service.sendMessage({ sessionId, text: "hello" }).catch(() => undefined);
+    await vi.waitFor(() => expect(asked).toBe(true));
+    await service.dispose({ sessionId });
+    writeComposioActiveCache(machineAdeHome, [{ id: "c1", toolkitSlug: "gmail", status: "active" }] as never);
+    appsKnown();
+    await sent;
+    // The start goes on in microtasks only, so one turn of the event loop is past it.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(opened).not.toHaveBeenCalled();
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
   });
 
   it("promotes a staged Antigravity steer inline via dispatchSteer and restores cleanly on refusal", async () => {

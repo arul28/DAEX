@@ -39,7 +39,7 @@ struct MachineDesktopPlayer: View {
   @Environment(\.scenePhase) private var phase
   @Environment(\.duoLayout) private var duo
   @EnvironmentObject private var fleet: MachineFleet
-  @AppStorage(MachineDesktopInputPreference.storageKey) private var inputModeRaw = ""
+  @SavedSetting(MachineDesktopInputPreference.storageKey) private var inputModeRaw = ""
 
   @State private var playing = false
   @State private var controlAvailable = false
@@ -290,6 +290,10 @@ struct MachineDesktopPlayer: View {
     .onChange(of: controller.isStreamActive) { _, active in
       guard !isPreview else { return }
       if !active { resetLocalViewerState() }
+    }
+    .dropsHeldPicture(using: service) {
+      guard !isPreview else { return }
+      controller.session.dropHeldPicture()
     }
     .task(id: !isPreview && playing && controller.isStreamActive && desktop.kind == "physical") {
       guard !isPreview && playing && controller.isStreamActive && desktop.kind == "physical" else { return }

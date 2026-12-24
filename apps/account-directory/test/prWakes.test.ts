@@ -307,6 +307,7 @@ describe("the pull request wake cron", () => {
     ["failed", true],
     ["refused:too_many_awake", true],
     ["refused:computer_deleting", true],
+    ["refused:computer_updating", true],
     ["refused:out_of_hours", false],
   ])("a wake answered %s keeps the change and tries again after the cooldown: %s", async (answer, retried) => {
     await put(LINUX, { watches: [watch()] });

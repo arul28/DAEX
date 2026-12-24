@@ -1,4 +1,7 @@
+import os
 import SwiftUI
+
+private let gitHubIssuesLog = Logger(subsystem: "com.ade.ios", category: "github-issues")
 
 // The GitHub Issues pane on the phone: this project's repository, its issues,
 // one issue with its comments, and the edits the desktop viewer makes (close,
@@ -25,6 +28,8 @@ struct GitHubIssueRow: Decodable, Identifiable, Hashable {
   let isPullRequest: Bool
 
   var id: Int { number }
+  /// Its id in the list, which finds its place again by a string.
+  var listId: String { String(number) }
   var isOpen: Bool { state == "open" }
 
   enum CodingKeys: String, CodingKey {
@@ -291,6 +296,49 @@ struct GitHubIssueComputerChangedError: LocalizedError {
   var errorDescription: String? { "This phone is on another computer now. Try again." }
 }
 
+/// What the pane last showed in one project (`ScreenMemory`), so it opens on its
+/// issues and the read under it only corrects them. The pane and the issue
+/// picker share it.
+@MainActor
+final class GitHubIssuesPaneMemory {
+  var repo: GitHubRepoRefDTO?
+  var rows: [GitHubIssueStateFilter: [GitHubIssueRow]] = [:]
+  var openCount: Int?
+  var stateFilter: GitHubIssueStateFilter = .open
+  /// The write answer, and the computer it is about.
+  var canWrite: Bool?
+  var writeAccessMachineKey: String?
+  /// The row the pane's list was left on.
+  let place = ListPlace()
+  private var comments = RecentValues<Int, [GitHubIssueCommentDTO]>(limit: 30)
+
+  static func shared(scope: String, repo: GitHubRepoRefDTO? = nil) -> GitHubIssuesPaneMemory {
+    // An issue link's repository can be another one than the project's.
+    let screen = repo.map { "github-issues:\($0.label)" } ?? "github-issues"
+    if let kept = ScreenMemory.shared.value(screen, scope: scope, as: GitHubIssuesPaneMemory.self) { return kept }
+    let memory = GitHubIssuesPaneMemory()
+    ScreenMemory.shared.store(memory, screen, scope: scope)
+    return memory
+  }
+
+  func comments(number: Int) -> [GitHubIssueCommentDTO]? { comments[number] }
+
+  func remember(comments read: [GitHubIssueCommentDTO], number: Int) {
+    comments.remember(read, for: number)
+  }
+
+  /// The project's origin is another repository now.
+  func forgetRepo() {
+    repo = nil
+    rows = [:]
+    openCount = nil
+    canWrite = nil
+    writeAccessMachineKey = nil
+    place.topRow = nil
+    comments.removeAll()
+  }
+}
+
 @MainActor
 final class GitHubIssuesPaneStore: ObservableObject {
   enum Phase: Equatable {
@@ -300,8 +348,9 @@ final class GitHubIssuesPaneStore: ObservableObject {
   @Published var stateFilter: GitHubIssueStateFilter = .open {
     didSet {
       guard oldValue != stateFilter else { return }
-      // Rows of the old filter must not show under the new one.
-      issues = []
+      memory.stateFilter = stateFilter
+      memory.place.topRow = nil
+      showKnownIssues()
       Task { await reload() }
     }
   }
@@ -311,13 +360,53 @@ final class GitHubIssuesPaneStore: ObservableObject {
   @Published private(set) var phase: Phase = .idle
   @Published private(set) var openCount: Int?
   @Published private(set) var canWrite: Bool?
+  /// Why the last read failed while the issues of an earlier one still show.
+  @Published private(set) var refreshError: String?
 
   private let sync: SyncService
+  private let memory: GitHubIssuesPaneMemory
+  private let memoryScope: String
+  private let detectsRepo: Bool
+  /// The row the list was left on.
+  var place: ListPlace { memory.place }
 
   /// `repo`: a repository already known (an issue link's), so none is detected.
   init(sync: SyncService, repo: GitHubRepoRefDTO? = nil) {
     self.sync = sync
-    self.repo = repo
+    memoryScope = sync.screenScope
+    memory = GitHubIssuesPaneMemory.shared(scope: memoryScope, repo: repo)
+    detectsRepo = repo == nil
+    self.repo = repo ?? memory.repo
+    openCount = memory.openCount
+    canWrite = memory.canWrite
+    writeAccessMachineKey = memory.writeAccessMachineKey
+    // The storage itself: the filter is put back, not changed.
+    _stateFilter = Published(initialValue: memory.stateFilter)
+    if self.repo != nil { showKnownIssues() }
+  }
+
+  /// False after the phone moved to another project under an open store: its
+  /// answers belong to that one.
+  private var ownsAnswers: Bool { sync.screenScope == memoryScope }
+
+  /// The current filter's own last rows, or the ones "All" already has for it.
+  /// The old filter's rows never show under the new one.
+  private func showKnownIssues() {
+    refreshError = nil
+    if let known = memory.rows[stateFilter] {
+      issues = known
+      phase = .loaded
+      return
+    }
+    let all = memory.rows[.all] ?? []
+    issues = all.filter { ($0.isOpen) == (stateFilter == .open) }
+    phase = issues.isEmpty ? .loading : .loaded
+  }
+
+  func comments(number: Int) -> [GitHubIssueCommentDTO]? { memory.comments(number: number) }
+
+  func remember(comments: [GitHubIssueCommentDTO], number: Int) {
+    if ownsAnswers { memory.remember(comments: comments, number: number) }
   }
 
   var visibleIssues: [GitHubIssueRow] {
@@ -331,19 +420,59 @@ final class GitHubIssuesPaneStore: ObservableObject {
   }
 
   func start() async {
-    if repo == nil {
+    guard detectsRepo else {
+      await loadRepo()
+      return
+    }
+    guard let known = repo else {
       phase = .loading
       do {
         guard let found = try await sync.detectGitHubIssueRepo() else {
           phase = .noRepo
           return
         }
-        repo = found
+        use(found)
       } catch {
         phase = .failed(error.localizedDescription)
         return
       }
+      await loadRepo()
+      return
     }
+    // The last repository's issues load beside the check that it is still the
+    // project's. A failed check says nothing about that.
+    async let loaded: Void = loadRepo()
+    var stillThere = true
+    var other: GitHubRepoRefDTO?
+    do {
+      let found = try await sync.detectGitHubIssueRepo()
+      stillThere = found == known
+      other = found
+    } catch {
+      gitHubIssuesLog.notice("repository check failed: \(error.localizedDescription, privacy: .public)")
+    }
+    await loaded
+    guard !stillThere else { return }
+    memory.forgetRepo()
+    repo = nil
+    issues = []
+    openCount = nil
+    canWrite = nil
+    refreshError = nil
+    guard let other else {
+      phase = .noRepo
+      return
+    }
+    use(other)
+    await loadRepo()
+  }
+
+  private func use(_ found: GitHubRepoRefDTO) {
+    repo = found
+    if ownsAnswers { memory.repo = found }
+  }
+
+  private func loadRepo() async {
     await reload()
     await refreshWriteAccess()
   }
@@ -357,18 +486,24 @@ final class GitHubIssuesPaneStore: ObservableObject {
     reloadGeneration += 1
     let generation = reloadGeneration
     let filter = stateFilter
-    if issues.isEmpty { phase = .loading }
+    // An answer already on screen, even an empty one, stays there meanwhile.
+    let showsAnswer = memory.rows[filter] != nil || !issues.isEmpty
+    if !showsAnswer { phase = .loading }
     do {
       let rows = try await sync.fetchGitHubIssueList(repo, state: filter)
-      guard generation == reloadGeneration else { return }
-      issues = rows
+      guard generation == reloadGeneration, repo == self.repo else { return }
+      if issues != rows { issues = rows }
+      if ownsAnswers { memory.rows[filter] = rows }
+      refreshError = nil
       phase = .loaded
-      if let summary = try? await sync.fetchGitHubRepoIssueSummary(repo), generation == reloadGeneration {
+      if let summary = try? await sync.fetchGitHubRepoIssueSummary(repo), generation == reloadGeneration, repo == self.repo {
         openCount = summary.openCount
+        if ownsAnswers { memory.openCount = summary.openCount }
       }
     } catch {
       guard generation == reloadGeneration else { return }
-      phase = issues.isEmpty ? .failed(error.localizedDescription) : .loaded
+      refreshError = showsAnswer ? error.localizedDescription : nil
+      phase = showsAnswer ? .loaded : .failed(error.localizedDescription)
     }
   }
 
@@ -382,6 +517,10 @@ final class GitHubIssuesPaneStore: ObservableObject {
     if let access = try? await sync.fetchGitHubIssueWriteAccess(repo), sync.focusedMachineKey == machineKey {
       canWrite = access.writeSource != nil
       writeAccessMachineKey = machineKey
+      if ownsAnswers {
+        memory.canWrite = canWrite
+        memory.writeAccessMachineKey = machineKey
+      }
     }
   }
 
@@ -401,9 +540,11 @@ final class GitHubIssuesPaneStore: ObservableObject {
 
   /// Keep the list in step with an issue the detail screen changed.
   func replace(_ issue: GitHubIssueRow) {
-    if let index = issues.firstIndex(where: { $0.number == issue.number }) {
+    if let index = issues.firstIndex(where: { $0.number == issue.number }), issues[index] != issue {
       let stillMatches = stateFilter == .all || (stateFilter == .open) == issue.isOpen
       if stillMatches { issues[index] = issue } else { issues.remove(at: index) }
+      // The other filters' rows are from before the change.
+      if ownsAnswers, memory.repo == repo { memory.rows = [stateFilter: issues] }
     }
   }
 }

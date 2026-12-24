@@ -1,7 +1,8 @@
 import Foundation
 
-// A DAEX Cloud launch's four setup steps (computer, repo, sign-in, send) and
-// the state of each, read from the server's launch record.
+// A DAEX Cloud launch's setup steps (computer, repo, sign-in, the lane's own
+// setup when it has one, send) and the state of each, read from the server's
+// launch record.
 
 enum CloudSetupStepState: Equatable {
   case todo, running, waiting, done, failed
@@ -11,15 +12,17 @@ struct CloudSetupStepStates: Equatable {
   var computer: CloudSetupStepState
   var repo: CloudSetupStepState
   var signIn: CloudSetupStepState
+  /// The lane's setup (its template or script). Nil while no computer reported one.
+  var setup: CloudSetupStepState?
   var send: CloudSetupStepState
 }
 
-/// Pure: the setup card's four steps from a launch record. The desktop and web
+/// Pure: the setup card's steps from a launch record. The desktop and web
 /// card shows the same record row by row (`showCloudLaunchRecord` in `cloudLaunchCard.ts`).
 /// The computer's boot reports `computer`, `join`, `clone` and `sign_in`; its
 /// brain then reports the lane's own (`fetch`, `checkout`, `environment`,
-/// `agent`). `environment` is the lane's setup script, part of getting the
-/// repo ready. A failure shows on its own step; one no step claims shows on
+/// `agent`). `environment` is the lane's setup: its own step, so a setup that
+/// failed never reads as a failed clone. A failure shows on its own step; one no step claims shows on
 /// the first step not done, never on the sign-in. A launch the person
 /// cancelled marks no step failed: its running or waiting steps read as not done.
 func cloudSetupStepStates(_ record: CloudLaunchRecord?) -> CloudSetupStepStates {
@@ -40,7 +43,7 @@ func cloudSetupStepStates(_ record: CloudLaunchRecord?) -> CloudSetupStepStates 
   let handedOff = agentStarted || record.stages.contains { handedOffStages.contains($0.id) }
   let computer = stagesState(["computer", "join"])
     ?? (afterJoin.contains(record.state) ? .done : record.state == "needs_approval" ? .waiting : .running)
-  let repo = stagesState(["clone", "fetch", "checkout", "environment"])
+  let repo = stagesState(["clone", "fetch", "checkout"])
     ?? (handedOff || record.state == "waiting_for_sign_in" ? .done : computer == .done ? .running : .todo)
   let signInStage = stagesState(["sign_in"])
   let signIn: CloudSetupStepState = record.state == "waiting_for_sign_in"
@@ -50,12 +53,15 @@ func cloudSetupStepStates(_ record: CloudLaunchRecord?) -> CloudSetupStepStates 
       : signInStage == .done || handedOff
         ? .done
         : signInStage == .running ? .running : .todo
+  // A lane with no setup skips the stage: no step for it.
+  let setup = record.stages.contains { $0.id == "environment" && $0.status != "skipped" } ? stagesState(["environment"]) : nil
   // A failed `agent` stage is a failed send.
   let send: CloudSetupStepState = record.sessionId != nil || record.state == "done" || agent == "done"
     ? .done
     : agent == "failed" ? .failed : agentStarted ? .running : .todo
-  var steps = CloudSetupStepStates(computer: computer, repo: repo, signIn: signIn, send: send)
-  let order: [WritableKeyPath<CloudSetupStepStates, CloudSetupStepState>] = [\.computer, \.repo, \.signIn, \.send]
+  var steps = CloudSetupStepStates(computer: computer, repo: repo, signIn: signIn, setup: setup, send: send)
+  let order: [WritableKeyPath<CloudSetupStepStates, CloudSetupStepState>] =
+    setup == nil ? [\.computer, \.repo, \.signIn, \.send] : [\.computer, \.repo, \.signIn, \.setup!, \.send]
   func stopsRunning(after index: Int) {
     for key in order.dropFirst(index + 1) where steps[keyPath: key] == .running || steps[keyPath: key] == .waiting {
       steps[keyPath: key] = .todo

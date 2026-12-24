@@ -9,19 +9,53 @@ extension LanesTabView {
     remoteLanes.machines.contains(where: \.isLive)
   }
 
+  /// The open computer is off past its window and no other one lists lanes.
+  var showsNoComputerOnline: Bool {
+    !syncService.focusedMachineListsWork
+      && !syncService.isAccountProjectScope
+      && remoteLanes.machines.isEmpty
+      && inputs.keptCloudLanes.isEmpty
+      && machineFilter == .all
+  }
+
+  var noComputerOnlinePresentation: LaneEmptyStatePresentation {
+    // A phone with no computer pairs one first.
+    if syncService.activeHostProfile == nil, let emptyStatePresentation { return emptyStatePresentation }
+    return laneNoComputerOnlineState(projectName: inputs.projectName)
+  }
+
+  /// Why the open computer's lanes are gone from a list that shows others.
+  var focusedOfflineLine: String? {
+    guard !syncService.focusedMachineListsWork,
+          !syncService.isAccountProjectScope,
+          !inputs.focusedIsCloud,
+          syncService.activeHostProfile != nil,
+          !showsNoComputerOnline else { return nil }
+    if case .machine = machineFilter { return nil }
+    return "\(focusedMachineName) is offline. Its lanes show when it is on."
+  }
+
   var emptyStatePresentation: LaneEmptyStatePresentation? {
-    laneRootEmptyState(
-      connectionState: syncService.connectionState,
+    // Connected, or dialing, and the lanes' first read is still to start: that
+    // is a wait.
+    guard !laneFirstReadIsDue else { return nil }
+    return laneRootEmptyState(
+      connectionState: syncService.presentedConnectionState,
       laneStatus: laneStatus,
       hasHostProfile: syncService.activeHostProfile != nil,
-      hasLiveFleetMachines: hasLiveFleetLaneMachines
+      hasLiveFleetMachines: hasLiveFleetLaneMachines,
+      projectName: inputs.projectName
     )
+  }
+
+  private var laneFirstReadIsDue: Bool {
+    !syncService.presentedConnectionState.isHostUnreachable && laneStatus.phase == .disconnected
   }
 
   var liveActionNoticePresentation: LaneEmptyStatePresentation? {
     guard !laneSnapshots.isEmpty else { return nil }
     guard let notice = laneLiveActionNotice(
-      connectionState: syncService.connectionState,
+      connectionState: syncService.presentedConnectionState,
       laneStatus: laneStatus,
       hasHostProfile: syncService.activeHostProfile != nil,
       hasLiveFleetMachines: hasLiveFleetLaneMachines
@@ -39,14 +73,15 @@ extension LanesTabView {
   var laneLiveActionsWaiting: Bool {
     !laneSnapshots.isEmpty
       && !hasLiveFleetLaneMachines
-      && !laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: laneStatus)
+      && !canRunLiveActions
   }
 
   var showsLaneLoadingSkeletons: Bool {
     // The account view loads no computer's lanes: its rows are other
     // computers' (ADE Cloud), listed as they arrive.
     !syncService.isAccountProjectScope && laneSnapshots.isEmpty && (
-      syncService.connectionState == .connecting
+      syncService.presentedConnectionState == .connecting
+        || laneFirstReadIsDue
         || laneStatus.phase == .hydrating
         || laneStatus.phase == .syncingInitialData
     )
@@ -73,8 +108,9 @@ extension LanesTabView {
       if !primaryBranches.isEmpty {
         primaryBranches = []
       }
-      if primaryBranchLaneId != primaryLane.id {
-        primaryBranchLaneId = primaryLane.id
+      // Not read yet: the link that comes up asks.
+      if primaryBranchLaneId != nil {
+        primaryBranchLaneId = nil
       }
       if primaryBranchError != nil {
         primaryBranchError = nil
@@ -93,13 +129,14 @@ extension LanesTabView {
         primaryBranchError = nil
       }
     } catch {
+      guard !Task.isCancelled else { return }
       if !primaryBranches.isEmpty {
         primaryBranches = []
       }
       if primaryBranchLaneId != primaryLane.id {
         primaryBranchLaneId = primaryLane.id
       }
-      ADEHaptics.error()
+      if force { ADEHaptics.error() }
       let message = error.localizedDescription
       if primaryBranchError != message {
         primaryBranchError = message
@@ -116,12 +153,20 @@ extension LanesTabView {
       tint: ADEColor.warning,
       centered: true
     ) {
-      if let actionTitle = presentation.actionTitle, let action = presentation.action {
-        Button(actionTitle) {
-          handleNoticeAction(action)
+      // With no computer on, a new lane comes first and dialing it again second.
+      let offersNewLane = presentation.action == .reconnect
+      HStack(spacing: 10) {
+        if offersNewLane {
+          Button("New lane") { addLaneSheetPresented = true }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .tint(ADEColor.accent)
+        if let actionTitle = presentation.actionTitle, let action = presentation.action {
+          Button(actionTitle) {
+            handleNoticeAction(action)
+          }
+          .buttonStyle(ADEKitButtonStyle(prominent: !offersNewLane))
+          .tint(ADEColor.accent)
+        }
       }
     }
   }

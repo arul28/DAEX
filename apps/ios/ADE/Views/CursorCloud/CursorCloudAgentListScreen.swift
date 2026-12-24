@@ -32,28 +32,19 @@ struct CursorCloudAgentListScreen: View {
   }
 
   var body: some View {
-    List {
-      if !store.keyMissing && !store.visibleEntries.isEmpty {
-        agentSections
-      } else {
-        listState
-          .padding(.top, 24)
-          .listRowBackground(Color.clear)
-          .listRowSeparator(.hidden)
-      }
+    let sections = store.groupedSections
+    ListPlaceKeeper(place: store.place, rows: { sections.flatMap { $0.entries.map(\.id) } }) { _, onScreen in
+      agentList(sections, onScreen)
     }
-    .listStyle(.plain)
-    .listSectionSpacing(.compact)
-    .scrollContentBackground(.hidden)
+    .adeRefreshNotice(store.keyMissing ? nil : store.refreshError) {
+      Task { await store.reload() }
+    }
     .safeAreaInset(edge: .top, spacing: 0) {
       CursorCloudFilterChipsBar(store: store)
     }
     .frame(maxWidth: 800)
     .frame(maxWidth: .infinity)
     .adeAtmosphericBackground(.subtle, accent: CursorCloudBrand.primary)
-    .refreshable {
-      await store.reload()
-    }
     .task { await store.reload() }
     .navigationTitle("Cursor Cloud")
     .navigationBarTitleDisplayMode(.inline)
@@ -65,7 +56,7 @@ struct CursorCloudAgentListScreen: View {
         .accessibilityLabel("Close Cursor Cloud")
       }
       ToolbarItem(placement: .topBarTrailing) {
-        if !store.relayLive {
+        if store.phase == .loaded && !store.relayLive {
           Image(systemName: "clock.arrow.circlepath")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textSecondary)
@@ -75,11 +66,30 @@ struct CursorCloudAgentListScreen: View {
     }
   }
 
+  private func agentList(_ sections: [CursorCloudAgentGroup], _ onScreen: ListRowsOnScreen) -> some View {
+    List {
+      if !store.keyMissing && !store.visibleEntries.isEmpty {
+        agentSections(sections, onScreen)
+      } else {
+        listState
+          .padding(.top, 24)
+          .listRowBackground(Color.clear)
+          .listRowSeparator(.hidden)
+      }
+    }
+    .listStyle(.plain)
+    .listSectionSpacing(.compact)
+    .scrollContentBackground(.hidden)
+    .refreshable {
+      await store.reload()
+    }
+  }
+
   // MARK: Sections
 
   @ViewBuilder
-  private var agentSections: some View {
-    ForEach(store.groupedSections) { group in
+  private func agentSections(_ sections: [CursorCloudAgentGroup], _ onScreen: ListRowsOnScreen) -> some View {
+    ForEach(sections) { group in
       Section {
         ForEach(group.entries) { entry in
           NavigationLink(value: CursorCloudRoute.agent(entry)) {
@@ -90,6 +100,7 @@ struct CursorCloudAgentListScreen: View {
           .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
           .listRowBackground(Color.clear)
           .listRowSeparator(.hidden)
+          .listPlaceRow(entry.id, in: onScreen)
         }
       } header: {
         CursorCloudGroupHeader(group: group)

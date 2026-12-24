@@ -301,7 +301,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     // Coming back: the brain stopped forwarding while we were away, and the
     // capture may have been stopped entirely, so a redial is the only way to
     // be sure of a keyframe.
-    Task { await reconnect() }
+    Task { await stream.resume() }
   }
 
   func tick() {

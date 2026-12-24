@@ -143,7 +143,7 @@ struct CtoFallbackChainStatus: View {
 
 /// One step on the Brain page (read-only).
 struct CtoFallbackStepSummaryRow: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let step: AgentChatFallbackStep
   let index: Int
   let isActive: Bool
@@ -203,7 +203,7 @@ func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccoun
 /// and (Claude, Codex) account, what happens at the end, the return, and what
 /// moves it on. Saved through `chat.setFallbackChain` on the CTO's home.
 struct CtoFallbackChainEditor: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let view: AgentChatFallbackChainView
   let accent: Color
   let isFixture: Bool

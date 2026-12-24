@@ -527,9 +527,13 @@ function laneSetupRowIcon(status: ChatLaunchStageStatus): AdeCardIcon {
  */
 /** The setup card's title for a launch refused before anything was made. */
 export const CHAT_LAUNCH_REFUSED_TITLE = "Couldn't start this lane";
+/** The setup card's title for a launch the person cancelled. */
+export const CHAT_LAUNCH_CANCELLED_TITLE = "Lane setup cancelled";
 
 export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number): AdeCardPayload {
   const context = { kind: snapshot.kind, templateName: snapshot.templateName };
+  // Its open steps read "skipped", so the cancel decides before the steps do.
+  const cancelled = snapshot.phase === "cancelled";
   const rows: AdeCardRow[] = snapshot.stages.map((stage) => {
     const duration = formatChatLaunchDuration(chatLaunchStageDurationMs(stage, nowMs));
     // A warning keeps its detail ("Fetch timed out; using …") and adds why it warns.
@@ -547,7 +551,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
       icon: laneSetupRowIcon(stage.status),
       text: copyText ?? chatLaunchStageLabel(stage.id, context),
       detail: detail || null,
-      ...(stage.status === "failed" || stage.status === "warning" ? { tone: "warning" as const } : {}),
+      // A cancelled card's skipped steps warn too: each client draws a card with no warning row as a clean setup.
+      ...(stage.status === "failed" || stage.status === "warning" || (cancelled && stage.status === "skipped") ? { tone: "warning" as const } : {}),
     };
   });
   const allSettled = snapshot.stages.every((stage) => stage.status !== "pending" && stage.status !== "running");
@@ -565,6 +570,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   const refused = isChatLaunchRefused(snapshot);
   const title = refused
     ? CHAT_LAUNCH_REFUSED_TITLE
+    : cancelled
+    ? CHAT_LAUNCH_CANCELLED_TITLE
     : failed
     ? "Lane setup failed"
     : allSettled
@@ -574,6 +581,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
       : "Setting up lane";
   const fallbackText = refused
     ? `${CHAT_LAUNCH_REFUSED_TITLE}: ${snapshot.error ?? "unknown error"}`
+    : cancelled
+    ? `Lane ${snapshot.laneName} setup cancelled.`
     : failed
     ? `Lane ${snapshot.laneName} setup failed: ${snapshot.error ?? "unknown error"}`
     : allSettled
@@ -582,7 +591,7 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   return {
     cardId: laneSetupCardId(snapshot.launchId),
     variant: "lane_setup",
-    state: allSettled && !failed ? "terminal" : "live",
+    state: cancelled || (allSettled && !failed) ? "terminal" : "live",
     title,
     subtitle: `${snapshot.laneName}${base}${snapshot.templateName ? ` · ${snapshot.templateName}` : ""}`,
     ...(snapshot.templateName ? { metrics: [{ label: LANE_SETUP_CARD_TEMPLATE_METRIC, value: snapshot.templateName }] } : {}),

@@ -31,6 +31,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runGit, type GitRunResult } from "../git/git";
+import { copyGitIndex } from "../git/privateIndex";
+import {
+  findOwnWorktreeRecord,
+  LaneFolderBusyError,
+  moveLaneFolderAsideWhenReleased,
+  removeLaneTrashInBackground,
+  removeWorktreeDirectoryWithRecovery,
+  removeWorktreeRecord,
+  sweepLaneDeletingTrash,
+} from "../lanes/laneFolderRemoval";
+import { DELETING_TRASH_NAME } from "../shared/deletingTrash";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
@@ -127,6 +138,17 @@ export class RemoteWorkError extends Error {
     this.code = code;
   }
 }
+
+/** Why a copy that could not go stays, for the codes a cleanup skips instead of failing. */
+const COPY_KEPT_REASONS: Readonly<Record<string, string>> = {
+  copy_busy: "a command still runs in it",
+  copy_files_in_use: "a program still uses files in it",
+};
+const copyKeptReason = (error: unknown): string | null =>
+  (error instanceof RemoteWorkError ? COPY_KEPT_REASONS[error.code] ?? null : null);
+
+/** How long a delete waits on Windows for a program that just ended to let go of the copy. */
+const COPY_RELEASE_WAIT_MS = 5_000;
 
 /** A copy unused this long is deleted by the sweep. */
 const REMOTE_WORK_IDLE_MS = 7 * 24 * 60 * 60_000;
@@ -475,6 +497,7 @@ function worktreeLinkIntact(copyPath: string): boolean {
 
 export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOptions) {
   const { projectRoot, logger } = options;
+  const trashLogger: RemoteWorkLogger = logger ?? { info() {}, warn() {} };
   const now = options.now ?? (() => Date.now());
   const freeBytes = options.freeBytes ?? (() => defaultFreeBytes(projectRoot, logger));
   const minFreeBytes = (options.isCloudComputer ?? isAdeCloudComputer)() ? REMOTE_WORK_CLOUD_MIN_FREE_BYTES : REMOTE_WORK_MIN_FREE_BYTES;
@@ -483,13 +506,19 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const state = projectStateFor(projectRoot);
 
   const readRegistry = (): Registry => readRegistryAt(projectRoot);
-  const writeRegistry = (registry: Registry): void => {
-    writeTextAtomic(registryPathFor(projectRoot), `${JSON.stringify(registry, null, 2)}\n`);
+  /** The hourly sweep reads only listed projects: one stays listed while it has a copy, or files of a deleted one. */
+  const listOnMachine = (registry: Registry): void => {
     try {
-      writeMachineIndexEntry(adeHome, projectRoot, registry.copies.length > 0, logger);
+      const present = registry.copies.length > 0
+        || (fs.existsSync(root) && fs.readdirSync(root).some((name) => DELETING_TRASH_NAME.test(name)));
+      writeMachineIndexEntry(adeHome, projectRoot, present, logger);
     } catch (error) {
       logger?.warn("remote_work.index_write_failed", { error: error instanceof Error ? error.message : String(error) });
     }
+  };
+  const writeRegistry = (registry: Registry): void => {
+    writeTextAtomic(registryPathFor(projectRoot), `${JSON.stringify(registry, null, 2)}\n`);
+    listOnMachine(registry);
   };
   const updateCopy = (owner: string, update: (copy: RemoteWorkCopy | null) => RemoteWorkCopy | null): void => {
     const registry = readRegistry();
@@ -602,7 +631,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     const pathspecFile = leaveOut.length ? path.join(os.tmpdir(), `ade-remote-work-paths-${randomUUID()}`) : null;
     try {
       try {
-        fs.copyFileSync(indexPath, tempIndex);
+        copyGitIndex(indexPath, tempIndex);
       } catch {
         // No index yet: git builds one from scratch.
       }
@@ -812,11 +841,59 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     }
   };
 
-  const removeCopyFiles = async (copyPath: string): Promise<void> => {
-    const removed = await git(["worktree", "remove", "--force", copyPath], projectRoot);
-    if (removed.exitCode !== 0) {
-      fs.rmSync(copyPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-      await git(["worktree", "prune"], projectRoot);
+  /**
+   * Git's record of a copy whose folder is gone, and of no other worktree:
+   * `git worktree prune` would also drop a lane whose folder is only missing
+   * right now (one on an unplugged drive), and the lane list then drops that lane.
+   */
+  const dropCopyRecord = (copyPath: string): Promise<GitRunResult> =>
+    git(["worktree", "remove", "--force", "--force", copyPath], projectRoot);
+
+  /**
+   * Take a copy out of its place, and answer where its files wait for their
+   * delete. A rename, never `git worktree remove`: Windows refuses to rename a
+   * folder a program still uses, so nothing is half deleted, and Git for
+   * Windows follows a junction in the copy (a linked `node_modules`) and
+   * empties the folder behind it.
+   */
+  const moveCopyAside = async (copyPath: string): Promise<string> => {
+    try {
+      const record = findOwnWorktreeRecord(copyPath, projectRoot);
+      const recordedFolder = (): string | null => {
+        try {
+          return record && fs.readFileSync(path.join(record, "gitdir"), "utf8");
+        } catch {
+          return null;
+        }
+      };
+      const recorded = recordedFolder();
+      const trashPath = await moveLaneFolderAsideWhenReleased(copyPath, { waitMs: process.platform === "win32" ? COPY_RELEASE_WAIT_MS : 0 });
+      await dropCopyRecord(copyPath);
+      // Git could not: a record that stays would name a folder that is gone. Git
+      // reuses the name, so a worktree made meanwhile can own the record by now.
+      const stillThisCopys = record && recorded && recordedFolder() === recorded && !fs.existsSync(copyPath);
+      const recordKept = stillThisCopys ? await removeWorktreeRecord(record) : null;
+      if (recordKept) logger?.warn("remote_work.git_record_kept", { path: copyPath, error: recordKept });
+      return trashPath;
+    } catch (error) {
+      if (!(error instanceof LaneFolderBusyError)) throw error;
+      throw new RemoteWorkError(
+        "copy_files_in_use",
+        `A program still uses files in your code there, so nothing was deleted. Close it, then try again: ${copyPath}`,
+      );
+    }
+  };
+
+  const deleteMovedCopy = async (trashPath: string): Promise<void> => {
+    try {
+      await removeWorktreeDirectoryWithRecovery(trashPath);
+    } catch (error) {
+      logger?.warn("remote_work.delete_left_files", { path: trashPath, error: error instanceof Error ? error.message : String(error) });
+      throw new RemoteWorkError(
+        "copy_left_files",
+        `Your code there is gone, but some of its files could not be deleted yet: ${error instanceof Error ? error.message : String(error)}. `
+        + `${BRAND.NAME} tries again within the hour. They are in ${trashPath}`,
+      );
     }
   };
 
@@ -824,6 +901,8 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const pathFor = (owner: string): string => path.join(root, ownerHash(owner));
   const get = (owner: string): RemoteWorkCopy | null =>
     readRegistry().copies.find((copy) => copy.owner === owner) ?? null;
+  /** Where the owner's code is, or would be: a folder the list lost is still named right. */
+  const locate = (owner: string): string => get(owner)?.path ?? pathFor(owner);
 
   const busyError = (): RemoteWorkError => new RemoteWorkError(
     "copy_busy",
@@ -887,11 +966,15 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
       }
       if (appShells.size) await stopCopyApps(owner, busyError);
       const existed = Boolean(copy) || fs.existsSync(copyPath);
-      if (fs.existsSync(copyPath)) await removeCopyFiles(copyPath);
+      const trashPath = fs.existsSync(copyPath) ? await moveCopyAside(copyPath) : null;
       updateCopy(owner, () => null);
       if (existed) {
         logger?.info("remote_work.released", { owner });
         notifyCopyReleased(projectRoot, owner, logger);
+      }
+      if (trashPath) {
+        await deleteMovedCopy(trashPath);
+        listOnMachine(readRegistry());
       }
       return existed;
     });
@@ -901,7 +984,9 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     try {
       return await release(owner, releaseOptions);
     } catch (error) {
-      if (error instanceof RemoteWorkError && error.code === "copy_busy") return false;
+      if (copyKeptReason(error)) return false;
+      // The copy is gone; the sweep finishes its files.
+      if (error instanceof RemoteWorkError && error.code === "copy_left_files") return true;
       throw error;
     }
   };
@@ -1004,9 +1089,10 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     const copyPath = pathFor(owner);
     await makeRoomForCopy(owner);
     await ensureCommit(source);
-    if (fs.existsSync(copyPath)) await removeCopyFiles(copyPath);
-    await git(["worktree", "prune"], projectRoot);
     fs.mkdirSync(root, { recursive: true });
+    if (fs.existsSync(copyPath)) removeLaneTrashInBackground(await moveCopyAside(copyPath), trashLogger);
+    // Someone deleted the folder: Git would refuse a new copy in its place.
+    else await dropCopyRecord(copyPath);
     await gitOrThrow([...WORK_COPY_NO_HOOKS, "worktree", "add", "--detach", copyPath, source.head], projectRoot, "Could not make the copy of your code there");
     const syncedTree = await syncCopy(copyPath, source, patch);
     const copy: RemoteWorkCopy = {
@@ -1192,6 +1278,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
 
   return {
     get,
+    locate,
     list(): RemoteWorkCopy[] {
       return readRegistry().copies;
     },
@@ -1237,6 +1324,10 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
           logger?.info("remote_work.owner_gone", { owner: copy.owner, archived: answer.archived });
         }
       }
+      // Files an earlier delete could not take.
+      await sweepLaneDeletingTrash(root, trashLogger);
+      // A drive that is away reads as "no copies": the project stays listed.
+      if (fs.existsSync(root)) listOnMachine(readRegistry());
       return released;
     },
   };
@@ -1244,7 +1335,10 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
 
 export type RemoteWorkCopyService = ReturnType<typeof createRemoteWorkCopyService>;
 
-/** A work copy a release removed or kept: its checkout here and its folder, and why it was kept when that is known. */
+/**
+ * A work copy a release removed or kept: its checkout here and its folder.
+ * `reason`: why it was kept, when that is known, or which files of a removed one still wait for their delete.
+ */
 export type RemoteWorkReleasedCopy = { projectRoot: string; path: string; reason?: string };
 
 /**
@@ -1302,12 +1396,18 @@ export async function releaseChatRemoteWork(args: {
       if (released) removed.push({ projectRoot: root, path: copyPath });
       else if (service.get(owner)) kept.push({ projectRoot: root, path: copyPath, ...(reason ? { reason } : {}) });
     } catch (error) {
-      if (!(everyProject && error instanceof RemoteWorkError && error.code === "copy_busy")) throw error;
-      kept.push({ projectRoot: root, path: copyPath, reason: "a command still runs in it" });
+      // The copy is gone and off the list: a second try would find nothing, so this is the answer.
+      if (error instanceof RemoteWorkError && error.code === "copy_left_files") {
+        removed.push({ projectRoot: root, path: copyPath, reason: error.message });
+        return;
+      }
+      const keptReason = copyKeptReason(error);
+      if (!everyProject || !keptReason) throw error;
+      kept.push({ projectRoot: root, path: copyPath, reason: keptReason });
     }
   };
   const here = createRemoteWorkCopyService({ projectRoot, logger, adeHome });
-  await releaseOne(projectRoot, here.get(owner)?.path ?? projectRoot, here);
+  await releaseOne(projectRoot, here.locate(owner), here);
   for (const copy of others) {
     await releaseOne(copy.projectRoot, copy.path, createRemoteWorkCopyService({ projectRoot: copy.projectRoot, logger, adeHome }));
   }

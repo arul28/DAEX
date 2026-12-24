@@ -101,6 +101,7 @@ import {
   LOCAL_RUNTIME_UPDATE_IN_PROGRESS_MESSAGE,
   isRemoteServiceConnectionDropped,
   isRemoteServiceMethodFailure,
+  isRuntimeUpdateInProgressError,
 } from "../../../shared/runtimeErrors";
 import type { RuntimeHealthSnapshot } from "../../../shared/types/storage";
 import { isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
@@ -118,6 +119,7 @@ import {
   localRuntimeSourceCliStartupConnectMaxMs,
 } from "./localRuntimeTimeoutPolicy";
 import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
+import { subscribeMachineEvents } from "../bots/machineEventSubscription";
 import { addSentryBreadcrumb, captureError } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
@@ -1767,7 +1769,7 @@ export class LocalRuntimeConnectionPool {
     // connect, before the pool's pending connection settles.
     const active = this.activeClient;
     const client = active && !active.isClosed() ? active : (await this.connect()).client;
-    return await subscribeToMachineRuntimeEvents(client, request, onEvent, onEnded);
+    return await subscribeMachineEvents(client, request, onEvent, onEnded);
   }
 
   private notifyConnected(): void {
@@ -3779,6 +3781,12 @@ export class LocalRuntimeConnectionPool {
     return Math.max(0, this.updateWindowUntilMs - now, brainUpdate?.remainingMs ?? 0);
   }
 
+  /** Whether an update makes connects fail right now. An ended one can leave its status file behind, so a connect that works says no. */
+  async refusesForUpdate(): Promise<boolean> {
+    if (this.updateWindowRemainingMs() <= 0) return false;
+    return await this.connect().then(() => false, (error: unknown) => isRuntimeUpdateInProgressError(error));
+  }
+
   private isUpdateWindowActive(): boolean {
     // A brain update this app did not start -- `ade brain update`, or
     // "Update & restart" pressed on another machine -- removes and restarts the
@@ -5034,73 +5042,6 @@ async function subscribeToRuntimeEvents(
     const id = subscriptionId;
     if (id != null) {
       void client.call("runtimeEvents.unsubscribe", { subscriptionId: id }).catch(() => {});
-    }
-  };
-}
-
-/**
- * `subscribeToRuntimeEvents` for a stream with no project: notifications with
- * `projectId: null` and this stream's id. A notification that lands before the
- * subscribe answers is held until the id is known, then delivered.
- */
-async function subscribeToMachineRuntimeEvents(
-  client: RuntimeRpcClient,
-  request: { subscribeMethod: string; unsubscribeMethod: string; params?: Record<string, unknown> },
-  onEvent: (payload: Record<string, unknown>) => void,
-  onEnded: () => void,
-): Promise<() => void> {
-  const pending: Array<{ subscriptionId: string; payload: Record<string, unknown> }> = [];
-  let subscriptionId: string | null = null;
-  let subscribed = false;
-  let closed = false;
-
-  const removeNotificationListener = client.onNotification("runtime/event", (params) => {
-    if (closed || !params || typeof params !== "object" || Array.isArray(params)) return;
-    const record = params as Record<string, unknown>;
-    if (record.projectId != null) return;
-    const id = typeof record.subscriptionId === "string" ? record.subscriptionId : null;
-    const event = normalizeBufferedEvent(record.event);
-    if (!id || !event) return;
-    if (subscriptionId == null) {
-      pending.push({ subscriptionId: id, payload: event.payload });
-      return;
-    }
-    if (id === subscriptionId) onEvent(event.payload);
-  });
-  const removeDisconnectListener = client.onDisconnect(() => {
-    if (closed) return;
-    closed = true;
-    removeNotificationListener();
-    // Before the subscribe answers, its call fails with the connection and says so.
-    if (subscribed) onEnded();
-  });
-
-  try {
-    const value = await client.call(request.subscribeMethod, request.params ?? {}, {
-      timeoutMs: LOCAL_RUNTIME_EVENT_POLL_TIMEOUT_MS,
-    });
-    subscriptionId = readSubscriptionId(value);
-    if (closed) throw new Error("The brain connection closed before the event stream started.");
-    subscribed = true;
-    for (const held of pending.splice(0)) {
-      if (closed) break;
-      if (held.subscriptionId === subscriptionId) onEvent(held.payload);
-    }
-  } catch (error) {
-    closed = true;
-    removeNotificationListener();
-    removeDisconnectListener();
-    throw error;
-  }
-
-  return () => {
-    if (closed) return;
-    closed = true;
-    removeNotificationListener();
-    removeDisconnectListener();
-    const id = subscriptionId;
-    if (id != null) {
-      void client.call(request.unsubscribeMethod, { subscriptionId: id }).catch(() => {});
     }
   };
 }

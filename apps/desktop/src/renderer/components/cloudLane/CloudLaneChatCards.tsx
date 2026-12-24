@@ -285,7 +285,7 @@ function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): { 
 
 export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload; sessionId: string | null }) {
   // The chat's own machine, never the tab's: the answer goes where the chat lives.
-  const binding = useChatRuntimeScope().binding ?? null;
+  const binding = useChatRuntimeScope().homeBinding ?? null;
   const request = sessionId ? cloudTierRequestOfCard(card, sessionId) : null;
   const answered = cloudTierRequestAnswerOfCard(card);
   const pinned = useRequestPinned(request?.requestId ?? null);
@@ -365,10 +365,10 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
 /**
  * Above the prompt box of the chat: its newest tier request that still waits
  * for the person, pinned there. The answer goes to the chat's own machine
- * (`useChatRuntimeScope().binding`).
+ * (`useChatRuntimeScope().homeBinding`).
  */
 export function CloudTierRequestsAboveComposer({ cards, sessionId }: { cards: readonly AdeCardPayload[]; sessionId: string }) {
-  const binding = useChatRuntimeScope().binding ?? null;
+  const binding = useChatRuntimeScope().homeBinding ?? null;
   const jobs = useCloudLaneJobs(cards.length > 0);
   const dismissed = useDismissedRequests();
   const open = useMemo(() => {

@@ -376,7 +376,8 @@ export function machineDiagnosticsText(input: {
   const update = box?.update ?? null;
   const lines = [
     `${BRAND.CLOUD_NAME} ${input.os === "mac" ? "Mac" : "Linux"} computer`,
-    `Lane: ${input.laneName}`,
+    // A scout's or a chat's own computer has no lane.
+    `${box && !box.lane ? "For" : "Lane"}: ${input.laneName}`,
     `Machine: ${input.identity}`,
     `State: ${input.stateWord}${input.uptime ? ` · ${input.uptime}` : ""}`,
     box?.region ? `Region: ${box.region}` : null,

@@ -7,6 +7,7 @@ import "./lib/nodeWarnings";
 // $ADE_CLI_PATH): folds each DAEX_* variable into its ADE_* name
 // (shared/envAliases.ts). Import-free, so it cannot pull in node:sqlite.
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 // Right after on purpose: hands this run to $ADE_CLI_PATH when a shell rc put an
 // older `ade` first on PATH, before the rest of the bundle loads.
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
@@ -599,6 +600,7 @@ import {
   resolveReachableMachineDesktopBridgeSocketPath,
   resolveReachableMachineRuntimeSocketPath,
 } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { markActiveHostProjectOpen } from "./services/projects/projectCatalog";
 import {
   decodeProjectIconUpload,
@@ -934,7 +936,7 @@ import {
 } from "./services/account/machineWipe";
 import { createRemoteProviderSignIn, type ClaudePassRunner } from "./services/account/remoteProviderSignIn";
 import { startCloudBootLaunch, takeCloudLaunch } from "./services/account/cloudBootLaunch";
-import { createProviderReady } from "./services/account/cloudLaunchSignInWait";
+import { createBrainProviderReady } from "./services/account/cloudLaunchSignInWait";
 import {
   SIGN_IN_LEGAL_LINE,
   deviceSignInInstructions,
@@ -961,12 +963,13 @@ import {
 import type { AdeLastFailureReport, AdeRecoveryErrorCode } from "../../desktop/src/shared/types/recovery";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
-import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
+import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
+import { createSyncRemoteUse } from "./services/power/syncRemoteUse";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
@@ -2085,6 +2088,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a ${BRAND.NAME} setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -13280,7 +13284,7 @@ function remoteWorkCopyDeletePlan(laneId: string, force: boolean): CliPlan {
         isRecord(value) && Array.isArray(value[key]) ? value[key].filter(isRecord) : [];
       const kept = rows("kept");
       const lines = [
-        ...rows("removed").map((entry) => `Deleted ${asString(entry.path) ?? laneId}`),
+        ...rows("removed").map((entry) => `Deleted ${asString(entry.path) ?? laneId}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`),
         ...kept.map((entry) => `Kept ${asString(entry.path) ?? laneId}: ${asString(entry.reason) ?? "it holds work nobody pushed, or a command still runs in it"}.`),
         ...(kept.length && !force ? ["Work nobody pushed is deleted too with --force. A command that still runs there has to end first."] : []),
       ];
@@ -13337,14 +13341,22 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
       steps: [actionCallStep("result", "release_remote_work_copy", {})],
       formatText: (result: unknown) => {
         const value = unwrapActionEnvelope(result);
-        if (!isRecord(value) || value.released !== true) return "This chat had no code on that machine, so nothing was deleted.";
+        const kept = isRecord(value) && Array.isArray(value.kept) ? value.kept.filter(isRecord) : [];
+        const keptText = kept.length
+          ? `Kept there:\n${kept.map((entry) => `  ${asString(entry.path) ?? "your code"}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`).join("\n")}`
+          : "";
+        if (!isRecord(value) || value.released !== true) return keptText || "This chat had no code on that machine, so nothing was deleted.";
         // A machine with two checkouts of the repository may have held a copy in each.
-        const removed = Array.isArray(value.removed)
-          ? value.removed.filter(isRecord).map((entry) => asString(entry.path)).filter((entry): entry is string => entry != null)
-          : [];
-        return removed.length
-          ? `Deleted your code on that machine, and everything it held:\n${removed.map((entry) => `  ${entry}`).join("\n")}`
-          : "Deleted your code on that machine, and everything it held.";
+        const removedRows = Array.isArray(value.removed) ? value.removed.filter(isRecord).filter((entry) => asString(entry.path) != null) : [];
+        // A row with a reason: some of its files could not be deleted yet.
+        const whole = !removedRows.some((entry) => asString(entry.reason));
+        const removed = removedRows.map((entry) => `${asString(entry.path)}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`);
+        return [
+          removed.length
+            ? `Deleted your code on that machine${whole ? ", and everything it held" : ", but not all of its files yet"}:\n${removed.map((entry) => `  ${entry}`).join("\n")}`
+            : "Deleted your code on that machine, and everything it held.",
+          keptText,
+        ].filter(Boolean).join("\n");
       },
     };
   }
@@ -19341,12 +19353,12 @@ async function runChatHereThenElsewhere(
     return await withShellScopeFor(there.options, () => runParsedCli(there));
   }
   // Asleep on ADE Cloud: a send goes to the computer that saved the chat, and
-  // the `--machine` call wakes it (a wake uses credits, like a send from the app).
+  // the `--machine` call wakes it (a wake uses credits, except on a Small, like a send from the app).
   // A read is not worth a wake: it gets the "asleep" sentence instead.
   if (!match && report.restingCloud?.length && isChatSendCommand(parsed.command)) {
     const resting = await restingCloudChatLocation(parsed.options, report);
     if (resting) {
-      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it, which uses credits)\n`);
+      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it${resting.free ? "" : ", which uses credits"})\n`);
       return await runOnMachine(routedToLocation(parsed, resting));
     }
   }
@@ -24962,6 +24974,16 @@ function buildSettingsPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "settings", "list", query ? { query } : {})],
     };
   }
+  if (sub === "path") {
+    const pathOf = (value: unknown): string => String((value as { paths?: { localPath?: string } } | null)?.paths?.localPath ?? "");
+    return {
+      kind: "execute",
+      label: "settings path",
+      steps: [actionStep("result", "project_config", "get")],
+      shapeResult: (values) => ({ path: pathOf(unwrapActionEnvelope(values.result)) }),
+      formatText: (value) => String((value as { path?: string }).path ?? ""),
+    };
+  }
   if (sub === "get" || sub === "set" || sub === "reset") {
     const on = readRepeatedValues(args, ["--on"]);
     const everywhere = readFlag(args, ["--everywhere"]);
@@ -30254,7 +30276,7 @@ function hasProjectCredentialStoreValue(
 /**
  * Providers with a default key in this machine's API key store (the file the
  * runtime and the CLI share), by name. Keys that moved out of
- * `.ade/local.yaml` live here now, so readiness counts them too. Reads only the
+ * `local.yaml` live here now, so readiness counts them too. Reads only the
  * provider index, never a key.
  */
 function readStoredApiKeyProviders(secretsDir: string): string[] {
@@ -30578,8 +30600,7 @@ function buildReadinessSnapshot(args: {
       : [];
   const projectConfig = values.projectConfig;
   const adeDir = resolveProjectAdeDir(connection.projectRoot);
-  const sharedConfigPath = path.join(adeDir, "ade.yaml");
-  const localConfigPath = path.join(adeDir, "local.yaml");
+  const localConfigPath = projectSettingsFile(connection.projectRoot);
   const attachedSocketAvailable =
     connection.mode === "runtime-socket" ||
     connection.mode === "desktop-socket";
@@ -30644,10 +30665,8 @@ function buildReadinessSnapshot(args: {
       workspaceRoot: connection.workspaceRoot,
       adeDir,
       projectInitialized,
-      sharedConfigPath,
-      sharedConfigPresent: fs.existsSync(sharedConfigPath),
       localConfigPath,
-      localConfigPresent: fs.existsSync(localConfigPath),
+      localConfigPresent: Boolean(localConfigPath && fs.existsSync(localConfigPath)),
     },
     desktop: {
       socketPath: connection.socketPath,
@@ -35470,7 +35489,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry, setMachineProjectReader },
+    { openProjectHomesInBackground, ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -35823,7 +35842,7 @@ async function runServe(
   }
   const syncEnabled = syncRequested && syncCapableHome && serviceBrainPid == null;
   // A repository's name and icon, shared by every machine of the account.
-  // With sync off they stay in each project's `.ade/project-record.json`.
+  // With sync off they stay in `project-record.json` in each project's folder in DAEX's home.
   const [{ createMachineProjectRecords }, { getMachineAccountStores }, projectRecordIcons] = await Promise.all([
     import("./services/projects/projectRecords"),
     import("./services/account/machineAccountStores"),
@@ -35912,6 +35931,13 @@ async function runServe(
   } catch (error) {
     headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
   }
+  // After the start: it reads each project's folder.
+  setTimeout(() => {
+    void openProjectHomesInBackground(projectRegistry, {
+      refused: (record) => projectOpenStrikes.blocked(record.projectId) !== null,
+      logger: headlessProjectLogger,
+    });
+  }, 20_000).unref();
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
@@ -35953,6 +35979,21 @@ async function runServe(
     });
     const brainCredentialStore = new EncryptedFileCredentialStore({ secretsDir: layout.secretsDir });
     brainAccountAuthService.onSignedOut?.((event) => {
+      if (syncEnabled) {
+        const stores = machineAccountStoresForRecords();
+        try {
+          stores.vault.purge();
+        } catch (error: unknown) {
+          headlessProjectLogger.warn("account.vault_purge_failed", {
+            error: error instanceof Error ? error.name : "unknown",
+          });
+        }
+        void stores.passwords.purge().catch((error: unknown) => {
+          headlessProjectLogger.warn("passwords.purge_failed", {
+            error: error instanceof Error ? error.name : "unknown",
+          });
+        });
+      }
       const reason = event?.reason ?? brainAccountAuthService.getStatus().signedOutNotice?.reason ?? null;
       if (reason !== "removed_from_account" && reason !== "removed_here") return;
       const stores = machineAccountStoresForRecords();
@@ -36001,7 +36042,19 @@ async function runServe(
   // The install runs off the boot path, so on a cloud computer a turn that
   // comes first waits for its gate instead of starting with no sign-in written.
   if (!providerLoginStaticOff && isAdeCloudComputer()) holdProviderLoginGate();
-  void import("./services/account/brainProviderLoginSync").then(({ installBrainProviderLoginSync }) => installBrainProviderLoginSync({
+  // Claude passes register their gate hook before the sign-in sync releases the boot hold.
+  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
+    staticOff: providerLoginStaticOff,
+    adeDir: layout.adeDir,
+    secretsDir: layout.secretsDir,
+    logger: headlessProjectLogger,
+  })).catch((error: unknown) => {
+    headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });
+  });
+  void Promise.all([
+    import("./services/account/brainProviderLoginSync"),
+    claudePassInstallReady,
+  ]).then(([{ installBrainProviderLoginSync }]) => installBrainProviderLoginSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
     secretsDir: layout.secretsDir,
@@ -36011,16 +36064,18 @@ async function runServe(
     endProviderLoginGateHold();
     headlessProjectLogger.warn("provider_login.install_failed", { name: error instanceof Error ? error.name : "unknown" });
   });
-  // Claude passes use the sign-in sync's hooks (its pass, its gate, its
-  // status). The same fixed conditions turn both off; the boot token then stays.
-  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
-    staticOff: providerLoginStaticOff,
-    adeDir: layout.adeDir,
-    secretsDir: layout.secretsDir,
-    logger: headlessProjectLogger,
-  })).catch((error: unknown) => {
-    headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });
-  });
+  // Warm connected apps cache as soon as account sign-in is ready (without waiting for an action call).
+  if (!embedded) {
+    void import("../../desktop/src/main/services/adeActions/registry")
+      .then(({ scheduleComposioStartupWarm }) => {
+        scheduleComposioStartupWarm({ accountAuthService: brainAccountAuthService, logger: headlessProjectLogger });
+      })
+      .catch((error: unknown) => {
+        headlessProjectLogger.warn("composio.startup_warm_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
   // Both profiles get it. An embedded runtime is exactly the case that needs
   // it most: the embedder's first screen asks "which CLIs do you have", and
   // without this it would have to write that detection itself.
@@ -36197,6 +36252,15 @@ async function runServe(
     runtimeForDelivery?(): Promise<import("./bootstrap").AdeRuntime>;
     busyFacts(): Promise<Pick<import("./services/power/cloudKeepAwake").CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">>;
   } | null = null;
+  let botTextingNextWakeAt: (() => number | null) | null = null;
+  let markBootMachineKeyReady!: () => void;
+  const bootMachineKeyReady = new Promise<void>((resolve) => {
+    markBootMachineKeyReady = resolve;
+  });
+  let markFirstRoutePublished!: () => void;
+  const firstRoutePublished = new Promise<void>((resolve) => {
+    markFirstRoutePublished = resolve;
+  });
   /** Cross-scope outbox, for cloud sleep holds and immediate post-wake pump (set once built). */
   let crossScopeChatsForPower: Pick<import("./services/chat/crossScopeChats").CrossScopeChats, "hasActiveDeliveries" | "pump" | "nextRemoteRetryAt"> | null = null;
   /** The DAEX Scouts sync host, for the brain's projectless sync ingress (set once built). */
@@ -36538,10 +36602,14 @@ async function runServe(
         cloudActivityReporter?.noteAgents(facts);
         // A timer soon keeps it awake too (keep-awake adds "schedule"); a later
         // one goes to the account server, which wakes the machine for it.
+        const textingWakeAt = botTextingNextWakeAt?.() ?? null;
+        const combinedNextWakeAt = nextWakeAt != null && textingWakeAt != null
+          ? Math.min(nextWakeAt, textingWakeAt)
+          : (nextWakeAt ?? textingWakeAt);
         return {
           busy: busy || opening,
           reasons: opening ? [...reasons, "unknown"] : reasons,
-          nextWakeAt,
+          nextWakeAt: combinedNextWakeAt,
           waitingOnPerson,
           laneSetups: facts.laneSetups ?? 0,
         };
@@ -36916,6 +36984,35 @@ async function runServe(
         onWoke: () => {
           if (liftCloudSleepFreeze()) headlessProjectLogger.info("cloud.sleep_freeze_lifted", { at: "woke" });
           cloudRest?.drain("woke");
+          // Pull fresh account vault, settings, MCP OAuth renewals and connected apps without blocking drain.
+          if (syncEnabled) {
+            const stores = machineAccountStoresForRecords();
+            void Promise.all([
+              stores.vault.sync().catch((error: unknown) => {
+                headlessProjectLogger.warn("cloud.woke_vault_sync_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }),
+              stores.settings.sync().catch((error: unknown) => {
+                headlessProjectLogger.warn("cloud.woke_settings_sync_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }),
+            ])
+              .then(() => import("../../desktop/src/main/services/mcp/mcpOAuthRenewal").then(({ triggerHeadlessMcpOAuthRenewal }) => triggerHeadlessMcpOAuthRenewal()))
+              .catch((error: unknown) => {
+                headlessProjectLogger.warn("cloud.woke_mcp_oauth_renewal_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              });
+          }
+          void import("../../desktop/src/main/services/composio/composioAppsCache")
+            .then(({ triggerComposioAppsWarm }) => triggerComposioAppsWarm(layout.adeDir, { force: true }))
+            .catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.woke_composio_warm_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
           // Flush any cross-scope / cross-machine child or scout completions
           // queued before sleep without waiting for the 30 s pump tick.
           void crossScopeChatsForPower?.pump();
@@ -36968,33 +37065,13 @@ async function runServe(
   const noteRemoteInteraction = (): void => {
     lastRemoteInteractionAtMs = Date.now();
   };
-  /**
-   * A phone's command or terminal typing over the sync channel: the same rule
-   * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard. A live screen a person
-   * drives is told to the server too, which waits for it in a launch's sign-in
-   * wait: nothing else reports it. A chat or a terminal is in the activity report.
-   */
-  const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
-    if (use === "terminal_input") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
-      return;
-    }
-    if (!cloudKeepAwakeModule) return;
-    const dot = use.action.indexOf(".");
-    if (dot <= 0) return;
-    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
-    if (kind === "work") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
-      if (cloudKeepAwakeModule.isStillWatchingCall(domain, action)) void cloudRest?.noteRemoteWork();
-    } else if (kind === "typing") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) cloudKeepAwake.noteTyping();
-    }
-  };
+  /** What phones and DAEX on the web do over the sync channel (`syncRemoteUse.ts`). */
+  const syncRemoteUse = createSyncRemoteUse({
+    keepAwake: cloudKeepAwake,
+    rest: cloudRest,
+    rules: cloudKeepAwakeModule,
+    noteInteraction: noteRemoteInteraction,
+  });
   // Work the busy list can't see (a first clone, a push). Held while it runs
   // and counted as use when it ends: the checks come once a minute, so work
   // that fits between two of them would otherwise leave no trace, and the
@@ -37126,7 +37203,8 @@ async function runServe(
   const registerHeadlessMobileProject = async (
     rootPath: string,
   ): Promise<SyncMobileProjectSummary> => {
-    const record = projectRegistry.add(rootPath, {
+    const { addProjectFolder } = await import("./services/projects/renamedFolder");
+    const record = await addProjectFolder(projectRegistry, rootPath, {
       catalogVisibility: "recent",
       registrationSource: "mobile",
     });
@@ -37794,7 +37872,8 @@ async function runServe(
         droppedDeviceListeners.add(listener);
         return () => droppedDeviceListeners.delete(listener);
       },
-      onRemoteUse: noteSyncRemoteUse,
+      onRemoteUse: syncRemoteUse.onRemoteUse,
+      onRemoteFileWrite: syncRemoteUse.onRemoteFileWrite,
       // A lane share guest goes to its project's host (the router set below).
       routeLaneShareGuest: async (handoff) => (await sharedSyncListener?.routeLaneShareGuest(handoff)) ?? false,
       projectCatalogProvider: machineProjectCatalogProvider,
@@ -38081,6 +38160,7 @@ async function runServe(
     return null;
   });
   botsScopeForTimers = scouts?.botsScope ?? null;
+  botTextingNextWakeAt = scouts ? () => scouts.router.textingNextWakeAt() : null;
   botsSyncHost = scouts?.syncHost ?? null;
   botsChatRoot = scouts ? { projectId: scouts.projectId, rootPath: scouts.botsStateRoot } : null;
   let cloudBootLaunchId: string | null = null;
@@ -38197,12 +38277,9 @@ async function runServe(
       }),
       personalChatScope,
       // A save from the web or the phone is work, and keeps a cloud machine awake.
-      onRemoteFileWrite: () => {
-        noteRemoteInteraction();
-        void cloudKeepAwake?.noteUse();
-      },
+      onRemoteFileWrite: syncRemoteUse.onRemoteFileWrite,
       // The phone's commands and terminal typing count as a desktop's calls do.
-      onRemoteUse: noteSyncRemoteUse,
+      onRemoteUse: syncRemoteUse.onRemoteUse,
     },
   });
   simulatorReclaimScopes = () => scopeRegistry.listReady().map((scope) => ({
@@ -38890,6 +38967,12 @@ async function runServe(
         localDeviceId: scouts.localDeviceId,
         localMachineKey: thisMachineKey,
         stateDir: scouts.stateDir,
+        cloudApi: accountCloudApi,
+        onHosted: () => cloudRest?.drain("scout_hosted"),
+        waitReady: () => Promise.all([
+          bootMachineKeyReady,
+          ...(syncEnabled ? [firstRoutePublished] : []),
+        ]).then(() => undefined),
         logger: headlessProjectLogger,
       });
     }
@@ -39226,24 +39309,10 @@ async function runServe(
   // process's env now, so nothing the brain starts inherits it. A server
   // copy's fork gets it in a one-time file instead, deleted as it is read.
   const bootLaunchEnv = !embedded && cloudInstanceId ? takeCloudLaunch(layout.adeDir, headlessProjectLogger, process.env) : null;
-  cloudBootLaunchId = bootLaunchEnv?.launchId ?? null;
+  cloudBootLaunchId = (bootLaunchEnv?.signInOf ? bootLaunchEnv.ownLaunch : bootLaunchEnv)?.launchId ?? null;
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
-  const cloudProviderReady = createProviderReady(
-    async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
-    process.env,
-    // Each agent CLI's sign-in on disk, also before its first download, and Muse's own read.
-    async ({ force }) => {
-      const { detectCliAuthStatuses } = await import("../../desktop/src/main/services/ai/authDetector");
-      const { inspectMuseCredentials } = await import("../../desktop/src/main/services/ai/museAuth");
-      const statuses = await detectCliAuthStatuses({ force, skipAuthProbe: true });
-      const muse = inspectMuseCredentials();
-      return [
-        ...statuses.map((status) => ({ cli: status.cli, authenticated: status.authenticated, verified: status.verified })),
-        { cli: "muse", authenticated: muse.source != null, verified: false },
-      ];
-    },
-  );
+  const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger);
   const cloudRemoteSignIn = remoteProviderSignIn
     ? {
       start: (provider: string, options?: { timeoutMs?: number }) => remoteProviderSignIn.start(provider, options),
@@ -39280,6 +39349,25 @@ async function runServe(
   const cloudChatRuntime = async (projectId: string) => (scouts && projectId === scouts.projectId
     ? await scouts.botsScope.runtimeForDelivery()
     : (await scopeRegistry.get(projectId)).runtime);
+  // What restores a saved chat into a project here, with the chat's own id.
+  const cloudChatRestoreDeps = async (projectId: string): Promise<import("./services/cloudChats/cloudChatRestore").CloudChatRestoreDeps> => {
+    const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
+    if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
+    const api = await accountCloudApi();
+    if (!api) throw new Error("This computer isn't signed in to the account, so it can't read the saved chat.");
+    const { adoptRestoredCloudChat, holdRestoringCloudChat, releaseRestoringCloudChat } = await import("./services/cloudChats/cloudChatUploader");
+    return {
+      api,
+      instanceId: cloudInstanceId,
+      machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
+      logger: headlessProjectLogger,
+      restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
+      restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
+      adopt: adoptRestoredCloudChat,
+      hold: holdRestoringCloudChat,
+      release: releaseRestoringCloudChat,
+    };
+  };
   // Sends one message to a chat; the same `clientSendId` makes a retry safe.
   const sendCloudChatMessage = async (
     projectId: string,
@@ -39295,7 +39383,8 @@ async function runServe(
       ...(message.clientSubmittedAtMs !== undefined ? { clientSubmittedAtMs: message.clientSubmittedAtMs } : {}),
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       ...(message.compactFirst !== undefined ? { compactFirst: message.compactFirst } : {}),
-    }));
+      // A turn may start after the wait for a free chat: the message then queues behind it.
+    }, { routeActiveToSteer: true }));
   };
   // A queued message waits until the chat's running turn is over (an event wait, at most 30 minutes).
   // A tracked agent CLI takes a queued message at its prompt, held for a running turn.
@@ -39342,7 +39431,9 @@ async function runServe(
         const api = await accountCloudApi();
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return null;
-        const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger });
+        // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+        const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger })
+          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, projectRoot, logger: headlessProjectLogger }));
         return outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;
@@ -39369,8 +39460,15 @@ async function runServe(
       headlessProjectLogger.warn("project_scaffold.history_fill_pause_clear_failed", { error: error instanceof Error ? error.message : String(error) });
     });
   }
+  // While this computer's launch still makes and sets up the lane, a queued message for another chat of it waits (`restoreChat`).
+  let launchSetsUp = bootLaunchEnv != null;
   if (bootLaunchEnv) {
     startCloudBootLaunch(bootLaunchEnv, {
+      onSettingUp: (settingUp) => {
+        const over = launchSetsUp && !settingUp;
+        launchSetsUp = settingUp;
+        if (over) cloudRest?.drain("launch");
+      },
       cloudInstanceId,
       adeDir: layout.adeDir,
       secretsDir: layout.secretsDir,
@@ -39379,6 +39477,7 @@ async function runServe(
       onAccountSignedIn: (status) => {
         syncAccountAnalyticsIdentity(status, brainProductAnalytics);
       },
+      onMachineKeyRecorded: () => markBootMachineKeyReady(),
       directoryBaseUrl: getSharedAccountDirectoryBaseUrl,
       clerkIssuer: () => getSharedAccountAttestationConfig().issuer,
       projectRegistry,
@@ -39420,45 +39519,13 @@ async function runServe(
       },
       // Fork-continue: the chat's old computer is gone; restore it here with the same id.
       continueChat: async (projectId, args) => {
-        const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
-        if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
-        const api = await accountCloudApi();
-        if (!api) throw new Error("This computer isn't signed in to the account, so it can't read the saved chat.");
-        const [{ restoreCloudChat }, { adoptRestoredCloudChat, holdRestoringCloudChat, releaseRestoringCloudChat }] = await Promise.all([
-          import("./services/cloudChats/cloudChatRestore"),
-          import("./services/cloudChats/cloudChatUploader"),
-        ]);
-        return await restoreCloudChat({
-          api,
-          instanceId: cloudInstanceId,
-          machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
-          logger: headlessProjectLogger,
-          restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
-          restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
-          adopt: adoptRestoredCloudChat,
-          hold: holdRestoringCloudChat,
-          release: releaseRestoringCloudChat,
-        }, args);
+        const { restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
+        return await restoreCloudChat(await cloudChatRestoreDeps(projectId), args);
       },
       // A lane that came back here brings its other saved chats (C3).
       restoreLaneChats: async (projectId, args) => {
-        const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
-        const api = await accountCloudApi();
-        if (!chat || !api) return 0;
-        const [{ restoreLaneChats }, { adoptRestoredCloudChat, holdRestoringCloudChat, releaseRestoringCloudChat }] = await Promise.all([
-          import("./services/cloudChats/cloudChatRestore"),
-          import("./services/cloudChats/cloudChatUploader"),
-        ]);
-        return await restoreLaneChats({
-          api,
-          instanceId: cloudInstanceId,
-          machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
-          logger: headlessProjectLogger,
-          restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
-          adopt: adoptRestoredCloudChat,
-          hold: holdRestoringCloudChat,
-          release: releaseRestoringCloudChat,
-        }, args);
+        const { restoreLaneChats } = await import("./services/cloudChats/cloudChatRestore");
+        return await restoreLaneChats(await cloudChatRestoreDeps(projectId), args);
       },
       // An automation's run (C9): its chat's turn ending is the run's end. Nobody
       // watches that chat, so one that stops to ask for input ends the run as
@@ -39508,17 +39575,20 @@ async function runServe(
         });
       },
     });
+  } else {
+    markBootMachineKeyReady();
   }
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
       import("./services/cloudChats/cloudLaneBackup"),
       import("../../desktop/src/shared/crossMachineHandoff"),
       import("../../desktop/src/main/services/projects/recentProjectSummary"),
+      import("./services/bots/cloudBootBot"),
     ]);
     const projectKeyOf = (root: string): string | null => {
       try {
@@ -39645,8 +39715,66 @@ async function runServe(
           const ownsChat = scouts.syncHost.list().bots.some((bot) => bot.status?.sessionId === message.chatId);
           const runtime = booted ?? (ownsChat ? await scouts.botsScope.runtimeForDelivery().catch(() => null) : null);
           if (runtime?.sessionService.get(message.chatId)) return { projectId: scouts.projectId, rootPath: scouts.botsStateRoot };
+          // A cloud computer made for one scout (`cloudBotHomeId()`): other clients
+          // (web, iPhone, older apps) may still name the scout's previous chat id.
+          // Hand it to that scout's one chat here once hosted, or wait while it boots.
+          // A scout that lives elsewhere now never boots here: the message fails, not waits.
+          // A message of a project's chat, or of another scout's, is never this scout's.
+          const homeBotId = cloudBotHomeId();
+          const othersChat = named != null
+            || scouts.syncHost.list().bots.some((bot) => bot.id !== homeBotId && bot.status?.sessionId === message.chatId);
+          if (homeBotId && message.targetKind !== "cli" && !othersChat && !scouts.registry.isDeleted(homeBotId)) {
+            const scoutChatId = scouts.botsScope.hostedChatId(homeBotId);
+            const hostedRuntime = runtime ?? await scouts.botsScope.bootedRuntime();
+            if (scoutChatId && hostedRuntime?.sessionService.get(scoutChatId)) {
+              return { projectId: scouts.projectId, rootPath: scouts.botsStateRoot, chatId: scoutChatId };
+            }
+            const scout = scouts.registry.get(homeBotId);
+            const home = scout?.home ?? null;
+            const livesElsewhere = home
+              ? home.kind !== "cloud" || (home.instanceId != null && home.instanceId !== cloudInstanceId)
+              : scout != null && cloudBotHomeClaimed(scouts.stateDir, homeBotId, headlessProjectLogger);
+            if (!livesElsewhere) return { wait: true };
+          }
         }
         return null;
+      },
+      // Not here, but its lane is: its saved copy comes back into that lane before the message goes.
+      restoreChat: async (message) => {
+        const laneId = message.laneId;
+        if (!laneId) return null;
+        const { chatRestoreSettled, restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
+        for (const record of projectRegistry.list()) {
+          const scope = await scopeRegistry.get(record.projectId).catch(() => null);
+          if (!scope) continue;
+          const found = { projectId: record.projectId, rootPath: record.rootPath };
+          // Its project didn't open a moment ago (`locateChat`) and does now: the chat is here after all.
+          // One being restored has its row before its history, and loses it when that fails.
+          await chatRestoreSettled(message.chatId);
+          if (scope.runtime.sessionService.get(message.chatId)) return found;
+          // The lane can be there before its setup ran.
+          if (launchSetsUp) continue;
+          try {
+            scope.runtime.laneService.getLaneBaseAndBranch(laneId);
+          } catch {
+            continue;
+          }
+          const { cloudChatDeletePending } = await import("./services/cloudChats/cloudChatUploader");
+          if (cloudChatDeletePending(message.chatId)) return null;
+          // Chats only: a CLI restore would type the message itself.
+          const { restoreCli: _cli, ...deps } = await cloudChatRestoreDeps(record.projectId);
+          await restoreCloudChat(deps, {
+            fromMachineKey: message.machineKey,
+            chatId: message.chatId,
+            laneId,
+            modelId: message.modelId,
+            prompt: "",
+            clientMessageId: message.messageId,
+            kind: "chat",
+          });
+          return found;
+        }
+        return launchSetsUp ? { wait: true } : null;
       },
       chatProvider: async (projectId, sessionId) => {
         const chat = (await cloudChatRuntime(projectId)).agentChatService;
@@ -39950,11 +40078,16 @@ async function runServe(
             return await holdCloudWork(
               "push_work",
               10 * 60_000,
-              () => pushEveryProject({
-                check,
-                message,
-                ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-              }),
+              async () => {
+                const startedAt = Date.now();
+                const tally = await pushEveryProject({
+                  check,
+                  message,
+                  ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
+                });
+                const { saveStashesAfterPush, withStashLine } = await import("./services/power/cloudPushWork");
+                return check ? withStashLine(tally) : await saveStashesAfterPush(tally, startedAt, cloudRest?.saveBeforeStop ?? null, headlessProjectLogger);
+              },
               { noteUse: !check },
             );
           }
@@ -39977,7 +40110,7 @@ async function runServe(
             const runtimes = await bootedRuntimes();
             // `--chats-only` (an older server's Sleep) saves no lane backups: the sleep waits for this prepare.
             const saveForRest = chatsOnly ? null : cloudRest?.saveBeforeStop ?? null;
-            return await prepareCloudComputerToStop({
+            const prepared = prepareCloudComputerToStop({
               runtimes,
               timeoutMs,
               logger: headlessProjectLogger,
@@ -39987,6 +40120,8 @@ async function runServe(
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
+            if (forSleep) await Promise.all([prepared, cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS)]);
+            return await prepared;
           }
         : null,
       unfreezeCloudComputer: cloudKeepAwake
@@ -41109,6 +41244,7 @@ async function runServe(
         // Only with sync on: a brain started with --no-sync keeps the account
         // list out of it, like every other account store.
         onPublished: (event) => {
+          if ((event.reachableEndpointCount ?? 0) > 0) markFirstRoutePublished();
           if (syncEnabled) getAccountProjectSync().afterHeartbeat(event);
           // A computer this account removed or wiped may still hold a pairing
           // with this one. Drop it, and close it if it is connected.
@@ -42183,13 +42319,14 @@ function isFailedServiceManagerResult(value: unknown): boolean {
 async function runInit(
   targetPath: string | null,
 ): Promise<{ project: unknown; registryPath: string }> {
-  const [{ resolveMachineAdeLayout }, { ProjectRegistry }] = await Promise.all([
+  const [{ resolveMachineAdeLayout }, { ProjectRegistry }, { addProjectFolder }] = await Promise.all([
     import("./services/projects/machineLayout"),
     import("./services/projects/projectRegistry"),
+    import("./services/projects/renamedFolder"),
   ]);
   const layout = resolveMachineAdeLayout();
   const registry = new ProjectRegistry(layout);
-  const project = registry.add(resolveCliPathArg(targetPath ?? process.cwd()), {
+  const project = await addProjectFolder(registry, resolveCliPathArg(targetPath ?? process.cwd()), {
     catalogVisibility: "recent",
     registrationSource: "cli-explicit",
   });

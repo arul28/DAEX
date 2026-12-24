@@ -154,7 +154,10 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
   return env.DB.prepare(`
     insert into cloud_lanes_without_computer
       (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at)
-    select c.user_id, c.lane_id, c.lane_name, c.lane_project_origin, c.lane_branch, c.lane_keep_reason,
+    select c.user_id, c.lane_id, c.lane_name, c.lane_project_origin,
+      -- Only the desktop app writes a new lane's branch on its computer. A lane started elsewhere has the one its computer published.
+      coalesce(c.lane_branch, (select i.branch from account_lane_index i
+        where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id and i.is_primary = 0)), c.lane_keep_reason,
       case when c.type in ('vm', 'mac') then c.type else 'default' end, c.cpu, c.memory_gb, c.instance_id,
       -- A continue's computer that never finished its launch never held the lane's chats: they stay filed under the chat's machine.
       coalesce((select l.continue_machine_key from cloud_launches l

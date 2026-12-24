@@ -30,6 +30,7 @@ import { BRAND } from "../../../shared/brand";
 import type { BotGroup, BotSummary } from "../../../shared/types/bots";
 import {
   isBotSendQueued,
+  isBotStartFailed,
   refreshBots,
   useBotGroups,
   useBotsById,
@@ -627,6 +628,7 @@ export function ProjectlessSidebar({
         offline={home.offline}
         awake={awakeHomeMachine(item.bot, home, accountMachines) != null}
         queued={isBotSendQueued(item.id)}
+        startFailed={isBotStartFailed(item.id)}
         menuOpen={menu?.kind === "row" && menu.anchorId === item.id}
         onClick={handleItemClick}
         onMenu={openRowMenu}

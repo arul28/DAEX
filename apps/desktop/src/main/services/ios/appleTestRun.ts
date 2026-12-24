@@ -4,7 +4,8 @@ import type { spawn } from "node:child_process";
 import type { AppleRunTestsArgs, AppleTestFailure } from "../../../shared/types/iosSimulator";
 import type { AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
 import type { Logger } from "../logging/logger";
-import { signalChildProcessTree } from "../shared/utils";
+import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd } from "../shared/commandEnd";
+import { signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
 
 /**
@@ -22,6 +23,12 @@ import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTes
 
 const APPLE_TEST_RUN_DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const APPLE_TEST_RUN_MAX_TIMEOUT_MS = 2 * 60 * 60_000;
+/** After xcodebuild exits, the run ends when no new line comes for this long. */
+const LEFT_OUTPUT_QUIET_MS = 2_000;
+/** The longest wait for more output after xcodebuild exits. */
+const LEFT_OUTPUT_MAX_MS = 60_000;
+/** From the polite stop at the limit to the kill: xcodebuild closes its result bundle meanwhile. */
+const STOP_GRACE_MS = 30_000;
 /** A lane keeps its newest three result bundles (hundreds of megabytes each) and ten logs. */
 const KEEP_RESULT_BUNDLES = 3;
 const KEEP_LOGS = 10;
@@ -163,8 +170,6 @@ type FollowedTests = {
   interrupted: Map<string, string | null>;
   /** The interrupted names that did not fail afterwards: the test ran again, or a test of another suite has its name. */
   finishedLater: Set<string>;
-  /** The interrupted names that a framework's own line says failed afterwards. */
-  failedLater: Set<string>;
   completed: Map<string, "passed" | "failed" | "skipped">;
   /** A process died, so the totals in the log are not the run's: they can say "Executed 0 tests, with 0 failures". */
   restarted: boolean;
@@ -179,7 +184,6 @@ function followTestCases(output: string): FollowedTests {
   const active: string[] = [];
   const interrupted: FollowedTests["interrupted"] = new Map();
   const finishedLater: FollowedTests["finishedLater"] = new Set();
-  const failedLater: FollowedTests["failedLater"] = new Set();
   const completed: FollowedTests["completed"] = new Map();
   /** From `Test case 'Class/test()' passed on '…'`, which can repeat a framework's own line. */
   const completedForXcodebuild: FollowedTests["completed"] = new Map();
@@ -196,7 +200,6 @@ function followTestCases(output: string): FollowedTests {
     into.set(name, result as "passed" | "failed" | "skipped");
     crashLine = null;
     if (result !== "failed") for (const each of interrupted.keys()) if (sameTest(each, name)) finishedLater.add(each);
-    if (result === "failed" && into === completed && interrupted.has(name)) failedLater.add(name);
     const idx = active.indexOf(name);
     if (idx >= 0) {
       active.splice(idx, 1);
@@ -221,7 +224,6 @@ function followTestCases(output: string): FollowedTests {
       for (const name of active) {
         interrupted.set(name, crashLine ?? interrupted.get(name) ?? null);
         finishedLater.delete(name);
-        failedLater.delete(name);
       }
       active.length = 0;
       crashLine = null;
@@ -270,7 +272,7 @@ function followTestCases(output: string): FollowedTests {
   }
   const isFollowed = testNameLookup([...completed.keys(), ...[...interrupted.keys()].filter((name) => !finishedLater.has(name))]);
   for (const [name, result] of completedForXcodebuild) if (!isFollowed(name)) completed.set(name, result);
-  return { lastActive: active.at(-1) ?? null, interrupted, finishedLater, failedLater, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
+  return { lastActive: active.at(-1) ?? null, interrupted, finishedLater, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
 }
 
 /**
@@ -386,14 +388,13 @@ function resultsFromLog(output: string, log: FollowedTests, logged: AppleTestFai
   if (!crashed.size) return { failures: logged, crashedTests: [], total };
   // A crashed test can also have a completion line, which `total` counts. A
   // path belongs to one test, so that line is another attempt of it. A Swift
-  // test's name can belong to two tests: the block says how many of them
-  // failed, or else the one that failed after the crash is the same test.
+  // test's name can belong to two tests: only the block says how many of them
+  // failed. Without it they count as two, so no failure is hidden.
   const ranTwice = [...crashed.keys()].filter((name) => {
     const result = log.completed.get(name);
     if (!result) return false;
     if (name.includes("/")) return true;
-    const named = block.filter((each) => sameTest(each, name)).length;
-    return result === "failed" && (named ? named === 1 : log.failedLater.has(name));
+    return result === "failed" && block.filter((each) => sameTest(each, name)).length === 1;
   });
   const failures = [...logged];
   for (const [test, line] of crashed) {
@@ -776,27 +777,68 @@ export async function runXcodebuildTests(input: {
   const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
     let timedOut = false;
     const log = fs.createWriteStream(logPath);
+    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const readOn = (): void => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
     // A full disk mid-run must not become an uncaught error in the brain; the
     // run's own result still comes from xcodebuild's exit code.
-    log.on("error", () => undefined);
-    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    child.stdout?.pipe(log, { end: false });
-    child.stderr?.pipe(log, { end: false });
+    log.on("error", readOn).on("drain", readOn);
+    // Once xcodebuild has exited, a pause would read as "no more output" and cut the end of the log off.
+    let exited = false;
+    child.once("exit", () => {
+      exited = true;
+      readOn();
+    });
+    // A slow disk holds xcodebuild up instead of filling the brain's memory.
+    const keep = (chunk: Buffer): void => {
+      if (log.write(chunk) || log.destroyed || exited) return;
+      child.stdout?.pause();
+      child.stderr?.pause();
+    };
+    // xcodebuild leads its own group. The whole group, also when xcodebuild itself has already exited.
+    const signalRun = (signal: NodeJS.Signals): void => {
+      try {
+        signalProcessGroup(child.pid ?? 0, signal);
+      } catch {
+        // Nothing of it is left.
+      }
+    };
     let exitCode: number | null;
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        let killTimer: NodeJS.Timeout | undefined;
+        const stopTimers = (): void => {
+          clearTimeout(limitTimer);
+          clearTimeout(killTimer);
+        };
+        const watch = watchCommandEnd(child, {
+          quietMs: LEFT_OUTPUT_QUIET_MS,
+          maxMs: LEFT_OUTPUT_MAX_MS,
+          onStdout: keep,
+          onStderr: keep,
+          onError: (error) => {
+            stopTimers();
+            reject(error);
+          },
+          onEnd: ({ code }) => {
+            stopTimers();
+            // What ignored the polite stop goes now. A run that ended by itself kills nothing.
+            if (timedOut) signalRun("SIGKILL");
+            resolve(code);
+          },
+        });
+        const limitTimer = setTimeout(() => {
+          // xcodebuild itself is done: its own result counts.
+          if (watch.stopWaiting()) return;
           timedOut = true;
-          signalChildProcessTree(child, "SIGTERM");
+          signalRun("SIGTERM");
+          killTimer = setTimeout(() => {
+            signalRun("SIGKILL");
+            killTimer = setTimeout(() => watch.endNow(), KILLED_OUTPUT_WAIT_MS);
+          }, STOP_GRACE_MS);
         }, timeoutMs);
-        child.once("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
-        child.once("close", (code) => {
-          clearTimeout(timer);
-          resolve(typeof code === "number" ? code : null);
-        });
       });
     } finally {
       // Closed or failed, either ends the wait: a stream that errored never closes cleanly.

@@ -29,7 +29,7 @@ export {
 } from "./services/lanes/hotSparePool";
 export { createLaneEnvironmentService } from "./services/lanes/laneEnvironmentService";
 export { createLaneTemplateService } from "./services/lanes/laneTemplateService";
-export { createProjectNewLaneSettings } from "./services/lanes/newLaneSettingsStore";
+export { createProjectNewLaneSettings } from "./services/lanes/projectNewLaneSettings";
 export { runDefaultLaneEnvironmentSetup } from "./services/lanes/laneEnvironmentSetup";
 export { createLaneWorktreeLockService } from "./services/lanes/laneWorktreeLockService";
 export { createPortAllocationService } from "./services/lanes/portAllocationService";

@@ -225,4 +225,40 @@ describe("codexAppServerPool", () => {
     expect(chatA.delivered).toContainEqual(expect.objectContaining({ id: 901, method: "item/commandExecution/requestApproval" }));
     expect(chatB.delivered).toHaveLength(0);
   });
+
+  it("keeps a child thread's lines as long as its chat waits for the drive, and ten seconds after that", async () => {
+    const { proc, host } = setup();
+    const chatA = chat("chat-a", ["thread-a"]);
+    const chatB = chat("chat-b", ["thread-b"]);
+    let holding = true;
+    chatA.client.acceptsSubagents = () => true;
+    chatA.client.holdsLines = () => holding;
+    // Its own limit covers these lines too. The pool drops none meanwhile.
+    const counted: number[] = [];
+    chatA.client.noteHeldBytes = (bytes) => counted.push(bytes);
+    host.attach(chatA.client);
+    host.attach(chatB.client);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const ask = (id: number, threadId: string) => proc.say({ id, method: "item/commandExecution/requestApproval", params: { threadId } });
+      ask(1, "child-1");
+      ask(2, "never-registered");
+      await settle();
+      await vi.advanceTimersByTimeAsync(110_000);
+      expect(proc.written).toEqual([]);
+      expect(counted).toHaveLength(2);
+      expect(Math.min(...counted)).toBeGreaterThan(50);
+
+      // The drive answers: the held notice registers the child.
+      holding = false;
+      chatA.owned.add("child-1");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(chatA.delivered.map((line) => line.id)).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(proc.written.map((line) => [line.id, line.error?.code])).toEqual([[2, -32001]]);
+      expect(chatB.delivered).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

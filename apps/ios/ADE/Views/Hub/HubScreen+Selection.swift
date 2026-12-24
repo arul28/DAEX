@@ -4,7 +4,7 @@ import SwiftUI
 // card's folders are: the computer each folder is on and the link a removal
 // is sent on. The sheet and the pure parts live in `HubRemoveProjects.swift`.
 
-extension HubScreen {
+extension HubRootView {
   /// The folders folded into a project's tile: the copies other computers
   /// show (the fleet merge's `projectLocations`), and for an account project
   /// its second folders (duplicate cards) with their own copies. The tile's
@@ -130,34 +130,6 @@ extension HubScreen {
     return hubCardComputer(phoneKey: focused, project: project)
   }
 
-  /// Match the first directory row for a device, as machine(forFleetKey:)
-  /// does. Address, site and name fallbacks have no account identity.
-  func hubComputerIndex(keys: Set<String>, directory: [AccountMachine]) -> [String: HubBuildComputer] {
-    var byDevice: [String: AccountMachine] = [:]
-    for machine in directory {
-      guard let id = machine.deviceId?.folding(options: .caseInsensitive, locale: nil),
-            byDevice[id] == nil else { continue }
-      byDevice[id] = machine
-    }
-    var index: [String: HubBuildComputer] = [:]
-    for key in keys {
-      let machine = HiddenMachineStore.identity(fromFleetKey: key).flatMap {
-        byDevice[$0.folding(options: .caseInsensitive, locale: nil)]
-      }
-      let name = machine?.displayName
-        ?? (key == syncService.focusedMachineKey ? syncService.focusedMachineDisplayName : machineFleet.machine(for: key)?.name)
-        ?? "Another computer"
-      index[key] = HubBuildComputer(
-        accountKey: machine?.machineKey,
-        name: name,
-        reachable: syncService.startOnIsLive(key),
-        online: machine?.online == true,
-        isCloud: syncService.isCloudFleetKey(key)
-      )
-    }
-    return index
-  }
-
   /// The reachable computers that hold a card's folder: its owner first,
   /// then the other copies the fleet merge folded into it.
   func reachableHolders(_ cardId: String, merge: HubFleetMerge? = nil) -> [HubCardComputer] {
@@ -261,20 +233,6 @@ extension HubScreen {
       hasRepository: accountProject != nil || gitHubIdentityByCard[cardId] != nil,
       hideKeys: hideKeys
     )
-  }
-
-  /// The agent page's cards: the projects and the second folders of a
-  /// project, so every working chat shows there.
-  var hubOverviewPresentations: [HubProjectPresentation] {
-    hubProjectPresentations + shownDuplicateFolders
-  }
-
-  /// Whose hidden list loads: the account, else the machine. The account
-  /// list can show before Clerk restores the session, so its owner comes
-  /// first.
-  var hiddenListScope: String? {
-    if let userId = accountProjects.activeUserId ?? account.identity?.userId { return "account|\(userId)" }
-    return syncService.focusedMachineKey.map { "machine|\($0)" }
   }
 }
 
