@@ -39349,6 +39349,25 @@ async function runServe(
   const cloudChatRuntime = async (projectId: string) => (scouts && projectId === scouts.projectId
     ? await scouts.botsScope.runtimeForDelivery()
     : (await scopeRegistry.get(projectId)).runtime);
+  // What restores a saved chat into a project here, with the chat's own id.
+  const cloudChatRestoreDeps = async (projectId: string): Promise<import("./services/cloudChats/cloudChatRestore").CloudChatRestoreDeps> => {
+    const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
+    if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
+    const api = await accountCloudApi();
+    if (!api) throw new Error("This computer isn't signed in to the account, so it can't read the saved chat.");
+    const { adoptRestoredCloudChat, holdRestoringCloudChat, releaseRestoringCloudChat } = await import("./services/cloudChats/cloudChatUploader");
+    return {
+      api,
+      instanceId: cloudInstanceId,
+      machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
+      logger: headlessProjectLogger,
+      restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
+      restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
+      adopt: adoptRestoredCloudChat,
+      hold: holdRestoringCloudChat,
+      release: releaseRestoringCloudChat,
+    };
+  };
   // Sends one message to a chat; the same `clientSendId` makes a retry safe.
   const sendCloudChatMessage = async (
     projectId: string,
@@ -39492,45 +39511,13 @@ async function runServe(
       },
       // Fork-continue: the chat's old computer is gone; restore it here with the same id.
       continueChat: async (projectId, args) => {
-        const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
-        if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
-        const api = await accountCloudApi();
-        if (!api) throw new Error("This computer isn't signed in to the account, so it can't read the saved chat.");
-        const [{ restoreCloudChat }, { adoptRestoredCloudChat, holdRestoringCloudChat, releaseRestoringCloudChat }] = await Promise.all([
-          import("./services/cloudChats/cloudChatRestore"),
-          import("./services/cloudChats/cloudChatUploader"),
-        ]);
-        return await restoreCloudChat({
-          api,
-          instanceId: cloudInstanceId,
-          machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
-          logger: headlessProjectLogger,
-          restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
-          restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
-          adopt: adoptRestoredCloudChat,
-          hold: holdRestoringCloudChat,
-          release: releaseRestoringCloudChat,
-        }, args);
+        const { restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
+        return await restoreCloudChat(await cloudChatRestoreDeps(projectId), args);
       },
       // A lane that came back here brings its other saved chats (C3).
       restoreLaneChats: async (projectId, args) => {
-        const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;
-        const api = await accountCloudApi();
-        if (!chat || !api) return 0;
-        const [{ restoreLaneChats }, { adoptRestoredCloudChat, holdRestoringCloudChat, releaseRestoringCloudChat }] = await Promise.all([
-          import("./services/cloudChats/cloudChatRestore"),
-          import("./services/cloudChats/cloudChatUploader"),
-        ]);
-        return await restoreLaneChats({
-          api,
-          instanceId: cloudInstanceId,
-          machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
-          logger: headlessProjectLogger,
-          restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
-          adopt: adoptRestoredCloudChat,
-          hold: holdRestoringCloudChat,
-          release: releaseRestoringCloudChat,
-        }, args);
+        const { restoreLaneChats } = await import("./services/cloudChats/cloudChatRestore");
+        return await restoreLaneChats(await cloudChatRestoreDeps(projectId), args);
       },
       // An automation's run (C9): its chat's turn ending is the run's end. Nobody
       // watches that chat, so one that stops to ask for input ends the run as
@@ -39741,6 +39728,37 @@ async function runServe(
               : scout != null && cloudBotHomeClaimed(scouts.stateDir, homeBotId, headlessProjectLogger);
             if (!livesElsewhere) return { wait: true };
           }
+        }
+        return null;
+      },
+      // Not here, but its lane is: its saved copy comes back into that lane before the message goes.
+      restoreChat: async (message) => {
+        const laneId = message.laneId;
+        if (!laneId) return null;
+        for (const record of projectRegistry.list()) {
+          const scope = await scopeRegistry.get(record.projectId).catch(() => null);
+          if (!scope) continue;
+          const found = { projectId: record.projectId, rootPath: record.rootPath };
+          // Its project didn't open a moment ago (`locateChat`) and does now: the chat is here after all.
+          if (scope.runtime.sessionService.get(message.chatId)) return found;
+          try {
+            scope.runtime.laneService.getLaneBaseAndBranch(laneId);
+          } catch {
+            continue;
+          }
+          const { restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
+          // Chats only: a CLI restore would type the message itself.
+          const { restoreCli: _cli, ...deps } = await cloudChatRestoreDeps(record.projectId);
+          await restoreCloudChat(deps, {
+            fromMachineKey: message.machineKey,
+            chatId: message.chatId,
+            laneId,
+            modelId: message.modelId,
+            prompt: "",
+            clientMessageId: message.messageId,
+            kind: "chat",
+          });
+          return found;
         }
         return null;
       },

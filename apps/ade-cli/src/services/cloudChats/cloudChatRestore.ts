@@ -289,10 +289,32 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
   return null;
 }
 
+/** The chats being restored now, by id. */
+const restoring = new Map<string, Promise<CloudChatRestoreResult>>();
+
+/**
+ * Restores one chat or CLI here. A second call for a chat being restored (two
+ * messages at once, or a message while its lane's chats come back) shares that
+ * restore. A CLI restore types its caller's own message, so it is never shared.
+ */
 export async function restoreCloudChat(
   deps: CloudChatRestoreDeps,
   args: CloudChatRestoreArgs,
 ): Promise<CloudChatRestoreResult> {
+  if (args.kind === "cli") return await restoreSaved(deps, args);
+  const running = restoring.get(args.chatId);
+  if (running) {
+    const shared = await running;
+    if (!shared.promptSent) return shared;
+  }
+  const own = restoreSaved(deps, args).finally(() => {
+    if (restoring.get(args.chatId) === own) restoring.delete(args.chatId);
+  });
+  restoring.set(args.chatId, own);
+  return await own;
+}
+
+async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreArgs): Promise<CloudChatRestoreResult> {
   const { api, logger, machineKey } = deps;
   if (args.kind === "cli") {
     const cli = await restoreCloudCli(deps, args);

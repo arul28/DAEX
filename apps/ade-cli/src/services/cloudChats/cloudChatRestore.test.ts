@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { createCloudChatMessageQueue } from "./cloudChatMessageQueue";
 import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from "./cloudChatRestore";
 
 /**
@@ -201,5 +205,64 @@ describe("restoreLaneChats", () => {
       "restore c1 in lane-1",
     ]);
     expect(warnings).toEqual(["cloud.lane_chat_restore_failed"]);
+  });
+});
+
+/**
+ * A chat whose own computer is gone, sent to the live computer that has its
+ * lane: two messages at the same moment, the second under the address the
+ * first one's restore moves the chat to.
+ */
+describe("a queued message for a chat that is not here", () => {
+  it.each([
+    ["is restored into its lane once, then each message is sent once", false],
+    ["whose restore fails gets no message: both can be sent again", true],
+  ])("%s", async (_label, restoreFails) => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-queue-restore-"));
+    const steps: string[] = [];
+    const here = new Set(["other-chat"]);
+    const message = (messageId: string, machineKey: string) => ({
+      messageId, machineKey, chatId: "c1", seq: 1, state: "queued", text: messageId, attachments: [], provider: null, modelId: null,
+      createdAt: 1, updatedAt: 1, projectId: null, laneId: "lane-1", clientSendId: messageId, targetKind: "chat",
+    });
+    const api = {
+      computerMessages: async () => [message("m1", "key-old"), message("m2", "key-new")],
+      claimComputerMessage: async () => ({}),
+      reportComputerMessage: async (_instance: string, messageId: string, report: { state: string }) => { steps.push(`${messageId} ${report.state}`); },
+      savedChat: async ({ machineKey }: { machineKey: string }) => (machineKey === "key-old"
+        ? { chat: { chatId: "c1", machineKey, lastSeq: 1, model: "claude-sonnet", title: null, forkedFrom: null }, parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }
+        : null),
+      capsuleManifest: async () => null,
+      moveSavedChat: async () => ({ moved: true, chat: { lastSeq: 1 } }),
+    } as never;
+    const restore: CloudChatRestoreDeps = {
+      api, instanceId: "newbox1234", machineKey: "key-new", logger: { info: () => {}, warn: () => {} },
+      restore: async ({ sessionId, laneId }) => {
+        steps.push(`restore ${sessionId} in ${laneId}`);
+        if (restoreFails) throw new Error("The chat could not be made.");
+        here.add(sessionId);
+        return { sessionId, restoredWith: "replay" };
+      },
+      adopt: async () => true, hold: () => {}, release: () => {},
+    };
+    const queue = createCloudChatMessageQueue({
+      instanceId: "newbox1234", adeHome, logger: { info: () => {}, warn: () => {} }, api: async () => api,
+      locateChat: async ({ chatId }) => (here.has(chatId) ? { projectId: "p1", rootPath: adeHome } : null),
+      restoreChat: async ({ chatId, machineKey, laneId }) => {
+        await restoreCloudChat(restore, { fromMachineKey: machineKey, chatId, laneId: laneId!, modelId: null, prompt: "", clientMessageId: "m", kind: "chat" });
+        return { projectId: "p1", rootPath: adeHome };
+      },
+      chatProvider: async () => "claude",
+      waitForChatIdle: async () => true,
+      sendChatMessage: async (_project, sessionId, { text }) => { steps.push(`send ${text} to ${sessionId}`); },
+    });
+    try {
+      expect(await queue.drain("test")).toEqual({ listed: 2, done: true });
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+    expect([steps[0], steps.slice(1).sort()]).toEqual(["restore c1 in lane-1", restoreFails
+      ? ["m1 failed", "m2 failed"]
+      : ["m1 delivered", "m2 delivered", "send m1 to c1", "send m2 to c1"]]);
   });
 });

@@ -74,6 +74,12 @@ export type CloudChatQueueDeps = {
    * Null when no project here has the chat.
    */
   locateChat: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
+  /**
+   * The chat is not on this computer, but its lane may be (the account sent the
+   * message here so the lane keeps one computer): restores the chat's saved
+   * copy into that lane, with its own id. Null when the lane is not here.
+   */
+  restoreChat?: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
   /** The chat's provider here; null when the chat is gone. */
   chatProvider: (projectId: string, sessionId: string) => Promise<string | null>;
   /** The chat's current model, for a message that names none: a free model needs no sign-in. */
@@ -344,7 +350,9 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
       let located: LocatedCloudChat | null | undefined;
       const locate = async (): Promise<LocatedCloudChat | null> => {
         if (located === undefined) {
-          located = await deps.locateChat(first).catch((error: unknown) => {
+          const find = async () => await deps.locateChat(first)
+            ?? (first.laneId && first.targetKind !== "cli" ? await deps.restoreChat?.(first) ?? null : null);
+          located = await find().catch((error: unknown) => {
             logger.warn("cloud.chat_queue_locate_failed", { ...logMeta, error: errorText(error) });
             return null;
           });
