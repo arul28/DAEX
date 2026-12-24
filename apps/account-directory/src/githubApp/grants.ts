@@ -21,7 +21,8 @@ import {
   type GithubTokens,
   type GithubUser,
 } from "./oauth";
-import { grantAad, randomHex, seal, sha256Hex, signInTokensAad, tokenKey, unseal } from "./seal";
+import { grantAad, randomHex, seal, signInTokensAad, tokenKey, unseal } from "./seal";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 
 /**
  * The account's GitHub App grant: storage, and renewal with one writer.

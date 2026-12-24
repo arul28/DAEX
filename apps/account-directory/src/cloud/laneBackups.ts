@@ -20,7 +20,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { callingComputer, segmentsAfter } from "./sessionCopies";
 import { sweep, sweepStatement, type SweepTarget } from "./storageSweeps";
 import { logCloud, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
-import { sha256Hex } from "../githubApp/seal";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { readBoundedBytes } from "../sinkUtils";
 
 /**

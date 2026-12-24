@@ -125,7 +125,7 @@ import { ACCOUNT_BLOCKED_MESSAGE, accountBlocked, isCloudBlocked, isCloudBlocked
 import { enforcePhoneAllowance, handleNomacWebhook, handlePhoneViewer, isNomacWebhookRequest, isPhoneViewerRequest, routePhone } from "./phones";
 import { enforceBlockAfterCreate, handleCloudOwnerRequest, isCloudOwnerRequest } from "./safety";
 import { INSTANCE_LIST_TTL_S, keepInstanceList } from "./instanceListCache";
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, jsonWithEtag, knowsPricingV3, readJson, tooManyRequests } from "./http";
 import {
   AWAKE_COMPUTER_CAP,

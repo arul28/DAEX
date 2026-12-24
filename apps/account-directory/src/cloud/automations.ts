@@ -1,5 +1,6 @@
 import { isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
+import { readBoundedBody } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex, toHex } from "../../../worker-common/src/crypto";
 import { connectGitHubSentence, githubRepoVisibility, notifyAccount, readVaultGit, type RelayEnv, type VaultGit } from "./accountVault";
 import { isTimeZone, nextFireAt, parseCron } from "./automationSchedule";
 import {
@@ -418,8 +419,6 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-const toHex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-
 async function hmacHex(key: Uint8Array<ArrayBuffer>, message: string): Promise<string> {
   const imported = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return toHex(await crypto.subtle.sign("HMAC", imported, new TextEncoder().encode(message)));
@@ -458,13 +457,6 @@ async function hookKey(env: RelayEnv, row: Pick<RuleRow, "user_id" | "rule_id" |
   const key = new Uint8Array(new ArrayBuffer(32));
   for (let index = 0; index < 32; index += 1) key[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
   return key;
-}
-
-function sameText(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let index = 0; index < a.length; index += 1) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return diff === 0;
 }
 
 /** The forward the relay needs, for a rule with a webhook trigger. */
@@ -1099,7 +1091,7 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
   if (!row || row.hook_id !== hookId) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
   const key = await hookKey(env, row);
   if (!key) return fail("unavailable", "DAEX Cloud can't check deliveries right now.", 503);
-  const rule: RuleRow | null = sameText(await hmacHex(key, `${timestamp}.${text}`), signature) ? row : null;
+  const rule: RuleRow | null = constantTimeEqual(await hmacHex(key, `${timestamp}.${text}`), signature) ? row : null;
   if (!rule) {
     logCloud("cloud.automation_delivery_refused", { ruleId });
     return refused();

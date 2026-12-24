@@ -1,11 +1,11 @@
 import { TunnelDurableObject } from "./tunnelDo";
-import { openGuestRelayToken } from "./guestToken";
+import { openGuestRelayToken } from "../../worker-common/src/guestRelayToken";
 import {
   cloudflareTransientKind,
   fetchDurableObject,
   logCloudflareTransient,
   transientUnavailableResponse,
-} from "./cloudflareTransient";
+} from "../../worker-common/src/cloudflareTransient";
 import {
   GUEST_ADMISSION_HEADER,
   jsonResponse,
@@ -32,7 +32,7 @@ import {
   type TunnelRelayEnv,
   type TunnelRoute,
 } from "./relayShared";
-import { scrubString } from "./sentryScrub";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 
 export { TunnelDurableObject };
 // The Worker entry point's public surface for index.ts and the tests.

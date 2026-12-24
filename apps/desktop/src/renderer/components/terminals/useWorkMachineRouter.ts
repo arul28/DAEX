@@ -62,6 +62,11 @@ export type WorkMachineRouter = ChatMachineRouter & {
  */
 export function useWorkMachineRouter(
   crossMachineSlices: readonly CrossMachineMachineLanes[],
+  /**
+   * Pins of the launches in progress, by session id. The launch-pin registry
+   * has no subscribers, so a memoized view learns a new pin only from here.
+   */
+  launchPins: ReadonlyMap<string, OpenProjectBinding> | null = null,
 ): WorkMachineRouter {
   const projectBinding = useAppStore((s) => s.projectBinding);
   const lanes = useAppStore((s) => s.lanes);
@@ -131,7 +136,7 @@ export function useWorkMachineRouter(
         }
         const lanePin = router.pinForLane(session.laneId);
         if (lanePin) return lanePin;
-        const rememberedPin = workPtyLaunchPinFor(session);
+        const rememberedPin = (sessionId ? launchPins?.get(sessionId) : null) ?? workPtyLaunchPinFor(session);
         if (!rememberedPin) return null;
         // If a cloud lane just moved to a new computer and the remembered pin
         // points at a dead target no longer in `liveOpenBindings`, drop it so
@@ -175,5 +180,5 @@ export function useWorkMachineRouter(
         forgetWorkPtyLaunchPin(session);
       },
     };
-  }, [crossMachineSlices, lanes, liveCrossMachineSlices, openProjectTabRoots, openRemoteProjectTabs, projectBinding]);
+  }, [crossMachineSlices, lanes, launchPins, liveCrossMachineSlices, openProjectTabRoots, openRemoteProjectTabs, projectBinding]);
 }

@@ -1,11 +1,9 @@
 /**
  * Sealed guest relay admission tokens (`wss://<relay>/connect/g1.<token>`).
  *
- * Kept byte-identical in `apps/account-directory/src/laneShares/guestRelayToken.ts`
- * and `apps/tunnel-relay/src/guestToken.ts` (enforced by
- * `scripts/check-worker-sentry-scrub.mjs`). Minted by `ade-account-directory`
- * (`POST /lane-shares/:id/connect`) and decrypted/verified at the Cloudflare
- * edge by `ade-tunnel-relay` before any Durable Object or host pipe is touched.
+ * Minted by `ade-account-directory` (`POST /lane-shares/:id/connect`) and
+ * decrypted/verified at the Cloudflare edge by `ade-tunnel-relay` before any
+ * Durable Object or host pipe is touched.
  * Uses AES-256-GCM derived from the shared `GUEST_RELAY_ADMISSION_SECRET` so
  * the token is authenticated, opaque (guests never learn `machineKey`),
  * short-lived (2-minute TTL: revoked guests cannot mint new tokens and lose

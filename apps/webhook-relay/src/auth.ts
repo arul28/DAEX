@@ -2,7 +2,8 @@
 // (Clerk JWTs) and Linear viewer-organization tokens.
 
 import { createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from "jose";
-import { isRecord, json, readNested, readString, type RelayEnv, sha256Hex } from "./shared";
+import { isRecord, json, readNested, readString, type RelayEnv } from "./shared";
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 type LinearViewerOrganizationResult =
   | { authorized: true; organizationId: string }

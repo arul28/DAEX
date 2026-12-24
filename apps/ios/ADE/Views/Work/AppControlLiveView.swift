@@ -225,7 +225,12 @@ struct AppControlViewer: View {
 
   // MARK: - Lifecycle
 
+  // Two chains: as one, the compiler gives up on it (Xcode 26).
   private func lifecycle<Content: View>(_ content: Content) -> some View {
+    followsStream(followsControl(content))
+  }
+
+  private func followsControl<Content: View>(_ content: Content) -> some View {
     content
       .onChange(of: control.active) { _, active in
         if active { Task { await loadWindows() } }
@@ -268,6 +273,10 @@ struct AppControlViewer: View {
         live.endControl()
         control.end(notice: "Control ended.")
       }
+  }
+
+  private func followsStream<Content: View>(_ content: Content) -> some View {
+    content
       .task(id: laneId) {
         guard !isPreview else { return }
         await refresh()

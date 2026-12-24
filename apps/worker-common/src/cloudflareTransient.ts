@@ -3,11 +3,6 @@
 // Cloudflare's side and say nothing about ADE's code, so a Worker retries what
 // is safe to retry and otherwise answers 503 with Retry-After, which every ADE
 // client already treats as "try again shortly".
-//
-// This file is the same in all four Workers (account-directory, push-relay,
-// tunnel-relay, webhook-relay). Worker sources stay self-contained, so it is
-// copied, not imported: change one, change all four
-// (`scripts/check-worker-sentry-scrub.mjs` fails when they drift).
 
 // One entry per kind of failure, most specific first. The kind is also the
 // Sentry fingerprint, so each carries one issue whatever its "reference = …".

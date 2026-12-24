@@ -23,7 +23,7 @@ import { CREDIT_SCALE, EXTRA_HOUR_MICROS, MAC_MILLI_PER_MINUTE, SMALL_NO_CARDS_R
 import { macMode } from "./macSwitch";
 import { readCloudSettings, settingChangedAt, type CloudSettings } from "./settings";
 import { readConsent, sponsoredRequester, startsOnFor, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
-import { freeRuleCharges, smallLookUntil } from "./sponsoredSmall";
+import { freeRuleCharges, smallLookUntil, type FreeRuleAccount } from "./sponsoredSmall";
 import { adTerms, gravitySwitches, pricingV3Mode, pricingV3Reaches, type PricingV3Mode, type SponsoredMode } from "./sponsoredSwitch";
 import { isPendingId, loadAccount, logCloud, reportCloudFailure, settleStatements, shownPlanIdOf, statusGuard, stretchChargeEnd, type AccountRow, type ComputerRow, type StatusGuard } from "./store";
 
@@ -287,7 +287,7 @@ export async function markNoticeShown(env: GravityEnv, userId: string, now: numb
 
 type ContextConsent = Pick<ConsentRow, "consent" | "notice_seen_at" | "looked_at">;
 
-function contextOf(switches: PricingSwitches, account: AccountRow, tester: boolean, consent: ContextConsent | null): AdContext {
+function contextOf(switches: PricingSwitches, account: FreeRuleAccount, tester: boolean, consent: ContextConsent | null): AdContext {
   return {
     v3: reaches(switches.mode, tester),
     adsReach: reaches(switches.adsMode, tester),
@@ -508,7 +508,7 @@ async function contextsFor(env: GravityEnv, switches: PricingSwitches, userIds: 
   if (userIds.length === 0) return new Map();
   const json = JSON.stringify(userIds);
   const [accounts, consents, testers] = await Promise.all([
-    env.DB.prepare("select * from cloud_accounts where user_id in (select value from json_each(?))").bind(json).all<AccountRow>(),
+    env.DB.prepare("select user_id, plan, paid_plan, comp_plan, test_plan from cloud_accounts where user_id in (select value from json_each(?))").bind(json).all<FreeRuleAccount & { user_id: string }>(),
     env.DB.prepare("select user_id, consent, notice_seen_at, looked_at from cloud_sponsored_consent where user_id in (select value from json_each(?))").bind(json).all<{ user_id: string; consent: ConsentRow["consent"]; notice_seen_at: number | null; looked_at: number | null }>(),
     testersAmong(env, userIds),
   ]);

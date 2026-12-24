@@ -15,8 +15,8 @@ import {
   readNested,
   readString,
   type RelayEnv,
-  sha256Hex,
 } from "./shared";
+import { sha256Hex } from "../../worker-common/src/crypto";
 import {
   ACCOUNT_TOKEN_HEADER,
   accountTokenCandidates,

@@ -8,7 +8,7 @@ import { createComputerProvider } from "./computerProvider";
 import { forgetAccountMacs } from "./macProvider";
 import { deleteAccountRepoSnapshots } from "./repoSnapshots";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { deleteScoutTexts } from "./scoutTexts";
 import {
   deleteComputer,

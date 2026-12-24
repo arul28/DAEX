@@ -36,8 +36,8 @@ import { sendAnalyticsEvent } from "../cloud/analytics";
 import { CLERK_USERS_URL, isExampleAddress, lookupClerkUser, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL, type ResendRefusal } from "../cloud/email";
 import { SITE_URL } from "../emailFrame";
 import { logCloud, reportCloudFailure, warnCloud } from "../cloud/store";
-import { constantTimeEqual } from "../githubApp/seal";
-import { accountDistinctId, sha256Hex, uuidFromSeed } from "../sinkUtils";
+import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { publicOrigin, retryableResendStatus, UNSUBSCRIBE_PATH, unsubscribeUrl, type WelcomeEmailEnv } from "../welcomeEmail";
 import {
   campaignUrl,

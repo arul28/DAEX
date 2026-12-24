@@ -1,7 +1,8 @@
 import { workerKeyedHash } from "../cloud/freePlan";
 import { fail, json } from "../cloud/http";
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
-import { accountDistinctId, sha256Hex } from "../sinkUtils";
+import { accountDistinctId } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { catalog, deliver, eventProperties, submissionUuid, surveyTarget } from "./analytics";
 import { DAY, SURVEY_ID, type Receipt, type SurveyEvent, type SurveyOffer, type SurveyOfferRequest } from "./contract";
 

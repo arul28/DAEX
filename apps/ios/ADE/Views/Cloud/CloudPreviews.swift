@@ -473,6 +473,12 @@ enum CloudPreviews {
     AccountCloudStore.shared.seedPreview(access: nil, account: list.account)
   }
 
+  /// The fixture's paid account, for a screen that prices a cloud size.
+  @MainActor static func seedPaidAccount() {
+    guard let list = try? JSONDecoder().decode(CloudPhoneList.self, from: Data(listJSON().utf8)) else { return }
+    AccountCloudStore.shared.seedPreview(access: nil, account: list.account)
+  }
+
   @MainActor private static func idleHeldView(_ name: String) -> AnyView? {
     let rest = String(name.dropFirst("duo-cloud-held-".count))
     let variants = ["-why", "-nolane", "-machine", "-old"]

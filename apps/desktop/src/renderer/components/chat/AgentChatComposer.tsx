@@ -4691,6 +4691,12 @@ function AgentChatComposerImpl({
     return segments;
   }, [draft, mentionLabels, plainComposerTokens, plainOverlayTokenCount, plainUltrathinkTokens, plainUserShellChipRange]);
 
+  const plainOverlayShown = plainOverlayContent != null;
+  const plainTextareaStyle = useMemo<React.CSSProperties>(
+    () => ({ maxHeight: textareaMaxHeightPx, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
+    [plainOverlayShown, textareaMaxHeightPx],
+  );
+
   // Pre-warm the lane's quick-open file index as soon as the composer is
   // bound to a session so the first "@" query is served from a warm index.
   // The empty-query fileSearch is a cheap warm ping: it returns [] right away
@@ -11593,7 +11599,7 @@ function AgentChatComposerImpl({
                     dragActive ? "opacity-30" : "",
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                   )}
-                  style={{ maxHeight: textareaMaxHeightPx, ...(plainOverlayContent ? { caretColor: "var(--color-fg)" } : {}) }}
+                  style={plainTextareaStyle}
                   layoutVariant={layoutVariant}
                   placeholder={dictating || offeredPromptSuggestion ? "" : composerInputLockMessage ?? pendingRedirectPlaceholder ?? (turnActive ? activeTurnPlaceholder : (messagePlaceholder || "Type to vibecode..."))}
                   onKeyDown={handleKeyDown}
@@ -12115,9 +12121,10 @@ const NOOP_DRAFT_SUBSCRIBE = () => () => {};
 /**
  * Leaf `<textarea>` that subscribes directly to `draftStore` so plain typing
  * updates only this single DOM input instead of re-rendering the 205-hook
- * `AgentChatComposerImpl` tree on every keystroke.
+ * `AgentChatComposerImpl` tree on every keystroke. The composer's event
+ * handlers are new on every render, so the memo below keeps them stable.
  */
-const PlainComposerTextarea = React.memo(function PlainComposerTextarea({
+function PlainComposerTextareaField({
   textareaRef,
   draft,
   draftStore,
@@ -12192,7 +12199,9 @@ const PlainComposerTextarea = React.memo(function PlainComposerTextarea({
       onCut={onCut}
     />
   );
-});
+}
+
+const PlainComposerTextarea = memoWithLatestHandlers(PlainComposerTextareaField);
 
 /**
  * True when `text` is non-empty plain text with no composer triggers, chip
