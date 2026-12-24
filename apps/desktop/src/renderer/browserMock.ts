@@ -8151,9 +8151,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     ];
   }
 
-  // First-run preview: a realistic mix on "Connect your agents" (Claude and
-  // Copilot connected, Codex and Cursor waiting for a sign-in, Droid and Kimi
-  // installed but signed out, the rest not set up), so every tile shape shows.
+  // First-run preview: a realistic mix of agents (Claude and Copilot connected;
+  // Codex, Droid and Kimi installed but signed out; the rest not set up).
   if (browserMockFirstRun() && !BROWSER_MOCK_DEMO) {
     const connection = (provider: string, state: "connected" | "signed-out" | "missing", extra = {}) => ({
       ...BROWSER_MOCK_PROVIDER_CONNECTION("droid"),

@@ -11,6 +11,7 @@ import {
   oldestSettledSessionCursor,
   settledRoomFor,
 } from "../../../shared/sessionPagination";
+import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
@@ -946,16 +947,29 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useEffect(() => {
     for (const machine of rawCrossMachineSlices) reconcileLifecycleRows(machine.sessions);
   }, [rawCrossMachineSlices]);
+  const chatLaunchRowSources = useLaunchesWithoutUpstream(useChatLaunchRowSources());
+  // A launch pinned to another machine routes its chat there from the first
+  // frame, before that machine's slice lists the session. After a launch is done
+  // and a list has shown its chat (`bridgeRetired`), the lane can move, so the
+  // launch stops deciding.
+  const launchPins = useMemo(() => {
+    const pins = new Map<string, OpenProjectBinding>();
+    for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
+      if (!binding || !snapshot.sessionId || binding.key === activeBindingKey) continue;
+      if (bridgeRetired && !isChatLaunchPending(snapshot)) continue;
+      pins.set(snapshot.sessionId, binding);
+    }
+    return pins.size > 0 ? pins : null;
+  }, [activeBindingKey, chatLaunchRowSources]);
   // The router reads bindings only, so it takes the raw slices and does not
   // re-derive for a pending settle or snooze.
-  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices);
+  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins);
 
   // `hostSessions` is exactly what the active binding's runtime reported (plus
   // the usual optimistic PTY/chat rows); `sessions` below also lists chats whose
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
-  const chatLaunchRowSources = useLaunchesWithoutUpstream(useChatLaunchRowSources());
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);
   useEffect(() => {
@@ -3355,15 +3369,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     });
   }), [activeBindingKey, crossMachineBindingKeys, projectRoot, setProjectViewState]);
 
-  // A launch pinned to another machine routes its chat there from the first
-  // frame, before that machine's slice lists the session.
+  // The launch-pin registry keeps the machine after the launch itself is gone.
   useEffect(() => {
-    for (const source of chatLaunchRowSources) {
-      const sessionId = source.snapshot.sessionId;
-      if (!source.binding || !sessionId || source.binding.key === activeBindingKey) continue;
-      machineRouter.rememberSessionPin({ sessionId, laneId: source.snapshot.laneId }, source.binding);
-    }
-  }, [activeBindingKey, chatLaunchRowSources, machineRouter]);
+    if (!launchPins) return;
+    for (const [sessionId, pin] of launchPins) machineRouter.rememberSessionPin({ sessionId }, pin);
+  }, [launchPins, machineRouter]);
 
   const filtered = useMemo(() => {
     // Filtering here is active-binding-only: SessionListPane applies the same

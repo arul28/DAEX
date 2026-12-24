@@ -1979,6 +1979,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const listBulkDelete = useLatestCallback(handleBulkDeleteSelected);
   const listBulkStopAndDelete = useLatestCallback(handleBulkStopAndDeleteSelected);
   const listRefreshOrphanSessions = useLatestCallback(handleRefreshOrphanSessions);
+  const listSetWorkFocusGrid = useLatestCallback((enabled: boolean) => {
+    if (enabled) markFoundHere("grid-view");
+    work.setWorkFocusGrid(enabled);
+  });
 
   // In the Focus grid the sidebar's one filled row is the focused tile, not
   // the chat that was last open in the normal view (it may be on another page).
@@ -2095,10 +2099,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             workFoldBusyLanes={work.workFoldBusyLanes}
             setWorkFoldBusyLanes={work.setWorkFoldBusyLanes}
             workFocusGrid={!scoutOpen && work.workFocusGrid}
-            setWorkFocusGrid={(enabled: boolean) => {
-              if (enabled) markFoundHere("grid-view");
-              work.setWorkFocusGrid(enabled);
-            }}
+            setWorkFocusGrid={listSetWorkFocusGrid}
             onFocusQueueChange={focus.setQueueItems}
             focusMarks={focus.marks}
             focusPager={focus.pager}
@@ -2130,6 +2131,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       listBulkDelete,
       listBulkStopAndDelete,
       listRefreshOrphanSessions,
+      listSetWorkFocusGrid,
       handleContextMenu,
       handoffLaunchJobs,
       boardBesideList,
