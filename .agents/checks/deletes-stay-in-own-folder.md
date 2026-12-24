@@ -36,12 +36,15 @@ Flag new or changed code that does any of the following:
    `isAtOwnPlace(projectRoot, folder)` first** (from
    `apps/desktop/src/shared/adeDirNames.ts`). This covers recursive
    `fs.rmSync`/`fs.promises.rm`, `removeTreeOffProcess`,
-   `removeWorktreeDirectoryWithRecovery`, and loops that `readdir` a folder and
-   delete what they find. `isAtOwnPlace` is false when any folder between the
-   project root and the target is a link that leads elsewhere, so the cleanup
-   skips it. Checking only the target itself (`lstat(...).isSymbolicLink()`)
-   or only its direct children is not enough: a linked parent such as
-   `worktrees` still leads somewhere else.
+   `removeWorktreeDirectoryWithRecovery`, `removeWorktreeCheckout` (it keeps
+   Git out of links inside the checkout, not out of a linked parent), and loops
+   that `readdir` a folder and delete what they find. `isAtOwnPlace` is false
+   when any folder between the project root and the target is a link that
+   leads elsewhere, so the cleanup skips it. Checking only the target itself
+   (`lstat(...).isSymbolicLink()`) or only its direct children is not enough:
+   a linked parent such as `worktrees` still leads somewhere else.
+   `isAtOwnPlace` is also false for a folder that is gone, so code that only
+   drops the Git record of a missing folder (rule 1) does not need it.
 
 Not in scope: deleting a single file DAEX just wrote, temp folders under
 `os.tmpdir()` that the same code created, and deletes the person asked for on
@@ -77,8 +80,14 @@ await runGit(["worktree", "prune"], { cwd: projectRoot });
 await runGit(["worktree", "remove", "--force", lane.path], { cwd: projectRoot }); // folder still there
 ```
 
-Correct: remove the one checkout without letting Git walk into its links.
+Correct: drop only the record of a folder that is gone, and remove a checkout
+that is still there only when it is really below the project, without letting
+Git walk into its links.
 
 ```ts
-await removeWorktreeCheckout(lane.path, projectRoot);
+if (!fs.existsSync(lane.path)) {
+  await dropGoneWorktreeRecord(lane.path);
+} else if (isAtOwnPlace(projectRoot, lane.path)) {
+  await removeWorktreeCheckout(lane.path, projectRoot);
+}
 ```
