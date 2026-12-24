@@ -1251,13 +1251,14 @@ export function TopBar({
 
   const activeTabBindingKey = remoteBinding?.key ?? project?.rootPath ?? null;
   // A tab an update still holds back (`BrainDownNotice` opens it when the
-  // service answers) stays the saved front tab: Home only shows meanwhile. A
-  // New Tab the person opened during the wait is their own choice.
-  const waitingFrontRoot = useAppStore((s) => (
-    activeTabBindingKey == null && !s.isNewTabOpen && isRuntimeUpdateInProgressError(s.projectTransitionError?.message)
-      ? s.projectTransitionError?.retryRootPath ?? null
-      : null
-  ));
+  // service answers) stays the saved front tab: Home only shows meanwhile. So
+  // does one whose open runs now, such as that retry. A New Tab the person
+  // opened during the wait is their own choice.
+  const waitingFrontRoot = useAppStore((s) => {
+    if (activeTabBindingKey != null || s.isNewTabOpen) return null;
+    if (s.projectTransition?.kind === "switching" && !s.projectTransition.remoteOpen) return s.projectTransition.rootPath;
+    return isRuntimeUpdateInProgressError(s.projectTransitionError?.message) ? s.projectTransitionError?.retryRootPath ?? null : null;
+  });
   const activeTabBindingKeyRef = useRef(activeTabBindingKey);
   activeTabBindingKeyRef.current = activeTabBindingKey;
   const knownRemoteProjectTabs = useMemo<RemoteOpenProjectBinding[]>(() => {

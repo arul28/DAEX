@@ -38,6 +38,7 @@ import {
   removeWorktreeDirectoryWithRecovery,
   sweepLaneDeletingTrash,
 } from "../lanes/laneFolderRemoval";
+import { DELETING_TRASH_NAME } from "../shared/deletingTrash";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
@@ -502,13 +503,19 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
   const state = projectStateFor(projectRoot);
 
   const readRegistry = (): Registry => readRegistryAt(projectRoot);
-  const writeRegistry = (registry: Registry): void => {
-    writeTextAtomic(registryPathFor(projectRoot), `${JSON.stringify(registry, null, 2)}\n`);
+  /** The hourly sweep reads only listed projects: one stays listed while it has a copy, or files of a deleted one. */
+  const listOnMachine = (registry: Registry): void => {
     try {
-      writeMachineIndexEntry(adeHome, projectRoot, registry.copies.length > 0, logger);
+      const present = registry.copies.length > 0
+        || (fs.existsSync(root) && fs.readdirSync(root).some((name) => DELETING_TRASH_NAME.test(name)));
+      writeMachineIndexEntry(adeHome, projectRoot, present, logger);
     } catch (error) {
       logger?.warn("remote_work.index_write_failed", { error: error instanceof Error ? error.message : String(error) });
     }
+  };
+  const writeRegistry = (registry: Registry): void => {
+    writeTextAtomic(registryPathFor(projectRoot), `${JSON.stringify(registry, null, 2)}\n`);
+    listOnMachine(registry);
   };
   const updateCopy = (owner: string, update: (copy: RemoteWorkCopy | null) => RemoteWorkCopy | null): void => {
     const registry = readRegistry();
@@ -948,7 +955,10 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
         logger?.info("remote_work.released", { owner });
         notifyCopyReleased(projectRoot, owner, logger);
       }
-      if (trashPath) await deleteMovedCopy(trashPath);
+      if (trashPath) {
+        await deleteMovedCopy(trashPath);
+        listOnMachine(readRegistry());
+      }
       return existed;
     });
 
@@ -1299,6 +1309,8 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
       }
       // Files an earlier delete could not take.
       await sweepLaneDeletingTrash(root, trashLogger);
+      // A drive that is away reads as "no copies": the project stays listed.
+      if (fs.existsSync(root)) listOnMachine(readRegistry());
       return released;
     },
   };

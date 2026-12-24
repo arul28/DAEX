@@ -2663,6 +2663,9 @@ app.whenReady().then(async () => {
     }
     writeGlobalState(globalStatePath, { ...current, mainWindow });
   };
+  /** A folder with DAEX's database and no `.git` of its own was a project: a repository around it is another one. */
+  const projectLostItsOwnGit = (root: string): boolean =>
+    !fs.existsSync(path.join(root, ".git")) && fs.existsSync(path.join(currentProjectAdeDir(root), "ade.db"));
   const readLocalRecentProjects = (): RecentProject[] =>
     (readGlobalState(globalStatePath).recentProjects ?? [])
       .filter((entry) => !entry.remote);
@@ -5678,7 +5681,7 @@ app.whenReady().then(async () => {
     logger: localRuntimeLogger,
     connectionPool: localRuntimePool,
     openProjectDataProblem: (projectRoot) => openProjectDataWatch.problem(normalizeProjectRoot(projectRoot)),
-    isGitRepository: hasGitEntryAbove,
+    isGitRepository: (root) => hasGitEntryAbove(root) && !projectLostItsOwnGit(root),
     closeProject: async (projectRoot) => {
       await closeProjectByPath(projectRoot);
       // After the close, so a tick that was already running cannot put the
@@ -10868,15 +10871,16 @@ app.whenReady().then(async () => {
     const customAdeHome = process.env.ADE_HOME?.trim();
     if (pathsEqual(root, os.homedir()) || (customAdeHome && pathsEqual(adeData, customAdeHome))) return error;
     if (!fs.existsSync(adeData) || hasGitEntryAbove(root)) return error;
-    return markExpected(
-      codedError(`The project folder ${root} has no Git repository. There is no .git folder in it.`, "project_not_git_repository"),
-      "user",
-    );
+    return noGitInProjectError(root);
   };
+  const noGitInProjectError = (root: string): Error => markExpected(
+    codedError(`The project folder ${root} has no Git repository. There is no .git folder in it.`, "project_not_git_repository"),
+    "user",
+  );
 
   const switchProjectFromDialog = async (
     selectedPath: string,
-    options: { trustGitOwnership?: boolean; webContentsId?: number | null } = {},
+    options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
   ): Promise<ProjectInfo> => {
     const startedAt = Date.now();
     const windowId = currentIpcWindowId();
@@ -10961,6 +10965,12 @@ app.whenReady().then(async () => {
       }
       const reusesOpenRoot = knownOpenRoot && isLikelyRepoRoot(openRoot);
       if (!reusesOpenRoot) assertProjectFolderOpenable(openRoot);
+      // A saved project: git would answer with the repository around it. A
+      // folder the person picks may be meant as a part of that repository.
+      if (options.savedProject && !reusesOpenRoot && projectLostItsOwnGit(openRoot)) {
+        attemptedProjectRoots.record(openRoot);
+        throw noGitInProjectError(openRoot);
+      }
       repoRoot = reusesOpenRoot ? openRoot : normalizeProjectRoot(
         await resolveRepoRootForUserOpen(
           selectedPath,
@@ -14325,7 +14335,7 @@ app.whenReady().then(async () => {
       for (const [index, root] of warmOrder.entries()) {
         showStartupStep({ kind: "restore", current: index + 1, total: warmOrder.length });
         try {
-          await switchProjectFromDialog(root);
+          await switchProjectFromDialog(root, { savedProject: true });
         } catch {
           // Its window opens the one in front itself, and says why it can't.
         }

@@ -68,7 +68,7 @@ import {
   LaneFolderBusyError,
   moveLaneFolderAsideWhenReleased,
   findOwnWorktreeRecord,
-  moveWorktreeAsideAndPrune,
+  moveWorktreeAsideAndUnregister,
   removeWorktreeRecord,
   removeLaneTrashInBackground,
   removeWorktreeCheckout,
@@ -85,7 +85,6 @@ import {
 } from "./hotSparePool";
 // Imported from here by the Windows lock-retry regression test.
 export { removeWorktreeDirectoryWithRecovery };
-import { gitLongPathArgs } from "../git/gitLongPaths";
 import { removeCopilotGuidance, removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { forgetLaneMcpFiles } from "../mcp/laneMcpConfigFile";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
@@ -3209,44 +3208,44 @@ export function createLaneService({
     }
   };
 
-  /** `git worktree prune`: null when it succeeded, else what git said. */
-  const pruneGitWorktrees = async (): Promise<string | null> => {
-    const prune = await runGit([...gitLongPathArgs(), "worktree", "prune"], { cwd: projectRoot, timeoutMs: 30_000 });
-    if (prune.exitCode === 0) return null;
-    return (prune.stderr || prune.stdout || "git worktree prune failed").trim();
-  };
-
-  /** Whether git lists `target` as a (non-bare) worktree; null when git could not say. */
+  /** Git's (non-bare) worktree at `target`; null when it lists none there. */
   // `sameFolder` reads real paths only for folders that exist, and this is
   // asked after the folder moved aside: `canonicalPath` resolves through the
   // nearest parent that still does, so git's real-path spelling (a OneDrive
   // or 8.3 path on Windows) still matches.
-  const isListedGitWorktree = (target: string): Promise<boolean | null> => listGitWorktrees().then(
-    (worktrees) => {
-      const canonicalTarget = canonicalPath(target);
-      return worktrees.some((worktree) =>
-        !worktree.isBare && (sameFolder(worktree.path, target) || canonicalPath(worktree.path) === canonicalTarget));
-    },
-    () => null,
-  );
+  const listedGitWorktree = async (target: string): Promise<GitWorktreeInfo | null> => {
+    const worktrees = await listGitWorktrees();
+    const canonicalTarget = canonicalPath(target);
+    return worktrees.find((worktree) =>
+      !worktree.isBare && (sameFolder(worktree.path, target) || canonicalPath(worktree.path) === canonicalTarget)) ?? null;
+  };
+
+  /** Whether git lists `target` as a (non-bare) worktree; null when git could not say. */
+  const isListedGitWorktree = (target: string): Promise<boolean | null> =>
+    listedGitWorktree(target).then((worktree) => worktree !== null, () => null);
 
   /**
-   * Whether git lists a worktree other than `target` that `git worktree
-   * prune` would drop (its `.git` entry is gone); true when git could not
-   * say. Read from disk as well as git's `prunable` mark, which git before
-   * 2.31 does not print. A locked one counts too: never wrong, only slower.
+   * Drop git's record of the worktree at `target`, and of no other, once its
+   * folder has left that place. Never `git worktree prune`: it drops every
+   * worktree whose folder is missing right now (on an unplugged drive, being
+   * moved), and the reconcile then takes those lanes off the list. One
+   * `--force`, so git still keeps a locked one. Null when no record is left,
+   * else why it was kept.
    */
-  const hasOtherPrunableWorktree = (target: string): Promise<boolean> => listGitWorktrees().then(
-    (worktrees) => {
-      const canonicalTarget = canonicalPath(target);
-      return worktrees.some((worktree) =>
-        !worktree.isBare
-        && (worktree.isPrunable || !fs.existsSync(path.join(worktree.path, ".git")))
-        && !sameFolder(worktree.path, target)
-        && canonicalPath(worktree.path) !== canonicalTarget);
-    },
-    () => true,
-  );
+  const dropGoneWorktreeRecord = async (target: string): Promise<string | null> => {
+    // Git for Windows would empty what a junction in the folder points to.
+    if (fs.existsSync(target)) return "The folder is still in its place.";
+    const listed = await listedGitWorktree(target).catch(() => undefined);
+    if (listed === null) return null;
+    const remove = await runGit(
+      ["worktree", "remove", "--force", listed?.path ?? target],
+      { cwd: projectRoot, timeoutMs: 30_000, env: GIT_ENGLISH_MESSAGES_ENV },
+    );
+    // A failed command can still have dropped it: the listing decides.
+    if (remove.exitCode === 0 || (await isListedGitWorktree(target)) === false) return null;
+    const said = (remove.stderr || remove.stdout || "git worktree remove failed").trim();
+    return /cannot remove a locked/i.test(said) ? "Git has this worktree locked." : said;
+  };
 
   const registeredWorktreeForLane = async (
     worktreePath: string,
@@ -6748,17 +6747,21 @@ export function createLaneService({
                 return fs.existsSync(worktreeMetadataPath);
               }
             };
-            const pruneWorktreesBestEffort = pruneGitWorktrees;
             const removeResidualDirectory = async (detail: string, failurePrefix?: string) => {
+              // Read first: the delete can take the folder's `.git` pointer and then stop.
+              const ownRecord = findOwnWorktreeRecord(row.worktree_path, projectRoot);
               try {
                 await removeWorktreeDirectoryWithRecovery(row.worktree_path);
               } catch (rmError) {
                 const cleanupMessage = `${failurePrefix ? `${failurePrefix}; ` : ""}manual cleanup failed: ${
                   rmError instanceof Error ? rmError.message : String(rmError)
                 }`;
-                const pruneFailure = await pruneWorktreesBestEffort();
-                const fullMessage = pruneFailure
-                  ? `${cleanupMessage}; git worktree prune failed: ${pruneFailure}`
+                // Without its `.git` pointer the rest is no checkout any more.
+                const recordFailure = ownRecord && !fs.existsSync(path.join(row.worktree_path, ".git"))
+                  ? await removeWorktreeRecord(ownRecord)
+                  : null;
+                const fullMessage = recordFailure
+                  ? `${cleanupMessage}; Git kept its record of this worktree: ${recordFailure}`
                   : cleanupMessage;
                 if (await isStillRegisteredWorktree()) {
                   throw new Error(fullMessage);
@@ -6773,12 +6776,11 @@ export function createLaneService({
                 return { detail: `${detail}; warning: ${fullMessage}` };
               }
               residualWorktreeCleanup.deleteRow(row.worktree_path);
-              const pruneFailure = await pruneWorktreesBestEffort();
-              if (pruneFailure) {
-                const message = `git worktree prune failed: ${pruneFailure}`;
-                if (await isStillRegisteredWorktree()) {
-                  throw new Error(message);
-                }
+              const recordFailure = await dropGoneWorktreeRecord(row.worktree_path);
+              if (recordFailure) {
+                // The folder is gone, so the lane goes too: a locked record
+                // would refuse every later try the same way.
+                const message = `Git kept its record of this worktree: ${recordFailure}`;
                 recordNonFatalFailure("git_worktree_remove", message);
                 return { detail: `${detail}; warning: ${message}` };
               }
@@ -6788,8 +6790,8 @@ export function createLaneService({
             // minutes on Windows (each one scanned by Defender) and 16-28 s
             // on macOS, and every lane create and delete in the project
             // waits behind it in this queue. Renaming the checkout aside is
-            // instant on the same volume; once Git prunes the now-missing
-            // worktree the lane is gone, and the files are removed after the
+            // instant on the same volume; once Git's record of the worktree
+            // is dropped the lane is gone, and the files are removed after the
             // queue moves on. The git_status step already refused a dirty
             // tree without `force`, which is the check `git worktree remove`
             // would make. Off Windows only a folder DAEX made (a direct
@@ -6817,28 +6819,20 @@ export function createLaneService({
                 if (!isWindows) return null;
                 await refuseWorkWrittenSince();
               }
-              // Only a folder Git lists as this worktree is renamed: pruning
-              // the missing entry is what makes the rename a removal.
+              // Only a folder Git lists as this worktree is renamed: dropping
+              // its record is what makes the rename a removal.
               if ((await isListedGitWorktree(target)) !== true) return null;
-              // `git worktree prune` drops every entry whose folder is gone, so
-              // only this worktree's own record is removed
-              // (`findOwnWorktreeRecord`, read before the move). The global
-              // prune is a fallback for a record it cannot recognize. Off
-              // Windows it runs only while this worktree is the one it will
-              // drop: a lane whose folder the user moved keeps its entry (and
-              // so its row) until they repair it. (Windows has no other way: a
-              // removal in place there waits on Defender for minutes and stops
-              // at the first held file.)
+              // Read before the move. A record laid out in a way this does
+              // not recognize is dropped by Git itself.
               const ownRecord = findOwnWorktreeRecord(target, projectRoot);
-              if (!isWindows && !ownRecord && await hasOtherPrunableWorktree(target)) return null;
               // Snapshot the lane's `.git/index` (~1 ms) before removing its worktree record
               // so background recycling can fast-reset only changed files.
               if (hotSparePool) {
                 hotSparePool.captureIndexForRecycle(laneId, ownRecord);
               }
-              // Git kept the worktree (it is locked, or prune failed): the
-              // folder is back, and what follows decides.
-              const aside = await moveWorktreeAsideAndPrune(target, {
+              // Git kept the worktree (it is locked, or its record could not
+              // be dropped): the folder is back, and what follows decides.
+              const aside = await moveWorktreeAsideAndUnregister(target, {
                 moveAside: async (folder) => {
                   try {
                     // The lane's chats, terminals and agent CLIs were just
@@ -6861,7 +6855,7 @@ export function createLaneService({
                     return null;
                   }
                 },
-                prune: () => (ownRecord ? removeWorktreeRecord(ownRecord) : pruneWorktreesBestEffort()),
+                dropRecord: () => (ownRecord ? removeWorktreeRecord(ownRecord) : dropGoneWorktreeRecord(target)),
                 isListed: () => isListedGitWorktree(target),
               });
               keptReason ??= aside.keptReason;
@@ -7012,7 +7006,7 @@ export function createLaneService({
             // Recovery path: a previous failed delete (or this one's first attempt)
             // can leave the worktree dir present without its `.git` pointer file, or
             // the dir gone with stale metadata still registered. Either way: rm the
-            // dir if any, then prune git's metadata.
+            // dir if any, then drop git's record of it.
             return removeResidualDirectory(
               `${row.worktree_path} (recovered from stale state)`,
               `git worktree remove failed (${original})`
@@ -9785,9 +9779,9 @@ export function createLaneService({
               if (risk.finishRemoval) {
                 trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree);
               } else {
-                const aside = await moveWorktreeAsideAndPrune(normalizedWorktree, {
+                const aside = await moveWorktreeAsideAndUnregister(normalizedWorktree, {
                   moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, { beforeRename: recheckIgnoredFiles }),
-                  prune: pruneGitWorktrees,
+                  dropRecord: () => dropGoneWorktreeRecord(normalizedWorktree),
                   isListed: () => isListedGitWorktree(normalizedWorktree),
                 });
                 // Git still has the worktree: the folder is back, still a
@@ -9841,14 +9835,9 @@ export function createLaneService({
                     throw error;
                   }
                 }
+                const recordFailure = await dropGoneWorktreeRecord(normalizedWorktree);
+                if (recordFailure) warnings.push(`Git kept its record of this worktree: ${recordFailure}`);
               }
-            }
-            const prune = await runGit(
-              [...gitLongPathArgs(), "worktree", "prune"],
-              { cwd: projectRoot, timeoutMs: 30_000 },
-            );
-            if (prune.exitCode !== 0) {
-              warnings.push((prune.stderr || prune.stdout || "Git worktree cleanup did not finish.").trim());
             }
           });
           worktreeRemoved = !fs.existsSync(normalizedWorktree);

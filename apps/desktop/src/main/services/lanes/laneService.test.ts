@@ -1158,6 +1158,10 @@ describe("laneService delete outside .daex/worktrees", () => {
     return { db, service, repoRoot, worktreesDir, worktreePath, events };
   }
 
+  /** Folders that still existed when `git worktree remove` got them. */
+  const foldersGivenToGit: string[] = [];
+  beforeEach(() => { foldersGivenToGit.length = 0; });
+
   /** Clean worktree, `git worktree remove` behaves like the real thing. */
   function stubGitForDelete(args: {
     worktreePath: string;
@@ -1174,11 +1178,11 @@ describe("laneService delete outside .daex/worktrees", () => {
       }
       if (gitArgs[0] === "status") return { exitCode: 0, stdout: "", stderr: "" };
       if (gitArgs[0] === "worktree" && gitArgs[1] === "remove") {
+        if (fs.existsSync(args.worktreePath)) foldersGivenToGit.push(args.worktreePath);
         const exitCode = args.removeExitCode ?? 0;
         if (exitCode === 0) fs.rmSync(args.worktreePath, { recursive: true, force: true });
         return { exitCode, stdout: "", stderr: args.removeStderr ?? "" };
       }
-      if (gitArgs[0] === "worktree" && gitArgs[1] === "prune") return { exitCode: 0, stdout: "", stderr: "" };
       if (gitArgs[0] === "show-ref") return { exitCode: 1, stdout: "", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     });
@@ -1202,8 +1206,8 @@ describe("laneService delete outside .daex/worktrees", () => {
       let removeStarted = () => {};
       const removeReached = new Promise<void>((resolve) => { removeStarted = resolve; });
       vi.mocked(runGit).mockImplementation(async (gitArgs: string[], opts?: any) => {
-        // Windows prunes the folder it renamed away; elsewhere Git removes it.
-        if (["worktree remove", "worktree prune"].includes(gitSubcommand(gitArgs))) {
+        // On Windows the folder was renamed away first, and Git only drops its record.
+        if (gitSubcommand(gitArgs) === "worktree remove") {
           removeStarted();
           await removeHeld;
         }
@@ -1484,14 +1488,15 @@ describe("laneService delete outside .daex/worktrees", () => {
   }
 
   /**
-   * `git worktree list` reports the checkout while it is on disk and drops it
-   * the moment it is renamed aside — the probe that decides whether a rename
-   * really unregistered the worktree, and whether a prune really landed.
+   * `git worktree list` reports the checkout until its record is dropped: a
+   * folder that is only renamed aside is still listed.
    */
   function stubWorktreeListWhilePresent(worktreePath: string): void {
     vi.mocked(runGitOrThrow).mockImplementation(async (gitArgs: string[]) => {
       if (gitArgs[0] === "worktree" && gitArgs[1] === "list") {
-        return (fs.existsSync(worktreePath) ? registeredWorktree(worktreePath) : "") as any;
+        const dropped = !fs.existsSync(worktreePath)
+          && vi.mocked(runGit).mock.calls.some(([args]) => gitSubcommand(args) === "worktree remove");
+        return (dropped ? "" : registeredWorktree(worktreePath)) as any;
       }
       return { exitCode: 0, stdout: "", stderr: "" } as any;
     });
@@ -1517,14 +1522,14 @@ describe("laneService delete outside .daex/worktrees", () => {
     return { ...rest, parentDir, worktreePath };
   }
 
-  /** "worktree prune" from `-c core.longpaths=true worktree prune`: the command, not its config flags. */
+  /** "worktree add" from `-c core.longpaths=true worktree add`: the command, not its config flags. */
   const gitSubcommand = (gitArgs: string[]): string => {
     let start = 0;
     while (gitArgs[start] === "-c") start += 2;
     return gitArgs.slice(start, start + 2).join(" ");
   };
 
-  it("renames a Windows worktree aside and lets git prune it, instead of git removing it file by file", async () => {
+  it("renames a Windows worktree aside and has git drop that one record, never prune", async () => {
     const originalPlatform = process.platform;
     const { db, service, parentDir, worktreePath } = await setupInOwnParent({
       projectId: "proj-rename-aside",
@@ -1540,8 +1545,9 @@ describe("laneService delete outside .daex/worktrees", () => {
       await service.delete({ laneId: "lane-external", deleteBranch: false });
 
       const gitCalls = vi.mocked(runGit).mock.calls.map(([gitArgs]) => gitSubcommand(gitArgs));
-      expect(gitCalls).toContain("worktree prune");
-      expect(gitCalls).not.toContain("worktree remove");
+      expect(gitCalls).toContain("worktree remove");
+      expect(gitCalls).not.toContain("worktree prune");
+      expect(foldersGivenToGit).toEqual([]);
       expect(fs.existsSync(worktreePath)).toBe(false);
       expect(db.get("select id from lanes where id = ?", ["lane-external"])).toBeNull();
     } finally {
@@ -1561,7 +1567,7 @@ describe("laneService delete outside .daex/worktrees", () => {
     try {
       fs.writeFileSync(path.join(worktreePath, "work.txt"), "user work\n", "utf8");
       stubGitForDelete({ worktreePath });
-      // A locked worktree, or a prune that did not take: git keeps listing it,
+      // A locked worktree, or a drop that did not take: git keeps listing it,
       // so the rename must not stand — the folder is not ADE's to rename away.
       vi.mocked(runGitOrThrow).mockImplementation(async (gitArgs: string[]) => {
         if (gitArgs[0] === "worktree" && gitArgs[1] === "list") {
@@ -1575,10 +1581,10 @@ describe("laneService delete outside .daex/worktrees", () => {
       );
 
       const gitCalls = vi.mocked(runGit).mock.calls.map(([gitArgs]) => gitSubcommand(gitArgs));
-      // The rename really happened first: the prune only runs on that path.
-      expect(gitCalls).toContain("worktree prune");
+      // The rename really happened first: the record is only dropped on that path.
+      expect(gitCalls).toContain("worktree remove");
       // Git for Windows would follow a linked `node_modules` and empty the folder behind it.
-      expect(gitCalls).not.toContain("worktree remove");
+      expect(foldersGivenToGit).toEqual([]);
       expect(fs.existsSync(path.join(worktreePath, "work.txt"))).toBe(true);
       expect(fs.readdirSync(parentDir).filter((name) => name.includes(".ade-deleting-"))).toEqual([]);
       expect(db.get("select id from lanes where id = ?", ["lane-external"])).toMatchObject({ id: "lane-external" });
@@ -2875,10 +2881,11 @@ describe("laneService delete teardown + cancellation + streaming", () => {
 
     expect(fs.existsSync(childPath)).toBe(false);
     expect(db.get<{ id: string }>("select id from lanes where id = ?", ["lane-child"])).toBeNull();
+    // It would drop every other lane whose folder is missing right now.
     expect(vi.mocked(runGit).mock.calls.some(([args]) => {
       const [command, sub] = subcommand(args);
       return command === "worktree" && sub === "prune";
-    })).toBe(true);
+    })).toBe(false);
     const last = events[events.length - 1];
     expect(last.progress.steps.find((s: any) => s.name === "git_worktree_remove")?.detail).toContain("removed residual files");
   });
@@ -2938,9 +2945,6 @@ describe("laneService delete teardown + cancellation + streaming", () => {
           stdout: "",
           stderr: `fatal: '${childPath}' is not a working tree`,
         } as any;
-      }
-      if (args[0] === "worktree" && args[1] === "prune") {
-        return { exitCode: 0, stdout: "", stderr: "" } as any;
       }
       if (args[0] === "show-ref") return { exitCode: 1, stdout: "", stderr: "" } as any;
       return { exitCode: 0, stdout: "", stderr: "" } as any;
