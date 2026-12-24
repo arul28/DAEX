@@ -4823,6 +4823,8 @@ function readLatestComposerDraftSnapshot(
  */
 const UNSENT_TEXT_RESTORED_EVENT = "ade:chat-unsent-text-restored";
 type UnsentTextRestoredDetail = {
+  /** The send these words are of, when it can still arrive: then a pane takes out again what this event added. */
+  clientSendId?: string | null;
   appendDictation?: boolean;
   /** The words follow a newer draft instead of giving way to it (`draftTextWithUnsent`). */
   joinsDraft?: boolean;
@@ -5369,9 +5371,13 @@ function isLikelyMacRenderer(): boolean {
   return /\bMac\b/i.test(navigator.platform) || /\bMac OS X\b/i.test(navigator.userAgent);
 }
 
-/** Empties a composer list only while it still holds the array a draft restore set. */
-function takeBackRestoredItems<T>(restored: T[]): (current: T[]) => T[] {
-  return (current) => (restored.length > 0 && current === restored ? keepEmptyArray(current) : current);
+/** Takes the very items a put-back added out of a composer list. What the person added or changed since is another item, and stays. */
+function takeBackRestoredItems<T>(restored: readonly unknown[]): (current: T[]) => T[] {
+  return (current) => {
+    const left = current.filter((item) => !restored.includes(item));
+    if (left.length === current.length) return current;
+    return left.length ? left : keepEmptyArray(current);
+  };
 }
 
 /**
@@ -6220,13 +6226,15 @@ function AgentChatPaneContent({
    */
   const lastUserDraftTextRef = useRef("");
   /**
-   * What a saved draft's put-back restored into this composer, when the draft
-   * it came from still names its send (`restoredFor`): the arrays themselves,
-   * so the delivery cleanup can take back exactly those and nothing added
-   * since.
+   * What a put-back restored into this composer for a send that can still
+   * arrive, from a saved draft that names it (`restoredFor`) or from another
+   * pane's put-back: the items themselves, so the delivery cleanup can take
+   * back exactly those and nothing added since.
    */
   const restoredComposerRef = useRef<{
     clientSendId: string;
+    /** The box had words of its own, so the send's words did not go in. */
+    withoutWords?: boolean;
     attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[];
     iosContextItems: IosElementContextItem[];
@@ -7562,24 +7570,41 @@ function AgentChatPaneContent({
     // never touched, even when it holds the same words.
     const putBack = unsent.putBack;
     if (!putBack || unsentReconcileSessionId !== composerSessionId) return;
-    const { joined } = putBack;
+    const { joined, picks } = putBack;
+    const takeOutPicks = () => {
+      setIosElementContextItems(takeBackRestoredItems(picks.ios));
+      setAppControlContextItems(takeBackRestoredItems(picks.appControl));
+      setBuiltInBrowserContextItems(takeBackRestoredItems(picks.browser));
+    };
     if (joined) {
       // It joined a newer draft: only its own part comes out, and only while
       // the words are exactly as the put-back left them.
       if (draftStore.get() !== putBack.text || putBack.text === lastUserDraftTextRef.current) return;
       setDraft(joined.textBefore);
-      const files = subtractSentDraftAttachments(attachmentsRef.current, attachmentDraftIdsRef.current, joined.attachments, joined.attachmentDraftIds);
+      // An image the person drew on since keeps its id and has a new path: it is theirs, and stays.
+      const paths = new Set(attachmentsRef.current.map((attachment) => attachment.path));
+      const untouched = joined.attachments.flatMap((attachment, index) => (
+        paths.has(attachment.path) ? [{ attachment, id: joined.attachmentDraftIds[index] ?? "" }] : []
+      ));
+      const files = subtractSentDraftAttachments(
+        attachmentsRef.current,
+        attachmentDraftIdsRef.current,
+        untouched.map((entry) => entry.attachment),
+        untouched.map((entry) => entry.id),
+      );
       if (files.changed) setAttachmentsWithIds(files.attachments, files.attachmentDraftIds);
       setContextAttachments((current) => {
         const context = subtractSentDraftItems(current, joined.contextAttachments, JSON.stringify);
         return context.changed ? context.next : current;
       });
+      takeOutPicks();
       return;
     }
     // Words the person typed since are theirs, even when they match.
     setDraft((current) => (current === putBack.text && current !== lastUserDraftTextRef.current ? "" : current));
     setAttachments((current) => (current === putBack.attachments ? keepEmptyArray(current) : current));
     setContextAttachments((current) => (current === putBack.contextAttachments ? keepEmptyArray(current) : current));
+    takeOutPicks();
   }, [composerSessionId, draftStore, sendArrived, setAttachments, setAttachmentsWithIds, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
   // Another machine's chat: pinned there, or on the machine this project tab
   // itself is bound to.
@@ -16371,6 +16396,7 @@ function AgentChatPaneContent({
     window.dispatchEvent(new CustomEvent<UnsentTextRestoredDetail>(UNSENT_TEXT_RESTORED_EVENT, {
       detail: {
         storageKey,
+        clientSendId,
         joinsDraft: joinsNewerDraft,
         text: restore.text,
         attachments: restore.attachments,
@@ -16416,6 +16442,19 @@ function AgentChatPaneContent({
       // Words, files and their ids in one step, the words' tokens renumbered
       // for the merged list. Words of a send that may still arrive go only in
       // an empty box.
+      if (detail.clientSendId) {
+        const pathsBefore = new Set(attachmentsRef.current.map((attachment) => attachment.path));
+        const contextBefore = latestComposerDraftSnapshotRef.current?.snapshot.contextAttachments ?? [];
+        restoredComposerRef.current = {
+          clientSendId: detail.clientSendId,
+          withoutWords: !detail.joinsDraft && draftStore.get().trim().length > 0,
+          attachments: detail.attachments.filter((attachment) => !pathsBefore.has(attachment.path)),
+          contextAttachments: subtractSentDraftItems(detail.contextAttachments, contextBefore, JSON.stringify).next,
+          iosContextItems: detail.iosContextItems ?? [],
+          appControlContextItems: detail.appControlContextItems ?? [],
+          builtInBrowserContextItems: detail.builtInBrowserContextItems ?? [],
+        };
+      }
       mergeRestoredIntoComposer({
         text: detail.text ?? "",
         attachments: detail.attachments ?? [],
@@ -16433,7 +16472,7 @@ function AgentChatPaneContent({
     };
     window.addEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
     return () => window.removeEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
-  }, [composerDraftStorageKeyValue, mergeRestoredIntoComposer, setContextAttachments]);
+  }, [composerDraftStorageKeyValue, draftStore, mergeRestoredIntoComposer, setContextAttachments]);
   useEffect(() => () => {
     const sendsInDoubt = sendsInDoubtRef.current;
     if (!sendsInDoubt.size) return;
@@ -16699,32 +16738,23 @@ function AgentChatPaneContent({
     if (!texts.size && !delivered.some((send) => send.restore)) return;
     const composerText = draftStore.get();
     if (texts.has(composerText)) setDraft("");
-    // A put-back's files and context go back only while the composer still
-    // holds exactly what it restored: the very arrays it set, and its words
-    // unchanged. A selection made since is a new array and stays, even when it
-    // names the same file.
+    // A put-back's files and context go only while its words are unchanged,
+    // and only the very ones it restored. One added or changed since stays,
+    // even when it names the same file.
     for (const send of delivered) {
       const restore = send.restore;
       if (!restore) continue;
-      const restored = restoredComposerRef.current;
+      const restored = restoredComposerRef.current?.clientSendId === send.clientSendId ? restoredComposerRef.current : null;
       const wordsStillTheirs = send.draftText ? composerText === send.draftText : composerText.trim().length === 0;
-      if (!wordsStillTheirs) continue;
-      // Files and context are checked apart: a file added since makes the
-      // restored files stay, and the untouched context still goes.
-      const ownsAttachments = attachmentsRef.current === restore.attachments
-        || (restored?.clientSendId === send.clientSendId && attachmentsRef.current === restored.attachments);
-      if (ownsAttachments && attachmentsRef.current.length) setAttachmentsWithIds([], []);
+      if (!wordsStillTheirs && !restored?.withoutWords) continue;
+      if (attachmentsRef.current === restore.attachments && attachmentsRef.current.length) setAttachmentsWithIds([], []);
       if (restore.contextAttachments.length) {
-        setContextAttachments((current) => (
-          current === restore.contextAttachments
-          || (restored?.clientSendId === send.clientSendId && current === restored.contextAttachments)
-            ? keepEmptyArray(current)
-            : current
-        ));
+        setContextAttachments((current) => (current === restore.contextAttachments ? keepEmptyArray(current) : current));
       }
-      // The device picks (iOS, App Control, browser) a draft restore put back
-      // go the same way: only the very arrays it set.
-      if (restored?.clientSendId === send.clientSendId) {
+      if (restored) {
+        setAttachmentsRenumbered(takeBackRestoredItems(restored.attachments));
+        setContextAttachments(takeBackRestoredItems(restored.contextAttachments));
+        // The device picks (iOS, App Control, browser) go the same way.
         setIosElementContextItems(takeBackRestoredItems(restored.iosContextItems));
         setAppControlContextItems(takeBackRestoredItems(restored.appControlContextItems));
         setBuiltInBrowserContextItems(takeBackRestoredItems(restored.builtInBrowserContextItems));
@@ -16763,7 +16793,7 @@ function AgentChatPaneContent({
       }
       if (next !== saved) writeComposerDraftSnapshot(storageKey, next);
     }
-  }, [composerDraftStorageKeyValues, draftStore, flushPendingComposerDraftWrite, initialNativeControls, setAttachmentsWithIds, setContextAttachments, setDraft]);
+  }, [composerDraftStorageKeyValues, draftStore, flushPendingComposerDraftWrite, initialNativeControls, setAttachmentsRenumbered, setAttachmentsWithIds, setContextAttachments, setDraft]);
   useEffect(() => {
     if (!composerSessionId) return;
     for (const [identityKey, send] of unconfirmedSendsFor(composerSessionId)) {
@@ -22235,11 +22265,12 @@ function AgentChatPaneContent({
     // Puts this send back in the open composer and answers what a late arrival
     // may take out again. What the person typed or attached while it was out
     // stays: a failed send joins it. One that may still arrive (`inDoubt`)
-    // fills only what is empty, so its content is never sent twice.
+    // gives way to newer words, and joins files attached without words: its
+    // own words name its own files, so the two go back together.
     const putSendBackInComposer = (inDoubt = false): NonNullable<ChatNotice["unsent"]>["putBack"] => {
       const textBefore = draftStore.get();
       const contextBefore = latestComposerDraftSnapshotRef.current?.snapshot.contextAttachments ?? [];
-      const joins = composerReleased && !inDoubt;
+      const joins = composerReleased && (!inDoubt || !textBefore.trim().length);
       const joinsDraft = joins && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0 || contextBefore.length > 0);
       if (joinsDraft) {
         mergeRestoredIntoComposer({
@@ -22264,6 +22295,7 @@ function AgentChatPaneContent({
         text: joinsDraft ? draftStore.get() : draftSnapshot,
         attachments: attachmentsSnapshot,
         contextAttachments: contextAttachmentsSnapshot,
+        picks: { ios: iosContextSnapshot, appControl: appControlContextSnapshot, browser: builtInBrowserContextSnapshot },
         ...(joinsDraft ? {
           joined: {
             textBefore,
@@ -29060,7 +29092,8 @@ function AgentChatPaneContent({
           className="mx-auto w-full max-w-[var(--chat-column,52rem)] bg-[color:var(--chat-canvas-bg)]"
         >
           <AskQuestionComposer
-            key={steeringPendingInput.itemId}
+            key={`${composerSessionId}:${steeringPendingInput.itemId}`}
+            chatId={composerSessionId}
             request={steeringPendingInput.request}
             responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
             error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}

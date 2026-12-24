@@ -486,7 +486,7 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
     </div>
   ) : null;
   if (!state || state.cards.length === 0) return <>{banner}{children}</>;
-  const { cards, provider, respondingIds, answer } = state;
+  const { cards, provider, respondingIds, answer, sessionId } = state;
   return (
     <>
     {banner}
@@ -494,7 +494,8 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
       <div className="mx-auto w-full max-w-[var(--chat-column,46rem)] space-y-2">
         {cards.map((request) => (
           <CliCard
-            key={cardId(request)}
+            key={`${sessionId}:${cardId(request)}`}
+            sessionId={sessionId}
             request={request}
             provider={provider}
             responding={respondingIds.has(cardId(request))}
@@ -508,11 +509,13 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
 }
 
 function CliCard({
+  sessionId,
   request,
   provider,
   responding,
   onAnswer,
 }: {
+  sessionId: string;
   request: PendingInputRequest;
   provider: string | null;
   responding: boolean;
@@ -642,6 +645,7 @@ function CliCard({
   }
   return (
     <AskQuestionComposer
+      chatId={sessionId}
       request={request}
       responding={responding}
       onSubmit={(answers) => { void onAnswer(request, "accept", answers); }}

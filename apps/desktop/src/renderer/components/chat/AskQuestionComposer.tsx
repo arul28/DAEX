@@ -151,14 +151,19 @@ function useIsNarrow(card: HTMLElement | null): boolean {
 /**
  * What is picked on the cards still open, so leaving a card's page and coming
  * back keeps it (the Scouts page closes behind you). Words in the shared editor
- * are the prompt box's own draft. In memory only, never a secret, and only the
- * last few.
+ * are the prompt box's own draft. In memory only, never a secret, only the last
+ * few, and gone once the card is answered.
  */
 const OPEN_ANSWERS_KEPT = 20;
 const openAnswers = new Map<string, AskQuestionDraftState>();
 
-function openAnswersKey(request: PendingInputRequest): string {
-  return JSON.stringify([request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
+/**
+ * One card of one chat. The provider's ids repeat between chats: every Codex
+ * process counts its own requests from the start. A chat's id is random, so it
+ * names one chat on one computer.
+ */
+function openAnswersKey(chatId: string, request: PendingInputRequest): string {
+  return JSON.stringify([chatId, request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
 }
 
 function keepOpenAnswers(key: string, state: AskQuestionDraftState): void {
@@ -273,22 +278,25 @@ function ViewedOption({ option, paneRef, onKeyDown, onLookCloser }: {
 }
 
 export function AskQuestionComposer({
+  chatId,
   request,
   responding = false,
   error = null,
   restoredDraft = null,
-  onSubmit,
-  onDecline,
+  onSubmit: sendAnswers,
+  onDecline: declineCard,
   renderAnswerEditor,
   answerValue,
   onAnswerValueChange,
   onAttachFiles,
-  onDismiss,
+  onDismiss: dismissCard,
   attachDisabled = false,
   attachBlockedReason,
   onFocusLost,
   chatProvider,
 }: {
+  /** The chat (or CLI session) that asks. Without one, what is picked is not kept for later. */
+  chatId: string | null;
   request: PendingInputRequest;
   /** The chat's provider: the asker's logo when the card's source is DAEX's own tools. */
   chatProvider?: string | null;
@@ -351,8 +359,25 @@ export function AskQuestionComposer({
   const scoutName = useChatPaneScope()?.scoutName;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   const asker = usePromptCardAsker(askerFamily);
-  const openKey = openAnswersKey(request);
-  const [leftOpen] = useState(() => openAnswers.get(openKey));
+  const openKey = chatId ? openAnswersKey(chatId, request) : null;
+  const [leftOpen] = useState(() => (openKey ? openAnswers.get(openKey) : undefined));
+  const closedKeyRef = useRef<string | null>(null);
+  const forgetPicks = useCallback(() => {
+    closedKeyRef.current = openKey;
+    if (openKey) openAnswers.delete(openKey);
+  }, [openKey]);
+  const onSubmit = useCallback<typeof sendAnswers>((answers, draftState) => {
+    forgetPicks();
+    sendAnswers(answers, draftState);
+  }, [forgetPicks, sendAnswers]);
+  const onDecline = useCallback(() => {
+    forgetPicks();
+    declineCard();
+  }, [declineCard, forgetPicks]);
+  const onDismiss = dismissCard ? () => {
+    forgetPicks();
+    dismissCard();
+  } : null;
   const initialHydrated = useMemo(
     () => hydrateAskQuestionDraft(request, restoredDraft ?? (leftOpen && { askQuestionState: leftOpen })),
     [leftOpen, request, restoredDraft],
@@ -361,11 +386,14 @@ export function AskQuestionComposer({
   const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
   const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
   useEffect(() => {
+    // An answer that failed leaves the card open, with its picks.
+    if (error) closedKeyRef.current = null;
+    if (!openKey || closedKeyRef.current === openKey) return;
     if (page === 0 && Object.keys(picksById).length === 0 && !openAnswers.has(openKey)) return;
     const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
     const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
     keepOpenAnswers(openKey, { picksById: open(picksById), notesById: open(notesById), page });
-  }, [notesById, openKey, page, picksById, questions]);
+  }, [error, notesById, openKey, page, picksById, questions]);
   const [closerValue, setCloserValue] = useState<string | null>(null);
   const [viewedValue, setViewedValue] = useState<string | null>(null);
   const viewRef = useRef<HTMLElement | null>(null);
