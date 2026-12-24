@@ -297,22 +297,23 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
   const row = await env.DB.prepare("update cloud_session_edits set taken_at = ? where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? returning *")
     .bind(now, userId, machineKey, sessionId, updatedAt).first<EditRow>();
   if (!row) return;
-  let kept: string[] = [];
   if (row.deleted_at != null) {
     // The copies go first: once the edit is gone, nothing hides them.
     const subagents = (await env.DB.prepare(`
       select session_id, other_project = 1 and exists (select 1 from cloud_chat_copies c where c.user_id = e.user_id and c.chat_id = e.session_id) as keep
       from cloud_session_edits e where user_id = ? and machine_key = ? and deleted_with = ?
     `).bind(userId, machineKey, sessionId).all<{ session_id: string; keep: number | null }>()).results ?? [];
-    if (!computerGone) kept = subagents.filter((entry) => entry.keep === 1).map((entry) => entry.session_id);
+    // Saved before a copy goes: a second try, after a write that failed below, finds no copy to tell by.
+    const kept = computerGone ? [] : subagents.filter((entry) => entry.keep === 1).map((entry) => entry.session_id);
+    if (kept.length) {
+      await env.DB.prepare("update cloud_session_edits set deleted_with = null where user_id = ? and machine_key = ? and deleted_with = ? and session_id in (select value from json_each(?))")
+        .bind(userId, machineKey, sessionId, JSON.stringify(kept)).run();
+    }
     for (const id of [...subagents.map((entry) => entry.session_id), sessionId]) {
       for (const key of await copyKeys(env, userId, id)) await deleteCopies(env, userId, key, id);
     }
   }
   await env.DB.batch([
-    ...(kept.length
-      ? [env.DB.prepare("update cloud_session_edits set deleted_with = null where user_id = ? and machine_key = ? and deleted_with = ? and deleted_at is not null and session_id in (select value from json_each(?))").bind(userId, machineKey, sessionId, JSON.stringify(kept))]
-      : []),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and deleted_with = ? and deleted_at is not null").bind(userId, machineKey, row.deleted_at != null ? sessionId : ""),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?").bind(userId, machineKey, sessionId, updatedAt),
   ]);

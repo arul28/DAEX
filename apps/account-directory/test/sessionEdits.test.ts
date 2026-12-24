@@ -122,6 +122,18 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       const url = new URL(`https://dir.test/cloud/chats/mk-1/${id}`);
       expect((await routeSavedChats(new Request(url, { method: "DELETE" }), url, url.pathname, box.env, "user-1", NOW + 1500)).status).toBe(200);
     }
+    // The last write fails once, so the computer answers the same again.
+    const { prepare } = box.env.DB;
+    let failures = 1;
+    box.env.DB.prepare = ((sql: string) => {
+      if (/^delete from cloud_session_edits .* updated_at = \?$/.test(sql) && failures-- > 0) throw new Error("D1_ERROR");
+      return prepare.call(box.env.DB, sql);
+    }) as typeof prepare;
+    await expect(box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: main!.updatedAt }] })).rejects.toThrow("D1_ERROR");
+    expect(await box.ids()).toEqual(["peer", "stray"]);
+    // Too late to undo, for the helper too.
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
+    expect(await box.ids()).toEqual(["peer", "stray"]);
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: main!.updatedAt }] });
     const [waiting, ...rest] = await box.pending();
     expect(waiting).toMatchObject({ sessionId: "elsewhere", deleted: true });
