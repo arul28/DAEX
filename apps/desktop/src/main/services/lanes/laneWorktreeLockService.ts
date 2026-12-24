@@ -30,6 +30,8 @@ type LaneWorktreeLockRow = {
   expires_at: string;
 };
 
+type ExpiringLockRow = Pick<LaneWorktreeLockRow, "owner_kind" | "token" | "created_at" | "heartbeat_at" | "expires_at">;
+
 type AcquireLaneWorktreeLockArgs = {
   laneId: string;
   worktreePath: string;
@@ -144,29 +146,33 @@ function markedStorageToken(token: string): string {
   return `${token}|${process.pid}|${ownProcessStartId() ?? ""}`;
 }
 
+/** A holder writes its heartbeat every minute, so a gone one's lock ends one to two minutes after it stopped. */
+const GONE_HOLDER_WAIT_MS = 2 * 60_000;
+
 /**
- * Work on a lane's files ends with its process, so a storage lock whose process
- * is gone (a brain killed in the middle of a delete) holds nothing. A cloud
- * computer gives the next brain the same process id, so under its own id this
- * process goes by the locks it knows. A lock without the mark (an older build's)
- * goes by its lease. The other kinds can outlive a restart, so they always do.
+ * A storage lock whose process is gone (a brain killed in the middle of a
+ * delete) holds its lane only until its last heartbeat is two minutes old: a
+ * `git worktree remove` that process started runs on without it, and must end
+ * before the lane's folder is used again. A cloud computer gives the next brain
+ * the same process id, so under its own id this process goes by the locks it
+ * knows; that is a new start of the computer, which left no such child. A lock
+ * without the mark (an older build's) goes by its lease. The other kinds can
+ * outlive a restart, so they always do.
  */
-function storageHolderIsGone(row: Pick<LaneWorktreeLockRow, "owner_kind" | "token" | "created_at">): boolean {
+function storageHolderIsGone(row: ExpiringLockRow, atMs: number): boolean {
   if (row.owner_kind !== "storage_lifecycle") return false;
   const [, pidText, startId] = row.token.split("|");
   const pid = Number(pidText);
   if (startId === undefined || !Number.isSafeInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return !heldStorageTokens.has(row.token);
-  return writerProcessIsGone({ pid, startId: startId || null, createdAtMs: Date.parse(row.created_at) });
+  return atMs - Date.parse(row.heartbeat_at) >= GONE_HOLDER_WAIT_MS
+    && writerProcessIsGone({ pid, startId: startId || null, createdAtMs: Date.parse(row.created_at) });
 }
 
 /** Whether a lock no longer holds its lane: its lease ran out, or its holder is gone. */
-export function isExpiredLaneWorktreeLock(
-  row: Pick<LaneWorktreeLockRow, "owner_kind" | "token" | "created_at" | "expires_at">,
-  atMs: number,
-): boolean {
+export function isExpiredLaneWorktreeLock(row: ExpiringLockRow, atMs: number): boolean {
   const expiresAt = Date.parse(row.expires_at);
-  return !Number.isFinite(expiresAt) || expiresAt <= atMs || storageHolderIsGone(row);
+  return !Number.isFinite(expiresAt) || expiresAt <= atMs || storageHolderIsGone(row, atMs);
 }
 
 function ownerMatches(row: LaneWorktreeLockRow, args: AcquireLaneWorktreeLockArgs): boolean {

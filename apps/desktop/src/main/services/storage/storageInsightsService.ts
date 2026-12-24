@@ -507,8 +507,8 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
 
   const hasActiveLaneWorktreeLock = (laneId: string): boolean => {
     const now = Date.now();
-    const locks = options.db.all<{ owner_kind: string; token: string; created_at: string; expires_at: string }>(
-      "select owner_kind, token, created_at, expires_at from lane_worktree_locks where lane_id = ?",
+    const locks = options.db.all<{ owner_kind: string; token: string; created_at: string; heartbeat_at: string; expires_at: string }>(
+      "select owner_kind, token, created_at, heartbeat_at, expires_at from lane_worktree_locks where lane_id = ?",
       [laneId],
     );
     return locks.some((lock) => !isExpiredLaneWorktreeLock(lock, now));

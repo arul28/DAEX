@@ -576,7 +576,7 @@ describe("kvDb migrations - lane worktree lock schema", () => {
     }
   });
 
-  it("a storage lock of a process that is gone frees its lane, and every other lock still blocks", async () => {
+  it("a storage lock of a process that is gone frees its lane after two minutes, and every other lock still blocks", async () => {
     const dbPath = makeDbPath("ade-kvdb-lane-lock-holder-");
     const db = await openKvDb(dbPath, createLogger());
     const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
@@ -608,6 +608,9 @@ describe("kvDb migrations - lane worktree lock schema", () => {
       expect(free()).toEqual(["same-id-other-start"]);
       other.kill("SIGKILL");
       await once(other, "exit");
+      // Its last heartbeat is new: a removal it started may still run in the lane's folder.
+      expect(free()).toEqual(["same-id-other-start"]);
+      db.run("update lane_worktree_locks set heartbeat_at = ?", [new Date(Date.now() - 2 * 60_000).toISOString()]);
       expect(service.getActiveForLane("held-by-other")).toEqual([]);
       expect(free()).toEqual(["held-by-other", "same-id-other-start"]);
     } finally {
