@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { LaneTemplate } from "../../../shared/types";
+import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
 import { setupScriptFormFrom, setupScriptToSave } from "../../../renderer/components/settings/LaneTemplatesSection";
 import { readableLaneTemplate, UNREADABLE_MARK } from "../../../renderer/components/settings/laneTemplateEditorParts";
@@ -88,6 +89,8 @@ it("a template with a wrong form is refused by the name of its field, and one sa
   expect(readableLaneTemplate(old)).toMatchObject({ name: "", dependencies: [{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }, { command: [`can't be read${UNREADABLE_MARK}`] }], setupScript: { commands: ["npm ci"] }, copyPaths: [{ source: `can't be read${UNREADABLE_MARK}` }, { source: "" }, { source: ".vscode" }] });
   expect(templates.resolveTemplateAsEnvInit(old).dependencies).toEqual([{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }, { command: null }]);
   expect(templates.resolveTemplateAsEnvInit(old).setupScript).toEqual({ commands: ["npm ci"], steps: [null, { linuxCommands: ["npm ci"] }] });
+  // Settings asks this of the setup while it draws.
+  for (const raw of [42, [42], {}]) expect(macosOnlyToolOnLinux({ unixCommands: raw, steps: [{ commands: ["npm ci"], unixCommands: raw }, { commands: ["ditto a b"] }] } as never)).toBe("ditto");
   templates.deleteTemplate("old");
   expect(templates.listTemplates()).toEqual([]);
 });

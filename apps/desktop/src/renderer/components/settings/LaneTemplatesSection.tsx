@@ -520,7 +520,7 @@ function setupScriptPreviewLines(script: LaneSetupScriptConfig): string[] {
 /** Steps replace the flat lists, so they are what the preview names. */
 function setupStepsPreviewLines(script: LaneSetupScriptConfig): string[] {
   return (script.steps ?? []).map((step) => {
-    const name = step.label || LANE_SETUP_PLATFORM_FIELDS.map((field) => step[field.commandsKey]?.[0]).find(Boolean) || "step";
+    const name = step.label || LANE_SETUP_PLATFORM_FIELDS.map((field) => step[field.commandsKey]?.[0]).find((command) => command && typeof command === "string") || "step";
     const tags = [step.phase === "background" ? "background" : null, step.group ? `group ${step.group}` : null].filter(Boolean);
     return tags.length ? `${name} (${tags.join(", ")})` : name;
   });
