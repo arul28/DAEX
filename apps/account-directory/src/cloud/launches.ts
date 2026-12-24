@@ -37,6 +37,7 @@ import {
   CLOUD_LAUNCH_OUT_OF_CREDITS,
   CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT,
   CLOUD_LAUNCH_COMPUTER_KEPT,
+  CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
@@ -1102,10 +1103,13 @@ async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string |
 /** One launch at a time works in a project's main folder. */
 const primaryBusy = (): Response => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
 
-/** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
+/**
+ * Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them.
+ * `skipped`: the launch was stopped on the computer (an app's cancel asks it before this server), and its agent never ran.
+ */
 function agentStartedIn(row: LaunchRow): boolean {
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending");
+  return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending" && stage.status !== "skipped");
 }
 
 /**
@@ -1120,7 +1124,8 @@ function agentStartedIn(row: LaunchRow): boolean {
  * it.
  *
  * The retry is claimed first, against the row this read saw: a join or a
- * report that landed since wins, and its computer is kept. The claim marks
+ * report that landed since wins, and its computer is kept, and so does a use
+ * noted since (it leaves `updated_at` alone). The claim marks
  * the launch `retrying` and keeps the old computer on it until the delete
  * finishes, so another start answers the launch instead of making or
  * adopting a computer, and the old computer's reports and joins are
@@ -1153,8 +1158,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   const claim = () => env.DB.prepare(`
     update cloud_launches set state = 'retrying', join_expires_at = null, join_used_at = null, join_rejoins = 0,
       join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, updated_at = ?, expires_at = ?
-    where launch_id = ? and user_id = ? and updated_at = ? and state = ?
-  `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state).run();
+    where launch_id = ? and user_id = ? and updated_at = ? and state = ? and (? or computer_used_at is ?)
+  `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state, keep ? 1 : 0, row.computer_used_at ?? null).run();
   let claimed: Awaited<ReturnType<typeof claim>>;
   try {
     claimed = await claim();
@@ -2937,6 +2942,23 @@ async function noteKeptByOther(env: CloudEnv, row: LaunchRow, now: number): Prom
   row.error = CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
 }
 
+/** A cancelled launch whose computer someone used: it stays, a plain computer of the account. */
+async function keepCancelledComputer(env: CloudEnv, row: LaunchRow, instanceId: string, now: number): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare("update cloud_launches set error = ?, updated_at = ? where launch_id = ? and state = 'cancelled'")
+      .bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, now, row.launch_id),
+    // The launch's create can't take it back as its own (`replayRequest`).
+    env.DB.prepare("update cloud_computers set request_id = null where instance_id = ? and user_id = ? and request_id = ?")
+      .bind(instanceId, row.user_id, row.launch_id),
+  ]);
+  row.error = CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
+  row.instance_id = instanceId;
+  // Pricing v3: as a Retry's keep, the chat that never started holds no ad price on it (`releaseFirstProof`).
+  const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  if (stored?.chat) await releaseFirstProof(env as GravityEnv, row.user_id, instanceId, stored.chat.messageId ?? row.launch_id, now);
+  logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId, why: "cancel" });
+}
+
 /**
  * The person's cancel of the queued message that started a continue launch
  * (`chatMessages.ts`): the launch's own cancel, with its rules for the
@@ -2954,10 +2976,19 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
   // The launch is cancelled; its computer's delete waits on the provider, and the server keeps trying (`markDeleteOwed`).
   const deleteOwed = () => fail(CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, 503);
   // Sent only after the person saw that someone used the computer and chose to delete that work too.
-  const deleteUsedComputer = request != null && new URL(request.url).searchParams.get("deleteComputer") === "1";
+  // It names that computer; an older app names none.
+  const query = request ? new URL(request.url).searchParams : null;
+  const mayDeleteUsed = (instanceId: string): boolean =>
+    query?.get("deleteComputer") === "1" && (query.get(CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY) ?? instanceId) === instanceId;
   if (row.state === "cancelled") {
     // A delete that failed last time is tried again while the computer is still on the account; a kept one stays.
-    if (row.instance_id && row.error !== CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT && await ownedComputer(env, row.user_id, row.instance_id)) {
+    const computer = row.instance_id && row.error !== CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? await ownedComputer(env, row.user_id, row.instance_id) : null;
+    if (computer) {
+      // The first cancel may not have written its keep yet: the same rule holds here, unless the delete is decided and owed.
+      if (!mayDeleteUsed(computer.instance_id) && computer.mac_delete_after_save_at == null && await launchComputerInUse(env, row, deps.now)) {
+        await keepCancelledComputer(env, row, computer.instance_id, deps.now);
+        return json(recordOf(row, deps.now));
+      }
       if (!deps.provider) return cannotDelete();
       const deleted = await deleteLaunchComputer(env, deps.provider, row, deps.now, CANCEL_DELETE, { owe: true });
       if (deleted === "owed") return deleteOwed();
@@ -2965,9 +2996,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     }
     return json(recordOf(row, deps.now));
   }
-  const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  const agentStarted = stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending");
-  if (row.state === "done" || agentStarted) {
+  if (row.state === "done" || agentStartedIn(row)) {
     return fail("launch_started", "The lane already started. Delete its computer to stop it.", 409);
   }
   // Closed first, so the computer's next write is refused and a create in
@@ -2979,7 +3008,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     update cloud_launches set state = 'cancelled', approval_url = null, sign_in_json = null, updated_at = ? where launch_id = ? and state not in ('done', 'cancelled')
       and not exists (
         select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
-        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') <> 'pending'
+        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
       )
     returning instance_id
   `).bind(deps.now, row.launch_id, AGENT_STAGE).first<{ instance_id: string | null }>();
@@ -2994,21 +3023,9 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     const target = { ...latest, instance_id: closed.instance_id };
     // Someone used the computer (a terminal, another chat): without the person's confirm, given after the
     // warning, the launch ends and the computer stays theirs, a plain computer, like a Retry's keep.
-    kept = !deleteUsedComputer && await ownedComputer(env, row.user_id, closed.instance_id) != null && await launchComputerInUse(env, target, deps.now);
+    kept = !mayDeleteUsed(closed.instance_id) && await ownedComputer(env, row.user_id, closed.instance_id) != null && await launchComputerInUse(env, target, deps.now);
     if (kept) {
-      await env.DB.batch([
-        env.DB.prepare("update cloud_launches set error = ?, updated_at = ? where launch_id = ? and state = 'cancelled'")
-          .bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, deps.now, row.launch_id),
-        // The launch's create can't take it back as its own (`replayRequest`).
-        env.DB.prepare("update cloud_computers set request_id = null where instance_id = ? and user_id = ? and request_id = ?")
-          .bind(closed.instance_id, row.user_id, row.launch_id),
-      ]);
-      latest.error = CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
-      latest.instance_id = closed.instance_id;
-      // Pricing v3: as a Retry's keep, the chat that never started holds no ad price on it (`releaseFirstProof`).
-      const stored = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: row.launch_id, column: "request_json" });
-      if (stored?.chat) await releaseFirstProof(env as GravityEnv, row.user_id, closed.instance_id, stored.chat.messageId ?? row.launch_id, deps.now);
-      logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId: closed.instance_id, why: "cancel" });
+      await keepCancelledComputer(env, latest, closed.instance_id, deps.now);
     } else {
       if (!deps.provider) return cannotDelete();
       const deleted = await deleteLaunchComputer(env, deps.provider, target, deps.now, CANCEL_DELETE, { owe: true });
@@ -3676,6 +3693,8 @@ export async function failUnjoinedLaunches(
   // here) but never made it, so every later send would go to a computer
   // without the lane or its chat. Its computer goes, and the lane is kept
   // without one again, so the next send starts a new computer as before.
+  // Not after a stop on the computer (`skipped`): use after that was not
+  // always noted, so only a person's Retry or Cancel deletes that one.
   const continued = (await env.DB.prepare(`
     select l.* from cloud_launches l join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
     where l.state = 'failed' and l.continue_chat_id is not null and l.lane_id is not null and l.computer_used_at is null and l.sign_in_used_at is null and c.deleted_at is null
