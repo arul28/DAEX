@@ -42,34 +42,41 @@ function verdict(device: Partial<SimulatorReclaimDevice>, context: Partial<Simul
 }
 
 describe("testRunWithUnknownDevice", () => {
-  it("ignores simulator-internal xctest, macOS host xctest, and xctest beside a targeted xcodebuild test", () => {
+  it("ignores simulator-internal xctest, macOS host xctest, and xctest whose ancestor names a specific simulator", () => {
     const simInternalXctest =
       "/Library/Developer/CoreSimulator/Volumes/iOS_22A/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 18.0.simruntime/Contents/Resources/RuntimeRoot/usr/bin/xctest -XCTest All /tmp/AppTests.xctest";
     const macHostXctest =
       "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest /Volumes/Dev/Projects/ADE/apps/desktop/native/ADESimHelper/.build/arm64-apple-macosx/debug/ADESimHelperPackageTests.xctest";
-    const targetedWithHelperXctest = [
-      `xcodebuild test -scheme App -destination platform=iOS Simulator,id=${OTHER_UDID}`,
-      "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Xcode/Agents/xctest /tmp/AppTests.xctest",
+    const ancestorLinkedXctest = [
+      `100 1 /Library/Developer/CoreSimulator/Volumes/iOS_22A/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 18.0.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim /Users/dev/Library/Developer/CoreSimulator/Devices/${OTHER_UDID}/data/var/run/launchd_bootstrap.plist`,
+      `101 100 /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Xcode/Agents/xctest /tmp/AppTests.xctest`,
     ].join("\n");
 
     expect(testRunWithUnknownDevice(simInternalXctest)).toBe(false);
     expect(testRunWithUnknownDevice(macHostXctest)).toBe(false);
-    expect(testRunWithUnknownDevice(targetedWithHelperXctest)).toBe(false);
-    // An idle simulator beside a targeted xcodebuild + helper xctest is reclaimable, while the targeted simulator stays protected.
-    expect(verdict({}, { psOutput: `${OWN_PROCESSES}\n${targetedWithHelperXctest}` })).toEqual({ idle: true });
-    expect(verdict({ udid: OTHER_UDID }, { psOutput: targetedWithHelperXctest })).toEqual({
+    expect(testRunWithUnknownDevice(ancestorLinkedXctest)).toBe(false);
+    // An idle simulator beside a device-linked xctest is reclaimable, while the simulator owning that xctest stays protected.
+    expect(verdict({}, { psOutput: `${OWN_PROCESSES}\n${ancestorLinkedXctest}` })).toEqual({ idle: true });
+    expect(verdict({ udid: OTHER_UDID }, { psOutput: ancestorLinkedXctest })).toEqual({
       idle: false,
       reason: "tool_uses_device",
     });
   });
 
-  it("still blocks all simulators for untargeted xcodebuild test runs or standalone simulator xctest", () => {
+  it("still blocks all simulators for untargeted xcodebuild tests or unattributed simulator xctest even beside targeted runs", () => {
     expect(testRunWithUnknownDevice("xcodebuild test -scheme App")).toBe(true);
     expect(testRunWithUnknownDevice("xcodebuild test-without-building -scheme App")).toBe(true);
     expect(
       testRunWithUnknownDevice([
         `xcodebuild test -scheme App -destination id=${OTHER_UDID}`,
         "xcodebuild test -scheme OtherApp",
+      ].join("\n")),
+    ).toBe(true);
+    // An unrelated simulator xctest whose parent does not identify its target device stays conservatively protected.
+    expect(
+      testRunWithUnknownDevice([
+        `200 1 xcodebuild test -scheme App -destination platform=iOS Simulator,id=${OTHER_UDID}`,
+        "300 1 /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Xcode/Agents/xctest /tmp/OtherAppTests.xctest",
       ].join("\n")),
     ).toBe(true);
     expect(

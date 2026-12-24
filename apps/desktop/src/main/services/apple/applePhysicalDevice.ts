@@ -8,6 +8,7 @@ import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
+import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 
 const execFileAsync = promisify(execFile);
 
@@ -1241,6 +1242,10 @@ export async function runOnPhysicalDevice(
     }
     buildArgs.push("build");
 
+    const releaseGate = await sharedXcodeBuildGate.acquire({
+      kind: "build",
+      label: `device ${scheme} (${container.containerPath})`,
+    });
     try {
       await execCommand("xcodebuild", buildArgs, {
         cwd: container.workDir,
@@ -1268,6 +1273,8 @@ export async function runOnPhysicalDevice(
         message: classified.message,
         suggestion: classified.suggestion,
       };
+    } finally {
+      releaseGate();
     }
 
     if (targetBuildDir && fullProductName && fs.existsSync(path.join(targetBuildDir, fullProductName))) {

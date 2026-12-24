@@ -6,12 +6,12 @@ import { PassThrough } from "node:stream";
 import type { ChildProcess, spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  __testRunStreamedCommand,
   __testSetIosSimulatorProcessHooks,
   createIosSimulatorService,
 } from "./iosSimulatorService";
 import { __testResetSharedSimHelperClients } from "./simHelperClient";
 import { __testResetXcodeBuildGate } from "./xcodeBuildGate";
+import { runStreamedCommand } from "./xcodebuildProcess";
 import { APPLE_TEST_RUN_BUSY_CODE } from "../../../shared/types/iosSimulator";
 import type { IosSimulatorEventPayload } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
@@ -282,14 +282,11 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
     const preAborted = new AbortController();
     preAborted.abort("already cancelled");
     const neverSpawn = vi.fn();
-    const restoreNever = __testSetIosSimulatorProcessHooks({ spawn: neverSpawn as unknown as typeof spawn });
-    try {
-      await expect(__testRunStreamedCommand("xcodebuild", ["build"], { signal: preAborted.signal }))
-        .rejects.toMatchObject({ name: "AbortError", message: "already cancelled" });
-      expect(neverSpawn).not.toHaveBeenCalled();
-    } finally {
-      restoreNever();
-    }
+    await expect(runStreamedCommand("xcodebuild", ["build"], {
+      signal: preAborted.signal,
+      spawnProcess: neverSpawn as unknown as typeof spawn,
+    })).rejects.toMatchObject({ name: "AbortError", message: "already cancelled" });
+    expect(neverSpawn).not.toHaveBeenCalled();
 
     vi.useFakeTimers();
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true as const);
@@ -303,10 +300,12 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       child = c;
       return c;
     }) as unknown as typeof spawn;
-    const restoreHooks = __testSetIosSimulatorProcessHooks({ spawn: spawnSpy });
     try {
       const controller = new AbortController();
-      const promise = __testRunStreamedCommand("xcodebuild", ["build"], { signal: controller.signal });
+      const promise = runStreamedCommand("xcodebuild", ["build"], {
+        signal: controller.signal,
+        spawnProcess: spawnSpy,
+      });
       expect(spawnSpy).toHaveBeenCalledTimes(1);
 
       controller.abort("superseded launch");
@@ -322,7 +321,6 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
         expect(killSpy).toHaveBeenCalledWith(-535353, "SIGKILL");
       }
     } finally {
-      restoreHooks();
       killSpy.mockRestore();
       vi.useRealTimers();
     }

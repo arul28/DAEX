@@ -24,6 +24,7 @@ import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoG
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
+import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
@@ -462,6 +463,10 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
     if (!scheme) throw new ExpoPreviewError(`No app scheme in ${container.path}.`, "build_failed");
     const buildLog = path.join(logDir, "expo-xcodebuild.log");
+    const releaseGate = await sharedXcodeBuildGate.acquire({
+      kind: "build",
+      label: `expo ${scheme} (${container.path})`,
+    });
     try {
       await deps.run(
         "xcodebuild",
@@ -477,6 +482,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       );
     } catch (error) {
       throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${buildLog}`, "build_failed");
+    } finally {
+      releaseGate();
     }
     // This app's own DerivedData: its product is the scheme's app, or the only one.
     const productsDir = path.join(input.derivedData, "Build", "Products", "Debug-iphonesimulator");

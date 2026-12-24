@@ -426,7 +426,9 @@ describe("simHelperClient shared refcounted pool", () => {
         platform: "darwin",
       });
 
-      expect(leaseA.client).toBe(leaseB.client);
+      expect(leaseA.client.send).toBe(leaseB.client.send);
+      expect(leaseA.client.dispose).toBe(leaseA.release);
+      expect(leaseB.client.dispose).toBe(leaseB.release);
 
       const eventsA: string[] = [];
       const eventsB: string[] = [];
@@ -468,7 +470,7 @@ describe("simHelperClient shared refcounted pool", () => {
         logger: noopLogger,
         platform: "darwin",
       });
-      expect(leaseC.client).not.toBe(leaseA.client);
+      expect(leaseC.client.send).not.toBe(leaseA.client.send);
       leaseC.release();
     } finally {
       restoreFactory();

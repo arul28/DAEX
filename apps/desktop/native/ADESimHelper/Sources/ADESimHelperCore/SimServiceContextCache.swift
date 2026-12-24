@@ -59,7 +59,7 @@ enum SimServiceContextCache {
         lock.unlock()
         // Release the displaced SimServiceContext outside the lock so ObjC/XPC
         // teardown runs inside the caller's autoreleasepool without holding `lock`.
-        _ = previous
+        withExtendedLifetime(previous) {}
     }
 
     private static func current(developerDir: String) -> NSObject? {
@@ -70,12 +70,10 @@ enum SimServiceContextCache {
     }
 
     private static func shared(developerDir: String) -> NSObject? {
-        autoreleasepool {
-            guard let contextClass = NSClassFromString("SimServiceContext") as? NSObject.Type else { return nil }
-            let selector = NSSelectorFromString("sharedServiceContextForDeveloperDir:error:")
-            return contextClass.perform(selector, with: developerDir, with: nil)?
-                .takeUnretainedValue() as? NSObject
-        }
+        guard let contextClass = NSClassFromString("SimServiceContext") as? NSObject.Type else { return nil }
+        let selector = NSSelectorFromString("sharedServiceContextForDeveloperDir:error:")
+        return contextClass.perform(selector, with: developerDir, with: nil)?
+            .takeUnretainedValue() as? NSObject
     }
 
     /// A new connection to CoreSimulatorService, or nil inside the throttle.
@@ -88,37 +86,29 @@ enum SimServiceContextCache {
         lastRefresh = Date()
         lock.unlock()
 
-        return autoreleasepool {
-            guard let contextClass = NSClassFromString("SimServiceContext") as? NSObject.Type else { return nil }
-            let selector = NSSelectorFromString("serviceContextForDeveloperDir:connectionType:error:")
-            guard let method = class_getClassMethod(contextClass, selector) else { return nil }
-            typealias Make = @convention(c) (AnyObject, Selector, NSString, Int, UnsafeMutablePointer<NSError?>?) -> Unmanaged<NSObject>?
-            let make = unsafeBitCast(method_getImplementation(method), to: Make.self)
-            // The shared context's connection type, so the new one talks to the
-            // same service the same way.
-            let connectionType = (shared(developerDir: developerDir)?.value(forKey: "connectionType") as? NSNumber)?.intValue ?? 0
-            return make(contextClass, selector, developerDir as NSString, connectionType, nil)?
-                .takeUnretainedValue()
-        }
+        guard let contextClass = NSClassFromString("SimServiceContext") as? NSObject.Type else { return nil }
+        let selector = NSSelectorFromString("serviceContextForDeveloperDir:connectionType:error:")
+        guard let method = class_getClassMethod(contextClass, selector) else { return nil }
+        typealias Make = @convention(c) (AnyObject, Selector, NSString, Int, UnsafeMutablePointer<NSError?>?) -> Unmanaged<NSObject>?
+        let make = unsafeBitCast(method_getImplementation(method), to: Make.self)
+        // The shared context's connection type, so the new one talks to the
+        // same service the same way.
+        let connectionType = (shared(developerDir: developerDir)?.value(forKey: "connectionType") as? NSNumber)?.intValue ?? 0
+        return make(contextClass, selector, developerDir as NSString, connectionType, nil)?
+            .takeUnretainedValue()
     }
 
     private static func devices(in context: NSObject) -> [NSObject]? {
-        autoreleasepool {
-            guard let deviceSet = context.perform(NSSelectorFromString("defaultDeviceSetWithError:"), with: nil)?
-                .takeUnretainedValue() as? NSObject else { return nil }
-            return deviceSet.value(forKey: "devices") as? [NSObject]
-        }
+        guard let deviceSet = context.perform(NSSelectorFromString("defaultDeviceSetWithError:"), with: nil)?
+            .takeUnretainedValue() as? NSObject else { return nil }
+        return deviceSet.value(forKey: "devices") as? [NSObject]
     }
 
     private static func find(_ udid: String, in context: NSObject) -> NSObject? {
-        autoreleasepool {
-            devices(in: context)?.first { ($0.value(forKey: "UDID") as? NSUUID)?.uuidString == udid }
-        }
+        devices(in: context)?.first { ($0.value(forKey: "UDID") as? NSUUID)?.uuidString == udid }
     }
 
     private static func state(of device: NSObject) -> String? {
-        autoreleasepool {
-            device.value(forKey: "stateString") as? String
-        }
+        device.value(forKey: "stateString") as? String
     }
 }

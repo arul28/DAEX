@@ -218,7 +218,7 @@ export type SimulatorReclaimDevice = BootedSimulator & {
 
 export type SimulatorReclaimContext = {
   nowMs: number;
-  /** `ps -axo command=`; null when it could not be read. */
+  /** `ps -axo pid=,ppid=,command=` (or legacy `ps -axo command=`); null when it could not be read. */
   psOutput: string | null;
   /**
    * The device Simulator.app last showed (its `CurrentDeviceUDID` setting),
@@ -275,20 +275,29 @@ function executablePath(line: string): string {
 const SIMULATOR_OWN_EXECUTABLE =
   /(?:^|\/)launchd_sim$|\.simruntime\/|\/CoreSimulator\/(?:Devices|Volumes|Profiles)\/|\/CoreSimulator\.framework\//iu;
 
+type ParsedPsProcess = {
+  pid: number | null;
+  ppid: number | null;
+  command: string;
+};
+
 /**
- * A process outside the simulator names the device: any command line with
- * its udid (compared without case), or an `xcodebuild`, `simctl` or `xctest`
- * line that names it (`name=<device name>`). Pure.
+ * Parse `ps -axo pid=,ppid=,command=` lines while remaining backwards-compatible
+ * with command-only `ps -axo command=` input. Pure.
  */
-export function externalToolUsesDevice(psOutput: string, device: { udid: string; name: string }): boolean {
-  const udid = device.udid.trim().toUpperCase();
-  const name = device.name.trim();
-  for (const line of psOutput.split("\n")) {
-    if (!line.trim() || SIMULATOR_OWN_EXECUTABLE.test(executablePath(line))) continue;
-    if (udid && line.toUpperCase().includes(udid)) return true;
-    if (name && /\b(xcodebuild|simctl|xctest)\b/u.test(line) && line.includes(`name=${name}`)) return true;
+function parsePsProcesses(psOutput: string): ParsedPsProcess[] {
+  const processes: ParsedPsProcess[] = [];
+  for (const rawLine of psOutput.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = /^(\d+)\s+(\d+)\s+(.+)$/u.exec(trimmed);
+    if (match) {
+      processes.push({ pid: Number(match[1]), ppid: Number(match[2]), command: match[3]!.trim() });
+    } else {
+      processes.push({ pid: null, ppid: null, command: trimmed });
+    }
   }
-  return false;
+  return processes;
 }
 
 const UDID_PATTERN = /\b[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\b/iu;
@@ -296,32 +305,90 @@ const SIMULATOR_XCTEST = /(?:iPhone|iPad|AppleTV|Watch|XR)Simulator\.platform|\/
 const MACOS_HOST_XCTEST = /MacOSX\.platform/iu;
 
 /**
- * An `xcodebuild` test run (or a simulator `xctest` runner) whose device the
- * command line does not name: it may run on any simulator, so every device
- * counts as in use. Simulator-internal processes, macOS host tests, and
- * `xctest` helpers beside a targeted `xcodebuild test` do not trigger this.
+ * When `ps` includes PIDs/PPIDs, walk a process's parent chain to see whether
+ * an ancestor (such as a simulator's `launchd_sim`, `simctl`, or targeted
+ * `xcodebuild`) names a specific simulator UDID. Pure.
+ */
+function ancestorSimulatorUdid(proc: ParsedPsProcess, byPid: Map<number, ParsedPsProcess>): string | null {
+  let parentPid = proc.ppid;
+  const visited = new Set<number>();
+  if (proc.pid !== null) visited.add(proc.pid);
+  for (let depth = 0; depth < 32 && parentPid !== null && parentPid > 1; depth += 1) {
+    if (visited.has(parentPid)) break;
+    visited.add(parentPid);
+    const parent = byPid.get(parentPid);
+    if (!parent) break;
+    const match = UDID_PATTERN.exec(parent.command);
+    if (match) return match[0].toUpperCase();
+    parentPid = parent.ppid;
+  }
+  return null;
+}
+
+/**
+ * A process outside the simulator names the device: any command line with
+ * its udid (compared without case), an `xcodebuild`, `simctl` or `xctest`
+ * line that names it (`name=<device name>`), or a simulator `xctest` process
+ * whose parent chain belongs to this simulator's `launchd_sim` / `xcodebuild`.
  * Pure.
  */
+export function externalToolUsesDevice(psOutput: string, device: { udid: string; name: string }): boolean {
+  const udid = device.udid.trim().toUpperCase();
+  const name = device.name.trim();
+  const processes = parsePsProcesses(psOutput);
+  const byPid = new Map<number, ParsedPsProcess>();
+  for (const proc of processes) {
+    if (proc.pid !== null) byPid.set(proc.pid, proc);
+  }
+  for (const proc of processes) {
+    const line = proc.command;
+    if (SIMULATOR_OWN_EXECUTABLE.test(executablePath(line))) continue;
+    if (udid && line.toUpperCase().includes(udid)) return true;
+    if (name && /\b(xcodebuild|simctl|xctest)\b/u.test(line) && line.includes(`name=${name}`)) return true;
+    if (
+      udid
+      && /\bxctest\b/u.test(line)
+      && !/\bxcodebuild\b/u.test(line)
+      && !MACOS_HOST_XCTEST.test(line)
+      && SIMULATOR_XCTEST.test(line)
+      && ancestorSimulatorUdid(proc, byPid) === udid
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * An `xcodebuild` test run (or a simulator `xctest` runner) whose target device
+ * cannot be identified from the process list: it may run on any simulator, so
+ * every device counts as in use. Simulator-internal processes, macOS host
+ * tests, and simulator `xctest` runners whose parent chain names a specific
+ * simulator UDID (protected individually by `externalToolUsesDevice`) do not
+ * trigger this. Pure.
+ */
 export function testRunWithUnknownDevice(psOutput: string): boolean {
-  let hasTargetedXcodebuildTest = false;
-  let hasUntargetedSimulatorXctest = false;
-  for (const line of psOutput.split("\n")) {
-    if (!line.trim() || SIMULATOR_OWN_EXECUTABLE.test(executablePath(line))) continue;
+  const processes = parsePsProcesses(psOutput);
+  const byPid = new Map<number, ParsedPsProcess>();
+  for (const proc of processes) {
+    if (proc.pid !== null) byPid.set(proc.pid, proc);
+  }
+  for (const proc of processes) {
+    const line = proc.command;
+    if (SIMULATOR_OWN_EXECUTABLE.test(executablePath(line))) continue;
     const isXcodebuildTest = /\bxcodebuild\b/u.test(line) && /\s(test|test-without-building)(\s|$)/u.test(line);
     if (isXcodebuildTest) {
-      if (UDID_PATTERN.test(line) || /name=/u.test(line)) {
-        hasTargetedXcodebuildTest = true;
-        continue;
-      }
+      if (UDID_PATTERN.test(line) || /name=/u.test(line)) continue;
       return true;
     }
     const isXctest = /\bxctest\b/u.test(line) && !/\bxcodebuild\b/u.test(line);
     if (!isXctest) continue;
     if (UDID_PATTERN.test(line) || /name=/u.test(line)) continue;
     if (MACOS_HOST_XCTEST.test(line) || !SIMULATOR_XCTEST.test(line)) continue;
-    hasUntargetedSimulatorXctest = true;
+    if (ancestorSimulatorUdid(proc, byPid) !== null) continue;
+    return true;
   }
-  return hasUntargetedSimulatorXctest && !hasTargetedXcodebuildTest;
+  return false;
 }
 
 /** A `simctl` command for the `booted` device: it uses every booted simulator. Pure. */

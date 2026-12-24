@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import { readAppleDeviceMarker } from "../../../../desktop/src/main/services/ios/appleDeviceMarker";
+import { readAppleDeviceMarkerAsync } from "../../../../desktop/src/main/services/ios/appleDeviceMarker";
 import { appleDeviceDataRoot, parseSimctlDevices } from "../../../../desktop/src/main/services/ios/appleSimulatorCatalog";
 import {
   appleDeviceFiles,
@@ -242,8 +242,12 @@ export function createSimulatorMemoryReclaimer(deps: {
       const entry = lanes.get(listed.udid);
       // Warn any lane device, plus ADE-marked simulators whose project scope is
       // not currently open (their warning file still surfaces on next use).
-      // Truly foreign devices stay untouched until the strict shutdown step.
-      if (!entry && readAppleDeviceMarker(root, listed.udid) === null) continue;
+      // Devices kept by the user (`keptAt`) and truly foreign devices stay
+      // untouched until the strict foreign shutdown threshold.
+      if (!entry) {
+        const marker = await readAppleDeviceMarkerAsync(root, listed.udid);
+        if (!marker || marker.keptAt) continue;
+      }
       const text = simulatorMemoryWarningText({ machineName, deviceName: entry?.name || listed.name });
       if (deviceFiles.writeMemoryWarning(listed.udid, { at, text })) devices += 1;
       if (entry) {
@@ -279,7 +283,7 @@ export function createSimulatorMemoryReclaimer(deps: {
 
   /** What a shutdown decision reads: the process list, the shown device and the lanes. */
   const readReclaimFacts = async () => {
-    const psOutput = await run("ps", ["-axo", "command="], { timeoutMs: 10_000 })
+    const psOutput = await run("ps", ["-axo", "pid=,ppid=,command="], { timeoutMs: 10_000 })
       .then((result) => result.stdout)
       .catch(() => null);
     const shownUdid = psOutput !== null && simulatorAppRunning(psOutput) ? await simulatorAppDeviceUdid() : null;
@@ -339,7 +343,8 @@ export function createSimulatorMemoryReclaimer(deps: {
         attemptsSinceRead = 0;
       }
       const entry = current.lanes.get(listed.udid);
-      const adeOwned = entry ? entry.adeOwned : readAppleDeviceMarker(root, listed.udid) !== null;
+      const marker = entry ? null : await readAppleDeviceMarkerAsync(root, listed.udid);
+      const adeOwned = entry ? entry.adeOwned : (marker !== null && !marker.keptAt);
       const verdict = classifySimulatorForMemoryReclaim({
         ...listed,
         adeOwned,

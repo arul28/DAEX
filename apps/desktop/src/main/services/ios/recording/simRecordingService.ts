@@ -250,8 +250,13 @@ export interface SimRecordingService {
    * helper that had never heard of it. Returns the recordings it ended.
    */
   helperExited(): SimRecording[];
-  /** Stop everything and drop timers. Called on shutdown. */
-  dispose(): void;
+  /**
+   * Stop everything and drop timers. Called on shutdown.
+   * When `stopRemote` is true (a shared helper stays alive for other projects),
+   * sends best-effort `record-stop` for this project's active recordings so the
+   * helper finalizes their MP4s instead of leaving them running forever.
+   */
+  dispose(options?: { stopRemote?: boolean }): void;
 }
 
 export const APPLE_RECORDING_PINNED_CODE = "APPLE_RECORDING_PINNED" as const;
@@ -1485,7 +1490,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       return ended;
     },
 
-    dispose() {
+    dispose(options?: { stopRemote?: boolean }) {
       disposed = true;
       turnEndTargets.delete(service);
       for (const entry of active.values()) {
@@ -1493,9 +1498,21 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         entry.capTimer = null;
         entry.stopWatch();
         demoTrackRegistry.discard(appleDemoKey(entry.record.laneId));
-        // The helper finishes the movie when it quits (`SimHelperRuntime.
-        // shutdown`), which follows this call. Mark the sidecar ended, so that
-        // the drawer does not list a recording that runs forever.
+        if (options?.stopRemote && deps.transport) {
+          // Another open project still holds the shared helper, so it will not
+          // receive `quit`: stop this project's native recording explicitly so
+          // the helper finalizes the MP4 and releases the recording session.
+          void deps.transport.send({ type: "record-stop", udid: entry.record.udid }).catch((error: unknown) => {
+            warn("apple.recording.dispose_stop_failed", {
+              id: entry.record.id,
+              udid: entry.record.udid,
+              error: String(error),
+            });
+          });
+        }
+        // Mark the sidecar ended so the drawer does not list a recording that
+        // runs forever. When this was the last project, the helper quits next
+        // and finalizes the movie via `SimHelperRuntime.shutdown`.
         try {
           writeSidecar({ ...entry.record, endedAt: new Date().toISOString() });
         } catch (error) {

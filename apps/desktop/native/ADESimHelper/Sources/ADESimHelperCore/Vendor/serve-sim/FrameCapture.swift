@@ -340,32 +340,30 @@ actor FrameCapture {
     }
 
     private func findFramebufferDescriptors(io: NSObject) throws -> [NSObject] {
-        try autoreleasepool {
-            guard let ports = io.value(forKey: "deviceIOPorts") as? [NSObject] else {
-                throw makeError(4, "Failed to get IO ports")
-            }
-
-            let pidSel = NSSelectorFromString("portIdentifier")
-            let descSel = NSSelectorFromString("descriptor")
-            let surfSel = NSSelectorFromString("framebufferSurface")
-
-            var candidates: [NSObject] = []
-            for port in ports {
-                guard port.responds(to: pidSel),
-                      let pid = port.perform(pidSel)?.takeUnretainedValue(),
-                      "\(pid)" == "com.apple.framebuffer.display",
-                      port.responds(to: descSel),
-                      let desc = port.perform(descSel)?.takeUnretainedValue() as? NSObject,
-                      desc.responds(to: surfSel)
-                else { continue }
-                candidates.append(desc)
-            }
-
-            if candidates.isEmpty {
-                throw makeError(5, "No framebuffer display descriptor found")
-            }
-            return candidates
+        guard let ports = io.value(forKey: "deviceIOPorts") as? [NSObject] else {
+            throw makeError(4, "Failed to get IO ports")
         }
+
+        let pidSel = NSSelectorFromString("portIdentifier")
+        let descSel = NSSelectorFromString("descriptor")
+        let surfSel = NSSelectorFromString("framebufferSurface")
+
+        var candidates: [NSObject] = []
+        for port in ports {
+            guard port.responds(to: pidSel),
+                  let pid = port.perform(pidSel)?.takeUnretainedValue(),
+                  "\(pid)" == "com.apple.framebuffer.display",
+                  port.responds(to: descSel),
+                  let desc = port.perform(descSel)?.takeUnretainedValue() as? NSObject,
+                  desc.responds(to: surfSel)
+            else { continue }
+            candidates.append(desc)
+        }
+
+        if candidates.isEmpty {
+            throw makeError(5, "No framebuffer display descriptor found")
+        }
+        return candidates
     }
 
     /// ADE patch (foldables): follow the active panel. The Duo keeps both
@@ -566,7 +564,17 @@ actor FrameCapture {
     }
 
     deinit {
-        idleTimer?.cancel()
+        autoreleasepool {
+            idleTimer?.cancel()
+            let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
+            for desc in descriptors {
+                if let uuid = callbackUUIDs[ObjectIdentifier(desc)],
+                   desc.responds(to: unregSel) {
+                    desc.perform(unregSel, with: uuid)
+                }
+            }
+            photocopier.reset()
+        }
     }
 
     // MARK: - Helpers

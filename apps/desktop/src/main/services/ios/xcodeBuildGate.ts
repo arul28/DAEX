@@ -25,6 +25,8 @@ export type AcquireXcodeBuildGateOptions = {
    * (never called if the gate is granted immediately).
    */
   onWaiting?: (active: XcodeBuildGateOwner) => void;
+  /** Optional error hook when `onWaiting` throws so queue ownership stays intact without hiding failures. */
+  onWaitingError?: (error: unknown) => void;
 };
 
 export type XcodeTestRunClaim = {
@@ -33,10 +35,6 @@ export type XcodeTestRunClaim = {
 };
 
 export type XcodeBuildGate = {
-  /** The active `xcodebuild` owner, or null when idle. */
-  active(): XcodeBuildGateOwner | null;
-  /** Number of callers currently waiting in the FIFO queue. */
-  pendingCount(): number;
   /**
    * Acquire exclusive permission to run `xcodebuild`. Waiters are granted in
    * strict FIFO order. If `signal` is already aborted or aborts while queued,
@@ -62,7 +60,7 @@ export function makeAbortError(message: string, cause?: unknown): Error {
 
 export function isAbortError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return error.name === "AbortError" || (error as { code?: unknown }).code === "ABORT_ERR";
+  return error.name === "AbortError" || ("code" in error && error.code === "ABORT_ERR");
 }
 
 export function abortErrorFromSignal(
@@ -157,8 +155,8 @@ export function createXcodeBuildGate(): XcodeBuildGate {
       if (released) return;
       released = true;
       if (activeToken !== token) return;
-      while (queue.length > 0) {
-        const next = queue.shift()!;
+      let next: QueuedWaiter | undefined;
+      while ((next = queue.shift()) !== undefined) {
         next.signal?.removeEventListener("abort", next.onAbort);
         if (next.signal?.aborted) {
           next.reject(abortErrorFromSignal(next.signal, "Xcode build was cancelled while waiting in queue."));
@@ -203,8 +201,9 @@ export function createXcodeBuildGate(): XcodeBuildGate {
       options.signal?.addEventListener("abort", waiter.onAbort, { once: true });
       try {
         options.onWaiting?.(activeOwner);
-      } catch {
+      } catch (error) {
         // Progress callback failures must not disrupt queue ownership.
+        options.onWaitingError?.(error);
       }
     });
   };
@@ -231,16 +230,13 @@ export function createXcodeBuildGate(): XcodeBuildGate {
     activeToken = null;
     current = null;
     testRun = null;
-    while (queue.length > 0) {
-      const waiter = queue.shift()!;
+    for (const waiter of queue.splice(0)) {
       waiter.signal?.removeEventListener("abort", waiter.onAbort);
       waiter.reject(makeAbortError("Xcode build gate was reset."));
     }
   };
 
   return {
-    active: () => (current ? { ...current } : null),
-    pendingCount: () => queue.length,
     acquire,
     activeTestRun: () => (testRun ? { label: testRun.label } : null),
     claimTestRun,

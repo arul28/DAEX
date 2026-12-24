@@ -193,8 +193,7 @@ import { commandExistsCached, prewarmCommandExists } from "../ai/utils";
 import type { Logger } from "../logging/logger";
 import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
-import { terminateProcessTree } from "../shared/processExecution";
-import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
+import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree } from "../shared/utils";
 import { createIosDeviceHub, isSecureField, type IosDeviceHub } from "./iosDeviceHub";
 import { buildElementRef, describeElement } from "./iosSemanticActions";
 import { AppleDeviceExistsError, AppleDeviceNotLaneOwnedError, AppleLaneDeviceReleasedError } from "./appleDeviceErrors";
@@ -267,6 +266,7 @@ import {
   raceWithAbort,
   sharedXcodeBuildGate,
 } from "./xcodeBuildGate";
+import { runStreamedCommand, StalledCommandError } from "./xcodebuildProcess";
 import {
   appleTypingPace,
   createSimRecordingService,
@@ -591,6 +591,8 @@ type RunCommand = (command: string, args: string[], options?: {
   logPath?: string;
   /** Aborting terminates the detached process group (SIGTERM -> SIGKILL) and rejects immediately. */
   signal?: AbortSignal;
+  /** Invoked on mid-run abort with a promise resolving once the child group finishes tearing down. */
+  onTeardownPending?: (done: Promise<void>) => void;
 }) => Promise<{ stdout: string; stderr: string }>;
 type SpawnProcess = typeof spawn;
 type CommandExistsProbe = (command: string) => boolean;
@@ -1180,132 +1182,10 @@ function namedSimctlFailure(error: unknown, what: string): unknown {
   ));
 }
 
-/** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
-const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
-const STALL_CHECK_MS = 15_000;
-const ABORT_SIGKILL_GRACE_MS = 5_000;
-
-/** A streamed command stopped because it printed nothing for its stall limit. */
-class StalledCommandError extends Error {
-  readonly stalled = true;
-}
-
-/**
- * Runs a long command, streaming its output to `logPath`, and stops it only
- * when it printed nothing for `stallTimeoutMs` or when `signal` aborts. Fails
- * like `execFile` does (`code`, `stdout`, `stderr`); a stop fails with a
- * `StalledCommandError` or an `AbortError`.
- */
-function runStreamedCommand(
-  command: string,
-  args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; stallTimeoutMs?: number; logPath?: string; signal?: AbortSignal },
-): Promise<{ stdout: string; stderr: string }> {
-  if (options.signal?.aborted) {
-    return Promise.reject(abortErrorFromSignal(options.signal, `Command aborted: ${command} ${args.join(" ")}`));
-  }
-  return new Promise((resolve, reject) => {
-    let log: fs.WriteStream | null = null;
-    // A log that could not be written is never named in the error: its output tail is shown instead.
-    let logFailed = false;
-    if (options.logPath) {
-      try {
-        fs.mkdirSync(path.dirname(options.logPath), { recursive: true });
-        log = fs.createWriteStream(options.logPath, { flags: "w" });
-        log.on("error", () => { log = null; logFailed = true; });
-      } catch {
-        log = null;
-        logFailed = true;
-      }
-    }
-    // Its own process group on macOS/Linux, so a stop reaches every tool the
-    // build started (a compiler or script can outlive xcodebuild). Not
-    // detached in effect: nothing here unrefs it, and the brain still waits on it.
-    const ownGroup = process.platform !== "win32";
-    const child = spawnProcess(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: ownGroup });
-    const stopAll = (signal: NodeJS.Signals): void => {
-      if (ownGroup && typeof child.pid === "number" && child.pid > 0) {
-        try {
-          signalProcessGroup(child.pid, signal);
-          return;
-        } catch {
-          // The group is gone already, or the platform refused: the child alone.
-        }
-      }
-      terminateProcessTree(child, signal);
-    };
-    // UTF-8 decoded across chunks: a character split between two reads stays whole.
-    child.stdout?.setEncoding("utf8");
-    child.stderr?.setEncoding("utf8");
-    child.stdout?.on("error", () => {});
-    child.stderr?.on("error", () => {});
-    let stdout = "";
-    let stderr = "";
-    let lastOutputAt = Date.now();
-    let stalled = false;
-    let aborted = false;
-    // Trimmed only past twice the keep size, so a verbose build does not re-copy 2 MB per chunk.
-    const keep = (text: string, chunk: string) => {
-      const next = text + chunk;
-      return next.length > STREAMED_OUTPUT_KEEP_CHARS * 2 ? next.slice(-STREAMED_OUTPUT_KEEP_CHARS) : next;
-    };
-    child.stdout?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk); log?.write(chunk); });
-    child.stderr?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk); log?.write(chunk); });
-    const stallTimer = options.stallTimeoutMs
-      ? setInterval(() => {
-        if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
-        if (stalled || aborted) return;
-        stalled = true;
-        stopAll("SIGTERM");
-        // The whole group again, even when xcodebuild itself is gone: a leftover tool must not keep running.
-        setTimeout(() => stopAll("SIGKILL"), 10_000).unref?.();
-        // A tool xcodebuild left behind can hold its output pipes open, so
-        // `close` never comes: end the command anyway, or its launch lock and
-        // DerivedData claim stay held.
-        setTimeout(() => {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          finish(Object.assign(new StalledCommandError(`Command failed: ${command} ${args.join(" ")}`), { code: child.exitCode, signal: child.signalCode, killed: true }));
-        }, 20_000).unref?.();
-      }, STALL_CHECK_MS)
-      : null;
-    stallTimer?.unref?.();
-    let finished = false;
-    const onAbort = (): void => {
-      if (finished || aborted) return;
-      aborted = true;
-      stopAll("SIGTERM");
-      // Escalate to SIGKILL if anything in the detached process group ignores SIGTERM.
-      setTimeout(() => stopAll("SIGKILL"), ABORT_SIGKILL_GRACE_MS).unref?.();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      finish(Object.assign(
-        abortErrorFromSignal(options.signal, `Command aborted: ${command} ${args.join(" ")}`),
-        { code: child.exitCode, signal: child.signalCode, killed: true },
-      ));
-    };
-    const finish = (error: Error | null) => {
-      if (finished) return;
-      finished = true;
-      if (stallTimer) clearInterval(stallTimer);
-      options.signal?.removeEventListener("abort", onAbort);
-      log?.end();
-      const logPath = options.logPath && !logFailed ? { logPath: options.logPath } : {};
-      if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...logPath }));
-      else resolve({ stdout, stderr });
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    child.on("error", (error) => finish(error));
-    child.on("close", (code, signal) => {
-      if (code === 0 && !stalled && !aborted) return finish(null);
-      const message = `Command failed: ${command} ${args.join(" ")}`;
-      finish(Object.assign(stalled ? new StalledCommandError(message) : new Error(message), { code, signal, killed: stalled || aborted || signal !== null }));
-    });
-  });
-}
-
 const defaultRunCommand: RunCommand = async (command, args, options = {}) => {
-  if (options.stallTimeoutMs || options.logPath) return runStreamedCommand(command, args, options);
+  if (options.stallTimeoutMs || options.logPath) {
+    return runStreamedCommand(command, args, { ...options, spawnProcess });
+  }
   const result = await execFile(command, args, {
     cwd: options.cwd,
     env: options.env,
@@ -1349,6 +1229,8 @@ let prewarmXcodeTools = (): Promise<void> => prewarmCommandExists(["xcrun", "xco
  * forking a Swift binary that needs a real simulator.
  */
 let simHelperFactory: typeof createSimHelperClient = createSimHelperClient;
+/** Active project simulator services in this brain, used on dispose to avoid stopping captures another project still streams. */
+const activeIosSimulatorStreamTrackers = new Set<{ isStreaming: (udid: string, profile: "local" | "remote") => boolean }>();
 
 export function __testSetIosSimulatorHelperFactory(factory: typeof createSimHelperClient): () => void {
   const previous = simHelperFactory;
@@ -1356,14 +1238,6 @@ export function __testSetIosSimulatorHelperFactory(factory: typeof createSimHelp
   return () => {
     simHelperFactory = previous;
   };
-}
-
-export function __testRunStreamedCommand(
-  command: string,
-  commandArgs: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; stallTimeoutMs?: number; logPath?: string; signal?: AbortSignal } = {},
-): Promise<{ stdout: string; stderr: string }> {
-  return runStreamedCommand(command, commandArgs, options);
 }
 
 export function __testSetIosSimulatorProcessHooks(hooks: {
@@ -3179,8 +3053,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const claimBuildDataPath = (derivedDataPath: string): (() => void) => {
     const key = path.resolve(derivedDataPath);
     activeBuildDataPaths.set(key, (activeBuildDataPaths.get(key) ?? 0) + 1);
+    let released = false;
     return () => {
-      const remaining = (activeBuildDataPaths.get(key) ?? 1) - 1;
+      if (released) return;
+      released = true;
+      const current = activeBuildDataPaths.get(key);
+      if (current === undefined) return;
+      const remaining = current - 1;
       if (remaining > 0) activeBuildDataPaths.set(key, remaining);
       else activeBuildDataPaths.delete(key);
     };
@@ -3621,8 +3500,19 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const helperBinaryPath = (): string => (resolvedHelperBinaryPath ??= resolveSimHelperExecutablePath());
   let helperClient: SimHelperClient | null = null;
   let releaseHelperClient: (() => void) | null = null;
+  let helperLeaseHolderCount: (() => number) | null = null;
   let unsubscribeHelperEvents: (() => void) | null = null;
   const helperEventListeners = new Set<(event: { type: string } & Record<string, unknown>) => void>();
+  const streamTracker = {
+    isStreaming: (udid: string, profile: "local" | "remote"): boolean => {
+      for (const runtime of runtimes.values()) {
+        if (profile === "remote" && runtime.remoteStream?.deviceUdid === udid) return true;
+        if (profile === "local" && runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) return true;
+      }
+      return false;
+    },
+  };
+  activeIosSimulatorStreamTrackers.add(streamTracker);
 
   /**
    * The one helper process, lazily started and shared brain-wide across open
@@ -3650,6 +3540,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         });
         helperClient = lease.client;
         releaseHelperClient = lease.release;
+        helperLeaseHolderCount = lease.holderCount;
       } else {
         const client = simHelperFactory({
           binaryPath,
@@ -3659,6 +3550,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         releaseHelperClient = () => {
           client.dispose();
         };
+        helperLeaseHolderCount = () => 1;
       }
       unsubscribeHelperEvents = helperClient.onEvent((event) => {
         for (const listener of [...helperEventListeners]) {
@@ -3788,9 +3680,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const handlePostureChanged = (event: { type: string } & Record<string, unknown>): void => {
     const udid = typeof event.udid === "string" ? event.udid : null;
     if (!udid) return;
+    const runtime = runtimeStreamingUdid(udid);
+    const laneId = runtime?.key ?? laneIdHoldingUdid(udid);
+    let hasActiveSession = false;
+    for (const candidate of runtimes.values()) {
+      if (candidate.activeSession?.deviceUdid === udid) {
+        hasActiveSession = true;
+        break;
+      }
+    }
+    // The helper process is shared across open projects; ignore posture events
+    // for devices owned by other projects so state and IPC events never bleed.
+    if (!runtime && !laneId && !hasActiveSession) return;
     const posture = parseHelperPosture(event);
     duo.notePosture(udid, posture);
-    const runtime = runtimeStreamingUdid(udid);
     if (runtime?.remoteStream && runtime.remoteStream.deviceUdid === udid) {
       if (typeof event.pixelWidth === "number") runtime.remoteStream.width = event.pixelWidth;
       if (typeof event.pixelHeight === "number") runtime.remoteStream.height = event.pixelHeight;
@@ -3809,7 +3712,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         emit({ type: "stream-status", status: runtime.streamStatus });
       }
     }
-    const laneId = runtime?.key ?? laneIdHoldingUdid(udid);
     emit({ type: "apple.device.posture", laneId, udid, posture });
     for (const listener of postureListeners) {
       try {
@@ -4071,7 +3973,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // The claim comes before the device boot, and the udid only after it.
       testing: testRunInFlight?.laneKey === runtime.key || Boolean(udid && activeTestUdids.has(udid)),
       launching: Boolean(runtime.activeLaunchId),
-      installing: laneAppInstalls.has(runtime.key),
+      installing: laneInstallControllers.has(runtime.key),
       lease: lease && { ...lease, ofThisChat: !othersLease(leaseKey, chatSessionId) },
     }, chatSessionId);
   };
@@ -6098,64 +6000,71 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           derivedDataPath,
           "build",
         ];
+        const pendingTeardowns: Promise<void>[] = [];
+        const notePendingTeardown = (done: Promise<void>): void => {
+          pendingTeardowns.push(done);
+        };
+        const runBuild = () => raceWithAbort(
+          run("xcodebuild", xcodebuildArgs, {
+            cwd: projectRoot,
+            stallTimeoutMs: XCODEBUILD_STALL_MS,
+            logPath: buildLogPath,
+            signal: buildOptions.signal,
+            onTeardownPending: notePendingTeardown,
+          }),
+          buildOptions.signal,
+          `Building ${target.scheme} was aborted.`,
+        );
+        let releaseGate: (() => void) | null = null;
         try {
-          const releaseGate = await sharedXcodeBuildGate.acquire({
+          releaseGate = await sharedXcodeBuildGate.acquire({
             kind: "build",
             label: `${target.scheme} (${relativeProjectPath})`,
             signal: buildOptions.signal,
-            onWaiting: () => {
-              buildOptions.onWaiting?.();
+            onWaiting: buildOptions.onWaiting,
+            onWaitingError: (error) => {
+              args.logger.warn("ios_simulator.build_gate_waiting_callback_failed", {
+                projectPath: relativeProjectPath,
+                scheme: target.scheme,
+                error: error instanceof Error ? error.message : String(error),
+              });
             },
           });
           try {
-            try {
-              await raceWithAbort(
-                run("xcodebuild", xcodebuildArgs, {
-                  cwd: projectRoot,
-                  stallTimeoutMs: XCODEBUILD_STALL_MS,
-                  logPath: buildLogPath,
-                  signal: buildOptions.signal,
-                }),
-                buildOptions.signal,
-                `Building ${target.scheme} was aborted.`,
-              );
-            } catch (firstError) {
-              if (
-                firstError instanceof StalledCommandError
-                || isAbortError(firstError)
-                || buildOptions.signal?.aborted
-                || !isCodesignDetritusError(commandFailureOutput(firstError))
-              ) {
-                throw firstError;
-              }
-              const stripped = await stripSimulatorDerivedDataDetritus(derivedDataPath, {
-                runXattr: async (xattrTarget) => {
-                  await run("xattr", ["-cr", xattrTarget], { cwd: projectRoot, timeoutMs: 30_000, signal: buildOptions.signal });
-                },
-              });
-              if (!stripped || buildOptions.signal?.aborted) throw firstError;
-              args.logger.warn("ios_simulator.build.detritus_retry", {
-                projectPath: relativeProjectPath,
-                scheme: target.scheme,
-                deviceUdid: device.udid,
-                derivedDataPath,
-              });
-              await raceWithAbort(
-                run("xcodebuild", xcodebuildArgs, {
-                  cwd: projectRoot,
-                  stallTimeoutMs: XCODEBUILD_STALL_MS,
-                  logPath: buildLogPath,
-                  signal: buildOptions.signal,
-                }),
-                buildOptions.signal,
-                `Building ${target.scheme} was aborted.`,
-              );
+            await runBuild();
+          } catch (firstError) {
+            if (
+              firstError instanceof StalledCommandError
+              || isAbortError(firstError)
+              || buildOptions.signal?.aborted
+              || !isCodesignDetritusError(commandFailureOutput(firstError))
+            ) {
+              throw firstError;
             }
-          } finally {
-            releaseGate();
+            const stripped = await stripSimulatorDerivedDataDetritus(derivedDataPath, {
+              runXattr: async (xattrTarget) => {
+                await run("xattr", ["-cr", xattrTarget], { cwd: projectRoot, timeoutMs: 30_000, signal: buildOptions.signal });
+              },
+            });
+            if (!stripped || buildOptions.signal?.aborted) throw firstError;
+            args.logger.warn("ios_simulator.build.detritus_retry", {
+              projectPath: relativeProjectPath,
+              scheme: target.scheme,
+              deviceUdid: device.udid,
+              derivedDataPath,
+            });
+            await runBuild();
           }
         } finally {
-          releaseBuildPath();
+          const releaseAll = (): void => {
+            releaseGate?.();
+            releaseBuildPath();
+          };
+          if (pendingTeardowns.length > 0) {
+            void Promise.all(pendingTeardowns).finally(releaseAll);
+          } else {
+            releaseAll();
+          }
         }
       } catch (error) {
         if (isAbortError(error) || buildOptions.signal?.aborted) {
@@ -6353,7 +6262,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // other launch installed. Reject the second launch instead.
     // A second launch while one runs is refused to the caller, who waits or cancels.
     if (runtime.activeLaunchId) throw markExpected(new IosSimulatorLaunchInProgressError(runtime.activeLaunchId), "user");
-    if (laneAppInstalls.has(runtime.key)) {
+    if (laneInstallControllers.has(runtime.key)) {
       throw new AdeExpectedError(
         `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then launch again.`,
         "user",
@@ -6439,6 +6348,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         if (disposed) {
           throw new Error("iOS simulator service has been disposed.");
         }
+        if (launchController.signal.aborted) {
+          throw abortErrorFromSignal(launchController.signal, "This iOS simulator launch was aborted.");
+        }
         if (runtime.activeLaunchId !== null && runtime.activeLaunchId !== launchId) {
           throw new Error("This iOS simulator launch was superseded before it finished.");
         }
@@ -6477,6 +6389,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         emitLaunchProgress(launchId, "boot-simulator", "running", "Booting simulator...", device.name, { deviceUdid: device.udid });
       }
       await ensureDeviceBooted(device, runtime.laneId);
+      if (disposed) {
+        throw new Error("iOS simulator service has been disposed.");
+      }
+      if (launchController.signal.aborted) {
+        throw abortErrorFromSignal(launchController.signal, "This iOS simulator launch was aborted.");
+      }
       emitLaunchProgress(launchId, "boot-simulator", "complete", "Simulator services are ready.", device.name, { deviceUdid: device.udid });
 
       currentStep = "open-simulator";
@@ -6567,6 +6485,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const sameBuildInstalled = target.shouldInstall && launchArgs.reuseInstalledBuild === true && appBundle
         ? await installedAppMatchesBundle(device.udid, bundleId, appBundle, args.logger)
         : false;
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId) {
+        throw new Error("This iOS simulator launch was superseded before it finished.");
+      }
       if (target.shouldInstall && !sameBuildInstalled) {
         emitLaunchProgress(launchId, "install-app", "running", "Installing app on simulator...", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
         if (!appBundle) {
@@ -6608,7 +6529,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       };
       // A launch that was superseded (force takeover, dispose) must not publish
       // its session over the newer one.
-      if (runtime.activeLaunchId !== launchId) {
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId) {
         throw new Error("This iOS simulator launch was superseded before it finished.");
       }
       runtime.activeSession = session;
@@ -6636,7 +6557,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         timeoutMs: 60_000,
       });
       await waitForLaunchForeground(device.udid, bundleId);
-      if (disposed || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
         throw new Error("This iOS simulator launch was superseded before it finished.");
       }
       emitLaunchProgress(launchId, "launch-app", "complete", "App launched.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
@@ -10163,8 +10084,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /* ───────────────────────── tests ───────────────────────── */
 
-  /** Lanes with an `installApp` build in their DerivedData right now. */
-  const laneAppInstalls = new Set<string>();
+  /** Lanes with an `installApp` in flight right now (tracks its AbortController and target device). */
   const laneInstallControllers = new Map<string, { controller: AbortController; deviceUdid: string }>();
 
   const abortRuntimeLaunch = (runtime: LaneRuntime, reason: string): void => {
@@ -10176,14 +10096,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const abortLaneInstall = (key: string, reason: string): void => {
     const active = laneInstallControllers.get(key);
-    if (!active) return;
-    laneInstallControllers.delete(key);
+    if (!active || active.controller.signal.aborted) return;
     active.controller.abort(makeAbortError(reason));
   };
 
   const abortBuildsForDevice = (udid: string, reason: string): void => {
     for (const runtime of runtimes.values()) {
-      if (runtime.activeLaunchDeviceUdid === udid || laneDevices.get(runtime.key)?.udid === udid) {
+      const launchTargetUdid = runtime.activeLaunchDeviceUdid ?? laneDevices.get(runtime.key)?.udid ?? null;
+      if (launchTargetUdid === udid) {
         abortRuntimeLaunch(runtime, reason);
       }
     }
@@ -10192,7 +10112,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         abortLaneInstall(key, reason);
       }
     }
-    if (testRunInFlight && activeTestUdids.has(udid)) {
+    if (testRunInFlight && (activeTestUdids.has(udid) || laneDevices.get(testRunInFlight.laneKey)?.udid === udid)) {
       testRunInFlight.controller.abort(makeAbortError(reason));
     }
   };
@@ -10228,7 +10148,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!targetUdid) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
     const projectRoot = await resolveScopedRoot(installArgs);
     const derivedDataPath = await prepareBuildCache(projectRoot, installArgs.laneId);
-    const busy = laneAppInstalls.has(runtime.key)
+    const busy = laneInstallControllers.has(runtime.key)
       ? "another install"
       : runtime.activeLaunchId
         ? "a launch"
@@ -10247,12 +10167,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const launchArguments = normalizeLaunchArguments(installArgs.arguments);
     const installController = new AbortController();
     const unlinkInstallDispose = linkAbortSignal(disposeController.signal, installController);
-    laneAppInstalls.add(runtime.key);
+    const assertInstallActive = (): void => {
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      if (installController.signal.aborted) {
+        throw abortErrorFromSignal(installController.signal, "Installing app was aborted.");
+      }
+    };
     laneInstallControllers.set(runtime.key, { controller: installController, deviceUdid: targetUdid });
     try {
       if (extra) await bootExtraDevice(extra);
+      assertInstallActive();
       const device = await resolveDevice(targetUdid, runtime);
+      assertInstallActive();
       if (!extra) await ensureDeviceBooted(device, runtime.laneId);
+      assertInstallActive();
       invalidateDeviceList();
       const target = await resolveLaunchTarget({
         projectRoot,
@@ -10262,6 +10190,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         appBundlePath: installArgs.appBundlePath ?? null,
         ...(installArgs.build === false ? { build: false } : {}),
       }, device.udid, projectRoot, "install");
+      assertInstallActive();
       if (target.target.kind === "installed") {
         throw new AdeExpectedError(
           `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (daex apple apps lists them).`,
@@ -10278,6 +10207,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         derivedDataPath,
         { signal: installController.signal },
       );
+      assertInstallActive();
       if (!appBundle) {
         throw new AdeExpectedError(
           installArgs.build === false
@@ -10289,11 +10219,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // The built app's own id first: a configuration can change it (see launch).
       const bundleId = await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier") ?? target.bundleId;
       if (!bundleId) throw new Error(`Could not read the bundle identifier of ${appBundle}.`);
+      assertInstallActive();
       await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle, bundleId));
       maintenance?.touch(device.udid);
       markFeatureFound("ios-simulator");
       let pid: number | null = null;
       if (installArgs.launch) {
+        assertInstallActive();
         const state = await hub(runtime).relaunchApp({
           deviceUdid: device.udid,
           bundleId,
@@ -10328,12 +10260,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (laneInstallControllers.get(runtime.key)?.controller === installController) {
         laneInstallControllers.delete(runtime.key);
       }
-      laneAppInstalls.delete(runtime.key);
     }
   };
 
-  /** The one test run this service allows at a time: its lane, label, and abort controller. */
-  let testRunInFlight: { laneKey: string; label: string; controller: AbortController } | null = null;
+  /** The one test run this service allows at a time: its lane and abort controller. */
+  let testRunInFlight: { laneKey: string; controller: AbortController } | null = null;
 
   /**
    * `xcodebuild test` on the lane's own device (`appleTestRun.ts` runs it).
@@ -10344,22 +10275,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleTestRunOutcome> => {
     assertDarwin();
     const runtime = requireLaneScope(testArgs);
-    const busyTest = testRunInFlight ?? sharedXcodeBuildGate.activeTestRun();
-    if (busyTest) {
-      throw new Error(
-        `${APPLE_TEST_RUN_BUSY_CODE}: a test run is already going in this ${BRAND.NAME} runtime (${busyTest.label}). `
-          + "xcodebuild test runs one at a time; wait for it to finish, then run again.",
-      );
-    }
-    // Claimed before the first await. A device boot takes tens of seconds, and
-    // a second run that slipped in behind it ran a second xcodebuild into the
-    // same DerivedData, which broke package resolution for both.
-    if (laneAppInstalls.has(runtime.key)) {
-      throw new AdeExpectedError(
-        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
-        "user",
-      );
-    }
     const initialLabel = `lane ${runtime.key}`;
     const testClaim = sharedXcodeBuildGate.claimTestRun(initialLabel);
     if (!testClaim) {
@@ -10369,16 +10284,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           + "xcodebuild test runs one at a time; wait for it to finish, then run again.",
       );
     }
+    // Claimed before the first await. A device boot takes tens of seconds, and
+    // a second run that slipped in behind it ran a second xcodebuild into the
+    // same DerivedData, which broke package resolution for both.
+    if (laneInstallControllers.has(runtime.key)) {
+      testClaim.release();
+      throw new AdeExpectedError(
+        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
+        "user",
+      );
+    }
     const testController = new AbortController();
     const unlinkTestDispose = linkAbortSignal(disposeController.signal, testController);
-    testRunInFlight = { laneKey: runtime.key, label: initialLabel, controller: testController };
+    testRunInFlight = { laneKey: runtime.key, controller: testController };
     try {
-      return await runTestsClaimed(testArgs, runtime, testController.signal, (nextLabel) => {
-        if (testRunInFlight?.controller === testController) {
-          testRunInFlight.label = nextLabel;
-        }
-        testClaim.updateLabel(nextLabel);
-      });
+      return await runTestsClaimed(testArgs, runtime, testController.signal, testClaim.updateLabel);
     } finally {
       unlinkTestDispose();
       if (testRunInFlight?.controller === testController) {
@@ -10457,60 +10377,84 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     testSignal: AbortSignal,
     updateTestLabel: (label: string) => void,
   ): Promise<AppleTestRunOutcome> => {
+    const assertTestActive = (): void => {
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      if (testSignal.aborted) {
+        throw abortErrorFromSignal(testSignal, "xcodebuild test was aborted.");
+      }
+    };
+    assertTestActive();
     const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
+    assertTestActive();
     const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
     const projectRoot = folder ?? scopeRoot;
     if (folder) testArgs = { ...testArgs, projectRoot, projectPath: null };
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
+    assertTestActive();
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
+    assertTestActive();
     const derivedDataPath = await prepareBuildCache(projectRoot, testArgs.laneId, scopeRoot);
+    assertTestActive();
     const label = `lane ${runtime.key}, scheme ${scheme}`;
     updateTestLabel(label);
     // The DerivedData is the run's from here, before the device boot, which
     // takes tens of seconds: an install or a cleaner during the boot sees it.
     const releaseBuildPath = claimBuildDataPath(derivedDataPath);
     let device: IosSimulatorDevice | null = null;
+    let releaseGate: (() => void) | null = null;
+    const pendingTeardowns: Promise<void>[] = [];
+    const notePendingTeardown = (done: Promise<void>): void => {
+      pendingTeardowns.push(done);
+    };
     let result: AppleTestRunOutcome;
     try {
       const laneDevice = await ensureLaneDevice(runtime);
+      assertTestActive();
       if (!laneDevice) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
       const target = await resolveDevice(laneDevice.udid, runtime);
+      assertTestActive();
       device = target;
       await ensureDeviceBooted(target, runtime.laneId);
+      assertTestActive();
       activeTestUdids.add(target.udid);
       args.logger.info("apple.tests.start", { laneId: runtime.key, udid: target.udid, projectPath, scheme, derivedDataPath });
       // Same guard as a launch build: package state that names another folder goes first.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
-      const releaseGate = await sharedXcodeBuildGate.acquire({
+      releaseGate = await sharedXcodeBuildGate.acquire({
         kind: "test",
         label,
         signal: testSignal,
       });
-      try {
-        // xcodebuild installs the app under test; on an attached device it is
-        // ADE's to remove later only when it was not there before.
-        result = await installTracked(target.udid, bundleId, () => (
-          runXcodebuildTests({
-            projectRoot,
-            projectPath,
-            scheme,
-            device: target,
-            derivedDataPath,
-            testArgs,
-            spawnProcess,
-            logger: args.logger,
-            signal: testSignal,
-          })
-        ));
-      } finally {
-        releaseGate();
-      }
+      // xcodebuild installs the app under test; on an attached device it is
+      // ADE's to remove later only when it was not there before.
+      result = await installTracked(target.udid, bundleId, () => (
+        runXcodebuildTests({
+          projectRoot,
+          projectPath,
+          scheme,
+          device: target,
+          derivedDataPath,
+          testArgs,
+          spawnProcess,
+          logger: args.logger,
+          signal: testSignal,
+          onTeardownPending: notePendingTeardown,
+        })
+      ));
     } finally {
-      releaseBuildPath();
-      if (device) {
-        activeTestUdids.delete(device.udid);
-        maintenance?.touch(device.udid);
+      const releaseAll = (): void => {
+        releaseGate?.();
+        releaseBuildPath();
+        if (device) {
+          activeTestUdids.delete(device.udid);
+          maintenance?.touch(device.udid);
+        }
+      };
+      if (pendingTeardowns.length > 0) {
+        void Promise.all(pendingTeardowns).finally(releaseAll);
+      } else {
+        releaseAll();
       }
     }
     args.logger.info("apple.tests.complete", {
@@ -11853,6 +11797,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     isBuildPathActive: (candidatePath: string) => activeBuildDataPaths.has(path.resolve(candidatePath)),
     dispose: () => {
       disposed = true;
+      activeIosSimulatorStreamTrackers.delete(streamTracker);
       disposeController.abort(makeAbortError("iOS simulator service has been disposed."));
       offWorkCopyDeviceCheck();
       offWorkCopyReleased();
@@ -11862,10 +11807,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       for (const held of liveTouches.values()) clearTimeout(held.release);
       liveTouches.clear();
       for (const udid of [...socketTouches.keys()]) releaseLiveTouch(udid);
+      const helperStaysAlive = Boolean(helperClient && helperLeaseHolderCount && helperLeaseHolderCount() > 1);
+      const capturesToStop: Array<{ udid: string; profile: "local" | "remote" }> = [];
       for (const runtime of runtimes.values()) {
         abortRuntimeLaunch(runtime, "iOS simulator service has been disposed.");
+        runtime.remoteStreamStopGeneration += 1;
+        if (helperStaysAlive) {
+          if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid) {
+            capturesToStop.push({ udid: runtime.streamStatus.deviceUdid, profile: "local" });
+          }
+          if (runtime.remoteStream?.deviceUdid) {
+            capturesToStop.push({ udid: runtime.remoteStream.deviceUdid, profile: "remote" });
+          }
+        }
         runtime.hub?.dispose();
         runtime.hub = null;
+        runtime.remoteStream = null;
         setStreamStopped(runtime, null);
         runtime.activeSession = null;
         runtime.activeLaunchId = null;
@@ -11874,14 +11831,44 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       for (const key of [...laneInstallControllers.keys()]) {
         abortLaneInstall(key, "iOS simulator service has been disposed.");
       }
+      laneInstallControllers.clear();
       runtimes.clear();
-      recordings.dispose();
+      recordings.dispose({ stopRemote: helperStaysAlive });
+      if (helperStaysAlive && helperClient && capturesToStop.length > 0) {
+        const supportsProfiles = Boolean(helperClient.hasCapability?.("streamProfiles"));
+        const sent = new Set<string>();
+        for (const { udid, profile } of capturesToStop) {
+          const dedupeKey = supportsProfiles ? `${udid}:${profile}` : udid;
+          if (sent.has(dedupeKey)) continue;
+          sent.add(dedupeKey);
+          let stillStreamedElsewhere = false;
+          for (const other of activeIosSimulatorStreamTrackers) {
+            if (supportsProfiles ? other.isStreaming(udid, profile) : (other.isStreaming(udid, "local") || other.isStreaming(udid, "remote"))) {
+              stillStreamedElsewhere = true;
+              break;
+            }
+          }
+          if (stillStreamedElsewhere) continue;
+          void helperClient.send({
+            type: "capture-stop",
+            udid,
+            ...(supportsProfiles ? { profile } : {}),
+          }).catch((error: unknown) => {
+            args.logger.debug("apple.dispose_capture_stop_failed", {
+              udid,
+              profile: supportsProfiles ? profile : "all",
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
       unsubscribeHelperEvents?.();
       unsubscribeHelperEvents = null;
       helperEventListeners.clear();
       postureListeners.clear();
       releaseHelperClient?.();
       releaseHelperClient = null;
+      helperLeaseHolderCount = null;
       helperClient = null;
       launchOwners.clear();
       activeBuildDataPaths.clear();

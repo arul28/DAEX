@@ -130,28 +130,40 @@ export function compareCounts(baseline, current) {
 
 export function parseArgs(argv) {
   const args = { update: false, baseline: DEFAULT_BASELINE, warnings: false, cacheFile: null, noCache: false };
+  const readPathFlag = (flag, arg, index) => {
+    if (arg === flag) {
+      const value = argv[index + 1];
+      if (!value) throw new Error(`${flag} requires a path`);
+      return { value: path.resolve(value), nextIndex: index + 1 };
+    }
+    const prefix = `${flag}=`;
+    if (arg.startsWith(prefix)) {
+      const value = arg.slice(prefix.length);
+      if (!value) throw new Error(`${flag} requires a path`);
+      return { value: path.resolve(value), nextIndex: index };
+    }
+    return null;
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--update") args.update = true;
     else if (arg === "--warnings") args.warnings = true;
     else if (arg === "--no-cache") args.noCache = true;
-    else if (arg === "--baseline") {
-      const value = argv[++i];
-      if (!value) throw new Error("--baseline requires a path");
-      args.baseline = path.resolve(value);
-    } else if (arg.startsWith("--baseline=")) {
-      const value = arg.slice("--baseline=".length);
-      if (!value) throw new Error("--baseline requires a path");
-      args.baseline = path.resolve(value);
-    } else if (arg === "--cache-file") {
-      const value = argv[++i];
-      if (!value) throw new Error("--cache-file requires a path");
-      args.cacheFile = path.resolve(value);
-    } else if (arg.startsWith("--cache-file=")) {
-      const value = arg.slice("--cache-file=".length);
-      if (!value) throw new Error("--cache-file requires a path");
-      args.cacheFile = path.resolve(value);
-    } else throw new Error(`Unknown argument: ${arg}`);
+    else {
+      const baseline = readPathFlag("--baseline", arg, i);
+      if (baseline) {
+        args.baseline = baseline.value;
+        i = baseline.nextIndex;
+        continue;
+      }
+      const cacheFile = readPathFlag("--cache-file", arg, i);
+      if (cacheFile) {
+        args.cacheFile = cacheFile.value;
+        i = cacheFile.nextIndex;
+        continue;
+      }
+      throw new Error(`Unknown argument: ${arg}`);
+    }
   }
   return args;
 }
@@ -187,43 +199,38 @@ export function parseLinuxMemAvailableMb(meminfoText) {
   return match ? Math.floor(Number(match[1]) / 1024) : null;
 }
 
+const CGROUP_MEMORY_SOURCES = [
+  {
+    usageFile: "/sys/fs/cgroup/memory.current",
+    statFile: "/sys/fs/cgroup/memory.stat",
+    reclaimablePattern: /^inactive_file\s+(\d+)$/m,
+  },
+  {
+    usageFile: "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    statFile: "/sys/fs/cgroup/memory/memory.stat",
+    reclaimablePattern: /^total_inactive_file\s+(\d+)$/m,
+  },
+];
+
 function readLinuxCgroupAvailableMemMb(cgroupLimitMb) {
   if (cgroupLimitMb == null || cgroupLimitMb <= 0) return null;
-  // cgroup v2
-  try {
-    const currentBytes = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
-    if (Number.isFinite(currentBytes) && currentBytes >= 0) {
+  for (const source of CGROUP_MEMORY_SOURCES) {
+    try {
+      const currentBytes = Number(fs.readFileSync(source.usageFile, "utf8").trim());
+      if (!Number.isFinite(currentBytes) || currentBytes < 0) continue;
       let reclaimableBytes = 0;
       try {
-        const stat = fs.readFileSync("/sys/fs/cgroup/memory.stat", "utf8");
-        const match = /^inactive_file\s+(\d+)$/m.exec(stat);
+        const stat = fs.readFileSync(source.statFile, "utf8");
+        const match = source.reclaimablePattern.exec(stat);
         if (match) reclaimableBytes = Number(match[1]);
       } catch {
         // memory.stat absent; fall back to raw current usage.
       }
       const usedMb = Math.floor(Math.max(0, currentBytes - reclaimableBytes) / (1024 * 1024));
       return Math.max(0, cgroupLimitMb - usedMb);
+    } catch {
+      // Try next cgroup version.
     }
-  } catch {
-    // Not cgroup v2.
-  }
-  // cgroup v1
-  try {
-    const currentBytes = Number(fs.readFileSync("/sys/fs/cgroup/memory/memory.usage_in_bytes", "utf8").trim());
-    if (Number.isFinite(currentBytes) && currentBytes >= 0) {
-      let reclaimableBytes = 0;
-      try {
-        const stat = fs.readFileSync("/sys/fs/cgroup/memory/memory.stat", "utf8");
-        const match = /^total_inactive_file\s+(\d+)$/m.exec(stat);
-        if (match) reclaimableBytes = Number(match[1]);
-      } catch {
-        // memory.stat absent; fall back to raw current usage.
-      }
-      const usedMb = Math.floor(Math.max(0, currentBytes - reclaimableBytes) / (1024 * 1024));
-      return Math.max(0, cgroupLimitMb - usedMb);
-    }
-  } catch {
-    // Not cgroup v1.
   }
   return cgroupLimitMb;
 }
@@ -440,31 +447,29 @@ export function saveLintCache(cacheFile, results, hashes, root = repoRoot, confi
   fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
   const payload = JSON.stringify({ version: CACHE_VERSION, configFingerprint, files });
   const tmpFile = `${cacheFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let moved = false;
   try {
     fs.writeFileSync(tmpFile, payload);
     try {
       fs.renameSync(tmpFile, cacheFile);
+      moved = true;
     } catch (error) {
       // On Windows, concurrent readers/writers or antivirus scans can briefly lock
       // the target file during rename; fall back to copy + cleanup when that happens.
-      if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY")) {
+      if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY")) {
         fs.copyFileSync(tmpFile, cacheFile);
-        try {
-          fs.rmSync(tmpFile, { force: true });
-        } catch {
-          // Best-effort cleanup of temp file.
-        }
       } else {
         throw error;
       }
     }
-  } catch (error) {
-    try {
-      fs.rmSync(tmpFile, { force: true });
-    } catch {
-      // Best-effort cleanup of temp file.
+  } finally {
+    if (!moved) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        // Best-effort cleanup of temp file.
+      }
     }
-    throw error;
   }
 }
 
@@ -579,8 +584,9 @@ async function main() {
         saveLintCache(cacheConfig.cacheFile, results, hashes, repoRoot, configFingerprint);
       } catch (error) {
         if (!cacheConfig.isDefault) throw error;
-        // Best-effort for the implicit local cache: never fail a lint run if
-        // `.ade/cache` is read-only or temporarily locked by another process.
+        // Best-effort for the implicit local cache: warn on stderr without
+        // failing a lint run if `.ade/cache` is read-only or locked.
+        console.warn(`[lint-ratchet] Warning: failed to write local lint cache (${cacheConfig.cacheFile}): ${error?.message ?? error}`);
       }
     }
     cacheNote = `, ${cachedResults.length} cached / ${uncachedFiles.length} linted`;

@@ -142,10 +142,10 @@ actor CaptureEngine {
         } catch {
             frameContinuation.finish()
             self.frameContinuation = nil
+            await frameCapture.stop()
             if phase == .starting {
                 phase = .unstarted
             }
-            await frameCapture.stop()
             throw error
         }
         guard phase == .starting else {

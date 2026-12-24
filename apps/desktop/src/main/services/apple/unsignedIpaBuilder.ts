@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
+import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import { appleWorkspacePath } from "./appleWorkspace";
 import { parseAppDropLink } from "./appDropShareProvider";
 import { parseApplicationBuildSettings } from "./applePhysicalDevice";
@@ -413,11 +414,19 @@ export async function buildUnsignedIpaLocally(
     "build",
   ];
 
-  await execCommand("xcodebuild", xcodeArgs, {
-    cwd: buildDir,
-    timeout: options.timeoutMs ?? LOCAL_BUILD_TIMEOUT_MS,
-    env: xcodeEnv,
+  const releaseGate = await sharedXcodeBuildGate.acquire({
+    kind: "build",
+    label: `unsigned-ipa ${scheme} (${container.containerPath})`,
   });
+  try {
+    await execCommand("xcodebuild", xcodeArgs, {
+      cwd: buildDir,
+      timeout: options.timeoutMs ?? LOCAL_BUILD_TIMEOUT_MS,
+      env: xcodeEnv,
+    });
+  } finally {
+    releaseGate();
+  }
 
   // Resolve exact TARGET_BUILD_DIR and FULL_PRODUCT_NAME from Xcode build settings
   // so multi-scheme DerivedData never packages the wrong `.app`.

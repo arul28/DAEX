@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathKey } from "../shared/pathCompare";
 import { signalProcessGroup, isRecord } from "../shared/utils";
 import {
   formatNativeHelperSearch,
@@ -755,6 +756,8 @@ export type SharedSimHelperClientLease = {
   client: SimHelperClient;
   /** Release this caller's claim; disposes the shared helper only when the last holder releases. */
   release: () => void;
+  /** Current number of active leases sharing this helper instance (1 when unshared/isolated). */
+  holderCount: () => number;
 };
 
 type SharedSimHelperEntry = {
@@ -769,7 +772,7 @@ let sharedSimHelperFactory: (options: SimHelperClientOptions) => SimHelperClient
 function sharedSimHelperKey(options: SimHelperClientOptions): string {
   const platform = options.platform ?? process.platform;
   const raw = options.binaryPath.trim();
-  const normalized = raw ? path.resolve(raw) : "";
+  const normalized = raw ? pathKey(path.resolve(raw), platform) : "";
   return `${platform}:${normalized}`;
 }
 
@@ -778,7 +781,8 @@ function sharedSimHelperKey(options: SimHelperClientOptions): string {
  * `binaryPath` (and platform). ONE `ade-sim-helper` process drives every
  * simulator on this Mac across all open projects; callers attach their own
  * `onEvent` listeners, unsubscribe them on dispose, and call `release()`
- * instead of `client.dispose()`.
+ * (calling `lease.client.dispose()` also delegates to `release()` so no single
+ * caller can poison the shared pool for other holders).
  *
  * When `options.spawnHelper` is injected (tests), returns an isolated unpooled
  * lease so tests remain completely independent.
@@ -790,10 +794,10 @@ export function acquireSharedSimHelperClient(options: SimHelperClientOptions): S
     return {
       client: isolated,
       release: () => {
-        if (released) return;
         released = true;
         isolated.dispose();
       },
+      holderCount: () => (released ? 0 : 1),
     };
   }
   const key = sharedSimHelperKey(options);
@@ -810,18 +814,23 @@ export function acquireSharedSimHelperClient(options: SimHelperClientOptions): S
   }
   const acquired = entry;
   let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    if (sharedSimHelperClients.get(acquired.key) !== acquired) return;
+    acquired.refCount -= 1;
+    if (acquired.refCount <= 0) {
+      sharedSimHelperClients.delete(acquired.key);
+      acquired.client.dispose();
+    }
+  };
   return {
-    client: acquired.client,
-    release: () => {
-      if (released) return;
-      released = true;
-      if (sharedSimHelperClients.get(acquired.key) !== acquired) return;
-      acquired.refCount -= 1;
-      if (acquired.refCount <= 0) {
-        sharedSimHelperClients.delete(acquired.key);
-        acquired.client.dispose();
-      }
+    client: {
+      ...acquired.client,
+      dispose: release,
     },
+    release,
+    holderCount: () => (released || sharedSimHelperClients.get(acquired.key) !== acquired ? 0 : acquired.refCount),
   };
 }
 

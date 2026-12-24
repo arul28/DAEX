@@ -157,12 +157,15 @@ actor RecordingSession {
 
     deinit {
         pacer?.cancel()
+        if let unsubscribe {
+            Task { await unsubscribe() }
+        }
         if let pool = adaptor?.pixelBufferPool {
             CVPixelBufferPoolFlush(pool, .excessBuffers)
         }
     }
 
-    private func releaseResources(capturedPool: CVPixelBufferPool? = nil) {
+    private func releaseResources(capturedPool: CVPixelBufferPool?) {
         if let pool = adaptor?.pixelBufferPool ?? capturedPool {
             CVPixelBufferPoolFlush(pool, .excessBuffers)
         }
@@ -255,6 +258,7 @@ actor RecordingSession {
     // MARK: - Frame pipeline
 
     private func ingest(_ jpeg: Data) {
+        guard !stopped else { return }
         latestJPEG = jpeg
     }
 

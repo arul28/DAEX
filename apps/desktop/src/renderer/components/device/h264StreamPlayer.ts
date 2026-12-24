@@ -521,6 +521,17 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
   let connection: AbortController | null = null;
   let unsubscribe: (() => void) | null = null;
 
+  const teardownResources = (): void => {
+    stopped = true;
+    connection?.abort();
+    connection = null;
+    const unsub = unsubscribe;
+    unsubscribe = null;
+    unsub?.();
+    clearKeyframeRedial();
+    closeDecoder();
+  };
+
   const buildDecoder = (config: VideoConfigRecord): void => {
     closeDecoder();
     let failed = false;
@@ -547,11 +558,11 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
     failures = failures.filter((at) => now - at < DECODE_FAILURE_WINDOW_MS);
     failures.push(now);
     if (failures.length >= DECODE_FAILURE_LIMIT) {
-      // Not one bad frame: something is actually wrong. Release the errored
-      // decoder and any pending keyframe redial immediately, then report the
-      // terminal error so the caller maps it to its decoding error with Reconnect.
-      clearKeyframeRedial();
-      closeDecoder();
+      // Not one bad frame: something is actually wrong. Tear down the active
+      // transport, pending keyframe redial, and errored decoder immediately so
+      // no further packets/acks keep the host encoder running or resurrect a
+      // decoder, then report the terminal error so the caller shows Reconnect.
+      teardownResources();
       const code = options.streamGoneCode;
       report("error", code ? `${code}: ${decodeError.message}` : decodeError.message);
       return;
@@ -670,13 +681,7 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
     send: (message) => !stopped && channel.send?.(JSON.stringify(message)) === true,
     stop(): void {
       if (stopped) return;
-      stopped = true;
-      connection?.abort();
-      connection = null;
-      unsubscribe?.();
-      unsubscribe = null;
-      clearKeyframeRedial();
-      closeDecoder();
+      teardownResources();
     },
   };
 }
