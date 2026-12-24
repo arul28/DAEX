@@ -24,7 +24,7 @@ import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoG
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
-import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
+import { makeAbortError, sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
@@ -54,6 +54,8 @@ type RunCommand = (command: string, args: string[], options?: {
   env?: NodeJS.ProcessEnv;
   stallTimeoutMs?: number;
   logPath?: string;
+  signal?: AbortSignal;
+  onTeardownPending?: (done: Promise<void>) => void;
 }) => Promise<{ stdout: string; stderr: string }>;
 
 type ExpoPreviewDeps = {
@@ -286,6 +288,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     else metroActive.delete(key);
   };
   let disposed = false;
+  const disposeController = new AbortController();
   const assertNotDisposed = () => {
     if (disposed) throw new Error("The Expo preview stopped: the iOS simulator service was disposed.");
   };
@@ -463,11 +466,16 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
     if (!scheme) throw new ExpoPreviewError(`No app scheme in ${container.path}.`, "build_failed");
     const buildLog = path.join(logDir, "expo-xcodebuild.log");
-    const releaseGate = await sharedXcodeBuildGate.acquire({
-      kind: "build",
-      label: `expo ${scheme} (${container.path})`,
-    });
+    assertNotDisposed();
+    let releaseGate: (() => void) | null = null;
+    const pendingTeardowns: Promise<void>[] = [];
     try {
+      releaseGate = await sharedXcodeBuildGate.acquire({
+        kind: "build",
+        label: `expo ${scheme} (${container.path})`,
+        signal: disposeController.signal,
+      });
+      assertNotDisposed();
       await deps.run(
         "xcodebuild",
         [container.flag, container.path, "-scheme", scheme, "-configuration", "Debug", "-sdk", "iphonesimulator",
@@ -478,12 +486,21 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           env: expoChildEnv(node, { RCT_METRO_PORT: String(input.port) }),
           stallTimeoutMs: XCODEBUILD_STALL_MS,
           logPath: buildLog,
+          signal: disposeController.signal,
+          onTeardownPending: (done) => {
+            pendingTeardowns.push(done);
+          },
         },
       );
     } catch (error) {
+      assertNotDisposed();
       throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${buildLog}`, "build_failed");
     } finally {
-      releaseGate();
+      if (releaseGate) {
+        const release = releaseGate;
+        if (pendingTeardowns.length > 0) void Promise.all(pendingTeardowns).finally(release);
+        else release();
+      }
     }
     // This app's own DerivedData: its product is the scheme's app, or the only one.
     const productsDir = path.join(input.derivedData, "Build", "Products", "Debug-iphonesimulator");
@@ -849,6 +866,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     },
     dispose: () => {
       disposed = true;
+      disposeController.abort(makeAbortError("The Expo preview stopped: the iOS simulator service was disposed."));
       return metro.dispose();
     },
   };

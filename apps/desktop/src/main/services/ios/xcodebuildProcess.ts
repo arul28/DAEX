@@ -19,10 +19,11 @@ export type DetachedChildTeardownHandle = {
   /** Signal the detached process group on POSIX, or fall back to child tree kill on Windows. */
   signal: (sig: NodeJS.Signals) => void;
   /**
-   * Send SIGTERM, destroy stdio streams, and escalate to SIGKILL after `graceMs`
-   * unless the child/group exits first. Resolves once teardown settles.
+   * Send SIGTERM, optionally destroy stdio streams, and escalate to SIGKILL
+   * after `graceMs` unless the child/group exits first. Resolves once teardown
+   * settles.
    */
-  abort: () => Promise<void>;
+  abort: (abortOptions?: { graceMs?: number; destroyStreams?: boolean }) => Promise<void>;
   /** Cancel any armed timers and detach listeners on normal completion. */
   dispose: () => void;
 };
@@ -115,13 +116,18 @@ export function createDetachedChildTeardown(
     }
   };
 
-  const abort = (): Promise<void> => {
-    if (teardownPromise) return teardownPromise;
+  const abort = (abortOptions?: { graceMs?: number; destroyStreams?: boolean }): Promise<void> => {
+    const effectiveGraceMs = abortOptions?.graceMs ?? graceMs;
+    const destroyStreams = abortOptions?.destroyStreams ?? true;
+    if (teardownPromise) {
+      if (destroyStreams) destroyChildProcessStreams(child);
+      return teardownPromise;
+    }
     teardownPromise = new Promise<void>((resolve) => {
       resolveTeardown = resolve;
     });
     signal("SIGTERM");
-    destroyChildProcessStreams(child);
+    if (destroyStreams) destroyChildProcessStreams(child);
     if (groupExited) {
       finishTeardown();
       return teardownPromise;
@@ -136,7 +142,7 @@ export function createDetachedChildTeardown(
       signal("SIGKILL");
       groupExited = true;
       finishTeardown();
-    }, graceMs);
+    }, effectiveGraceMs);
     abortKillTimer.unref?.();
     return teardownPromise;
   };
@@ -215,13 +221,8 @@ export function runStreamedCommand(
     let lastOutputAt = Date.now();
     let stalled = false;
     let aborted = false;
-    let stallKillTimer: NodeJS.Timeout | null = null;
     let stallForceCloseTimer: NodeJS.Timeout | null = null;
-    const clearStallEscalationTimers = (): void => {
-      if (stallKillTimer) {
-        clearTimeout(stallKillTimer);
-        stallKillTimer = null;
-      }
+    const clearStallForceCloseTimer = (): void => {
       if (stallForceCloseTimer) {
         clearTimeout(stallForceCloseTimer);
         stallForceCloseTimer = null;
@@ -239,13 +240,11 @@ export function runStreamedCommand(
         if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
         if (stalled || aborted) return;
         stalled = true;
-        teardown.signal("SIGTERM");
-        // The whole group again, even when xcodebuild itself is gone: a leftover tool must not keep running.
-        stallKillTimer = setTimeout(() => {
-          stallKillTimer = null;
-          teardown.signal("SIGKILL");
-        }, 10_000);
-        stallKillTimer.unref?.();
+        // Keep SIGKILL scheduled and hold the caller's build gate until the
+        // whole detached process group is actually gone, even if xcodebuild's
+        // own pipes close while a background compiler or script stays alive.
+        const pending = teardown.abort({ graceMs: 10_000, destroyStreams: false });
+        options.onTeardownPending?.(pending);
         // A tool xcodebuild left behind can hold its output pipes open, so
         // `close` never comes: end the command anyway, or its launch lock and
         // DerivedData claim stay held.
@@ -262,7 +261,7 @@ export function runStreamedCommand(
     const onAbort = (): void => {
       if (finished || aborted) return;
       aborted = true;
-      clearStallEscalationTimers();
+      clearStallForceCloseTimer();
       const pending = teardown.abort();
       options.onTeardownPending?.(pending);
       finish(Object.assign(
@@ -274,9 +273,9 @@ export function runStreamedCommand(
       if (finished) return;
       finished = true;
       if (stallTimer) clearInterval(stallTimer);
-      clearStallEscalationTimers();
+      clearStallForceCloseTimer();
       options.signal?.removeEventListener("abort", onAbort);
-      if (!aborted) teardown.dispose();
+      if (!aborted && !stalled) teardown.dispose();
       log?.end();
       const logPath = options.logPath && !logFailed ? { logPath: options.logPath } : {};
       if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...logPath }));

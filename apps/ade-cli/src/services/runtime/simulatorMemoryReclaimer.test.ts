@@ -28,6 +28,7 @@ const MIN = 60_000;
 const ADE_ORPHAN_UDID = "AAAAAAAA-1111-2222-3333-444444444444";
 const FOREIGN_UDID = "BBBBBBBB-1111-2222-3333-444444444444";
 const ATTACHED_UDID = "CCCCCCCC-1111-2222-3333-444444444444";
+const KEPT_UDID = "DDDDDDDD-1111-2222-3333-444444444444";
 
 function makeMemory(overrides: Partial<ResourcePressureMemory> = {}): ResourcePressureMemory {
   return {
@@ -140,14 +141,22 @@ describe("resourcePressureBreach macOS critical swap escalation", () => {
 });
 
 describe("createSimulatorMemoryReclaimer", () => {
-  it("warns and reclaims ADE-marked simulators outside open project scopes while sparing foreign simulators", async () => {
-    const root = makeDeviceRoot([ADE_ORPHAN_UDID, FOREIGN_UDID]);
+  it("warns and reclaims ADE-marked simulators outside open project scopes while sparing kept and foreign simulators", async () => {
+    const root = makeDeviceRoot([ADE_ORPHAN_UDID, KEPT_UDID, FOREIGN_UDID]);
     writeAppleDeviceMarker(root, ADE_ORPHAN_UDID, {
       version: 1,
       projectRoot: "/tmp/closed-project",
       laneId: "archived-lane",
       name: "DAEX · Archived",
       createdAt: new Date(NOW - 60 * MIN).toISOString(),
+    });
+    writeAppleDeviceMarker(root, KEPT_UDID, {
+      version: 1,
+      projectRoot: "/tmp/closed-project",
+      laneId: "detached-lane",
+      name: "DAEX · Kept",
+      createdAt: new Date(NOW - 60 * MIN).toISOString(),
+      keptAt: new Date(NOW - 30 * MIN).toISOString(),
     });
     const bootedAt = new Date(NOW - 8 * MIN).toISOString();
     const shutdowns: string[] = [];
@@ -156,12 +165,13 @@ describe("createSimulatorMemoryReclaimer", () => {
         return {
           stdout: simctlDevicesJson([
             { udid: ADE_ORPHAN_UDID, name: "DAEX · Archived", lastBootedAt: bootedAt },
+            { udid: KEPT_UDID, name: "DAEX · Kept", lastBootedAt: bootedAt },
             { udid: FOREIGN_UDID, name: "iPhone 16 Pro", lastBootedAt: bootedAt },
           ]),
           stderr: "",
         };
       }
-      if (file === "ps") return { stdout: "/sbin/launchd\n", stderr: "" };
+      if (file === "ps") return { stdout: "1 0 /sbin/launchd\n", stderr: "" };
       if (file === "xcrun" && args[1] === "shutdown") {
         shutdowns.push(args[2]!);
         return { stdout: "", stderr: "" };
@@ -191,10 +201,11 @@ describe("createSimulatorMemoryReclaimer", () => {
     expect(warnNote?.warnedDevices).toBe(1);
     const files = appleDeviceFiles(root);
     expect(files.takeMemoryWarning(ADE_ORPHAN_UDID)).not.toBeNull();
+    expect(files.takeMemoryWarning(KEPT_UDID)).toBeNull();
     expect(files.takeMemoryWarning(FOREIGN_UDID)).toBeNull();
 
     // Next sample (5 min later) under critical pressure: ADE orphan (booted 13 min ago,
-    // >5 min critical threshold) is shut down; foreign simulator (<2h) stays on.
+    // >5 min critical threshold) is shut down; user-kept and foreign simulators (<2h) stay on.
     const reclaimNote = await reclaimer.onSample({
       nowMs: NOW + 5 * MIN,
       episodeId: "ep-1",
@@ -205,7 +216,7 @@ describe("createSimulatorMemoryReclaimer", () => {
     });
 
     expect(shutdowns).toEqual([ADE_ORPHAN_UDID]);
-    expect(reclaimNote).toMatchObject({ shutDown: 1, inUse: 1, failed: 0 });
+    expect(reclaimNote).toMatchObject({ shutDown: 1, inUse: 2, failed: 0 });
     expect(files.readPowerOff(ADE_ORPHAN_UDID)?.reason).toBe("memory");
   });
 

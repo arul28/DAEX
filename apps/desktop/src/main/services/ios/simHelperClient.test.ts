@@ -442,9 +442,9 @@ describe("simHelperClient shared refcounted pool", () => {
       children[0]!.writeLine({ type: "ok", id: idA, devices: [] });
       await expect(reqA).resolves.toMatchObject({ devices: [] });
 
-      // Release A (and verify idempotency on double-release): B must keep working.
+      // Release A via lease.client.dispose() (plus idempotent double-release): B must keep working.
       offA();
-      leaseA.release();
+      leaseA.client.dispose();
       leaseA.release();
 
       children[0]!.writeLine({ type: "record-stopped", udid: "device-1" });
@@ -570,13 +570,24 @@ describe("simHelperClient shared refcounted pool", () => {
       commandExists: () => true,
     });
 
+    const eventsB: Array<{ type: string } & Record<string, unknown>> = [];
     const serviceA = createIosSimulatorService({ projectRoot: rootA, logger: noopLogger, resolveLaneWorktreePath: () => rootA });
-    const serviceB = createIosSimulatorService({ projectRoot: rootB, logger: noopLogger, resolveLaneWorktreePath: () => rootB });
+    const serviceB = createIosSimulatorService({
+      projectRoot: rootB,
+      logger: noopLogger,
+      resolveLaneWorktreePath: () => rootB,
+      onEvent: (event) => eventsB.push(event as { type: string } & Record<string, unknown>),
+    });
     try {
       await serviceA.getScreenSnapshot({ laneId: "lane-a", deviceUdid: "device-1", includeScreenshot: false });
       await serviceB.getScreenSnapshot({ laneId: "lane-b", deviceUdid: "device-1", includeScreenshot: false });
       expect(factorySpy).toHaveBeenCalledTimes(1);
       expect(spawnSpy).toHaveBeenCalledTimes(1);
+
+      // Posture events for a device not owned or streamed by Project B must not bleed into Project B.
+      child.writeLine({ type: "posture-changed", udid: "other-project-duo", pose: "open", panel: "inner" });
+      await serviceB.getScreenSnapshot({ laneId: "lane-b", deviceUdid: "device-1", includeScreenshot: false });
+      expect(eventsB.some((event) => event.type === "apple.device.posture" && event.udid === "other-project-duo")).toBe(false);
 
       serviceA.dispose();
       expect(child.lines().some((line) => JSON.parse(line).type === "quit")).toBe(false);

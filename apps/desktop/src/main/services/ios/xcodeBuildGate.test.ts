@@ -302,9 +302,16 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
     }) as unknown as typeof spawn;
     try {
       const controller = new AbortController();
+      let teardownDone = false;
+      let teardownPromise: Promise<void> | null = null;
       const promise = runStreamedCommand("xcodebuild", ["build"], {
         signal: controller.signal,
         spawnProcess: spawnSpy,
+        onTeardownPending: (done) => {
+          teardownPromise = done.then(() => {
+            teardownDone = true;
+          });
+        },
       });
       expect(spawnSpy).toHaveBeenCalledTimes(1);
 
@@ -315,10 +322,55 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       }
       expect(child.stdout?.destroyed).toBe(true);
       expect(child.stderr?.destroyed).toBe(true);
+      expect(teardownPromise).not.toBeNull();
+      expect(teardownDone).toBe(false);
 
       vi.advanceTimersByTime(5_000);
+      await teardownPromise;
+      expect(teardownDone).toBe(true);
       if (process.platform !== "win32") {
         expect(killSpy).toHaveBeenCalledWith(-535353, "SIGKILL");
+      }
+
+      // Clean exit on SIGTERM clears the SIGKILL timer (PID-reuse guard) and settles teardown immediately.
+      killSpy.mockClear();
+      killSpy.mockImplementation((_pid: number, sig?: string | number) => {
+        if (sig === 0) {
+          throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+        }
+        return true as const;
+      });
+      let cleanChild!: ChildProcess;
+      const cleanSpawn = vi.fn(() => {
+        const c = new EventEmitter() as ChildProcess;
+        c.stdout = new PassThrough();
+        c.stderr = new PassThrough();
+        Object.assign(c, { pid: 646464, exitCode: null, signalCode: null });
+        c.kill = vi.fn(() => true) as unknown as ChildProcess["kill"];
+        cleanChild = c;
+        return c;
+      }) as unknown as typeof spawn;
+      const cleanController = new AbortController();
+      let cleanDone = false;
+      let cleanTeardown: Promise<void> | null = null;
+      const cleanPromise = runStreamedCommand("xcodebuild", ["build"], {
+        signal: cleanController.signal,
+        spawnProcess: cleanSpawn,
+        onTeardownPending: (done) => {
+          cleanTeardown = done.then(() => {
+            cleanDone = true;
+          });
+        },
+      });
+      cleanController.abort("cancelled cleanly");
+      await expect(cleanPromise).rejects.toMatchObject({ name: "AbortError", message: "cancelled cleanly" });
+      Object.assign(cleanChild, { signalCode: "SIGTERM" });
+      cleanChild.emit("exit", null, "SIGTERM");
+      await cleanTeardown;
+      expect(cleanDone).toBe(true);
+      vi.advanceTimersByTime(5_000);
+      if (process.platform !== "win32") {
+        expect(killSpy).not.toHaveBeenCalledWith(-646464, "SIGKILL");
       }
     } finally {
       killSpy.mockRestore();
