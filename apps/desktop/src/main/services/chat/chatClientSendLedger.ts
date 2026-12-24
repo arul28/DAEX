@@ -17,9 +17,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * In memory, per brain: a brain restart forgets the ids (the window it guards
  * is a few seconds to minutes of client retries).
  */
-/** How long a taken send's id is remembered (a wake and reconnect take seconds; this is wide). A repeat after it is a new message. */
-export const CLIENT_SEND_DEDUPE_MS = 10 * 60_000;
-
 /** The longest client send id ADE keeps; a longer one is cut to this. */
 export const CLIENT_SEND_ID_MAX_LENGTH = 128;
 

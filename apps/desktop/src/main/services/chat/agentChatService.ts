@@ -201,7 +201,7 @@ import {
   hasSplicedEnvelopeRunAsync,
   repairSplicedEnvelopeFileAsync,
 } from "./chatEnvelopeSpliceRepair";
-import { CLIENT_SEND_DEDUPE_MS, createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
+import { createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
 import { createStorageOwedWork, createStorageSendHold, presentStorageFailure, watchStorageDuring, type UnsentReason } from "./chatStorageWait";
 import { createStorageEventGate, MIN_HELD_LINE_BYTES, type StorageEventGate } from "./storageEventGate";
 import { createChatTurnEndTrace, type DispatchTrace, type TracedTurn } from "./chatTurnEndTrace";
@@ -8489,6 +8489,8 @@ const MAX_DRAFT_WARMUPS = 1;
 const DRAFT_WARMUP_ADOPT_WAIT_MS = 20_000;
 /** A reserved chat id: it names files, so only a plain UUID is accepted. */
 const DRAFT_WARMUP_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** How long a retried send is recognized (a wake and reconnect take seconds; this is wide). */
+const CLIENT_SEND_DEDUPE_MS = 10 * 60_000;
 /** Ends the reason of an automatic save that runs again after the drive answered: it runs again once. */
 const AUTO_SAVE_AFTER_WAIT = "_after_wait";
 const SESSION_CLEANUP_INTERVAL_MS = 15 * 1000; // check every 15 seconds

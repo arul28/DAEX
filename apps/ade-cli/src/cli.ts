@@ -17784,7 +17784,6 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
         personalProfile: "assistant",
         sessionId,
         text,
-        clientSendId: randomUUID(),
         ...(imageUrl ? { attachments: [{ type: "image-url", url: imageUrl, path: imageUrl }] } : {}),
       }))],
     };

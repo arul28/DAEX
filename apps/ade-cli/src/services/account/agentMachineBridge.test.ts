@@ -16,8 +16,8 @@ const target = vi.hoisted(() => ({
   copyRoots: {} as Record<string, string[] | "refuse">,
   /** Actions (`domain.action`) whose next call drops the connection mid-call, as a restart does; the redial then answers. */
   dropOnce: [] as string[],
-  /** A cloud computer that takes a call and falls asleep before it answers; `uptimeMs`: its brain's, per connection. */
-  sleeper: { silent: false, uptimeMs: 0, sent: [] as unknown[] },
+  /** A cloud computer that answers nothing while asleep; `sleepsOnSend`: it falls asleep on the next message, before it answers. */
+  sleeper: { asleep: false, sleepsOnSend: false, sent: [] as unknown[] },
   /** Every `run_ade_action` that reached a target, dropped or answered. */
   ran: [] as string[],
   /** The cloud computers' starts: when one was started (`wokeAt`), and how long it then takes to show online (null: never). */
@@ -85,7 +85,7 @@ vi.mock("./accountMachineDirectoryService", async (importActual) => ({
             platform: "darwin",
             lastSeenAt: Date.now(),
           },
-          ...["Sleeper same", "Sleeper restarted", "Sleeper no id"].map((name, index) => ({
+          ...["Sleeper before", "Sleeper after"].map((name, index) => ({
             name, machineKey: `machine-sleeper-${index}`, deviceId: `device-sleeper-${index}`, online: true, platform: "linux", lastSeenAt: Date.now(),
           })),
           ...["By name", "By id", "By URL"].map((name, index) => ({
@@ -125,14 +125,15 @@ vi.mock("./pairedRemoteConnector", async () => {
       const closeListeners: Array<(info?: { detail?: string }) => void> = [];
       // "Old brain" predates the check of `expectedRepository`; the others run a call only in a checkout they prove.
       const olderBrain = args.target.pairedMachine?.machineKey === "machine-old";
+      const sleeper = args.target.pairedMachine?.machineKey?.startsWith("machine-sleeper-") === true;
       startJsonRpcServer(async (request) => {
         const method = String(request.method ?? "");
         const params = (request.params ?? {}) as Record<string, unknown>;
+        if (sleeper && target.sleeper.asleep) return await new Promise(() => {});
         if (method === "ade/initialize") {
           return {
-            runtimeInfo: { multiProject: true, uptimeMs: target.sleeper.uptimeMs },
+            runtimeInfo: { multiProject: true },
             capabilities: {
-              clientSendDedupe: true,
               projects: true,
               agentRemoteCallers: true,
               agentCloneDestination: true,
@@ -168,9 +169,12 @@ vi.mock("./pairedRemoteConnector", async () => {
           const call = params.arguments as { domain?: string; action?: string } | undefined;
           const key = `${call?.domain}.${call?.action}`;
           target.ran.push(key);
-          if (args.target.pairedMachine?.machineKey?.startsWith("machine-sleeper-")) {
-            target.sleeper.sent.push((params.arguments as { args?: unknown }).args);
-            if (target.sleeper.silent) return await new Promise(() => {});
+          if (sleeper) {
+            target.sleeper.sent.push((params.arguments as { args: { text: string } }).args.text);
+            if (target.sleeper.sleepsOnSend) {
+              target.sleeper.asleep = true;
+              return await new Promise(() => {});
+            }
           }
           const drop = target.dropOnce.indexOf(key);
           if (drop >= 0) {
@@ -434,46 +438,49 @@ describe("agent machine bridge", () => {
     }
   });
 
-  // The computer fell asleep with its connection still open: the call went out and no answer comes. It is
-  // started and the call goes once more only when the brain there still knows the first copy: a message with
-  // its id, on a brain that ran before it was sent. Anything else could run twice, so it says it may have run.
+  // Its connection still looks open when a computer has just fallen asleep. Before the send that is found and
+  // the computer is started, so one copy arrives. What went out already may have run, so it never goes again.
   it.each([
-    ["Sleeper same", "messageSession", { sessionId: "chat-b", text: "hi", clientSendId: "send-1" }, 3_600_000, null],
-    ["Sleeper restarted", "messageSession", { sessionId: "chat-b", text: "hi", clientSendId: "send-1" }, 1_000, /didn't send it again: .*restarted since.* may or may not have run there/],
-    ["Sleeper no id", "messageSession", { sessionId: "chat-b", text: "hi" }, 3_600_000, /didn't send it again, because it could then run twice/],
-  ] as const)("a call its cloud computer fell asleep under never runs twice: %s", async (machine, action, args, uptimeAfterMs, refusal) => {
+    ["Sleeper before", false],
+    ["Sleeper after", true],
+  ] as const)("a message to a computer that just fell asleep never goes out twice: %s", async (machine, sleepsOnSend) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
     try {
       const { createAgentMachineBridge } = await import("./agentMachineBridge");
-      let asleep = false;
-      target.sleeper = { silent: true, uptimeMs: 3_600_000, sent: [] };
+      target.sleeper = { asleep: false, sleepsOnSend: false, sent: [] };
       const wakeForUse = vi.fn(async () => {
-        if (!asleep) return false;
-        asleep = false;
-        target.sleeper.silent = false;
-        target.sleeper.uptimeMs = uptimeAfterMs;
+        if (!target.sleeper.asleep) return false;
+        target.sleeper.asleep = false;
         return true;
       });
-      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse: async () => asleep });
-      let outcome: Error | "answered" | null = null;
-      void bridge.call({
-        machine,
-        scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
-        method: "ade/actions/call",
-        params: { name: "run_ade_action", arguments: { domain: "chat", action, args } },
-        caller: { chatSessionId: "chat-a" },
-      }).then(() => { outcome = "answered"; }, (error: Error) => { outcome = error; });
-      for (let step = 0; step < 5 * 60 && !outcome; step += 1) {
-        await vi.advanceTimersByTimeAsync(1_000);
-        await new Promise((resolve) => setImmediate(resolve));
-        if (target.sleeper.sent.length === 1 && target.sleeper.silent) asleep = true;
-      }
-      if (refusal) {
-        expect(outcome).toMatchObject({ code: "machine_connection_dropped", message: expect.stringMatching(refusal) });
-        expect(target.sleeper.sent).toEqual([args]);
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse: async () => target.sleeper.asleep });
+      const send = async (text: string): Promise<Error | "answered"> => {
+        let outcome: Error | "answered" | null = null;
+        void bridge.call({
+          machine,
+          scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "chat", action: "messageSession", args: { sessionId: "chat-b", text } } },
+          caller: { chatSessionId: "chat-a" },
+        }).then(() => { outcome = "answered"; }, (error: Error) => { outcome = error; });
+        for (let step = 0; step < 5 * 60 && !outcome; step += 1) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return outcome!;
+      };
+      expect(await send("one")).toBe("answered");
+      await vi.advanceTimersByTimeAsync(4_000);
+
+      if (sleepsOnSend) target.sleeper.sleepsOnSend = true;
+      else target.sleeper.asleep = true;
+      const outcome = await send("two");
+      expect(target.sleeper.sent).toEqual(["one", "two"]);
+      if (sleepsOnSend) {
+        expect(outcome).toMatchObject({ code: "machine_connection_dropped", message: expect.stringMatching(/went to sleep during chat\.messageSession, so it may or may not have run there/) });
+        expect(wakeForUse).not.toHaveBeenCalled();
       } else {
         expect(outcome).toBe("answered");
-        expect(target.sleeper.sent).toEqual([args, args]);
         expect(wakeForUse).toHaveBeenCalledTimes(1);
       }
     } finally {

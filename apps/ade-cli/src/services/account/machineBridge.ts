@@ -40,7 +40,7 @@ import { createRemoteLaunchBudget } from "../../lib/remoteLaunchBudget";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { SYNC_REMOTE_COMMAND_RESULT_MAX_BYTES } from "../sync/syncProtocol";
 import { codedError } from "../../../../desktop/src/shared/codedError";
-import { probeRpcLiveness, type RpcLivenessClient } from "../../../../desktop/src/shared/rpcLiveness";
+import { probeRpcLiveness, RPC_LIVENESS_PROBE_TIMEOUT_MS, type RpcLivenessClient } from "../../../../desktop/src/shared/rpcLiveness";
 import { isRuntimeTransportTimeoutError } from "../../../../desktop/src/shared/runtimeErrors";
 import {
   REMOTE_MACHINE_CALL_MAX_TIMEOUT_MS,
@@ -75,6 +75,13 @@ const IDLE_CLOSE_MS = 90_000;
  * alive (2026-11-04, box A to android-test-vm2, fixed only by a brain restart).
  */
 const HEARTBEAT_INTERVAL_MS = 20_000;
+/**
+ * Before a call that may start a cloud computer goes out on a connection that
+ * was quiet this long, one ping must come back in this time. A computer that
+ * fell asleep a moment ago closes nothing: its connection looks open.
+ */
+const SEND_CHECK_QUIET_MS = 2_000;
+const SEND_CHECK_PING_MS = 3_000;
 
 export type RemoteProjectRecord = {
   projectId: string;
@@ -101,14 +108,6 @@ export type PooledConnection = {
   inFlight: number;
   /** Pings the connection while it is quiet; a missed ping drops it. */
   heartbeat: ReturnType<typeof setInterval> | null;
-  /**
-   * A time (this machine's clock) by which the brain there already ran, from
-   * the uptime it said as the connection opened; null when it said none.
-   * Never too early: its uptime stops while the computer sleeps, so the real
-   * start can only be before it. A brain that ran before a send still knows
-   * that send (`agentMachineBridge.ts`).
-   */
-  brainRanBy: number | null;
 };
 
 /** The liveness `ping` in flight per client, shared by every check that runs meanwhile. */
@@ -370,6 +369,25 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     probeRpcLiveness(entry.client, livenessProbes);
 
   /**
+   * Whether the machine is there right now, asked just before a send, so a
+   * send never goes out on a connection that died without a close. With other
+   * calls under way on it the ping gets the full time: a miss drops them too.
+   */
+  const answersNow = async (entry: PooledConnection): Promise<boolean> => {
+    const { client } = entry;
+    if (client.isClosed()) return false;
+    const heardAt = client.lastInboundAt();
+    if (heardAt != null && Date.now() - heardAt < SEND_CHECK_QUIET_MS) return true;
+    try {
+      await client.call("ping", {}, { timeoutMs: entry.inFlight > 0 ? RPC_LIVENESS_PROBE_TIMEOUT_MS : SEND_CHECK_PING_MS });
+      return true;
+    } catch (error) {
+      // Any reply counts, an error from an older brain included.
+      return !client.isClosed() && !isRuntimeTransportTimeoutError(error);
+    }
+  };
+
+  /**
    * Drop the connection unless it still answers, so the next call redials
    * instead of riding a socket that died without a close.
    */
@@ -513,7 +531,6 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     const budget = createRemoteLaunchBudget(CONNECT_BUDGET_MS);
     // Set by the handshake of the transport that is kept.
     let targetCapabilities: Record<string, unknown> | null = null;
-    let brainRanBy: number | null = null;
     const target: RemoteRuntimeTarget = {
       id: `${options.poolId}:${machine.machineKey}`,
       name: machineName(machine),
@@ -560,8 +577,6 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
               ? initialized.capabilities
               : null;
             targetCapabilities = capabilities;
-            const uptimeMs = info?.uptimeMs;
-            brainRanBy = typeof uptimeMs === "number" && Number.isFinite(uptimeMs) ? Date.now() - uptimeMs : null;
             const required = options.requiredCapability ?? null;
             if (
               (info?.multiProject !== true && capabilities?.projects !== true)
@@ -612,7 +627,6 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
       idleTimer: null,
       inFlight: 0,
       heartbeat: null,
-      brainRanBy,
     };
     client.onDisconnect(() => dropConnection(hostDeviceId, entry));
     state.open.set(machine.machineKey, entry);
@@ -804,6 +818,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     clearDirectory: (): void => { directoryCache = null; },
     acquire,
     liveConnection,
+    answersNow,
     /** Whether an open pooled connection to this machine exists; never dials. */
     hasLiveConnection: (machineKey: string): boolean => liveConnection(machineKey) != null,
     dropConnection,
