@@ -229,7 +229,9 @@ jobs:
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
         run: |
           scripts/ci/prune-cache-entries.sh "tsc-desktop-v2-${RUNNER_OS}-" "$KEY"
-          scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
+          # Only the current prefix should set the save decision.
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "tsc-desktop-v1-${RUNNER_OS}-none" || true
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
 
       - name: Save the desktop typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
@@ -299,7 +301,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "tsc-cli-v2-${RUNNER_OS}-" "$KEY"
+        run: |
+          scripts/ci/prune-cache-entries.sh "tsc-cli-v2-${RUNNER_OS}-" "$KEY"
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "tsc-cli-v1-${RUNNER_OS}-none" || true
       - name: Save the ade-cli typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
         uses: actions/cache/save@v6

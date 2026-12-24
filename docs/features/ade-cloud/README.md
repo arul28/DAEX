@@ -3151,9 +3151,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   at boot (`50%` of `MemTotal`, `zstd`/`lz4`, zero persistent disk used,
   best-effort in containers without `/dev/zram0`) and exports a default
   RAM-scaled `NODE_OPTIONS="--max-old-space-size=<safeMb>"` (reserving ~2 GB
-  for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
-  own `typecheck` / `lint` / `lint:ci` scripts launch via
-  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
+  for the brain/OS/CLI when `--max-old-space-size` is not already set).
+  Desktop and CLI `typecheck` use native TypeScript 7 via
+  `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
+  swap within container limits. Set `GOMEMLIMIT` to override the target.
+  Peak memory can exceed it. The desktop lint scripts (`lint`, `lint:ci`)
+  and the CLI's tsup build still use `scripts/run-node-sized.mjs` to size
+  the Node heap.
   `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
   and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`
