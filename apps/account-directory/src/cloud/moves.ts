@@ -596,7 +596,8 @@ async function serve(job: JobRow, ctx: JobContext, params: MoveParams): Promise<
   if (!facts.projects) {
     // Read while its ADE still runs; the pause below stops it.
     const listed = await tryExec(ctx, sourceId, PROJECTS_LIST_COMMAND, EXEC_MS);
-    if (!listed) throw new Error("DAEX couldn't read the old computer's projects.");
+    // Without the list the new computer does not know the projects, and never takes their settings over.
+    if (!listed || listed.exitCode !== 0) throw new Error("DAEX couldn't read the old computer's projects.");
     facts = { ...facts, projects: readProjectRoots(listed.stdout) };
   }
   // Noted before the pause: whatever happens next, an undo lets its ADE start again.

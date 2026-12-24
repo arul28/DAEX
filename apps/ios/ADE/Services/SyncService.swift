@@ -6216,12 +6216,16 @@ final class SyncService: ObservableObject {
   /// tell. A wake with no connected computer finds its computer here.
   var cloudServerInstances: [CloudServerInstance] = [] {
     didSet {
+      if !cloudRestAnnouncedAt.isEmpty { markAnnouncedCloudRests() }
       // A wake that failed because the computer was signed out: over once it is signed in, from any app.
       for box in oldValue where box.signedOut && cloudServerInstances.contains(where: { $0.id == box.id && !$0.signedOut }) {
         if let key = box.machineKey { clearCloudWakeFailure(fleetKey: cloudFleetKey(accountMachineKey: key)) }
       }
     }
   }
+  /// When each ADE Cloud computer (account machine key) said over its link
+  /// that it goes to sleep (`noteCloudRestAnnounced`).
+  var cloudRestAnnouncedAt: [String: Date] = [:]
   /// The saved copies of the ADE Cloud computers' chats, from the account
   /// server: the rows a sleeping computer shows (`restingCloudMachines`).
   var cloudSavedChats: [CloudSavedChatRow] = []
@@ -6826,15 +6830,18 @@ final class SyncService: ObservableObject {
     return projects.first { isActiveProject($0) }
   }
 
+  /// Whether the PRs tab shows. An open project hides it only when it is known
+  /// not to be on GitHub: before its computer connects, nobody has said.
+  var projectSupportsPullRequests: Bool {
+    if let account = activeAccountProjectForCloud { return account.isGitHub }
+    if restingProjectIsNotOnGitHub { return false }
+    guard let project = activeProject else { return activeProjectId != nil }
+    return !project.isKnownNotOnGitHub
+  }
+
   /// The tabs' project when no computer's copy is open: the account project
   /// as a summary with no folder. Its owner and name match every machine's
   /// copy, ADE Cloud lanes included. Nil once the project left the account.
-  var projectSupportsPullRequests: Bool {
-    if let account = activeAccountProjectForCloud { return account.isGitHub }
-    guard !restingProjectIsNotOnGitHub, let project = activeProject else { return false }
-    return project.repoOwner?.isEmpty == false && project.repoName?.isEmpty == false
-  }
-
   var activeAccountProjectSummary: MobileProjectSummary? {
     guard activeProjectId == nil else { return nil }
     if let id = activeAccountProjectId,
@@ -11704,7 +11711,7 @@ final class SyncService: ObservableObject {
   /// reconnect now instead of after the rest of a retry wait.
   func focusedMachineMayAnswer() {
     guard connectionState != .connected, connectionState != .connecting,
-          !autoReconnectPausedByUser else { return }
+          !autoReconnectPausedByUser, !isFocusedCloudComputerResting else { return }
     Task { @MainActor [weak self] in await self?.reconnectIfPossible() }
   }
 
@@ -13275,6 +13282,12 @@ final class SyncService: ObservableObject {
          nowMilliseconds: Date().timeIntervalSince1970 * 1_000
        ), relayReauthorizationTask == nil {
       scheduleRelayReauthorization(lease: relayAuthorizationLease, refreshImmediately: true)
+    }
+    // A resting cloud computer is not dialed because the app opened. The
+    // account's list, read now, brings the link back when it is awake.
+    if connectionState != .connected, isFocusedCloudComputerResting {
+      refreshOpenSavedCloudChatTranscripts()
+      return
     }
     warmRelayCredentialIfDialImminent()
 
@@ -21871,6 +21884,8 @@ final class SyncService: ObservableObject {
     var parentToolUseId: String?
     var description: String
     var status: String
+    /// A `running` helper that is parked until it gets a message. Older computers omit it.
+    var standby: Bool? = nil
     var label: String?
     var model: String?
     var reasoningEffort: String?
@@ -27484,7 +27499,12 @@ final class SyncService: ObservableObject {
   private func scheduleReconnectIfNeeded(after delayNanoseconds: UInt64) {
     let profile = loadProfile()
     guard allowAutoReconnect, !autoReconnectPausedByUser, profile != nil, tokenForProfile(profile) != nil else { return }
-    if isFocusedCloudComputerResting { return }
+    if isFocusedCloudComputerResting {
+      // Nothing dials it now. "Connecting" would also keep a later wake or a
+      // called-off sleep from dialing it (`focusedMachineMayAnswer`).
+      if connectionState == .connecting { connectionState = .disconnected }
+      return
+    }
     // Once the fast attempt budget is spent, surface the "can't reach this
     // machine" state but keep a quiet slow heartbeat trying in the background.
     // A paired machine routinely comes back well after the first minute — a
@@ -30460,6 +30480,7 @@ final class SyncService: ObservableObject {
   }
 
   private func setHostLiveGoingAway(_ goingAway: SyncHostLiveGoingAway?, machineKey: String) {
+    noteCloudRestAnnounced(fleetKey: machineKey, goingAway: goingAway)
     guard hostLiveGoingAwayByMachineKey[machineKey] != goingAway else { return }
     hostLiveGoingAwayByMachineKey[machineKey] = goingAway
   }
@@ -37772,6 +37793,7 @@ extension RemoteRosterProject {
     )
     summary.accountProjectId = accountProjectId
     summary.githubRepoId = githubRepoId
+    summary.saidNotOnGitHub = nonEmptyTrimmed(repoOriginUrl) != nil && gitHubRepo(fromOrigin: repoOriginUrl) == nil
     return summary
   }
 }
@@ -38242,6 +38264,7 @@ extension SyncService {
       request = pending
     } else {
       cloudWakeFailures[fleetKey] = nil
+      cloudRestAnnouncedAt[accountKey.lowercased()] = nil
       // The computer accepted a wake and is starting.
       guard wakingCloudMachineKeys.insert(fleetKey).inserted else { return true }
       let name = cloudMachineName(fleetKey: fleetKey) ?? "The cloud computer"

@@ -1226,6 +1226,8 @@ async function wokenByAnother(env: CloudEnv, provider: CloudProvider, computer: 
   if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) return { status: seen.status, updated: true };
   const row = await ownedComputer(env, computer.user_id, computer.instance_id);
   if (!row || isUpdateOrRollbackInFlight(row)) return { status: "updating", updated: true };
+  // The provider gave no answer, and the row says it runs: a start or an update now would interrupt it.
+  if (!seen && AWAKE_OR_WAKING_STATUSES.has(row.status)) return { status: row.status, updated: true };
   Object.assign(computer, row);
   return null;
 }

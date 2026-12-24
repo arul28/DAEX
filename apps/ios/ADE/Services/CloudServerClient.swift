@@ -68,7 +68,9 @@ enum CloudRefusalCode {
 struct CloudServerInstance: Decodable, Equatable {
   let id: String
   let name: String?
-  let status: String
+  private(set) var status: String
+  /// `status` is this phone's reading of the computer's own word (`goingToSleep`), not the account's.
+  private(set) var saidItRests = false
   let pastDue: Bool
   /// The computer saves its work for an idle cleanup now: a wake is still
   /// needed even when `status` reads running (`idleSaving`, newer servers).
@@ -244,6 +246,16 @@ struct CloudServerInstance: Decodable, Equatable {
   /// On its way to sleep (`stopping`): it reads "Going to sleep" and offers
   /// no wake until it rests (a Mac saving its drive is `macStopping`).
   var isStopping: Bool { status == "stopping" }
+
+  /// This computer as it reads once it said itself that it goes to sleep,
+  /// while the account still lists it running.
+  func goingToSleep() -> CloudServerInstance {
+    guard status == "running" else { return self }
+    var next = self
+    next.status = "stopping"
+    next.saidItRests = true
+    return next
+  }
 }
 
 /// Whether the computer that saved a chat still exists (`CloudChatComputer`).

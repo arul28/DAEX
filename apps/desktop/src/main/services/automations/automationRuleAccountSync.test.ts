@@ -89,7 +89,7 @@ async function createComputer(args: {
   });
   const db = await openFreshKvDb(path.join(adeDir, "ade.db"), silent);
   closers.push(() => db.close());
-  const config = createProjectConfigService({ projectRoot, adeDir, projectId: args.name, db, logger: silent });
+  const config = createProjectConfigService({ projectRoot, settingsDir: adeDir, projectId: args.name, db, logger: silent });
   const store = createAutomationRuleAccountStore({
     backend: account,
     readOriginUrl: () => "git@github.com:acme/widgets.git",

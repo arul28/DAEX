@@ -371,8 +371,8 @@ vi.mock("node:child_process", () => ({
     if (command === "/usr/bin/security") {
       // The Claude keychain check. No pid, so the reaper signals no real group.
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -389,8 +389,8 @@ vi.mock("node:child_process", () => ({
     }
     if (command === "/usr/bin/osascript" && args.some((a) => a.includes("SecKeychainGetStatus"))) {
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });

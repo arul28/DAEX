@@ -44,11 +44,9 @@ it("keeps both refs off the remote when only an unsent ancestor contains a secre
   await createDaexAutoSaveService().saveLaneSnapshot(saveArgs());
   git("reset", "--hard", "HEAD~1");
   network.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-  const onSkippedFilesNote = vi.fn();
-  const result = await createDaexAutoSaveService({ onSkippedFilesNote }).saveLaneSnapshot({ ...saveArgs(), branchName: "topic" });
-  expect(result).toMatchObject({ status: "saved_local", reason: "secret_in_history" });
+  const result = await createDaexAutoSaveService().saveLaneSnapshot({ ...saveArgs(), branchName: "topic" });
+  expect(result).toMatchObject({ status: "saved_local", reason: "secret_in_history", error: expect.stringContaining("may contain a secret") });
   expect(git("show", "refs/daex/local-save/lane:config")).toBe("safe");
-  expect(onSkippedFilesNote).toHaveBeenCalled();
   expect(network.mock.calls.some(([args]) => args.includes("push"))).toBe(false);
 });
 

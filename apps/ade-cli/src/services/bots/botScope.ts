@@ -905,6 +905,7 @@ export class BotsScope implements BotsScopeHandle {
     this.options.logger.info("bots.scope_boot", {});
     return await createRuntime({
       projectRoot: stateRoot,
+      ownFolderInMachineHome: true,
       workspaceRoot,
       primaryWorktreePath: workspaceRoot,
       ...(this.options.runtimeSocketPath ? { runtimeSocketPath: this.options.runtimeSocketPath } : {}),

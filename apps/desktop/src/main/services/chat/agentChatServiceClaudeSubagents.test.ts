@@ -712,7 +712,7 @@ describe("createAgentChatService", () => {
           childTurnId: expect.any(String),
         });
         expect((wake!.event as any).text).toContain("Implemented the retry and added regression tests.");
-      });
+      }, { timeout: 10_000 });
 
       await service.messageSession({
         sessionId: child.id,

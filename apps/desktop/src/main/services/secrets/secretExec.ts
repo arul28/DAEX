@@ -4,9 +4,10 @@ import path from "node:path";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 import { findWindowsGitBash } from "../ai/windowsGitBash";
+import { watchCommandEnd, type CommandEnd } from "../shared/commandEnd";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdInvocation, shouldUseWindowsCmdWrapper } from "../shared/processExecution";
-import { destroyChildProcessStreams, isWindowsUncLikePath, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
+import { isWindowsUncLikePath, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 
 /**
  * `ade secrets exec -- <command>`: run a command with the project's secrets in
@@ -30,6 +31,8 @@ export const MAX_EXEC_OUTPUT_BYTES = 1_000_000;
 export const MAX_EXEC_STDIN_BYTES = 1_000_000;
 export const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
 export const MAX_EXEC_TIMEOUT_MS = 60 * 60_000;
+/** How long the output is still read once the command itself has exited and something it started holds it open. */
+const LEFT_OUTPUT_WAIT_MS = 2_000;
 const MASK = "[secret]";
 
 export type SecretExecResult = {
@@ -65,6 +68,17 @@ export function maskSecretValues(text: string, values: readonly string[]): strin
     if (out.includes(form)) out = out.split(form).join(MASK);
   }
   return out;
+}
+
+/** The end of a long output that was cut is masked like the rest. */
+function maskBrokenOffValue(text: string, values: readonly string[]): string {
+  let cut = 0;
+  for (const form of values.filter((value) => value.length >= MIN_MASKED_LENGTH).flatMap(maskForms)) {
+    let length = Math.min(form.length - 1, text.length);
+    while (length > cut && !text.endsWith(form.slice(0, length))) length -= 1;
+    cut = Math.max(cut, length);
+  }
+  return cut >= MIN_MASKED_LENGTH ? text.slice(0, -cut) + MASK : text;
 }
 
 /**
@@ -187,9 +201,9 @@ export async function runWithSecrets(input: {
       chunks[stream].push(kept);
       sizes[stream] += kept.length;
     };
-    child.stdout?.on("data", take("stdout"));
-    child.stderr?.on("data", take("stderr"));
     const timer = setTimeout(() => {
+      // The command itself is done: its own result counts, and what it left running stays.
+      if (watch.stopWaiting()) return;
       timedOut = true;
       signalChildProcessTree(child, "SIGTERM");
       setTimeout(() => {
@@ -206,7 +220,7 @@ export async function runWithSecrets(input: {
         }
       }, 5_000).unref();
     }, timeoutMs);
-    child.on("error", (error: NodeJS.ErrnoException) => {
+    const onError = (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
       // The spawn error names the command, never a value.
       if (error.code === "ENOENT") {
@@ -215,41 +229,30 @@ export async function runWithSecrets(input: {
         return;
       }
       reject(new Error(`Could not start ${file}: ${error.message}`));
-    });
+    };
+    const onStdinError = (error: NodeJS.ErrnoException) => {
+      // A command may exit without consuming all of its input.
+      if (error.code !== "EPIPE") reject(error);
+    };
     if (stdin !== undefined && child.stdin) {
-      child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-        // A command may exit without consuming all of its input.
-        if (error.code !== "EPIPE") reject(error);
-      });
+      child.stdin.on("error", onStdinError);
       child.stdin.end(stdin, "utf8");
     }
-    let settled = false;
-    let exitCode: number | null = null;
-    let exitSignal: NodeJS.Signals | null = null;
-    // A grandchild that keeps the pipes open would hold back "close" forever;
-    // after the command itself exits, its output gets two seconds more.
-    child.on("exit", (code, signal) => {
-      exitCode = code;
-      exitSignal = signal;
-      setTimeout(() => finish(code, signal), 2_000).unref();
-    });
-    child.on("close", (code, signal) => finish(code ?? exitCode, signal ?? exitSignal));
-    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (settled) return;
-      settled = true;
+    const finish = ({ code, signal }: CommandEnd) => {
       clearTimeout(timer);
-      // Whatever still holds the pipes gets no more of our memory.
-      destroyChildProcessStreams(child);
+      // A process it left running keeps the child object alive, so nothing of ours stays on it.
+      child.stdin?.off("error", onStdinError).destroy();
       // Masked on the whole text, so a value split across two chunks is still
       // found. A stream cut at the limit also loses its last few characters:
       // a value cut in half there would not match any form.
       const longest = Math.max(0, ...values.flatMap((value) => maskForms(value).map((form) => form.length)));
       const text = (stream: "stdout" | "stderr") => {
         const raw = Buffer.concat(chunks[stream]).toString("utf8");
-        return sizes[stream] >= MAX_EXEC_OUTPUT_BYTES ? raw.slice(0, Math.max(0, raw.length - longest)) : raw;
+        const masked = maskSecretValues(sizes[stream] >= MAX_EXEC_OUTPUT_BYTES ? raw.slice(0, Math.max(0, raw.length - longest)) : raw, values);
+        return child[stream]?.readableEnded ? masked : maskBrokenOffValue(masked, values);
       };
-      const stdout = maskSecretValues(text("stdout"), values);
-      const stderr = maskSecretValues(text("stderr"), values);
+      const stdout = text("stdout");
+      const stderr = text("stderr");
       resolve({
         exitCode: code,
         signal: signal ?? null,
@@ -261,5 +264,14 @@ export async function runWithSecrets(input: {
         unmasked: names.filter((name) => (input.secrets[name] ?? "").length < MIN_MASKED_LENGTH),
       });
     };
+    // Two seconds in total after the command itself exits, printing or not.
+    const watch = watchCommandEnd(child, {
+      quietMs: LEFT_OUTPUT_WAIT_MS,
+      maxMs: LEFT_OUTPUT_WAIT_MS,
+      onStdout: take("stdout"),
+      onStderr: take("stderr"),
+      onError,
+      onEnd: finish,
+    });
   });
 }
