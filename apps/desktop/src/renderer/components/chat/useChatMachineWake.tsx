@@ -108,13 +108,13 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   // Non-reactive, as the composer reads it: it changes with the saved-chat
   // sync, which re-renders the chat anyway.
   const gone = offline && scope.sessionId != null && savedChatComputerGone(scope.pin, scope.sessionId);
-  const targetId = scope.binding?.kind === "remote" ? scope.binding.targetId : null;
+  const targetId = scope.homeBinding?.kind === "remote" ? scope.homeBinding.targetId : null;
   const cloud = targetId != null && (isCloudConnectionTarget(targetId) || isSavedChatsMachineId(targetId));
   // An open chat on an ADE Cloud computer is watched for its sleep and its wake.
   useCloudViewOnScreen(cloud);
   // The target the list said is no cloud computer: not watched again.
   const [notCloudTargetId, setNotCloudTargetId] = useState<string | null>(null);
-  const { box, known, refresh } = useCloudComputer(scope.binding, offline && !gone && targetId !== notCloudTargetId);
+  const { box, known, refresh } = useCloudComputer(scope.homeBinding, offline && !gone && targetId !== notCloudTargetId);
   useEffect(() => {
     if (known && !box && targetId) setNotCloudTargetId(targetId);
   }, [box, known, targetId]);

@@ -56,9 +56,11 @@ import {
   reportCloudFailure,
   statusChangeStatements,
   takeFromDeletes,
+  withBotLink,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { BRAND } from "../../../desktop/src/shared/brand";
 import { readUpdateChannel } from "./updates";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 
@@ -874,6 +876,15 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
   const timing = body.timing == null ? "now" : body.timing === "now" || body.timing === "idle" ? body.timing : null;
   if (!timing) return badRequest("That timing isn't one DAEX knows.");
   if (body.save != null && typeof body.save !== "boolean") return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  // A move copies /home/node without ~/.ade, which would drop a scout's chat and memory.
+  await withBotLink(env, source);
+  if (source.bot_id) {
+    return fail(
+      "bot_move_unsupported",
+      `A ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer can't move between Standard and Full yet. You can still resize it within its kind.`,
+      409,
+    );
+  }
   if (!(await machineLaunchMinVersion(env))) return fail(SERVER_MOVE_UNAVAILABLE, SERVER_MOVE_UNAVAILABLE_MESSAGE, 409);
   if ((source.type === "vm" ? "vm" : "default") === typeOf(to)) {
     return fail("already_that_kind", `It's already a ${kindLabel(to)}. Use Resize to change its size.`, 409);

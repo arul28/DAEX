@@ -6590,14 +6590,52 @@ function composioAccountParts(runtime: AccountDomainRuntime) {
  * every `getAdeActionDomainServices` as well as by the domain's builder: a
  * project's domains are built lazily, and a computer may never read this one.
  */
-function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): void {
+export function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): (options?: { force?: boolean }) => Promise<void> | null {
   // The home alone (remembered): the full layout also builds Windows pipe paths, on every call.
   const adeDir = resolveMachineAdeDir();
-  if (composioStartupWarmScheduled.has(adeDir)) return;
+  const existing = composioStartupWarmRunners.get(adeDir);
+  if (existing) return existing;
   composioStartupWarmScheduled.add(adeDir);
-  const { warmActiveCache } = composioAccountParts(runtime);
-  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+  const { layout, client } = composioAccountParts(runtime);
+  const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
+  let inFlight: Promise<void> | null = null;
+  const warmNow = (options?: { force?: boolean }): Promise<void> | null => {
+    if (!signedIn()) return null;
+    if (inFlight) return inFlight;
+    const now = Date.now();
+    const lastWarm = composioWarmSyncByHome.get(layout.adeDir) ?? 0;
+    const cached = readComposioActiveCache(layout.adeDir);
+    if (!options?.force && !(now - lastWarm > COMPOSIO_WARM_SYNC_TTL_MS && now - cached.updatedAt > COMPOSIO_WARM_SYNC_TTL_MS)) {
+      return null;
+    }
+    composioWarmSyncByHome.set(layout.adeDir, now);
+    const task = client.listConnections(false)
+      .then((res) => {
+        writeComposioActiveCache(layout.adeDir, res.connections);
+      })
+      .catch((error: unknown) => {
+        runtime.logger?.warn?.("composio.warm_cache_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        if (inFlight === task) inFlight = null;
+      });
+    inFlight = task;
+    return task;
+  };
+  composioStartupWarmRunners.set(adeDir, warmNow);
+  void import("../chat/mcpRegistryLaunch")
+    .then(({ registerComposioAppsWarm }) => registerComposioAppsWarm(adeDir, warmNow))
+    .catch(() => undefined);
+  if (signedIn()) void warmNow();
+  runtime.accountAuthService?.onSignedIn?.(() => {
+    void warmNow({ force: true });
+  });
+  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(() => void warmNow(), delay).unref?.();
+  return warmNow;
 }
+const composioStartupWarmRunners = new Map<string, (options?: { force?: boolean }) => Promise<void> | null>();
 
 function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
   scheduleComposioStartupWarm(runtime);

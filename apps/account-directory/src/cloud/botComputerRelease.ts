@@ -12,13 +12,14 @@
  *   once, never removed), and no live scout's `bots.home.<id>` names this
  *   computer (`POST /directory/scouts/release-facts`, read-only, directory
  *   provenance);
- * - it rests with every lane's work saved, not in a move, an update or a
- *   server job. The delete is the person's own (`deleteComputerAsAsked`, so
+ * - it rests with every lane's work saved, or it has nothing to save
+ *   (`CANDIDATES_SQL`), and it is not in a move, an update or a server job.
+ *   The delete is the person's own (`deleteComputerAsAsked`, so
  *   billing, backups and the lists close the same way) with `onlyIfRestedAt`
  *   from the rest read here: its claim is one conditional write, and a wake
  *   since refuses it with nothing deleted.
  *
- * An awake computer waits: it is checked again once it rests. Each resting
+ * An awake computer waits: it is checked again once it rests. Each such
  * scout computer is asked about at most every `CHECK_EVERY_MS`
  * (`release_checked_at`), at most `CHECKS_PER_TICK` a tick in one relay call,
  * and at most `RELEASES_PER_TICK` deletes a tick, each asked about once more
@@ -31,6 +32,7 @@ import { relayFetch, type RelayEnv } from "./accountVault";
 import type { CloudWaitUntil } from "./analytics";
 import { purgeDeletedComputerSavedData } from "./computerDeleteAfter";
 import { computersInJobs } from "./jobs";
+import { isRestingStatus } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { deleteComputerAsAsked } from "./routes";
 import { logCloud, ownedComputer, reportCloudFailure } from "./store";
@@ -38,6 +40,8 @@ import { logCloud, ownedComputer, reportCloudFailure } from "./store";
 /** The delete log reason (`chats.ts` reads it as "other"). */
 export const BOT_DELETED_DELETE_REASON = "bot_deleted";
 const CHECK_EVERY_MS = 5 * 60_000;
+/** Grace before freeing a resting pure-scout computer that never recorded a rest-save. */
+const NO_REST_SAVE_GRACE_MS = 5 * 60_000;
 /** One relay call's worth (its route takes 50 accounts). */
 const CHECKS_PER_TICK = 50;
 const RELEASES_PER_TICK = 4;
@@ -48,16 +52,31 @@ type KeptDataCandidate = Candidate & { machine_key: string; lane_id: string | nu
 type AccountFacts = { deleted: Set<string>; cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }> };
 
 /**
- * A launched scout computer that rests with its work saved, out of any move or
- * update, and not asked about in the last `CHECK_EVERY_MS`. Binds: the check
- * cutoff, the limit.
+ * A launched scout computer eligible to check for deletion:
+ * - any resting computer with a current rest-save (keeps lane safety);
+ * - a computer with no lane and no lane backup that rested past
+ *   `NO_REST_SAVE_GRACE_MS` without a rest-save, or that never joined the
+ *   account (`machine_key is null`: it still boots, so nothing was made on it).
+ *   One that joined can hold work only it has: awake, it waits for its rest.
+ * Binds: check cutoff, no-rest-save grace cutoff, limit.
  */
 const CANDIDATES_SQL = `
   select b.instance_id, b.user_id, b.bot_id, c.machine_key from cloud_bot_computers b
   join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
   where b.launched = 1 and (b.release_checked_at is null or b.release_checked_at < ?)
     and c.deleted_at is null and c.instance_id not like 'pending:%' and c.mac_delete_after_save_at is null
-    and c.status in ('sleeping', 'stopped') and c.backup_rest_at is not null and c.backup_report_state = 'current'
+    and (
+      (c.status in ('sleeping', 'stopped') and c.backup_rest_at is not null and c.backup_report_state = 'current')
+      or (
+        c.lane_id is null
+        and c.backup_report_state is null
+        and (c.machine_key is null or not exists (select 1 from cloud_lane_backups lb where lb.user_id = c.user_id and lb.machine_key = c.machine_key))
+        and (
+          (c.status not in ('sleeping', 'stopped') and c.machine_key is null)
+          or (c.status in ('sleeping', 'stopped') and c.backup_rest_at is null and coalesce(c.status_changed_at, c.created_at) <= ?)
+        )
+      )
+    )
     and c.moving_from is null and coalesce(c.update_state, '') <> 'updating'
     and not exists (select 1 from cloud_computers m where m.moving_from = c.instance_id and m.deleted_at is null)
   order by coalesce(b.release_checked_at, 0), b.instance_id
@@ -97,7 +116,7 @@ export async function runBotComputerReleases(env: RelayEnv, provider: CloudProvi
   const relay = relayFetch(env);
   const secret = env.DIRECTORY_AUTH_SECRET?.trim();
   if (!relay || !secret) return;
-  const candidates = (await env.DB.prepare(CANDIDATES_SQL).bind(now - CHECK_EVERY_MS, CHECKS_PER_TICK).all<Candidate>()).results ?? [];
+  const candidates = (await env.DB.prepare(CANDIDATES_SQL).bind(now - CHECK_EVERY_MS, now - NO_REST_SAVE_GRACE_MS, CHECKS_PER_TICK).all<Candidate>()).results ?? [];
   if (candidates.length > 0) {
     // Paced before the call: a relay that fails is asked again after the same wait, not every minute.
     await env.DB.prepare("update cloud_bot_computers set release_checked_at = ? where instance_id in (select value from json_each(?))")
@@ -188,16 +207,39 @@ async function askRelay(relay: { base: string; fetch: typeof fetch }, secret: st
   }
 }
 
-/** The person's own delete, only while it still rests from the rest read now; a refusal deletes nothing and waits for the next check. */
+/**
+ * Deletes a deleted scout's computer. One that rests with its work saved goes
+ * only while that rest lasts (`onlyIfRestedAt`; a refusal deletes nothing and
+ * waits for the next check). One with nothing to save goes at once, its
+ * launch with it.
+ */
 async function release(env: RelayEnv, provider: CloudProvider, candidate: Candidate, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   const computer = await ownedComputer(env, candidate.user_id, candidate.instance_id);
-  if (!computer || computer.bot_id !== candidate.bot_id || computer.backup_rest_at == null) return;
+  if (!computer || computer.bot_id !== candidate.bot_id) return;
+  if (computer.moving_from != null || computer.update_state === "updating") return;
+  const restedSaved = isRestingStatus(computer.status) && computer.backup_rest_at != null && computer.backup_report_state === "current";
+  if (!restedSaved) {
+    // One that holds a lane, or that ever reported a backup, waits for a rest with its work saved.
+    if (computer.lane_id != null || computer.backup_report_state != null) return;
+    if (computer.machine_key) {
+      const hasBackup = await env.DB.prepare("select 1 as one from cloud_lane_backups where user_id = ? and machine_key = ? limit 1")
+        .bind(computer.user_id, computer.machine_key).first<{ one: number }>();
+      if (hasBackup) return;
+    }
+    if (isRestingStatus(computer.status)) {
+      if ((computer.status_changed_at ?? computer.created_at) > now - NO_REST_SAVE_GRACE_MS) return;
+    } else if (computer.machine_key) return;
+    await env.DB.prepare(`
+      update cloud_launches set state = 'cancelled', approval_url = null, sign_in_json = null, updated_at = ?
+      where instance_id = ? and user_id = ? and kind = 'bot' and state not in ('done', 'cancelled', 'failed')
+    `).bind(now, computer.instance_id, computer.user_id).run();
+  }
   const meta = { userId: candidate.user_id, instanceId: candidate.instance_id, botId: candidate.bot_id, reason: BOT_DELETED_DELETE_REASON };
   try {
     const response = await deleteComputerAsAsked(env, computer, provider, {
       who: `${BRAND.NAME} (its ${BRAND.BOT_NOUN} was deleted)`,
       reason: BOT_DELETED_DELETE_REASON,
-      onlyIfRestedAt: computer.backup_rest_at,
+      ...(restedSaved ? { onlyIfRestedAt: computer.backup_rest_at } : {}),
     }, { now, waitUntil }, "system");
     if (response.ok) {
       logCloud("cloud.bot_computer_freed", meta);

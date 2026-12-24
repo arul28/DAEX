@@ -927,4 +927,57 @@ extension CloudAccountRequestTests {
       .carryOn
     )
   }
+
+  /// Contracts C1/C2/C3: bot_computer_gone decodes as a typed refusal,
+  /// activeBotLaunches filters out non-bot launches from older servers, and
+  /// person-made scout starts carry adProof while agent-made ones do not.
+  func testScoutCloudLaunchContracts() async throws {
+    let goneBody = Data(#"{"error":{"code":"bot_computer_gone","message":"Gone."}}"#.utf8)
+    let failure = cloudServerFailure(status: 409, body: goneBody)
+    guard case .refused(let code, _, _) = failure else {
+      return XCTFail("Expected .refused for bot_computer_gone, got \(failure)")
+    }
+    XCTAssertEqual(code, CloudRefusalCode.botComputerGone)
+
+    let personBody = await SyncService.botCloudLaunchBody(
+      botId: "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      name: "Triage",
+      projectOrigin: "github.com/acme/app",
+      madeByPerson: true,
+      launchId: "launch-bot-1",
+      clientSendId: "send-1"
+    )
+    let personJson = try JSONSerialization.jsonObject(with: JSONEncoder().encode(personBody)) as? [String: Any]
+    XCTAssertEqual(personJson?["kind"] as? String, "bot")
+    let adProof = personJson?["adProof"] as? [String: String]
+    XCTAssertEqual(adProof?["chatId"], "launch-bot-1")
+    XCTAssertEqual(adProof?["messageId"], "send-1")
+
+    let agentBody = await SyncService.botCloudLaunchBody(
+      botId: "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      name: "Triage",
+      projectOrigin: nil,
+      madeByPerson: false,
+      launchId: "launch-bot-2",
+      clientSendId: "send-2"
+    )
+    let agentJson = try JSONSerialization.jsonObject(with: JSONEncoder().encode(agentBody)) as? [String: Any]
+    XCTAssertNil(agentJson?["adProof"], "agent-created scout must never carry person adProof")
+
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [CloudAccountStubProtocol.self]
+    var client = CloudServerClient(baseURL: URL(string: "https://account.test")!, token: "token")
+    client.session = URLSession(configuration: configuration)
+    CloudAccountStubProtocol.reset()
+    CloudAccountStubProtocol.answer = Data(#"""
+    {"launches":[
+      {"launchId":"chat-1","state":"making","kind":"chat"},
+      {"launchId":"bot-other","state":"joining","kind":"bot","bot":{"botId":"bot_bbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      {"launchId":"bot-mine","state":"joining","kind":"bot","bot":{"botId":"bot_aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+    ]}
+    """#.utf8)
+    let active = try await client.activeBotLaunches(botId: "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa")
+    XCTAssertEqual(active.map(\.launchId), ["bot-mine"])
+    XCTAssertTrue(CloudAccountStubProtocol.request?.url?.query?.contains("botId=bot_aaaaaaaaaaaaaaaaaaaaaaaaaa") == true)
+  }
 }

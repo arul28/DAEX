@@ -36009,7 +36009,19 @@ async function runServe(
   // The install runs off the boot path, so on a cloud computer a turn that
   // comes first waits for its gate instead of starting with no sign-in written.
   if (!providerLoginStaticOff && isAdeCloudComputer()) holdProviderLoginGate();
-  void import("./services/account/brainProviderLoginSync").then(({ installBrainProviderLoginSync }) => installBrainProviderLoginSync({
+  // Claude passes register their gate hook before the sign-in sync releases the boot hold.
+  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
+    staticOff: providerLoginStaticOff,
+    adeDir: layout.adeDir,
+    secretsDir: layout.secretsDir,
+    logger: headlessProjectLogger,
+  })).catch((error: unknown) => {
+    headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });
+  });
+  void Promise.all([
+    import("./services/account/brainProviderLoginSync"),
+    claudePassInstallReady,
+  ]).then(([{ installBrainProviderLoginSync }]) => installBrainProviderLoginSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
     secretsDir: layout.secretsDir,
@@ -36019,16 +36031,16 @@ async function runServe(
     endProviderLoginGateHold();
     headlessProjectLogger.warn("provider_login.install_failed", { name: error instanceof Error ? error.name : "unknown" });
   });
-  // Claude passes use the sign-in sync's hooks (its pass, its gate, its
-  // status). The same fixed conditions turn both off; the boot token then stays.
-  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
-    staticOff: providerLoginStaticOff,
-    adeDir: layout.adeDir,
-    secretsDir: layout.secretsDir,
-    logger: headlessProjectLogger,
-  })).catch((error: unknown) => {
-    headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });
-  });
+  // Warm connected apps cache as soon as account sign-in is ready (without waiting for an action call).
+  if (!embedded) {
+    void Promise.all([
+      import("../../desktop/src/main/services/adeActions/registry"),
+      import("../../desktop/src/main/services/chat/mcpRegistryLaunch"),
+    ]).then(([{ scheduleComposioStartupWarm }, { registerComposioAppsWarm }]) => {
+      const warm = scheduleComposioStartupWarm({ accountAuthService: brainAccountAuthService, logger: headlessProjectLogger });
+      registerComposioAppsWarm(layout.adeDir, warm);
+    }).catch(() => undefined);
+  }
   // Both profiles get it. An embedded runtime is exactly the case that needs
   // it most: the embedder's first screen asks "which CLIs do you have", and
   // without this it would have to write that detection itself.
@@ -36203,6 +36215,15 @@ async function runServe(
     runtimeForDelivery?(): Promise<import("./bootstrap").AdeRuntime>;
     busyFacts(): Promise<Pick<import("./services/power/cloudKeepAwake").CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">>;
   } | null = null;
+  let botTextingNextWakeAt: (() => number | null) | null = null;
+  let markBootMachineKeyReady!: () => void;
+  const bootMachineKeyReady = new Promise<void>((resolve) => {
+    markBootMachineKeyReady = resolve;
+  });
+  let markFirstRoutePublished!: () => void;
+  const firstRoutePublished = new Promise<void>((resolve) => {
+    markFirstRoutePublished = resolve;
+  });
   /** Cross-scope outbox, for cloud sleep holds and immediate post-wake pump (set once built). */
   let crossScopeChatsForPower: Pick<import("./services/chat/crossScopeChats").CrossScopeChats, "hasActiveDeliveries" | "pump" | "nextRemoteRetryAt"> | null = null;
   /** The DAEX Scouts sync host, for the brain's projectless sync ingress (set once built). */
@@ -36542,10 +36563,14 @@ async function runServe(
         cloudActivityReporter?.noteAgents(facts);
         // A timer soon keeps it awake too (keep-awake adds "schedule"); a later
         // one goes to the account server, which wakes the machine for it.
+        const textingWakeAt = botTextingNextWakeAt?.() ?? null;
+        const combinedNextWakeAt = nextWakeAt != null && textingWakeAt != null
+          ? Math.min(nextWakeAt, textingWakeAt)
+          : (nextWakeAt ?? textingWakeAt);
         return {
           busy: busy || opening,
           reasons: opening ? [...reasons, "unknown"] : reasons,
-          nextWakeAt,
+          nextWakeAt: combinedNextWakeAt,
           waitingOnPerson,
           laneSetups: facts.laneSetups ?? 0,
         };
@@ -36920,6 +36945,17 @@ async function runServe(
         onWoke: () => {
           if (liftCloudSleepFreeze()) headlessProjectLogger.info("cloud.sleep_freeze_lifted", { at: "woke" });
           cloudRest?.drain("woke");
+          // Pull fresh account vault, settings, MCP OAuth renewals and connected apps without blocking drain.
+          if (syncEnabled) {
+            const stores = machineAccountStoresForRecords();
+            void Promise.all([
+              stores.vault.sync().catch(() => undefined),
+              stores.settings.sync().catch(() => undefined),
+            ]).then(() => import("../../desktop/src/main/services/mcp/mcpOAuthRenewal").then(({ triggerHeadlessMcpOAuthRenewal }) => triggerHeadlessMcpOAuthRenewal())).catch(() => undefined);
+          }
+          void import("../../desktop/src/main/services/chat/mcpRegistryLaunch")
+            .then(({ triggerComposioAppsWarm }) => triggerComposioAppsWarm(layout.adeDir, { force: true }))
+            .catch(() => undefined);
           // Flush any cross-scope / cross-machine child or scout completions
           // queued before sleep without waiting for the 30 s pump tick.
           void crossScopeChatsForPower?.pump();
@@ -38085,6 +38121,7 @@ async function runServe(
     return null;
   });
   botsScopeForTimers = scouts?.botsScope ?? null;
+  botTextingNextWakeAt = scouts ? () => scouts.router.textingNextWakeAt() : null;
   botsSyncHost = scouts?.syncHost ?? null;
   botsChatRoot = scouts ? { projectId: scouts.projectId, rootPath: scouts.botsStateRoot } : null;
   let cloudBootLaunchId: string | null = null;
@@ -38895,6 +38932,11 @@ async function runServe(
         localDeviceId: scouts.localDeviceId,
         localMachineKey: thisMachineKey,
         stateDir: scouts.stateDir,
+        cloudApi: accountCloudApi,
+        waitReady: () => Promise.all([
+          bootMachineKeyReady,
+          ...(syncEnabled ? [firstRoutePublished] : []),
+        ]).then(() => undefined),
         logger: headlessProjectLogger,
       });
     }
@@ -39384,6 +39426,7 @@ async function runServe(
       onAccountSignedIn: (status) => {
         syncAccountAnalyticsIdentity(status, brainProductAnalytics);
       },
+      onMachineKeyRecorded: () => markBootMachineKeyReady(),
       directoryBaseUrl: getSharedAccountDirectoryBaseUrl,
       clerkIssuer: () => getSharedAccountAttestationConfig().issuer,
       projectRegistry,
@@ -39513,6 +39556,8 @@ async function runServe(
         });
       },
     });
+  } else {
+    markBootMachineKeyReady();
   }
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
@@ -41124,6 +41169,7 @@ async function runServe(
         // Only with sync on: a brain started with --no-sync keeps the account
         // list out of it, like every other account store.
         onPublished: (event) => {
+          if ((event.reachableEndpointCount ?? 0) > 0) markFirstRoutePublished();
           if (syncEnabled) getAccountProjectSync().afterHeartbeat(event);
           // A computer this account removed or wiped may still hold a pairing
           // with this one. Drop it, and close it if it is connected.

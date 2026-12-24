@@ -83,6 +83,15 @@ export type ChatRuntimeScope = ChatMachineScope & {
   computerGone: boolean;
   /** `false` when the host reports no live provider runtime for this chat; `undefined` when unknown. */
   runtimeAlive: boolean | undefined;
+  /**
+   * The computer a card in this chat acts on: a sign-in, a saved value, a
+   * settings page. `pin`, except in a scout's chat, whose calls go through its
+   * home's API and which has no pin: its page names the home here
+   * (`ChatPaneScope.home`), null while that home is not connected.
+   */
+  homePin: OpenProjectBinding | null;
+  /** The computer a fact in this chat is about (its size, its link): `binding`, or a scout's home. */
+  homeBinding: OpenProjectBinding | null;
 };
 
 const FALLBACK_SCOPE: ChatRuntimeScope = {
@@ -94,6 +103,8 @@ const FALLBACK_SCOPE: ChatRuntimeScope = {
   machineRests: false,
   computerGone: false,
   runtimeAlive: undefined,
+  homePin: null,
+  homeBinding: null,
   lane: null,
   laneWorktreePath: null,
   rootPath: null,
@@ -338,6 +349,8 @@ export type ChatRuntimeScopeProviderProps = {
   computerGone?: boolean;
   /** Host runtime liveness for this chat (`selectedSession?.runtimeAlive`). */
   runtimeAlive?: boolean;
+  /** A scout's home (null: not connected). Absent for every chat that has a pin of its own. */
+  home?: OpenProjectBinding | null;
   children: React.ReactNode;
 };
 
@@ -349,12 +362,21 @@ export function ChatRuntimeScopeProvider({
   machineRests = false,
   computerGone = false,
   runtimeAlive,
+  home,
   children,
 }: ChatRuntimeScopeProviderProps) {
   const machineScope = useChatRuntimeScopeForPin(pin, laneId, binding);
   const scope = useMemo(
-    () => ({ ...machineScope, sessionId, machineRests, computerGone, runtimeAlive }),
-    [computerGone, machineRests, machineScope, runtimeAlive, sessionId],
+    () => ({
+      ...machineScope,
+      sessionId,
+      machineRests,
+      computerGone,
+      runtimeAlive,
+      homePin: home === undefined ? machineScope.pin : home,
+      homeBinding: home === undefined ? machineScope.binding : home,
+    }),
+    [computerGone, home, machineRests, machineScope, runtimeAlive, sessionId],
   );
   return (
     <ChatRuntimeScopeContext.Provider value={scope}>

@@ -319,4 +319,31 @@ describe("texting a scout", () => {
     expect(w.relay.delivered).toHaveLength(before);
     expect(w.said().filter((line) => line.includes("the most there are"))).toHaveLength(1);
   });
+
+  it("wakes a resting cloud scout computer on text when it has no event wake registered", async () => {
+    const w = world();
+    w.env.AGENT37_API_KEY = "provider-key";
+    const started: string[] = [];
+    const baseFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/instances/inst-scout-1/start") && init?.method === "POST") {
+        started.push(url);
+        return new Response(JSON.stringify({ id: "inst-scout-1", status: "running" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return await baseFetch(input, init);
+    });
+    w.db.exec("insert into cloud_accounts (user_id, plan, included_milli, used_milli, period_start, period_end, created_at, updated_at) values ('user_a', 'paid', 100000, 0, ?, ?, ?, ?)", NOW, NOW + 30 * DAY, NOW, NOW);
+    w.db.exec("insert into cloud_computers (instance_id, user_id, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('inst-scout-1', 'user_a', 'Rex', 'default', 2, 4, 20, 0, 'sleeping', ?, ?)", NOW - MINUTE, NOW - DAY);
+    w.db.exec("insert into cloud_bot_computers (instance_id, user_id, bot_id, launched, created_at) values ('inst-scout-1', 'user_a', ?, 1, ?)", BOT, NOW - DAY);
+    await w.turnOn();
+    await w.text("wake up", { now: NOW + MINUTE });
+    expect(started).toHaveLength(1);
+
+    // Once subscribed to `hooks-account:<user>`, the fallback wake skips to avoid double-waking.
+    w.db.exec("update cloud_computers set status = 'sleeping' where instance_id = 'inst-scout-1'");
+    w.db.exec("insert into cloud_event_wakes (instance_id, topic, user_id, updated_at) values ('inst-scout-1', 'hooks-account:user_a', 'user_a', ?)", NOW + 2 * MINUTE);
+    await w.text("already subscribed", { now: NOW + 3 * MINUTE });
+    expect(started).toHaveLength(1);
+  });
 });

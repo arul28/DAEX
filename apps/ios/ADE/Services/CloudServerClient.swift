@@ -27,9 +27,11 @@ enum ADECloudMachine {
 /// in contract.ts). The phone always shows the server's sentence; the code
 /// only decides the state (for example "out of hours" keeps reading on).
 enum CloudRefusalCode {
+  static let botComputerGone = "bot_computer_gone"
+
   static let all: Set<String> = [
     "account_blocked", "out_of_hours", "over_plan_disk", "too_many_awake",
-    "computer_deleting", "computer_deleted", "unavailable", "update_in_progress",
+    "computer_deleting", "computer_deleted", "bot_computer_gone", "unavailable", "update_in_progress",
     "update_needed", "computer_busy", "creates_paused", "rate_limited",
     "needs_paid_plan", "disk_limit", "over_plan_limits", "git_credential_missing",
     "github_app_not_installed", "template_unset", "template_unavailable",

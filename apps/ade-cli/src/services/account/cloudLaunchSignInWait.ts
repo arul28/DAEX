@@ -5,6 +5,10 @@
  * chat starts.
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import type {
   CloudLaunchRecord,
   CloudLaunchSignIn,
@@ -69,7 +73,47 @@ export type ReadCliSignIns = (options: { force: boolean }) => Promise<Array<{ cl
  * cloud computer downloads them at the first turn, so before that their
  * signed-out state reads `missing` here, not `unknown`.
  */
-const CLI_SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(["copilot", "grok", "kimi", "muse", "droid", "devin", "qwen"]);
+const CLI_SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(["copilot", "grok", "kimi", "muse", "droid", "devin", "qwen", "antigravity"]);
+
+function envHomeDir(env: NodeJS.ProcessEnv): string {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || (env === process.env ? os.homedir() : "");
+}
+
+function readJsonObjectSync(filePath: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasCarriedCursorSignIn(env: NodeJS.ProcessEnv): boolean {
+  const home = envHomeDir(env);
+  if (!home) return false;
+  const auth = readJsonObjectSync(path.join(home, ".cursor", "sdk", "auth.json"));
+  return typeof auth?.apiKey === "string" && auth.apiKey.trim().length > 0;
+}
+
+function hasCarriedPiSignIn(env: NodeJS.ProcessEnv): boolean {
+  const home = envHomeDir(env);
+  const piDir = env.PI_CODING_AGENT_DIR?.trim() || (home ? path.join(home, ".pi", "agent") : "");
+  if (!piDir) return false;
+  const auth = readJsonObjectSync(path.join(piDir, "auth.json"));
+  return Boolean(auth && Object.keys(auth).length > 0);
+}
+
+async function hasCarriedOpenCodeSignIn(env: NodeJS.ProcessEnv): Promise<boolean> {
+  if (env !== process.env && !env.ADE_HOME?.trim() && !env.DAEX_HOME?.trim() && !envHomeDir(env)) return false;
+  try {
+    const { readOpenCodeSignedInProviderIds, resolveAdeOpenCodeDbPath } = await import(
+      "../../../../desktop/src/main/services/opencode/openCodeCredentials"
+    );
+    return readOpenCodeSignedInProviderIds(resolveAdeOpenCodeDbPath(env)).length > 0;
+  } catch {
+    return false;
+  }
+}
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -116,12 +160,16 @@ export function createProviderReady(detectAuth: DetectAuth, env: NodeJS.ProcessE
       if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
     }
     const auth = await detectAuth({ force: options?.fresh === true, skipCliAuthProbe: true });
-    // OpenCode and Pi read an OpenRouter key, and the other model keys too.
+    // OpenCode and Pi read an OpenRouter key, other model keys, or carried on-disk logins.
     if (row?.accountSignIn === "openrouter") {
-      return auth.some((entry) => entry.type === "api-key" || entry.type === "openrouter") ? "ready" : "missing";
+      if (auth.some((entry) => entry.type === "api-key" || entry.type === "openrouter")) return "ready";
+      if (provider === "opencode" && (await hasCarriedOpenCodeSignIn(env))) return "ready";
+      if (provider === "pi" && hasCarriedPiSignIn(env)) return "ready";
+      return "missing";
     }
     if (provider === "cursor") {
-      return auth.some((entry) => entry.type === "api-key" && /cursor/i.test(entry.provider)) ? "ready" : "missing";
+      if (auth.some((entry) => entry.type === "api-key" && /cursor/i.test(entry.provider))) return "ready";
+      return hasCarriedCursorSignIn(env) ? "ready" : "missing";
     }
     const cli = auth.find((entry) => entry.type === "cli-subscription" && entry.cli === provider);
     if (cli?.type !== "cli-subscription") return "unknown";

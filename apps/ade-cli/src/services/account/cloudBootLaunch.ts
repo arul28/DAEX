@@ -1331,6 +1331,8 @@ export type CloudBootLaunchHost = {
   holdCloudWork: HoldCloudWork | null;
   /** Told when the provider sign-in wait begins and ends (`CloudComputerRest.noteSignInWait`). */
   onSignInWait?: (waiting: boolean) => void;
+  /** Called once `recordCloudMachineKey` finishes (or boot launch exits early), so scout home claim can publish safely. */
+  onMachineKeyRecorded?: () => void;
   /** An automation's run (C9): resolves when the run's chat ends (`CloudBootLaunchDeps.waitForChatEnd`). */
   waitForChatEnd?: CloudBootLaunchDeps["waitForChatEnd"];
   /** A chat whose provider isn't signed in waits for the person's sign-in (`CloudBootLaunchDeps`). */
@@ -1387,6 +1389,16 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
  */
 export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: string | null }, host: CloudBootLaunchHost): void {
   const { logger } = host;
+  let machineKeyNotified = false;
+  const notifyMachineKeyRecorded = (): void => {
+    if (machineKeyNotified) return;
+    machineKeyNotified = true;
+    try {
+      host.onMachineKeyRecorded?.();
+    } catch {
+      // Best effort.
+    }
+  };
   void (async () => {
     const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }, { markCloudComputerCheckout }] = await Promise.all([
       import("../../../../desktop/src/shared/cloudApiClient"),
@@ -1504,6 +1516,8 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
           else logger.warn("cloud_boot_launch.machine_key_missing", { launchId: launchEnv.launchId });
         })().catch((error: unknown) => {
           logger.warn("cloud_boot_launch.machine_key_record_failed", { error: errorText(error) });
+        }).finally(() => {
+          notifyMachineKeyRecorded();
         });
         await Promise.all([sleepSetup, recordKey]);
       },
@@ -1513,5 +1527,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
     });
   })().catch((error: unknown) => {
     logger.warn("cloud_boot_launch.failed", { error: errorText(error) });
+  }).finally(() => {
+    notifyMachineKeyRecorded();
   });
 }

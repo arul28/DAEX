@@ -70,18 +70,35 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 type QueuedSendEntry = {
   seq: number;
   sessionId: string | null;
+  /** The raised hand (`needsYouMark`) the scout had when the message went. */
+  needsYou: string | null;
   at: number;
 };
 
 const QUEUED_SEND_MAX_AGE_MS = 10 * 60_000;
 
-/** Sends kept by the account's queue for a resting DAEX Cloud scout: "on its way" until its reply lands or it moves. */
+/**
+ * Sends kept by the account's queue for a resting DAEX Cloud scout: "on its
+ * way" until a turn takes it (`working`, or the page sees the turn), its reply
+ * comes, the scout asks for the person, or it moves.
+ */
 const queuedSends = new Map<BotId, QueuedSendEntry>();
+/** Cloud scouts whose computer did not start: their message waits for a Retry or a Cancel, not for a computer. */
+const failedStarts = new Set<BotId>();
+
+/** Which raised hand this is: a new one is a new value. Null: it needs nobody. */
+function needsYouMark(status: BotStatus | null | undefined): string | null {
+  return status?.needsYou ? status.needsYouSince ?? "raised" : null;
+}
 
 function shouldClearQueuedSend(entry: QueuedSendEntry, bot: BotSummary | undefined, now = Date.now()): boolean {
   if (!bot) return true;
   if (bot.home?.kind !== "cloud") return true;
   if (bot.status?.working === true) return true;
+  // A turn that failed at once (a missing sign-in) posts no reply and can end
+  // between two status rows; the hand it raised says the message got there.
+  const needsYou = needsYouMark(bot.status);
+  if (needsYou && needsYou !== entry.needsYou) return true;
   const replySeq = bot.status?.lastReplySeq ?? 0;
   if (replySeq > entry.seq) return true;
   // A fresh cloud home starts its session counter at 1 even if the scout's
@@ -267,6 +284,7 @@ export function refreshBots(): Promise<void> {
 
 registerAccountOwnedCache("botsStore", () => {
   queuedSends.clear();
+  failedStarts.clear();
   emit({ ids: EMPTY_IDS, byId: new Map(), load: "idle", message: null, badges: { needsYou: 0, unread: 0 }, pins: EMPTY_PINS, groups: EMPTY_GROUPS, merged: EMPTY_MERGED, deleted: EMPTY_DELETED });
   // A mounted screen reads the new account's scouts.
   if (listeners.size > 0) scheduleRead();
@@ -462,6 +480,7 @@ export function noteBotSendQueued(botId: BotId): void {
   queuedSends.set(botId, {
     seq: bot?.status?.lastReplySeq ?? 0,
     sessionId: bot?.status?.sessionId ?? null,
+    needsYou: needsYouMark(bot?.status),
     at: Date.now(),
   });
   if (!bot) return;
@@ -471,9 +490,25 @@ export function noteBotSendQueued(botId: BotId): void {
   emit({ ...snapshot, byId });
 }
 
-/** Takes back "on its way" for a send that failed before anything kept it. */
+/** Ends "on its way": a turn took the message, or the send failed before anything kept it. */
 export function forgetBotSendQueued(botId: BotId): void {
   if (!queuedSends.delete(botId)) return;
+  const bot = snapshot.byId.get(botId);
+  if (!bot) return;
+  const byId = new Map(snapshot.byId);
+  byId.set(botId, { ...bot });
+  emit({ ...snapshot, byId });
+}
+
+/** Whether this cloud scout's computer did not start, so its row does not say it still starts. */
+export function isBotStartFailed(botId: BotId): boolean {
+  return failedStarts.has(botId);
+}
+
+export function noteBotStartFailed(botId: BotId, failed: boolean): void {
+  if (failedStarts.has(botId) === failed) return;
+  if (failed) failedStarts.add(botId);
+  else failedStarts.delete(botId);
   const bot = snapshot.byId.get(botId);
   if (!bot) return;
   const byId = new Map(snapshot.byId);

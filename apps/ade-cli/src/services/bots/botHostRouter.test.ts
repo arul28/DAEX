@@ -495,4 +495,119 @@ describe("asks kept for a resting cloud home", () => {
     expect(isExpectedOutcome(new Error("This scout has no chat yet. Open it once to start one."))).toBe(true);
     expect(isExpectedOutcome(new Error("Refusing to access DAEX runtime paths"))).toBe(true);
   });
+
+  it("handles gone cloud computer relaunch, adProof, per-message cancel, and retry preservation", async () => {
+    const { CLOUD_BOT_COMPUTER_GONE_CODE } = await import("../../../../account-directory/src/cloud/contract");
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const deadHome = cloudHome({ instanceId: "i-dead", deviceId: "device-dead", machineKey: "machine-dead" });
+    const startLaunchCalls: Array<Record<string, unknown>> = [];
+    let failLaunch: Error | null = null;
+    let launchState: string = "starting";
+    const sendChatMessage = vi.fn(async () => {
+      throw Object.assign(new Error("gone"), { code: CLOUD_BOT_COMPUTER_GONE_CODE });
+    });
+    const startLaunch = vi.fn(async (args: Record<string, unknown>) => {
+      startLaunchCalls.push(args);
+      if (failLaunch) throw failLaunch;
+      return { launchId: args.launchId, state: "starting" };
+    });
+    const launchStatus = vi.fn(async (id: string) => ({ launchId: id, state: launchState }));
+    const { router, registry, bots } = setup(
+      [{ id: SCOUT, home: deadHome, status: { sessionId: "old-chat" } }],
+      null,
+      { cloudApi: { sendChatMessage, startLaunch, launchStatus } },
+    );
+    registry.write.mockImplementation(async (writes: unknown[]) => {
+      for (const w of writes as Array<{ part: string; botId: BotId; value: BotHome }>) {
+        if (w.part === "home") bots.get(w.botId)!.home = w.value;
+      }
+    });
+
+    // 409 cloud_bot_computer_gone resets home to pending cloud and launches with adProof for person's start.
+    const first = await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-a" } },
+      person,
+    );
+    expect(first).toMatchObject({ started: true, launchId: "launch-a" });
+    expect(bots.get(SCOUT)!.home).toMatchObject({ kind: "cloud", instanceId: null, deviceId: null, machineKey: null });
+    expect(startLaunchCalls[0]).toMatchObject({ launchId: "launch-a", kind: "bot", adProof: { chatId: "launch-a", messageId: "send-1" } });
+
+    // Second held message while booting shares the live launch and is listed with clientSendId.
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "Second msg", clientSendId: "send-2", launchId: "launch-a" } },
+      person,
+    );
+    expect(startLaunchCalls).toHaveLength(1);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [
+        { text: "First msg", clientSendId: "send-1" },
+        { text: "Second msg", clientSendId: "send-2" },
+      ],
+    });
+
+    // Retrying an already-held start with a new launchId keeps it held (and its order) if the new launch fails immediately.
+    launchState = "failed";
+    failLaunch = new Error("quota");
+    await expect(router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-b" } },
+      person,
+    )).rejects.toThrow("quota");
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [
+        { text: "First msg", clientSendId: "send-1" },
+        { text: "Second msg", clientSendId: "send-2" },
+      ],
+    });
+
+    // Cancelling one clientSendId removes only that entry and reports left: 1; cancelling all clears the rest.
+    failLaunch = null;
+    launchState = "starting";
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-c" } },
+      person,
+    );
+    expect(await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "send-2" } }, person))
+      .toEqual({ cancelled: true, removed: 1, left: 1 });
+    expect(await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person))
+      .toEqual({ cancelled: true, removed: 1, left: 0 });
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+
+    // Agent ask never carries adProof on its relaunch.
+    bots.get(SCOUT)!.home = deadHome;
+    await router.port.ask(cloudAsk("ask-no-proof"));
+    expect(startLaunchCalls.at(-1)?.adProof).toBeUndefined();
+  });
+
+  it("keeps lastReplySeq monotonic across moves and delivers held asks when moved to an online machine", async () => {
+    const pendingHome = cloudHome({ instanceId: null, deviceId: null, machineKey: null });
+    const { router, bridgeCall, registry, bots } = setup(
+      [{ id: SCOUT, home: pendingHome }],
+      null,
+      { cloudApi: { startLaunch: vi.fn(async () => ({ launchId: "l-move" })) } },
+    );
+
+    // Queue an ask and a personStart while pending cloud, then move the scout to an online machine.
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    await router.port.ask(cloudAsk("ask-move"));
+    await router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Wait for me", clientSendId: "p-move" } }, person);
+    bots.get(SCOUT)!.home = machineHome(THERE);
+    await router.flushDeferred();
+    expect(bridgeCall).toHaveBeenCalledWith(expect.objectContaining({ machine: "machine-there", params: expect.objectContaining({ method: "ask" }) }));
+    // Person's held start stays kept rather than dropped when moved to a remote machine.
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [{ text: "Wait for me", clientSendId: "p-move" }],
+    });
+
+    // Status seq never goes backwards across moves when the new home writes a lower local count.
+    bots.get(SCOUT)!.home = machineHome(HERE);
+    (bots.get(SCOUT) as { readSeq?: number }).readSeq = 5;
+    (bots.get(SCOUT) as { status?: Record<string, unknown> }).status = { sessionId: "old-s", lastReplySeq: 5, lastReplyAt: "2026-12-03T00:00:00.000Z" };
+    let emitStatus!: (botId: BotId, status: { sessionId: string; lastReplySeq?: number; lastReplyAt?: string; state?: "idle" | "working" }) => void;
+    router.attachChatService({ onBotStatusChange: (cb) => { emitStatus = cb as never; return () => {}; } });
+    emitStatus(SCOUT, { sessionId: "new-s", lastReplySeq: 1, lastReplyAt: "2026-12-03T01:00:00.000Z", state: "idle" });
+    await vi.waitFor(() => expect(registry.write).toHaveBeenCalled());
+    const written = (registry.write.mock.calls.at(-1)?.[0] as Array<{ part: string; value: { lastReplySeq?: number } }>)
+      .find((w) => w.part === "status");
+    expect(written?.value.lastReplySeq).toBeGreaterThan(5);
+  });
 });

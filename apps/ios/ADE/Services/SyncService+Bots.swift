@@ -1220,6 +1220,7 @@ extension SyncService {
 
   /// Read-only or non-waking `bots.call` methods that must NEVER wake a resting
   /// DAEX Cloud scout computer (mirrors desktop `BOTS_CALL_NON_WAKING_METHODS`).
+  /// Intentional user actions (sending files, dismissing a pending card) are omitted so they wake.
   private static let nonWakingBotCallMethods: Set<String> = [
     "getState", "getIdentity", "getMemory", "getSkill", "searchMemoryArchive",
     "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
@@ -1230,10 +1231,14 @@ extension SyncService {
     "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren",
     "chat.getImageDataUrl", "chat.getContextUsage", "chat.listOutputs",
     "chat.listProof", "chat.readProof",
-    "chat.interrupt", "chat.dismissPendingInput", "chat.cancelStart",
-    "chat.heldStart", "chat.saveTempAttachment", "chat.terminalResize",
+    "chat.interrupt", "chat.cancelStart",
+    "chat.heldStart", "chat.terminalResize",
     "chat.terminalDispose", "chat.warmupModel", "chat.prewarmDraft",
   ]
+
+  /// Provisioning a scout's DAEX Cloud computer through a connected Mac can take
+  /// several minutes (matching desktop `BOTS_CALL_START_SCOUT_TIMEOUT_MS`).
+  static let startScoutTimeoutNanoseconds: UInt64 = 12 * 60 * 1_000_000_000
 
   /// Sends one `bots.call` to the scout's home and answers what it answered.
   ///
@@ -1254,18 +1259,21 @@ extension SyncService {
     allowWake: Bool? = nil
   ) async throws -> Any {
     let payload: [String: Any] = ["botId": bot.id, "method": method, "args": args]
+    let isStartScout = method == "chat.startScout"
+    let effectiveTimeout = timeoutNanoseconds ?? (isStartScout ? Self.startScoutTimeoutNanoseconds : nil)
+    let disconnectOnTimeout = !isStartScout
     let view = botHomeView(bot)
     switch view.kind {
     case .none:
       throw BotRegistryRefusal(message: "\(Brand.name) doesn't know which computer \(bot.name) lives on, so it sent nothing. Choose its home in its settings.")
     case .machine:
       guard let fleetKey = view.fleetKey, view.live else { throw BotRegistryRefusal(message: botOfflineMessage(bot)) }
-      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
     case .cloud:
       if let fleetKey = view.fleetKey, view.live {
-        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
       }
-      if method == "chat.send", let queued = try await queueBotCloudSend(bot, view: view, args: args) {
+      if (method == "chat.send" || method == "chat.steer"), let queued = try await queueBotCloudSend(bot, view: view, args: args) {
         return queued
       }
       let mayWake = allowWake ?? !Self.nonWakingBotCallMethods.contains(method)
@@ -1276,13 +1284,13 @@ extension SyncService {
         let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userCommand
         let connected = await wakeCloudComputer(fleetKey: fleetKey, reason: reason)
         if connected || botFleetKeyIsLive(fleetKey) {
-          return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+          return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
         }
         throw BotRegistryRefusal(message: cloudWakeFailure(fleetKey: fleetKey) ?? "\(bot.name)'s \(Brand.cloudName) computer is starting. Try again in a minute.")
       }
-      // No computer yet: the first message starts it through any live brain.
-      if method == "chat.startScout", let brainKey = anyLiveBotsBrain() {
-        return try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: timeoutNanoseconds)
+      // No computer yet: start or cancel through any live brain.
+      if (method == "chat.startScout" || method == "chat.cancelStart"), let brainKey = anyLiveBotsBrain() {
+        return try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
       }
       throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is starting. Its chat opens once it's up.")
     }
@@ -1301,19 +1309,20 @@ extension SyncService {
   /// agent-facing words would be wrong here (desktop `botCallRouter.ts`).
   private static let userOnlyCardRefusal = "so only the user can answer it"
 
-  private func sendBotsCall(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
+  private func sendBotsCall(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool = true) async throws -> Any {
     do {
-      return try await sendBotsCallUnmapped(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+      return try await sendBotsCallUnmapped(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
     } catch let error where error.localizedDescription.contains(Self.userOnlyCardRefusal) {
       throw BotRegistryRefusal(message: "\(Brand.name) on that computer is too old to take your answer to this card. Update it, then answer again.")
     }
   }
 
-  private func sendBotsCallUnmapped(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
+  private func sendBotsCallUnmapped(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool = true) async throws -> Any {
     if fleetKey == focusedMachineKey {
       return try await sendCommand(
         action: "bots.call",
         args: payload,
+        disconnectOnTimeout: disconnectOnTimeout,
         timeoutNanoseconds: timeoutNanoseconds,
         attemptedLiveFailurePolicy: .preserveForManualRetry,
         queueWhenOffline: false
@@ -1322,6 +1331,7 @@ extension SyncService {
     return try await sendCommand(
       action: "bots.call",
       args: payload,
+      disconnectOnTimeout: disconnectOnTimeout,
       timeoutNanoseconds: timeoutNanoseconds,
       targetProjectId: syncFleetMarkedProjectId(machineKey: fleetKey, projectId: ""),
       attemptedLiveFailurePolicy: .preserveForManualRetry,
@@ -1363,9 +1373,13 @@ extension SyncService {
     let extras = args.filter { $0.key != "text" && $0.key != "sessionId" && $0.key != "clientSendId" && !($0.value is NSNull) }
     guard extras.isEmpty else { return nil }
     let messageId = (args["clientSendId"] as? String) ?? UUID().uuidString
-    switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: chatId, messageId: messageId, text: text, using: self) {
+    switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: chatId, messageId: messageId, text: text, isBotChat: true, using: self) {
     case .queued:
       return ["queued": true, "messageId": messageId, "wake": ["state": "waking", "launchId": NSNull()]]
+    case .botComputerGone:
+      try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
+      let launchValue: Any = BotsStore.shared.heldFirstMessage(for: bot.id)?.launchId ?? NSNull()
+      return ["queued": true, "messageId": messageId, "wake": ["state": "launching", "launchId": launchValue]]
     case .refused(let message), .failed(let message):
       throw BotRegistryRefusal(message: message)
     case .routeMissing:
@@ -1373,20 +1387,84 @@ extension SyncService {
     }
   }
 
+  /// Builds the `POST /cloud/launches` body for a scout's DAEX Cloud computer.
+  /// Person-made scouts include `adProof` keyed to the launch and message id so
+  /// Pricing v3 allows Free Small starts at 0 credits.
+  static func botCloudLaunchBody(
+    botId: String,
+    name: String,
+    projectOrigin: String?,
+    madeByPerson: Bool,
+    launchId: String,
+    clientSendId: String?
+  ) -> RemoteJSONValue {
+    var botBody: [String: RemoteJSONValue] = ["botId": .string(botId), "name": .string(name)]
+    if let origin = projectOrigin.flatMap({ nonEmptyTrimmed($0) }) { botBody["projectOrigin"] = .string(origin) }
+    var body: [String: RemoteJSONValue] = [
+      "launchId": .string(launchId),
+      "kind": .string("bot"),
+      "bot": .object(botBody),
+    ]
+    if madeByPerson {
+      body["madeBy"] = .object(["kind": .string("person")])
+      if let messageId = nonEmptyTrimmed(clientSendId) {
+        body["adProof"] = .object([
+          "chatId": .string(launchId),
+          "messageId": .string(messageId),
+        ])
+      }
+    }
+    return .object(body)
+  }
+
   /// Starts a cloud scout's own computer from the phone (`POST /cloud/launches`,
-  /// `kind: "bot"`) when no brain is connected to do it. One live computer per
-  /// scout: the server answers the scout's live launch for a second start.
-  func startBotCloudComputer(_ bot: BotSummary) async throws {
+  /// `kind: "bot"`). One live computer per scout: the server answers the
+  /// scout's live launch for a second start.
+  @discardableResult
+  func startBotCloudComputer(
+    _ bot: BotSummary,
+    launchId: String = UUID().uuidString.lowercased(),
+    clientSendId: String? = nil
+  ) async throws -> CloudLaunchRecord {
     guard let client = await cloudServerClient() else {
       throw BotRegistryRefusal(message: "Sign in to \(Brand.name) to start \(bot.name)'s \(Brand.cloudName) computer.")
     }
-    var botBody: [String: RemoteJSONValue] = ["botId": .string(bot.id), "name": .string(bot.name)]
-    if let origin = bot.project?.origin { botBody["projectOrigin"] = .string(origin) }
-    _ = try await client.startLaunch(.object([
-      "launchId": .string(UUID().uuidString.lowercased()),
-      "kind": .string("bot"),
-      "bot": .object(botBody),
-    ]))
+    let body = Self.botCloudLaunchBody(
+      botId: bot.id,
+      name: bot.name,
+      projectOrigin: bot.project?.origin,
+      madeByPerson: bot.record.createdBy == .person,
+      launchId: launchId,
+      clientSendId: clientSendId
+    )
+    return try await client.startLaunch(body)
+  }
+
+  /// Replaces a scout's deleted cloud computer (C1): clears its stale home
+  /// target to an unassigned cloud home, holds the message on disk, and starts
+  /// a fresh `kind: "bot"` launch so the new computer claims the scout.
+  func relaunchDeletedCloudBot(_ bot: BotSummary, text: String, clientSendId: String) async throws {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer isn't there. Send a text message to start a new computer.")
+    }
+    let launchId = UUID().uuidString.lowercased()
+    try await BotsStore.shared.write(BotRegistryWrite(
+      part: .home,
+      botId: bot.id,
+      value: BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, chosenAt: BotRegistry.nowISO()).json
+    ))
+    BotsStore.shared.holdFirstMessage(trimmed, for: bot.id, launchId: launchId, clientSendId: clientSendId)
+    do {
+      let record = try await startBotCloudComputer(bot, launchId: launchId, clientSendId: clientSendId)
+      BotsStore.shared.updateFirstMessageLaunchId(record.launchId, for: bot.id)
+      BotsStore.shared.noteFirstMessageFailure(nil, for: bot.id)
+    } catch {
+      if case .computerLimit(let limit)? = error as? CloudServerClient.Failure {
+        CloudLaneActions.shared.showComputerLimit(limit)
+      }
+      BotsStore.shared.noteFirstMessageFailure(cloudServerFailureMessage(error), for: bot.id)
+    }
   }
 
   // MARK: The project's CTO
@@ -1506,6 +1584,18 @@ struct HeldFirstMessage: Codable, Equatable {
   var botId: String
   var text: String
   var heldAt: String
+  var launchId: String? = nil
+  var clientSendId: String? = nil
+  var failureMessage: String? = nil
+}
+
+/// Normal cloud-chat progress phrases for a scout whose cloud computer is starting or waking.
+func botCloudStartingPhrase(botName: String, hasComputer: Bool, launchState: String?, isLive: Bool) -> String {
+  if isLive { return "Starting \(botName)…" }
+  if launchState == "done" || launchState == "running" || launchState == "joined" {
+    return "Computer is awake · connecting…"
+  }
+  return hasComputer ? "Waking the computer…" : "Starting a new computer…"
 }
 
 /// The account's scouts, read from the relay. Account data: dropped on a
@@ -2058,54 +2148,119 @@ final class BotsStore: ObservableObject {
   }
 
   /// Holds a new cloud scout's first message until its computer is up.
-  func holdFirstMessage(_ text: String, for botId: String) {
+  func holdFirstMessage(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) {
     guard let owner = AccountService.shared.identity?.userId else { return }
+    let existing = heldFirstMessages.first { $0.botId == botId && $0.owner == owner }
+    let stableSendId = nonEmptyTrimmed(clientSendId)
+      ?? (existing?.text == text ? existing?.clientSendId : nil)
+      ?? UUID().uuidString.lowercased()
     var next = heldFirstMessages.filter { $0.botId != botId }
-    next.append(HeldFirstMessage(owner: owner, botId: botId, text: text, heldAt: BotRegistry.nowISO()))
+    next.append(HeldFirstMessage(
+      owner: owner,
+      botId: botId,
+      text: text,
+      heldAt: BotRegistry.nowISO(),
+      launchId: nonEmptyTrimmed(launchId) ?? existing?.launchId,
+      clientSendId: stableSendId,
+      failureMessage: nil
+    ))
     heldFirstMessages = next
     Self.writeHeld(next)
+  }
+
+  func heldFirstMessage(for botId: String) -> HeldFirstMessage? {
+    guard let owner = AccountService.shared.identity?.userId else { return nil }
+    return heldFirstMessages.first { $0.botId == botId && $0.owner == owner }
   }
 
   func hasHeldFirstMessage(for botId: String) -> Bool {
-    guard let owner = AccountService.shared.identity?.userId else { return false }
-    return heldFirstMessages.contains { $0.botId == botId && $0.owner == owner }
+    heldFirstMessage(for: botId) != nil
   }
 
-  /// Takes the held message off disk before it is sent, so it is sent once
-  /// and never twice: a send that fails is held again only when nothing left
-  /// the phone (`holdFirstMessage`); a quit mid-send drops it rather than
-  /// risk a second copy.
-  func takeFirstMessage(for botId: String) -> String? {
-    guard let owner = AccountService.shared.identity?.userId,
-          let held = heldFirstMessages.first(where: { $0.botId == botId && $0.owner == owner }) else { return nil }
-    let next = heldFirstMessages.filter { $0.botId != botId }
-    heldFirstMessages = next
-    Self.writeHeld(next)
-    return held.text
+  /// Removes any held or brain-sent first message for this scout (called only
+  /// after the home accepted the send, or when the user cancels or dismisses).
+  func clearFirstMessage(for botId: String) {
+    guard let owner = AccountService.shared.identity?.userId else { return }
+    let nextHeld = heldFirstMessages.filter { !($0.botId == botId && $0.owner == owner) }
+    if nextHeld != heldFirstMessages {
+      heldFirstMessages = nextHeld
+      Self.writeHeld(nextHeld)
+    }
+    let nextSent = sentFirstMessages.filter { !($0.botId == botId && $0.owner == owner) }
+    if nextSent != sentFirstMessages {
+      sentFirstMessages = nextSent
+      Self.writeHeld(nextSent, key: Self.sentKey)
+    }
   }
 
   /// Notes a first message a connected brain took (display only: nothing here sends it).
-  func noteFirstMessageSent(_ text: String, for botId: String) {
+  func noteFirstMessageSent(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) {
     guard let owner = AccountService.shared.identity?.userId else { return }
     let dayAgo = Date().addingTimeInterval(-24 * 60 * 60)
     var next = sentFirstMessages.filter { entry in
       entry.botId != botId && (Self.heldDate(entry.heldAt).map { $0 > dayAgo } ?? false)
     }
-    next.append(HeldFirstMessage(owner: owner, botId: botId, text: text, heldAt: BotRegistry.nowISO()))
+    next.append(HeldFirstMessage(
+      owner: owner,
+      botId: botId,
+      text: text,
+      heldAt: BotRegistry.nowISO(),
+      launchId: nonEmptyTrimmed(launchId),
+      clientSendId: nonEmptyTrimmed(clientSendId),
+      failureMessage: nil
+    ))
     sentFirstMessages = next
     Self.writeHeld(next, key: Self.sentKey)
   }
 
-  /// The first message on its way to a new cloud scout: held on this phone,
-  /// or taken by a connected brain (until the scout's chat exists, a day at most).
-  func firstMessageOnItsWay(for botId: String) -> String? {
+  /// Updates the launch id stored on the scout's held or brain-sent first message.
+  func updateFirstMessageLaunchId(_ launchId: String, for botId: String) {
+    guard let owner = AccountService.shared.identity?.userId, let clean = nonEmptyTrimmed(launchId) else { return }
+    if let index = heldFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
+      heldFirstMessages[index].launchId = clean
+      Self.writeHeld(heldFirstMessages)
+    }
+    if let index = sentFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
+      sentFirstMessages[index].launchId = clean
+      Self.writeHeld(sentFirstMessages, key: Self.sentKey)
+    }
+  }
+
+  /// Records or clears the failure sentence on the scout's held or brain-sent first message.
+  func noteFirstMessageFailure(_ message: String?, for botId: String) {
+    guard let owner = AccountService.shared.identity?.userId else { return }
+    if let index = heldFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
+      heldFirstMessages[index].failureMessage = message
+      Self.writeHeld(heldFirstMessages)
+    }
+    if let index = sentFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
+      sentFirstMessages[index].failureMessage = message
+      Self.writeHeld(sentFirstMessages, key: Self.sentKey)
+    }
+  }
+
+  /// The pending first message for a new or relaunching cloud scout: held on
+  /// this phone, or taken by a connected brain (until the scout's chat exists).
+  func pendingFirstMessage(for botId: String) -> HeldFirstMessage? {
     guard let owner = AccountService.shared.identity?.userId else { return nil }
-    if let held = heldFirstMessages.first(where: { $0.botId == botId && $0.owner == owner }) { return held.text }
+    if let held = heldFirstMessages.first(where: { $0.botId == botId && $0.owner == owner }) { return held }
     guard let sent = sentFirstMessages.first(where: { $0.botId == botId && $0.owner == owner }),
           let at = Self.heldDate(sent.heldAt), at > Date().addingTimeInterval(-24 * 60 * 60) else { return nil }
-    // Its chat exists (or answered): the chat itself shows the message from here.
-    if let bot = bot(botId), nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0 { return nil }
-    return sent.text
+    if let bot = bot(botId) {
+      let hasAssignedComputer: Bool = {
+        guard case let .cloud(instanceId, deviceId, machineKey, _, _) = bot.home else { return true }
+        return nonEmptyTrimmed(instanceId) != nil || nonEmptyTrimmed(deviceId) != nil || nonEmptyTrimmed(machineKey) != nil
+      }()
+      if hasAssignedComputer && (nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0) {
+        return nil
+      }
+    }
+    return sent
+  }
+
+  /// Text of the pending first message for a new or relaunching cloud scout.
+  func firstMessageOnItsWay(for botId: String) -> String? {
+    pendingFirstMessage(for: botId)?.text
   }
 
   /// `BotRegistry.nowISO()` writes fractional seconds.

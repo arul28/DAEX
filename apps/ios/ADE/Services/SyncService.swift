@@ -21964,9 +21964,21 @@ final class SyncService: ObservableObject {
        let key = chatThreadKey(for: sessionId),
        let accountKey = savedCloudChatAccountKey(forThreadKey: key) {
       let messageId = (args["clientSendId"] as? String) ?? UUID().uuidString
-      switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: key.sessionId, messageId: messageId, text: text, files: cloudFiles, compactFirst: compactFirst, picks: cloudPicks, using: self) {
+      let botId = botChatId(for: sessionId)
+      switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: key.sessionId, messageId: messageId, text: text, files: cloudFiles, compactFirst: compactFirst, picks: cloudPicks, isBotChat: botId != nil, using: self) {
       case .queued:
         return .heldByServer
+      case .botComputerGone:
+        if let botId, let bot = BotsStore.shared.bot(botId) {
+          guard cloudFiles.isEmpty else {
+            throw NSError(domain: "ADE", code: 46, userInfo: [
+              NSLocalizedDescriptionKey: "\(bot.name)'s \(Brand.cloudName) computer is gone. Send a text message first to start a new computer, then attach your files.",
+            ])
+          }
+          try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
+          return .heldByServer
+        }
+        throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again."])
       case .refused(let message), .failed(let message):
         throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
       case .routeMissing:
@@ -22142,9 +22154,16 @@ final class SyncService: ObservableObject {
     syncChatLog.notice(
       "cloud_send_fallback session=\(chatId, privacy: .public) reason=\(first == nil ? "no_answer" : "link_failed", privacy: .public)"
     )
-    switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: chatId, messageId: messageId, text: text, compactFirst: compactFirst, using: self) {
+    let botId = botChatId(for: chatId)
+    switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: chatId, messageId: messageId, text: text, compactFirst: compactFirst, isBotChat: botId != nil, using: self) {
     case .queued:
       return .heldByServer
+    case .botComputerGone:
+      if let botId, let bot = BotsStore.shared.bot(botId) {
+        try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
+        return .heldByServer
+      }
+      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again."])
     case .refused(let message), .failed(let message):
       // The queue refused it (hours, a block) or could not be asked. A direct
       // send still out may yet be answered, and then its answer stands.
@@ -22184,9 +22203,16 @@ final class SyncService: ObservableObject {
         "ADEErrorCode": syncCloudComputerMovingCode,
       ])
     }
-    switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: key.sessionId, messageId: messageId, text: text, compactFirst: compactFirst, using: self) {
+    let botId = botChatId(for: sessionId)
+    switch await AccountCloudStore.shared.queueSend(machineKey: accountKey, chatId: key.sessionId, messageId: messageId, text: text, compactFirst: compactFirst, isBotChat: botId != nil, using: self) {
     case .queued:
       return .heldByServer
+    case .botComputerGone:
+      if let botId, let bot = BotsStore.shared.bot(botId) {
+        try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
+        return .heldByServer
+      }
+      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again."])
     case .refused(let message), .failed(let message):
       throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
     case .routeMissing:
@@ -22568,6 +22594,9 @@ final class SyncService: ObservableObject {
     targetProjectRootPath: String? = nil,
     chatSessionId: String? = nil
   ) async throws -> SavedChatTempAttachment {
+    if let chatSessionId, botChatId(for: chatSessionId) != nil {
+      try await wakeCloudComputerForChat(sessionId: chatSessionId)
+    }
     // A chat's own computer (an ADE Cloud chat's) may not be the focused one:
     // its live link decides, else the focused machine's.
     if chatSessionId.map({ botChatId(for: $0) == nil && !canInvokeChatRemoteAction("chat.saveTempAttachment", sessionId: $0) }) ?? true {
@@ -22868,6 +22897,7 @@ final class SyncService: ObservableObject {
           userInfo: [NSLocalizedDescriptionKey: "\(filename) is over 10 MB, the most a \(Brand.botNoun)'s chat takes."]
         )
       }
+      try await wakeCloudComputerForChat(sessionId: chatSessionId)
       let scope = chatCommandScope(for: chatSessionId)
       let saved = try await sendDecodableCommand(
         action: chatActionName("chat.saveTempAttachment", sessionId: chatSessionId),
@@ -23214,8 +23244,11 @@ final class SyncService: ObservableObject {
     sessionId: String,
     itemId: String
   ) async throws {
+    try await wakeCloudComputerForChat(sessionId: sessionId)
     let scope = chatCommandScope(for: sessionId)
-    try requireInvokableRemoteAction("chat.dismissPendingInput", targetProjectId: scope.projectId)
+    if botChatId(for: sessionId) == nil {
+      try requireInvokableRemoteAction("chat.dismissPendingInput", targetProjectId: scope.projectId)
+    }
     _ = try await sendChatCommand(
       action: chatActionName("chat.dismissPendingInput", sessionId: sessionId),
       payload: AgentChatDismissPendingInputRequest(sessionId: sessionId, itemId: itemId),

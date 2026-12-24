@@ -141,4 +141,7 @@ export async function installClaudePassSync(args: {
     const entries = sync.statusEntries();
     return entries ? { claudePasses: entries } : {};
   });
+  // Pick up passes already in the local vault cache (e.g. after a restart or update).
+  const initialAccountUserId = stores.accountUserId();
+  if (initialAccountUserId) run("install", () => sync.reconcile({ accountUserId: initialAccountUserId }));
 }

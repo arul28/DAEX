@@ -436,7 +436,7 @@ import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScr
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
 import { createPushRelayClient } from "./services/push/pushRelayClient";
-import { createAccountRuntimeLifecycle } from "./services/account/accountRuntimeLifecycle";
+import { createAccountRuntimeLifecycle, createHeadlessAccountVaultBridge } from "./services/account/accountRuntimeLifecycle";
 import type { AccountSettingsStore } from "./services/account/accountSettingsStore";
 import { createAppleStreamRelayForService } from "../../desktop/src/main/services/ios/appleStreamRelayForService";
 import { setActiveAppleStreamRouter } from "./services/sync/appleStreamListenerRoute";
@@ -576,7 +576,20 @@ function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (provider: stri
   return async (provider, modelId) => {
     if (!providerReady) {
       const { createProviderReady } = await import("./services/account/cloudLaunchSignInWait");
-      providerReady = createProviderReady(async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options));
+      providerReady = createProviderReady(
+        async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
+        process.env,
+        async ({ force }) => {
+          const { detectCliAuthStatuses } = await import("../../desktop/src/main/services/ai/authDetector");
+          const { inspectMuseCredentials } = await import("../../desktop/src/main/services/ai/museAuth");
+          const statuses = await detectCliAuthStatuses({ force, skipAuthProbe: true });
+          const muse = inspectMuseCredentials();
+          return [
+            ...statuses.map((status) => ({ cli: status.cli, authenticated: status.authenticated, verified: status.verified })),
+            { cli: "muse", authenticated: muse.source != null, verified: false },
+          ];
+        },
+      );
     }
     if ((await providerReady(provider, { model: modelId ?? null })) !== "missing") return;
     const pull = (async () => {
@@ -1187,6 +1200,8 @@ export async function createAdeRuntime(args: {
   syncRuntime?: AdeRuntimeSyncOptions;
   /** The account settings of a runtime that does not sync (personal chats, scouts): it follows this computer's turned-off providers and the account-wide switches. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** The account vault of a runtime that does not sync (scouts): borrowed read/write access without owning sync, migrations or dispose. */
+  computerVault?: () => AccountVaultStore | null;
   /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
@@ -1964,6 +1979,15 @@ export async function createAdeRuntime(args: {
     } = accountRuntimeLifecycle;
     const passwordService = accountPasswordService ?? (embeddedRuntime ? null : resolvedArgs.computerPasswords?.() ?? null);
     const computerSettings = accountSettingsStore || embeddedRuntime ? null : resolvedArgs.computerSettings?.() ?? null;
+    const computerVault = accountVaultStore || embeddedRuntime ? null : resolvedArgs.computerVault?.() ?? null;
+    const effectiveSettingsStore = accountSettingsStore ?? computerSettings;
+    const effectiveVaultStore = accountVaultStore ?? computerVault;
+    const borrowedVaultBridge = !accountVaultStore && computerVault
+      ? createHeadlessAccountVaultBridge(() => computerVault)
+      : null;
+    const getEffectiveAccountVault = borrowedVaultBridge
+      ? () => borrowedVaultBridge
+      : accountRuntimeLifecycle.getAccountVault;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
         backend: () => computerSettings,
@@ -1986,17 +2010,20 @@ export async function createAdeRuntime(args: {
     }
     // The registry's secret values for the tracked agent CLIs this brain
     // starts (`trackedCliUserMcp.ts`): one account vault per brain process.
-    if (accountVaultStore) {
-      setTrackedCliRegistrySecretReader((vaultKey) => accountVaultStore.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null);
+    if (effectiveVaultStore) {
+      setTrackedCliRegistrySecretReader((vaultKey) => effectiveVaultStore.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null);
     }
     const keepAwakeService = resolvedArgs.keepAwakeService ?? null;
-    initApiKeyStore(projectRoot, {
-      credentialStore: new EncryptedFileCredentialStore(),
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
-      getAccountUserId: () => accountAuthService.getStatus().userId,
-      logger,
-      analytics: productAnalyticsService,
-    });
+    // Global per process: a scouts scope without a vault must not clear a project's vault reader.
+    if (!isBotsScope || effectiveVaultStore) {
+      initApiKeyStore(projectRoot, {
+        credentialStore: new EncryptedFileCredentialStore(),
+        getAccountVault: getEffectiveAccountVault,
+        getAccountUserId: () => accountAuthService.getStatus().userId,
+        logger,
+        analytics: productAnalyticsService,
+      });
+    }
     // Provider keys in plain text in `.ade/local.yaml` move to this store
     // (localYamlApiKeys.ts). Only the runtime does it: its store is the one
     // chats read and Settings writes, while the desktop's own store (Electron
@@ -2027,12 +2054,12 @@ export async function createAdeRuntime(args: {
     // per-project store move in on their own (again on each account sync, a
     // no-op once nothing old is left).
     const projectSecretService = createProjectSecretService(projectRoot, {
-      getPasswordService: () => accountPasswordService ?? null,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getPasswordService: () => passwordService ?? null,
+      getAccountVault: getEffectiveAccountVault,
       logger,
     });
     projectSecretServiceForAccount = projectSecretService;
-    void projectSecretService.migrateLegacy();
+    if (accountVaultStore) void projectSecretService.migrateLegacy();
     const onboardingService = createOnboardingService({
       db,
       logger,
@@ -3762,10 +3789,10 @@ export async function createAdeRuntime(args: {
       onGitHubStatusChanged: (status) =>
         pushEvent("runtime", { type: "github_status_changed", event: status }),
       getAccountAccessToken,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
-      getAccountSetting: (scope, key) => accountSettingsStore?.get(scope, key),
+      getAccountSetting: (scope, key) => effectiveSettingsStore?.get(scope, key),
       productAnalyticsService,
       getDeviceId: readSyncDeviceId,
       onPrHotRefreshChanged: () => prPollingServiceForHotRefresh?.poke(),
@@ -3788,7 +3815,7 @@ export async function createAdeRuntime(args: {
       credentialStore: new EncryptedFileCredentialStore({ secretsDir: path.join(paths.adeDir, "secrets"), projectRoot }),
       legacyCredentialStore: new EncryptedFileCredentialStore(),
       projectRoot,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       logger,
     });
@@ -4110,11 +4137,11 @@ export async function createAdeRuntime(args: {
         embeddedProviderLoginsIsolated: shouldIsolateEmbeddedProviderLogins(runtimeProfileLabel, process.env),
         jevDecide: jevService.decide,
         // The MCP registry's secret values: the generic vault kind, account-wide.
-        readAccountSecret: (vaultKey) => accountVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
+        readAccountSecret: (vaultKey) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
         adoptHarnessPreset: (preset) => {
-          if (!accountSettingsStore) return null;
+          if (!effectiveSettingsStore) return null;
           const next = mergeHarnessPresetSnapshot(
-            accountSettingsStore.get(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY),
+            effectiveSettingsStore.get(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY),
             preset,
           );
           if (!next) return null;
@@ -4123,20 +4150,20 @@ export async function createAdeRuntime(args: {
             logger.warn("harness_presets_adoption_too_large", { chars });
             return "This custom provider could not be copied here because your account's provider list is too large to sync. Remove a logo or provider in Settings, then try again.";
           }
-          accountSettingsStore.set(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY, next);
+          effectiveSettingsStore.set(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY, next);
           return null;
         },
         resolveMcpAuthToken: createMcpRegistryAuthTokenResolver({
           adeHome: resolveMachineAdeLayout().adeDir,
-          readSecret: (key) => accountVaultStore?.get("all", MCP_SECRET_VAULT_KIND, key) ?? null,
-          writeSecret: (key, value, refreshOwner) => accountVaultStore?.set(
+          readSecret: (key) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, key) ?? null,
+          writeSecret: (key, value, refreshOwner) => effectiveVaultStore?.set(
             "all",
             MCP_SECRET_VAULT_KIND,
             key,
             value,
             refreshOwner ? { refreshOwner } : undefined,
           ) ?? false,
-          getVault: () => accountRuntimeLifecycle.getAccountVault(),
+          getVault: () => getEffectiveAccountVault(),
           logger,
         }),
         runtimeBudget: chatRuntimeBudget,
@@ -4182,7 +4209,7 @@ export async function createAdeRuntime(args: {
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
         // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail
         // with "couldn't sign in" while the Claude pass was still on its way.
-        ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(accountVaultStore ?? null) } : {}),
+        ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(effectiveVaultStore ?? null) } : {}),
         // ADE Free Models: one relay for every project scope of this brain. On
         // an ADE Cloud computer the account is `ADE_ACCOUNT_TOKEN`, refreshed as
         // it nears expiry.

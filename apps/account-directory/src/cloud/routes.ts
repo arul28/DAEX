@@ -39,7 +39,7 @@ import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
-import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
 import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
 import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
@@ -796,7 +796,7 @@ async function wakeRestingComputer(
   userId: string,
   instanceId: string,
   now: number,
-  reason: "pr_wake" | "timed_wake" | "lane_share_wake",
+  reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake",
   options: { requireMac?: boolean } = {},
 ): Promise<EventWakeOutcome | "gone"> {
   const computer = await ownedComputer(env, userId, instanceId);
@@ -810,6 +810,21 @@ async function wakeRestingComputer(
     reportCloudFailure("cloud.resting_wake_failed", { instanceId, reason, error: error instanceof Error ? error.name : "unknown" });
     return "failed";
   }
+}
+
+/**
+ * Fallback wake for a text to a scout whose cloud computer rests without an
+ * event-wake subscription yet (e.g. texting turned on while asleep). Uses the
+ * normal event-wake path and limits; skips when already subscribed so the relay
+ * does not wake it twice.
+ */
+async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, now: number): Promise<void> {
+  const computer = await liveBotComputer(env, userId, botId);
+  if (!computer || !isRestingStatus(computer.status)) return;
+  const subscribed = await env.DB.prepare("select 1 as one from cloud_event_wakes where instance_id = ? and topic = ? limit 1")
+    .bind(computer.instance_id, `hooks-account:${userId}`).first<{ one: number }>();
+  if (subscribed) return;
+  await wakeRestingComputer(env, userId, computer.instance_id, now, "event_wake");
 }
 
 /** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
@@ -3237,6 +3252,56 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
+    wakeComputer: provider
+      ? async (computer, options) => {
+        const accountBlock = await blockedNow(env, computer.user_id);
+        if (accountBlock) return accountBlock;
+        if (await wakesForNothing(env, computer)) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
+        let { account, blocked } = await wakeBlocker(env, computer, ctx.now);
+        if (blocked && options?.origin !== "bot" && options?.adProof) {
+          const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, options.adProof.chatId, options.adProof.messageId, ctx.now, ctx.waitUntil);
+          ({ account, blocked } = await wakeAfterProof(env, computer, ctx.now, proof));
+        }
+        if (blocked) {
+          const { refuse } = cloudActionTracker({
+            env,
+            waitUntil: ctx.waitUntil,
+            userId: computer.user_id,
+            plan: planIdOf(account),
+            comp: isCompAccount(account),
+            origin: options?.origin === "bot" ? "agent" : "person",
+            key: computer.instance_id,
+            refusedAction: "wake",
+            now: ctx.now,
+          });
+          return refuse(blocked);
+        }
+        const capped = await awakeRoom(env, computer, ctx.now, AWAKE_CAP_WAIT_MS);
+        if (capped) {
+          const { refuse } = cloudActionTracker({
+            env,
+            waitUntil: ctx.waitUntil,
+            userId: computer.user_id,
+            plan: planIdOf(account),
+            comp: isCompAccount(account),
+            origin: options?.origin === "bot" ? "agent" : "person",
+            key: computer.instance_id,
+            refusedAction: "wake",
+            now: ctx.now,
+          });
+          return refuse(capped);
+        }
+        const refused = await idleUseRefusal(env, computer, ctx.now);
+        if (refused) return refused;
+        try {
+          await wakeOrUpdateComputer(env, provider, computer, ctx.now, "bot_launch", ctx.waitUntil);
+        } catch (error) {
+          if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
+          throw error;
+        }
+        return null;
+      }
+      : undefined,
   };
 }
 
@@ -3433,7 +3498,11 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
   // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
-  if (isScoutTextsWebhookRequest(path, request.method)) return handleScoutTextsWebhook(request, env, Date.now(), waitUntil);
+  if (isScoutTextsWebhookRequest(path, request.method)) {
+    return handleScoutTextsWebhook(request, env, Date.now(), waitUntil, {
+      wakeBotComputer: (userId, botId, at) => wakeScoutForText(env, userId, botId, at),
+    });
+  }
   // The new computer's join has no account token yet: its one-time code is the proof.
   if (isLaunchJoinRequest(path, request.method)) {
     return providerCall(() => handleLaunchJoin(request, env, path, { provider: providerFor(env), now: Date.now() }));

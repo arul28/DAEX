@@ -155,6 +155,7 @@ import { isCloudMacId } from "../adeCloud/cloudComputerRules";
 import { isRuntimeTransportTimeoutError, REMOTE_CONNECT_STOPPED_NOTICE } from "../../../shared/runtimeErrors";
 import { findMachineProject } from "../../../shared/projectIdentity";
 import { isMachineScopeOlderBrainError, MACHINE_SCOPE_PROJECT_ID, machineScopeDomainAnswered, machineScopeUpdateMessage } from "../../../shared/machineScope";
+import { BOTS_SCOPE_PROJECT_ID } from "../../../shared/botScreen";
 // How long a woken machine gets to come back online before the call fails as usual.
 import { CLOUD_WAKE_START_MS, WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs, type WokeForUse } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
@@ -2687,7 +2688,11 @@ export class RemoteConnectionService {
    * machine and id, with the pin's shape, to find the caller that sent it.
    */
   private noteUnroutedProjectId(targetId: string, projectId: string, hadRootPath: boolean): string {
-    if (projectId.startsWith("project_")) return projectId;
+    if (
+      projectId.startsWith("project_")
+      || projectId === MACHINE_SCOPE_PROJECT_ID
+      || projectId === BOTS_SCOPE_PROJECT_ID
+    ) return projectId;
     const key = `${targetId}\u0000${projectId}`;
     if (this.unroutedProjectIdsLogged.has(key)) return projectId;
     this.unroutedProjectIdsLogged.add(key);

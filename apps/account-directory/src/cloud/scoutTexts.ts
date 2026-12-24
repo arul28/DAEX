@@ -528,8 +528,19 @@ const retryHelps = (error: unknown, eventAt: string, now: number): boolean =>
   && !(error instanceof PhotonError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429)
   && now - Date.parse(eventAt) < RETRY_FOR_MS;
 
+type ScoutTextsWebhookDeps = {
+  wakeBotComputer?: (userId: string, botId: string, now: number) => Promise<void>;
+};
+
 /** Hands one event to the scout's home through the relay hook. Throws when the relay did not keep it. */
-async function deliver(env: CloudEnv, row: Row, event: CloudScoutTextEvent, now: number): Promise<void> {
+async function deliver(
+  env: CloudEnv,
+  row: Row,
+  event: CloudScoutTextEvent,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+  deps?: ScoutTextsWebhookDeps,
+): Promise<void> {
   const keys = await userKeys(env, row.user_id, now);
   const token = keys && row.sealed_hook ? await openJson(keys, hookAad(row.user_id), row.sealed_hook) : undefined;
   if (!env.WEBHOOK_RELAY || !row.hook_id || typeof token !== "string") throw new LineRefused("no relay hook");
@@ -539,7 +550,11 @@ async function deliver(env: CloudEnv, row: Row, event: CloudScoutTextEvent, now:
     body: JSON.stringify(event),
     signal: AbortSignal.timeout(10_000),
   });
-  if (response.ok) return void await response.body?.cancel().catch(() => {});
+  if (response.ok) {
+    await response.body?.cancel().catch(() => {});
+    if (row.bot_id && deps?.wakeBotComputer) hold(waitUntil, deps.wakeBotComputer(row.user_id, row.bot_id, now));
+    return;
+  }
   // `inbox_full`: this account's computer has been off for a day's texts.
   const problem = await response.json().catch(() => null) as { error?: unknown } | null;
   const refused = problem?.error === "inbox_full" || (response.status >= 400 && response.status < 500 && response.status !== 429);
@@ -571,7 +586,15 @@ async function verify(env: CloudEnv, row: Row, message: PhotonMessage, text: str
   if (next) hold(waitUntil, sendCard(env, next, now));
 }
 
-async function onText(env: CloudEnv, row: Row, message: PhotonMessage, content: Extract<PhotonMessage["content"], { type: "said" }>, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+async function onText(
+  env: CloudEnv,
+  row: Row,
+  message: PhotonMessage,
+  content: Extract<PhotonMessage["content"], { type: "said" }>,
+  now: number,
+  waitUntil: CloudWaitUntil,
+  deps?: ScoutTextsWebhookDeps,
+): Promise<void> {
   const text = content.text.trim();
   if (row.state === "pending") return await verify(env, row, message, text, now, waitUntil);
   const line: PhotonLine = { spaceId: message.spaceId, senderId: message.lineId ?? row.sender_id! };
@@ -589,7 +612,7 @@ async function onText(env: CloudEnv, row: Row, message: PhotonMessage, content: 
       where user_id = ? and state = 'on'
   `).bind(line.spaceId, line.senderId, now, row.user_id).run();
   for (const file of content.files) await mark(env, file, row.user_id, "file", now);
-  await deliver(env, row, { v: 1, type: "text", id: message.id, botId: row.bot_id!, text, files: content.files.map((id) => ({ id })) }, now);
+  await deliver(env, row, { v: 1, type: "text", id: message.id, botId: row.bot_id!, text, files: content.files.map((id) => ({ id })) }, now, waitUntil, deps);
   hold(waitUntil, sendPhoton(env, line, { type: "typing", active: true }));
   captureScoutTexts(env, waitUntil, row.user_id, { step: "active_day" }, String(Math.floor(now / DAY_MS)), now);
 }
@@ -602,7 +625,14 @@ async function sayLimit(env: CloudEnv, row: Row, line: PhotonLine, now: number):
 }
 
 /** A tap on a question's choices. The newest choice counts; one the person typed in themselves comes along as its words. */
-async function onVote(env: CloudEnv, message: PhotonMessage, content: Extract<PhotonMessage["content"], { type: "poll" }>, now: number): Promise<void> {
+async function onVote(
+  env: CloudEnv,
+  message: PhotonMessage,
+  content: Extract<PhotonMessage["content"], { type: "poll" }>,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+  deps?: ScoutTextsWebhookDeps,
+): Promise<void> {
   const asked = await env.DB.prepare("select user_id from scout_text_marks where id = ? and kind = 'poll'").bind(message.id).first<{ user_id: string }>();
   const row = asked ? await readRow(env, asked.user_id) : null;
   if (!row || row.state !== "on" || !row.bot_id) return;
@@ -612,7 +642,7 @@ async function onVote(env: CloudEnv, message: PhotonMessage, content: Extract<Ph
   const id = `vote:${message.id}`;
   if (!await mark(env, id, row.user_id, "vote", now)) return;
   try {
-    await deliver(env, row, { v: 1, type: "choice", id, botId: row.bot_id, messageId: message.id, choice: choice.slice(0, 400) }, now);
+    await deliver(env, row, { v: 1, type: "choice", id, botId: row.bot_id, messageId: message.id, choice: choice.slice(0, 400) }, now, waitUntil, deps);
   } catch (error) {
     await unmark(env, id);
     throw error;
@@ -621,7 +651,13 @@ async function onVote(env: CloudEnv, message: PhotonMessage, content: Extract<Ph
 }
 
 /** `POST /cloud/scout-texts/webhook`: Photon's signature is the proof. A 503 makes Photon send it again (`RETRY_FOR_MS`). */
-export async function handleScoutTextsWebhook(request: Request, env: CloudEnv, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+export async function handleScoutTextsWebhook(
+  request: Request,
+  env: CloudEnv,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+  deps?: ScoutTextsWebhookDeps,
+): Promise<Response> {
   const secret = env.PHOTON_WEBHOOK_SECRET?.trim();
   if (!secret || !photonReady(env)) return fail("unavailable", "Texting isn't set up.", 503);
   const read = await readBoundedBody(request, WEBHOOK_MAX_BYTES);
@@ -650,7 +686,7 @@ export async function handleScoutTextsWebhook(request: Request, env: CloudEnv, n
   let marked: string | null = null;
   try {
     if (event.type === "message.updated" && message.content.type === "poll") {
-      await onVote(env, message, message.content, now);
+      await onVote(env, message, message.content, now, waitUntil, deps);
       return json({ ok: true });
     }
     if (event.type !== "message.received" || message.from.kind !== "human") return json({ ok: true, ignored: true });
@@ -679,7 +715,7 @@ export async function handleScoutTextsWebhook(request: Request, env: CloudEnv, n
       }
       return json({ ok: true });
     }
-    if (message.content.type === "said") await onText(env, row, message, message.content, now, waitUntil);
+    if (message.content.type === "said") await onText(env, row, message, message.content, now, waitUntil, deps);
     else logCloud("scout_texts.content_skipped", { type: message.content.type === "other" ? message.content.name : message.content.type });
     return json({ ok: true });
   } catch (error) {

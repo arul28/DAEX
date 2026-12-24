@@ -70,6 +70,69 @@ type Logger = {
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+type PersistedPurgeRecord = {
+  folders?: true;
+  chats?: true;
+  vault?: true;
+};
+
+type PurgedStateCache = {
+  filePath: string;
+  records: Record<string, PersistedPurgeRecord>;
+};
+
+// Machine-local cache of already-purged tombstones so restarts do not re-purge
+// them while other computers keep their own state.
+const purgedStateByScope = new WeakMap<BotsScope, PurgedStateCache>();
+
+function readPurgedState(filePath: string): Record<string, PersistedPurgeRecord> {
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    const source = raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as { bots?: unknown }).bots
+      : null;
+    if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+    const out: Record<string, PersistedPurgeRecord> = {};
+    for (const [id, entry] of Object.entries(source as Record<string, unknown>)) {
+      if (!isBotId(id) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      const clean: PersistedPurgeRecord = {};
+      if (record.folders === true) clean.folders = true;
+      if (record.chats === true) clean.chats = true;
+      if (record.vault === true) clean.vault = true;
+      if (clean.folders || clean.chats || clean.vault) out[id] = clean;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePurgedState(
+  filePath: string,
+  records: Record<string, PersistedPurgeRecord>,
+  logger?: Pick<Logger, "warn"> | null,
+): void {
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmpPath, `${JSON.stringify({ v: 1, bots: records }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
+    logger?.warn("bots.scope_purge_state_save_failed", { error: errorText(error) });
+  }
+}
+
+function matchesBotVaultCopyRef(
+  ref: BotCopyRef,
+  item: { deleted?: boolean; kind: string; key: string },
+): boolean {
+  return !item.deleted
+    && item.kind === ref.kind
+    && (item.key === ref.key || item.key === ref.archiveIndexKey || item.key.startsWith(ref.archiveChunkPrefix));
+}
+
 /**
  * Removes a deleted scout's synced `cto_copy` vault entry and any archive
  * index/chunk entries from the account vault. Idempotent and safe when the
@@ -79,31 +142,30 @@ export async function purgeBotVaultCopy(
   vault: Pick<AccountVaultStore, "list" | "tryRemove" | "sync"> | null | undefined,
   ref: BotCopyRef | null | undefined,
   logger?: Pick<Logger, "warn"> | null,
+  options?: { syncMode?: "full" | "none" },
 ): Promise<{ removed: number; ok: boolean }> {
   if (!vault || !ref) return { removed: 0, ok: false };
+  const syncMode = options?.syncMode ?? "full";
   let removed = 0;
   let ok = true;
   try {
-    // `vault.sync()` is single-flight and joins an already-in-flight pull whose
-    // snapshot may predate the delete; running a second sync after the first
-    // completes guarantees a fresh pull started after the purge began.
-    const firstPull = await vault.sync();
-    const pull = firstPull === "ready" ? await vault.sync() : firstPull;
-    if (pull !== "ready") ok = false;
-    const matchesRef = (item: { deleted?: boolean; kind: string; key: string }): boolean => (
-      !item.deleted
-      && item.kind === ref.kind
-      && (item.key === ref.key || item.key === ref.archiveIndexKey || item.key.startsWith(ref.archiveChunkPrefix))
-    );
+    if (syncMode === "full") {
+      // `vault.sync()` is single-flight and joins an already-in-flight pull whose
+      // snapshot may predate the delete; running a second sync after the first
+      // completes guarantees a fresh pull started after the purge began.
+      const firstPull = await vault.sync();
+      const pull = firstPull === "ready" ? await vault.sync() : firstPull;
+      if (pull !== "ready") ok = false;
+    }
     for (const item of vault.list(ref.scope)) {
-      if (!matchesRef(item)) continue;
+      if (!matchesBotVaultCopyRef(ref, item)) continue;
       const result = vault.tryRemove(ref.scope, ref.kind, item.key);
       if (result === "queued") removed += 1;
       else ok = false;
     }
-    if (removed > 0) {
+    if (syncMode === "full" && removed > 0) {
       const push = await vault.sync();
-      if (push !== "ready" || vault.list(ref.scope).some(matchesRef)) ok = false;
+      if (push !== "ready" || vault.list(ref.scope).some((item) => matchesBotVaultCopyRef(ref, item))) ok = false;
     }
   } catch (error) {
     ok = false;
@@ -278,6 +340,12 @@ export class BotsScope implements BotsScopeHandle {
     const layout = resolveMachineAdeLayout();
     const stateRoot = resolveBotsStateRoot(layout);
     const workspacesRoot = resolveBotsWorkspacesRoot(layout);
+    const purgedFile = path.join(path.dirname(stateRoot), "purged.json");
+    let cache = purgedStateByScope.get(this);
+    if (!cache || cache.filePath !== purgedFile) {
+      cache = { filePath: purgedFile, records: readPurgedState(purgedFile) };
+      purgedStateByScope.set(this, cache);
+    }
     // Every path is built from an id `isBotId` checked: nothing outside these
     // roots can be named. The last ones hold its own browser's sign-ins.
     const foldersOf = (botId: BotId): string[] => [
@@ -286,8 +354,43 @@ export class BotsScope implements BotsScopeHandle {
       ...laneScreenDataFolders(botId, layout.adeDir),
     ];
     const chat = this.bootedRuntimeNow?.agentChatService ?? null;
+    const vault = this.options.accountStores()?.vault ?? null;
+    const cachedVaultItems = vault
+      ? (() => {
+        try { return vault.list("all"); } catch { return null; }
+      })()
+      : null;
+
+    // Re-check disk and cached vault items so a leftover folder, chat, or late
+    // vault copy is still purged on a later start even if previously recorded.
+    const activeIds: BotId[] = [];
+    const hasFoldersOnDisk = new Map<BotId, boolean>();
+    for (const botId of ids) {
+      const foldersExist = foldersOf(botId).some((folder) => fs.existsSync(folder));
+      hasFoldersOnDisk.set(botId, foldersExist);
+      const ref = botId.startsWith("bot_") ? botCopyRef({ id: botId, kind: "bot" }, null) : null;
+      const vaultCopyPresent = Boolean(ref && cachedVaultItems?.some((item) => matchesBotVaultCopyRef(ref, item)));
+      const saved = cache.records[botId];
+      if (foldersExist) this.foldersPurged.delete(botId);
+      else if (saved?.folders) this.foldersPurged.add(botId);
+      if (vaultCopyPresent) this.vaultPurged.delete(botId);
+      else if (saved?.vault) this.vaultPurged.add(botId);
+      const chatsDone = !foldersExist && saved?.chats === true;
+      const needsVault = Boolean(ref) && !this.vaultPurged.has(botId);
+      if (!foldersExist && chatsDone && !needsVault) {
+        this.purged.add(botId);
+        continue;
+      }
+      const needsFolders = !this.foldersPurged.has(botId) || foldersExist;
+      const needsChats = Boolean(chat) && !chatsDone;
+      const needsVaultNow = needsVault && Boolean(vault);
+      if (!needsFolders && !needsChats && !needsVaultNow) continue;
+      activeIds.push(botId);
+    }
+    if (!activeIds.length) return;
+
     if (!chat && !this.purgeBootTried) {
-      const held = ids.filter((botId) => !this.foldersPurged.has(botId) && foldersOf(botId).some((folder) => fs.existsSync(folder)));
+      const held = activeIds.filter((botId) => hasFoldersOnDisk.get(botId));
       if (held.length) {
         this.purgeBootTried = true;
         this.options.logger.info("bots.scope_purge_boot", { botIds: held });
@@ -297,45 +400,105 @@ export class BotsScope implements BotsScopeHandle {
         return;
       }
     }
-    for (const botId of ids) {
+
+    // Sync the vault at most once per pass across all tombstones: queue any
+    // locally cached copies first so one sync both flushes them and pulls fresh
+    // remote state; any copy that only arrived on that pull is queued and
+    // verified on the next pass instead of triggering a second sync.
+    const vaultIds = vault
+      ? activeIds.filter((botId) => botId.startsWith("bot_") && !this.vaultPurged.has(botId))
+      : [];
+    const vaultOk = new Map<BotId, boolean>();
+    if (vault && vaultIds.length) {
+      const refs = new Map<BotId, BotCopyRef>();
+      const preOk = new Map<BotId, boolean>();
+      for (const botId of vaultIds) {
+        if (this.disposed) return;
+        const ref = botCopyRef({ id: botId, kind: "bot" }, null);
+        if (!ref) continue;
+        refs.set(botId, ref);
+        const pre = await purgeBotVaultCopy(vault, ref, this.options.logger, { syncMode: "none" });
+        preOk.set(botId, pre.ok);
+      }
+      let syncReady = false;
+      try {
+        syncReady = (await vault.sync()) === "ready";
+      } catch (error) {
+        this.options.logger.warn("bots.vault_purge_failed", { count: vaultIds.length, error: errorText(error) });
+      }
       if (this.disposed) return;
-      const needsVaultPurge = botId.startsWith("bot_") && !this.vaultPurged.has(botId);
-      // Status rows change every few seconds: nothing to do until a boot once
-      // both folders and vault copies are gone.
-      if (!chat && this.foldersPurged.has(botId) && !needsVaultPurge) continue;
-      let complete = Boolean(chat);
-      let chats = 0;
-      if (chat) {
-        try {
-          chats = await chat.deleteBotChats(botId);
-        } catch (error) {
-          complete = false;
-          this.options.logger.warn("bots.scope_purge_chat_failed", { botId, error: errorText(error) });
+      let afterItems: ReturnType<AccountVaultStore["list"]> | null = null;
+      try {
+        afterItems = vault.list("all");
+      } catch (error) {
+        this.options.logger.warn("bots.vault_purge_failed", { count: vaultIds.length, error: errorText(error) });
+      }
+      for (const botId of vaultIds) {
+        if (this.disposed) return;
+        const ref = refs.get(botId);
+        if (!ref) continue;
+        const stillPresent = Boolean(afterItems?.some((item) => matchesBotVaultCopyRef(ref, item)));
+        if (stillPresent) {
+          await purgeBotVaultCopy(vault, ref, this.options.logger, { syncMode: "none" });
+          vaultOk.set(botId, false);
+        } else {
+          vaultOk.set(botId, Boolean(syncReady && preOk.get(botId) && afterItems != null));
         }
       }
-      let foldersGone = this.foldersPurged.has(botId);
-      if (!foldersGone) {
-        foldersGone = true;
-        for (const folder of foldersOf(botId)) {
+    }
+
+    let dirty = false;
+    try {
+      for (const botId of activeIds) {
+        if (this.disposed) return;
+        const foldersExist = hasFoldersOnDisk.get(botId) === true;
+        const prev = cache.records[botId] ?? {};
+        const chatsAlreadyDone = !foldersExist && prev.chats === true;
+        const needsVaultPurge = botId.startsWith("bot_") && !this.vaultPurged.has(botId);
+        let complete = chatsAlreadyDone || Boolean(chat);
+        let chats = 0;
+        if (chat && !chatsAlreadyDone) {
           try {
-            await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+            chats = await chat.deleteBotChats(botId);
           } catch (error) {
-            foldersGone = false;
-            this.options.logger.warn("bots.scope_purge_folder_failed", { botId, folder, error: errorText(error) });
+            complete = false;
+            this.options.logger.warn("bots.scope_purge_chat_failed", { botId, error: errorText(error) });
           }
         }
-        if (foldersGone) this.foldersPurged.add(botId);
+        let foldersGone = this.foldersPurged.has(botId) && !foldersExist;
+        if (!foldersGone) {
+          foldersGone = true;
+          for (const folder of foldersOf(botId)) {
+            try {
+              await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+            } catch (error) {
+              foldersGone = false;
+              this.options.logger.warn("bots.scope_purge_folder_failed", { botId, folder, error: errorText(error) });
+            }
+          }
+          if (foldersGone) this.foldersPurged.add(botId);
+        }
+        let vaultPurgeOk = true;
+        if (needsVaultPurge && vault) {
+          vaultPurgeOk = vaultOk.get(botId) === true;
+          if (vaultPurgeOk) this.vaultPurged.add(botId);
+        }
+        const next: PersistedPurgeRecord = {};
+        if (foldersGone) next.folders = true;
+        if (complete && foldersGone) next.chats = true;
+        if (this.vaultPurged.has(botId)) next.vault = true;
+        if (next.folders !== prev.folders || next.chats !== prev.chats || next.vault !== prev.vault) {
+          if (next.folders || next.chats || next.vault) cache.records[botId] = next;
+          else delete cache.records[botId];
+          dirty = true;
+        }
+        if (complete && foldersGone && vaultPurgeOk) {
+          if (!needsVaultPurge || this.vaultPurged.has(botId)) this.purged.add(botId);
+          this.options.logger.info("bots.scope_purged", { botId, chats });
+        }
       }
-      const vault = this.options.accountStores()?.vault ?? null;
-      let vaultPurgeOk = true;
-      if (needsVaultPurge && vault) {
-        vaultPurgeOk = (await purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null), this.options.logger)).ok;
-        if (vaultPurgeOk) this.vaultPurged.add(botId);
-      }
-      if (complete && foldersGone && vaultPurgeOk) {
-        this.purged.add(botId);
-        this.options.logger.info("bots.scope_purged", { botId, chats });
-      }
+    } finally {
+      if (dirty) writePurgedState(purgedFile, cache.records, this.options.logger);
     }
   }
 
@@ -391,23 +554,37 @@ export class BotsScope implements BotsScopeHandle {
     const laneId = await this.laneId(runtime);
     this.assertNotDisposed();
     const needsAdopt = Boolean(set.accountCopy && !set.accountCopy.isTakenForCurrentHome());
-    const session = await chat.ensureIdentitySession({
-      identityKey: "cto",
+    const ensureArgs = {
+      identityKey: "cto" as const,
       botId,
       laneId,
       ...(bot.brain?.modelId ? { modelId: bot.brain.modelId } : {}),
       ...(bot.brain?.reasoningEffort ? { reasoningEffort: bot.brain.reasoningEffort } : {}),
-      permissionMode: "full-auto",
-    }, needsAdopt ? { skipIntro: true } : undefined);
+      permissionMode: "full-auto" as const,
+    };
+    const session = await chat.ensureIdentitySession(
+      ensureArgs,
+      needsAdopt ? { skipIntro: true, deferReady: true } : undefined,
+    );
     this.assertNotDisposed();
     this.sessionBots.set(session.id, botId);
-    // If this computer was offline when the scout moved here (so the mover's
-    // `adoptAccountCopy` call didn't reach it), land its notes, routines and
-    // conversation automatically as soon as this scope hosts it.
+    // Adopt before draining asks or publishing the chat id; bound the wait so a slow or failed adopt never blocks hosting.
     if (needsAdopt && set.accountCopy) {
-      await set.accountCopy.adopt({}).catch((error: unknown) => {
-        this.options.logger.warn("bots.scope_auto_adopt_failed", { botId, error: errorText(error) });
+      let adoptTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        set.accountCopy.adopt({}).catch((error: unknown) => {
+          this.options.logger.warn("bots.scope_auto_adopt_failed", { botId, error: errorText(error) });
+        }),
+        new Promise<void>((resolve) => {
+          adoptTimer = setTimeout(resolve, 15_000);
+          adoptTimer.unref?.();
+        }),
+      ]).finally(() => {
+        if (adoptTimer) clearTimeout(adoptTimer);
       });
+      this.assertNotDisposed();
+      await chat.ensureIdentitySession(ensureArgs, { skipIntro: true });
+      this.assertNotDisposed();
     }
     reportScoutHosted(runtime.productAnalyticsService);
     return set;
@@ -596,7 +773,16 @@ export class BotsScope implements BotsScopeHandle {
       };
     }
     const { commands } = this.toolCommands;
-    return { chatSessionId, run: (action, payload, context) => commands.run(action, payload, context) };
+    return {
+      chatSessionId,
+      run: async (action, payload, context) => {
+        if (action !== "cloud.answerTierRequest") return await commands.run(action, payload, context);
+        const { getAdeActionDomainServices } = await import("../../../../desktop/src/main/services/adeActions/registry");
+        const cloud = getAdeActionDomainServices(runtime).cloud as Record<string, unknown> | null | undefined;
+        if (typeof cloud?.tier_request_answer !== "function") throw new Error(`${BRAND.CLOUD_NAME} isn't available on this computer.`);
+        return await cloud.tier_request_answer({ ...payload, approval: { by: "person" } });
+      },
+    };
   }
 
   /** Ends one viewer's scout screen stream; only the connection that subscribed may. */
@@ -699,6 +885,7 @@ export class BotsScope implements BotsScopeHandle {
       publishPushEvents: false,
       syncRuntime: { enabled: false },
       computerSettings: () => this.options.accountStores()?.settings ?? null,
+      computerVault: () => this.options.accountStores()?.vault ?? null,
       // A scout signs in with the person's saved logins, as a project's chat does.
       computerPasswords: () => {
         const passwords = this.options.accountStores()?.passwords ?? null;

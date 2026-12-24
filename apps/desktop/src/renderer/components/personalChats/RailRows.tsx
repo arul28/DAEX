@@ -38,10 +38,11 @@ const STATUS_TONE_CLASS: Record<SessionStatusTone, string> = {
 type BotRowLine = { text: string; tone: "warn" | "live" | "muted" | "plain" };
 
 /** The one line under a scout's name. Never "asleep" or "offline" for a cloud home. */
-function botRowLine(bot: BotSummary, home: { label: string; offline: boolean; awake: boolean }, queued: boolean): BotRowLine {
+function botRowLine(bot: BotSummary, home: { label: string; offline: boolean; awake: boolean }, queued: boolean, startFailed: boolean): BotRowLine {
   if (bot.status?.needsYou) return { text: "Needs you", tone: "warn" };
   if (home.offline) return { text: home.awake ? "Not connected" : "Machine offline", tone: "muted" };
-  if (queued) return { text: "On its way", tone: "live" };
+  if (startFailed) return { text: "Didn't start", tone: "warn" };
+  if (queued) return { text: bot.home?.kind === "cloud" && !bot.home.machineKey ? "Starting" : "Waking", tone: "live" };
   if (bot.status?.working) return { text: botActivityLine(bot.status) ?? "Working", tone: "live" };
   return { text: home.label, tone: "plain" };
 }
@@ -109,6 +110,8 @@ type ScoutRowProps = {
   /** Offline here, but the computer is on: only not connected. */
   awake: boolean;
   queued: boolean;
+  /** Its cloud computer did not start; the page has Retry. */
+  startFailed: boolean;
   menuOpen: boolean;
   onClick: (id: string, event: ReactMouseEvent) => void;
   onMenu: (id: string, position: { x: number; y: number }) => void;
@@ -125,6 +128,7 @@ export const ScoutRow = memo(function ScoutRow({
   offline,
   awake,
   queued,
+  startFailed,
   menuOpen,
   onClick,
   onMenu,
@@ -132,7 +136,7 @@ export const ScoutRow = memo(function ScoutRow({
   onDragEnd,
 }: ScoutRowProps) {
   const badges = botBadges(bot);
-  const line = botRowLine(bot, { label: homeLabel, offline, awake }, queued);
+  const line = botRowLine(bot, { label: homeLabel, offline, awake }, queued, startFailed);
   return (
     <div
       className="ade-rail-row"

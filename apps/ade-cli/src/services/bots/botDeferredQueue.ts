@@ -16,7 +16,7 @@ import { isBotId, type BotAskArgs } from "../../../../desktop/src/shared/types/b
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 
 /** One kept ask, or (`personStart`) the person's first message to a new cloud scout, sent as their queued message. */
-export type DeferredAsk = { ask: BotAskArgs; at: number; personStart?: true };
+export type DeferredAsk = { ask: BotAskArgs; at: number; personStart?: true; clientSendId?: string | null };
 
 /** One try at a kept entry: a chat or the queue has it, it can never go, or it waits. */
 export type DeferredAttempt = "taken" | "dropped" | "kept";
@@ -38,8 +38,8 @@ export type BotDeferredQueue = {
   keep(entry: DeferredAsk): boolean;
   /** Removes one entry (e.g. a first-start launch that failed immediately and reported back to the user). */
   remove(botId: string, requestId: string): boolean;
-  /** Removes all queued person-start entries for one scout (e.g. when the person cancels starting its cloud computer). */
-  removePersonStarts(botId: string): { ok: boolean; removed: number };
+  /** Removes one or all queued person-start entries for one scout, returning how many were removed and how many remain for that scout. */
+  removePersonStarts(botId: string, clientSendId?: string | null): { ok: boolean; removed: number; left: number };
   /** Tries every kept entry once; an entry leaves only when taken or dropped. One flush at a time. */
   flush(): Promise<void>;
 };
@@ -93,8 +93,14 @@ export function createBotDeferredQueue(args: {
   };
 
   const keep = (entry: DeferredAsk): boolean => {
-    const entries = read().filter((existing) => !sameRequest(existing, entry));
-    entries.push(entry);
+    const entries = read();
+    const existingIndex = entries.findIndex((existing) => sameRequest(existing, entry));
+    if (existingIndex !== -1) {
+      // Preserve order and original timestamp when a retry updates an already-held entry.
+      entries[existingIndex] = { ...entry, at: entries[existingIndex]!.at };
+    } else {
+      entries.push(entry);
+    }
     return write(entries);
   };
 
@@ -105,14 +111,22 @@ export function createBotDeferredQueue(args: {
     return write(next);
   };
 
-  const removePersonStarts = (botId: string): { ok: boolean; removed: number } => {
+  const removePersonStarts = (botId: string, clientSendId?: string | null): { ok: boolean; removed: number; left: number } => {
     const entries = read();
-    const next = entries.filter((existing) => !(existing.ask.botId === botId && existing.personStart));
+    const targetSendId = typeof clientSendId === "string" && clientSendId.trim() ? clientSendId.trim() : null;
+    const matchesTarget = (existing: DeferredAsk): boolean => {
+      if (existing.ask.botId !== botId || !existing.personStart) return false;
+      if (!targetSendId) return true;
+      return existing.clientSendId === targetSendId || existing.ask.requestId === `personstart-${botId}-${targetSendId}`;
+    };
+    const next = entries.filter((existing) => !matchesTarget(existing));
     const removed = entries.length - next.length;
     if (removed > 0 && !write(next)) {
-      return { ok: false, removed: 0 };
+      const left = entries.filter((existing) => existing.ask.botId === botId && existing.personStart).length;
+      return { ok: false, removed: 0, left };
     }
-    return { ok: true, removed };
+    const left = next.filter((existing) => existing.ask.botId === botId && existing.personStart).length;
+    return { ok: true, removed, left };
   };
 
   let flushing = false;
