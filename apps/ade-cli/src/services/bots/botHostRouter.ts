@@ -88,6 +88,7 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { getModelById, resolveChatProviderForDescriptor } from "../../../../desktop/src/shared/modelRegistry";
 import { providerSupportsLiveRedirect } from "../../../../desktop/src/shared/types/chat";
 import { assertSendTaken } from "../../../../desktop/src/shared/chatQueueFull";
+import { FINAL_QUEUE_REFUSAL_CODES } from "../../../../desktop/src/shared/adeCloud/chatQueue";
 import { projectAttachmentsDir } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
 import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachment";
 import { declaresImage, saveFileTempAttachment } from "../personalChats/personalChatScope";
@@ -1293,11 +1294,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       // The person's first message this brain keeps for a new DAEX Cloud
       // scout until its chat takes it (`queuePersonStart`): read from this
       // brain's own file, so a page opened again shows it. Wakes nothing.
-      return { held: heldStarts(req.botId) };
+      // `refused`: those that will not be sent, each with why, until the person drops it (`chat.cancelStart` with its id).
+      const refused = deferred.refused(req.botId).map((entry) => ({ ...heldStart(entry), id: entry.clientSendId || entry.ask.requestId, reason: entry.refused }));
+      return { held: heldStarts(req.botId), ...(refused.length ? { refused } : {}) };
     }
     if (req.method === "chat.cancelStart") {
       const clientSendId = isRecord(req.args) && typeof req.args.clientSendId === "string" && req.args.clientSendId.trim()
-        ? req.args.clientSendId.trim().slice(0, 64)
+        ? req.args.clientSendId.trim().slice(0, 200)
         : null;
       const removal = deferred.removePersonStarts(req.botId, clientSendId);
       if (!removal.ok) {
@@ -1644,14 +1647,6 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   const LAUNCH_STATUS_CHECK_INTERVAL_MS = 15_000;
   const DONE_LAUNCH_LIVE_MS = 5 * 60_000;
   const AD_PROOF_ID_PATTERN = /^[A-Za-z0-9:_-]{1,64}$/;
-  const PERSON_START_REFUSAL_CODES = new Set([
-    "no_credits",
-    "too_many_awake",
-    "computer_unavailable",
-    "plan_past_due",
-    "account_blocked",
-    "over_plan_limits",
-  ]);
   const PERSON_START_TRANSIENT_STATUSES = new Set([408, 425, 429]);
   let deferredSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let deferredSyncRunning = false;
@@ -1959,7 +1954,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           await clearGoneCloudHome(resolution.bot.id, resolution.home);
           if (deferred.holds(entry)) await relaunchAndDefer(entry, resolution.bot, true);
         }
-        return "kept";
+        return sent.outcome === "refused" && FINAL_QUEUE_REFUSAL_CODES.has(sent.code) ? { refused: sent.message } : "kept";
       }
       return "kept";
     }
@@ -1974,18 +1969,21 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     logger,
     attempt: attemptDeferred,
     isDisposed: () => disposed,
+    isGone: (botId) => ["deleted", "unknown"].includes(resolve(botId).kind),
+    onRefused: () => emit({ kind: "registry" }),
   });
 
+  const heldStart = (entry: DeferredAsk): { text: string; at: string; clientSendId: string | null } => ({
+    text: entry.ask.text,
+    at: new Date(entry.at).toISOString(),
+    clientSendId: typeof entry.clientSendId === "string" && entry.clientSendId.trim() ? entry.clientSendId.trim() : null,
+  });
   /** The person's first messages this brain still keeps for one scout (`personStart`), oldest first. */
-  const heldStarts = (botId: BotId): Array<{ text: string; at: string; clientSendId: string | null }> =>
+  const heldStarts = (botId: BotId): Array<ReturnType<typeof heldStart>> =>
     deferred.read()
       .filter((entry) => entry.personStart === true && entry.ask.botId === botId)
       .sort((left, right) => left.at - right.at)
-      .map((entry) => ({
-        text: entry.ask.text,
-        at: new Date(entry.at).toISOString(),
-        clientSendId: typeof entry.clientSendId === "string" && entry.clientSendId.trim() ? entry.clientSendId.trim() : null,
-      }));
+      .map(heldStart);
 
   /** Sends the asks kept here whose scout now has a cloud home with a chat. On a registry change only. */
   const flushDeferred = (): Promise<void> => deferred.flush();
@@ -2037,8 +2035,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
     }
     if (!(await deps.cloudApi())) throw new BotCallError(`Sign in to ${BRAND.NAME} to reach ${bot.name} on ${BRAND.CLOUD_NAME}.`, "home_offline");
-    // Messages still kept here were typed first, so they go first.
+    // Messages still kept here were typed first, so they go first. While one still waits, this one waits behind it.
     if (heldStarts(botId).length) await flushDeferred();
+    if (heldStarts(botId).length) {
+      const stored = keptForLater(entry, false);
+      if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
+      return { delivery: "queued_cloud", launchId: null };
+    }
     const sent = await sendPersonStart(bot, resolution.home, text, requestId);
     if (sent.outcome === "gone") {
       await clearGoneCloudHome(bot.id, resolution.home);
@@ -2049,6 +2052,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     if (sent.outcome === "refused") {
       throw new BotCallError(sent.message, sent.code);
     }
+    // Sent again after a refusal: the refused copy is over.
+    if (sent.outcome === "sent") deferred.remove(botId, requestId);
     // Not taken now: kept here and sent when the scout's home or status changes.
     if (sent.outcome === "failed") {
       const stored = keptForLater(entry, false);
@@ -2093,7 +2098,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (code === CLOUD_BOT_COMPUTER_GONE_CODE) return { outcome: "gone" };
       const status = isRecord(error) && typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : null;
       const message = error instanceof Error && error.message.trim() ? error.message.trim() : "";
-      const permanentRefusal = PERSON_START_REFUSAL_CODES.has(code)
+      const permanentRefusal = FINAL_QUEUE_REFUSAL_CODES.has(code)
         || (status !== null && status >= 400 && status < 500 && !PERSON_START_TRANSIENT_STATUSES.has(status) && Boolean(message));
       if (permanentRefusal) {
         logger.warn("bots.person_start_refused", { botId: bot.id, code, status, error: message || errorText(error) });

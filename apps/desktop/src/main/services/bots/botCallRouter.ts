@@ -287,7 +287,8 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
     if (answer.state === "unsupported") return null;
     if (answer.state === "refused") {
       if (answer.code === CLOUD_BOT_COMPUTER_GONE_CODE) return { queued: false, computerGone: true };
-      refuse(answer.message);
+      // The code tells the web's kept messages a refusal for good from "try again".
+      throw Object.assign(new AdeExpectedError(answer.message, "user"), { code: answer.code });
     }
     return { queued: true, messageId: answer.messageId, wake: { state: answer.wake.state, launchId: answer.wake.launchId ?? null } };
   };

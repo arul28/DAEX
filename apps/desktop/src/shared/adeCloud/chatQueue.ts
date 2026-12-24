@@ -56,6 +56,20 @@ export function queuedMessageOpen(message: Pick<CloudChatQueuedMessage, "state">
   return message.state === "queued" || message.state === "sending" || message.state === "waiting_for_sign_in";
 }
 
+/**
+ * A refusal that no later try of a kept message changes. Any other answer (a
+ * chat with no saved copy yet, a computer that moves, "wait a moment") is tried again.
+ */
+export const FINAL_QUEUE_REFUSAL_CODES: ReadonlySet<string | null> = new Set([
+  "no_credits",
+  "too_many_awake",
+  "computer_unavailable",
+  "plan_past_due",
+  "account_blocked",
+  "over_plan_limits",
+  "bad_request",
+]);
+
 /** Pattern an account chat-queue message id must match (1 to 64 of `A-Za-z0-9_-`). */
 export const CLOUD_QUEUE_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
