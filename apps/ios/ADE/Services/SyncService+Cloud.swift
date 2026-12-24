@@ -1334,7 +1334,7 @@ extension SyncService {
       && focusedAccountKey?.lowercased() == machineKey.lowercased()
       && connectionState == .connected
     if hasLiveHost { return false }
-    let atTap = database.fetchSession(id: sessionId)
+    let atTap = copiedSession(id: sessionId)
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
     if result.chatIds.contains(sessionId) {
@@ -1374,7 +1374,7 @@ extension SyncService {
   /// session's own computer takes the change (it is live, or not a cloud one).
   func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
     guard let saved = savedCloudSession(rowId) else { return false }
-    let atTap = database.fetchSession(id: saved.sessionId)
+    let atTap = copiedSession(id: saved.sessionId)
     guard let client = await cloudServerClient() else {
       throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
     }

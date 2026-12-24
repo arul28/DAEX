@@ -17686,6 +17686,11 @@ final class SyncService: ObservableObject {
     )
   }
 
+  /// The phone's own copy of a session, with none of the taps shown over it.
+  func copiedSession(id: String) -> TerminalSessionSummary? {
+    database.fetchSession(id: id)
+  }
+
   /// A change the account took for a computer that isn't awake. The focused
   /// computer's rows are this phone's own copy, so show it on them too until
   /// that computer is back and makes the change itself. Shown, never written:
