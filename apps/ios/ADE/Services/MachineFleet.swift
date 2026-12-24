@@ -566,14 +566,14 @@ final class MachineFleet: ObservableObject {
       blockedWhenBackgrounded = Set(shownMachines.filter { !$0.rowState.countsOnline }.map(\.machineKey))
       focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
       // A glance at another app keeps the live links; only dials stop.
-      stopConnectionsForBackground(keepLive: true)
+      stopConnectionsForBackground(keepLive: true, keepReading: true)
       backgroundedAt = ContinuousClock.now
       backgroundCloseTask?.cancel()
       backgroundCloseTask = Task { @MainActor [weak self] in
         try? await Task.sleep(for: .seconds(syncSuspendedSessionBackgroundGapSeconds))
         guard !Task.isCancelled, let self, !self.appActive else { return }
         self.backgroundCloseTask = nil
-        self.stopConnectionsForBackground(keepLive: false)
+        self.stopConnectionsForBackground(keepLive: false, keepReading: true)
         self.publish()
       }
       presenceRefreshTask?.cancel()
@@ -591,7 +591,7 @@ final class MachineFleet: ObservableObject {
       } else {
         // iOS suspends a socket without a close, so a link from before a long
         // absence proves nothing.
-        stopConnectionsForBackground(keepLive: false)
+        stopConnectionsForBackground(keepLive: false, keepReading: false)
       }
       // Back in front: every machine reconnects, and the rows of one that was
       // listed when the app left stay listed while it does. One that was
@@ -616,8 +616,10 @@ final class MachineFleet: ObservableObject {
     }
   }
 
-  private func stopConnectionsForBackground(keepLive: Bool) {
-    for connection in connections.values where !(keepLive && connection.isLive) {
+  /// `keepReading`: the last read of a pushed chat ends its link itself.
+  private func stopConnectionsForBackground(keepLive: Bool, keepReading: Bool) {
+    for connection in connections.values
+    where !(keepLive && connection.isLive) && !(keepReading && connection.readsPushedChat) {
       connection.stopForBackground()
     }
   }

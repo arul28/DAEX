@@ -106,12 +106,17 @@ struct PersonalChatsScreen: View {
       actions[key ?? ""] = Set([.archive, .unarchive, .delete].filter { canPerform($0, on: key) })
     }
     let unreachable = focusedHostUnreachable
+    let homes = Dictionary(bots.bots.map { ($0.id, homeView($0)) }, uniquingKeysWith: { first, _ in first })
     return PersonalChatsInputs(
       isColumn: isColumn,
       rows: rows,
       // Only a column shows which row is open; a phone's list is under it.
       selected: isColumn ? place.selection : nil,
-      homes: Dictionary(bots.bots.map { ($0.id, homeView($0)) }, uniquingKeysWith: { first, _ in first }),
+      homes: homes,
+      lines: Dictionary(
+        bots.bots.map { ($0.id, botRowLine($0, home: homes[$0.id] ?? BotHomeView.none)) },
+        uniquingKeysWith: { first, _ in first }
+      ),
       legacyCtoName: legacyCtoProjectName.map { "\($0) CTO" },
       legacyCtoAwaiting: sync.ctoAttention.isAwaitingInput,
       canCreateChat: sync.presentsRemoteAction("personalChats.create")
@@ -199,6 +204,8 @@ struct PersonalChatsInputs: Equatable {
   var selected: ScoutsSelection?
   /// Where each scout lives and whether it can be reached, by scout id.
   var homes: [String: BotHomeView]
+  /// What each scout's row says under its name, by scout id.
+  var lines: [String: String]
   /// The CTO of an open project whose machine is from before scouts.
   var legacyCtoName: String?
   var legacyCtoAwaiting: Bool
@@ -489,6 +496,7 @@ struct PersonalChatsList: View, Equatable {
         resting: scoutRows,
         onScreen: onScreen,
         homes: inputs.homes,
+        lines: inputs.lines,
         legacyCtoName: inputs.legacyCtoName,
         legacyCtoAwaiting: inputs.legacyCtoAwaiting,
         searchText: $listState.searchText,

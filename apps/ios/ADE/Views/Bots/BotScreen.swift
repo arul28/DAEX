@@ -78,6 +78,9 @@ private final class BotOpeningChat: ObservableObject {
     guard !isFixture, let sync = SyncService.shared,
           let bot = BotsStore.shared.bot(botId),
           !BotsStore.shared.hasHeldFirstMessage(for: bot.id),
+          // The page's load puts these words in the prompt box, which reads
+          // them once, when the chat comes up (`carryUnsentWords`).
+          BotsStore.shared.failedSentMessages(for: bot.id).isEmpty,
           let sessionId = nonEmptyTrimmed(bot.status?.sessionId),
           let chatKey = sync.botChatFleetKey(sync.botHomeView(bot))
     else {
@@ -408,7 +411,11 @@ struct BotScreen: View {
   // MARK: Loading
 
   private func loadKey(_ bot: BotSummary, view: BotHomeView) -> String {
-    "\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(store.hasHeldFirstMessage(for: bot.id))|\(attempt)"
+    // The home stays live through a short link drop. A held message that the
+    // drop cut off goes again on the next link.
+    let held = store.hasHeldFirstMessage(for: bot.id)
+    let link = held ? view.fleetKey.flatMap { syncService.botChatLink(machineKey: $0)?.generation } : nil
+    return "\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(held)|\(link ?? 0)|\(attempt)"
   }
 
   private func wireLive(_ bot: BotSummary) {
@@ -529,6 +536,10 @@ struct BotScreen: View {
     if heldPending == nil, let sessionId = nonEmptyTrimmed(bot.status?.sessionId) {
       show(botRegistrySummary(bot, sessionId: sessionId, resting: !syncService.botHomeView(bot).live), bot: bot, fleetKey: fleetKey)
     } else if heldPending != nil {
+      // Out again: no longer failed, and not to be put back meanwhile.
+      for held in store.heldFirstMessages(for: bot.id) where held.failureMessage != nil {
+        store.noteFirstMessageFailure(nil, for: bot.id, messageId: held.id)
+      }
       phase = .starting
     } else {
       phase = .loading

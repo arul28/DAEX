@@ -1682,7 +1682,11 @@ final class BotsStore: ObservableObject {
     #if DEBUG
     if fixtureMode { return "fixture" }
     #endif
-    return heldMessageOwnerOverride ?? AccountService.shared.identity?.userId
+    if let owner = heldMessageOwnerOverride ?? AccountService.shared.identity?.userId { return owner }
+    // A launch shows this account's saved scouts before its session is read
+    // (`restoreCache`), so its waiting messages show then too.
+    guard AccountService.shared.phase == .loading else { return nil }
+    return UserDefaults.standard.string(forKey: AccountService.localDataOwnerKey).flatMap(nonEmptyTrimmed)
   }
 
   /// Every list leaves out the scouts' own chats (`knownIdentitySessionIds`).
@@ -2413,12 +2417,17 @@ final class BotsStore: ObservableObject {
     pendingFirstMessages(for: botId).filter { $0.id != messageId }.count < Self.maxHeldFirstMessagesPerBot
   }
 
-  /// The messages a brain did not take, which leave the list.
-  func takeFailedSentMessages(for botId: String) -> [HeldFirstMessage] {
+  /// The messages a brain did not take.
+  func failedSentMessages(for botId: String) -> [HeldFirstMessage] {
     guard let owner = currentHeldOwner else { return [] }
-    let failed = sentFirstMessages.filter {
+    return sentFirstMessages.filter {
       $0.botId == botId && $0.owner == owner && $0.failureMessage != nil && Self.isFromLastDay($0)
     }
+  }
+
+  /// The messages a brain did not take, which leave the list.
+  func takeFailedSentMessages(for botId: String) -> [HeldFirstMessage] {
+    let failed = failedSentMessages(for: botId)
     guard !failed.isEmpty else { return [] }
     sentFirstMessages.removeAll { failed.contains($0) }
     persistHeld(sentFirstMessages, key: Self.sentKey)

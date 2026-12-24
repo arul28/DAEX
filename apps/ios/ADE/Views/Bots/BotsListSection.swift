@@ -353,6 +353,8 @@ struct BotsListSection: View {
   let onScreen: ListRowsOnScreen
   /// Where each scout lives, by scout id.
   let homes: [String: BotHomeView]
+  /// What each scout's row says under its name (`botRowLine`), by scout id.
+  let lines: [String: String]
   /// The CTO of an open project whose machine is from before scouts.
   let legacyCtoName: String?
   let legacyCtoAwaiting: Bool
@@ -446,7 +448,8 @@ struct BotsListSection: View {
     Button {
       onOpenScout(bot.id)
     } label: {
-      BotRow(bot: bot, home: homes[bot.id] ?? BotHomeView.none, pinned: pinned)
+      let home = homes[bot.id] ?? BotHomeView.none
+      BotRow(bot: bot, home: home, line: lines[bot.id] ?? home.label, pinned: pinned)
         .equatable()
     }
     .scoutsRowSelected(isSelected(bot.id))
@@ -592,14 +595,15 @@ struct BotsListSection: View {
 struct BotRow: View, Equatable {
   let bot: BotSummary
   let home: BotHomeView
+  /// Also says what is not in `bot` or `home`: a computer that starts.
+  let line: String
   var pinned = false
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   static func == (lhs: BotRow, rhs: BotRow) -> Bool {
-    lhs.pinned == rhs.pinned && lhs.home == rhs.home && lhs.bot == rhs.bot
+    lhs.pinned == rhs.pinned && lhs.line == rhs.line && lhs.home == rhs.home && lhs.bot == rhs.bot
   }
 
-  private var line: String { botRowLine(bot, home: home) }
   private var stacksText: Bool { dynamicTypeSize.isAccessibilitySize }
   private var lineIsWarning: Bool { bot.badges.needsYou || home.offline }
 

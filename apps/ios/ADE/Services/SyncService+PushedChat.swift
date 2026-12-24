@@ -5,6 +5,9 @@ import UIKit
 /// a tap opens it as it is, also when this phone never opened it before.
 extension SyncService {
   private static var chatsBeingRead: Set<String> = []
+  /// Reads over the focused link in the background: they share one dial, and
+  /// the last one ends it.
+  private static var focusedReadsAway = 0
 
   func readPushedChat(sessionId: String, accountMachineKey: String?) async {
     guard !autoReconnectPausedByUser, !ClientUpdateGateStore.shared.isPhoneBlocked,
@@ -27,20 +30,28 @@ extension SyncService {
   }
 
   private func readFocusedPushedChat(sessionId: String, isAway: Bool) async -> Bool {
-    if isAway { noteStartedAway() }
+    let isFirstAway = isAway && Self.focusedReadsAway == 0
+    if isAway {
+      noteStartedAway()
+      Self.focusedReadsAway += 1
+    }
     defer {
+      if isAway { Self.focusedReadsAway -= 1 }
       // The app leaves the screen again, as when a person leaves it: its next
       // return finds out whether the link still lives.
-      if isAway, UIApplication.shared.applicationState == .background { handleBackgroundTransition() }
+      if isAway, Self.focusedReadsAway == 0, UIApplication.shared.applicationState == .background {
+        handleBackgroundTransition()
+      }
     }
     if isAway || connectionState != .connected {
-      await reconnectIfPossible(replaceSuspendedSession: isAway && connectionState == .connected)
+      // A link that another read just made is not a suspended one.
+      await reconnectIfPossible(replaceSuspendedSession: isFirstAway && connectionState == .connected)
       // Only a dial that something else started is still under way here.
       await waitForPush(upTo: .seconds(10)) { self.connectionState != .connecting }
     }
     guard connectionState == .connected, !chatSubscriptionIsLive(sessionId: sessionId) else { return false }
     let request = WorkSessionNavigationRequest(sessionId: sessionId, origin: .external)
-    await findUnlistedChat(for: request)
+    await whileReading { await self.findUnlistedChat(for: request) }
     // Where the chat is, as the page that opens it says it.
     let project = rosterNavigationTarget(for: request)?.project
     let holdsScope = chatDestinationIsVisible(sessionId: sessionId)
@@ -70,21 +81,27 @@ extension SyncService {
     guard let fleetKey = AccountService.shared.fleetKey(forAccountMachineKey: owner),
           let connection = machineFleet?.connection(for: fleetKey), !connection.isChatSubscribed(sessionId)
     else { return false }
-    connection.readsPushedChat = isAway
-    if isAway { connection.start() }
+    if isAway {
+      connection.pushedChatReads += 1
+      connection.start()
+    }
     defer {
-      connection.readsPushedChat = false
-      if isAway, UIApplication.shared.applicationState == .background {
-        connection.stopForBackground()
-      } else if isAway {
-        // The person is back: the link stays only if the app keeps it now.
-        machineFleet?.reconcile()
+      if isAway {
+        connection.pushedChatReads -= 1
+        if UIApplication.shared.applicationState != .background {
+          // The person is back: the link stays only if the app keeps it now.
+          machineFleet?.reconcile()
+        } else if !connection.readsPushedChat {
+          connection.stopForBackground()
+        }
       }
     }
     await waitForPush(upTo: .seconds(10)) { connection.isLive }
     guard connection.isLive else { return false }
     let request = WorkSessionNavigationRequest(sessionId: sessionId, accountMachineKey: owner, origin: .external)
-    if fleetChatTarget(for: request) == nil { await connection.findUnlistedChat(sessionId) }
+    if fleetChatTarget(for: request) == nil {
+      await whileReading { await connection.findUnlistedChat(sessionId) }
+    }
     // The fleet lists what its connection found a moment later.
     await waitForPush(upTo: .seconds(5)) { self.fleetChatTarget(for: request) != nil }
     guard let target = fleetChatTarget(for: request) else { return false }
@@ -111,6 +128,18 @@ extension SyncService {
     await model.engine.loadCache()
     await waitForPush(upTo: .milliseconds(300)) { self.chatThreadRegistry.resumePoint(for: key) != nil }
     return chatThreadRegistry.snapshotCount(for: key)
+  }
+
+  /// Waits for `work` until the read is cancelled. iOS freezes the app soon
+  /// after that, and a read still open then would leave its link marked as used.
+  private func whileReading(_ work: @escaping @MainActor () async -> Void) async {
+    var isDone = false
+    let task = Task { @MainActor in
+      await work()
+      isDone = true
+    }
+    await waitForPush(upTo: .seconds(20)) { isDone }
+    if !isDone { task.cancel() }
   }
 
   private func waitForPush(upTo limit: Duration, until isMet: () -> Bool) async {

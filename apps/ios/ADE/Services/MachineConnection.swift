@@ -123,9 +123,11 @@ final class MachineConnection {
     didSet { syncService?.noteCloudRestAnnounced(fleetKey: machineKey, goingAway: hostLiveGoingAway) }
   }
 
-  /// A push gave the app some seconds in the background to read a chat
-  /// (`SyncService.readPushedChat`): the one dial that is made there.
-  var readsPushedChat = false
+  /// Chats read here in the seconds a push gives the app in the background
+  /// (`SyncService.readPushedChat`): the one dial that is made there. The link
+  /// stays up until the last of them is done.
+  var pushedChatReads = 0
+  var readsPushedChat: Bool { pushedChatReads > 0 }
 
   /// Called after any change the fleet publishes (phase, roster, name).
   var onChange: (() -> Void)?
