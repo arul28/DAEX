@@ -372,6 +372,8 @@ export class CliProxyApiSupervisor {
   private healthCheckPromise: Promise<void> | null = null;
   private restartAttempt = 0;
   private stopping = false;
+  /** Counts the stops, so a start that waited can tell that one came in between. */
+  private stops = 0;
   private readonly expectedTerminations = new WeakSet<ChildProcess>();
 
   constructor(options: CliProxyApiSupervisorOptions = {}) {
@@ -469,7 +471,8 @@ export class CliProxyApiSupervisor {
   async ensureRunning(): Promise<CliProxyApiSupervisorStatus> {
     if (isLiveChild(this.child)) return this.getStatus();
     if (this.adoptedPid !== null && this.isLivePid(this.adoptedPid, this.adoptedStartedAtMs)) {
-      if (!await this.adoptedProxyIsGone()) return this.getStatus();
+      const { stops } = this;
+      if (!await this.adoptedProxyIsGone() || this.stops !== stops) return this.getStatus();
       this.adoptedPid = null;
       return this.ensureRunning();
     }
@@ -764,6 +767,7 @@ export class CliProxyApiSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.stops += 1;
     this.stopHealthChecks();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);

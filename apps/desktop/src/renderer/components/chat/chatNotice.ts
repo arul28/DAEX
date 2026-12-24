@@ -37,6 +37,8 @@ export type ChatNotice = {
     threadReviewSignature?: string | null;
     putBack?: {
       text: string;
+      /** The box had newer words of its own, so `text` did not go in. */
+      withoutWords?: boolean;
       attachments: readonly unknown[];
       contextAttachments: readonly unknown[];
       /** The elements picked on a device, in App Control and in the browser. */

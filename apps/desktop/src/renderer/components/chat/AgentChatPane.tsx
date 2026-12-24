@@ -6235,6 +6235,8 @@ function AgentChatPaneContent({
     clientSendId: string;
     /** The box had words of its own, so the send's words did not go in. */
     withoutWords?: boolean;
+    /** The send's words as they stand in the box: next to a picture of the person's own, their tokens have other numbers. */
+    text?: string;
     attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[];
     iosContextItems: IosElementContextItem[];
@@ -7571,6 +7573,8 @@ function AgentChatPaneContent({
     const putBack = unsent.putBack;
     if (!putBack || unsentReconcileSessionId !== composerSessionId) return;
     const { joined, picks } = putBack;
+    // Words the person typed since are theirs, even when they match.
+    const wordsUntouched = draftStore.get() === putBack.text && (!putBack.text || putBack.text !== lastUserDraftTextRef.current);
     const takeOutPicks = () => {
       setIosElementContextItems(takeBackRestoredItems(picks.ios));
       setAppControlContextItems(takeBackRestoredItems(picks.appControl));
@@ -7579,7 +7583,7 @@ function AgentChatPaneContent({
     if (joined) {
       // It joined a newer draft: only its own part comes out, and only while
       // the words are exactly as the put-back left them.
-      if (draftStore.get() !== putBack.text || putBack.text === lastUserDraftTextRef.current) return;
+      if (!wordsUntouched) return;
       setDraft(joined.textBefore);
       // An image the person drew on since keeps its id and has a new path: it is theirs, and stays.
       const paths = new Set(attachmentsRef.current.map((attachment) => attachment.path));
@@ -7600,11 +7604,11 @@ function AgentChatPaneContent({
       takeOutPicks();
       return;
     }
-    // Words the person typed since are theirs, even when they match.
-    setDraft((current) => (current === putBack.text && current !== lastUserDraftTextRef.current ? "" : current));
+    if (wordsUntouched) setDraft("");
     setAttachments((current) => (current === putBack.attachments ? keepEmptyArray(current) : current));
     setContextAttachments((current) => (current === putBack.contextAttachments ? keepEmptyArray(current) : current));
-    takeOutPicks();
+    // With its words rewritten, a pick belongs to the new message.
+    if (wordsUntouched || putBack.withoutWords) takeOutPicks();
   }, [composerSessionId, draftStore, sendArrived, setAttachments, setAttachmentsWithIds, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
   // Another machine's chat: pinned there, or on the machine this project tab
   // itself is bound to.
@@ -16463,6 +16467,10 @@ function AgentChatPaneContent({
           ? (current.trim() ? current.trimEnd() + " " + restoredText : restoredText)
           : (current.trim().length || !restoredText ? current : restoredText),
       });
+      const restored = restoredComposerRef.current;
+      if (restored && restored.clientSendId === detail.clientSendId && !detail.joinsDraft && !restored.withoutWords) {
+        restored.text = draftStore.get();
+      }
       if (detail.contextAttachments?.length) {
         setContextAttachments((current) => mergeChatContextAttachments(current, detail.contextAttachments!));
       }
@@ -16745,8 +16753,10 @@ function AgentChatPaneContent({
       const restore = send.restore;
       if (!restore) continue;
       const restored = restoredComposerRef.current?.clientSendId === send.clientSendId ? restoredComposerRef.current : null;
-      const wordsStillTheirs = send.draftText ? composerText === send.draftText : composerText.trim().length === 0;
+      const renumbered = Boolean(restored?.text) && composerText === restored?.text && texts.has(send.draftText);
+      const wordsStillTheirs = renumbered || (send.draftText ? composerText === send.draftText : composerText.trim().length === 0);
       if (!wordsStillTheirs && !restored?.withoutWords) continue;
+      if (renumbered) setDraft("");
       if (attachmentsRef.current === restore.attachments && attachmentsRef.current.length) setAttachmentsWithIds([], []);
       if (restore.contextAttachments.length) {
         setContextAttachments((current) => (current === restore.contextAttachments ? keepEmptyArray(current) : current));
@@ -22293,6 +22303,7 @@ function AgentChatPaneContent({
       setBuiltInBrowserContextItems(putBackItems(builtInBrowserContextSnapshot, mergeComposerItemsById));
       return {
         text: joinsDraft ? draftStore.get() : draftSnapshot,
+        withoutWords: composerReleased && !joins,
         attachments: attachmentsSnapshot,
         contextAttachments: contextAttachmentsSnapshot,
         picks: { ios: iosContextSnapshot, appControl: appControlContextSnapshot, browser: builtInBrowserContextSnapshot },

@@ -47,9 +47,10 @@ const KEY_STATUS = /(?:key|token|secret|password|cookie|authorization)[ \t]*[:=]
 
 /**
  * `password: "token: verified winter meadow"`: a secret in quotes goes whole,
- * also when words inside it read as a status. An open quote ends with its line.
+ * also when words inside it read as a status. An open quote ends with its line,
+ * and one written `\"` (JSON inside a string) at the next `\"`.
  */
-const QUOTED_SECRET = /((?:key|token|secret|passw(?:or)?d|cookie|authorization|credentials?)\\?["']?\s*[:=]\s*|--[\w-]{0,64}(?:key|token|secret|passw(?:or)?d|credentials?)\s+)(\\?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?))/i;
+const QUOTED_SECRET = /((?:key|token|secret|passw(?:or)?d|cookie|authorization|credentials?)\\?["']?\s*[:=]\s*|--[\w-]{0,64}(?:key|token|secret|passw(?:or)?d|credentials?)\s+)(\\"(?:\\\\(?:\\")?|(?!\\")[^\n])*(?:\\")?|\\'(?:\\\\(?:\\')?|(?!\\')[^\n])*(?:\\')?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)/i;
 const STATUS_OUTSIDE_QUOTED_SECRET = new RegExp(`${QUOTED_SECRET.source}|(${KEY_STATUS.source})`, "gi");
 
 function scrubSecrets(text: string): string {
@@ -64,8 +65,9 @@ function scrubSecretsAroundStatus(text: string): string {
   let from = 0;
   for (const match of text.matchAll(STATUS_OUTSIDE_QUOTED_SECRET)) {
     const [whole, label, quoted, status] = match;
-    // A quoted value with no status in it is the secret rules' to read.
-    if (status === undefined && !KEY_STATUS.test(quoted!)) continue;
+    // A quoted value with no status in it is the secret rules' to read, but they miss an escaped one that a cut left open.
+    const openEscaped = quoted?.startsWith("\\") && (quoted.length < 4 || !quoted.endsWith(quoted.slice(0, 2)));
+    if (status === undefined && !openEscaped && !KEY_STATUS.test(quoted!)) continue;
     out += scrubSecrets(text.slice(from, match.index)) + (status ?? `${label}[redacted]`);
     from = match.index + whole.length;
   }

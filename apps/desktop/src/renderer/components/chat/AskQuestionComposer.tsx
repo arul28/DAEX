@@ -282,6 +282,7 @@ export function AskQuestionComposer({
   request,
   responding = false,
   error = null,
+  answerFailed = false,
   restoredDraft = null,
   onSubmit: sendAnswers,
   onDecline: declineCard,
@@ -303,6 +304,8 @@ export function AskQuestionComposer({
   responding?: boolean;
   /** Inline retry error when a previous submission (or optimistic close) failed. */
   error?: string | null;
+  /** The last answer did not arrive, and its error shows elsewhere than on this card. */
+  answerFailed?: boolean;
   /** Previously submitted draft to pre-fill when an optimistic close fails and reopens the card. */
   restoredDraft?: PendingInputSubmittedDraft | null;
   /** Answering disables or removes the focused control; this returns focus to the composer. */
@@ -387,13 +390,13 @@ export function AskQuestionComposer({
   const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
   useEffect(() => {
     // An answer that failed leaves the card open, with its picks.
-    if (error) closedKeyRef.current = null;
+    if (error || answerFailed) closedKeyRef.current = null;
     if (!openKey || closedKeyRef.current === openKey) return;
     if (page === 0 && Object.keys(picksById).length === 0 && !openAnswers.has(openKey)) return;
     const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
     const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
     keepOpenAnswers(openKey, { picksById: open(picksById), notesById: open(notesById), page });
-  }, [error, notesById, openKey, page, picksById, questions]);
+  }, [answerFailed, error, notesById, openKey, page, picksById, questions]);
   const [closerValue, setCloserValue] = useState<string | null>(null);
   const [viewedValue, setViewedValue] = useState<string | null>(null);
   const viewRef = useRef<HTMLElement | null>(null);

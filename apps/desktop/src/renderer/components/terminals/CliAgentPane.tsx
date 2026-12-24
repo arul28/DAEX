@@ -222,7 +222,7 @@ function CliActionsStateProvider({
     request: PendingInputRequest,
     decision: "accept" | "decline",
     answers?: Record<string, string | string[]>,
-  ) => {
+  ): Promise<boolean> => {
     const itemId = cardId(request);
     setRespondingIds((current) => new Set(current).add(itemId));
     setProblem((current) => (current?.key === "action" ? null : current));
@@ -234,12 +234,14 @@ function CliActionsStateProvider({
         ...(answers ? { answers } : {}),
       }, requireChatPin(pinRef.current));
       setCards((current) => current.filter((card) => cardId(card) !== itemId));
+      return true;
     } catch (answerError) {
       setProblem({
         key: "action",
         title: "That answer didn't reach the CLI.",
         message: plainErrorText(answerError, `${BRAND.NAME} couldn't reach the CLI.`),
       });
+      return false;
     } finally {
       setRespondingIds((current) => {
         const next = new Set(current);
@@ -523,9 +525,10 @@ function CliCard({
     request: PendingInputRequest,
     decision: "accept" | "decline",
     answers?: Record<string, string | string[]>,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }) {
   const nativeCard = readNativeInputCard(request);
+  const [answerFailed, setAnswerFailed] = useState(false);
   const decline = () => { void onAnswer(request, "decline"); };
   if (nativeCard?.kind === "secret") {
     const card = nativeCard.card;
@@ -643,13 +646,18 @@ function CliCard({
       />
     );
   }
+  const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>) => {
+    setAnswerFailed(false);
+    void onAnswer(request, decision, answers).then((arrived) => setAnswerFailed(!arrived));
+  };
   return (
     <AskQuestionComposer
       chatId={sessionId}
       request={request}
       responding={responding}
-      onSubmit={(answers) => { void onAnswer(request, "accept", answers); }}
-      onDecline={decline}
+      answerFailed={answerFailed}
+      onSubmit={(answers) => { sendAnswer("accept", answers); }}
+      onDecline={() => { sendAnswer("decline"); }}
     />
   );
 }

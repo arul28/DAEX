@@ -411,7 +411,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const tellable = (remarks ?? []).filter((remark) =>
       remark.kind === "review_comment" && (heldIds.has(remark.id) || !ignored.has(remark.id)));
     if (tellable.length === 0) {
-      mem.threadsUnreadSinceMs = null;
+      // A failed read of the comments says nothing about their threads.
+      if (remarks !== null) mem.threadsUnreadSinceMs = null;
       return;
     }
     try {
