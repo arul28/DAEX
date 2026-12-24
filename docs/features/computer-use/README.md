@@ -162,8 +162,6 @@ and stores a validated risk score per step.
   as `video/mp4` for Chromium (stored metadata keeps the true type).
 - `AgentChatMessageList.tsx`, `chatCardPrimitives.tsx`, `ChatProofCitation.tsx`:
   per-turn "N proof filed" (`ChatProofCount`) and `ProofActionThumbnail`.
-- `apps/desktop/src/renderer/lib/computerUse.ts`: `window.ade.computerUse.*`
-  helpers.
 
 ### IPC and runtime RPC
 

@@ -3102,9 +3102,7 @@ button, [role="button"] {
   .ade-fade-in,
   .ade-glow-pulse,
   .ade-glow-pulse-blue,
-  .ade-glow-pulse-red,
   .ade-glow-pulse-amber,
-  .ade-conflict-breathe,
   .ade-float,
   .pull-btn-flash {
     animation: none !important;
@@ -3445,16 +3443,6 @@ button, [role="button"] {
 /* Blue glow for active work */
 .ade-glow-pulse-blue {
   box-shadow: 0 0 8px 2px rgba(59, 130, 246, 0.22);
-}
-
-/* Red glow for high-risk conflict badges */
-.ade-glow-pulse-red {
-  box-shadow: 0 0 7px 2px rgba(239, 68, 68, 0.22);
-}
-
-/* Green glow for resolved/passing states */
-.ade-glow-pulse-green {
-  box-shadow: 0 0 7px 2px rgba(34, 197, 94, 0.22);
 }
 
 /* Amber glow for lanes tint */
@@ -5376,11 +5364,6 @@ button, [role="button"] {
 
 .ade-ci-failing {
   box-shadow: 0 0 6px 2px rgba(239, 68, 68, 0.24);
-}
-
-/* Duty-cycled opacity for medium-risk conflict badges */
-.ade-conflict-breathe {
-  animation: ade-duty-pulse 2s infinite;
 }
 
 /* ═══════════════════════════════════════════════════════════

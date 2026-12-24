@@ -13,7 +13,6 @@
    picture the scene shows, so their glass is a little denser. */
 .ade-fr-welcome,
 .ade-fr-projects {
-  /* .ade-fr-agents reuses the projects card's frame. */
   --gate-glass-fill: color-mix(in srgb, var(--color-bg) 66%, #130d32 14%);
 }
 
@@ -40,12 +39,6 @@
 
 .ade-fr-head {
   padding: 0 4px;
-}
-
-.ade-fr-eyebrow {
-  display: block;
-  font-size: 12.5px;
-  color: var(--gate-text-3);
 }
 
 .ade-fr-title {
