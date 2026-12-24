@@ -5472,8 +5472,8 @@ type ShownTurnBeforeRuntime = {
   turnId: string;
   /** A Stop (or a delete) ended the turn during the start. */
   stopped: boolean;
-  /** A message waits for the start to settle. */
-  messageWaits?: boolean;
+  /** How many messages wait now for the start to settle. */
+  waitingMessages: number;
   /** Resolves once the start settles (`settleTurnShownBeforeRuntime`), stopped or not. */
   settled: Promise<void>;
   release: () => void;
@@ -30067,7 +30067,7 @@ export function createAgentChatService(args: {
   const newShownTurn = (turnId: string): ShownTurnBeforeRuntime => {
     let release!: () => void;
     const settled = new Promise<void>((resolve) => { release = resolve; });
-    return { turnId, stopped: false, settled, release };
+    return { turnId, stopped: false, waitingMessages: 0, settled, release };
   };
 
   /**
@@ -30135,7 +30135,7 @@ export function createAgentChatService(args: {
       entry = turnsShownBeforeRuntime.get(sessionId)
     ) {
       logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: entry.turnId });
-      entry.messageWaits = true;
+      entry.waitingMessages += 1;
       await entry.settled;
     }
   };
@@ -30171,8 +30171,9 @@ export function createAgentChatService(args: {
     logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: turnsShownBeforeRuntime.get(sessionId)?.turnId });
     while (hasTurnStartInFlight(sessionId, excludeToken)) {
       const shown = turnsShownBeforeRuntime.get(sessionId);
-      if (shown) shown.messageWaits = true;
+      if (shown) shown.waitingMessages += 1;
       await Promise.race([(shown ?? pendingTurnStarts.get(sessionId))?.settled, sleepMs(100)]);
+      if (shown) shown.waitingMessages -= 1;
       refuseIfChatEnded();
       if (queueClearsAtStart !== undefined && queueClearsOf(sessionId) !== queueClearsAtStart) {
         throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
@@ -41288,10 +41289,12 @@ export function createAgentChatService(args: {
           const giveUpAt = performance.now() + CODEX_SHELL_TURN_START_TIMEOUT_MS;
           // After a Stop, a message that waits for this start waits no longer than for any Stop.
           const stopHoldsMessage = () => runtime.stopRequestedDuringTurnStart
-            && turnsShownBeforeRuntime.get(managed.session.id)?.messageWaits === true;
+            && (turnsShownBeforeRuntime.get(managed.session.id)?.waitingMessages ?? 0) > 0;
           let messageWaitEndsAt = Infinity;
-          while (runtime.awaitingTurnStart && managed.runtime === runtime && performance.now() < Math.min(giveUpAt, messageWaitEndsAt)) {
-            if (messageWaitEndsAt === Infinity && stopHoldsMessage()) messageWaitEndsAt = performance.now() + STOP_WAIT_LIMIT_MS;
+          while (runtime.awaitingTurnStart && managed.runtime === runtime) {
+            const now = performance.now();
+            messageWaitEndsAt = stopHoldsMessage() ? Math.min(messageWaitEndsAt, now + STOP_WAIT_LIMIT_MS) : Infinity;
+            if (now >= Math.min(giveUpAt, messageWaitEndsAt)) break;
             await sleepMs(10);
           }
           if (runtime.awaitingTurnStart) {

@@ -774,8 +774,9 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       }
     }
     for (const pending of pendingStarts) {
-      if (pending.udid === args.udid) {
-        throw new AppleDeviceAlreadyRecordingError({ laneId: pending.laneId, udid: args.udid });
+      // A lane has one recording: a second start on another device would take the first one's place.
+      if (pending.udid === args.udid || pending.laneId === args.laneId) {
+        throw new AppleDeviceAlreadyRecordingError({ laneId: pending.laneId, udid: pending.udid });
       }
     }
     const existingOtherOwner = otherScopeOwner(args.udid);
@@ -1268,6 +1269,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     udid: string,
     reason: "orphan-on-start" | "orphan-on-stop" | "device-off" | "released",
     transport: SimHelperTransport = requireTransport(),
+    fileProof = true,
   ): Promise<SimRecording | null> => {
     let reply: Record<string, unknown>;
     try {
@@ -1320,11 +1322,38 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         }
       }
     }
-    const filed = fileAsProof(record);
+    const filed = fileProof ? fileAsProof(record) : record;
     writeSidecar(filed);
     // The lane's pane never saw this recording stop, so it re-reads now.
     notify(filed.laneId, "stopped", filed);
     return filed;
+  };
+
+  /**
+   * This service has no recording on the lane. The helper can still have one
+   * on the lane's device (see `reclaimHelperRecording`), so ask it. A recording
+   * that no command can stop is the bug this closes.
+   */
+  const stopLostRecording = async (
+    udid: string | null | undefined,
+    options: { discard: boolean; fileProof: boolean },
+  ): Promise<SimRecording | null> => {
+    if (!udid || disposed || !deps.transport) return null;
+    // Another lane's or another project's recording on the same device is
+    // not this caller's to stop.
+    for (const other of active.values()) {
+      if (other.record.udid === udid) return null;
+    }
+    for (const pending of pendingStarts) {
+      if (pending.udid === udid) return null;
+    }
+    if (otherScopeOwner(udid)) return null;
+    const reclaimed = await reclaimHelperRecording(udid, "orphan-on-stop", undefined, options.fileProof && !options.discard);
+    if (reclaimed && options.discard) {
+      removeFiles(reclaimed);
+      return null;
+    }
+    return reclaimed;
   };
 
   const listLane = (laneId: string): SimRecording[] => {
@@ -1461,10 +1490,12 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           }
         }
         // The helper can be recording before its answer comes, so the video is
-        // kept or discarded as for any stop, once the start has settled. A start
-        // whose answer never came leaves the helper's recording to the stop.
+        // kept or discarded as for any stop, once the start has settled.
         await Promise.all(ownPending.map((pending) => pending.settled));
-        return service.stop({ ...args, udid: args.udid ?? ownPending[0]!.udid });
+        if (active.has(args.laneId) || stoppingLanes.has(args.laneId)) return service.stop(args);
+        // The start's answer never came. Only the helper's recording is meant,
+        // never an earlier one that nobody collected yet.
+        return stopLostRecording(ownPending[0]!.udid, { discard, fileProof: args.proof !== false });
       }
       const inFlight = entry ? null : stoppingLanes.get(args.laneId);
       if (inFlight) {
@@ -1489,27 +1520,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           }
           return ended;
         }
-        // This service has no recording on the lane. The helper can still
-        // have one on the lane's device (see `reclaimHelperRecording`), so
-        // ask it. A recording that no command can stop is the bug this
-        // closes.
-        const udid = args.udid?.trim();
-        if (!udid || disposed || !deps.transport) return null;
-        // Another lane's or another project's recording on the same device is
-        // not this caller's to stop.
-        for (const other of active.values()) {
-          if (other.record.udid === udid) return null;
-        }
-        for (const pending of pendingStarts) {
-          if (pending.udid === udid) return null;
-        }
-        if (otherScopeOwner(udid)) return null;
-        const reclaimed = await reclaimHelperRecording(udid, "orphan-on-stop");
-        if (reclaimed && discard) {
-          removeFiles(reclaimed);
-          return null;
-        }
-        return reclaimed;
+        return stopLostRecording(args.udid?.trim(), { discard, fileProof: args.proof !== false });
       }
       assertOwner(entry, args.chatSessionId);
       return stopActive(args.laneId, {
