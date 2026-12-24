@@ -124,12 +124,12 @@ const SNAPSHOT_IDENTITY: NodeJS.ProcessEnv = {
 /** A read takes no index lock, so it never blocks an agent's own git. */
 const READ_ENV: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
 
-/** An entry of its own for work that no lane's backup carries. It comes back as a branch. */
 /**
  * Commits of a local branch that only a copy had which a save then replaced: an entry of their own, named by the
  * commit, so nothing ever replaces it. It goes once GitHub or another entry has them.
  */
 const KEPT_COMMITS_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}kept-`;
+/** An entry of its own for work that no lane's backup carries. It comes back as a branch. */
 const isBranchCopy = (laneId: string): boolean => laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) || laneId.startsWith(STAGED_VERSION_ID_PREFIX);
 
 /** One lane the save backs up. */

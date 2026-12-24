@@ -216,6 +216,8 @@ describe("createSyncService", () => {
       });
       fs.writeFileSync(draftPath, saved);
       const project = await openProject(machineDir);
+      // This file runs without crsqlite on Windows. The Windows app ships it, and dials like the others.
+      (project.db.sync as { isAvailable?: () => boolean }).isAvailable = () => true;
       try {
         project.registry.upsertPeerMetadata({
           deviceId: "brain-b", deviceName: "brain-b", platform: "macOS", deviceType: "desktop", siteId: "brain-b-site", dbVersion: 1,
