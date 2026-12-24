@@ -520,7 +520,7 @@ describe("a project drive that does not answer", () => {
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
 
-  it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit"])(
+  it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit", "the limit, for a turn with no id"])(
     "holds what a running Codex agent sends: %s",
     async (end) => {
       const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
@@ -528,13 +528,20 @@ describe("a project drive that does not answer", () => {
         mockState.emitCodexPayload({ jsonrpc: "2.0", method, params });
       const say = (text: string) => notify("item/agentMessage/delta", { turnId: "turn-1", itemId: `item-${text}`, delta: text });
       const interrupts = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/interrupt");
+      const limit = end.startsWith("the limit");
+      const named = end !== "the limit, for a turn with no id";
+      const start = () => notify("turn/started", { turn: { id: "turn-1" } });
+      if (!named) mockState.codexResponseOverrides.set("turn/start", { turn: {} });
       await service.sendMessage({ sessionId, text: "Start the work." }, { awaitDispatch: true });
-      notify("turn/started", { turn: { id: "turn-1" } });
-      say("one ");
+      if (named) {
+        start();
+        say("one ");
+      }
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
       try {
         await vi.advanceTimersByTimeAsync(1_000);
         setDrive(false);
+        if (!named) start();
         const stop = end.startsWith("a Stop");
         const loses = /a (lost )?step$/.test(end);
         // Its handler reads the chat's row on the drive, so it fails while the gate is open.
@@ -551,23 +558,24 @@ describe("a project drive that does not answer", () => {
         }
         expect(interrupts()).toHaveLength(stop ? 1 : 0);
         notify("turn/completed", { turn: { id: "turn-1", status: stop ? "interrupted" : "completed" } });
-        await vi.advanceTimersByTimeAsync(end === "the limit" ? 120_000 : 60_000);
-        if (end !== "the limit") expect(written("done")).toHaveLength(stop ? 1 : 0);
+        await vi.advanceTimersByTimeAsync(limit ? 120_000 : 60_000);
+        if (!limit) expect(written("done")).toHaveLength(stop ? 1 : 0);
         // It waits behind the held events, not beside them.
-        const next = end === "the limit" ? null : service.sendMessage({ sessionId, text: "next" }, { awaitDispatch: true });
+        const next = limit ? null : service.sendMessage({ sessionId, text: "next" }, { awaitDispatch: true });
         setDrive(true);
         await vi.advanceTimersByTimeAsync(5_000);
         await next;
         const text = written("text").map((event) => event.text).join("");
-        if (end === "the limit") {
-          expect(text).toBe("one ");
+        if (limit) {
+          expect(text).toBe(named ? "one " : "");
           expect(written("error")).toEqual([expect.objectContaining({
             errorInfo: expect.objectContaining({
               code: "storage_read_failed",
               presentation: expect.objectContaining({ title: "The drive didn't answer. Part of this turn is missing." }),
             }),
           })]);
-          expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: "failed" })]);
+          expect(written("done")).toEqual([expect.objectContaining({ status: "failed", ...(named ? { turnId: "turn-1" } : {}) })]);
+          expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
           return;
         }
         expect(written("system_notice").filter((event) => /part of this turn is missing/.test(event.message))).toHaveLength(loses ? 1 : 0);
@@ -582,4 +590,28 @@ describe("a project drive that does not answer", () => {
       }
     },
   );
+
+  it("starts no turn on Codex once the limit has stopped it", async () => {
+    const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
+    mockState.codexResponseOverrides.set("thread/start", () => {
+      setDrive(false);
+      return { thread: { id: "thread-1" } };
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
+    try {
+      const sent = service.sendMessage({ sessionId, text: "Start the work." }, { awaitDispatch: true }).catch(() => {});
+      await vi.advanceTimersByTimeAsync(150_000);
+      setDrive(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await sent;
+      const methods = mockState.codexRequestPayloads.map((payload) => payload.method);
+      expect(methods).toContain("thread/start");
+      expect(methods).not.toContain("turn/start");
+      expect(written("error")).toHaveLength(1);
+      expect(written("done")).toEqual([expect.objectContaining({ status: "failed" })]);
+    } finally {
+      service.forceDisposeAll();
+      vi.useRealTimers();
+    }
+  });
 });

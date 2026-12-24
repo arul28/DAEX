@@ -18810,8 +18810,8 @@ export function createAgentChatService(args: {
   const chatsOwedPersist = new Set<ManagedChatSession>();
   /** What each running Claude or Codex chat's agent sent while the drive did not answer (`storageEventGate.ts`). */
   const eventGates = new WeakMap<ManagedChatSession, StorageEventGate>();
-  /** Stops a Codex runtime whose held events were dropped. */
-  const stopCodexAtLimit = new WeakMap<CodexRuntime, (error: StorageNotAnsweringError) => void>();
+  /** Lets a Codex runtime whose held events were dropped start nothing more, and answers what stops it. */
+  const stopCodexAtLimit = new WeakMap<CodexRuntime, (error: StorageNotAnsweringError) => () => void>();
   /** Chats whose drive card, or whose Stop, says that a part of the turn is missing. */
   const chatsWithLostEvents = new WeakSet<ManagedChatSession>();
   /** Chats that say it when the drive answers. A new turn or a teardown leaves their mark. */
@@ -18846,9 +18846,8 @@ export function createAgentChatService(args: {
           if (lostEvents > 0) chatsWithLostEvents.add(managed);
           // Claude's reader hears the limit itself. For Codex, the sends that
           // waited on the answers in the line go on first.
-          setImmediate(() => {
-            if (managed.runtime?.kind === "codex") stopCodexAtLimit.get(managed.runtime)?.(error);
-          });
+          const stop = managed.runtime?.kind === "codex" ? stopCodexAtLimit.get(managed.runtime)?.(error) : null;
+          if (stop) setImmediate(stop);
         },
         onStepError: (error) => {
           logger.warn("agent_chat.held_event_failed", { sessionId, error: getErrorMessage(error) });
@@ -60056,17 +60055,24 @@ export function createAgentChatService(args: {
     };
     stopCodexAtLimit.set(runtime, (error) => {
       stoppedAtLimit = error;
-      if (managed.session.status === "active") runtime.activeTurnId ??= runtime.startedTurnId;
-      if (runtime.activeTurnId) {
-        failThisRuntime(error.message);
-        return;
-      }
-      // No turn is open. A send that waits on a request reports its failure
-      // itself. A turn that Codex began by itself has only this line.
-      if (chatsWithLostEvents.has(managed)) tellLostEvents(managed, null);
-      runtime.suppressExitError = true;
-      rejectPendingCodexRequests(pending, error.message);
-      teardownRuntime(managed, "handle_close");
+      return () => {
+        if (managed.runtime !== runtime) return;
+        if (managed.session.status === "active") {
+          runtime.activeTurnId ??= runtime.startedTurnId;
+          // Codex took the message without a turn id, and the line that names the turn was dropped.
+          if (runtime.awaitingTurnStart && !runtime.turnStartReserved && pending.size === 0) runtime.activeTurnId ??= randomUUID();
+        }
+        if (runtime.activeTurnId) {
+          failThisRuntime(error.message);
+          return;
+        }
+        // No turn is open. A send that waits on a request reports its failure
+        // itself. A turn that Codex began by itself has only this line.
+        if (chatsWithLostEvents.has(managed)) tellLostEvents(managed, null);
+        runtime.suppressExitError = true;
+        rejectPendingCodexRequests(pending, error.message);
+        teardownRuntime(managed, "handle_close");
+      };
     });
 
     const onProcessError = (error: Error) => {
