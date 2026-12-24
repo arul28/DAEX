@@ -203,7 +203,7 @@ import {
 } from "./chatEnvelopeSpliceRepair";
 import { createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
 import { createStorageOwedWork, createStorageSendHold, presentStorageFailure, watchStorageDuring, type UnsentReason } from "./chatStorageWait";
-import { createStorageEventGate, type StorageEventGate } from "./storageEventGate";
+import { createStorageEventGate, MIN_HELD_LINE_BYTES, type StorageEventGate } from "./storageEventGate";
 import { createChatTurnEndTrace, type DispatchTrace, type TracedTurn } from "./chatTurnEndTrace";
 import {
   hasUnansweringRoots,
@@ -18942,13 +18942,19 @@ export function createAgentChatService(args: {
    * `interrupted` is read after the wait: a turn that Claude began by itself
    * since an older Stop can still be in the held line. With the line open it is
    * read before the wait: such a turn then clears it while the drive is silent.
+   * `agentId: null`: the caller cannot say which agent asks. `interrupted` stays
+   * after a Stop, and a background agent that it spared can ask much later, so
+   * for this caller it does not count after the wait.
    */
-  const claudeStopWatch = (managed: ManagedChatSession): ((caller: { signal?: AbortSignal; agentId?: string }) => boolean) => {
+  const claudeStopWatch = (managed: ManagedChatSession): ((caller: { signal?: AbortSignal; agentId?: string | null }) => boolean) => {
     const claude = (): ClaudeRuntime | null => managed.runtime?.kind === "claude" ? managed.runtime : null;
     const stopSeq = claude()?.stopSeq;
     const stoppedAlready = claude()?.interrupted === true && eventGates.get(managed)?.isClosed() === false;
-    return ({ signal, agentId }) => signal?.aborted === true
-      || (!(agentId && signal) && (stoppedAlready || claude()?.stopSeq !== stopSeq || claude()?.interrupted === true));
+    return ({ signal, agentId }) => {
+      if (signal?.aborted) return true;
+      if (agentId && signal) return false;
+      return stoppedAlready || claude()?.stopSeq !== stopSeq || (agentId !== null && claude()?.interrupted === true);
+    };
   };
   /**
    * Claude Code gives up on most hooks after 600 seconds, and on these after 30
@@ -18979,11 +18985,11 @@ export function createAgentChatService(args: {
     }
     if (opts.onElicitation) {
       opts.onElicitation = held(opts.onElicitation, STORAGE_ANSWER_LIMIT_MS, (stopped, _request, { signal }) =>
-        stopped({ signal }) ? { action: "cancel" } : null);
+        stopped({ signal, agentId: null }) ? { action: "cancel" } : null);
     }
     if (opts.onUserDialog) {
       opts.onUserDialog = held(opts.onUserDialog, STORAGE_ANSWER_LIMIT_MS, (stopped, _request, { signal }) =>
-        stopped({ signal }) ? { behavior: "cancelled" } : null);
+        stopped({ signal, agentId: null }) ? { behavior: "cancelled" } : null);
     }
     for (const [event, matchers] of Object.entries(opts.hooks ?? {})) {
       const limitMs = CLAUDE_SHORT_HOOKS.has(event) ? CLAUDE_SHORT_HOOK_WAIT_MS : STORAGE_ANSWER_LIMIT_MS;
@@ -38557,7 +38563,7 @@ export function createAgentChatService(args: {
           if (hold) {
             const stopped = claudeStopWatch(managed);
             await hold;
-            if (stopped({ signal: (extra as { signal?: AbortSignal } | undefined)?.signal })) throw new Error(STOPPED_BEFORE_TOOL);
+            if (stopped({ signal: (extra as { signal?: AbortSignal } | undefined)?.signal, agentId: null })) throw new Error(STOPPED_BEFORE_TOOL);
           }
           const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
           if (!parsed.success) {
@@ -60248,7 +60254,7 @@ export function createAgentChatService(args: {
       awaitingThread: () => !managed.session.threadId,
       acceptsSubagents: () => Boolean(runtime.activeTurnId || runtime.startedTurnId || runtime.awaitingTurnStart),
       holdsLines: () => gate.isHolding(),
-      noteHeldBytes: (bytes) => gate.noteBytes(bytes),
+      noteHeldBytes: (bytes) => gate.noteBytes(Math.max(bytes, MIN_HELD_LINE_BYTES)),
       deliver: (payload) => {
         const line = payload as JsonRpcEnvelope;
         const started = ownTurnOf(line, "turn/started");

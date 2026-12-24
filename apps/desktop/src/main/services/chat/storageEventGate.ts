@@ -2,6 +2,7 @@ import {
   STORAGE_ANSWER_LIMIT_MS,
   StorageNotAnsweringError,
   hasUnansweringRoots,
+  onUnansweringRootsChange,
   unansweringRootOf,
   whenStorageAnswers,
 } from "../state/unansweringRoots";
@@ -32,6 +33,8 @@ import {
 /** About ten times what a fast agent streams in the time limit. */
 const MAX_HELD_STEPS = 100_000;
 const MAX_HELD_BYTES = 64 * 1024 * 1024;
+/** What a line that waits outside the gate costs at least, so that the size limit also bounds how many wait. */
+export const MIN_HELD_LINE_BYTES = Math.ceil(MAX_HELD_BYTES / MAX_HELD_STEPS);
 
 type HeldStep = {
   run: () => void;
@@ -100,6 +103,7 @@ export function createStorageEventGate(options: {
   /** The pump of the current line; whoever takes the line ends it. */
   let pump: AbortController | null = null;
   let opened = false;
+  let stopListening: (() => void) | null = null;
 
   const markedRoot = (): string | null => {
     if (!hasUnansweringRoots()) return null;
@@ -208,6 +212,14 @@ export function createStorageEventGate(options: {
     if (line.length > maxSteps || bytes > maxBytes) giveUp("size");
   };
 
+  /** An open gate ends with its silence, also when nothing comes before the next one. */
+  const closeWhenAnswered = (): void => {
+    if (markedRoot() !== null) return;
+    opened = false;
+    stopListening?.();
+    stopListening = null;
+  };
+
   const mustWait = (): boolean => {
     if (pump !== null) return true;
     if (markedRoot() !== null) return !opened;
@@ -242,6 +254,8 @@ export function createStorageEventGate(options: {
     open() {
       opened = true;
       if (pump) runLine(true);
+      stopListening ??= onUnansweringRootsChange(closeWhenAnswered);
+      closeWhenAnswered();
     },
     close() {
       opened = false;

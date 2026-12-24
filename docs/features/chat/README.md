@@ -908,10 +908,12 @@ fails at once (see
   (an approval, a question, a DAEX tool) is refused at a Stop, a limit and a
   teardown, and no card appears. For Claude `claudeStopWatch` decides after the
   wait; a background agent that the Stop spared goes on unless its own request
-  was withdrawn. Claude's other hooks only record, so they run.
+  was withdrawn. A DAEX tool call names no agent, so only a Stop in the same
+  silence refuses it, not an older one. Claude's other hooks only record, so they run.
 - **The line ends** after 2 minutes of a turn, also of one that Codex began by
-  itself, or at 100,000 events or 64 MB that wait at one time (a shared Codex
-  process counts the lines of a child thread that no chat owns yet). Answers to
+  itself, or at 100,000 events or 64 MB that wait at one time (the lines
+  of a child thread that no chat owns yet wait in the shared Codex process and
+  count too). Answers to
   DAEX's own requests still run, so no request stays open. The events are
   dropped, the agent stops, and the card's title says that a part of the turn is
   missing. An agent that sends nothing, or that is at rest, is not stopped.

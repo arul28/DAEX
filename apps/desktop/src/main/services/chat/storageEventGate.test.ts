@@ -180,6 +180,12 @@ describe("the events of a running agent while its drive does not answer", () => 
     setUnansweringRoots([DRIVE]);
     event("next silence");
     expect(ran.slice(3)).toEqual(["next turn", "normal"]);
+    // Also when nothing comes between two silences.
+    gate.open();
+    setUnansweringRoots([]);
+    setUnansweringRoots([DRIVE]);
+    event("third silence");
+    expect(ran.slice(5)).toEqual(["next silence"]);
   });
 
   it("opens again when it fails itself", async () => {

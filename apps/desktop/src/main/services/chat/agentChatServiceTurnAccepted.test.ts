@@ -272,7 +272,7 @@ describe("a project drive that does not answer", () => {
     return failSetup;
   };
   /** A Claude turn with a message on DAEX's own queue behind it, or one whose Claude stays and begins a turn by itself later. */
-  const claudeWithQueue = async ({ service, events }: Pick<StopChat, "service" | "events">, { sessionEnds = true } = {}) => {
+  const claudeWithQueue = async ({ service, events }: Pick<StopChat, "service" | "events">, { sessionEnds = true, cto = false } = {}) => {
     let releaseTurn!: () => void;
     const turn = new Promise<void>((resolve) => { releaseTurn = resolve; });
     let beginOwnTurn!: () => void;
@@ -303,7 +303,7 @@ describe("a project drive that does not answer", () => {
       sessionId: "sdk-queue",
       setPermissionMode: vi.fn().mockResolvedValue(undefined),
     } as never);
-    const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5", ...(cto ? { identityKey: "cto" as const } : {}) });
     void service.runSessionTurn({ sessionId: id, text: "work" }).catch(() => undefined);
     await vi.waitFor(() => expect(events.some((entry) => entry.sessionId === id && entry.event.type === "text")).toBe(true));
     if (sessionEnds) await service.steer({ sessionId: id, text: "queued" });
@@ -548,22 +548,35 @@ describe("a project drive that does not answer", () => {
     await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
     // Claude can still ask before it hears the Stop.
     main.push(plan({}));
+    // The Stop opened the line, so Claude's own next turn starts before the late request goes on.
+    await vi.waitFor(() => expect(chat.logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything()));
+    beginOwnTurn();
+    await vi.waitFor(() => expect(chat.written("status").filter((event) => event.turnStatus === "started")).toHaveLength(2));
     chat.setDrive(true);
     for (const answer of main) await expect(answer).resolves.toMatchObject({ behavior: "deny" });
     await expect(before).resolves.toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
     await expect(records).resolves.toEqual({ continue: true });
     await expect(spared).resolves.toMatchObject({ behavior: "allow" });
     expect(inPlanMode()).toBe(1);
+  });
 
-    // A Stop at rest opens the line, so Claude's own next turn starts before a late request goes on.
-    await vi.waitFor(() => expect(chat.logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything()));
-    chat.setDrive(false);
+  it.each([
+    { stop: "before the silence", runs: true },
+    { stop: "in the silence", runs: false },
+  ])("after a Stop $stop, a DAEX tool of an agent that the call does not name runs: $runs", async ({ runs }) => {
+    const chat = await openCodeChat();
+    const { id } = await claudeWithQueue(chat, { sessionEnds: false, cto: true });
+    const { mcpServers } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as unknown as {
+      mcpServers: Record<string, { instance: { _registeredTools: Record<string, { handler: (args: object, extra: object) => Promise<object> }> } }>;
+    };
+    const tool = mcpServers["daex-cto"]!.instance._registeredTools.spawnChat!;
+    chat.setDrive(runs);
     await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
-    const late = plan({});
-    beginOwnTurn();
-    await vi.waitFor(() => expect(chat.written("status").filter((event) => event.turnStatus === "started")).toHaveLength(2));
+    if (runs) await vi.waitFor(() => expect(chat.logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything()));
+    chat.setDrive(false);
+    const call = tool.handler({}, { signal: new AbortController().signal }).then(() => "ran", (error: Error) => error.message);
     chat.setDrive(true);
-    await expect(late).resolves.toMatchObject({ behavior: "deny" });
+    await expect(call).resolves.toBe(runs ? "ran" : "Stopped before this tool ran.");
   });
 
   it("unsubscribes a Codex thread whose answer waited for the drive while its chat closed", async () => {
