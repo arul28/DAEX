@@ -10371,25 +10371,27 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             let resumePinnedAuthoritative = false;
             if (chatLogV2Requested && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
               try {
-                const unresolved = await runWithAbortSignal(
+                const unresolvedResult = await runWithAbortSignal(
                   () => args.agentChatService!.listUnresolvedPendingInputEnvelopes(sessionId, { signal }),
                   signal,
                   "Sync operation aborted.",
                 );
-                const preSince = unresolved.filter((event) =>
-                  isParentVisibleTranscriptEnvelope(event)
-                  && (typeof event.sequence !== "number" || event.sequence <= sinceSequence),
-                );
-                if (preSince.length > 0) {
-                  resumePinnedEvents = prepareChatSnapshotEventsForPeer({
-                    events: [],
-                    pinnedEvents: preSince,
-                    capabilities: peer.metadata?.capabilities,
-                    sessionId,
-                    logger: args.logger,
-                  }).pinnedEvents;
+                if (unresolvedResult.complete) {
+                  const preSince = unresolvedResult.envelopes.filter((event) =>
+                    isParentVisibleTranscriptEnvelope(event)
+                    && (typeof event.sequence !== "number" || event.sequence <= sinceSequence),
+                  );
+                  if (preSince.length > 0) {
+                    resumePinnedEvents = prepareChatSnapshotEventsForPeer({
+                      events: [],
+                      pinnedEvents: preSince,
+                      capabilities: peer.metadata?.capabilities,
+                      sessionId,
+                      logger: args.logger,
+                    }).pinnedEvents;
+                  }
+                  resumePinnedAuthoritative = true;
                 }
-                resumePinnedAuthoritative = true;
               } catch (error) {
                 signal?.throwIfAborted();
                 args.logger.warn("sync_host.chat_sequence_resume_pinned_failed", {

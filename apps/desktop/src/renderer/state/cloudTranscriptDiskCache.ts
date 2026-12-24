@@ -487,12 +487,19 @@ function fitEventsToCaps(
       return itemId.length > 0 && !presentItemIds.has(itemId);
     }));
   };
-  let reservedCards = sliced.length < rawEvents.length ? missingUnresolvedFor(sliced) : [];
-  let reservedBytes = reservedCards.length > 0 ? estimateSanitizedEventsBytes(reservedCards) : 0;
-  if (reservedBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
-    reservedCards = [];
-    reservedBytes = 0;
-  }
+  const computeReservedCards = (
+    windowEvents: readonly AgentChatEventEnvelope[],
+  ): { cards: AgentChatEventEnvelope[]; bytes: number } => {
+    const cards = missingUnresolvedFor(windowEvents);
+    const cardBytes = cards.length > 0 ? estimateSanitizedEventsBytes(cards) : 0;
+    if (cardBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
+      return { cards: [], bytes: 0 };
+    }
+    return { cards, bytes: cardBytes };
+  };
+  let { cards: reservedCards, bytes: reservedBytes } = sliced.length < rawEvents.length
+    ? computeReservedCards(sliced)
+    : { cards: [], bytes: 0 };
   let bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   // If a single session exceeds the per-session byte ceiling (e.g. giant tool
   // output in an older event), keep the newest message-aligned tail that fits
@@ -539,22 +546,12 @@ function fitEventsToCaps(
       trimmed = true;
       bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
     }
-    reservedCards = missingUnresolvedFor(sliced);
-    reservedBytes = reservedCards.length > 0 ? estimateSanitizedEventsBytes(reservedCards) : 0;
-    if (reservedBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
-      reservedCards = [];
-      reservedBytes = 0;
-    }
+    ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
   }
   while (sliced.length > 1 && bytes + reservedBytes > limits.maxBytesPerSession) {
     sliced = sliced.slice(Math.max(1, Math.floor(sliced.length / 2)));
     trimmed = true;
-    reservedCards = missingUnresolvedFor(sliced);
-    reservedBytes = reservedCards.length > 0 ? estimateSanitizedEventsBytes(reservedCards) : 0;
-    if (reservedBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
-      reservedCards = [];
-      reservedBytes = 0;
-    }
+    ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
     bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   }
   if (bytes + reservedBytes > limits.maxBytesPerSession && sliced.length === 1) {

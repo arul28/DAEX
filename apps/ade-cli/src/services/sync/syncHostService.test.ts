@@ -11548,7 +11548,7 @@ describe("chatLogV2 durable chat log", () => {
       },
     };
     (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
-      async () => [preCursorApproval, afterCursorApproval],
+      async () => ({ envelopes: [preCursorApproval, afterCursorApproval], complete: true }),
     );
     fs.writeFileSync(
       harness.durablePath,

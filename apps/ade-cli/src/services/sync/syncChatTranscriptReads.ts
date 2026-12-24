@@ -224,17 +224,28 @@ export async function readFileBackedChatSnapshot(args: {
       (result) => result.envelopes,
       (error) => {
         if (signal?.aborted) throw error;
+        args.logger.warn(`${args.logPrefix}.chat_pre_tail_pending_input_scan_failed`, {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
         return [];
       },
     );
     const surviving = resolvePreWindowUnresolvedApprovals(preTail, snapshot.events)
       .filter(isParentVisibleTranscriptEnvelope);
-    return {
-      ...snapshot,
-      events: surviving.length > 0 ? [...surviving, ...snapshot.events] : snapshot.events,
-      pinnedEvents: [],
-      hasOlderHistory,
-    };
+    return args.chatLogV2
+      ? {
+          ...snapshot,
+          events: snapshot.events,
+          pinnedEvents: surviving,
+          hasOlderHistory,
+        }
+      : {
+          ...snapshot,
+          events: surviving.length > 0 ? [...surviving, ...snapshot.events] : snapshot.events,
+          pinnedEvents: [],
+          hasOlderHistory,
+        };
   };
   if (tail.events.length === 0 && tail.tailStartOffset > 0) {
     // The byte tail held no complete parent row. Page past any private

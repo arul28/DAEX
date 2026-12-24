@@ -164,23 +164,37 @@ extension ChatThreadEngine {
       }
     }
 
+    func pendingInputItemId(of envelope: AgentChatEventEnvelope) -> String? {
+      switch envelope.event {
+      case .approvalRequest(let itemId, _, _, _, _, _):
+        return itemId
+      case .structuredQuestion(_, _, let itemId, _):
+        return itemId
+      default:
+        return nil
+      }
+    }
     if (!input.resumed || input.pinnedEventsAuthoritative) && !pinned.isEmpty {
       pinned.removeAll()
       outcomes.append(.rewritten)
     }
+    if input.resumed && input.pinnedEventsAuthoritative && !unsequenced.isEmpty {
+      // Transient mirrored child cards arrive unsequenced in snapshots or live
+      // emits; an authoritative sequence resume replaces them via `pinnedEvents`,
+      // so prune stale unsequenced pending-input rows while keeping unrelated
+      // transient rows and their deduplication state intact.
+      var removedAny = false
+      unsequenced.removeAll { entry in
+        guard pendingInputItemId(of: entry.envelope) != nil else { return false }
+        unsequencedKeys.remove(unsequencedDedupeKey(entry.envelope))
+        removedAny = true
+        return true
+      }
+      if removedAny { outcomes.append(.rewritten) }
+    }
     if !input.pinnedEvents.isEmpty {
       let windowFloor = sequenced.first?.sequence
       var pinnedStored: [ChatLogStoredEvent] = []
-      func pendingInputItemId(of envelope: AgentChatEventEnvelope) -> String? {
-        switch envelope.event {
-        case .approvalRequest(let itemId, _, _, _, _, _):
-          return itemId
-        case .structuredQuestion(_, _, let itemId, _):
-          return itemId
-        default:
-          return nil
-        }
-      }
       for event in input.pinnedEvents {
         if let seq = event.envelope.sequence, let floor = windowFloor, seq >= floor {
           if insertLive(event, outcomes: &outcomes, appended: &appended),
@@ -464,6 +478,10 @@ extension ChatThreadEngine {
     }
   }
 
+  func unsequencedDedupeKey(_ envelope: AgentChatEventEnvelope) -> String {
+    "\(envelope.timestamp)|\(envelope.event.typeName)|\(envelope.id)"
+  }
+
   @discardableResult
   func appendUnsequenced(
     _ envelope: AgentChatEventEnvelope,
@@ -471,7 +489,7 @@ extension ChatThreadEngine {
     outcomes: inout [InsertOutcome],
     appended: inout [AgentChatEventEnvelope]
   ) -> Bool {
-    let dedupeKey = "\(envelope.timestamp)|\(envelope.event.typeName)|\(envelope.id)"
+    let dedupeKey = unsequencedDedupeKey(envelope)
     guard unsequencedKeys.insert(dedupeKey).inserted else {
       outcomes.append(.duplicate)
       return false

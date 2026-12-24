@@ -1963,7 +1963,7 @@ describe("createAgentChatService", () => {
       await expect(first.service.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true, pendingInputItemId: cardItemId });
       expect(hasCard((await first.service.getChatEventHistory(session.id, { maxEvents: 10 })).events)).toBe(true);
       expect(hasCard((await first.service.getChatEventHistory(session.id, { maxEvents: 10, separatePinnedEvents: true })).pinnedEvents)).toBe(true);
-      expect(hasCard(await first.service.listUnresolvedPendingInputEnvelopes(session.id))).toBe(true);
+      expect(hasCard((await first.service.listUnresolvedPendingInputEnvelopes(session.id)).envelopes)).toBe(true);
 
       // Simulate brain restart with the flushed transcript & awaitingInput:true still on disk.
       await flushAllQueuedTranscriptWrites();
