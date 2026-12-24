@@ -1,8 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { CaretLeft } from "@phosphor-icons/react";
+import { CaretLeft, Plus } from "@phosphor-icons/react";
 import type { CloudUpstreamProject, CloudUpstreamTaken } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
+import { githubAvatarAt } from "../../../shared/githubAvatar";
+import { UPSTREAM_ADD_ROUTE } from "../../../shared/upstreamRoutes";
 import { SceneFrost } from "../../scene/SceneFrost";
 import type { BotAvatarLook } from "../bots/avatar/BotAvatar";
 import { cn } from "../ui/cn";
@@ -26,7 +28,7 @@ export function UpstreamCard({ className, label, children }: { className?: strin
 export function UpstreamProjectAvatar({ project, size }: { project: CloudUpstreamProject; size: number }) {
   const [failed, setFailed] = useState<string | null>(null);
   const url = project.owner.avatarUrl;
-  const src = url && failed !== url ? `${url}${url.includes("?") ? "&" : "?"}s=${size * 2}` : null;
+  const src = failed === url ? undefined : githubAvatarAt(url, size * 2);
   return (
     <span className="up-avatar" style={{ width: size, height: size }} aria-hidden>
       {src
@@ -45,10 +47,21 @@ export function UpstreamBack({ to }: { to: string }) {
   );
 }
 
+/** In the top right corner of the start page and of the tasks. */
+export function UpstreamAddLink() {
+  return (
+    <Link to={UPSTREAM_ADD_ROUTE} className="up-back up-add-link">
+      <Plus size={12} weight="bold" aria-hidden />
+      Add your project
+    </Link>
+  );
+}
+
 /** Why an issue can't be started, in one short line. */
 export function upstreamTakenText(taken: CloudUpstreamTaken): string {
   if (taken.by === "pull") return `Pull request #${taken.number} is open for it`;
   if (taken.by === "person") return `${taken.login} is working on it`;
+  if (taken.by === "limit") return "This project has as many people at work as it can review";
   return `Someone on ${BRAND.UPSTREAM_TAB_LABEL} started it`;
 }
 

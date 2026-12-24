@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useLayoutEffect, useSyncExternalStore, type RefObject } from "react";
 import { setToastsHeld } from "./toastStore";
 
 /**
@@ -20,6 +20,8 @@ export type CornerNoticeRect = { left: number; top: number; right: number; botto
 type Listener = () => void;
 
 let pages: ReadonlyMap<string, CornerNoticeRect> = new Map();
+/** A page's main button, when it sits in the notice corner. One page is in front, so one is enough. */
+let mainButton: CornerNoticeRect | null = null;
 const listeners = new Set<Listener>();
 
 function subscribe(listener: Listener): () => void {
@@ -50,6 +52,35 @@ export function useBrowserPageRects(): ReadonlyMap<string, CornerNoticeRect> {
   return useSyncExternalStore(subscribe, getPages, getPages);
 }
 
+export function useMainButtonRect(): CornerNoticeRect | null {
+  return useSyncExternalStore(subscribe, () => mainButton, () => mainButton);
+}
+
+/** The bar with the page's main button: a notice goes to the other corner while that one is free. */
+export function useKeepClearOfNotices(ref: RefObject<HTMLElement | null>): void {
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element || typeof ResizeObserver === "undefined") return undefined;
+    const publish = (rect: CornerNoticeRect | null) => {
+      if (rectsEqual(mainButton ?? undefined, rect)) return;
+      mainButton = rect;
+      for (const listener of Array.from(listeners)) listener();
+    };
+    const measure = () => {
+      const { left, top, right, bottom } = element.getBoundingClientRect();
+      publish(right > left ? { left, top, right, bottom } : null);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+      publish(null);
+    };
+  }, [ref]);
+}
+
 function overlaps(a: CornerNoticeRect, b: CornerNoticeRect): boolean {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
 }
@@ -62,7 +93,8 @@ export type NoticeCorner = "right" | "left" | "held";
  * covers: the right (where notices always sit), else the left (over the
  * sidebar, when it is open and the browser does not reach it). With both
  * covered (an expanded browser, a collapsed sidebar, the Browser tab) the
- * stack is held until one frees up.
+ * stack is held until one frees up. A page's main button moves the stack to
+ * the left too, but never holds it.
  *
  * `area` is the content area in CSS pixels; `height` is the stack's last
  * measured height (a short card is assumed before one is measured).
@@ -70,15 +102,16 @@ export type NoticeCorner = "right" | "left" | "held";
 export function pickNoticeCorner(
   rects: ReadonlyMap<string, CornerNoticeRect>,
   area: { left: number; right: number; bottom: number; inset: number; width: number; height: number },
+  button: CornerNoticeRect | null = null,
 ): NoticeCorner {
-  if (rects.size === 0) return "right";
+  if (rects.size === 0 && !button) return "right";
   const top = area.bottom - area.inset - Math.max(CORNER_MIN_HEIGHT_PX, area.height);
   const bottom = area.bottom - area.inset;
   const right = { left: area.right - area.inset - area.width, right: area.right - area.inset, top, bottom };
-  if (!coveredByAny(rects, right)) return "right";
   const left = { left: area.left + area.inset, right: area.left + area.inset + area.width, top, bottom };
-  if (!coveredByAny(rects, left)) return "left";
-  return "held";
+  const leftFree = !coveredByAny(rects, left);
+  if (!coveredByAny(rects, right)) return leftFree && button && overlaps(button, right) && !overlaps(button, left) ? "left" : "right";
+  return leftFree ? "left" : "held";
 }
 
 /** The corner a stack claims before it is measured: one short card. */

@@ -26,6 +26,7 @@ import { useWorkMachineRouter } from "../terminals/useWorkMachineRouter";
 import { WorkToolsFrame, useWorkToolsPane, type WorkToolsPaneView } from "../terminals/WorkToolsPane";
 import { clampWorkSidebarWidthPct } from "../terminals/workSidebarSplitter";
 import { UpstreamChatLinks } from "./upstreamChatLinks";
+import { ConnectGithubButton, useUpstreamGithub } from "./upstreamGithub";
 import { UPSTREAM_OTTER, UpstreamBack } from "./upstreamParts";
 import { upstreamBinding, useUpstreamStore } from "./upstreamStore";
 import { UpstreamTaskCard } from "./UpstreamTaskCard";
@@ -56,7 +57,7 @@ export function UpstreamChat({ target, home, onTasksMoved }: { target: UpstreamC
 }
 
 function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; home: CloudUpstreamHome | null; onTasksMoved: () => void }) {
-  const { repo, number, laneId, sessionId } = target;
+  const { laneId, sessionId } = target;
   const navigate = useNavigate();
   // This page's repository is the one whose computers DAEX reads while it is in front.
   useCrossMachineLaneSync(true, true);
@@ -180,7 +181,10 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
   const projects = useMemo(() => new Map((home?.projects ?? []).map((project) => [project.repo, project])), [home]);
   const open = tasks.filter((view) => isUpstreamTaskOpen(view.state));
   const finished = tasks.filter((view) => !isUpstreamTaskOpen(view.state));
-  const chatItemId = tasks.find((view) => view.task.laneId === laneId)?.chat?.id ?? null;
+  const shown = tasks.find((view) => view.task.laneId === laneId) ?? null;
+  const chatItemId = shown?.chat?.id ?? null;
+  // The connection can end before the agent opens the pull request.
+  const github = useUpstreamGithub(shown != null && !shown.task.pull && isUpstreamTaskOpen(shown.state));
   useEffect(() => {
     if (chatItemId) void acknowledgeActivityItem(chatItemId, "seen").catch(() => undefined);
   }, [chatItemId]);
@@ -198,7 +202,10 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
   );
   return (
     <nav className="up-chat-list" aria-label="Your tasks">
-      <div className="up-chat-head"><UpstreamBack to={UPSTREAM_ROUTE} /></div>
+      <div className="up-chat-head">
+        <UpstreamBack to={UPSTREAM_ROUTE} />
+        {github.needed ? <ConnectGithubButton size="sm" /> : null}
+      </div>
       <div className="up-chat-tasks" role="list">
         {open.map(card)}
         {finished.length ? <p className="up-chat-shelf">Finished</p> : null}

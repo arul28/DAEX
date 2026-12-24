@@ -20,6 +20,7 @@ const cardAlts: Record<string, string> = {
   "/models": "Free AI coding models in DAEX: GPT-6.2 Sol, GPT-6.1 Terra, DeepSeek, GLM and Muse Ember need no API key, with a fresh allowance every day. DAEX supports 13 agents and 200+ model providers.",
   "/scouts": "Always-on helpers work while you sleep. Fox, owl and penguin Scouts above a research report in DAEX Cloud.",
   "/testing": "DAEX agents test your app and record video proof. An agent tests a recipe app on a folding iPhone Duo.",
+  "/upstream": "Give your spare AI to open source. An otter asks which open issue you want, above the DAEX Upstream issue list with its Launch button.",
 };
 
 export const PRERENDERED_PAGES: ReadonlyArray<{ path: string; file: string; title: string; description: string; cardAlt?: string }> = [

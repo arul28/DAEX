@@ -39,7 +39,7 @@ import {
   GH_TOKEN_SOURCE_ENV,
 } from "../../desktop/src/main/services/github/githubSessionEnv";
 import { createGithubOriginReader } from "../../desktop/src/main/services/github/gitConfigOrigin";
-import { GH_SHIM_OWNER_ENV, GH_TOKEN_ENDPOINT_ENV, GH_TOKEN_USE_UPLOAD } from "../../desktop/src/main/services/github/githubShellShim";
+import { GH_SHIM_OWNER_ENV, GH_SHIM_PROJECT_ENV, GH_TOKEN_ENDPOINT_ENV, GH_TOKEN_USE_UPLOAD } from "../../desktop/src/main/services/github/githubShellShim";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { rewritePrBodyProofForGithub, type PrBodyProofFile } from "../../desktop/src/shared/prBodyProof";
 
@@ -104,10 +104,12 @@ const isGithubAppToken = (token: string): boolean => /^gh[us]_/.test(token);
  * cannot run a script in a child. Null when ADE has none; "unreached" when the
  * endpoint did not answer (a sandbox may block it).
  */
-function askUploadToken(endpoint: string): Promise<string | null | "unreached"> {
+function askUploadToken(endpoint: string, project = ""): Promise<string | null | "unreached"> {
+  // The session's own project, as the shim sends it: another open project has other logins.
+  const query = `use=${GH_TOKEN_USE_UPLOAD}${/^[a-f0-9-]+$/.test(project) ? `&project=${project}` : ""}`;
   return new Promise((resolve) => {
     const request = http.request(
-      { socketPath: endpoint, path: `/v1/token?use=${GH_TOKEN_USE_UPLOAD}`, method: "GET", agent: false, timeout: 15_000 },
+      { socketPath: endpoint, path: `/v1/token?${query}`, method: "GET", agent: false, timeout: 15_000 },
       (response) => {
         let body = "";
         response.setEncoding("utf8");
@@ -140,7 +142,7 @@ export async function ghUploadEnv(env: NodeJS.ProcessEnv = process.env): Promise
   if (envHasOwnGithubToken(env) || ghHasOwnGithubLogin(env)) return env;
   const endpoint = env[GH_TOKEN_ENDPOINT_ENV]?.trim();
   if (endpoint) {
-    const token = await askUploadToken(endpoint);
+    const token = await askUploadToken(endpoint, env[GH_SHIM_PROJECT_ENV]);
     // The shim would not reach it either and says so; gh runs as before.
     if (token === "unreached") return env;
     if (!token || isGithubAppToken(token)) throw new ProofPublishError(GH_UPLOAD_NEEDS_GH_LOGIN);

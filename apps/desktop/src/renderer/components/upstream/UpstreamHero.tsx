@@ -152,8 +152,8 @@ export function UpstreamHero({ home, tasks, issues }: { home: CloudUpstreamHome;
       <div className="up-talk">
         <h1 key={said ?? "typing"} className="up-says" aria-label={words}>
           {said === null ? <span className="up-dots" aria-hidden><i /><i /><i /></span> : <span ref={wordsRef}>{said}</span>}
-          <svg className="up-tail" viewBox="0 0 20 20" aria-hidden>
-            <path d="M6 0V8C6 13.5 4.6 17 0.6 18.9C0.1 19.1 0.2 19.6 0.8 19.7C5 20.2 8.7 19.3 11.6 17.4C14.2 19.1 17.1 20 20 20V0Z" fill="currentColor" />
+          <svg className="up-tail" viewBox="0 0 40 27" aria-hidden>
+            <path d="M8 0V9C8 17.6 6 23.2 0.9 26C0.3 26.4 0.4 26.9 1.1 27C6.6 27.4 12 26.2 16.2 23.6C21.4 26 28.4 27 38 27V0Z" fill="currentColor" />
           </svg>
         </h1>
         <div className="up-replies">
