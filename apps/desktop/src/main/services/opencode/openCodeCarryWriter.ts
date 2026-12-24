@@ -46,14 +46,21 @@ const CARRY_OWNER_ID = "provider-login-carry";
 /**
  * Run `fn` on the shared server, started when none runs. Null when ADE's
  * OpenCode is not on this computer: the carry never downloads OpenCode only
- * to write a sign-in. The next pass tries again.
+ * to write a sign-in. The next pass tries again. `oneOff`: a server only this
+ * used stops soon after, instead of holding ~600 MB for the shared idle window
+ * (every DAEX Cloud computer applies a synced sign-in as it boots).
  */
-async function withSharedClient<T>(logger: Logger | null, fn: (client: OpenCodeClient) => Promise<T>): Promise<T | null> {
+async function withSharedClient<T>(
+  logger: Logger | null,
+  fn: (client: OpenCodeClient) => Promise<T>,
+  options: { oneOff: boolean },
+): Promise<T | null> {
   if (!resolveOpenCodeBinaryPath()) return null;
   const lease = await acquireOpenCodeServer({
     profile: SHARED_OPENCODE_PROFILE,
     ownerKind: "auth",
     ownerId: CARRY_OWNER_ID,
+    oneOff: options.oneOff,
     logger,
   });
   try {
@@ -106,7 +113,7 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
           activate: true,
         });
         return true;
-      });
+      }, { oneOff: true });
       if (!done) return "not_installed";
       credentialsChanged("opencode");
       return "ok";
@@ -117,7 +124,7 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
       const done = await withSharedClient(logger, async (client) => {
         await client.credential.remove({ credentialID: id });
         return true;
-      });
+      }, { oneOff: true });
       // No OpenCode here (it was removed): the row still goes, so an ADE sign-out never leaves an account's sign-in.
       if (!done) deleteCredentialRow(dbPath, id);
       credentialsChanged("opencode");
@@ -131,6 +138,9 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
  * before expiry. A new, empty folder makes the shared server load a location,
  * which resolves the login (see the top). True when OpenCode answered; the
  * sync then reads the store again and pushes the renewed row.
+ *
+ * Never `oneOff`: OpenCode 2.5.1 answers first and renews after, so the server
+ * must outlive this call until the rotated token is stored.
  */
 export async function renewOpenCodeLogin(logger: Logger | null): Promise<boolean> {
   const root = resolveAdeOpenCodeRuntimeRoot();
@@ -145,7 +155,7 @@ export async function renewOpenCodeLogin(logger: Logger | null): Promise<boolean
     const answered = await withSharedClient(logger, async (client) => {
       await client.integration.list({ location: { directory: folder! } });
       return true;
-    });
+    }, { oneOff: false });
     if (answered) credentialsChanged("opencode");
     return Boolean(answered);
   } finally {

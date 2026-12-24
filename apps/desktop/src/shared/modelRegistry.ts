@@ -4172,8 +4172,9 @@ export function getDefaultModelDescriptor(
     return pickDefaultCursorDescriptorFromCliList([createDynamicCursorCliModelDescriptor("auto", "Auto")]);
   }
   if (provider === "droid" && models.length === 0) {
+    // Droid's own list names this id, and so does models.dev (2026-12-24).
     return pickDefaultDroidDescriptorFromCliList([
-      createDynamicDroidCliModelDescriptor("claude-sonnet-4-5-20250929"),
+      createDynamicDroidCliModelDescriptor("claude-sonnet-5"),
     ]);
   }
   return pickDefaultModelForProvider(provider, models);
@@ -4311,21 +4312,8 @@ export function enrichModelRegistry(enrichments: Map<string, ModelEnrichment>): 
 // ---------------------------------------------------------------------------
 
 /**
- * Get pricing for a model by its providerModelId (e.g. "claude-sonnet-5").
- * Returns per-million-token pricing. Checks dynamic overrides first,
- * then falls back to the static pricing in MODEL_REGISTRY.
- */
-export function getModelPricing(providerModelId: string): { input: number; output: number } | undefined {
-  const override = _dynamicPricingOverrides[providerModelId];
-  if (override) return override;
-  const listPrice = getModelListPrice(providerModelId);
-  return listPrice ? { input: listPrice.input, output: listPrice.output } : undefined;
-}
-
-/**
- * The price this build (or the model manifest) states for a model, ignoring
- * models.dev overrides. Usage cost reads models.dev through its own dated
- * cache; falling back to an undated override would keep stale rates alive.
+ * The price this build (or the model manifest) states for a model. Usage cost
+ * reads the models.dev prices through its own dated cache.
  */
 export function getModelListPrice(
   providerModelId: string,
@@ -4343,22 +4331,4 @@ export function getModelListPrice(
     output: model.outputPricePer1M!,
     ...(model.cacheReadPricePer1M != null ? { cacheRead: model.cacheReadPricePer1M } : {}),
   };
-}
-
-/** Dynamic pricing overrides — merged from models.dev at runtime */
-const _dynamicPricingOverrides: Record<string, { input: number; output: number }> = {};
-
-/**
- * Merge dynamic pricing updates (e.g. from models.dev) into the pricing system.
- * Returns the number of entries updated.
- */
-export function updateModelPricingInRegistry(updates: Record<string, { input: number; output: number }>): number {
-  let count = 0;
-  for (const [modelId, pricing] of Object.entries(updates)) {
-    if (pricing.input >= 0 && pricing.output >= 0) {
-      _dynamicPricingOverrides[modelId] = pricing;
-      count++;
-    }
-  }
-  return count;
 }

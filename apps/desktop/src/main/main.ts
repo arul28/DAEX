@@ -254,7 +254,6 @@ import {
 } from "./services/appControl/appControlFrameSubscriptions";
 import { createExternalFilesWorkspaceRegistry, createFileService, type FileServiceLaneAdapter } from "./services/files/fileService";
 import type { createConflictService } from "./services/conflicts/conflictService";
-// `./services/processes/orphanedAgentProcessReaper` is loaded lazily in deferred startup.
 import type { createTestService } from "./services/tests/testService";
 import type { createGitOperationsService } from "./services/git/gitOperationsService";
 import type { SearchService } from "./services/search/searchService";

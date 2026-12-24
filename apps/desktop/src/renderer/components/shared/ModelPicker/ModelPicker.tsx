@@ -33,6 +33,7 @@ import type {
   AgentChatModelCatalogRefreshProvider,
   OpenProjectBinding,
 } from "../../../../shared/types";
+import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { CursorCloudServiceTier } from "../../../../shared/types/config";
 import {
   getSharedRuntimeCatalog,
@@ -52,7 +53,7 @@ import {
   listedAdeFreeModelIds,
 } from "../../../../shared/adeFreeModels";
 import { showToast } from "../../app/toast/toastStore";
-import type { AdeFreeRowLock } from "./ModelPickerContent";
+import type { AccountModelsSource, AdeFreeRowLock } from "./ModelPickerContent";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { askAdeFreeModelsConsent } from "./AdeFreeModelsConsentDialog";
 import { askAdeFreeModelsUnlock } from "./AdeFreeModelsUnlockDialog";
@@ -233,11 +234,16 @@ export type ModelPickerProps = {
    */
   adeFreeModelsBlockedInChat?: boolean;
   /**
-   * The chat runs where OpenCode is always there (a new chat on ADE Cloud),
-   * not on `runtimePin`'s machine: free models never read as needing OpenCode
-   * there, and that machine is not probed for them.
+   * The models come from the account, not from `runtimePin`'s machine: a new
+   * chat on DAEX Cloud, or a chat whose computer is asleep or deleted. The
+   * picker shows `availableModelIds` and asks that machine nothing: no
+   * catalog, no status, no OpenCode check, no refresh. It is also on by
+   * itself for a pin that the account answers (`isAccountAnsweredPin`).
+   * Cursor Cloud's picker does not use it: its rows come from the catalog.
    */
-  openCodeAssumed?: boolean;
+  modelsFromAccount?: boolean;
+  /** Where those models come from, for a resting computer (`useRestingChatModels`). */
+  accountModels?: AccountModelsSource | null;
   className?: string;
   triggerClassName?: string;
   openRequestKey?: number;
@@ -305,7 +311,8 @@ export const ModelPicker = memo(function ModelPicker({
   onOpenHarnessSettings,
   offersAdeFreeModels = false,
   adeFreeModelsBlockedInChat = false,
-  openCodeAssumed = false,
+  modelsFromAccount = false,
+  accountModels = null,
   className,
   triggerClassName,
   openRequestKey,
@@ -331,6 +338,8 @@ export const ModelPicker = memo(function ModelPicker({
   const catalogScopeKeyRef = useRef(catalogScopeKey);
   catalogScopeKeyRef.current = catalogScopeKey;
   const providerRefreshTokenRef = useRef(0);
+  /** Goes up when the picker changes machine, or stops or starts to ask it: the answer to an earlier refresh is then old news. */
+  const refreshSpanRef = useRef(0);
   const [open, setOpen] = useState(false);
   // ADE Free Models come from the account (account level, no pin), read only
   // while the list is open: the ids it lists as available here, chat only.
@@ -340,6 +349,8 @@ export const ModelPicker = memo(function ModelPicker({
   // on an older DAEX it lacks the newest free model.
   const windowBinding = useAppStore((state) => state.projectBinding);
   const pickBinding = runtimePin ?? windowBinding;
+  const accountOnly = modelsFromAccount
+    || (!isPersonalChatCatalogScopeKey(catalogScopeKey) && isAccountAnsweredPin(pickBinding));
   const pickTargetId = !skipRuntimeCatalogFilter && pickBinding?.kind === "remote" ? pickBinding.targetId : null;
   const pickTargetIdRef = useRef(pickTargetId);
   pickTargetIdRef.current = pickTargetId;
@@ -388,9 +399,10 @@ export const ModelPicker = memo(function ModelPicker({
     scopeKey: string;
     catalog: AgentChatModelCatalog | null;
   }>(() => ({ scopeKey: catalogScopeKey, catalog: getSharedRuntimeCatalog(catalogScopeKey) }));
-  const runtimeCatalog = runtimeCatalogState.scopeKey === catalogScopeKey
+  const heldCatalog = runtimeCatalogState.scopeKey === catalogScopeKey
     ? runtimeCatalogState.catalog
     : getSharedRuntimeCatalog(catalogScopeKey);
+  const runtimeCatalog = accountOnly ? null : heldCatalog;
   const setRuntimeCatalog = useCallback((catalog: AgentChatModelCatalog | null) => {
     setRuntimeCatalogState({ scopeKey: catalogScopeKey, catalog });
   }, [catalogScopeKey]);
@@ -450,6 +462,7 @@ export const ModelPicker = memo(function ModelPicker({
     // The fetch, the request-key dedup and the bucket claim live in
     // `sharedCatalogFetch` so the wizard's model select runs the identical
     // protocol. Only the picker's own state lands here.
+    const refreshSpan = refreshSpanRef.current;
     const result = await fetchSharedRuntimeCatalog({
       scopeKey: catalogScopeKey,
       mode: args.mode,
@@ -462,6 +475,7 @@ export const ModelPicker = memo(function ModelPicker({
     if (catalogScopeKeyRef.current !== catalogScopeKey) {
       return result.status === "ok" ? result.catalog : null;
     }
+    if (refreshSpanRef.current !== refreshSpan) return null;
     if (result.status === "error") {
       // Keep the last catalog visible; renderer fallbacks cover older runtimes.
       if (args.refreshProvider) setRefreshErrorProvider(args.refreshProvider);
@@ -476,16 +490,22 @@ export const ModelPicker = memo(function ModelPicker({
 
   useEffect(() => {
     providerRefreshTokenRef.current += 1;
+    refreshSpanRef.current += 1;
     setRefreshingProvider(null);
-  }, [catalogScopeKey]);
+    setRefreshErrorProvider(null);
+  }, [accountOnly, catalogScopeKey]);
 
   // Copilot's Auto row gets its name ("Copilot Fusion") and its profiles only
   // from the account's catalog, so a chat on it reads the list while closed.
   const needsCatalogClosed = value === "github-copilot/auto" && !runtimeCatalog;
   useEffect(() => {
-    if (!open && !needsCatalogClosed) return;
+    if (accountOnly || (!open && !needsCatalogClosed)) return;
     void loadRuntimeCatalog({ mode: "cached" });
-  }, [loadRuntimeCatalog, needsCatalogClosed, open]);
+  }, [accountOnly, loadRuntimeCatalog, needsCatalogClosed, open]);
+  const readAccountModels = accountModels?.read;
+  useEffect(() => {
+    if (open) void readAccountModels?.();
+  }, [open, readAccountModels]);
 
   const handleProviderRailSelect = useCallback((family: ProviderFamily, options?: { force?: boolean }) => {
     const refreshProvider = refreshProviderForFamily(family);
@@ -565,6 +585,7 @@ export const ModelPicker = memo(function ModelPicker({
       filter,
       constrainToAvailableModelIds ? "available-only" : catalogMode,
       catalogScopeKey,
+      accountOnly,
     );
     if (constrainToAvailableModelIds && skipRuntimeCatalogFilter) return selectorModels;
     const fallbackModels = filterFallbackModelsToRuntimeCatalog(
@@ -577,7 +598,9 @@ export const ModelPicker = memo(function ModelPicker({
     for (const model of fallbackModels) merged.set(model.id, model);
     for (const model of catalogModels.models) merged.set(model.id, model);
     return withCopilotCatalogOrder([...merged.values()], catalogModels.models);
-  }, [models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, skipRuntimeCatalogFilter]);
+    // sharedCatalogVersion: the names come from module state, which the account's lists also fill.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter, accountOnly]);
 
   const effectiveValue = useMemo<string>(() => {
     if (value && value.length > 0) return value;
@@ -590,13 +613,15 @@ export const ModelPicker = memo(function ModelPicker({
     return firstModel ? firstModel.id : "";
   }, [value, recents, modelList]);
 
-  // `runtimeCatalog`: a refresh of this machine's catalog (Settings, another
-  // surface) can change the selected model's label and Fast/tier support.
+  // `sharedCatalogVersion`: a refresh of this machine's catalog (Settings,
+  // another surface) or the account's list can change the selected model's
+  // label and Fast/tier support.
   const selectedModel = useMemo<ModelDescriptor | undefined>(() => {
     if (!value) return undefined;
-    return resolveModelDescriptorWithRuntimeCatalog(value, catalogScopeKey)
+    return resolveModelDescriptorWithRuntimeCatalog(value, catalogScopeKey, accountOnly)
       ?? createUnknownModelPlaceholder(value);
-  }, [catalogScopeKey, runtimeCatalog, value]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the versions say when the lookup's module state changed
+  }, [accountOnly, catalogScopeKey, runtimeCatalog, sharedCatalogVersion, value]);
 
   const availableSet = useMemo(() => {
     const ids = constrainToAvailableModelIds || !runtimeCatalog
@@ -796,9 +821,9 @@ export const ModelPicker = memo(function ModelPicker({
                 onSelect={handleSelect}
                 onRequestClose={handleRequestClose}
                 {...(onOpenHarnessSettings ? { onOpenHarnessSettings: handleOpenHarnessSettings } : {})}
-                onProviderRailSelect={handleProviderRailSelect}
-                refreshingProvider={refreshingProvider}
-                refreshErrorProvider={refreshErrorProvider}
+                {...(accountOnly ? {} : { onProviderRailSelect: handleProviderRailSelect })}
+                refreshingProvider={accountOnly ? null : refreshingProvider}
+                refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
@@ -838,7 +863,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeModelIds.length > 0 ? { adeFreeModelIds } : {})}
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked && adeFreeState?.usage ? { adeFreeUsage: adeFreeState.usage } : {})}
-                {...(openCodeAssumed ? { openCodeAssumed } : {})}
+                {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
               />
             ) : null}
           </Popover.Content>

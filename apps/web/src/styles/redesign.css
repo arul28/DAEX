@@ -6,7 +6,6 @@
  */
 .dx {
   --dx-paper: #f7f6f2;
-  --dx-paper-2: #efede6;
   --dx-white: #ffffff;
   --dx-ink: #14111f;
   --dx-ink-2: #3c3850;
@@ -39,10 +38,8 @@
 .dx-num { font-variant-numeric: tabular-nums; }
 /* No word left alone on a line in running text and captions. */
 .dx p, .dx li, .dx figcaption { text-wrap: pretty; }
-.dx-mono { font-family: var(--font-mono); font-feature-settings: "zero"; }
 
 /* Type */
-.dx-display { font-weight: 600; letter-spacing: -0.045em; line-height: 0.96; font-size: clamp(46px, 7vw, 104px); text-wrap: balance; }
 .dx-h2 { font-weight: 600; letter-spacing: -0.04em; line-height: 1.02; font-size: clamp(34px, 4.4vw, 62px); text-wrap: balance; }
 .dx-lead { font-size: clamp(17px, 1.35vw, 20px); line-height: 1.5; text-wrap: pretty; }
 /* The second half of a section title, as in the hero: violet on paper, lilac on charcoal. */
@@ -84,9 +81,6 @@
 .dx-sheet + .dx-sheet { margin-top: clamp(6px, 0.9vw, 14px); }
 .dx-sheet-paper { background: var(--dx-paper); color: var(--dx-ink); }
 .dx-sheet-char { background: var(--dx-char); color: #fff; }
-
-/* A real panel cut out of the app: no frame, a shadow that follows its shape. */
-.dx-cut { filter: drop-shadow(0 34px 44px rgba(6, 3, 20, 0.42)) drop-shadow(0 6px 12px rgba(6, 3, 20, 0.22)); }
 
 /* The stage behind dark cutouts on a paper sheet: the dusk, held in a panel. */
 .dx-stage {
@@ -151,17 +145,6 @@
   .dx-free-banner:is(:hover, :focus-visible) { transform: none; }
 }
 
-/* Highlight pulse when toggling With ads / No ads pricing numbers. */
-@keyframes dx-rate-pop {
-  0% { transform: scale(1.08); box-shadow: 0 0 0 3px rgba(109, 74, 255, 0.28); }
-  100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(109, 74, 255, 0); }
-}
-.dx-rate-pop { animation: dx-rate-pop 420ms var(--dx-ease); }
-@media (prefers-reduced-motion: reduce) { .dx-rate-pop { animation: none; } }
-
-/* Words that ink in as they are read (`Manifesto`). */
-.dx-word { transition: opacity 0.2s linear; }
-
 /* The rails part at either edge of the screen. Pulse positions follow
    the cubic control points from HubDiagram, including the vertical layout. */
 .dx-wire { fill: none; stroke: #b9a6ff; stroke-opacity: 0.78; stroke-width: 1.8; }
@@ -204,9 +187,6 @@
 .dx-live-dot::after { content: ""; position: absolute; inset: -4px; border-radius: inherit; background: var(--dx-live); opacity: 0.3; animation: dx-pulse 2.2s var(--dx-ease) infinite; }
 @keyframes dx-pulse { 0% { transform: scale(0.6); opacity: 0.45; } 80%, 100% { transform: scale(1.6); opacity: 0; } }
 
-.dx-skeleton { display: inline-block; border-radius: 6px; background: linear-gradient(90deg, var(--dx-paper-2), #e4e1d8, var(--dx-paper-2)); background-size: 200% 100%; animation: dx-shimmer 1.4s linear infinite; color: transparent; }
-@keyframes dx-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
-
 /* Footer wordmark rises letter by letter. */
 .dx-wordmark span { display: inline-block; transform: translateY(105%); transition: transform 1.4s var(--dx-ease); }
 .dx-wordmark.is-in span { transform: none; }
@@ -235,12 +215,6 @@ body:has(.dx) { background-color: #0b0919; color: #14111f; }
 @keyframes dx-sweep { 0% { transform: translateX(-100%); } 45%, 100% { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .dx-announce::after { animation: none; display: none; } }
 
-/* The coded TestFlight hand-off: steps land one by one, then the notice drops in. */
-html.dx-js .dx-tf .dx-tf-step, html.dx-js .dx-tf .dx-tf-note { opacity: 0; transform: translateY(0.5em); transition: opacity 0.5s var(--dx-ease), transform 0.5s var(--dx-ease); }
-html.dx-js .dx-tf.is-in .dx-tf-step { opacity: 1; transform: none; transition-delay: calc(0.35s + var(--i) * 0.55s); }
-html.dx-js .dx-tf.is-in .dx-tf-note { opacity: 1; transform: none; transition-delay: 3.4s; }
-@media (prefers-reduced-motion: reduce) { html.dx-js .dx-tf .dx-tf-step, html.dx-js .dx-tf .dx-tf-note { opacity: 1; transform: none; transition: none; } }
-
 @media (prefers-reduced-motion: no-preference) {
   .dx-ios-pin .dx-ios-card {
     --offset: clamp(-1, calc(var(--i) - 2 * var(--ios-p, 0)), 1);
@@ -261,57 +235,8 @@ html.dx-js .dx-tf.is-in .dx-tf-note { opacity: 1; transform: none; transition-de
 @keyframes dx-ios-flow { 0% { transform: translateX(-100%); opacity: 0; } 15% { opacity: 1; } 85% { opacity: 1; } 100% { transform: translateX(0); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .dx-ios-card { transform: none; } .dx-ios-flow { display: none; } }
 
-/*
- * Round 6, fix pass 1 (home and pricing).
- * `.dx-crop` shows one part of a capture or recording, larger: --ar is the media's width / height, and
- * --cx --cy --cw --ch are the part to show, as fractions of the media. Set them per breakpoint, so a phone
- * shows one panel and a wide screen shows the whole window. The box itself sets `relative overflow-hidden`.
- */
-.dx-crop { aspect-ratio: calc(var(--ar, 1.6) * var(--cw, 1) / var(--ch, 1)); }
-.dx-crop > :is(img, video, picture) { position: absolute; max-width: none; height: auto; width: calc(100% / var(--cw, 1)); left: calc(var(--cx, 0) / var(--cw, 1) * -100%); top: calc(var(--cy, 0) / var(--ch, 1) * -100%); }
-/* A capture that runs past its box ends on a soft fade, never a hard cut. */
-.dx-fade-b { mask-image: linear-gradient(180deg, #000 calc(100% - var(--fade, 72px)), transparent); }
-.dx-fade-br { mask-image: linear-gradient(180deg, #000 calc(100% - var(--fade, 72px)), transparent), linear-gradient(90deg, #000 calc(100% - var(--fade-x, 48px)), transparent); mask-composite: intersect; }
-
-/* The iPhone carousel: the cards fade at the window's edges instead of being cut. */
-.dx-ios-edge { mask-image: linear-gradient(90deg, transparent, #000 var(--edge, 64px), #000 calc(100% - var(--edge, 64px)), transparent); }
-
 /* Short labels and lines that must not leave one word alone. */
 .dx-balance { text-wrap: balance; }
-
-/* The TestFlight notice lands sooner, so the card is full by the time it is read. */
-html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 2.2s; }
-/* "From chat to merged PR": when the window is cut to fit the screen's height, its bottom fades out. */
-[data-cropped] .dx-prs-window { mask-image: linear-gradient(180deg, #000 82%, transparent); }
-/* The feature wall's screenshots: the bottom runs into a fade; on phones the top-left panel shows larger and fades to the right too. */
-.dx-wall-shot { mask-image: linear-gradient(180deg, #000 calc(100% - 56px), transparent), linear-gradient(90deg, #000 calc(100% - 40px), transparent); mask-composite: intersect; }
-@media (max-width: 767px) {
-  .dx-wall-shot { mask-image: linear-gradient(180deg, #000 calc(100% - 48px), transparent), linear-gradient(90deg, #000 calc(100% - 56px), transparent); }
-}
-/* The hub's wires draw faster, so every wire reaches its node within a second of the diagram arriving. */
-
-html.dx-js .dx-tf.is-in .dx-tf-step { transition-delay: calc(0.15s + var(--i) * 0.28s); }
-html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 1.7s; }
-
-/*
- * Round 6, fix pass 2 (home and pricing).
- * `.dx-focus` fills its box with one region of a recording or capture, cropped to cover the box: --ar is
- * the media's width / height; --rx --ry --rw --rh the region (fractions of the media); --dfx --dfy where
- * the box sits inside the region when the region is larger than the box (0 = left/top, 1 = right/bottom).
- * Phones may set --pfx --pfy. The box sets `relative overflow-hidden` and a definite size.
- */
-.dx-focus { container-type: size; --fx: var(--dfx, 0.5); --fy: var(--dfy, 0.5); }
-@media (max-width: 639px) { .dx-focus { --fx: var(--pfx, var(--dfx, 0.5)); --fy: var(--pfy, var(--dfy, 0.5)); } }
-.dx-focus > :is(img, video) {
-  --vw: max(calc(100cqw / var(--rw, 1)), calc(100cqh * var(--ar, 1.6) / var(--rh, 1)));
-  position: absolute; max-width: none; width: var(--vw); height: auto;
-  left: calc(-1 * (var(--rx, 0) * var(--vw) + var(--fx) * (var(--rw, 1) * var(--vw) - 100cqw)));
-  top: calc(-1 * (var(--ry, 0) * var(--vw) / var(--ar, 1.6) + var(--fy) * (var(--rh, 1) * var(--vw) / var(--ar, 1.6) - 100cqh)));
-}
-/* A line of a coded chat lands. */
-.dx-land { animation: dx-land 0.55s var(--dx-ease) both; }
-@keyframes dx-land { from { opacity: 0; transform: translateY(0.6em); } to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) { .dx-land { animation: none; } }
 .dx-stars {
   background-image:
     radial-gradient(1.4px 1.4px at 12% 18%, rgba(255, 255, 255, 0.8), transparent),
@@ -348,16 +273,8 @@ html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 1.7s; }
 .dx-faq[open] { background: rgba(124, 92, 255, 0.06); }
 /* A glass button that still reads on a bright mist: a firmer edge and a lit top. */
 .dx-btn-glass.dx-glass-strong { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.42); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2); }
-/* The wall's cropped shots: a wide screen shows one part, a phone a smaller part of it, larger. */
-.dx-wall-crop { --rx: var(--rx0); --ry: var(--ry0); --rw: var(--rw0); --rh: var(--rh0); }
-@media (max-width: 639px) { .dx-wall-crop { --rx: var(--prx, var(--rx0)); --ry: var(--pry, var(--ry0)); --rw: var(--prw, var(--rw0)); --rh: var(--prh, var(--rh0)); } }
 /* `.dx p` sets pretty wrapping; a balanced line on a paragraph or list item must win over it. */
 .dx p.dx-balance, .dx li.dx-balance, .dx figcaption.dx-balance { text-wrap: balance; }
-/* TestFlight card: steps and notification land briskly when the card slides into view. */
-html.dx-js .dx-tf.is-in .dx-tf-step { transition-delay: calc(0.05s + var(--i) * 0.1s); }
-html.dx-js .dx-tf.is-in .dx-tf-note { transition-delay: 0.45s; }
-/* Bottom fade on wider screens only, so phone chat overlays stay crisp. */
-@media (min-width: 640px) { .dx-fade-b-sm { mask-image: linear-gradient(180deg, #000 calc(100% - var(--fade, 72px)), transparent); } }
 
 /*
  * Round 6, fix pass 3 (home and pricing).

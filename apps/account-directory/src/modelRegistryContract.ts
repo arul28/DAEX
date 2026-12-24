@@ -206,6 +206,12 @@ export type ModelRegistryAgentRow = {
   tokensPerTask: number | null;
 };
 
+/**
+ * One model a channel sells now, as models.dev lists it. `efforts` are its
+ * reasoning effort levels, in the source's order; absent when it lists none.
+ */
+export type ModelRegistryListing = { name: string; efforts?: string[]; beta?: true };
+
 export type ModelRegistrySourceStatus = {
   /** When the Worker last read this source successfully. */
   fetchedAt: string | null;
@@ -234,6 +240,13 @@ export type ModelRegistrySnapshot = {
    * `deepseek`, `xai`, `google`, `zai`, `moonshotai`.
    */
   prices: Record<string, Record<string, ModelRegistryPrice>>;
+  /**
+   * The models a channel sells now, by channel (`opencode`, `opencode-go`),
+   * then by the channel's own model id. `prices` also keeps the models it
+   * stopped selling, so a caller that offers models reads this instead. Absent
+   * before 2026-12-24.
+   */
+  listings?: Record<string, Record<string, ModelRegistryListing>>;
 };
 
 /** The models.dev providers the Worker copies prices from. */

@@ -359,7 +359,6 @@
     "src/main/services/popout/popoutWindowController.test.ts": 5,
     "src/main/services/power/power.test.ts": 95,
     "src/main/services/power/wakeSettle.test.ts": 7,
-    "src/main/services/processes/orphanedAgentProcessReaper.test.ts": 6,
     "src/main/services/processes/processStartTime.test.ts": 126,
     "src/main/services/projects/adeDirMigration.test.ts": 337,
     "src/main/services/projects/cloudPartialClone.test.ts": 4006,

@@ -289,7 +289,10 @@ async function rewrite(run: MoveRun): Promise<WorktreeLink[]> {
   await enableRelativeWorktrees(copyRoot);
   const configKeys = await rewriteAbsoluteGitConfig({ copyRoot, finalRoot, oldSpellings });
   const relinked = await relinkAbsoluteSymlinks({ copyRoot, finalRoot, oldSpellings, includeDependencies: run.record.copiedDependencies === true });
-  run.progress(`Updated ${plural(links.inside.length, "lane link")}, ${plural(configKeys.length, "git setting")}, ${plural(relinked, "symlink")}`);
+  if (relinked.failed.length > 0) {
+    throw new Error(`Couldn't repoint ${plural(relinked.failed.length, "symlink")}: ${relinked.failed[0]!.error}`);
+  }
+  run.progress(`Updated ${plural(links.inside.length, "lane link")}, ${plural(configKeys.length, "git setting")}, ${plural(relinked.count, "symlink")}`);
 
   enter(run, "data", `Updating ${BRAND.NAME}'s project data`);
   rewriteProjectDatabasePaths({ dbPath: projectDatabasePath(copyRoot), oldSpellings, finalRoot });

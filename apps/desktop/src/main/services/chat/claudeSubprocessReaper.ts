@@ -242,9 +242,9 @@ function posixPidLooksLikeRecord(record: ClaudeSubprocessRecord, info: PosixProc
  */
 function readPosixProcessInfoSync(pid: number): PosixProcessInfo | null {
   try {
-    // Bare `ps` off PATH, matching `ptyService.ts` and
-    // `orphanedAgentProcessReaper.ts`: it lives in /bin on macOS and /usr/bin on
-    // several Linux distributions, so an absolute path is the portability bug.
+    // Bare `ps` off PATH, matching `ptyService.ts`: it lives in /bin on macOS
+    // and /usr/bin on several Linux distributions, so an absolute path is the
+    // portability bug.
     // `etime` rather than `lstart`: it is whole tokens on both macOS and Linux,
     // where `lstart` is a five-word date this would have to reassemble.
     const result = spawnSync("ps", ["-o", "pgid=,etime=,command=", "-p", String(pid)], {

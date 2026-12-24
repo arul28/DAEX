@@ -41,7 +41,7 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { ChatLaunchEvent } from "../../../shared/types/chatLaunch";
 import { isBotId, type BotEvent } from "../../../shared/types/bots";
 import type { CloneProjectInput } from "../../../shared/types";
-import { LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../../../main/services/git/gitTimeouts";
+import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../../../main/services/git/gitTimeouts";
 import {
   ARCHIVE_DELETE_TIMEOUT_MS,
   ARCHIVE_RESTORE_TIMEOUT_MS,
@@ -225,12 +225,14 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
   ...[
     "lanes.create",
     "lanes.importBranch",
+    "lanes.restoreDeleted",
     "lanes.unarchive",
     "lanes.archiveAndReclaim",
     "lanes.delete",
     "prs.createLaneFromPrBranch",
     "git.checkoutBranch",
   ].map((action) => [action, LANE_GIT_WRITE_ACTION_TIMEOUT_MS] as const),
+  ["git.pull", GIT_PULL_ACTION_TIMEOUT_MS],
   // The machine gives the setup its full budget. Wait a minute past it, so
   // its own result (its timeout included) arrives before this gives up.
   ["lanes.initEnv", LANE_ENV_SETUP_TIMEOUT_MS + 60_000],
@@ -241,11 +243,17 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
   // A `needsTools` branch variable runs a read-only agent task (3 min on the machine).
   ["chat.resolveBranchVars", 200_000],
   ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
-  // A model call, a provider fork, or a merge that polls GitHub.
+  // An issue with pictures runs `gh issue create --attach` (up to 120s) + PATCH + sub-issue link.
+  ["github.createIssue", 180_000],
+  // A model call, a provider fork, a lane archive, a Cursor Cloud VM boot, or a merge that polls GitHub.
   ...[
+    "lanes.archive",
+    "chat.handoff",
     "chat.generateAutoLaneIdentity",
     "chat.prepareCrossMachineHandoff",
     "chat.startSideChat",
+    "ai.openCursorCloudChat",
+    "ai.createCursorCloudRun",
     "work.importExternalSession",
     "prs.land",
   ].map((action) => [action, 120_000] as const),

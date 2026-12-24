@@ -3109,15 +3109,47 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   `mentionSnapshot` (`cloudMentionSnapshotCache.ts`), the phone through
   `CloudAtRestStore.mentionSnapshot` with Swift rankers. The copy also holds the
   models the computer can run (`models`, <=250 KB, from the model list it last
-  built): opening the menu puts them where the computer's live list would go
-  (`useRestingMentionModels.ts`), so `@neon` works on a device that never saw
-  the computer awake. With no saved models the menu offers DAEX Cloud's own
-  list. It says that some may be missing then, and when the saved list says so
-  (`truncated`: it was cut to fit, or built before any agent was asked). The phone does not read `models` yet. A client downloads it
-  once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
+  built): the menu puts them where the computer's live list would go, so
+  `@neon` works on a device that never saw the computer awake. With no saved
+  models the menu offers DAEX Cloud's own list. It says that some may be missing then, and when the saved list says so
+  (`truncated`: it was cut to fit, or built before any agent was asked). `asked`
+  names the providers the computer asked for their models: only their rows are
+  whole. `GET /cloud/mentions/:machine?part=models` answers only the models, in
+  a compact form, and `mergeCloudRestingModels` (`shared/cloudSavedModels.ts`)
+  has the rules that join them with `GET /cloud/models`. Desktop, DAEX Web and
+  iPhone all read `part=models` (see the next item; the phone uses it for the
+  resting model picker and keeps one small file per account in Caches, cleared
+  on sign-out, while its "@" menu still skips `models`). A
+  client downloads the copy once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
+- **The model picker at rest** (desktop and DAEX Web) shows the computer's own
+  list, joined with `GET /cloud/models`, and never asks or wakes the computer.
+  The composer, the "@" menu, Hand off and Fork all read
+  `useRestingChatModels.ts`; a deleted computer's chat does the same.
+  - `state/cloudComputerModels.ts` keeps one list per computer and project:
+    what `part=models` answered, or the live catalog from while it was awake.
+    It never keeps a joined list. A live catalog that did not ask every agent
+    counts as cut (`truncated`): it never replaces a list that the computer
+    saved. The desktop keeps up to 20 lists of up to 48 KB each on disk for the
+    signed-in account; DAEX Web keeps them in memory. A list that arrives before
+    the account is known joins the ones on disk after it is. A `404` (a deleted
+    computer) drops the list.
+  - An open asks for the list at most every 30 s, with `since`, so the list
+    downloads once per sleep. It asks for the account's sign-ins on their own
+    30 s. A failed read does not count: the next open asks again. When there is
+    no list yet, the picker waits <=800 ms, then shows DAEX Cloud's own list
+    until the answer comes.
+  - A model of a saved key, or one the registry lacks, carries its route on the
+    wire (`[id, name, efforts, { c, r, m }]`: the key's id, the provider, the
+    provider's own model id). Without it the pick would run in OpenCode.
+  - `ModelPicker`'s `modelsFromAccount` turns off every read of the machine: the
+    catalog, the provider status, the OpenCode check, the tool gate and the
+    refresh. A pin that the account answers (`isAccountAnsweredPin`) turns it on
+    too. Cursor Cloud's picker does not use it.
+  - Pi's models, and OpenRouter's after a new key, appear after the computer
+    starts, and the picker says so.
 - **The right-click menu at rest** (desktop, web and the phone's long-press)
   is the full menu, headed by what the computer is doing. Settle, Delete lane,
   Copy and Open in web happen at once; Delete, Rename, Pin and Snooze go through
@@ -3151,9 +3183,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   at boot (`50%` of `MemTotal`, `zstd`/`lz4`, zero persistent disk used,
   best-effort in containers without `/dev/zram0`) and exports a default
   RAM-scaled `NODE_OPTIONS="--max-old-space-size=<safeMb>"` (reserving ~2 GB
-  for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
+  for the brain/OS/CLI when `--max-old-space-size` is not already set). The
+  brain runs with that value too, because its terminals, agents and lane setup
+  inherit it; `brainHeapGrowth.ts` keeps the brain's own heap small without
+  lowering the limit or changing what they inherit. DAEX's
   own `typecheck` / `lint` / `lint:ci` scripts launch via
-  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
+  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`; the tool
+  replaces the launcher process on macOS and Linux), and
   `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
   and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`

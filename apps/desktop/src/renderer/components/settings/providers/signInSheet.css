@@ -43,13 +43,6 @@
 
 /* The chat card: the sheet body's rhythm (note, steps, status row). */
 .ade-sis[data-card="true"] { gap: 12px; }
-.ade-sis-status-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
 .ade-sis-start-row {
   display: flex;
   align-items: center;

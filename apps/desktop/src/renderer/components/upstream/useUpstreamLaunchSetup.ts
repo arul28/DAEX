@@ -113,7 +113,7 @@ export function useUpstreamLaunchSetup() {
     availableModelIds: models,
     constrainToAvailableModelIds: true,
     skipRuntimeCatalogFilter: true,
-    openCodeAssumed: true,
+    modelsFromAccount: true,
     providerAuthStatus,
     emptyLabel: catalog ? "Select model" : catalogError ? "No models" : "Loading models…",
   }), [catalog, catalogError, models, providerAuthStatus]);

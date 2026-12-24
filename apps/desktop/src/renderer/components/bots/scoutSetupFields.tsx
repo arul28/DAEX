@@ -307,6 +307,7 @@ export function ScoutWhereAndBrainFields({
             modelId={brain?.modelId ?? ""}
             reasoningEffort={brain?.reasoningEffort ?? null}
             availableModelIds={brainModels.availableModelIds}
+            modelsFromAccount={where.models?.kind === "cloud" || brainModels.machineUnread}
             disabled={busy || brainModels.loadingModels || brainModels.availableModelIds.length === 0}
             emptyLabel={brainModels.loadingModels ? "Reading its models…" : brainModels.availableModelIds.length ? "Home picks" : "No models signed in there"}
             onChange={(modelId, reasoningEffort) => onChangeBrain({ whereId: where.id, modelId, reasoningEffort })}

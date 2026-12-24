@@ -308,6 +308,15 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
 
   private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free }
 
+  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
+    self.id = id
+    self.displayName = displayName
+    self.reasoningTiers = reasoningTiers
+    self.defaultReasoningEffort = defaultReasoningEffort
+    self.fast = fast
+    self.free = free
+  }
+
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(String.self, forKey: .id)
@@ -340,6 +349,14 @@ struct CloudCatalogProvider: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey { case provider, label, remoteSignIn, defaultModelId, models }
 
+  init(provider: String, label: String, remoteSignIn: String, defaultModelId: String?, models: [CloudCatalogModel]) {
+    self.provider = provider
+    self.label = label
+    self.remoteSignIn = remoteSignIn
+    self.defaultModelId = defaultModelId
+    self.models = models
+  }
+
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     provider = try c.decode(String.self, forKey: .provider)
@@ -367,8 +384,10 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let keyName: String
   let keyUrl: String?
   let saved: Bool
+  /// When the account saved it (ms); nil when it has none, or the server doesn't know.
+  let savedAt: Double?
 
-  private enum CodingKeys: String, CodingKey { case id, label, providers, keyName, keyUrl, saved }
+  private enum CodingKeys: String, CodingKey { case id, label, providers, keyName, keyUrl, saved, savedAt }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -378,6 +397,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     keyName = c.lenient(String.self, forKey: .keyName) ?? "API key"
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
+    savedAt = c.lenient(Double.self, forKey: .savedAt)
   }
 }
 
