@@ -3819,11 +3819,7 @@ describe("createAgentChatService", () => {
       } as any);
 
       const { service } = createService();
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
+      await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
 
       await vi.waitFor(() => {
         expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
@@ -3835,17 +3831,9 @@ describe("createAgentChatService", () => {
       const callback = opts?.hooks?.PostToolUse?.[0]?.hooks[0];
       expect(callback).toBeDefined();
       const updatedOutput = async (toolName: string, toolResponse: unknown): Promise<any> => {
-        const result = await callback!(
-          {
-            hook_event_name: "PostToolUse",
-            tool_name: toolName,
-            tool_input: {},
-            tool_response: toolResponse,
-            tool_use_id: `tool-${toolName}`,
-          } as any,
-          undefined as any,
-          { signal: new AbortController().signal } as any,
-        );
+        const tool = { tool_name: toolName, tool_input: {}, tool_response: toolResponse, tool_use_id: `tool-${toolName}` };
+        const signal = new AbortController().signal;
+        const result = await callback!({ hook_event_name: "PostToolUse", ...tool }, tool.tool_use_id, { signal });
         expect(result.continue).toBe(true);
         return result.hookSpecificOutput?.updatedToolOutput;
       };
