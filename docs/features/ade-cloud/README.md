@@ -3130,12 +3130,20 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   `useRestingChatModels.ts`; a deleted computer's chat does the same.
   - `state/cloudComputerModels.ts` keeps one list per computer and project:
     what `part=models` answered, or the live catalog from while it was awake.
-    It never keeps a joined list. The desktop keeps up to 20 lists of up to
-    48 KB each on disk for the signed-in account; DAEX Web keeps them in memory.
-    A `404` (a deleted computer) drops the list.
-  - The first open after a sleep asks for the list, with `since`. When there is
+    It never keeps a joined list. A live catalog that did not ask every agent
+    counts as cut (`truncated`): it never replaces a list that the computer
+    saved. The desktop keeps up to 20 lists of up to 48 KB each on disk for the
+    signed-in account; DAEX Web keeps them in memory. A list that arrives before
+    the account is known joins the ones on disk after it is. A `404` (a deleted
+    computer) drops the list.
+  - An open asks for the list at most every 30 s, with `since`, so the list
+    downloads once per sleep. It asks for the account's sign-ins on their own
+    30 s. A failed read does not count: the next open asks again. When there is
     no list yet, the picker waits <=800 ms, then shows DAEX Cloud's own list
     until the answer comes.
+  - A model of a saved key, or one the registry lacks, carries its route on the
+    wire (`[id, name, efforts, { c, r, m }]`: the key's id, the provider, the
+    provider's own model id). Without it the pick would run in OpenCode.
   - `ModelPicker`'s `modelsFromAccount` turns off every read of the machine: the
     catalog, the provider status, the OpenCode check, the tool gate and the
     refresh. A pin that the account answers (`isAccountAnsweredPin`) turns it on

@@ -8078,6 +8078,8 @@ struct AgentChatModelCatalogModel: Codable, Equatable, Identifiable {
   var retiringNote: String? = nil
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
+  /// The key saved in DAEX that this model runs with.
+  var credentialId: String? = nil
 }
 
 struct AgentChatModelCatalogSubsection: Codable, Equatable, Identifiable {

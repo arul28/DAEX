@@ -6,7 +6,6 @@ import {
   AA_MEDIA_URLS,
   AA_MODELS_URL,
   handleModelRegistryRequest,
-  LISTINGS_SINCE_MS,
   MIN_AA_MODELS,
   MODEL_REGISTRY_KEEP_SNAPSHOTS,
   MODELS_DEV_URL,
@@ -190,6 +189,9 @@ describe("models.dev prices", () => {
       },
     });
     expect(parseModelsDevPrices(apiJson)["opencode-go"]).toHaveProperty("kimi-k2");
+    // A channel with nothing left to sell is empty, not absent: absent keeps its previous models.
+    const ended = { opencode: { models: { "big-pickle": { name: "Big Pickle", status: "deprecated" } } } };
+    expect(parseModelsDevListings(ended)).toEqual({ opencode: {} });
   });
 });
 
@@ -371,15 +373,27 @@ describe("runModelRegistryCron", () => {
       .toMatchObject({ ran: true, result: { stored: true } });
   });
 
-  it("refreshes a snapshot from before the listings once, however fresh it is", async () => {
+  it("refreshes a fresh snapshot that has no listings, and waits longer each time models.dev fails", async () => {
     quiet();
     const env = makeEnv();
-    await refreshModelRegistry(env, { now: () => LISTINGS_SINCE_MS - HOUR_MS, fetchImpl: sources().fetchImpl });
-    const tick = (at: number) => runModelRegistryCron(env, { now: () => at, fetchImpl: sources().fetchImpl });
-    expect(await tick(LISTINGS_SINCE_MS + 60_000)).toMatchObject({ ran: true, result: { stored: true } });
-    expect(await tick(LISTINGS_SINCE_MS + 120_000)).toEqual({ ran: false, reason: "fresh" });
-    // A time in the future would hold the refresh back until then.
-    expect(LISTINGS_SINCE_MS).toBeLessThan(Date.now());
+    await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources().fetchImpl });
+    const stored = env.DB.modelRegistrySnapshots.at(-1)!;
+    const { listings: _listings, ...before } = JSON.parse(stored.body) as ModelRegistrySnapshot;
+    stored.body = JSON.stringify(before);
+
+    const down = sources({ modelsDev: 500 });
+    const ran: number[] = [];
+    for (let minute = 1; minute <= 60; minute += 1) {
+      const tick = await runModelRegistryCron(env, { now: () => NOW + minute * 60_000, fetchImpl: down.fetchImpl });
+      if (tick.ran) ran.push(minute);
+    }
+    // Each one stores the other sources' data, but only the wait ends the next.
+    expect(ran).toEqual([1, 11, 31]);
+    expect(down.calls).toHaveLength(3 * REFRESH_FETCHES);
+
+    const up = (minute: number) => runModelRegistryCron(env, { now: () => NOW + minute * 60_000, fetchImpl: sources().fetchImpl });
+    expect(await up(71)).toMatchObject({ ran: true, result: { stored: true } });
+    expect(await up(72)).toEqual({ ran: false, reason: "fresh" });
   });
 
   it("runs one refresh when two ticks race", async () => {

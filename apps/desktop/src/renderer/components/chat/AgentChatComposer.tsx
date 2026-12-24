@@ -3840,7 +3840,8 @@ function AgentChatComposerImpl({
   const readAccountModels = accountModels?.read;
   useEffect(() => {
     if (!modelMentionMenuOpen) return;
-    if (!readAccountModels && !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) {
+    // The account's models with nothing to read (a new chat on DAEX Cloud): no machine is asked for its own.
+    if (!readAccountModels && (modelsFromAccount || !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey))) {
       setModelMentionsPartial(false);
       return;
     }
@@ -3863,7 +3864,7 @@ function AgentChatComposerImpl({
       cancelled = true;
       setModelMentionsLoading(false);
     };
-  }, [modelCatalogScopeKey, modelMentionMenuOpen, readAccountModels]);
+  }, [modelCatalogScopeKey, modelMentionMenuOpen, modelsFromAccount, readAccountModels]);
   // A model chip being edited: which chip, which part, which option is lit.
   // `engaged` becomes true once the user clicks, Tabs, or uses Arrow keys in
   // the popover; before that (auto-opened right after picking the chip), typing

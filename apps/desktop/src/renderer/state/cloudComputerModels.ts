@@ -10,7 +10,7 @@ import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
 import type { CloudAccountSignIn } from "../../shared/accountCloudLaunches";
 import type { AgentChatModelCatalog, OpenProjectBinding } from "../../shared/types";
 import { runAccountCall } from "../lib/adeCloudAccountRead";
-import { accountReadStamp, accountScopedCopy, isAccountReadCurrent } from "./accountScopedStorage";
+import { accountReadStamp, accountScope, accountScopedCopy, isAccountReadCurrent, onAccountScope } from "./accountScopedStorage";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { cloudConnectionMachineKey } from "./cloudSavedChats";
 
@@ -25,7 +25,8 @@ import { cloudConnectionMachineKey } from "./cloudSavedChats";
  *   first open after a restart needs no wait. DAEX Web keeps them in memory.
  * - Only what a computer said goes in here, never a merged list.
  * - Nothing reads the network until a person opens a picker or a menu, and
- *   then at most once for each sleep. No read wakes a computer.
+ *   then at most every `RECHECK_MS`. A list downloads once for each sleep
+ *   (`since`). No read wakes a computer.
  */
 
 /** One project on one computer: a computer saves a list for each of its projects. */
@@ -45,15 +46,21 @@ const MAX_COMPUTERS = 20;
 const MAX_STORED_CHARS = 48 * 1024;
 /** How long an open picker waits for the first list before it shows DAEX Cloud's own. */
 const FIRST_READ_WAIT_MS = 800;
-/** A window that did not see the computer wake asks again after this. The server answers "unchanged" while it is. */
-const RECHECK_MS = 30 * 60_000;
+/**
+ * An open asks again after this, as the "@" menu does (`cloudMentionSnapshotCache.ts`):
+ * the computer may have woken and slept again where this window did not see it.
+ */
+const RECHECK_MS = 30_000;
 
 type Entry = {
   compact: CloudSavedModelsCompact | null;
+  /** `compact` as rows, made when it changes: a view compares the object. */
+  saved: CloudSavedModels | null;
+  /** The last read that got an answer. 0: none, or the computer was awake since. */
   checkedAt: number;
   inFlight: Promise<void> | null;
   waiting: boolean;
-  /** What the views read; null after a change, until a view reads it again. */
+  /** What the views read (`stateOf`). */
   state: CloudComputerModelsState | null;
 };
 
@@ -63,17 +70,20 @@ const EMPTY: CloudComputerModelsState = { saved: null, signIns: NO_SIGN_INS, wai
 /** By `keyOf`, the least recently filled first. */
 const entries = new Map<string, Entry>();
 let signIns: readonly CloudAccountSignIn[] = NO_SIGN_INS;
+let signInsReadAt = 0;
+let signInsRead: Promise<void> | null = null;
+/** A list came before the account was known: written once it is. */
+let saveWaitsForAccount = false;
 const listeners = new Set<() => void>();
 
 const keyOf = ({ machineKey, projectKey }: CloudComputerModelsAddress): string => `${machineKey.toLowerCase()}\n${projectKey}`;
 
-function changed(entry: Entry): void {
-  entry.state = null;
+function notify(): void {
   for (const listener of listeners) listener();
 }
 
 function entryOf(key: string): Entry {
-  const entry = entries.get(key) ?? { compact: null, checkedAt: 0, inFlight: null, waiting: false, state: null };
+  const entry = entries.get(key) ?? { compact: null, saved: null, checkedAt: 0, inFlight: null, waiting: false, state: null };
   entries.set(key, entry);
   return entry;
 }
@@ -81,77 +91,126 @@ function entryOf(key: string): Entry {
 function stateOf(key: string | null): CloudComputerModelsState {
   const entry = key ? entries.get(key) : undefined;
   if (!entry) return EMPTY;
-  entry.state ??= { saved: expandCloudSavedModels(entry.compact), signIns, waiting: entry.waiting };
-  return entry.state;
+  const { saved, waiting, state } = entry;
+  if (!state || state.saved !== saved || state.waiting !== waiting || state.signIns !== signIns) {
+    entry.state = { saved, signIns, waiting };
+  }
+  return entry.state!;
 }
 
 function drop(): void {
   entries.clear();
   signIns = NO_SIGN_INS;
-  for (const listener of listeners) listener();
+  signInsReadAt = 0;
+  signInsRead = null;
+  saveWaitsForAccount = false;
+  notify();
 }
 
 registerAccountOwnedCache("cloud: computer models", drop);
+
+/** Past the limit the oldest go, but never one that is being read. */
+function trim(keptKey?: string): void {
+  for (const [key, { inFlight }] of entries) {
+    if (entries.size <= MAX_COMPUTERS) return;
+    if (key !== keptKey && !inFlight) entries.delete(key);
+  }
+}
 
 const copy = accountScopedCopy({
   key: STORAGE_KEY,
   restore: (stored) => {
     if (!Array.isArray(stored)) return;
+    // The lists on disk are older than what this window read before the account was known.
+    const read = [...entries];
+    entries.clear();
     for (const row of stored) {
       const [key, compact] = Array.isArray(row) ? row as unknown[] : [];
-      // A list that this window already read is newer.
-      if (typeof key !== "string" || entries.get(key)?.compact || !expandCloudSavedModels(compact)) continue;
-      const entry = entryOf(key);
-      entry.compact = compact as CloudSavedModelsCompact;
-      entry.state = null;
+      const saved = expandCloudSavedModels(compact);
+      if (typeof key === "string" && saved) Object.assign(entryOf(key), { compact, saved });
     }
-    for (const listener of listeners) listener();
+    for (const [key, entry] of read) {
+      const restored = entries.get(key);
+      if (restored && !entry.compact && !entry.checkedAt) Object.assign(entry, { compact: restored.compact, saved: restored.saved });
+      entries.delete(key);
+      entries.set(key, entry);
+    }
+    trim();
+    notify();
   },
   forget: drop,
 });
 
 function persist(): void {
+  // Until the account is known, a save would take the place of the lists on disk, and they would never be read back.
+  if (accountScope() === undefined) {
+    saveWaitsForAccount = true;
+    return;
+  }
+  saveWaitsForAccount = false;
   copy.save([...entries].flatMap(([key, { compact }]) => (
     compact && JSON.stringify(compact).length <= MAX_STORED_CHARS ? [[key, compact]] : []
   )));
 }
 
+// The lists on disk are back by now (`onAccountScope`), so this writes them too.
+onAccountScope((_next, previous) => {
+  if (previous === undefined && saveWaitsForAccount) persist();
+});
+
 const sameModels = (a: CloudSavedModelsCompact, b: CloudSavedModelsCompact): boolean => JSON.stringify(a.p) === JSON.stringify(b.p);
 
-/** Puts the computer's list in, or takes it out (null). */
+/** Puts the computer's list in, or takes it out (null). The same list again changes nothing. */
 function keep(key: string, compact: CloudSavedModelsCompact | null): void {
   const entry = entryOf(key);
-  if (!compact && !entry.compact) return;
+  if (JSON.stringify(entry.compact) === JSON.stringify(compact)) return;
   entry.compact = compact;
+  entry.saved = expandCloudSavedModels(compact);
   entries.delete(key);
   entries.set(key, entry);
-  for (const [oldest, { inFlight }] of entries) {
-    if (entries.size <= MAX_COMPUTERS) break;
-    if (oldest !== key && !inFlight) entries.delete(oldest);
-  }
+  trim(key);
   persist();
-  changed(entry);
+  notify();
+}
+
+/** The account's sign-ins. A failed read keeps the ones held, and the next open asks again. */
+function refreshSignIns(): void {
+  if (signInsRead || Date.now() - signInsReadAt < RECHECK_MS) return;
+  const stamp = accountReadStamp();
+  const read = runAccountCall({ call: "signIns" }).then((answer) => {
+    if (!answer?.ok || !isAccountReadCurrent(stamp)) return;
+    signInsReadAt = Date.now();
+    if (JSON.stringify(answer.result.signIns) === JSON.stringify(signIns)) return;
+    signIns = answer.result.signIns;
+    notify();
+  }).finally(() => {
+    if (signInsRead === read) signInsRead = null;
+  });
+  signInsRead = read;
 }
 
 /**
- * Reads a resting computer's list, at most once for each sleep. `whole`: the
- * list has every model the computer runs, as far as it said.
+ * Reads a resting computer's list and the account's sign-ins, each at most
+ * every `RECHECK_MS`. `whole`: the list has every model the computer runs, as
+ * far as it said.
  */
 export async function loadCloudComputerModels(address: CloudComputerModelsAddress): Promise<{ whole: boolean }> {
+  refreshSignIns();
   const key = keyOf(address);
   const entry = entryOf(key);
   if (!entry.inFlight && Date.now() - entry.checkedAt >= RECHECK_MS) {
     entry.inFlight = read(address, key, entry).finally(() => {
       entry.inFlight = null;
     });
-    if (!entry.compact) {
+    // Only the first read: a computer that saved no list shows DAEX Cloud's own at once after it.
+    if (!entry.compact && !entry.checkedAt) {
       entry.waiting = true;
-      changed(entry);
+      notify();
       const settle = () => {
         clearTimeout(timer);
         if (!entry.waiting) return;
         entry.waiting = false;
-        changed(entry);
+        notify();
       };
       const timer = setTimeout(settle, FIRST_READ_WAIT_MS);
       void entry.inFlight.then(settle);
@@ -164,12 +223,6 @@ export async function loadCloudComputerModels(address: CloudComputerModelsAddres
 
 async function read(address: CloudComputerModelsAddress, key: string, entry: Entry): Promise<void> {
   const stamp = accountReadStamp();
-  void runAccountCall({ call: "signIns" }).then((answer) => {
-    if (!answer?.ok || !isAccountReadCurrent(stamp)) return;
-    signIns = answer.result.signIns;
-    for (const held of entries.values()) held.state = null;
-    for (const listener of listeners) listener();
-  });
   const answer = await runAccountCall({
     call: "mentionSnapshot",
     machineKey: address.machineKey,
@@ -188,7 +241,7 @@ async function read(address: CloudComputerModelsAddress, key: string, entry: Ent
   // A server from before `part` answers the whole copy. A copy with no models is from an older DAEX.
   const compact = "snapshot" in result ? compactCloudSavedModels(result.snapshot) : result.models;
   if (!compact) return;
-  // The computer's last save failed: the list it gave while awake is newer than the copy.
+  // The computer's last save failed: the whole list it gave while awake is newer than the copy.
   const held = entry.compact;
   if (held && !held.truncated && held.savedAt > compact.savedAt && !sameModels(held, compact)) return;
   keep(key, compact);
@@ -209,8 +262,18 @@ export function cloudComputerModelsAddressOfPin(pin: OpenProjectBinding | null |
 
 const notedCatalogs = new WeakSet<AgentChatModelCatalog>();
 
-/** Keeps the list an awake computer just answered, for its next sleep. The write waits for an idle moment. */
-export function noteLiveCloudComputerCatalog(pin: OpenProjectBinding | null | undefined, catalog: AgentChatModelCatalog): void {
+/**
+ * Keeps the list an awake computer just answered, for its next sleep. The
+ * write waits for an idle moment. `askedAll`: the computer asked every agent
+ * for this answer. Any other list may lack some models (one from right after
+ * its start has only the built-in and saved ones): it counts as cut, and it
+ * never takes the place of a list that the computer saved, or a whole one.
+ */
+export function noteLiveCloudComputerCatalog(
+  pin: OpenProjectBinding | null | undefined,
+  catalog: AgentChatModelCatalog,
+  { askedAll }: { askedAll: boolean },
+): void {
   const address = cloudComputerModelsAddressOfPin(pin);
   if (!address || notedCatalogs.has(catalog)) return;
   notedCatalogs.add(catalog);
@@ -219,11 +282,14 @@ export function noteLiveCloudComputerCatalog(pin: OpenProjectBinding | null | un
   const note = () => {
     if (!isAccountReadCurrent(stamp)) return;
     // `asked` stays out: this window can't tell which providers the computer asked.
-    const models = savedMentionModels({ groups: catalog.groups, mayLackSome: catalog.stale === true });
+    const models = savedMentionModels({ groups: catalog.groups, mayLackSome: !askedAll || catalog.stale === true });
     const compact = models && compactCloudSavedModels({ savedAt: Date.parse(catalog.fetchedAt) || 0, models });
+    if (!compact) return;
     const held = entries.get(keyOf(address))?.compact;
+    if (held && held.savedAt > compact.savedAt) return;
+    if (held && compact.truncated && (held.asked || !held.truncated)) return;
     // The same models: the list held may be the server's, which also says what the computer asked.
-    if (!compact || (held && (held.savedAt > compact.savedAt || sameModels(held, compact)))) return;
+    if (held && !held.truncated && sameModels(held, compact)) return;
     keep(keyOf(address), compact);
   };
   if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(note, { timeout: 5_000 });

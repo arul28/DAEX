@@ -14,6 +14,7 @@ import {
   type ModelDescriptor,
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
+import type { CloudRestingModel } from "../../../../shared/cloudSavedModels";
 import type { ProviderGroupKey } from "../../../../shared/modelCatalog";
 import type {
   AgentChatModelCatalog,
@@ -181,6 +182,20 @@ export function resolveModelDescriptorWithRuntimeCatalog(
 }
 
 /**
+ * The route of a model whose id names no model of the registry: one of a key
+ * saved in DAEX (`claude:<key>:<model>`), or one this build does not know yet.
+ * Without it the model reads as OpenCode's, which can't run it.
+ */
+function routeFields(route: { providerRoute?: string; providerModelId?: string; credentialId?: string }): Partial<ModelDescriptor> {
+  const { providerRoute, providerModelId, credentialId } = route;
+  return {
+    ...(providerRoute ? { providerRoute: providerRoute === "pi" ? "pi-sdk" : providerRoute, isCliWrapped: providerRoute !== "opencode" } : {}),
+    ...(providerModelId ? { providerModelId, shortId: providerModelId } : {}),
+    ...(credentialId ? { credentialId } : {}),
+  };
+}
+
+/**
  * Keep the names and effort levels of models the account server listed, for
  * `resolveModelDescriptorWithRuntimeCatalog`. With a scope: what that DAEX
  * Cloud computer saved. With none: DAEX Cloud's list for every computer, which
@@ -189,12 +204,13 @@ export function resolveModelDescriptorWithRuntimeCatalog(
  */
 export function rememberAccountModels(
   scopeKey: string | null,
-  models: ReadonlyArray<{ id: string; provider: string; displayName: string; reasoningTiers: readonly string[] }>,
+  models: ReadonlyArray<Pick<CloudRestingModel, "id" | "provider" | "displayName" | "credentialId" | "providerRoute" | "providerModelId"> & { reasoningTiers: readonly string[] }>,
 ): void {
   if (accountModelsAreFrom(scopeKey, models)) return;
   const registry = scopeKey === null ? new Set(MODEL_REGISTRY.map((model) => model.id)) : null;
   const descriptors = new Map<string, ModelDescriptor>();
-  for (const { id, provider, displayName, reasoningTiers } of models) {
+  for (const model of models) {
+    const { id, provider, displayName, reasoningTiers } = model;
     if (registry?.has(id)) continue;
     const { defaultReasoningEffort, ...base } = resolveModelDescriptor(id) ?? createUnknownModelPlaceholder(id);
     descriptors.set(id, {
@@ -206,6 +222,7 @@ export function rememberAccountModels(
       ...(defaultReasoningEffort && reasoningTiers.includes(defaultReasoningEffort) ? { defaultReasoningEffort } : {}),
       // The server lists only the Cursor models that a chat can run.
       ...(provider === "cursor" ? { cursorAvailability: { cli: base.cursorAvailability?.cli === true, sdk: true } } : {}),
+      ...routeFields(model),
     });
   }
   setAccountModelDescriptors(scopeKey, models, descriptors);
@@ -566,7 +583,9 @@ export function descriptorsFromAgentChatModelCatalog(
               : model.providerId || provider.key || subsection.key || undefined,
             // A key-backed row carries its credential so selecting it can hand
             // the launch the same key the row came from.
-            ...(model.credentialId ? { credentialId: model.credentialId } : {}),
+            ...(model.credentialId
+              ? routeFields({ credentialId: model.credentialId, providerRoute: model.provider, providerModelId: model.runtimeModelId })
+              : {}),
             ...(model.credentialId && subsection.label ? { credentialLabel: subsection.label } : {}),
           };
           if (filter && !filter(descriptor)) continue;

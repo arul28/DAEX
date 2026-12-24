@@ -1,6 +1,6 @@
 import { CHAT_MENTION_KINDS, isChatMentionId, rankChatMentionMenu } from "./chatMentions";
 import { rankQuickOpenPaths } from "./quickOpenScore";
-import type { AgentChatModelCatalog, AgentChatModelCatalogGroup, AgentChatModelCatalogModel } from "./types/chat";
+import type { AgentChatModelCatalogGroup, AgentChatModelCatalogModel } from "./types/chat";
 import type { FilesQuickOpenItem } from "./types/files";
 import type { ChatMentionKind, ChatMentionSuggestion } from "./types/chatMentions";
 
@@ -357,12 +357,6 @@ export function cloudMentionSnapshotRows(
   }
   if (args.machines.length) byKind.set("machine", args.machines.filter((row) => row.kind === "machine"));
   return rankChatMentionMenu([...byKind.values()], args.query.trim());
-}
-
-/** The computer's model list as it was when it saved this copy. Null: it saved none (an older DAEX). */
-export function cloudMentionSnapshotCatalog(snapshot: Pick<CloudMentionSnapshot, "savedAt" | "models">): AgentChatModelCatalog | null {
-  // Stale: once the computer is awake, the next reader asks the computer itself.
-  return snapshot.models ? { groups: snapshot.models.groups, fetchedAt: new Date(snapshot.savedAt).toISOString(), stale: true } : null;
 }
 
 /** One lane's files for a composer `@` query from a saved copy, as `quickOpen` ranks them. */

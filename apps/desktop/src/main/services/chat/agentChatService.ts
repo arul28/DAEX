@@ -112045,8 +112045,12 @@ ${schedule.prompt}`
   const listMentionSnapshotModels = async (): Promise<{ groups: AgentChatModelCatalog["groups"]; mayLackSome: boolean; asked: string[] }> => {
     const { groups } = await getModelCatalog({ mode: "cached" });
     // Names only: with a time in it, the copy would change, and upload again, at every rest.
-    // Cursor by its SDK list, the one its chats run.
-    const asked = [...modelCatalogProviderRefreshedAt.keys(), ...(cursorCatalogSourceRefreshedAt.has("sdk") ? ["cursor"] : [])].sort();
+    // Cursor by its SDK list, the one its chats run. Claude's list is whole without asking an agent.
+    const asked = [
+      ...modelCatalogProviderRefreshedAt.keys(),
+      ...(cursorCatalogSourceRefreshedAt.has("sdk") ? ["cursor"] : []),
+      ...(providerIsDisabled("claude") ? [] : ["claude"]),
+    ].sort();
     return { groups, mayLackSome: !modelCatalogAskedAgents, asked };
   };
 

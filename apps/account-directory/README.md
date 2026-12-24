@@ -365,8 +365,8 @@ names each field and its units.
   channel stopped selling.
 - `listings`: the models OpenCode Go and OpenCode Zen sell now, with their
   names and effort levels. A `deprecated` or `alpha` model is not in it, as a
-  running OpenCode does not list it; a `beta` one is. `GET /cloud/models`
-  reads this.
+  running OpenCode does not list it; a `beta` one is. A channel with no live
+  model is there and empty. `GET /cloud/models` reads this.
 - `sources`: per source (`artificialAnalysis`, `modelsDev`, `media`), the
   last read and whether it worked.
 
@@ -386,9 +386,9 @@ names each field and its units.
   owner accepted this risk. Set `MODEL_REGISTRY_REFRESH=0` to stop collection
   at once. Serving continues from stored snapshots.
 - **Cadence.** The minute cron refreshes when the newest snapshot is 24 hours
-  old, or from before `LISTINGS_SINCE_MS` (never set that in the future).
-  A one-row claim (`model_registry_refresh_claim`, 15 minutes) stops two
-  refreshes at once. A refresh that stores nothing waits ten minutes, doubling
+  old, or has no `listings`. A one-row claim (`model_registry_refresh_claim`,
+  15 minutes) stops two refreshes at once. A refresh that stores nothing, or
+  stores a snapshot that still has no `listings`, waits ten minutes, doubling
   per failure up to 24 hours (`failures`).
 - **Failure isolation.** A source that fails (HTTP error, fewer than 100
   variants, no agent rows, bad JSON, no channel) keeps its previous data with

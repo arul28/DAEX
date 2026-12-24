@@ -97,7 +97,7 @@ export async function fetchSharedRuntimeCatalog(
         ...(pin ? { pin } : {}),
       });
       const visible = rememberRuntimeCatalog(next, { ...fetchArgs, scopeKey, scopeSerial, invalidationGeneration });
-      noteLiveCloudComputerCatalog(pin, visible);
+      noteLiveCloudComputerCatalog(pin, visible, { askedAll: mode === "force" && !refreshProvider });
       return { status: "ok", catalog: visible };
     } catch {
       return { status: "error" };

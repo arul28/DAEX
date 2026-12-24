@@ -11174,14 +11174,30 @@ function AgentChatPaneContent({
     modelCatalogScopeKey,
   ]);
 
-  // The chat's computer woke up while the pane was open: nothing above asked
-  // it while it slept, so its sign-ins and models are read now.
+  /** Reads "Send with Enter". With no project open, or while a cloud computer rests, the last answer (or the default) holds. */
+  const readSendOnEnter = useCallback((isCurrent: () => boolean) => {
+    const pin = chatRuntimePinRef.current;
+    if (!projectRoot || isAccountAnsweredPin(pin) || chatComputerAwayRef.current) return;
+    void getProjectConfigCached({ projectRoot, pin })
+      .then((snapshot) => {
+        if (isCurrent()) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
+      })
+      .catch(() => {
+        // Keep the last answer.
+      });
+  }, [projectRoot]);
+
+  // The chat's computer woke up while the pane was open: nothing here asked it
+  // while it slept, so its sign-ins, models and "Send with Enter" are read now.
   const awaySessionIdRef = useRef<string | null>(null);
   useEffect(() => {
     const sleptFor = awaySessionIdRef.current;
     awaySessionIdRef.current = chatComputerAway ? selectedSessionId : null;
-    if (sleptFor && sleptFor === selectedSessionId && !chatComputerAway) void refreshAvailableModels();
-  }, [chatComputerAway, refreshAvailableModels, selectedSessionId]);
+    if (!sleptFor || chatComputerAway) return;
+    // Also for another chat, whose computer is awake: the pane has read no setting yet when it opened on this one.
+    readSendOnEnter(() => selectedSessionIdRef.current === selectedSessionId);
+    if (sleptFor === selectedSessionId) void refreshAvailableModels();
+  }, [chatComputerAway, readSendOnEnter, refreshAvailableModels, selectedSessionId]);
 
   useEffect(() => {
     let active = true;
@@ -13072,18 +13088,8 @@ function AgentChatPaneContent({
       // Fire-and-forget: this snapshot only feeds `sendOnEnter`, so awaiting it
       // put a config round trip in front of the session list AND the model
       // catalog on every single boot.
-      // With no project open or while a cloud computer rests, the default holds.
-      if (projectRoot && !isAccountAnsweredPin(chatRuntimePinRef.current) && !chatComputerAwayRef.current) {
-        void getProjectConfigCached({ projectRoot, pin: chatRuntimePinRef.current })
-          .then((snapshot) => {
-            if (cancelled) return;
-            // Don't auto-restore model — user must pick one explicitly each session
-            setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
-          })
-          .catch(() => {
-            // fall back to defaults.
-          });
-      }
+      // Don't auto-restore model — user must pick one explicitly each session
+      readSendOnEnter(() => !cancelled);
 
       const sessionsRefresh = refreshSessions().catch(() => undefined);
       const modelsRefresh = refreshAvailableModels().catch(() => []);
@@ -13111,27 +13117,18 @@ function AgentChatPaneContent({
     return () => {
       cancelled = true;
     };
-  }, [initialSessionSummary, lockSessionId, projectRoot, refreshAvailableModels, refreshSessions]);
+  }, [initialSessionSummary, lockSessionId, projectRoot, readSendOnEnter, refreshAvailableModels, refreshSessions]);
 
   // "Send with Enter" applies to a chat that is already open.
   useEffect(() => {
     if (!projectRoot) return undefined;
     let cancelled = false;
-    const off = onProjectConfigChanged(() => {
-      if (isAccountAnsweredPin(chatRuntimePinRef.current) || chatComputerAwayRef.current) return;
-      void getProjectConfigCached({ projectRoot, pin: chatRuntimePinRef.current })
-        .then((snapshot) => {
-          if (!cancelled) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
-        })
-        .catch(() => {
-          // Keep the last answer.
-        });
-    });
+    const off = onProjectConfigChanged(() => readSendOnEnter(() => !cancelled));
     return () => {
       cancelled = true;
       off();
     };
-  }, [projectRoot]);
+  }, [projectRoot, readSendOnEnter]);
 
   useEffect(() => {
     const isFreshDraft = !selectedSessionId && selectedEvents.length === 0;

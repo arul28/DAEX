@@ -1116,13 +1116,14 @@ extension CloudAccountRequestTests {
   private static let goKimi = "opencode/opencode-go/kimi-k3"
   private static let zenGpt = "opencode/opencode/gpt-6-luna"
   private static let router = "opencode/openrouter/qwen%2Fqwen4-max"
-  /// A model that a key saved in DAEX adds: its id has no OpenCode provider in it.
+  /// Models that a key saved in DAEX adds. The phone sends no key with a model, so it never offers them.
   private static let ownKey = "opencode:cred-1:my-gpt"
+  private static let ownClaudeKey = "claude:cred-2:claude-opus-5-6"
   private static let everyAsked = #","asked":["claude","cursor","opencode"]"#
 
   private static func compactModels(savedAt: Double = modelsSavedAt, truncated: Bool = false, asked: String = everyAsked) -> String {
-    #"{"v":1,"savedAt":\#(Int(savedAt)),"truncated":\#(truncated)\#(asked),"p":{"claude":["\#(opus)",7],"cursor":[["cursor/auto","Auto",""]],"#
-      + #""opencode":{"opencode-go":[["glm-5.4","GLM-5.4","low,max"]],"openrouter":[["qwen/qwen4-max","Qwen4 Max",""]],"":[["\#(ownKey)","my-gpt",""]]}}}"#
+    #"{"v":1,"savedAt":\#(Int(savedAt)),"truncated":\#(truncated)\#(asked),"p":{"claude":[["\#(ownClaudeKey)","Work key Opus","low",{"c":"cred-2"}],"\#(opus)",7],"cursor":[["cursor/auto","Auto",""]],"#
+      + #""opencode":{"opencode-go":[["glm-5.4","GLM-5.4","low,max",{"r":"opencode","m":"opencode-go/glm-5.4","later":1}]],"openrouter":[["qwen/qwen4-max","Qwen4 Max",""]],"":[["\#(ownKey)","my-gpt","",{"c":"cred-1"}]]}}}"#
   }
 
   func testSavedModelsReadTheSameFromTheCompactAndTheWholeCopy() async throws {
@@ -1146,10 +1147,9 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(compact.models, [
       .init(id: Self.opus, provider: "claude", source: nil, displayName: nil, reasoningTiers: nil),
       .init(id: "cursor/auto", provider: "cursor", source: nil, displayName: "Auto", reasoningTiers: []),
-      .init(id: Self.ownKey, provider: "opencode", source: nil, displayName: "my-gpt", reasoningTiers: []),
       .init(id: Self.goGlm, provider: "opencode", source: "opencode-go", displayName: "GLM-5.4", reasoningTiers: ["low", "max"]),
       .init(id: Self.router, provider: "opencode", source: "openrouter", displayName: "Qwen4 Max", reasoningTiers: []),
-    ])
+    ], "only the rows of a saved key are left out, not their list")
 
     func row(_ id: String, _ name: String, _ extra: String = "") -> String {
       #"{"id":"\#(id)","displayName":"\#(name)","runtimeModelId":"r","provider":"p","providerKey":"p","groupKey":"p","isDefault":false,"isAvailable":true\#(extra)}"#
@@ -1160,7 +1160,7 @@ extension CloudAccountRequestTests {
     let groups = [
       group("claude", row(Self.opus, "Claude Opus 5.6")),
       group("cursor", row("cursor/auto", "Auto"), row("cursor/cli-only", "CLI only", #","cursorAvailability":{"cli":true,"sdk":false}"#)),
-      group("opencode", row(Self.goGlm, "GLM-5.4", #","reasoningEfforts":[{"effort":"low","description":""},{"effort":"max","description":""}]"#), row(Self.router, "Qwen4 Max"), row(Self.ownKey, "my-gpt")),
+      group("opencode", row(Self.goGlm, "GLM-5.4", #","reasoningEfforts":[{"effort":"low","description":""},{"effort":"max","description":""}]"#), row(Self.router, "Qwen4 Max"), row(Self.ownKey, "my-gpt", #","credentialId":"cred-1""#)),
     ].joined(separator: ",")
     let wholeAnswer = try await read(
       #"{"snapshot":{"version":1,"savedAt":\#(Int(Self.modelsSavedAt)),"rows":[],"files":{},"models":{"groups":[\#(groups)],"truncated":false\#(Self.everyAsked)}}}"#
@@ -1168,8 +1168,8 @@ extension CloudAccountRequestTests {
     let whole = try XCTUnwrap(wholeAnswer.models, "a server from before part=models")
     XCTAssertEqual(whole.savedAt, compact.savedAt)
     XCTAssertEqual(whole.asked, compact.asked)
-    XCTAssertEqual(whole.models.map(\.id), compact.models.map(\.id), "a model that only Cursor's CLI has is left out")
-    XCTAssertEqual(whole.p["opencode"], compact.p["opencode"])
+    XCTAssertEqual(whole.models.map(\.id), compact.models.map(\.id), "a model that only Cursor's CLI has is left out, and one of a saved key")
+    XCTAssertEqual(whole.models.filter { $0.provider == "opencode" }, compact.models.filter { $0.provider == "opencode" })
 
     let unchanged = try await read(#"{"unchanged":true,"savedAt":\#(Int(Self.modelsSavedAt))}"#, since: Self.modelsSavedAt)
     XCTAssertEqual(CloudAccountStubProtocol.request?.url?.query, "project=github.com/o/r&part=models&since=\(Int(Self.modelsSavedAt))")
@@ -1193,7 +1193,7 @@ extension CloudAccountRequestTests {
       })
     })
 
-    let own = [Self.opus, Self.astra, Self.goGlm, Self.zenGpt, Self.router, Self.ownKey, "cursor/auto"]
+    let own = [Self.opus, Self.astra, Self.goGlm, Self.zenGpt, Self.router, "cursor/auto"]
     let cloudOnly = [Self.opus, Self.sonnet, Self.astra, Self.goGlm, Self.goKimi, Self.zenGpt]
     let cases: [(name: String, saved: CloudSavedModelsCompact?, signIns: [CloudAccountSignIn], current: String, expected: [String])] = [
       ("the computer's rows where it has some, DAEX Cloud's elsewhere, also inside OpenCode", try saved(), [], "", own),

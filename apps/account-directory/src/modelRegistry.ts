@@ -88,12 +88,7 @@ export const MIN_AA_MODELS = 100;
 export const MODEL_REGISTRY_KEEP_SNAPSHOTS = 7;
 /** A refresh runs when the newest snapshot is at least this old. */
 export const MODEL_REGISTRY_REFRESH_INTERVAL_MS = 24 * 60 * 60_000;
-/**
- * When snapshots began to hold `listings`. The newest snapshot from before it
- * is refreshed at once, not when it is a day old. Always a time in the past.
- */
-export const LISTINGS_SINCE_MS = Date.parse("2026-12-24T20:00:00Z");
-/** After a refresh that stored nothing, the next attempt waits this long. */
+/** After a refresh that failed (`runModelRegistryCron`), the next attempt waits this long. */
 export const MODEL_REGISTRY_RETRY_AFTER_MS = 10 * 60_000;
 /**
  * How long a claim holds the refresh. It outlives any refresh (fetches time
@@ -800,7 +795,8 @@ function modelsDevEfforts(model: JsonObject): string[] {
 /**
  * The models OpenCode Go and OpenCode Zen sell now, by channel, then by the
  * channel's own model id. A channel models.dev dropped is absent from the
- * result; the caller keeps its previous list.
+ * result; the caller keeps its previous list. A channel that sells no live
+ * model is there and empty, so its previous models go.
  */
 export function parseModelsDevListings(apiJson: unknown): Record<string, Record<string, ModelRegistryListing>> {
   const listings: Record<string, Record<string, ModelRegistryListing>> = {};
@@ -815,7 +811,7 @@ export function parseModelsDevListings(apiJson: unknown): Record<string, Record<
       const efforts = modelsDevEfforts(model);
       live[id] = { name: str(model.name)?.trim() || id, ...(efforts.length ? { efforts } : {}), ...(model.status === "beta" ? { beta: true } : {}) };
     }
-    if (Object.keys(live).length) listings[channel] = live;
+    listings[channel] = live;
   }
   return listings;
 }
@@ -1019,13 +1015,18 @@ export type ModelRegistryCronResult =
 
 /**
  * The cron's entry point, called every minute. Refreshes only when the newest
- * snapshot is a day old (or from before `LISTINGS_SINCE_MS`), never while
- * another tick holds the claim, and not again for a growing retry wait after a
- * refresh that stored nothing (ten minutes, doubling up to the daily
- * interval). A tick that has nothing to do costs one indexed read.
+ * snapshot is a day old or has no `listings` (it is from before them, or
+ * models.dev never answered), never while another tick holds the claim, and
+ * not again for a growing retry wait after a refresh that failed (ten minutes,
+ * doubling up to the daily interval). A tick that has nothing to do costs one
+ * indexed read.
+ *
+ * A refresh fails when it stores nothing, or when it stores a snapshot that
+ * still has no `listings`: without the wait, each tick of a models.dev outage
+ * would then ask every source again.
  *
  * The claim row doubles as the retry wait: a failed refresh leaves its claim in
- * place until the wait is over, a stored one releases it at once and resets the
+ * place until the wait is over, any other releases it at once and resets the
  * failure count.
  */
 export async function runModelRegistryCron(
@@ -1038,11 +1039,10 @@ export async function runModelRegistryCron(
   const now = options.now ?? Date.now;
   const nowMs = now();
   const newest = await db
-    .prepare("select generated_at from model_registry_snapshots order by id desc limit 1")
-    .first<{ generated_at: number }>();
-  // Only once `LISTINGS_SINCE_MS` is past: the refresh it asks for is then newer than it, so it never asks twice.
-  const beforeListings = nowMs >= LISTINGS_SINCE_MS && Number(newest?.generated_at) < LISTINGS_SINCE_MS;
-  if (newest && !beforeListings && nowMs - Number(newest.generated_at) < MODEL_REGISTRY_REFRESH_INTERVAL_MS) {
+    .prepare("select generated_at, json_type(body, '$.listings') as listings_type from model_registry_snapshots order by id desc limit 1")
+    .first<{ generated_at: number; listings_type: string | null }>();
+  const hasListings = newest?.listings_type === "object";
+  if (newest && hasListings && nowMs - Number(newest.generated_at) < MODEL_REGISTRY_REFRESH_INTERVAL_MS) {
     return { ran: false, reason: "fresh" };
   }
   // Check and take in one statement: the upsert only overwrites a claim that
@@ -1071,13 +1071,14 @@ export async function runModelRegistryCron(
   // Release, or hold until the backoff is over. Only this tick's claim. The
   // wait doubles with each consecutive failure, capped at the daily interval,
   // so a source that blocks the Worker is not refetched every ten minutes
-  // forever. A stored snapshot clears the count.
-  const retryWaitMs = result.stored
+  // forever. A refresh that did not fail clears the count.
+  const settled = result.stored && (hasListings || result.sources.modelsDev.ok);
+  const retryWaitMs = settled
     ? 0
     : Math.min(MODEL_REGISTRY_REFRESH_INTERVAL_MS, MODEL_REGISTRY_RETRY_AFTER_MS * 2 ** priorFailures);
   await db
     .prepare("update model_registry_refresh_claim set expires_at = ?, failures = ? where id = 1 and claimed_at = ?")
-    .bind(result.stored ? now() : now() + retryWaitMs, result.stored ? 0 : priorFailures + 1, nowMs)
+    .bind(now() + retryWaitMs, settled ? 0 : priorFailures + 1, nowMs)
     .run();
   logModelRegistryRefresh({
     stored: result.stored,

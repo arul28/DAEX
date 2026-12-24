@@ -188,6 +188,8 @@ struct WorkModelPickerSheet: View {
   @State private var isLoadingCatalog = false
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
+  /// When a resting chat's picker stops waiting for the models its computer saved (`loadCloudCatalog`).
+  @State private var savedModelsWaitEnds: ContinuousClock.Instant?
   /// Why the computer's model list didn't load: shown with a retry instead
   /// of an empty page that reads as "no favorites" or "connect a provider".
   @State private var machineCatalogError: String?
@@ -274,6 +276,7 @@ struct WorkModelPickerSheet: View {
     machineCatalogError = nil
     // The old list's read no longer ends this.
     isLoadingCatalog = false
+    savedModelsWaitEnds = nil
   }
 
   /// Re-scope in place when a scoping input changes without the host catalog changing.
@@ -1107,57 +1110,104 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+  /// One thing `loadCloudCatalog` waits for.
+  private enum CloudListArrival {
+    /// The models the chat's computer saved; nil when it saved none.
+    case saved(CloudSavedModelsCompact?)
+    /// DAEX Cloud's own list.
+    case cloudList
+    /// That read ended, with the account's sign-ins.
+    case account
+    /// The saved models take too long: DAEX Cloud's list shows meanwhile.
+    case waitOver
+  }
+
   /// DAEX Cloud's list, and for a chat whose computer is not awake the models
   /// that computer saved: this phone's copy at once, then a newer one when the
-  /// account server has it. With no copy here, DAEX Cloud's list shows after
-  /// 0.8 s and changes to the saved one when that arrives.
+  /// account server has it. With no copy here, the saved list shows as soon as
+  /// it arrives; 0.8 s after the picker opened, DAEX Cloud's list shows until
+  /// then. Every read and the wait start together, and end with the page.
   @MainActor
   private func loadCloudCatalog(_ given: CloudModelCatalog) async {
     let launches = AccountCloudLaunchStore.shared
     let atRest = CloudAtRestStore.shared
     let sync = syncService
-    cloudCatalogError = nil
     let computer = restingCloudChatId.flatMap { sync.restingCloudMentionAddress(sessionId: $0) }
+    cloudCatalogError = nil
+    isLoadingCatalog = given.providers.isEmpty
+    guard computer != nil || given.providers.isEmpty else {
+      showCloudCatalog(saved: nil, cloud: given)
+      return
+    }
+
+    // DAEX Cloud's list can restart this load when it arrives. The wait does not start again with it.
+    let waitEnds = savedModelsWaitEnds ?? .now + .milliseconds(800)
+    savedModelsWaitEnds = waitEnds
     var saved: CloudSavedModelsCompact?
-    var read: Task<CloudSavedModelsCompact?, Never>?
     if let computer {
-      read = Task { await atRest.savedModels(machineKey: computer.machineKey, projectKey: computer.projectKey, using: sync) }
+      // A key saved on another device since the last read adds its provider's other models.
+      launches.signInsMayHaveChanged()
       saved = await atRest.heldSavedModels(machineKey: computer.machineKey, projectKey: computer.projectKey)
       guard showsCloudCatalog else { return }
     }
+    var waitsForSaved = computer != nil && saved == nil
     func cloud() -> CloudModelCatalog? { given.providers.isEmpty ? launches.catalog : given }
-    if saved != nil { showCloudCatalog(saved: saved, cloud: cloud()) }
-
-    if given.providers.isEmpty {
-      isLoadingCatalog = true
-      await launches.loadCatalogIfNeeded(using: sync)
-      guard loadedCatalogMachineKey == "cloud" else { return }
-      isLoadingCatalog = false
-      guard !Task.isCancelled else { return }
-      if saved != nil { showCloudCatalog(saved: saved, cloud: cloud()) }
+    func showWhatIsHere() {
+      guard saved != nil || (!waitsForSaved && cloud() != nil) else { return }
+      showCloudCatalog(saved: saved, cloud: cloud())
     }
+    showWhatIsHere()
 
-    if let read {
-      let late = saved != nil ? nil : Task {
-        try? await Task.sleep(for: .milliseconds(800))
-        guard showsCloudCatalog, rawCatalogGroups == nil, let list = cloud() else { return }
-        showCloudCatalog(saved: nil, cloud: list)
+    await withTaskGroup(of: CloudListArrival.self) { group in
+      var reads = 1
+      group.addTask {
+        await launches.loadCatalogIfNeeded(using: sync)
+        return .account
       }
-      saved = await read.value
-      late?.cancel()
-      guard showsCloudCatalog else { return }
+      if cloud() == nil {
+        // On its own: the read above also waits for the sign-ins.
+        group.addTask {
+          await launches.catalogArrives()
+          return .cloudList
+        }
+      }
+      if let computer {
+        reads += 1
+        group.addTask {
+          .saved(await atRest.savedModels(machineKey: computer.machineKey, projectKey: computer.projectKey, using: sync))
+        }
+      }
+      if waitsForSaved {
+        group.addTask {
+          try? await Task.sleep(until: waitEnds, clock: .continuous)
+          return .waitOver
+        }
+      }
+      for await arrival in group {
+        guard showsCloudCatalog else { break }
+        switch arrival {
+        case .saved(let models):
+          saved = models
+          waitsForSaved = false
+          reads -= 1
+        case .account:
+          reads -= 1
+        case .waitOver:
+          waitsForSaved = false
+        case .cloudList:
+          break
+        }
+        showWhatIsHere()
+        if reads == 0 { break }
+      }
+      group.cancelAll()
     }
-    guard saved != nil || cloud() != nil else {
-      cloudCatalogError = launches.catalogError ?? "Check your connection, then try again."
-      return
-    }
-    showCloudCatalog(saved: saved, cloud: cloud())
 
-    // A key saved after the list adds its provider's other models.
-    guard saved != nil, launches.accountSignIns == nil else { return }
-    await launches.loadCatalogIfNeeded(using: sync)
     guard showsCloudCatalog else { return }
-    showCloudCatalog(saved: saved, cloud: cloud())
+    isLoadingCatalog = false
+    if saved == nil, cloud() == nil {
+      cloudCatalogError = launches.catalogError ?? "Check your connection, then try again."
+    }
   }
 
   /// A read for this page still has a page to show in: it is open, and its computer did not wake meanwhile.

@@ -619,8 +619,14 @@ struct CloudSavedModelsCompact: Codable, Equatable {
   static let version = 1
 
   /// One model on the wire: only its id when DAEX's own list describes it,
-  /// else `[id, name, efforts]`, the efforts joined with commas.
+  /// else `[id, name, efforts]`, the efforts joined with commas. How the
+  /// computer runs the model can follow (`CloudSavedModelRoute`).
   struct Entry: Codable, Equatable {
+    private struct Route: Decodable {
+      /// The key saved in DAEX that the model runs with.
+      let c: String?
+    }
+
     let id: String
     let displayName: String?
     let efforts: String
@@ -639,7 +645,13 @@ struct CloudSavedModelsCompact: Codable, Equatable {
       var row = try decoder.unkeyedContainer()
       let id = try row.decode(String.self)
       let name = try? row.decode(String.self)
-      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: (try? row.decode(String.self)) ?? "")
+      let efforts = (try? row.decode(String.self)) ?? ""
+      // The phone sends a model change with no key, and the computer refuses
+      // such a model without its key: the list drops this row alone.
+      if (try? row.decode(Route.self))?.c != nil {
+        throw DecodingError.dataCorruptedError(in: row, debugDescription: "runs on a saved key")
+      }
+      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: efforts)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -709,8 +721,8 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     var seen = Set<String>()
     for group in groups {
       for model in group.providers.flatMap(\.subsections).flatMap(\.models) {
-        // A chat can't run a model that only Cursor's CLI has.
-        guard model.cursorAvailability?.sdk != false, seen.insert(model.id).inserted else { continue }
+        // A chat can't run a model that only Cursor's CLI has, and the phone can't pick one that runs on a saved key (`Entry`).
+        guard model.cursorAvailability?.sdk != false, model.credentialId == nil, seen.insert(model.id).inserted else { continue }
         let own = group.key == "opencode" ? openCodeRegistryParts(model.id) : nil
         let efforts = (model.reasoningEfforts ?? []).map(\.effort).joined(separator: ",")
         providers[group.key, default: [:]][own?.source ?? "", default: []]

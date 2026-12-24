@@ -338,6 +338,8 @@ export const ModelPicker = memo(function ModelPicker({
   const catalogScopeKeyRef = useRef(catalogScopeKey);
   catalogScopeKeyRef.current = catalogScopeKey;
   const providerRefreshTokenRef = useRef(0);
+  /** Goes up when the picker changes machine, or stops or starts to ask it: the answer to an earlier refresh is then old news. */
+  const refreshSpanRef = useRef(0);
   const [open, setOpen] = useState(false);
   // ADE Free Models come from the account (account level, no pin), read only
   // while the list is open: the ids it lists as available here, chat only.
@@ -460,6 +462,7 @@ export const ModelPicker = memo(function ModelPicker({
     // The fetch, the request-key dedup and the bucket claim live in
     // `sharedCatalogFetch` so the wizard's model select runs the identical
     // protocol. Only the picker's own state lands here.
+    const refreshSpan = refreshSpanRef.current;
     const result = await fetchSharedRuntimeCatalog({
       scopeKey: catalogScopeKey,
       mode: args.mode,
@@ -472,6 +475,7 @@ export const ModelPicker = memo(function ModelPicker({
     if (catalogScopeKeyRef.current !== catalogScopeKey) {
       return result.status === "ok" ? result.catalog : null;
     }
+    if (refreshSpanRef.current !== refreshSpan) return null;
     if (result.status === "error") {
       // Keep the last catalog visible; renderer fallbacks cover older runtimes.
       if (args.refreshProvider) setRefreshErrorProvider(args.refreshProvider);
@@ -486,8 +490,10 @@ export const ModelPicker = memo(function ModelPicker({
 
   useEffect(() => {
     providerRefreshTokenRef.current += 1;
+    refreshSpanRef.current += 1;
     setRefreshingProvider(null);
-  }, [catalogScopeKey]);
+    setRefreshErrorProvider(null);
+  }, [accountOnly, catalogScopeKey]);
 
   // Copilot's Auto row gets its name ("Copilot Fusion") and its profiles only
   // from the account's catalog, so a chat on it reads the list while closed.
@@ -815,8 +821,8 @@ export const ModelPicker = memo(function ModelPicker({
                 onRequestClose={handleRequestClose}
                 {...(onOpenHarnessSettings ? { onOpenHarnessSettings: handleOpenHarnessSettings } : {})}
                 {...(accountOnly ? {} : { onProviderRailSelect: handleProviderRailSelect })}
-                refreshingProvider={refreshingProvider}
-                refreshErrorProvider={refreshErrorProvider}
+                refreshingProvider={accountOnly ? null : refreshingProvider}
+                refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}

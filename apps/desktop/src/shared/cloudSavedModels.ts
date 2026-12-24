@@ -1,6 +1,7 @@
 import type { CloudAccountSignIn, CloudModelCatalog } from "./accountCloudLaunches";
 import { readCloudMentionSnapshotModels, type CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import { MODEL_REGISTRY, decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, getModelById, resolveProviderGroupForModel } from "./modelRegistry";
+import type { AgentChatModelCatalogModel } from "./types/chat";
 
 /**
  * The models of a DAEX Cloud computer that can't be asked, because it is
@@ -14,10 +15,25 @@ import { MODEL_REGISTRY, decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, get
  */
 
 /**
- * One model on the wire. Only its id when DAEX's own registry has the same
- * effort levels for it, else `[id, name, efforts]`, the efforts joined with commas.
+ * How the computer runs a model whose id does not say it: a model of a key
+ * saved in DAEX (`claude:<key>:<model>`), or one that DAEX's registry lacks.
  */
-export type CloudSavedModelCompact = string | [id: string, displayName: string, efforts: string];
+export type CloudSavedModelRoute = {
+  /** The saved key (`ModelDescriptor.credentialId`). Only its id: the key never leaves the computer. */
+  c?: string;
+  /** The provider that runs it (`ModelDescriptor.providerRoute`). */
+  r?: string;
+  /** The provider's own model id (`ModelDescriptor.providerModelId`). */
+  m?: string;
+};
+
+/**
+ * One model on the wire. Only its id when DAEX's own registry has the same
+ * effort levels for it, else `[id, name, efforts]`, the efforts joined with
+ * commas. A model that needs its route has it fourth; a client from before
+ * the route reads the first three.
+ */
+export type CloudSavedModelCompact = string | [id: string, displayName: string, efforts: string, route?: CloudSavedModelRoute];
 
 export type CloudSavedModelsCompact = {
   v: 1;
@@ -44,12 +60,18 @@ export type CloudRestingModel = {
   source: string | null;
   displayName: string;
   reasoningTiers: string[];
+  /** The three below come from `CloudSavedModelRoute`. A pick without them would run in OpenCode, without the key. */
+  credentialId?: string;
+  providerRoute?: string;
+  providerModelId?: string;
 };
 
 export type CloudSavedModels = Omit<CloudSavedModelsCompact, "v" | "p"> & { models: CloudRestingModel[] };
 
 const record = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+
+const text = (value: unknown): string | undefined => (typeof value === "string" && value.trim() ? value : undefined);
 
 const openCodeSource = (provider: string, id: string): string | null =>
   provider === "opencode" ? decodeOpenCodeRegistryId(id)?.openCodeProviderId ?? null : null;
@@ -60,6 +82,15 @@ function openCodeWireId(id: string): { source: string; wireId: string } {
   return ref && encodeOpenCodeRegistryId(ref.openCodeProviderId, ref.openCodeModelId) === id
     ? { source: ref.openCodeProviderId, wireId: ref.openCodeModelId }
     : { source: "", wireId: id };
+}
+
+/** The route of a model that `getModelById` can't describe. Null for every other model, so its row stays short. */
+function wireRoute(model: AgentChatModelCatalogModel): CloudSavedModelRoute | null {
+  const c = text(model.credentialId);
+  if (!c && getModelById(model.id)) return null;
+  const r = text(model.provider);
+  const m = text(model.runtimeModelId);
+  return c || r || m ? { ...(c ? { c } : {}), ...(r ? { r } : {}), ...(m ? { m } : {}) } : null;
 }
 
 /** A saved copy's models in the compact form. Null: the computer saved none (an older DAEX). */
@@ -76,15 +107,17 @@ export function compactCloudSavedModels(snapshot: Pick<CloudMentionSnapshot, "sa
         if (seen.has(model.id) || model.cursorAvailability?.sdk === false) continue;
         seen.add(model.id);
         const efforts = (model.reasoningEfforts ?? []).map(({ effort }) => effort).join(",");
+        const route = wireRoute(model);
+        const row = (id: string): CloudSavedModelCompact => (route ? [id, model.displayName, efforts, route] : [id, model.displayName, efforts]);
         if (group.key === "opencode") {
           const { source, wireId } = openCodeWireId(model.id);
           const sources = (p.opencode ??= {}) as Record<string, CloudSavedModelCompact[]>;
-          (sources[source] ??= []).push([wireId, model.displayName, efforts]);
+          (sources[source] ??= []).push(row(wireId));
           continue;
         }
         const known = registry.get(model.id);
         ((p[group.key] ??= []) as CloudSavedModelCompact[]).push(
-          known && (known.reasoningTiers ?? []).join(",") === efforts ? model.id : [model.id, model.displayName, efforts],
+          known && !route && (known.reasoningTiers ?? []).join(",") === efforts ? model.id : row(model.id),
         );
       }
     }
@@ -93,11 +126,22 @@ export function compactCloudSavedModels(snapshot: Pick<CloudMentionSnapshot, "sa
 }
 
 function expandModel(value: unknown, provider: string, source: string | null): CloudRestingModel[] {
-  const [wireId, name, efforts] = Array.isArray(value) ? value as unknown[] : [value];
+  const [wireId, name, efforts, wire] = Array.isArray(value) ? value as unknown[] : [value];
   if (typeof wireId !== "string" || !wireId) return [];
   const id = source ? encodeOpenCodeRegistryId(source, wireId) : wireId;
   if (typeof name === "string" && name) {
-    return [{ id, provider, source, displayName: name, reasoningTiers: typeof efforts === "string" && efforts ? efforts.split(",") : [] }];
+    const route = record(wire);
+    const [credentialId, providerRoute, providerModelId] = [text(route?.c), text(route?.r), text(route?.m)];
+    return [{
+      id,
+      provider,
+      source,
+      displayName: name,
+      reasoningTiers: typeof efforts === "string" && efforts ? efforts.split(",") : [],
+      ...(credentialId ? { credentialId } : {}),
+      ...(providerRoute ? { providerRoute } : {}),
+      ...(providerModelId ? { providerModelId } : {}),
+    }];
   }
   // A newer server can name a model that this build's registry does not have yet.
   const known = getModelById(id);
