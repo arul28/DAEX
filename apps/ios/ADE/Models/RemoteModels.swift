@@ -11719,6 +11719,12 @@ struct MacDesktopStopResult: Codable, Equatable {
 
 /// `macDesktop.streamSubscribe` reply: the picture's shape, then records flow.
 struct MacDesktopStreamSubscribeResult: Codable, Equatable {
+  var systemAudioAvailable: Bool?
+  var orderedInput: Bool?
+  var liveDrag: Bool?
+  var displayMode: String?
+  var canSetCursor: Bool?
+  var systemAudioEnabled: Bool?
   var ok: Bool
   var width: Int?
   var height: Int?
@@ -11742,6 +11748,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   enum Kind: String {
     case config
     case frame
+    case audio
   }
 
   var subscriptionId: String
@@ -11755,6 +11762,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   var kind: Kind
   var keyframe: Bool
   var timestampUs: Int
+  let hostSentMs: Double?
   var base64Data: String
 
   init?(_ payload: [String: Any]) {
@@ -11769,27 +11777,32 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
     self.kind = kind
     self.keyframe = (payload["keyframe"] as? Bool) ?? false
     self.timestampUs = (payload["timestampUs"] as? NSNumber)?.intValue ?? 0
+    self.hostSentMs = (payload["hostSentMs"] as? NSNumber)?.doubleValue
     self.base64Data = encoded
   }
 }
 
 /// One pushed stream record, its access unit decoded.
 struct MacDesktopStreamRecord: Equatable {
+  var receivedAt: TimeInterval
   var subscriptionId: String
   var seq: Int
   var kind: MacDesktopStreamRecordEnvelope.Kind
   var keyframe: Bool
   var timestampUs: Int
+  let hostSentMs: Double?
   /// `frame`: one Annex-B access unit. `config`: the `MacDesktopStreamConfig`
   /// JSON object's bytes.
   var data: Data
 
-  init(envelope: MacDesktopStreamRecordEnvelope, data: Data) {
+  init(envelope: MacDesktopStreamRecordEnvelope, data: Data, receivedAt: TimeInterval = 0) {
+    self.receivedAt = receivedAt
     self.subscriptionId = envelope.subscriptionId
     self.seq = envelope.seq
     self.kind = envelope.kind
     self.keyframe = envelope.keyframe
     self.timestampUs = envelope.timestampUs
+    self.hostSentMs = envelope.hostSentMs
     self.data = data
   }
 }

@@ -496,7 +496,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     if syncService.crossMachineHandoffActionAvailable("chat.acknowledgeCrossMachineHandoff", sessionId: sessionId) { caps |= 1 << 38 }
     if syncService.crossMachineHandoffActionAvailable("chat.resolveCrossMachineBatchMoveApproval", sessionId: sessionId) { caps |= 1 << 39 }
     if syncService.supportsChatRemoteAction("chat.reactToMessage", sessionId: sessionId) { caps |= 1 << 40 }
-    if syncService.supportsAppControlStream { caps |= 1 << 41 }
+    if !trimmedLaneId.isEmpty && syncService.supportsAppControlStream(laneId: trimmedLaneId) { caps |= 1 << 41 }
     if !trimmedLaneId.isEmpty && syncService.supportsMacDesktopStream(laneId: trimmedLaneId) { caps |= 1 << 42 }
     if syncService.supportsPrChatWatch { caps |= 1 << 43 }
 
@@ -2272,13 +2272,14 @@ struct WorkSessionDestinationContent: View {
           let desktop = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.macDesktop : seed.macDesktop
           resolvedSeed = .macDesktop(desktop)
         case .app:
-          resolvedSeed = .appControl(seed.appControl)
+          let app = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.appControl : seed.appControl
+          resolvedSeed = .appControl(app)
         }
         return AnyView(
           Group {
             if kind == .screen, !isRemote, !seed.macDesktopStream, !syncService.supportsMacDesktopStream(laneId: resolvedLane) {
               WorkToolsSheet(laneId: resolvedLane, tool: .macDesktop, embedded: true)
-            } else if kind == .app, !isRemote, !seed.appControlStream, !syncService.supportsAppControlStream {
+            } else if kind == .app, !isRemote, !seed.appControlStream, !syncService.supportsAppControlStream(laneId: resolvedLane) {
               WorkToolsSheet(laneId: resolvedLane, tool: .appControl, embedded: true)
             } else {
               duoLiveStageSlot(resolvedSeed, targetLaneId: resolvedLane)

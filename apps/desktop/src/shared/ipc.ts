@@ -118,6 +118,8 @@ export const IPC = {
   appProjectBindingChanged: "ade.app.projectBindingChanged",
   appOpenExternal: "ade.app.openExternal",
   appOpenSystemSettingsPane: "ade.app.openSystemSettingsPane",
+  appScreenSharingStatus: "ade.app.screenSharingStatus",
+  appManageScreenSharing: "ade.app.manageScreenSharing",
   appOpenTailscale: "ade.app.openTailscale",
   appRevealPath: "ade.app.revealPath",
   appOpenPath: "ade.app.openPath",

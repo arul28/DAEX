@@ -433,8 +433,11 @@ extension DriverRuntime {
         // Warping it home after every event is what made a wheel turn land
         // seconds late and left the pointer stranded mid-gesture.
         let holdCursor = payload["holdCursor"]?.boolValue ?? false
-        if holdCursor { realInput.beginCursorHold(laneId: laneId) }
-        let restoreCursor = !holdCursor
+        // A Cloud Mac lane owns the primary display. Returning the cursor
+        // after each move breaks hovering and opening menus on that display.
+        let primary = windows.isPrimaryDisplayLane(laneId)
+        if holdCursor && !primary { realInput.beginCursorHold(laneId: laneId) }
+        let restoreCursor = !primary && !holdCursor
             && !realInput.isHoldingCursor(laneId: laneId)
             && (payload["restoreCursor"]?.boolValue ?? false)
         // Human takeover from Desktop/Web/iOS sends `restoreCursor: true` or
@@ -442,6 +445,9 @@ extension DriverRuntime {
         // events reach the Screen pane; `postToPid` intentionally delivers to
         // the lane window without stealing macOS activation.
         let isHumanTakeover = (payload["restoreCursor"]?.boolValue ?? false) || holdCursor
+        // Only the human driving the dedicated primary display should
+        // type into system UI (e.g. Spotlight) outside the lane window list.
+        let useSystemFocus = primary && isHumanTakeover
         var resolvedIndex: JSONValue = .null
         // Every real event is a global `CGEvent`: the window server delivers it
         // wherever the coordinate points, including the user's own screen. So
@@ -578,11 +584,11 @@ extension DriverRuntime {
         case "press":
             let key = payload["key"]?.stringValue ?? ""
             let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            let allLaneWindows = windows.listWindows(laneId: laneId)
+            let allLaneWindows = useSystemFocus ? [] : windows.listWindows(laneId: laneId)
             let activeOpenSavePanel = allLaneWindows.last {
                 !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
             }
-            let targetPid = activeOpenSavePanel?.pid ?? WindowHitTest.frontmostPid(in: hitCandidates())
+            let targetPid = useSystemFocus ? nil : (activeOpenSavePanel?.pid ?? WindowHitTest.frontmostPid(in: hitCandidates()))
             let isOpenSavePanelTarget = activeOpenSavePanel != nil && targetPid == activeOpenSavePanel?.pid
             if !isHumanTakeover && LaneShortcut.hasCommandModifier(modifiers) {
                 guard let pid = targetPid else {
@@ -620,13 +626,14 @@ extension DriverRuntime {
                 return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true)]
             }
         case "type":
-            guard let targetPid = WindowHitTest.frontmostPid(in: hitCandidates()) else {
+            let targetPid = useSystemFocus ? nil : WindowHitTest.frontmostPid(in: hitCandidates())
+            guard useSystemFocus || targetPid != nil else {
                 throw DriverError(
                     code: DriverErrorCode.noWindow,
                     message: "Lane \(laneId) has no visible window to type into."
                 )
             }
-            if !isHumanTakeover {
+            if !isHumanTakeover, let targetPid {
                 let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == targetPid }
                 let laneWindowIds = Set(laneWindows.map(\.id))
                 let focused = windows.stalls.isStalled(pid: targetPid) ? nil : accessibility.focusedWindow(pid: targetPid)

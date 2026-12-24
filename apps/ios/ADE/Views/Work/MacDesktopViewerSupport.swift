@@ -349,6 +349,12 @@ final class MacDesktopTakeoverInput: ObservableObject {
   var onPointerMoved: (@MainActor (MacDesktopPoint) -> Void)?
 
   private var sender: MacDesktopInputSender?
+  var liveDrag = false {
+    didSet { relay.liveDrag = liveDrag }
+  }
+  var orderedClicks = false {
+    didSet { sender?.orderedClicks = orderedClicks }
+  }
   private weak var holder: MacDesktopControlHolder?
   private var trackpad = MacDesktopTrackpadInterpreter()
   private var scroll = MacDesktopScrollAccumulator()
@@ -363,7 +369,9 @@ final class MacDesktopTakeoverInput: ObservableObject {
   func configure(laneId: String, holder: MacDesktopControlHolder, send: @escaping @MainActor (String, [String: Any]) async throws -> Void) {
     guard sender == nil else { return }
     self.holder = holder
-    let sender = MacDesktopInputSender(laneId: laneId, controllerId: holder.token, holder: holder, send: send)
+    relay = MacDesktopPressRelay(physicalShare: holder.physicalShare)
+    relay.liveDrag = liveDrag
+    let sender = MacDesktopInputSender(laneId: laneId, controllerId: holder.token, holder: holder, orderedClicks: orderedClicks, send: send)
     sender.onDownWentOut = { [weak self] in self?.relay.downWentOut() }
     sender.onDownAnswered = { [weak self] error in
       guard let self else { return }
@@ -405,6 +413,7 @@ final class MacDesktopTakeoverInput: ObservableObject {
       pressCancelled()
     }
     hardwareModifiers = []
+    latched = []
   }
 
   /// Discard unsent input before lifting a button that may already be down.
@@ -441,7 +450,7 @@ final class MacDesktopTakeoverInput: ObservableObject {
   }
 
   /// A point the person picked on the picture, already on the global plane.
-  func place(atGlobal point: MacDesktopPoint) {
+  func markPointer(atGlobal point: MacDesktopPoint) {
     guard let display else { return }
     let local = MacDesktopPointerMath.clamp(
       MacDesktopPoint(x: point.x - display.originX, y: point.y - display.originY),
@@ -449,7 +458,12 @@ final class MacDesktopTakeoverInput: ObservableObject {
       height: display.height
     )
     mark.cursor = local
-    send(.move(global(local)))
+  }
+
+  func place(atGlobal point: MacDesktopPoint) {
+    guard display != nil else { return }
+    markPointer(atGlobal: point)
+    if let cursor = mark.cursor { send(.move(global(cursor))) }
   }
 
   // MARK: Trackpad
@@ -521,7 +535,10 @@ final class MacDesktopTakeoverInput: ObservableObject {
     guard next != cursor else { return }
     mark.cursor = next
     relay.moved(to: global(next))
-    send(.move(global(next)))
+    // Don't hover over unrelated UI on hosts that drag only on release.
+    if !relay.isPressing || relay.hostMayHoldButton || holder?.physicalShare != true {
+      send(.move(global(next)))
+    }
     onPointerMoved?(next)
   }
 
@@ -620,7 +637,7 @@ final class MacDesktopTakeoverInput: ObservableObject {
   /// A move during a press made on the picture (Touch mode).
   func pressMoved(toGlobal point: MacDesktopPoint) {
     relay.moved(to: point)
-    send(.move(point))
+    if relay.hostMayHoldButton || holder?.physicalShare != true { send(.move(point)) }
   }
 
   func pressEnded(atGlobal point: MacDesktopPoint) {

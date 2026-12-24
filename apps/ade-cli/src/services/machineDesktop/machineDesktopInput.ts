@@ -25,6 +25,8 @@ export type MachineDesktopCaller = {
    * owner's iPhone or iPad app, `machineDesktopPhysicalAllowed`). Absent: never.
    */
   physicalScreen?: boolean;
+  /** Verified owner of an account pairing. Manual pairings leave this empty. */
+  accountOwnerUserId?: string | null;
   /** The ingress found this peer may send a file here (the owner's iPhone or iPad app). Absent: never. */
   sendFile?: boolean;
 };

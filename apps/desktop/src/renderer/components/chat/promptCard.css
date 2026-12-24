@@ -104,38 +104,54 @@
 .ade-pc-inline { box-shadow: none; animation: none; border-radius: 16px; }
 .ade-pc-inline .ade-pc-thing { animation: none; }
 
-/* ── The sky that carries the question ── */
-.ade-pc-banner {
+/* ── The whole card as the sky: a question and its answers ── */
+.ade-pc[data-scene] {
+  --pc-night: #17123f;
   --pc-ink: #fff;
-  --pc-dim: rgba(255, 255, 255, 0.88);
-  --pc-sec: rgba(255, 255, 255, 0.16);
-  --pc-sec-hover: rgba(255, 255, 255, 0.26);
-  position: relative;
+  --pc-dim: rgba(255, 255, 255, 0.84);
+  --pc-sec: #302866;
+  --pc-sec-hover: #3e347e;
+  --pc-secline: rgba(255, 255, 255, 0.2);
+  --pc-accent: #ffb45e;
+  --pc-accent-ink: #2a1708;
   isolation: isolate;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 13px;
-  margin: 6px 6px 0;
-  padding: 9px 9px 12px 13px;
-  overflow: hidden;
-  border-radius: 13px;
-  background: var(--agent-sky, #27357a);
-  color: var(--pc-ink);
+  color-scheme: dark;
+  background: var(--pc-night);
+  border-color: rgba(255, 255, 255, 0.14);
 }
-.ade-pc-banner-sky { position: absolute; inset: 0; z-index: -1; background-color: var(--agent-sky, #27357a); background-size: max(100%, 620px) auto; }
-.ade-pc[data-agent] .ade-pc-banner-sky { background-blend-mode: luminosity; }
-/* Strong where the words are, open at the far end. */
-.ade-pc-banner-sky::after { content: ""; position: absolute; inset: 0; background: linear-gradient(96deg, color-mix(in srgb, var(--agent-sky, #27357a) 94%, transparent) 30%, color-mix(in srgb, var(--agent-sky, #27357a) 58%, transparent)); }
-.ade-pc-banner-face { display: grid; place-items: center; filter: drop-shadow(0 5px 7px rgba(12, 8, 50, 0.38)); }
-.ade-pc-agent { display: grid; place-items: center; overflow: hidden; width: 40px; height: 40px; border-radius: 12px; background: #fff; color: #1b1b1f; }
+.ade-pc[data-scene][data-agent] { --pc-accent: var(--agent-dark); --pc-accent-ink: var(--agent-dark-ink); }
+[data-chat-composer-mode] .ade-pc[data-scene] { border-radius: 0 0 calc(var(--chat-radius-shell, 18px) - 1px) calc(var(--chat-radius-shell, 18px) - 1px); background: transparent; }
+[data-chat-composer-mode].ade-liquid-glass-strong:has(.ade-pc[data-scene]) { border-color: rgba(255, 255, 255, 0.16); background: #17123f; }
+.ade-pc-sky { position: absolute; inset: 0; z-index: -1; overflow: hidden; border-radius: inherit; mask-image: linear-gradient(transparent, #000 56px); }
+.ade-pc-sky > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 88%; filter: brightness(1.16) saturate(1.08); }
+/* The light in the clouds is the agent's; the night above them is DAEX's. */
+.ade-pc[data-agent] > .ade-pc-sky::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to top, var(--agent-glow) 10%, transparent 78%); mix-blend-mode: color; opacity: 0.5; }
+/* Dark where the words are. */
+.ade-pc-sky::after { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(rgba(19, 14, 54, 0.78), rgba(19, 14, 54, 0.44) 96px, rgba(19, 14, 54, 0.12) 190px); }
+.ade-pc-head { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; column-gap: 12px; padding: 12px 12px 0 14px; }
+.ade-pc-head-face { display: grid; place-items: center; margin-top: 2px; }
+.ade-pc-agent { display: grid; place-items: center; overflow: hidden; width: 38px; height: 38px; border-radius: 11px; background: #fff; box-shadow: 0 5px 14px -4px rgba(8, 4, 34, 0.7); color: #1b1b1f; }
 /* A logo that brings its own disc fills the icon. */
-.ade-pc-agent > [style*="background"] { width: 100% !important; height: 100% !important; border-radius: 0 !important; }
+.ade-pc-agent > [style*="background"] { display: flex !important; align-items: center; justify-content: center; width: 100% !important; height: 100% !important; border-radius: 0 !important; }
 .ade-pc-agent:has(> img.rounded-full) { background: #020202; }
-.ade-pc-banner .ade-pc-question { margin-top: 2px; }
-.ade-pc-banner .ade-pc-icon:focus-visible { outline-color: #fff; }
-.ade-pc-banner [data-stop-shell] { border-color: rgba(255, 255, 255, 0.24); background: rgba(24, 8, 12, 0.42); color: #fff; }
-.ade-pc-banner [data-stop-shell] button { border-color: rgba(255, 255, 255, 0.24); color: #fff; }
+.ade-pc-head-words { min-width: 0; }
+.ade-pc[data-scene] :is(.ade-pc-asker, .ade-pc-chip) { font-size: 11px; }
+.ade-pc[data-scene] .ade-pc-asker { color: rgba(255, 255, 255, 0.74); }
+.ade-pc[data-scene] .ade-pc-chip:not([data-tone]) { height: 18px; padding: 0 7px; border-radius: 6px; background: rgba(255, 255, 255, 0.15); color: rgba(255, 255, 255, 0.86); }
+.ade-pc[data-scene] .ade-pc-who { min-height: 22px; }
+.ade-pc[data-scene] .ade-pc-question { margin: 0; font-size: 1.16em; line-height: 1.36; font-weight: 650; }
+.ade-pc[data-scene] .ade-pc-fact { margin-top: 3px; color: rgba(255, 255, 255, 0.88); }
+.ade-pc[data-scene] .ade-pc-fact[data-tone="warn"] { color: #ffd58a; }
+.ade-pc[data-scene] .ade-pc-body { padding: 13px 12px 12px; }
+.ade-pc[data-scene] :is(.ade-pc-icon, .ade-pc-btn, .ade-pc-text-link):focus-visible { outline-color: #fff; }
+.ade-pc[data-scene] .ade-pc-icon:hover:not(:disabled) { background: rgba(255, 255, 255, 0.18); }
+.ade-pc[data-scene] .ade-pc-btn[data-kind="quiet"] { color: #fff; }
+.ade-pc[data-scene] .ade-pc-btn[data-kind="primary"]:hover:not(:disabled) { background: color-mix(in srgb, var(--pc-accent) 86%, #fff); }
+.ade-pc[data-scene] [data-stop-shell] { border-color: rgba(255, 255, 255, 0.24); background: rgba(24, 8, 12, 0.5); color: #fff; }
+.ade-pc[data-scene] [data-stop-shell] button { border-color: rgba(255, 255, 255, 0.24); color: #fff; }
+/* The line of waiting cards over it is the top of the same sky. */
+[data-chat-composer-mode]:has(.ade-pc[data-scene]) > [data-chat-composer-banner] { border-color: transparent; }
+[data-chat-composer-mode]:has(.ade-pc[data-scene]) .ade-pc-waiting { --color-fg: #fff; border-color: transparent; color: rgba(255, 255, 255, 0.78); }
 
 /* ── The words ── */
 .ade-pc-body { min-width: 0; padding: 12px 14px 13px 15px; }
@@ -178,10 +194,11 @@
 }
 .ade-pc-icon:hover:not(:disabled) { background: var(--pc-sec); color: var(--pc-ink); }
 .ade-pc-icon:disabled { opacity: 0.4; cursor: default; }
-.ade-pc-question { margin: 5px 0 0; font-size: 1.3em; line-height: 1.35; font-weight: 600; letter-spacing: -0.012em; overflow-wrap: anywhere; text-wrap: pretty; }
+.ade-pc-question { margin: 4px 0 0; font-size: 1.08em; line-height: 1.42; font-weight: 600; overflow-wrap: anywhere; text-wrap: pretty; }
 .ade-pc-question code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; font-weight: 600; }
-.ade-pc-fact { margin: 4px 0 0; color: var(--pc-dim); overflow-wrap: anywhere; }
+.ade-pc-fact { margin: 3px 0 0; color: var(--pc-dim); overflow-wrap: anywhere; text-wrap: pretty; }
 .ade-pc-fact + .ade-pc-fact { margin-top: 2px; }
+.ade-pc-fact[data-lines] { white-space: pre-line; }
 .ade-pc-fact b { color: var(--pc-ink); font-weight: 500; }
 .ade-pc-fact[data-tone="warn"] { color: color-mix(in srgb, var(--color-warning) 72%, var(--color-fg)); }
 

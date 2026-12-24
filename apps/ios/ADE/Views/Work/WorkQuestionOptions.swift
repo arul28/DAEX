@@ -99,10 +99,10 @@ extension WorkPendingQuestion {
   }
 
   /// What the text field is for right now (desktop `notePlaceholder`).
-  func notePlaceholder(hasPick: Bool) -> String {
+  func notePlaceholder(hasPick: Bool, isNarrow: Bool = false) -> String {
     if hasPick { return "Add a note" }
     if let placeholder { return placeholder }
-    return options.isEmpty ? "Your answer" : "Or type an answer"
+    return options.isEmpty ? "Your answer" : isNarrow ? "Or type…" : "Or type an answer"
   }
 }
 
@@ -159,11 +159,49 @@ func workProviderNamed(by label: String) -> String? {
   return label.prefixMatch(of: /(Gemini|Grok|Kimi|Qwen|DeepSeek)\b/).map { $0.output.1.lowercased() }
 }
 
-/// The colors a choice names, a model's logo or a tool's. Nothing where it
-/// names none: nothing is guessed.
+/// What an answer does, by its first word (desktop `ACTIONS`).
+struct WorkOptionAction {
+  let symbol: String
+  let color: UInt32
+
+  static func of(_ label: String) -> WorkOptionAction? {
+    let word = label.prefixMatch(of: /(?i)(try again|roll back|re-run|don['’]t|[a-z]+)(?![a-z])/).map { $0.output.1.lowercased() }
+    switch word {
+    case "delete", "remove", "discard", "drop", "erase", "clear": return .init(symbol: "trash.fill", color: 0xD2353C)
+    case "keep", "save", "leave": return .init(symbol: "bookmark.fill", color: 0x5647CF)
+    case "yes", "allow", "approve", "accept", "ok", "okay", "sure", "confirm": return .init(symbol: "checkmark", color: 0x17804A)
+    case "no", "not", "don't", "don’t", "deny", "reject", "cancel", "stop", "skip", "never": return .init(symbol: "xmark", color: 0x5A5470)
+    case "wait", "later", "snooze", "pause", "hold": return .init(symbol: "clock.fill", color: 0xA86108)
+    case "merge": return .init(symbol: "arrow.triangle.merge", color: 0x7A3EC4)
+    case "ship", "deploy", "release", "publish", "launch": return .init(symbol: "paperplane.fill", color: 0x7A3EC4)
+    case "retry", "try again", "restart", "rerun", "re-run", "refresh": return .init(symbol: "arrow.clockwise", color: 0x1A6FD6)
+    case "undo", "revert", "restore", "roll back": return .init(symbol: "arrow.uturn.backward", color: 0xA86108)
+    case "edit", "change", "rename", "rewrite", "fix", "update": return .init(symbol: "pencil", color: 0x1A6FD6)
+    case "add", "create", "new", "make": return .init(symbol: "plus", color: 0x17804A)
+    case "run", "start", "continue", "go": return .init(symbol: "play.fill", color: 0x17804A)
+    case "review", "look", "show", "open", "view", "check": return .init(symbol: "eye.fill", color: 0x1A6FD6)
+    default: return nil
+    }
+  }
+
+  /// Every choice is something to do, so each wears its action: a list with only some of them reads as uneven.
+  static func isEvery(_ options: [WorkPendingQuestionOption]) -> Bool {
+    options.count > 1 && options.allSatisfy { of(WorkOptionFace($0).label) != nil }
+  }
+}
+
+extension WorkPendingQuestionOption {
+  /// Something is gone for good once this is sent.
+  var deletes: Bool { WorkOptionAction.of(label)?.symbol == "trash.fill" }
+}
+
+/// The colors a choice names, a model's logo or a tool's; with `showsAction`,
+/// else what it does. Nothing where it names none: nothing is guessed.
 struct WorkOptionGlyph: View {
   let face: WorkOptionFace
   var size: CGFloat = 32
+  var showsAction = false
+  var isPicked = false
   /// Around a swatch, so a color stays apart from the tile it is on.
   var edge: Color = ADEColor.textPrimary.opacity(0.24)
 
@@ -193,6 +231,14 @@ struct WorkOptionGlyph: View {
         .clipShape(shape)
         .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 1))
         .accessibilityHidden(true)
+    } else if showsAction, let action = WorkOptionAction.of(face.label) {
+      let color = settingsProviderHexColor(action.color)
+      Image(systemName: action.symbol)
+        .font(.system(size: size * 0.45, weight: .bold))
+        .foregroundStyle(color)
+        .frame(width: size, height: size)
+        .background(isPicked ? .white : color.opacity(0.14), in: shape)
+        .accessibilityHidden(true)
     }
   }
 }
@@ -221,16 +267,5 @@ enum WorkCardContrast {
   static func ratio(_ a: UInt32, _ b: UInt32) -> Double {
     let (one, two) = (luminance(a), luminance(b))
     return (max(one, two) + 0.05) / (min(one, two) + 0.05)
-  }
-
-  /// The color, darkened until white words on it reach `contrast`.
-  static func deepened(_ hex: UInt32, whiteAt contrast: Double) -> UInt32 {
-    var color = hex
-    while ratio(0xFFFFFF, color) < contrast {
-      color = [16, 8, 0].reduce(UInt32(0)) { mixed, shift in
-        mixed | (UInt32(Double((color >> UInt32(shift)) & 0xFF) * 0.98) << UInt32(shift))
-      }
-    }
-    return color
   }
 }

@@ -1,3 +1,4 @@
+import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
 import { AGENT_CARD_METADATA_KEY, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
 import { COMPOSIO_CONNECT_METADATA_KEY, CONNECTION_APPROVAL_METADATA_KEY } from "../shared/composioConnections";
@@ -25,6 +26,20 @@ const cloud = (os: string, question: string, specsLine: string, confirmLabel: st
     ],
     ...more,
   } },
+});
+
+/** A cloud lane's delete, as `cloudLaneVerbs.ts` asks it. Raise two or more for the line of waiting cards. */
+const cloudDelete = (lane: string, chats: string, work = "All its work is on GitHub.") => ({
+  request: { source: "claude", title: `Delete lane "${lane}"`, description: `Delete ${lane}?` },
+  metadata: { [ADE_CLOUD_APPROVAL_METADATA_KEY]: true },
+  questions: [{
+    id: "decision", header: "DAEX Cloud", question: `Delete ${lane}?`, allowsFreeform: false,
+    impact: work,
+    options: [
+      option("Delete lane", "yes", { description: `Its computer, files and ${chats} go for good. Its branch on GitHub stays.` }),
+      option("Keep for later", "alternative", { description: "Pushes its work to GitHub and removes only the computer." }),
+    ],
+  }],
 });
 
 const action = (toolkitSlug: string, actionTitle: string, tier: "write" | "delete", fields: Record<string, string>) => ({
@@ -174,6 +189,10 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
+  "cloud-delete": cloudDelete("Checkout version check", "1 saved chat"),
+  "cloud-delete-2": cloudDelete("Beta 9 version check", "2 saved chats"),
+  "cloud-delete-3": cloudDelete("Search experiment", "4 saved chats", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed"),
+  "cloud-delete-4": cloudDelete("Old invoice import", "1 saved chat"),
   allow: { questions: [{ id: "ok", question: "Merge pull request 482 now?", allowsFreeform: false, impact: "All checks passed. It deploys to acme.dev right after.", options: [option("Merge it", "allow"), option("Not yet", "deny")] }] },
   publish: { metadata: { [PROJECT_PUBLISH_METADATA_KEY]: { reason: "So the tests can run on every change.", suggestedName: "launch-site", suggestedOwner: "acme", defaultPrivate: true, githubConnected: true, currentStorageKind: "daex" } } },
   "cloud-linux": cloud("linux", "Start a lane on DAEX Cloud?", "Small computer (2 CPU, 4 GB). Small computers never use your credits.", "Start it", { detailLine: "If this repository's setup needs more than 4 GB, DAEX uses Medium (it uses 1 credit an hour) instead." }),
@@ -251,19 +270,21 @@ export function installBrowserMockCards(raise: (kind: string, event: Record<stri
     }
     if (!card) return [...Object.keys(CARDS), ...Object.keys(HAND_OFFS)];
     const itemId = `mock-card-${kind}`;
+    const turnId = "mock-card-turn";
     if (at?.sessionId) {
-      // An agent asks in the middle of its turn, through its own tool.
-      raise(kind, { type: "status", turnStatus: "started", turnId: `${itemId}-turn` }, at.sessionId);
-      raise(kind, { type: "tool_call", tool: "AskUserQuestion", args: {}, turnId: `${itemId}-turn`, itemId: `${itemId}-tool` }, at.sessionId);
-      raise(kind, { type: "activity", activity: "tool_calling", detail: "AskUserQuestion", turnId: `${itemId}-turn` }, at.sessionId);
+      // An agent asks in the middle of its turn, through its own tool. One turn
+      // for every card, so a second one waits behind the first.
+      raise(kind, { type: "status", turnStatus: "started", turnId }, at.sessionId);
+      raise(kind, { type: "tool_call", tool: "AskUserQuestion", args: {}, turnId, itemId: `${itemId}-tool` }, at.sessionId);
+      raise(kind, { type: "activity", activity: "tool_calling", detail: "AskUserQuestion", turnId }, at.sessionId);
     }
     const questions = card.questions ?? [{ id: "decision", question: "Example card", allowsFreeform: false, options: [option("OK", "yes")] }];
     raise(kind, {
       type: "approval_request",
-      turnId: `${itemId}-turn`,
+      turnId,
       description: questions[0]!.question,
       detail: { request: {
-        requestId: itemId, itemId, turnId: `${itemId}-turn`, source: "ade", kind: "structured_question",
+        requestId: itemId, itemId, turnId, source: "ade", kind: "structured_question",
         title: null, description: null, blocking: true, allowsFreeform: true, canProceedWithoutAnswer: false,
         providerMetadata: card.metadata ?? {}, questions, ...card.request,
         ...(at?.source ? { source: at.source } : {}),

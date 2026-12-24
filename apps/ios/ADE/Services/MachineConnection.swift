@@ -626,6 +626,7 @@ final class MachineConnection {
   private func closeSocket(reason: String) {
     if socket != nil {
       socketCloseCount += 1
+      syncService?.resetAppControlStreamHandlers(machineKey: machineKey)
       for sessionId in chatScopes.keys { chatStreamTraces[sessionId, default: ChatStreamTrace()].socketClosesWhileSubscribed += 1 }
       if !chatScopes.isEmpty {
         CrashReporting.breadcrumb("chat.stream", message: "fleet socket closed", data: [
@@ -721,7 +722,7 @@ final class MachineConnection {
   // MARK: - Receive
 
   private func receiveLoop(for task: URLSessionWebSocketTask, generation loopGeneration: UInt64) async {
-    let workerTask = Task.detached(priority: .utility) { [weak self] in
+    let workerTask = Task.detached(priority: .userInitiated) { [weak self] in
       let decoder = JSONDecoder()
       let chunkBox = SyncReceiveChunkAssemblerBox()
       defer { chunkBox.cancel() }
@@ -956,8 +957,14 @@ final class MachineConnection {
       }
     case "bots_event":
       BotsStore.shared.handleEvent(payload)
+    case "appControl.streamFrame":
+      syncService?.receiveAppControlFrame(payload, machineKey: machineKey) { receipt in
+        _ = send(type: "appControl.streamAck", requestId: nil, payload: receipt)
+      }
+    case "appControl.streamEnded":
+      syncService?.receiveAppControlEnded(payload, machineKey: machineKey)
     case "macDesktop.streamRecord":
-      await syncService?.receiveRemoteMacDesktopRecord(
+      await syncService?.receiveDesktopRecord(
         payload, machineKey: machineKey,
         acknowledge: { [weak self] receipt in
           _ = self?.send(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
@@ -965,7 +972,9 @@ final class MachineConnection {
         isCurrent: { [weak self] in self?.generation == frameGeneration && self?.isLive == true }
       )
     case "macDesktop.streamEnded":
-      syncService?.receiveRemoteMacDesktopEnded(payload, machineKey: machineKey)
+      await syncService?.receiveDesktopEnded(payload, machineKey: machineKey) { [weak self] in
+        self?.generation == frameGeneration && self?.isLive == true
+      }
     case "provider_logins_changed":
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()

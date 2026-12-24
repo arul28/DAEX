@@ -1,4 +1,6 @@
+import AVFoundation
 import CoreMedia
+import UIKit
 import XCTest
 @testable import ADE
 
@@ -12,6 +14,53 @@ import XCTest
 final class MacDesktopStreamContractTests: XCTestCase {
 
   // MARK: - Wire decoding
+
+  @MainActor
+  func testAppControlFrameAndDisconnectStayOnTheSubscribedMachine() async throws {
+    try await withServiceAsync { service in
+      let lane = workRemoteLaneId(machineKey: "windows", laneId: "lane")
+      let jpeg = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4))
+        .jpegData(withCompressionQuality: 0.8) { context in
+          UIColor.red.setFill()
+          context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+      let payload: [String: Any] = [
+        "subscriptionId": "viewer", "laneId": "lane", "sessionId": "app",
+        "seq": 1, "data": jpeg.base64EncodedString(), "ackId": 7
+      ]
+      var received: [Int] = []
+      var ended: [String] = []
+      service.registerAppControlStream(
+        laneId: lane, subscriptionId: "viewer",
+        onFrame: { received.append($0.seq) }, onEnded: { ended.append($0.reason) }
+      )
+      service.resetAppControlStreamHandlers()
+      let wrong = service.receiveAppControlFrame(payload, machineKey: nil) { _ in }
+      await wrong?.value
+      service.receiveAppControlEnded(["subscriptionId": "viewer", "reason": "error"], machineKey: nil)
+      XCTAssertTrue(received.isEmpty)
+      XCTAssertTrue(ended.isEmpty)
+
+      var receipt: [String: Any]?
+      let decode = try XCTUnwrap(service.receiveAppControlFrame(payload, machineKey: "windows") { receipt = $0 })
+      XCTAssertEqual(receipt?["ackId"] as? Int, 7)
+      XCTAssertEqual(receipt?["subscriptionId"] as? String, "viewer")
+      await decode.value
+      XCTAssertEqual(received, [1])
+
+      // A disconnect and new viewer can race a decode still in progress.
+      let late = try XCTUnwrap(service.receiveAppControlFrame(payload, machineKey: "windows") { _ in })
+      service.resetAppControlStreamHandlers(machineKey: "windows")
+      service.registerAppControlStream(
+        laneId: lane, subscriptionId: "viewer",
+        onFrame: { received.append($0.seq) }, onEnded: { ended.append($0.reason) }
+      )
+      await late.value
+      XCTAssertEqual(received, [1])
+      service.receiveAppControlEnded(["subscriptionId": "viewer", "reason": "stopped"], machineKey: "windows")
+      XCTAssertEqual(ended, ["connection_closed", "stopped"])
+    }
+  }
 
   func testStreamRecordEnvelopeDecodesTheConfigRecordTheHostPushes() throws {
     let configJSON = #"{"codec":"avc1.640032","width":2560,"height":1440,"annexB":true}"#
@@ -62,6 +111,23 @@ final class MacDesktopStreamContractTests: XCTestCase {
       envelope: envelope,
       data: try XCTUnwrap(Data(base64Encoded: envelope.base64Data)))
     XCTAssertEqual([UInt8](record.data), accessUnit)
+  }
+
+  func testMacAudioDecodesSignedLittleEndianSamplesAndRejectsPartialPackets() throws {
+    let bytes = Data([0, 128, 0, 0, 0, 64])
+    let envelope = try XCTUnwrap(MacDesktopStreamRecordEnvelope([
+      "kind": "audio", "subscriptionId": "mac", "seq": 0, "data": bytes.base64EncodedString(),
+    ]))
+    XCTAssertEqual(envelope.kind, .audio)
+    XCTAssertNil(envelope.acknowledgement)
+    let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1))
+    let data = try XCTUnwrap(Data(base64Encoded: envelope.base64Data))
+    let pcm = try XCTUnwrap(MacDesktopAudioPacket.decode(data, format: format))
+    XCTAssertEqual(pcm.frameLength, 3)
+    let samples = try XCTUnwrap(pcm.floatChannelData?[0])
+    XCTAssertEqual(Array(UnsafeBufferPointer(start: samples, count: 3)), [-1, 0, 0.5])
+    XCTAssertNil(MacDesktopAudioPacket.decode(data.dropLast(), format: format))
+    XCTAssertNil(MacDesktopAudioPacket.decode(Data(count: 4802), format: format))
   }
 
   func testStreamRecordEnvelopeRejectsRecordsItCannotUse() {
@@ -506,6 +572,38 @@ final class MacDesktopStreamContractTests: XCTestCase {
     await second.value
     let delivered = await probe.values()
     XCTAssertEqual(delivered, [0, 2, 1])
+  }
+
+  @MainActor
+  func testQueuedFramesCannotOvertakeOrReachAReplacementViewer() async throws {
+    let queue = MacDesktopStreamDecodeQueue()
+    var delivered: [Int] = []
+    let frame = try XCTUnwrap(MacDesktopStreamRecordEnvelope([
+      "subscriptionId": "phone", "kind": "frame", "data": "AQ==", "seq": 1,
+    ]))
+    let release = DispatchSemaphore(value: 0)
+    let started = expectation(description: "reading first frame")
+    let stale = queue.decode(subscriptionId: "phone", deliver: { delivered.append($0.seq) }) {
+      started.fulfill()
+      release.wait()
+      return MacDesktopStreamRecord(envelope: frame, data: Data([1]))
+    }
+    await fulfillment(of: [started], timeout: 5)
+    var second = frame
+    second.seq = 2
+    await queue.submit(second, receivedAt: 0) { delivered.append($0.seq) }
+    XCTAssertTrue(delivered.isEmpty)
+    queue.forget(subscriptionId: "phone")
+    release.signal()
+    _ = await stale.value
+
+    for seq in 3...12 {
+      second.seq = seq
+      await queue.submit(second, receivedAt: 0) { delivered.append($0.seq) }
+    }
+    let drained = await queue.drain(subscriptionId: "phone")
+    XCTAssertTrue(drained)
+    XCTAssertEqual(delivered, Array(3...12))
   }
 
   // MARK: - Viewer label
