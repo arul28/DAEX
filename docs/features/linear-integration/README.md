@@ -49,7 +49,7 @@ Renderer and iOS: `renderer/components/app/LinearQuickViewButton.tsx`,
 toolbar, virtual rows, document reader, PR chips and the DAEX status column
 `adeStatus.tsx`/`adeStatusIndex.ts`), `LinearPaneHeader.tsx`,
 `LinearPaneModal.tsx`, `LinearIssueSelectModal.tsx`,
-`LinearIssueResolveModals.tsx`, `IssueLaunchHost.tsx`; `renderer/lib/linearBatchLaunch.ts`,
+`IssueLaunchHost.tsx`; `renderer/lib/linearBatchLaunch.ts`,
 `launchedLanesHighlight.ts`; `settings/LinearSection.tsx`;
 `lanes/LinearIssueBadge.tsx`; iOS `apps/ios/ADE/Views/Linear/`
 (`LinearPaneSheet`, list, `LinearIssueGrouping`, `LinearIssueListMenus`,
