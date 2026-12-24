@@ -14,6 +14,7 @@ import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../ac
 import { CLOUD_COMPUTER_CHANGE_LABEL, type CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { cloudQueuedBubbleMessageId, cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
 
 const EMPTY_MESSAGES: CloudChatQueuedMessage[] = [];
@@ -48,8 +49,10 @@ export function useCloudQueuedBubbles(args: {
     if (!hasMessages) return EMPTY_IDS;
     const ids = new Set<string>();
     for (const { event } of events) {
-      // A bubble that still waits (a scout's first message, kept in this tab) is not in the chat yet.
-      if (event.type === "user_message" && event.clientSendId && cloudQueuedBubbleMessageId(event) === null) ids.add(event.clientSendId);
+      if (event.type !== "user_message" || !event.clientSendId) continue;
+      // DAEX Web: a bubble that still waits in this tab (a scout's first message) is not in the chat yet, and goes by itself when it is handed on.
+      if (isWebClientMode() && cloudQueuedBubbleMessageId(event) !== null) continue;
+      ids.add(event.clientSendId);
     }
     return ids;
   }, [events, hasMessages]);

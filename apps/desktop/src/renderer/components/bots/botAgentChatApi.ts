@@ -457,11 +457,11 @@ let webRetryTimer: ReturnType<typeof setTimeout> | null = null;
 function ensureWebRetry(): void {
   if (webRetryTimer !== null || webPendingStarts.size === 0) return;
   webRetryTimer = setTimeout(() => {
-    void refreshBots().finally(() => {
-      webRetryTimer = null;
-      for (const botId of [...webPendingStarts.keys()]) void flushWebPendingStartsFor(botId);
-      ensureWebRetry();
-    });
+    webRetryTimer = null;
+    // Not waited for: the list's own update sends too, and a read that never answers must not end the tries.
+    void refreshBots();
+    for (const botId of [...webPendingStarts.keys()]) void flushWebPendingStartsFor(botId);
+    ensureWebRetry();
   }, WEB_RETRY_MS);
 }
 
