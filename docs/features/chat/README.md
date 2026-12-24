@@ -52,6 +52,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
+| `main/services/chat/chatStorageWait.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
 | `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
@@ -855,6 +856,44 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
 - User activity cancels only this row (sweep at both dispatch commit points),
   never a user's cron. After two arms against distinct resets: `Paused after 2
   tries`.
+
+### A project drive that does not answer
+
+The brain marks a drive that stops answering, and every sync call under it then
+fails at once (see
+[storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt)).
+
+- **A message waits** up to `HELD_SEND_LIMIT_MS` (110 s, under every client's own
+  limit) before anything of it is written. Messages of a chat keep their order,
+  a retry with the same `clientSendId` joins the first copy, and the chat reads
+  Working (`turnAcceptedAt`). A Stop, an archive or a shutdown gives the message
+  back to its client. At the limit the message stays in the chat with one failed
+  turn; Retry sends it. The limit also ends the wait behind a slow message
+  before it, and a message sent later still waits for that one.
+- **The server waits too** where it reads the drive before the chat does: for an
+  agent's message (`adeRpcServer.ts`) and for the CLI's project lookup
+  (`projects.add` with `requireRegistered`).
+- **Queued messages stay queued**, and scheduled wakes and waits go back to
+  their scheduler until the drive answers. No idle agent is stopped meanwhile.
+- **Stop works at once**, and reads nothing from the drive first. A loaded chat
+  stops its turn; a tracked CLI gets its cancel key, and its queued texts are
+  cleared before anything is typed when the drive answers. The Stop's mode also
+  decides about waiting messages: a clearing Stop gives all of them back (its
+  child chats too), a keeping Stop gives back only the first one, and only when
+  no turn runs. A Stop for a turn that is over takes none. A message sent after
+  the Stop is not touched.
+- **A turn's `done` goes to clients at once.** Its side effects (the parent's
+  report, the row's verdict, the fallback chain) and the chat's saved state are
+  owed, and run once, in order, when the drive answers. A restart before that
+  drops them, and normal recovery closes the turn.
+  A Stop that comes before the owed work runs also counts: the chat does not
+  move to a fallback model, and the parent's report stays quiet.
+- **One failed turn, one `done`.** `chatTurnEndTrace` ties an error to the turn
+  its dispatch opened, so an error thrown while a turn's end was written
+  finishes that end and never adds a second failed turn.
+- **The automatic save** says nothing to the person when the drive failed it;
+  it runs once more when the drive answers.
+- A turn that is running when the drive stops can still fail, with one card.
 
 ### Fallback chain per chat
 

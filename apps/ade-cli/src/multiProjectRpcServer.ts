@@ -124,6 +124,8 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { assertStorageAnswering, whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
 import { addProjectFolder } from "./services/projects/renamedFolder";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
@@ -5986,6 +5988,12 @@ export function createMultiProjectRpcRequestHandler(
       const botsStateRoot = options.botsScopeRuntime?.stateRoot ?? null;
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
+      }
+      // A lane's folder is found by its files, so a drive that does not answer
+      // would make a project look like none. The CLI's call waits, and an
+      // agent's command goes on when the drive answers.
+      if (params.requireRegistered === true && await whenStorageAnswers(rootPath, { timeoutMs: HELD_SEND_LIMIT_MS }) === "timeout") {
+        assertStorageAnswering(rootPath);
       }
       // The CLI's lookup of the folder it runs in: a folder no person added is
       // refused, never registered (`daex projects add` is the explicit way).

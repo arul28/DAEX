@@ -954,16 +954,30 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
    * filters out host-authored deliveries), with its message id and steer id.
    * New instructions win; a delivery update of a known message (either id)
    * is not new.
+   *
+   * `owed`: the chat's drive does not answer. The part in memory runs now; the
+   * part that reads the drive runs through `owed.run`, after the message is
+   * written, so the caller says whether the chat already showed the message.
    */
   const onUserMessage = (
     sessionId: string,
     ids: { messageId?: string | null; steerId?: string | null },
+    owed?: { run: (work: () => void) => void; alreadyShown: boolean },
   ): void => {
     const isNew = (known: Set<string>) =>
       !((ids.messageId && known.has(ids.messageId)) || (ids.steerId && known.has(ids.steerId)));
     for (const watch of startsInFlight.get(sessionId) ?? []) {
       if (isNew(watch.before)) watch.newMessage = true;
     }
+    if (owed) owed.run(() => cancelMoveForMessage(sessionId, isNew, owed.alreadyShown));
+    else cancelMoveForMessage(sessionId, isNew);
+  };
+
+  const cancelMoveForMessage = (
+    sessionId: string,
+    isNew: (known: Set<string>) => boolean,
+    alreadyShown?: boolean,
+  ): void => {
     const persisted = deps.readPersisted(sessionId);
     if (persisted?.record.state !== "pending" && persisted?.record.state !== "awaiting_approval") return;
     // After a restart the snapshot is gone. The caller runs this BEFORE the
@@ -971,10 +985,11 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     // message from a delivery update of one that predates the request.
     let known = knownUserMessages.get(sessionId);
     if (!known) {
-      known = new Set(deps.listUserMessageIds(sessionId));
-      knownUserMessages.set(sessionId, known);
+      if (alreadyShown) return;
+      known = alreadyShown === undefined ? new Set(deps.listUserMessageIds(sessionId)) : new Set<string>();
+      if (alreadyShown === undefined) knownUserMessages.set(sessionId, known);
     }
-    if ((ids.messageId && known.has(ids.messageId)) || (ids.steerId && known.has(ids.steerId))) return;
+    if (!isNew(known)) return;
     end(sessionId, persisted, "cancelled", "You sent a new message, so the chat stayed here.");
   };
 
