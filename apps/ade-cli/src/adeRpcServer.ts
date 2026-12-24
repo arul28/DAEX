@@ -8176,8 +8176,10 @@ async function runTool(args: {
     // The checks on an agent's message read the project's database, before the
     // chat service's own wait for a drive that does not answer. Nothing is sent
     // yet, so a drive that never answers refuses the call and loses nothing.
-    if ((stampedChatAction || stampedOpeningMessageAction) && asOptionalTrimmedString(session.identity.chatSessionId)) {
-      const target = stampedChatAction ? asOptionalTrimmedString(safeObject(toolArgs.args).sessionId) : null;
+    const callerChat = asOptionalTrimmedString(session.identity.chatSessionId);
+    if ((stampedChatAction || stampedOpeningMessageAction) && callerChat) {
+      // A message that names no chat goes to the caller's own, as the scoping below says.
+      const target = stampedChatAction ? asOptionalTrimmedString(safeObject(toolArgs.args).sessionId) ?? callerChat : null;
       // In the target chat's own line, so a Stop there takes it back too.
       if (target && runtime.agentChatService?.waitForStorage) await runtime.agentChatService.waitForStorage(target);
       else await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });

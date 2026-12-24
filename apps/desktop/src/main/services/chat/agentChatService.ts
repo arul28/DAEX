@@ -17609,7 +17609,8 @@ export function createAgentChatService(args: {
       const result = await daexAutoSave.saveLaneSnapshot({
         worktreePath, laneId, machineKey, branchName, defaultBranch: laneService.getDefaultBranch?.() || "main", reason,
       });
-      if (retriedForDrive(result.status === "failed" || result.status === "saved_local")) {
+      // A skip counts too: a Git or folder read that the drive did not answer looks like a project with nothing to save.
+      if (retriedForDrive(result.status !== "saved" && result.status !== "noop")) {
         logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: "drive_not_answering" });
       } else if (result.status === "failed") {
         logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: result.reason });
