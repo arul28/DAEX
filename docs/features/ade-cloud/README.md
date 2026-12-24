@@ -2844,7 +2844,8 @@ special case it reads as "offline", and its update as one that did not start.
   left on the sign-in file (`handCopyJoinCommand`: a DAEX from before 1.2.153
   can wait for it for ever), and restarts its brain, which ends
   the work that runs there. The brain joins with that code
-  (`POST /cloud/launches/:id/join`). The answer is `waking`, `signing_in`,
+  (`POST /cloud/launches/:id/join`), and then goes on with the launch that the
+  computer was made for, as after any restart (`takeCloudLaunch`). The answer is `waking`, `signing_in`,
   `needs_approval` (with an approval link) or `done`; a client asks again every
   4 s for at most 8 minutes. Only the first request wakes the computer. The
   later ones carry `started`, so one that the person put to sleep meanwhile

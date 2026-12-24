@@ -704,6 +704,7 @@ export async function bringCloudBoxIntoAde(
       progress("signing_in", "Signing the new machine in to your account…", instance.id);
       const started = await startCloudBoxSignInWhenReady(client, instance.id, "login", { signal, sleep, logger });
       checkCancelled();
+      const account = deps.getAccountUserId?.() ?? null;
       const userCode = started.userCode;
       if (!userCode) {
         logger.warn?.("cloud.sign_in_no_code", { instanceId: instance.id, exitCode: started.exitCode, reason: started.reason });
@@ -718,7 +719,15 @@ export async function bringCloudBoxIntoAde(
         restartSignIn: async () => (await startCloudBoxSignInWhenReady(client, instance.id, "login", { signal, fresh: true, sleep, logger })).userCode,
         directory,
         signal,
-        readSignedIn: async () => (await readAuth())?.signedIn === true,
+        readSignedIn: async () => {
+          const now = await readAuth();
+          if (now?.signedIn !== true) return false;
+          // The approval page can be open in a browser that uses another account.
+          if (account && typeof now.userId === "string" && now.userId !== account) {
+            throw new Error(`${name} was approved with another ${BRAND.NAME} account. Use "Sign in again" on its row, with this account.`);
+          }
+          return true;
+        },
         onApprovalSent: () => { approvalSent = true; },
         progress,
       });

@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { supportsPullRequests } from "../../../shared/codeHost";
 import { codedError } from "../../../shared/codedError";
-import { readLocalProjectOrigin } from "../projects/projectRepoOrigin";
+import { askLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import type {
   AgentChatSessionSummary,
   BranchPullRequest,
@@ -9352,8 +9352,9 @@ export function createPrService({
     // `adoptWorktreeBranch` or `git push`. Git itself answers when the config
     // file alone can't (an include, a per-worktree config, an SSH alias).
     if (recorded.worktreePath && fs.existsSync(path.join(recorded.worktreePath, ".git"))) {
-      const originUrl = await readLocalProjectOrigin(recorded.worktreePath, logger);
-      if (!supportsPullRequests(originUrl)) {
+      const { origin: originUrl, answered } = await askLocalProjectOrigin(recorded.worktreePath, logger);
+      // No answer from git (a busy computer) is not "no GitHub": the push below then says what is wrong.
+      if (answered && !supportsPullRequests(originUrl)) {
         const currentBranch = branchNameFromRef(recorded.branchRef) || recorded.name;
         throw markExpected(
           codedError(

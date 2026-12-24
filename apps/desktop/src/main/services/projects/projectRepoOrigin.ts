@@ -51,18 +51,23 @@ function cleanOrigin(value: string | null | undefined): string | null {
  * clone another repository.
  */
 export async function readLocalProjectOrigin(rootPath: string, logger?: Pick<Logger, "warn">): Promise<string | null> {
+  return (await askLocalProjectOrigin(rootPath, logger)).origin;
+}
+
+/** The same, for a caller that acts on "no origin": `answered` is false when git could not say (a timeout, a config it can't read). */
+export async function askLocalProjectOrigin(rootPath: string, logger?: Pick<Logger, "warn">): Promise<{ origin: string | null; answered: boolean }> {
   const fromFile = cleanOrigin(readGitOriginUrlWithoutGit(rootPath));
-  if (fromFile) return fromFile;
+  if (fromFile) return { origin: fromFile, answered: true };
   try {
     const result = await runGit(["config", "--get", "remote.origin.url"], { cwd: rootPath, timeoutMs: GIT_CONFIG_TIMEOUT_MS });
-    // Exit 1 means "no such key": a project with no origin, not a failure.
-    if (result.exitCode !== 0) return null;
-    return cleanOrigin(result.stdout);
+    // Exit 1 with nothing said means "no such key": a project with no origin, not a failure.
+    if (result.exitCode !== 0) return { origin: null, answered: result.exitCode === 1 && !result.stderr.trim() };
+    return { origin: cleanOrigin(result.stdout), answered: true };
   } catch (error) {
     logger?.warn("project_repo_origin.local_git_failed", {
       error: error instanceof Error ? error.message : String(error),
     });
-    return null;
+    return { origin: null, answered: false };
   }
 }
 
