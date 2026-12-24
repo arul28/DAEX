@@ -766,7 +766,7 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
       agentChatService: {
         getSessionOrchestrationParentId: vi.fn(() => null),
         getChatDevicePick: vi.fn((id: string, kind: string) => (id === "chat-1" && kind === "android" ? pick : null)),
-        setChatDevicePick: vi.fn(), closeStaleDeviceCards: vi.fn(), openDeviceCards: vi.fn(() => []),
+        setChatDevicePick: vi.fn(), getChatDevicePickHold: vi.fn(() => null), setChatDevicePickHold: vi.fn(), closeStaleDeviceCards: vi.fn(), openDeviceCards: vi.fn(() => []),
         respondToDaexCard: vi.fn(), tellAgentAnswer: vi.fn(), queueAgentNote: vi.fn(), getActiveTurnId: vi.fn(() => null),
         getSessionSummary: vi.fn(async () => null), emitAdeCard: vi.fn(async () => {}), getDevicePickLine: vi.fn(() => null),
         setDevicePickHost: vi.fn(), permissionLevelOf: vi.fn(() => null), remoteTurnIdOf: vi.fn(() => null),
