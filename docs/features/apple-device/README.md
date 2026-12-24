@@ -30,7 +30,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../ios/simulatorMemoryReclaim.ts` | Pure memory-guard rules (`classifySimulatorForMemoryReclaim`) and the "a tool uses this device" check. |
 | `apps/ade-cli/src/services/runtime/simulatorMemoryReclaimer.ts` | The brain's memory guard: warnings and idle shutdowns. |
 | `.../ios/appleSimulatorCatalog.ts`, `appleRuntimeManager.ts`, `shared/appleRuntimeVersions.ts` | `simctl` parsing and picks; runtime list/install/delete; the "newest runtime that runs this model" rule. |
-| `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`. |
+| `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts`, `xcodeBuildGate.ts`, `xcodebuildProcess.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`; process-wide FIFO `xcodebuild` serialization gate (`sharedXcodeBuildGate`); detached process-group `SIGTERM`→`SIGKILL` teardown. |
 | `apps/desktop/src/main/services/expo/expoProjectDetect.ts` | Static Expo detection: SDK major, dev client, native folders, bundle ID, `likelyNeedsDevBuild` (an `ios/` that `.gitignore` lists is prebuild output and does not count). |
 | `.../expo/expoGoCache.ts` | Expo Go for the iOS Simulator, per SDK, under `<DAEX home>/cache/expo-go`: from `sdkVersions["N.0.0"].iosClientUrl` (never the legacy top-level `iosUrl`), the flat archive unpacked into `ExpoGo-<ver>.app`, staged + renamed with a `.complete` sentinel, newest cached release used offline. |
 | `.../expo/expoNodeRuntime.ts`, `expoMetroService.ts` | Headless `expo start` per key on DAEX's pinned Node 24 (PATH Node `^22.13 \|\| >=24.3` next). Stdin closed and `CI` removed so Fast Refresh stays on; no `--tunnel` (an optional `packagerProxyUrl` becomes `EXPO_PACKAGER_PROXY_URL`); readiness and the URL to open come from `GET /_expo/open?platform=ios` (`availableRuntimes` says Expo Go vs a dev build); stop ends the process group. |
@@ -43,7 +43,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/sync/expoMetroTunnelHost.ts` | The relay link DAEX Mobile opens in Expo Go. A simulator preview publishes it only with `--phone` (`physicalPreview`, Expo Go route only); `apple expo-tunnel-start` asks for it outright. Each link closes after 4 hours; an agent's result carries `phonePreview` (ready, SDK fit) and never the URL or token, which only the controller-only `apple.previewLink` returns. A Metro that `expo-tunnel-start` started is stopped again if the tunnel does not open. A person can also publish it for a lane's running preview: DAEX Mobile's **Open on this iPhone** (`apple.sendPreviewToPhone`, controller-only, never queued, no device lock; `apple.status` reports `expoPreview.running`) and the desktop iOS tool's **Send to my iPhone** (`AppleExpoPhoneBar.tsx`, also on a non-Mac lane's machine picker) both call the person-only `expoSendToPhone` with the `previewId` they saw (a restart since is refused, not published). Concurrent asks for one preview share one publish. It never starts a Metro, checks `expoGoPhysicalCompat` (and Metro's own `supportsExpoGo`) before and after opening, takes the link down if the final verdict is a development build, keeps a live link for the same Metro, opens a new one through `expoTunnelStart` (its generation tokens) otherwise, and returns no link: the phone then fetches it with `apple.previewLink`. `expoPreview` and `expoTunnelStart` results never carry the link for any caller; a lane's `expoPreviewStop` closes only the stopped Metros' link. |
 | `.../apple/applePlanSimulatorLine.ts` | The Apple plan card's "Simulator: <model> · Change" line: option matching, installed model list, and saving an explicit pick to `sim_model`. |
 | `.../apple/applePhysicalDevice.ts` | `devicectl` discovery; `summarizePhysicalDeliveryReadiness` is the one verdict `apple devices --physical`, status and the planner share. A paired phone with no USB or Wi-Fi link is never ready and says how to connect it. |
-| `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client that supervises the helper. |
+| `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client and brain-wide refcounted pool (`acquireSharedSimHelperClient`) that shares one helper across open projects. |
 | `.../ios/iosTapCover.ts` | Whether another element would take a tap meant for the target. |
 | `.../ios/appleStreamRelay.ts`, `appleStreamRelayForService.ts`, `appleStreamPacing.ts`, `appleLocalViewers.ts` | Remote stream forwarding, per-viewer pacing and adaptive cap, which lanes have a local viewer. |
 | `.../ios/recording/simRecordingService.ts`, `appleRecordingsStore.ts` | Recording rules (auto-record, caps, orphans, proof filing); the on-disk layout. |
@@ -422,16 +422,23 @@ The reason is written to `<device dir>/ade-powered-off`; the next boot,
 ### Memory guard
 
 The brain's `resourcePressureMonitor.ts` calls the reclaimer during a memory or
-swap episode when simulators hold at least 3 GB and 10% of RAM (macOS only):
+swap episode (escalating severe macOS swap `>= 40%` RAM, or `>= 1/3` RAM with
+`warn` pressure, to `critical`) when simulators hold at least 3 GB and 10% of
+RAM (macOS only):
 
-1. **Warn** each lane with a booted simulator (agent terminals, the chat that
-   booted it, and a `deviceNotice` on the next simulator call).
+1. **Warn** each lane with a booted simulator (plus orphaned DAEX-marked
+   simulators outside open project scopes, sparing user-kept `keptAt` and
+   foreign devices): agent terminals, the chat that booted it, and a
+   `deviceNotice` on the next simulator call.
 2. **Shut down idle devices** 10 minutes later or on a critical sample
-   (`simctl shutdown`, never erase or delete), then wait 60 minutes.
+   (`simctl shutdown`, never erase or delete), then wait 60 minutes (15 minutes
+   while pressure stays `critical`).
 
 A device stays on if DAEX streams, records, tests or launches on it, a viewer
-watches, it was used in the last 15 minutes, an outside process names it, or
-it is not DAEX's and booted under 2 hours ago (see
+watches, it was used in the last 15 minutes (5 minutes for DAEX-owned devices
+under `critical` pressure), an outside process names it (including simulator
+`xctest` runners whose `ps -axo pid=,ppid=,command=` parent chain names its
+UDID), or it is not DAEX's (or `keptAt`) and booted under 2 hours ago (see
 `classifySimulatorForMemoryReclaim`). `ADE_APPLE_MEMORY_POWER_OFF=0` keeps
 warnings and disables shutdowns.
 
@@ -440,10 +447,14 @@ warnings and disables shutdowns.
 `daex apple test` (`runTests`) runs `xcodebuild test` on the lane's device with
 `-parallel-testing-enabled NO`, DerivedData in the lane's cache, result bundles
 under `.ade/cache/ios-simulator/test-results` (newest three) and logs under
-`test-logs/`. One run per runtime (`APPLE_TEST_RUN_BUSY`). Default timeout
-30 minutes, max 2 hours. Counts come from the run-wide XCTest summary (corrected
-to failed tests, not assertions) plus Swift Testing's summary lines; `failures`
-lists each failing test once as `Mod/Class/testX` (what `-only-testing` takes).
+`test-logs/`. One test run per brain (`APPLE_TEST_RUN_BUSY`), and every
+compiling `xcodebuild` build/test/archive across open projects serializes
+through `sharedXcodeBuildGate` (aborting tears down the detached process group
+via `SIGTERM`→`SIGKILL` before releasing the gate or DerivedData claim). Default
+timeout 30 minutes, max 2 hours. Counts come from the run-wide XCTest summary
+(corrected to failed tests, not assertions) plus Swift Testing's summary lines;
+`failures` lists each failing test once as `Mod/Class/testX` (what
+`-only-testing` takes).
 
 ### Teardown verbs
 

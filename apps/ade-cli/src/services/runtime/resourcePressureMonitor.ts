@@ -68,6 +68,13 @@ const SWAP_USED_SHARE = 0.85;
  * out is the equivalent: the Mac that froze had 15 GB swapped on 36 GB.
  */
 const DARWIN_SWAP_OF_RAM_SHARE = 1 / 3;
+/**
+ * On macOS, swap past 40% of physical RAM (or past a third while the kernel
+ * also reports `warn` pressure) is critical even when `availableMb` looks
+ * comfortable: macOS frequently reports `warn` with 30% available while swap
+ * climbs past 45% of RAM and the machine stalls.
+ */
+const DARWIN_SWAP_CRITICAL_OF_RAM_SHARE = 0.40;
 const WAL_LIMIT_MB = 2 * 1024;
 const WAL_GROWTH_MB = 1024;
 const OWN_CPU_PERCENT = 80;
@@ -168,10 +175,21 @@ export function resourcePressureBreach(
     }
     if (pressure === "critical" || (availableShare !== null && availableShare < MEMORY_AVAILABLE_CRITICAL_SHARE)) critical = true;
     if (memory.swapUsedMb !== null) {
-      const swapped = sample.platform === "darwin"
-        ? memory.totalMb > 0 && memory.swapUsedMb > memory.totalMb * DARWIN_SWAP_OF_RAM_SHARE
-        : memory.swapTotalMb !== null && memory.swapTotalMb > 0 && memory.swapUsedMb / memory.swapTotalMb > SWAP_USED_SHARE;
-      if (swapped) kinds.add("swap");
+      if (sample.platform === "darwin") {
+        const swapped = memory.totalMb > 0 && memory.swapUsedMb > memory.totalMb * DARWIN_SWAP_OF_RAM_SHARE;
+        if (swapped) {
+          kinds.add("swap");
+          if (pressure === "warn" || memory.swapUsedMb > memory.totalMb * DARWIN_SWAP_CRITICAL_OF_RAM_SHARE) {
+            critical = true;
+          }
+        }
+      } else if (
+        memory.swapTotalMb !== null
+        && memory.swapTotalMb > 0
+        && memory.swapUsedMb / memory.swapTotalMb > SWAP_USED_SHARE
+      ) {
+        kinds.add("swap");
+      }
     }
   }
   const walMaxMb = sample.walMb[0] ?? 0;
