@@ -388,6 +388,8 @@ it("gives each account 100 monthly free Upstream credits separate from regular c
   const afterOverflow = await buildAccountState(env, "user_a", NOW + 5 * HOUR);
   expect(afterOverflow.upstream?.credits).toMatchObject({ usedMilli: 10_000, leftMilli: 0 });
   expect(afterOverflow.hours.usedMilli).toBe(2_500);
+  const trackedOverflow = await env.DB.prepare("select overflow_milli from cloud_upstream_credits where user_id = ?").bind("user_a").first<{ overflow_milli: number }>();
+  expect(trackedOverflow?.overflow_milli).toBe(2_500);
 
   // Rolling into the next monthly period resets Upstream credits back to the full 100.
   const nextMonth = account.period_end + 1_000;

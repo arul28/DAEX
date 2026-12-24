@@ -935,32 +935,36 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
             `).bind(delta, now, row.user_id, entry.id, day),
             env.DB.prepare(`
               update cloud_upstream_credits
-              set used_milli = min(
-                coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
-                used_milli + ?
-              ),
-              updated_at = ?
+              set overflow_milli = overflow_milli + max(0, ? - max(0, coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0) - used_milli)),
+                  used_milli = min(
+                    coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
+                    used_milli + ?
+                  ),
+                  updated_at = ?
               where user_id = ?
                 and period_start = (select period_start from cloud_accounts where user_id = ?)
                 and ${notReconciledSql}
-            `).bind(row.user_id, delta, now, row.user_id, row.user_id, entry.id, day),
+            `).bind(delta, row.user_id, row.user_id, delta, now, row.user_id, row.user_id, entry.id, day),
           );
         } else if (row.is_upstream && delta < 0) {
           const refund = -delta;
+          // Refund any regular-balance overflow from Upstream first, then restore the free Upstream pool.
           statements.push(
             env.DB.prepare(`
               update cloud_accounts
-              set used_milli = max(0, used_milli - max(0, ? - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0))),
+              set used_milli = max(0, used_milli - min(?, coalesce((select c.overflow_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0))),
                 updated_at = ?
               where user_id = ? and ${notReconciledSql}
             `).bind(refund, now, row.user_id, entry.id, day),
             env.DB.prepare(`
               update cloud_upstream_credits
-              set used_milli = max(0, used_milli - ?), updated_at = ?
+              set used_milli = max(0, used_milli - max(0, ? - overflow_milli)),
+                  overflow_milli = max(0, overflow_milli - ?),
+                  updated_at = ?
               where user_id = ?
                 and period_start = (select period_start from cloud_accounts where user_id = ?)
                 and ${notReconciledSql}
-            `).bind(refund, now, row.user_id, row.user_id, entry.id, day),
+            `).bind(refund, refund, now, row.user_id, row.user_id, entry.id, day),
           );
         } else {
           statements.push(env.DB.prepare(`

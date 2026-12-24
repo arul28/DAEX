@@ -1208,15 +1208,16 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
         `).bind(chargedMilli, laneId, requestId, upTo, computer.user_id, ...guardBinds),
         env.DB.prepare(`
           update cloud_upstream_credits
-          set used_milli = min(
-            coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
-            used_milli + ?
-          ),
-          updated_at = ?
+          set overflow_milli = overflow_milli + max(0, ? - max(0, coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0) - used_milli)),
+              used_milli = min(
+                coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
+                used_milli + ?
+              ),
+              updated_at = ?
           where user_id = ?
             and period_start = (select period_start from cloud_accounts where user_id = ?)
             and exists (select 1 from cloud_upstream_tasks t where t.user_id = ? and t.launch_id in (?, ?))${guardSql}
-        `).bind(computer.user_id, chargedMilli, upTo, computer.user_id, computer.user_id, computer.user_id, laneId, requestId, ...guardBinds),
+        `).bind(chargedMilli, computer.user_id, computer.user_id, chargedMilli, upTo, computer.user_id, computer.user_id, computer.user_id, laneId, requestId, ...guardBinds),
       );
     } else {
       statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
