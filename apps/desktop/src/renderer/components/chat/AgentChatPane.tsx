@@ -17928,9 +17928,24 @@ function AgentChatPaneContent({
       }
       if (configured?.templateId) {
         const templateId = configured.templateId;
-        await withChatPin(pin, (chatPin) => window.ade.lanes
+        // The run starts all the same: it works in the provider's cloud, not in this folder.
+        const setupFailure = await withChatPin(pin, (chatPin) => window.ade.lanes
           .applyTemplate({ laneId: createdLane.id, templateId }, chatPin))
-          .catch(() => undefined);
+          .then((progress) => {
+            if (progress.overallStatus !== "failed") return null;
+            const step = progress.steps.find((entry) => entry.status === "failed");
+            return step ? `${step.label}: ${step.error ?? "failed"}` : "A setup step failed.";
+          }, (setupError: unknown) => errorMessage(setupError));
+        if (setupFailure) {
+          showToast({
+            id: `lane-setup-failed:${createdLane.id}`,
+            title: `Lane setup failed: ${createdLane.name}`,
+            message: setupFailure,
+            replayMask: { title: true, message: true },
+            tone: "error",
+            durationMs: 0,
+          });
+        }
       }
       // A user-named lane keeps its name; only prompt-derived lanes get AI-named.
       if (!configuredName) {

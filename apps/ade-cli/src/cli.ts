@@ -7,6 +7,7 @@ import "./lib/nodeWarnings";
 // $ADE_CLI_PATH): folds each DAEX_* variable into its ADE_* name
 // (shared/envAliases.ts). Import-free, so it cannot pull in node:sqlite.
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 // Right after on purpose: hands this run to $ADE_CLI_PATH when a shell rc put an
 // older `ade` first on PATH, before the rest of the bundle loads.
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
@@ -19343,12 +19344,12 @@ async function runChatHereThenElsewhere(
     return await withShellScopeFor(there.options, () => runParsedCli(there));
   }
   // Asleep on ADE Cloud: a send goes to the computer that saved the chat, and
-  // the `--machine` call wakes it (a wake uses credits, like a send from the app).
+  // the `--machine` call wakes it (a wake uses credits, except on a Small, like a send from the app).
   // A read is not worth a wake: it gets the "asleep" sentence instead.
   if (!match && report.restingCloud?.length && isChatSendCommand(parsed.command)) {
     const resting = await restingCloudChatLocation(parsed.options, report);
     if (resting) {
-      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it, which uses credits)\n`);
+      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it${resting.free ? "" : ", which uses credits"})\n`);
       return await runOnMachine(routedToLocation(parsed, resting));
     }
   }

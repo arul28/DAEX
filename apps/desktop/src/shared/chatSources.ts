@@ -454,7 +454,7 @@ function pushUnique<T>(list: T[], value: T): void {
 type CachedChatSourcesEntry = {
   provider: string | null;
   result: ChatSources;
-  hasUncitedUrlSource: boolean;
+  textMayChange: boolean;
 };
 
 const chatSourcesCacheByEvents = new WeakMap<
@@ -464,7 +464,7 @@ const chatSourcesCacheByEvents = new WeakMap<
 
 function eventMayAffectChatSources(
   event: AgentChatEvent,
-  hasUncitedUrlSource: boolean,
+  textMayChange: boolean,
 ): boolean {
   switch (event.type) {
     case "user_message":
@@ -475,7 +475,7 @@ function eventMayAffectChatSources(
     case "tool_result":
       return true;
     case "text":
-      return hasUncitedUrlSource && Boolean(event.text);
+      return textMayChange && Boolean(event.text);
     default:
       return false;
   }
@@ -496,7 +496,7 @@ export function deriveChatSources(
     if (baseCached && baseCached.provider === provider) {
       let mayChange = false;
       for (let i = liveAppend.appendedFrom; i < events.length; i += 1) {
-        if (eventMayAffectChatSources(events[i]!.event, baseCached.hasUncitedUrlSource)) {
+        if (eventMayAffectChatSources(events[i]!.event, baseCached.textMayChange)) {
           mayChange = true;
           break;
         }
@@ -596,6 +596,7 @@ export function deriveChatSources(
   // Assistant prose, one entry per message: fragments of a message join in
   // order, so a URL streamed across two fragments is whole again.
   const assistantProse = new Map<string, string[]>();
+  let newestProse: string[] = [];
 
   for (const envelope of events) {
     const event = envelope.event;
@@ -605,9 +606,9 @@ export function deriveChatSources(
       if (!event.text) continue;
       const messageKey = text(event.messageId)
         ?? `${text(event.turnId) ?? ""}:${text(event.itemId) ?? ""}`;
-      const fragments = assistantProse.get(messageKey);
-      if (fragments) fragments.push(event.text);
-      else assistantProse.set(messageKey, [event.text]);
+      newestProse = assistantProse.get(messageKey) ?? [];
+      if (newestProse.length === 0) assistantProse.set(messageKey, newestProse);
+      newestProse.push(event.text);
       continue;
     }
 
@@ -764,15 +765,11 @@ export function deriveChatSources(
     if (list.length) byTurn.set(turnId, list);
   }
   const result: ChatSources = { sources, cited, web, files, apps, total: sources.length, byTurn };
-  let hasUncitedUrlSource = false;
-  for (let i = 0; i < sources.length; i += 1) {
-    const s = sources[i]!;
-    if (s.url && !s.cited) {
-      hasUncitedUrlSource = true;
-      break;
-    }
-  }
-  chatSourcesCacheByEvents.set(events, { provider, result, hasUncitedUrlSource });
+  // More text can cite a source that is not cited yet. While the newest message
+  // ends inside a link, it can also take a mark back: `/foo` may become `/foobar`.
+  const textMayChange = byKey.size > 0
+    && (sources.some((source) => source.url && !source.cited) || /https?:\/\/\S*$/i.test(newestProse.join("")));
+  chatSourcesCacheByEvents.set(events, { provider, result, textMayChange });
   return result;
 }
 

@@ -4614,7 +4614,11 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
         laneTemplateService: args.laneTemplateService ?? null,
       },
       laneId,
-    ).catch((error: unknown) => {
+    ).then((progress) => {
+      if (progress.overallStatus !== "failed") return;
+      const step = progress.steps.find((entry) => entry.status === "failed");
+      throw new Error(step ? `${step.label}: ${step.error ?? "failed"}` : "Lane environment setup failed.");
+    }).catch((error: unknown) => {
       args.logger.warn("sync.lane_default_setup_failed", {
         laneId,
         templateId: args.laneTemplateService?.getDefaultTemplateId() ?? null,

@@ -175,14 +175,13 @@ export async function buildLaneEnvTeardown(
     return undefined;
   }
 
-  // Any env-init config at all is enough, not just a Docker one. The teardown
-  // does more than `compose down`: entering the environment service is what
-  // raises this lane's cleanup flag, which is how an init still running its
-  // setup script or `npm install` learns to stop at the next step boundary.
-  // Gating on Docker meant a script-only lane kept installing into a worktree
-  // that archive had just retired — and that delete was about to remove.
+  // Always, also with no env-init config. The teardown does more than
+  // `compose down`: entering the environment service is what raises this lane's
+  // cleanup flag, which is how an init still running its setup script or
+  // `npm install` learns to stop at the next step boundary. The config read here
+  // doesn't name a lane template's steps, so a lane set up from a template alone
+  // kept installing into a worktree that the delete was about to remove.
   // (`cleanupLaneEnvironment` no-ops the Docker half by itself.)
-  if (!context.envInitConfig) return undefined;
   const { lane, envInitConfig } = context;
   return async () => {
     await environmentService.cleanupLaneEnvironment(lane, envInitConfig);

@@ -872,7 +872,7 @@ export async function prepareLaneBranchFromBackup(args: {
   const cwd = args.projectRoot;
   if (await resolveCommit(cwd, `refs/remotes/origin/${branch}`)) return { created: false };
   // The launch fetched origin already; one more look at GitHub itself, so a branch pushed meanwhile wins.
-  const remote = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "origin", branch], { cwd, timeoutMs: 30_000, env: READ_ENV });
+  const remote = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "origin", `refs/heads/${branch}`], { cwd, timeoutMs: 30_000, env: READ_ENV });
   if (remote.exitCode === 0 && remote.stdout.trim()) return { created: false };
   const backup = (await args.api.laneBackups(args.laneId))
     .filter((entry) => entry.laneId === args.laneId && entry.machineKey !== args.machineKey && entry.branchRef === branch)
@@ -884,9 +884,18 @@ export async function prepareLaneBranchFromBackup(args: {
     // merged branch GitHub deleted counts as saved). It starts again at the
     // repository's default branch, where that work is, instead of failing.
     // A retry finds the branch it made there, so it is still not published.
-    const base = await resolveCommit(cwd, "refs/remotes/origin/HEAD");
-    if (!base || (local && local !== base)) return { created: false };
+    // A remote that gave no answer is no "not on GitHub": the person tries again.
+    if (remote.exitCode !== 0) return { created: false };
+    let base = await resolveCommit(cwd, "refs/remotes/origin/HEAD");
+    if (!base) {
+      // Nothing is online yet (a protected branch refused DAEX's empty first commit): the lane starts empty again.
+      const heads = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "origin"], { cwd, timeoutMs: 30_000, env: READ_ENV });
+      if (heads.exitCode !== 0 || heads.stdout.trim() || !await writeFirstCommit(cwd)) return { created: false };
+      base = FIRST_COMMIT.oid;
+    }
+    if (local && local !== base) return { created: false };
     if (!local) await git(cwd, ["update-ref", `refs/heads/${branch}`, base, ""]);
+    if (base === FIRST_COMMIT.oid) return { created: true, branch };
     const defaultName = (await runGit(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV }))
       .stdout.trim().replace(/^origin\//, "") || "the default branch";
     args.logger.info("cloud.lane_branch_from_default", { laneId: args.laneId });

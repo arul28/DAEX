@@ -1,6 +1,7 @@
 // MUST stay the first import: folds DAEX_* env vars into the ADE_* names the
 // code reads, before any module reads one at load time (shared/envAliases.ts).
 import "../shared/envAliasesInit";
+import "./services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
@@ -7245,12 +7246,10 @@ app.whenReady().then(async () => {
       readContinueAfterRestart: () => resolveContinueAfterRestart(),
       // A lane a batch move imported here gets the same setup a new lane
       // does: the default lane template, else the project's lane env config.
-      runCrossMachineLaneSetup: async (laneId) => {
-        await runDefaultLaneEnvironmentSetup(
-          { laneService, projectConfigService, portAllocationService, laneEnvironmentService, laneTemplateService },
-          laneId,
-        );
-      },
+      runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+        { laneService, projectConfigService, portAllocationService, laneEnvironmentService, laneTemplateService },
+        laneId,
+      ),
       // This host's account machine key, so a scheduled send that names a
       // machine can be matched to it. Resolved lazily and defensively: the
       // bridge may not exist yet at construction time, and a null simply means

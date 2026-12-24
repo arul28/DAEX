@@ -1107,6 +1107,7 @@ import type {
   TerminalSessionStatus,
   TerminalToolType,
   TerminalResumeMetadata,
+  LaneEnvInitProgress,
   LaneSummary,
   CtoAttentionState,
   CtoUndoLearnedArgs,
@@ -15222,7 +15223,7 @@ export function createAgentChatService(args: {
    * project's lane env config) for a lane a batch move imported here. Absent
    * means this host cannot run setup, and the import records `not_configured`.
    */
-  runCrossMachineLaneSetup?: ((laneId: string) => Promise<void>) | null;
+  runCrossMachineLaneSetup?: ((laneId: string) => Promise<LaneEnvInitProgress>) | null;
   /**
    * Tell the person (phone push): an agent asked to move a chat, or a move
    * they weren't watching (agent-started or queued) landed or failed.
