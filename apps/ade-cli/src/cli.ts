@@ -13339,14 +13339,21 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
       steps: [actionCallStep("result", "release_remote_work_copy", {})],
       formatText: (result: unknown) => {
         const value = unwrapActionEnvelope(result);
-        if (!isRecord(value) || value.released !== true) return "This chat had no code on that machine, so nothing was deleted.";
+        const kept = isRecord(value) && Array.isArray(value.kept) ? value.kept.filter(isRecord) : [];
+        const keptText = kept.length
+          ? `Kept there:\n${kept.map((entry) => `  ${asString(entry.path) ?? "your code"}${asString(entry.reason) ? `: ${asString(entry.reason)}` : ""}`).join("\n")}`
+          : "";
+        if (!isRecord(value) || value.released !== true) return keptText || "This chat had no code on that machine, so nothing was deleted.";
         // A machine with two checkouts of the repository may have held a copy in each.
         const removed = Array.isArray(value.removed)
           ? value.removed.filter(isRecord).map((entry) => asString(entry.path)).filter((entry): entry is string => entry != null)
           : [];
-        return removed.length
-          ? `Deleted your code on that machine, and everything it held:\n${removed.map((entry) => `  ${entry}`).join("\n")}`
-          : "Deleted your code on that machine, and everything it held.";
+        return [
+          removed.length
+            ? `Deleted your code on that machine, and everything it held:\n${removed.map((entry) => `  ${entry}`).join("\n")}`
+            : "Deleted your code on that machine, and everything it held.",
+          keptText,
+        ].filter(Boolean).join("\n");
       },
     };
   }

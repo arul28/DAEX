@@ -2090,7 +2090,7 @@ export function registerIpc({
   projectTabDrag?: ProjectTabDragService | null;
   switchProjectFromDialog: (
     selectedPath: string,
-    options?: { trustGitOwnership?: boolean; webContentsId?: number | null },
+    options?: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean },
   ) => Promise<ProjectInfo>;
   /**
    * Roots main has tried to open. Read-only here: main.ts is the single
@@ -5638,7 +5638,7 @@ export function registerIpc({
       if (!rootPath) return getCtx().project;
       const ctx = getCtx();
       if (ctx.hasUserSelectedProject && rootPath === ctx.project.rootPath) return ctx.project;
-      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id });
+      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id, savedProject: true });
     } catch (error) {
       return surfaceCodedError(error);
     }
