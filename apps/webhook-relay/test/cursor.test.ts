@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, signCursorWebhookBody, type RelayEnv } from "../src/relay";
-import type { StoredRows } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 type StoredCursorSecret = {
@@ -33,24 +32,20 @@ class CursorD1 {
   readonly insert = this.data.insert;
 
   get secrets() {
-    return this.stored<StoredCursorSecret>("cursor_webhook_secrets");
+    return this.data.stored<StoredCursorSecret>("cursor_webhook_secrets");
   }
 
   get events() {
-    return this.stored<StoredCursorEvent>("cursor_events");
+    return this.data.stored<StoredCursorEvent>("cursor_events");
   }
 
   /** `relay_daily_counts`: each scope's count per day. */
   get dailyCounts(): ReadonlyMap<string, ReadonlyMap<string, number>> {
     const counts = new Map<string, Map<string, number>>();
-    for (const { scope, day, count } of this.stored<{ scope: string; day: string; count: number }>("relay_daily_counts")) {
+    for (const { scope, day, count } of this.data.stored<{ scope: string; day: string; count: number }>("relay_daily_counts")) {
       counts.set(scope, (counts.get(scope) ?? new Map<string, number>()).set(day, count));
     }
     return counts;
-  }
-
-  private stored<T>(table: string): StoredRows<T> {
-    return this.data.rows<T>(`select * from ${table} order by rowid`);
   }
 }
 

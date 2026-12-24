@@ -1,7 +1,6 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { clearGitHubRepoAuthCacheForTests, handleRequest, verifyAccountToken, type RelayEnv } from "../src/relay";
-import type { StoredRows } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 type RepositoryRow = {
@@ -60,23 +59,19 @@ class AccountD1 {
   readonly write = this.data.exec;
 
   get repositories() {
-    return this.stored<RepositoryRow>("github_app_repositories");
+    return this.data.stored<RepositoryRow>("github_app_repositories");
   }
 
   get githubEvents() {
-    return this.stored<GitHubEventRow>("github_events");
+    return this.data.stored<GitHubEventRow>("github_events");
   }
 
   get linearOrganizations() {
-    return this.stored<LinearOrganizationRow>("linear_organizations");
+    return this.data.stored<LinearOrganizationRow>("linear_organizations");
   }
 
   get linearEvents() {
-    return this.stored<LinearEventRow>("linear_events");
-  }
-
-  private stored<T>(table: string): StoredRows<T> {
-    return this.data.rows<T>(`select * from ${table} order by rowid`);
+    return this.data.stored<LinearEventRow>("linear_events");
   }
 }
 

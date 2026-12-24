@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, resetSpendGuardsForTests, signPushRelayRequest, type PushRelayEnv } from "../src/relay";
 import { resetApnsJwtCache } from "../src/apns";
-import type { StoredRows } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 type MachineRow = { machine_key: string; secret: string; created_at: string; last_seen_at: string };
@@ -34,27 +33,23 @@ class RelayD1 {
   readonly beforeFirst = this.data.beforeFirst;
 
   get machines() {
-    return this.stored<MachineRow>("machines");
+    return this.data.stored<MachineRow>("machines");
   }
 
   get devices() {
-    return this.stored<DeviceRow>("device_registrations");
+    return this.data.stored<DeviceRow>("device_registrations");
   }
 
   get activityTokens() {
-    return this.stored<ActivityTokenRow>("live_activity_tokens");
+    return this.data.stored<ActivityTokenRow>("live_activity_tokens");
   }
 
   get suppressions() {
-    return this.stored<SuppressionRow>("publish_suppression");
+    return this.data.stored<SuppressionRow>("publish_suppression");
   }
 
   get rateCounters(): ReadonlyMap<string, RateCounter> {
-    return new Map(this.stored<RateCounter & { bucket: string }>("rate_counters").map(({ bucket, ...counter }) => [bucket, counter]));
-  }
-
-  private stored<T>(table: string): StoredRows<T> {
-    return this.data.rows<T>(`select * from ${table} order by rowid`);
+    return new Map(this.data.stored<RateCounter & { bucket: string }>("rate_counters").map(({ bucket, ...counter }) => [bucket, counter]));
   }
 }
 

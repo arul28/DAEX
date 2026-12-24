@@ -9,7 +9,6 @@ import {
 } from "../src/relay";
 import { MAX_HELD_REQUESTS_PER_HOOK, handleCustomHookEmail } from "../src/customHooks";
 import { RepoEventsDurableObject } from "../src/repoEventsDurableObject";
-import type { StoredRows } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 type StoredEvent = {
@@ -71,23 +70,19 @@ class RelayD1 {
   readonly write = this.data.exec;
 
   get events() {
-    return this.stored<StoredEvent>("github_events");
+    return this.data.stored<StoredEvent>("github_events");
   }
 
   get appRepositories() {
-    return this.stored<StoredAppRepository>("github_app_repositories");
+    return this.data.stored<StoredAppRepository>("github_app_repositories");
   }
 
   get repoAuthVerdicts(): ReadonlyMap<string, Readonly<StoredRepoAuthVerdict>> {
-    return new Map(this.stored<StoredRepoAuthVerdict>("github_repo_auth_cache").map((row) => [row.cache_key, row]));
+    return new Map(this.data.stored<StoredRepoAuthVerdict>("github_repo_auth_cache").map((row) => [row.cache_key, row]));
   }
 
   get customHookEvents() {
-    return this.stored<StoredCustomHookEvent>("custom_hook_events");
-  }
-
-  private stored<T>(table: string): StoredRows<T> {
-    return this.data.rows<T>(`select * from ${table} order by rowid`);
+    return this.data.stored<StoredCustomHookEvent>("custom_hook_events");
   }
 }
 

@@ -705,6 +705,7 @@ describe("device authorization bridge", () => {
   it("atomically admits at most ten concurrent device-code issuances per client", async () => {
     const env = makeEnv();
     let now = Date.parse("2026-07-14T12:00:00.000Z");
+    // The limit is one atomic upsert today. If it becomes a read and then a write, this makes all 25 read first.
     void env.DB.holdReads(/from device_approval_rate_limits/, 25);
     const responses = await Promise.all(Array.from({ length: 25 }, () => handleRequest(
       new Request("https://directory.test/device/code", {

@@ -26,7 +26,7 @@ import {
 } from "../src/relay";
 import { liveActivityTestInternals } from "../src/liveActivity";
 import { d1Over, openDbFile } from "../../worker-common/test/sqliteD1";
-import { openMigratedDb, type sqliteD1 } from "./sqliteD1";
+import { openMigratedDb } from "./sqliteD1";
 
 describe("account authentication configuration", () => {
   const DB = {} as D1Database;
@@ -155,7 +155,7 @@ describe("account authentication configuration", () => {
  * opens another connection to a file that one already migrated.
  */
 class SqliteD1Database {
-  private readonly data: ReturnType<typeof sqliteD1>;
+  private readonly data: ReturnType<typeof d1Over>;
 
   constructor(path?: string, migrate = true) {
     this.data = d1Over(path && !migrate ? openDbFile(path) : openMigratedDb(path));

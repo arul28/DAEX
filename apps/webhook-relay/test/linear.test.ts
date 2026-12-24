@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, signLinearWebhookBody, type RelayEnv } from "../src/relay";
-import type { StoredRows } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 type StoredLinearOrganization = {
@@ -28,15 +27,11 @@ class LinearD1 {
   readonly insert = this.data.insert;
 
   get organizations() {
-    return this.stored<StoredLinearOrganization>("linear_organizations");
+    return this.data.stored<StoredLinearOrganization>("linear_organizations");
   }
 
   get events() {
-    return this.stored<StoredLinearEvent>("linear_events");
-  }
-
-  private stored<T>(table: string): StoredRows<T> {
-    return this.data.rows<T>(`select * from ${table} order by rowid`);
+    return this.data.stored<StoredLinearEvent>("linear_events");
   }
 }
 

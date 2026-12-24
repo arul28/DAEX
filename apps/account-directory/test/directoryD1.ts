@@ -1,4 +1,3 @@
-import type { StoredRows } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -132,39 +131,39 @@ export class DirectoryD1 {
   }
 
   get rows() {
-    return this.stored<StoredMachine>("machines");
+    return this.data.stored<StoredMachine>("machines");
   }
 
   get revocations() {
-    return this.stored<StoredRevocation>("revoked_machines");
+    return this.data.stored<StoredRevocation>("revoked_machines");
   }
 
   get deviceRows() {
-    return this.stored<StoredDeviceAuthorization>("device_authorizations");
+    return this.data.stored<StoredDeviceAuthorization>("device_authorizations");
   }
 
   get pairingGrants() {
-    return this.stored<StoredPairingGrant>("machine_pairing_grants");
+    return this.data.stored<StoredPairingGrant>("machine_pairing_grants");
   }
 
   get approvalRateLimits(): ReadonlyMap<string, { window_started_at: number; attempts: number }> {
-    return new Map(this.stored<{ client_hash: string; window_started_at: number; attempts: number }>("device_approval_rate_limits")
+    return new Map(this.data.stored<{ client_hash: string; window_started_at: number; attempts: number }>("device_approval_rate_limits")
       .map(({ client_hash, ...record }) => [client_hash, record]));
   }
 
   /** `model_registry_snapshots`, in insert order. */
   get modelRegistrySnapshots() {
-    return this.stored<StoredModelRegistrySnapshot>("model_registry_snapshots");
+    return this.data.stored<StoredModelRegistrySnapshot>("model_registry_snapshots");
   }
 
   /** The single `model_registry_refresh_claim` row, or undefined before the first claim. */
   get modelRegistryClaim() {
-    return this.stored<{ claimed_at: number; expires_at: number; failures: number }>("model_registry_refresh_claim")[0];
+    return this.data.stored<{ claimed_at: number; expires_at: number; failures: number }>("model_registry_refresh_claim")[0];
   }
 
   /** `diagnostics_upload_days`: the fleet-wide diagnostics budget, one row per UTC day. */
   get diagnosticsUploadDays(): ReadonlyMap<string, number> {
-    return new Map(this.stored<{ day: string; count: number }>("diagnostics_upload_days").map((row) => [row.day, row.count]));
+    return new Map(this.data.stored<{ day: string; count: number }>("diagnostics_upload_days").map((row) => [row.day, row.count]));
   }
 
   /** `usage_research_daily`, keyed `${install_id}|${day}`: the table's primary key. */
@@ -175,7 +174,7 @@ export class DirectoryD1 {
 
   /** `usage_research_days`: the fleet write budget, one row per UTC day of receipt. */
   get usageResearchDays(): ReadonlyMap<string, number> {
-    return new Map(this.stored<{ day: string; writes: number }>("usage_research_days").map((row) => [row.day, row.writes]));
+    return new Map(this.data.stored<{ day: string; writes: number }>("usage_research_days").map((row) => [row.day, row.writes]));
   }
 
   /** `usage_research_identity_days`, keyed `${day}|${identity}`. */
@@ -192,9 +191,5 @@ export class DirectoryD1 {
   /** Sweep rewrites of the totals row, so a test can see an idle sweep write nothing. */
   get usageResearchTotalsWrites(): number {
     return this.data.writes.filter(({ sql, changes }) => changes > 0 && /update usage_research_totals[^]*sum\(bytes\)/.test(sql)).length;
-  }
-
-  private stored<T>(table: string): StoredRows<T> {
-    return this.data.rows<T>(`select * from ${table} order by rowid`);
   }
 }

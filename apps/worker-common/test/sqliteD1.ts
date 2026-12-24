@@ -66,9 +66,6 @@ export function migratedDb(sqlFiles: string[]): (file?: string) => SqliteDb {
 /** A second connection to a database file another one migrated. */
 export const openDbFile = (file: string): SqliteDb => new DatabaseSync(file, D1_LIMITS);
 
-/** Rows read back from the database for assertions: a copy, so a test changes a row with `exec` or `insert`. */
-export type StoredRows<T> = ReadonlyArray<Readonly<T>>;
-
 /** The D1 binding over `db`, plus the direct access a test seeds and asserts with. */
 export function d1Over(db: SqliteDb) {
   let fault: ((sql: string, params: unknown[]) => boolean) | null = null;
@@ -172,5 +169,7 @@ export function d1Over(db: SqliteDb) {
     exec: (sql: string, ...params: unknown[]) => { db.prepare(sql).run(...params); },
     row: (sql: string, ...params: unknown[]) => db.prepare(sql).get(...params) as SqliteRow,
     rows: <T = SqliteRow>(sql: string, ...params: unknown[]) => db.prepare(sql).all(...params).map((row) => ({ ...row })) as T[],
+    /** Every row of `table`, in insert order. It is a copy, so its type is read-only: a test changes a row with `exec` or `insert`. */
+    stored: <T>(table: string) => db.prepare(`select * from ${table} order by rowid`).all().map((row) => ({ ...row })) as ReadonlyArray<Readonly<T>>,
   };
 }
