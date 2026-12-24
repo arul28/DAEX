@@ -207,8 +207,8 @@ jobs:
           INPUTS_HASH: ${{ hashFiles('apps/desktop/package-lock.json', 'apps/ade-cli/package-lock.json', 'apps/desktop/tsconfig.json') }}
         run: |
           set -euo pipefail
-          desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-desktop-v1-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript-native/package.json").version')"
+          echo "prefix=tsc-desktop-v2-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       # Only main saves build infos (the last step), so restore-keys can only
       # match a main commit's entry with the same inputs, the newest first.
@@ -220,10 +220,6 @@ jobs:
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
           restore-keys: ${{ steps.tsc_cache.outputs.prefix }}
       - name: "desktop: typecheck"
-        env:
-          # tsc on the desktop codebase sits near Node's default ~4GB heap;
-          # the lint script already needs --max-old-space-size=8192.
-          NODE_OPTIONS: --max-old-space-size=8192
         run: cd apps/desktop && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/desktop.tsbuildinfo"
       - name: Delete main's build info entries this save replaces
         id: prune_tsc
@@ -232,7 +228,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
         run: |
-          scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "tsc-desktop-v2-${RUNNER_OS}-" "$KEY"
           scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
 
       - name: Save the desktop typecheck build info
@@ -264,8 +260,8 @@ jobs:
           INPUTS_HASH: ${{ hashFiles('apps/ade-cli/package-lock.json', 'apps/ade-cli/tsconfig.json') }}
         run: |
           set -euo pipefail
-          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-cli-v1-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript-native/package.json").version')"
+          echo "prefix=tsc-cli-v2-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       - name: Restore the ade-cli typecheck build info of main
         if: github.event_name == 'pull_request'
@@ -303,7 +299,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "$KEY"
+        run: scripts/ci/prune-cache-entries.sh "tsc-cli-v2-${RUNNER_OS}-" "$KEY"
       - name: Save the ade-cli typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
         uses: actions/cache/save@v6
