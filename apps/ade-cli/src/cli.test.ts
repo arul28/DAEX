@@ -384,9 +384,7 @@ describe("ADE CLI", () => {
   });
 
   it("defaults ordinary CLI calls to the agent runtime role", () => {
-    const previousRole = process.env.ADE_DEFAULT_ROLE;
-    delete process.env.ADE_DEFAULT_ROLE;
-    try {
+    withEnv({ ADE_DEFAULT_ROLE: undefined }, () => {
       const parsed = parseCliArgs(["lanes", "list"]);
       expect(parsed.options.role).toBe("agent");
       expect(parsed.options.roleExplicit).toBeUndefined();
@@ -399,10 +397,7 @@ describe("ADE CLI", () => {
       const explicit = parseCliArgs(["--role", "agent", "serve"]);
       expect(explicit.options.role).toBe("agent");
       expect(explicit.options.roleExplicit).toBe(true);
-    } finally {
-      if (previousRole === undefined) delete process.env.ADE_DEFAULT_ROLE;
-      else process.env.ADE_DEFAULT_ROLE = previousRole;
-    }
+    });
   });
 
   // Spawns a real owner process, writes a lock, then boots `serve`. The
@@ -419,6 +414,16 @@ describe("ADE CLI", () => {
     const lockPath = path.join(adeHome, "sync-host-lock.json");
     const socketPath = path.join(adeHome, "sock", "ade.sock");
     fs.mkdirSync(projectRoot, { recursive: true });
+    const originalEnv = {
+      ADE_HOME: process.env.ADE_HOME,
+      ADE_PROJECT_ROOT: process.env.ADE_PROJECT_ROOT,
+      ADE_PACKAGE_CHANNEL: process.env.ADE_PACKAGE_CHANNEL,
+      ADE_SYNC_HOST_LOCK_PATH: process.env.ADE_SYNC_HOST_LOCK_PATH,
+      ADE_SYNC_HOST_SINGLETON_TEST_MODE: process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE,
+      ADE_DISABLE_RUNTIME_SERVICE_INSTALL: process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL,
+      ADE_DISABLE_TOOLS_FETCH: process.env.ADE_DISABLE_TOOLS_FETCH,
+      ADE_DEV_TEST_MACHINE: process.env.ADE_DEV_TEST_MACHINE,
+    };
     const ownerProcess = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
       stdio: "ignore",
     });
@@ -429,6 +434,16 @@ describe("ADE CLI", () => {
     }
 
     try {
+      process.env.ADE_HOME = adeHome;
+      process.env.ADE_PROJECT_ROOT = projectRoot;
+      delete process.env.ADE_PACKAGE_CHANNEL;
+      process.env.ADE_SYNC_HOST_LOCK_PATH = lockPath;
+      process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE = "1";
+      process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL = "1";
+      process.env.ADE_DISABLE_TOOLS_FETCH = "1";
+      // Its own machine on this computer: a scratch home may host sync, and an
+      // installed ADE brain running here does not switch sync off.
+      process.env.ADE_DEV_TEST_MACHINE = "1";
       writeSyncHostSingletonLock({
         lockPath,
         pid: ownerProcess.pid,
@@ -437,21 +452,27 @@ describe("ADE CLI", () => {
         adeHome: path.join(os.homedir(), ".ade-alpha"),
       });
 
-      const serve = withEnvAsync({
-        ADE_HOME: adeHome,
-        ADE_PROJECT_ROOT: projectRoot,
-        ADE_PACKAGE_CHANNEL: undefined,
-        ADE_SYNC_HOST_LOCK_PATH: lockPath,
-        ADE_SYNC_HOST_SINGLETON_TEST_MODE: "1",
-        ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "1",
-        ADE_DISABLE_TOOLS_FETCH: "1",
-        // Its own machine on this computer: a scratch home may host sync, and an
-        // installed ADE brain running here does not switch sync off.
-        ADE_DEV_TEST_MACHINE: "1",
-      }, () => runCli(["serve", "--socket", socketPath]));
-      await expect(serve).rejects.toThrow("DAEX brain refusing to run without mobile sync.");
+      await expect(runCli(["serve", "--socket", socketPath])).rejects.toThrow(
+        "DAEX brain refusing to run without mobile sync.",
+      );
       expect(fs.existsSync(socketPath)).toBe(false);
     } finally {
+      if (originalEnv.ADE_HOME === undefined) delete process.env.ADE_HOME;
+      else process.env.ADE_HOME = originalEnv.ADE_HOME;
+      if (originalEnv.ADE_PROJECT_ROOT === undefined) delete process.env.ADE_PROJECT_ROOT;
+      else process.env.ADE_PROJECT_ROOT = originalEnv.ADE_PROJECT_ROOT;
+      if (originalEnv.ADE_PACKAGE_CHANNEL === undefined) delete process.env.ADE_PACKAGE_CHANNEL;
+      else process.env.ADE_PACKAGE_CHANNEL = originalEnv.ADE_PACKAGE_CHANNEL;
+      if (originalEnv.ADE_SYNC_HOST_LOCK_PATH === undefined) delete process.env.ADE_SYNC_HOST_LOCK_PATH;
+      else process.env.ADE_SYNC_HOST_LOCK_PATH = originalEnv.ADE_SYNC_HOST_LOCK_PATH;
+      if (originalEnv.ADE_SYNC_HOST_SINGLETON_TEST_MODE === undefined) delete process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE;
+      else process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE = originalEnv.ADE_SYNC_HOST_SINGLETON_TEST_MODE;
+      if (originalEnv.ADE_DISABLE_RUNTIME_SERVICE_INSTALL === undefined) delete process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL;
+      else process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL = originalEnv.ADE_DISABLE_RUNTIME_SERVICE_INSTALL;
+      if (originalEnv.ADE_DISABLE_TOOLS_FETCH === undefined) delete process.env.ADE_DISABLE_TOOLS_FETCH;
+      else process.env.ADE_DISABLE_TOOLS_FETCH = originalEnv.ADE_DISABLE_TOOLS_FETCH;
+      if (originalEnv.ADE_DEV_TEST_MACHINE === undefined) delete process.env.ADE_DEV_TEST_MACHINE;
+      else process.env.ADE_DEV_TEST_MACHINE = originalEnv.ADE_DEV_TEST_MACHINE;
       ownerProcess.kill("SIGKILL");
       fs.rmSync(adeHome, { recursive: true, force: true });
     }
