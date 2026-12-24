@@ -1087,16 +1087,17 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
  * A refused Retry leaves a failed launch, with this reason and the messages
  * that wait in it. Of two Retries at once, a computer reserved for the launch
  * wins: then nothing changes here, and the same when a later Retry took the
- * launch since (`updated_at`). Once the launch ended here, no computer can be
+ * launch since (`updated_at`: as this Retry found it, or `now`, which its start
+ * wrote when it claimed a draft). Once the launch ended here, no computer can be
  * reserved for it (`reserveComputer`).
  */
 async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string | undefined, now: number): Promise<void> {
   await env.DB.prepare(`
     update cloud_launches set state = 'failed', error = ?, updated_at = ?
-    where launch_id = ? and updated_at = ? and state = 'making' and instance_id is null
+    where launch_id = ? and updated_at in (?, ?) and state = 'making' and instance_id is null
       and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id
         and c.deleted_at is null and c.mac_delete_after_save_at is null)
-  `).bind(reason ?? "DAEX Cloud couldn't start this again.", now, taken.launch_id, taken.updated_at).run();
+  `).bind(reason ?? "DAEX Cloud couldn't start this again.", now, taken.launch_id, taken.updated_at, now).run();
 }
 
 /** One launch at a time works in a project's main folder. */

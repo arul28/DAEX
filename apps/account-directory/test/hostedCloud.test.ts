@@ -350,6 +350,7 @@ it.each([
   { why: "not_found", was: "failed", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
   { why: "not_found", was: "making", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
   { why: "rate_limited", was: "failed", refuse: null },
+  { why: "rate_limited", was: "draft", refuse: null },
 ])("a refused Retry leaves a failed launch and the messages that wait in it ($was, $why)", async ({ why, was, refuse }) => {
   const { exec, rows, project, provider, starts, launch, send } = await setup();
   const { launchId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
