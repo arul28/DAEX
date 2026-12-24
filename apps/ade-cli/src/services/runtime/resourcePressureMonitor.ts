@@ -66,15 +66,13 @@ const SWAP_USED_SHARE = 0.85;
  * macOS grows its swap files as it needs them, so "used of total" is near 100%
  * whenever there is any swap at all and says nothing. A third of RAM swapped
  * out is the equivalent: the Mac that froze had 15 GB swapped on 36 GB.
+ *
+ * With the kernel's `warn` too it is critical, even when `availableMb` looks
+ * comfortable: macOS reports `warn` with 30% available while swap climbs and
+ * the machine stalls. Swap alone is not: macOS keeps it long after the
+ * shortage is over.
  */
 const DARWIN_SWAP_OF_RAM_SHARE = 1 / 3;
-/**
- * On macOS, swap past 40% of physical RAM (or past a third while the kernel
- * also reports `warn` pressure) is critical even when `availableMb` looks
- * comfortable: macOS frequently reports `warn` with 30% available while swap
- * climbs past 45% of RAM and the machine stalls.
- */
-const DARWIN_SWAP_CRITICAL_OF_RAM_SHARE = 0.40;
 const WAL_LIMIT_MB = 2 * 1024;
 const WAL_GROWTH_MB = 1024;
 const OWN_CPU_PERCENT = 80;
@@ -179,9 +177,7 @@ export function resourcePressureBreach(
         const swapped = memory.totalMb > 0 && memory.swapUsedMb > memory.totalMb * DARWIN_SWAP_OF_RAM_SHARE;
         if (swapped) {
           kinds.add("swap");
-          if (pressure === "warn" || memory.swapUsedMb > memory.totalMb * DARWIN_SWAP_CRITICAL_OF_RAM_SHARE) {
-            critical = true;
-          }
+          if (pressure === "warn" || (availableShare !== null && availableShare < MEMORY_AVAILABLE_SHARE)) critical = true;
         }
       } else if (
         memory.swapTotalMb !== null

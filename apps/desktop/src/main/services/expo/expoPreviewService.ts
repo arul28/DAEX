@@ -530,6 +530,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           kind: "build",
           label: `expo ${scheme} (${container.path})`,
           signal: buildController.signal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "expo_preview", key: input.key, behind: active.label }),
         });
         assertBuildActive();
         await deps.run(

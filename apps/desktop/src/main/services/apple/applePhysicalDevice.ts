@@ -8,7 +8,8 @@ import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
-import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
+import { isAbortError, sharedXcodeBuildGate, type XcodeBuildGateOwner } from "../ios/xcodeBuildGate";
+import { runCommandWithLimit } from "../ios/xcodebuildProcess";
 
 const execFileAsync = promisify(execFile);
 
@@ -128,7 +129,7 @@ export type PhysicalDeviceRunResult = {
 export type ExecCommandFn = (
   file: string,
   args: string[],
-  options?: { cwd?: string; timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv },
+  options?: { cwd?: string; timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type PhysicalDeviceServiceOptions = {
@@ -141,6 +142,10 @@ export type PhysicalDeviceServiceOptions = {
   installTimeoutMs?: number;
   launchTimeoutMs?: number;
   buildTimeoutMs?: number;
+  /** Ends a build that waits for the Xcode gate or runs (the project closed). */
+  signal?: AbortSignal;
+  /** The build waits behind another `xcodebuild`. */
+  onBuildWaiting?: (active: XcodeBuildGateOwner) => void;
   now?: () => number;
 };
 
@@ -1245,14 +1250,20 @@ export async function runOnPhysicalDevice(
     const releaseGate = await sharedXcodeBuildGate.acquire({
       kind: "build",
       label: `device ${scheme} (${container.containerPath})`,
+      signal: options.signal,
+      onWaiting: options.onBuildWaiting,
     });
     try {
-      await execCommand("xcodebuild", buildArgs, {
+      await (options.execCommand ?? runCommandWithLimit)("xcodebuild", buildArgs, {
         cwd: container.workDir,
         timeout: options.buildTimeoutMs ?? PHYSICAL_DEVICE_BUILD_TIMEOUT_MS,
+        signal: options.signal,
       });
     } catch (error) {
-      const errObj = error as { stdout?: unknown; stderr?: unknown };
+      // The project closed: no build failure to explain.
+      if (options.signal?.aborted) throw error;
+      // Stopped at the time limit: that is the reason, not what half a build printed.
+      const errObj = (isAbortError(error) ? {} : error) as { stdout?: unknown; stderr?: unknown };
       const classified = classifyPhysicalDeviceError({
         stderr: typeof errObj?.stderr === "string" ? errObj.stderr : (error instanceof Error ? error.message : String(error)),
         stdout: typeof errObj?.stdout === "string" ? errObj.stdout : "",

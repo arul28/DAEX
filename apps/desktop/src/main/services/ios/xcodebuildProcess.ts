@@ -2,11 +2,13 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { destroyChildProcessStreams, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
-import { abortErrorFromSignal } from "./xcodeBuildGate";
+import { abortErrorFromSignal, linkAbortSignal, makeAbortError } from "./xcodeBuildGate";
 
 /** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
 const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
 const STALL_CHECK_MS = 15_000;
+/** How much of the end of stderr `runCommandWithLimit` puts in its error message. */
+const LIMITED_ERROR_STDERR_CHARS = 4_000;
 /** From SIGTERM on abort/cancel to SIGKILL escalation on the detached process group. */
 export const ABORT_SIGKILL_GRACE_MS = 5_000;
 /** Bounded window after SIGKILL to confirm the process group actually exited before settling. */
@@ -223,6 +225,42 @@ export type RunStreamedCommandOptions = {
   /** Called if bounded `SIGKILL` teardown cannot confirm the process group exited. */
   onUnconfirmedTeardown?: (detail: { pid: number | null; ownGroup: boolean }) => void;
 };
+
+/**
+ * `execFile`'s shape for one build that holds the Xcode gate: a time limit or
+ * an abort ends the whole process group (SIGTERM, then SIGKILL), and the
+ * promise settles only after that, so the gate is never held by, or given away
+ * under, an xcodebuild that ignored SIGTERM.
+ */
+export async function runCommandWithLimit(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal } = {},
+): Promise<{ stdout: string; stderr: string }> {
+  const { timeout, signal, ...rest } = options;
+  const limit = new AbortController();
+  const unlink = signal ? linkAbortSignal(signal, limit) : null;
+  const timer = timeout
+    ? setTimeout(() => limit.abort(makeAbortError(`${command} did not finish in ${Math.round(timeout / 60_000)} minutes and was stopped.`)), timeout)
+    : null;
+  let teardown: Promise<void> | null = null;
+  try {
+    return await runStreamedCommand(command, args, {
+      ...rest,
+      signal: limit.signal,
+      onTeardownPending: (done) => { teardown = done; },
+    });
+  } catch (error) {
+    // `execFile` puts what the command said in its message; a caller may show only that.
+    const { stderr } = error as { stderr?: string };
+    if (error instanceof Error && !limit.signal.aborted && stderr) error.message += `\n${stderr.slice(-LIMITED_ERROR_STDERR_CHARS)}`;
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    unlink?.();
+    await teardown;
+  }
+}
 
 /**
  * Runs a long command, streaming its output to `logPath`, and stops it only
