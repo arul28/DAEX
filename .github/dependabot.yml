@@ -98,6 +98,7 @@ updates:
           - "@types/*"
           - "@typescript-eslint/*"
           - "eslint*"
+          - "oxlint"
           - "tsup"
           - "tsx"
           - "esbuild"

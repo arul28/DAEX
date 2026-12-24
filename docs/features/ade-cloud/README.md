@@ -160,7 +160,7 @@ Image: `infra/ade-cloud/` (see its README).
 ## Gotchas / fragile areas
 
 - **Every provider call goes through `CloudProvider`.** A lint rule
-  (`apps/desktop/eslint.config.mjs`) stops main-process code other than
+  (`apps/desktop/lint.config.mjs`) stops main-process code other than
   `cloudAccess.ts` from importing the server provider.
 - User-facing text says DAEX Cloud, not its providers. The privacy policy
   (`apps/web/src/app/pages/PrivacyPage.tsx`) names each one: change it when a

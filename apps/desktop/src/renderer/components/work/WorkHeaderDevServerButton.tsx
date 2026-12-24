@@ -35,7 +35,7 @@ export function WorkHeaderDevServerButton({
 }) {
   const servers = useLaneDevServers(laneId, runtimePin);
   // Unpinned means the window's own machine, which may itself be another computer.
-  // eslint-disable-next-line no-restricted-syntax -- naming the machine a null pin means; there is no chat scope here.
+  // eslint-disable-next-line chat-scope/no-tab-store-read -- naming the machine a null pin means; there is no chat scope here.
   const windowBinding = useAppStore((state) => state.projectBinding);
   if (servers.length === 0) return null;
   const primary = servers[0]!;
