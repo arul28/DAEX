@@ -547,7 +547,7 @@ export function IntegrationConnectComposer({
 
         {method == null ? (
           <p className="ade-pc-fact">
-            GitHub CLI only is enabled in Settings › GitHub. Sign in with <code>gh auth login</code> on this computer, or change the setting in GitHub settings.
+            GitHub CLI only is enabled in Settings › Integrations › GitHub. Sign in with <code>gh auth login</code> on this computer, or change the setting in GitHub settings.
           </p>
         ) : card.provider === "appstore" ? (
           <div className="ade-icc-asc-body">

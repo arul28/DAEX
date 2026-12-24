@@ -1,37 +1,17 @@
-import { DefaultProjectsFolderRow } from "./DefaultProjectsFolderRow";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import {
-  AndroidLogo,
-  AppleLogo,
-  ArrowClockwise,
-  ArrowsClockwise,
-  Brain,
-  CaretRight,
-  Coffee,
-  Cpu,
-  FolderSimple,
-  GitBranch,
-  HardDrive,
-  Gauge,
-  PlugsConnected,
-  Robot,
-  Terminal,
-  TerminalWindow,
-  Trash,
-} from "@phosphor-icons/react";
-import type { AutoUpdatePreferences, KeepAwakeLevel, KeepAwakeSnapshot } from "../../../../shared/types";
-import type { TerminalShellSettings } from "../../../../shared/types/terminalShells";
-import { updateTrackLabel, type UpdateTrack } from "../../../../shared/updateTrack";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { KeepAwakeLevel, KeepAwakeSnapshot } from "../../../../shared/types";
+import type { RemoteMcpStatus } from "../../../../shared/types/remoteMcp";
+import { isAnswering, machineState } from "../adeMcp/adeMcpState";
 import { isAdeCloudProjectMachine, type ProjectMachine } from "../../../state/projectMachines";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
-import { useAutoUpdateSnapshot } from "../../app/useAutoUpdateSnapshot";
+import { routesAvailable, useMachineRoutesControl, type RoutesRow } from "../../account/useMachineRoutes";
 import { showToast } from "../../app/toast/toastStore";
-import { SettingsSelect, SettingsToggle } from "../primitives";
-import { FreeSpaceMeter } from "../health/healthCharts";
+import { ModernRow, ModernRows, SettingsMore, SettingsMoreRow, SettingsSelect, SettingsToggle } from "../primitives";
 import { formatStorageBytes } from "../../../../shared/formatting";
-import { freeSpaceLevel } from "../storage/storageView";
-import { SingleMachineUpdateRow } from "../general/MachineUpdateRows";
+import { KeepAwakeSection } from "../KeepAwakeSection";
+import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
 import { machineRouteNeedsUpdate, routedPageFor, machineSectionAvailable, type SettingsMachinePage } from "../SettingsMachinesNav";
+import { DefaultProjectsFolderRow } from "./DefaultProjectsFolderRow";
 import { osLabel, platformWord, type MachineFacts } from "./machineFacts";
 import { useSettingsMachines } from "./settingsMachinesContext";
 import type { useThisComputerFacts } from "./useThisComputerFacts";
@@ -39,6 +19,7 @@ import { MachineCapabilitiesArea, MachinePreferenceRow } from "./machineSeams";
 import { MachineMemoryPanel } from "../../machineStress/MachineMemoryPanel";
 import { MachineWorkCopies } from "./MachineWorkCopies";
 import { MachineOnThisComputer } from "./MachineOnThisComputer";
+import { TerminalShellRow } from "./TerminalShellRow";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
 import {
@@ -60,11 +41,11 @@ import { useOptionalWebWorkspace } from "../../../webclient/workspace/WebWorkspa
 import { isWebClientMode } from "../../../lib/webClientMode";
 
 /**
- * Everything Settings knows or can change about one machine, in four groups
- * of same-size rows. A row is a control that acts on this machine (through
- * its pin), a link to where the setting lives, or — when only that machine's
- * own ADE can change it — its value and "Change on that machine". Never an
- * empty page: what cannot be read says so.
+ * One computer's settings, in the shape every settings page has
+ * (docs/features/onboarding-and-settings/settings-map.md): the few things
+ * people change first, then what is on it, then the rest closed under "More"
+ * with each value visible. Every control acts on this computer through its own
+ * pin; what only that computer can change says so.
  */
 export function MachineSettings({
   scope,
@@ -82,15 +63,14 @@ export function MachineSettings({
   const { openMachine, openTab } = useSettingsMachines();
   const isThis = scope.isThisMachine;
   const computers = useAdeCloudLaneComputers();
+  const web = isWebClientMode();
   // Reachable through its own brain: pinned calls (or unpinned on the tab's own machine).
   const reach = machineSectionAvailable("routed", scope);
-  // The machine's own values (providers, restarts, update track, shell, load,
-  // keep awake) reach it through its machine route, which needs no project,
-  // so a project's stalled drive never holds them up (its copy of this
-  // repository only for an older ADE there).
+  // The computer's own values reach it through its machine route, which needs
+  // no project, so a project's stalled drive never holds them up (its copy of
+  // this repository only for an older DAEX there).
   const machineScope = useMemo(() => routedPageFor(scope), [scope]);
   const machineReach = machineScope != null && scope.online;
-  // The machine-route rows run on the routed scope, else on the page as it is.
   const machineRowScope = machineScope ?? scope;
   // Its load, capabilities and memory: through the machine route, or this computer's own brain.
   const canReach = machineReach || (reach && isThis);
@@ -100,124 +80,98 @@ export function MachineSettings({
     () => (isThis ? { ...scope, target: { kind: "this" as const }, pin: null } : routedPageFor(scope, "keep_awake")),
     [isThis, scope],
   );
-  const keepAwakeNeedsUpdate = !isThis && machineRouteNeedsUpdate(scope, "keep_awake");
   const mac = fact?.platform === "mac";
-  const elsewhere = <UnreachableHint isThis={isThis} />;
   const connection = fact?.connection ?? null;
   // "darwin-arm64" from a connection: the platform is already in `os`.
   const rawArch = isThis ? local.info?.arch ?? null : connection?.arch ?? null;
   const arch = rawArch ? rawArch.split("-").pop() ?? rawArch : null;
   const os = isThis ? osLabel(local.info?.platform) : platformWord(fact?.platform);
-  const runtime = isThis ? local.info?.localRuntime ?? null : null;
-  const serviceOk = runtime ? runtime.connectionState === "connected" && runtime.runtimeMode === "primary" : null;
   const projects = connection?.projects.filter((project) => project.catalogVisibility !== "system") ?? null;
+  const isCloud = machine != null && isAdeCloudProjectMachine(machine, computers);
+  const toolsReach = machineSectionAvailable("machine", scope);
 
   return (
     <div className="ade-mx-groups">
-      {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
-      <MachineOnThisComputer scope={scope} machine={machine} isMac={mac} />
-
-      {!(machine && isAdeCloudProjectMachine(machine, computers)) &&
-        <DefaultProjectsFolderRow key={scope.machineId} machineName={name} online={isThis || scope.online}
-          targetId={isThis ? null : connection?.target.id ?? scope.machineId} />}
-      <MachineGroup title="Updates">
-        <MachineRow icon={<ArrowsClockwise size={14} />} title="Version"
-          control={machine ? <SingleMachineUpdateRow machine={machine} name={name} /> : <RowValue>Unknown</RowValue>} />
-        <TrackRow scope={machineRowScope} fact={fact} reach={machineReach} onOpen={() => openTab("general", "update-track")} />
-        <AutoInstallRow isThis={isThis} onOpen={() => openTab("general", "auto-updates")} />
-      </MachineGroup>
-
-      <MachineGroup title="Chats and agents">
-        <MachineRow
-          icon={<Brain size={14} />}
-          title="AI tools"
-          value="Sign-ins, versions and settings"
-          control={machineSectionAvailable("machine", scope) ? <RowLink onClick={() => openMachine(scope.machineId, "agents")} /> : elsewhere}
-        />
-        <ContinueRow scope={machineRowScope} reach={machineReach} />
-        <ShellRow scope={machineRowScope} reach={machineReach} />
-      </MachineGroup>
-
-      <MachineGroup title={isThis ? "This machine" : "Machine"}>
-        <MachineRow
-          icon={<Gauge size={14} />}
-          title="Background service"
-          value={isThis
-            ? <><span className="kit-dot" data-state={serviceOk == null ? undefined : serviceOk ? "ok" : "crit"} aria-hidden />{serviceOk == null ? "Checking…" : serviceOk ? "Running" : "Not running"}</>
-            : <><span className="kit-dot" data-state={scope.online ? "ok" : undefined} aria-hidden />{scope.online ? `Connected${connection?.route ? ` over ${routeWord(connection.route.kind)}` : ""}` : "Not connected"}</>}
-          control={isThis ? <RowLink label="Advanced" onClick={() => openTab("advanced", "diagnostics")} /> : null}
-        />
-        <CliRow isThis={isThis} onOpen={() => openTab("advanced", "ade-cli")} />
+      <ModernRows>
         <KeepAwakeRow
           scope={keepAwakeScope ?? scope}
           reach={keepAwakeScope != null && scope.online}
-          needsUpdate={keepAwakeNeedsUpdate}
-          onOpen={isThis ? () => openTab("advanced", "keep-awake") : undefined}
+          needsUpdate={!isThis && machineRouteNeedsUpdate(scope, "keep_awake")}
         />
-        {mac ? (
-          <MachineRow
-            icon={<AppleLogo size={14} />}
-            title="Apple devices"
-            value="Xcode, simulators and their disk space"
-            control={reach ? <RowLink onClick={() => openMachine(scope.machineId, "apple")} /> : elsewhere}
+        <TerminalShellRow scope={machineRowScope} reach={machineReach} />
+        <ContinueRow scope={machineRowScope} reach={machineReach} />
+        {isThis && !web ? <AskBeforeQuitRow /> : null}
+        {!web ? <AiAppsRow machineKey={fact?.colorKey ?? null} name={name} isThis={isThis} onOpen={() => openTab("ade-mcp")} /> : null}
+        {!isCloud ? (
+          <DefaultProjectsFolderRow
+            key={scope.machineId}
+            machineName={name}
+            online={isThis || scope.online}
+            targetId={isThis ? null : connection?.target.id ?? scope.machineId}
           />
-        ) : null}
-        {/* Every machine can run the Android emulator, and its page follows the machine. */}
-        <MachineRow
-          icon={<AndroidLogo size={14} />}
-          title="Android devices"
-          value="SDK and emulator tools"
-          control={machineSectionAvailable("machine", scope) ? <RowLink onClick={() => openMachine(scope.machineId, "android")} /> : elsewhere}
-        />
-        <MachineRow
-          icon={<Cpu size={14} />}
-          title="System"
-          value={[os, arch].filter(Boolean).join(" · ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}
-          control={isThis && local.error.info ? <RowLink label="Retry" onClick={local.retry} /> : null}
-        />
-        {isThis && local.pressure && local.pressure.totalBytes > 0 ? (
-          <MachineRow
-            icon={<HardDrive size={14} />}
-            title="Disk"
-            value={`${formatStorageBytes(local.pressure.freeBytes, local.info?.platform)} free of ${formatStorageBytes(local.pressure.totalBytes, local.info?.platform)}`}
-            control={(
-              <span className="ade-mx-row-meter">
-                <FreeSpaceMeter freeBytes={local.pressure.freeBytes} totalBytes={local.pressure.totalBytes} level={freeSpaceLevel(local.pressure.freeBytes, local.pressure.totalBytes)} />
-              </span>
-            )}
-          />
-        ) : isThis && local.error.pressure ? (
-          <MachineRow
-            icon={<HardDrive size={14} />}
-            title="Disk"
-            value="Couldn't read"
-            control={<RowLink label="Retry" onClick={local.retry} />}
-          />
-        ) : null}
-        {projects ? (
-          <MachineRow
-            icon={<FolderSimple size={14} />}
-            title="Projects"
-            value={projects.length === 0 ? "None yet" : projects.slice(0, 3).map((project) => project.displayName).join(", ") + (projects.length > 3 ? ` and ${projects.length - 3} more` : "")}
-            control={projects.length > 0 ? <RowValue>{projects.length}</RowValue> : null}
-          />
-        ) : null}
-        {!isThis && connection?.target.hostname ? (
-          <MachineRow icon={<PlugsConnected size={14} />} title="Address" value={connection.target.hostname} />
         ) : null}
         {/* How often "Least loaded" sends new work here (kept in the account). */}
         <MachinePreferenceRow machineKey={fact?.colorKey ?? null} name={name} />
-      </MachineGroup>
+      </ModernRows>
 
-      {/* How busy the machine is and what it can run, from its own brain,
-          and the copies of other machines' work it holds. */}
-      <MachineCapabilitiesArea pin={machineRowScope.pin} reach={canReach} isThisMachine={isThis} />
-      {canReach ? (
-        <MachineGroup id="memory" title="Memory" padded>
-          <MachineMemoryPanel pin={machineRowScope.pin} machineName={name} />
-        </MachineGroup>
-      ) : null}
-      <MachineWorkCopies pin={scope.pin} reach={reach} isThisMachine={isThis} />
+      {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
+      <MachineOnThisComputer scope={scope} machine={machine} isMac={mac} />
+
+      <ModernRows>
+        <ModernRow
+          title="AI tools"
+          hint="Versions, sign-ins and settings on this computer"
+          control={toolsReach ? <OpenButton label="Open AI tools" onClick={() => openMachine(scope.machineId, "agents")} /> : <UnreachableHint isThis={isThis} />}
+        />
+        <ModernRow
+          title="Simulators"
+          hint={mac ? "iPhone and Android" : "Android"}
+          control={toolsReach ? <OpenButton label="Open simulators" onClick={() => openMachine(scope.machineId, "simulators")} /> : <UnreachableHint isThis={isThis} />}
+        />
+      </ModernRows>
+
+      <SettingsMore>
+        <ConnectionLine scope={scope} machine={machine} name={name} fact={fact} />
+        {canReach ? (
+          <SettingsMoreRow title="Load and what it can run" value="CPU, memory, builds, signed-in tools" sections>
+            <MachineCapabilitiesArea pin={machineRowScope.pin} reach={canReach} isThisMachine={isThis} />
+          </SettingsMoreRow>
+        ) : null}
+        {canReach ? (
+          <SettingsMoreRow title="What uses its memory" value="By project, lane and app">
+            <MachineMemoryPanel pin={machineRowScope.pin} machineName={name} />
+          </SettingsMoreRow>
+        ) : null}
+        <SettingsMoreRow title="About this computer" value={[os, arch].filter(Boolean).join(", ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}>
+          <ModernRows>
+            <ModernRow
+              title="System"
+              hint={[os, arch].filter(Boolean).join(", ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}
+              control={isThis && local.error.info ? <OpenButton word="Try again" label="Read the system again" onClick={local.retry} /> : null}
+            />
+            {isThis ? (
+              <ModernRow
+                title="Disk"
+                hint={local.pressure && local.pressure.totalBytes > 0
+                  ? `${formatStorageBytes(local.pressure.freeBytes, local.info?.platform)} free of ${formatStorageBytes(local.pressure.totalBytes, local.info?.platform)}`
+                  : local.error.pressure ? "Couldn't read" : "Checking…"}
+                control={local.error.pressure
+                  ? <OpenButton word="Try again" label="Read the disk again" onClick={local.retry} />
+                  : <OpenButton label="Open disk space" onClick={() => openTab("storage")} />}
+              />
+            ) : null}
+            {projects ? (
+              <ModernRow
+                title="Projects"
+                hint={projects.length === 0 ? "None yet" : projects.slice(0, 3).map((project) => project.displayName).join(", ") + (projects.length > 3 ? ` and ${projects.length - 3} more` : "")}
+              />
+            ) : null}
+            {!isThis && connection?.target.hostname ? <ModernRow title="Address" hint={connection.target.hostname} /> : null}
+          </ModernRows>
+        </SettingsMoreRow>
+        <MachineWorkCopies pin={scope.pin} reach={reach} isThisMachine={isThis} />
+      </SettingsMore>
+
       <MachineRemoveSection
         scope={scope}
         machine={machine}
@@ -226,6 +180,60 @@ export function MachineSettings({
         onRemoved={() => openMachine(null, "machines")}
       />
     </div>
+  );
+}
+
+/** How this app reaches the computer: its routes and the relay switch. */
+function ConnectionLine({ scope, machine, name, fact }: {
+  scope: SettingsMachinePage;
+  machine: ProjectMachine | null;
+  name: string;
+  fact: MachineFacts | undefined;
+}) {
+  const isThis = scope.isThisMachine;
+  const enabled = routesAvailable();
+  const [accountMachines, setAccountMachines] = useState<readonly AdeAccountMachine[]>(() => cachedAccountMachinesNow() ?? []);
+  const [localKey, setLocalKey] = useState<string | null>(null);
+  useEffect(() => onAccountMachinesRead(setAccountMachines), []);
+  useEffect(() => {
+    if (!isThis || !enabled) return undefined;
+    let stale = false;
+    void window.ade.account.getLocalMachineIdentity()
+      .then((identity) => { if (!stale) setLocalKey(identity.machineKey); })
+      .catch(() => {});
+    return () => { stale = true; };
+  }, [enabled, isThis]);
+  const account = accountMachines.find((entry) => (isThis
+    ? entry.machineKey === localKey
+    : entry.machineKey === fact?.colorKey || (machine?.deviceId != null && entry.deviceId === machine.deviceId))) ?? null;
+  const route = fact?.connection?.route ?? null;
+  const relayRoutedKeys = useMemo(
+    () => new Set(account && route?.kind === "relay" ? [account.machineKey] : []),
+    [account, route?.kind],
+  );
+  const row = useMemo<RoutesRow | null>(() => (account
+    ? { key: account.machineKey, name, thisMac: isThis, connected: isThis || scope.online, accountMachine: account }
+    : null), [account, isThis, name, scope.online]);
+  const routes = useMachineRoutesControl({
+    enabled,
+    rows: useMemo(() => (row ? [row] : []), [row]),
+    machines: accountMachines as AdeAccountMachine[],
+    relayRoutedKeys,
+    reloadMachines: async () => {
+      const read = await window.ade.account.listMachines();
+      if (read.state === "ok") setAccountMachines(read.machines);
+    },
+  });
+  if (!enabled || !row) return null;
+  const panel = routes.routesPanelFor(row);
+  if (!panel) return null;
+  return (
+    <>
+      <SettingsMoreRow title="Connection" value={isThis ? "How your other devices reach it" : scope.online ? (route ? `Connected over ${routeWord(route.kind)}` : "Connected") : "Not connected"}>
+        <div>{panel}</div>
+      </SettingsMoreRow>
+      {routes.relayDialog}
+    </>
   );
 }
 
@@ -328,17 +336,14 @@ function MachineRemoveSection({
       }
     };
     return (
-      <MachineGroup title="Account">
-        <MachineRow
-          icon={<Trash size={14} />}
+      <ModernRows>
+        <ModernRow
           title="Sign out and remove this computer"
-          value="Removes this computer from your devices and clears your account data here"
+          hint="Takes it off every device and clears your account data here."
           control={(
             <button
               type="button"
-              className="ade-modern-btn"
-              data-size="sm"
-              data-tone="danger"
+              className="ade-modern-btn ade-modern-btn-danger"
               disabled={busy}
               onClick={() => void handleRemoveThis()}
               data-testid="machine-settings-remove"
@@ -347,7 +352,7 @@ function MachineRemoveSection({
             </button>
           )}
         />
-      </MachineGroup>
+      </ModernRows>
     );
   }
 
@@ -420,19 +425,16 @@ function MachineRemoveSection({
   };
 
   return (
-    <MachineGroup title="Remove">
-      <MachineRow
-        icon={<Trash size={14} />}
-        title={canRemoveAccount ? "Remove from account" : "Remove from this computer"}
-        value={canRemoveAccount
-          ? "Signs it out, clears your account data there, and removes it on every device"
-          : "Removes this saved server from your list of computers here"}
+    <ModernRows>
+      <ModernRow
+        title={canRemoveAccount ? "Remove from your account" : "Remove from this list"}
+        hint={canRemoveAccount
+          ? "Signs it out, clears your account data there, and takes it off every device."
+          : "Only this computer forgets it."}
         control={(
           <button
             type="button"
-            className="ade-modern-btn"
-            data-size="sm"
-            data-tone="danger"
+            className="ade-modern-btn ade-modern-btn-danger"
             disabled={busy}
             onClick={() => void handleRemoveOther()}
             data-testid="machine-settings-remove"
@@ -441,80 +443,23 @@ function MachineRemoveSection({
           </button>
         )}
       />
-    </MachineGroup>
+    </ModernRows>
   );
 }
 
-// ── Layout ─────────────────────────────────────────────────────────────────
+// ── Small parts ────────────────────────────────────────────────────────────
 
-function MachineGroup({
-  id,
-  title,
-  padded = false,
-  children,
-}: {
-  /** The section's anchor (`#memory`). */
-  id?: string;
-  title: string;
-  /** Content that is a panel, not rows: padded inside the group's frame. */
-  padded?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <section id={id} className="ade-mx-group">
-      <h2 className="kit-eyebrow ade-mx-group-title">{title}</h2>
-      <div className={padded ? "ade-mx-group-rows p-3" : "ade-mx-group-rows"}>{children}</div>
-    </section>
-  );
-}
-
-export function MachineRow({
-  icon,
-  title,
-  value,
-  control,
-}: {
-  icon: ReactNode;
-  title: string;
-  value?: ReactNode;
-  control?: ReactNode;
-}) {
-  return (
-    <div className="ade-mx-srow">
-      <span className="ade-mx-srow-icon" aria-hidden>{icon}</span>
-      <span className="ade-mx-srow-text">
-        <span className="ade-mx-srow-title">{title}</span>
-        {value != null && value !== "" ? <span className="ade-mx-srow-value">{value}</span> : null}
-      </span>
-      <span className="ade-mx-srow-control">{control}</span>
-    </div>
-  );
-}
-
-function RowLink({ label = "Open", onClick }: { label?: string; onClick: () => void }) {
-  return (
-    <button type="button" className="ade-mx-srow-link" onClick={onClick}>
-      {label}
-      <CaretRight size={11} weight="bold" aria-hidden />
-    </button>
-  );
-}
-
-function RowHint({ children = "Change on that machine" }: { children?: ReactNode }) {
-  return <span className="ade-mx-srow-hint">{children}</span>;
+function OpenButton({ word = "Open", label, onClick }: { word?: string; label: string; onClick: () => void }) {
+  return <button type="button" className="ade-modern-btn" aria-label={label} onClick={onClick}>{word}</button>;
 }
 
 /**
- * A row this page cannot reach. Another machine: change it there. This
- * computer: the project tab is bound to another machine and this computer has
- * no checkout, so its routed calls have nowhere to go from this tab.
+ * A control this window cannot reach. Another computer: change it there. This
+ * one: the project tab is bound to another computer and this one has no
+ * checkout, so its routed calls have nowhere to go from this tab.
  */
 function UnreachableHint({ isThis }: { isThis: boolean }) {
-  return <RowHint>{isThis ? "Not from this project tab" : undefined}</RowHint>;
-}
-
-function RowValue({ children }: { children: ReactNode }) {
-  return <span className="ade-mx-srow-hint">{children}</span>;
+  return <span className="ade-modern-muted">{isThis ? "Not from this project tab" : "Change it on that computer"}</span>;
 }
 
 function routeWord(kind: string): string {
@@ -565,59 +510,14 @@ function usePinnedRead<T>(
 
 // ── Rows that read or change the machine ───────────────────────────────────
 
-function TrackRow({ scope, fact, reach, onOpen }: { scope: SettingsMachinePage; fact: MachineFacts | undefined; reach: boolean; onOpen: () => void }) {
-  const snapshot = useAutoUpdateSnapshot();
-  const available = isAdeAvailable(window.ade.ai?.getMachineUpdateTrack);
-  const [saved] = usePinnedRead(scope, !scope.isThisMachine && reach && available, (pin) => window.ade.ai.getMachineUpdateTrack(pin));
-  const track: UpdateTrack | null = scope.isThisMachine
-    ? snapshot.track?.selected ?? fact?.track ?? null
-    : saved?.track ?? fact?.track ?? null;
-  return (
-    <MachineRow
-      icon={<GitBranch size={14} />}
-      title="Update track"
-      value={scope.isThisMachine && snapshot.installMode === "manual" ? "Manual package" : track ? updateTrackLabel(track) : "Unknown"}
-      // Update track is account-wide and controlled from Settings › General
-      // when this install manages its own updates.
-      control={snapshot.installMode === "manual"
-        ? (scope.isThisMachine ? null : <RowHint />)
-        : <RowLink label={scope.isThisMachine ? "Change" : "Change in General"} onClick={onOpen} />}
-    />
-  );
-}
-
-function AutoInstallRow({ isThis, onOpen }: { isThis: boolean; onOpen: () => void }) {
-  const snapshot = useAutoUpdateSnapshot();
-  const [preferences, setPreferences] = useState<AutoUpdatePreferences | null>(null);
-  useEffect(() => {
-    if (!isThis) return undefined;
-    let cancelled = false;
-    void Promise.resolve()
-      .then(() => window.ade.updateGetPreferences())
-      .then((next) => {
-        if (!cancelled) setPreferences(next);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [isThis]);
-  return (
-    <MachineRow
-      icon={<ArrowClockwise size={14} />}
-      title="Install updates automatically"
-      value={isThis ? (snapshot.installMode === "manual" ? "Unavailable for this package" : preferences ? (preferences.automaticInstall ? "On" : "Off") : "…") : null}
-      control={isThis ? <RowLink label="Change" onClick={onOpen} /> : <RowHint />}
-    />
-  );
-}
-
+/** "Continue chats after restarts": each computer decides its own resumes. */
 function ContinueRow({ scope, reach }: { scope: SettingsMachinePage; reach: boolean }) {
   const available = isAdeAvailable(window.ade.ai?.getContinueAfterRestart);
   const can = available && (scope.isThisMachine || reach);
   const [value, setValue] = usePinnedRead(scope, can, (pin) => window.ade.ai.getContinueAfterRestart(pin));
   const [saving, setSaving] = useState(false);
-  const save = useCallback(async (next: boolean) => {
+  if (!available) return null;
+  const save = async (next: boolean) => {
     setSaving(true);
     setValue({ enabled: next });
     try {
@@ -628,49 +528,92 @@ function ContinueRow({ scope, reach }: { scope: SettingsMachinePage; reach: bool
     } finally {
       setSaving(false);
     }
-  }, [scope.pin, scope.isThisMachine, scope.machineName, setValue]);
+  };
   return (
-    <MachineRow
-      icon={<Robot size={14} />}
-      title="Continue chats after restarts"
-      value={value === undefined ? "…" : value === null ? "Unknown" : value.enabled ? "A chat picks up where it stopped" : "Chats stop at a restart"}
-      control={value ? (
-        <SettingsToggle label="Continue chats after restarts" checked={value.enabled} disabled={saving} onChange={(next) => void save(next)} />
-      ) : value === null && !scope.isThisMachine ? <RowHint /> : null}
+    <ModernRow
+      anchor="continue-after-restart"
+      title="Continue chats after a restart"
+      hint="After an update, a crash or a reboot, a chat picks up where it stopped. One that waits for your answer keeps waiting."
+      control={value === null
+        ? <UnreachableHint isThis={scope.isThisMachine} />
+        : <SettingsToggle label="Continue chats after a restart" checked={value?.enabled ?? true} disabled={!value || saving} onChange={(next) => void save(next)} />}
     />
   );
 }
 
-function ShellRow({ scope, reach }: { scope: SettingsMachinePage; reach: boolean }) {
-  const [settings, setSettings] = usePinnedRead<TerminalShellSettings>(scope, reach, (pin) => window.ade.pty.getShellSettings(pin));
-  const [saving, setSaving] = useState(false);
-  const AUTOMATIC = "__automatic__";
-  const options = settings
-    ? [
-        { value: AUTOMATIC, label: settings.automaticShell ? `Automatic (${settings.automaticShell.split(/[\\/]/).pop()})` : "Automatic" },
-        ...settings.shells.map((shell) => ({ value: shell.id, label: shell.label })),
-      ]
-    : [];
+/** Whether DAEX asks before it quits while agents work. The way back from the prompt's "Don't ask again". */
+function AskBeforeQuitRow() {
+  const api = window.ade?.app;
+  const [ask, setAsk] = useState<boolean | null>(null);
+  useEffect(() => {
+    let stale = false;
+    void api?.getAskBeforeQuit?.()
+      .then((value) => { if (!stale) setAsk(value); })
+      .catch(() => { if (!stale) setAsk(true); });
+    return () => { stale = true; };
+  }, [api]);
+  if (!api?.setAskBeforeQuit) return null;
+  const change = (next: boolean) => {
+    setAsk(next);
+    void api.setAskBeforeQuit?.(next).then(setAsk).catch(() => {
+      setAsk(!next);
+      showToast({ tone: "error", title: "Couldn't save the setting" });
+    });
+  };
   return (
-    <MachineRow
-      icon={<TerminalWindow size={14} />}
-      title="Terminal shell"
-      value="What a new terminal opens"
-      control={settings ? (
-        <SettingsSelect
-          ariaLabel="Terminal shell"
-          value={settings.defaultShellId ?? AUTOMATIC}
-          options={options}
-          disabled={saving}
-          onChange={(next) => {
-            setSaving(true);
-            void window.ade.pty.setDefaultShell({ shellId: next === AUTOMATIC ? null : next }, scope.pin)
-              .then((result) => setSettings(result))
-              .catch((error: unknown) => showToast({ tone: "error", title: "Couldn't change the shell", message: plainErrorText(error, `${BRAND.NAME} couldn't change the shell.`, scope.isThisMachine ? null : scope.machineName) }))
-              .finally(() => setSaving(false));
-          }}
-        />
-      ) : settings === null ? <UnreachableHint isThis={scope.isThisMachine} /> : null}
+    <ModernRow
+      anchor="quit-confirmation"
+      title="Ask before quitting"
+      hint={`Asks while agents are working. ${BRAND.NAME} always warns you when quitting would stop them.`}
+      control={<SettingsToggle checked={ask ?? true} disabled={ask == null} onChange={change} label="Ask before quitting" />}
+    />
+  );
+}
+
+/** Whether AI apps outside DAEX may use this computer (`AdeMcpPage` holds the rest of DAEX MCP). */
+function AiAppsRow({ machineKey, name, isThis, onOpen }: { machineKey: string | null; name: string; isThis: boolean; onOpen: () => void }) {
+  const [status, setStatus] = useState<RemoteMcpStatus | null | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let stale = false;
+    // The account's, so this desktop's own brain answers for every computer: no pin.
+    void Promise.resolve()
+      .then(() => window.ade.remoteMcpCall<RemoteMcpStatus>("getStatus", undefined, null))
+      .then((next) => { if (!stale) setStatus(next); })
+      .catch(() => { if (!stale) setStatus(null); });
+    return () => { stale = true; };
+  }, []);
+  const entry = status?.machines.find((candidate) => (isThis ? candidate.isThisMachine : candidate.machineKey === machineKey)) ?? null;
+  const blocked = status === undefined ? "Checking…"
+    : status === null ? "Couldn't read this right now."
+      : !status.enabled ? `${BRAND.NAME} MCP is off.`
+        : !entry ? `${isThis ? "This computer" : name} isn't signed in to your account yet.`
+          : !entry.supported ? `Update ${BRAND.NAME} on ${isThis ? "this computer" : name} first.`
+            : null;
+  const change = async (included: boolean) => {
+    if (!entry) return;
+    setSaving(true);
+    try {
+      setStatus(await window.ade.remoteMcpCall<RemoteMcpStatus>("setMachineIncluded", { machineKey: entry.machineKey, included }, null));
+    } catch (error) {
+      showToast({ tone: "error", title: "Couldn't save the setting", message: plainErrorText(error, `${BRAND.NAME} couldn't change ${entry.name}.`, entry.name) });
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <ModernRow
+      anchor="ade-mcp-computers"
+      title="AI apps can use it"
+      hint={blocked ?? (entry?.included && !isAnswering(entry)
+        ? machineState(entry, status?.relayTurnedOff === true).detail
+        : "ChatGPT, Claude and other apps you connected can start work here.")}
+      control={(
+        <>
+          {status && !status.enabled ? <OpenButton word="Set up" label={`Open ${BRAND.NAME} MCP`} onClick={onOpen} /> : null}
+          <SettingsToggle label="AI apps can use it" checked={entry?.included === true && status?.enabled === true} disabled={blocked != null || saving} onChange={(next) => void change(next)} />
+        </>
+      )}
     />
   );
 }
@@ -681,81 +624,57 @@ const KEEP_AWAKE_LABEL: Record<KeepAwakeLevel, string> = {
   "lid-closed": "Even with the lid closed",
 };
 
-function KeepAwakeRow({ scope, reach, needsUpdate, onOpen }: { scope: SettingsMachinePage; reach: boolean; needsUpdate: boolean; onOpen?: () => void }) {
+/**
+ * Keep awake. This computer opens to every choice (`KeepAwakeSection`: the
+ * lid, the battery, the system's own sleep timer); another one takes the
+ * level here, because its lid mode needs that Mac's own password.
+ */
+function KeepAwakeRow({ scope, reach, needsUpdate }: { scope: SettingsMachinePage; reach: boolean; needsUpdate: boolean }) {
   const [snapshot, setSnapshot] = usePinnedRead<KeepAwakeSnapshot>(scope, reach || scope.isThisMachine, (pin) => window.ade.keepAwakeGet(pin));
   const [saving, setSaving] = useState(false);
-  if (needsUpdate) {
-    return <MachineRow icon={<Coffee size={14} />} title="Keep awake" control={<RowHint>{`Update ${BRAND.NAME} on ${scope.machineName}`}</RowHint>} />;
+  const title = "Keep awake while agents work";
+  if (scope.isThisMachine) {
+    return (
+      <SettingsMoreRow title={title} value={snapshot ? KEEP_AWAKE_LABEL[snapshot.preferences.level] : snapshot === null ? "Couldn't read" : "…"} entryIds={["general.keep-awake"]}>
+        <SettingsMachineScopeProvider scope={scope}>
+          <KeepAwakeSection onLevel={setSnapshot} />
+        </SettingsMachineScopeProvider>
+      </SettingsMoreRow>
+    );
   }
-  if (snapshot === undefined) {
-    return <MachineRow icon={<Coffee size={14} />} title="Keep awake" value="…" />;
+  if (needsUpdate) return <ModernRow anchor="keep-awake" title={title} hint={`Update ${BRAND.NAME} on ${scope.machineName} to change this here.`} />;
+  if (!snapshot || snapshot.platform === "other") {
+    return (
+      <ModernRow
+        anchor="keep-awake"
+        title={title}
+        hint={snapshot === undefined ? "Checking…" : snapshot ? "That computer can't do this." : null}
+        control={snapshot === null ? <UnreachableHint isThis={false} /> : null}
+      />
+    );
   }
-  if (snapshot === null || snapshot.platform === "other") {
-    return <MachineRow icon={<Coffee size={14} />} title="Keep awake" value={snapshot ? `Not available on ${scope.isThisMachine ? "this machine" : "that machine"}` : "Unknown"} control={snapshot || scope.isThisMachine ? null : <RowHint />} />;
-  }
-  // The lid-closed level needs the Mac's own password prompt, so it is set
-  // from that Mac's page (Behaviour) rather than from a compact row.
   const levels: KeepAwakeLevel[] = ["never", "while-away"];
   if (snapshot.preferences.level === "lid-closed") levels.push("lid-closed");
   return (
-    <MachineRow
-      icon={<Coffee size={14} />}
-      title="Keep awake"
-      value={snapshot.levelError ?? "So agents keep working"}
+    <ModernRow
+      anchor="keep-awake"
+      title={title}
+      hint={snapshot.levelError ?? "A sleeping computer pauses every agent."}
       control={(
-        <span className="ade-mx-srow-pair">
-          <SettingsSelect
-            ariaLabel="Keep awake"
-            value={snapshot.preferences.level}
-            options={levels.map((level) => ({ value: level, label: KEEP_AWAKE_LABEL[level] }))}
-            disabled={saving}
-            onChange={(level) => {
-              setSaving(true);
-              void window.ade.keepAwakeSetLevel(level, scope.pin)
-                .then((next) => setSnapshot(next))
-                .catch((error: unknown) => showToast({ tone: "error", title: "Couldn't change keep awake", message: plainErrorText(error, `${BRAND.NAME} couldn't change keep awake.`, scope.isThisMachine ? null : scope.machineName) }))
-                .finally(() => setSaving(false));
-            }}
-          />
-          {onOpen ? <RowLink label="More" onClick={onOpen} /> : null}
-        </span>
+        <SettingsSelect
+          ariaLabel="Keep awake"
+          value={snapshot.preferences.level}
+          options={levels.map((level) => ({ value: level, label: KEEP_AWAKE_LABEL[level] }))}
+          disabled={saving}
+          onChange={(level) => {
+            setSaving(true);
+            void window.ade.keepAwakeSetLevel(level, scope.pin)
+              .then((next) => setSnapshot(next))
+              .catch((error: unknown) => showToast({ tone: "error", title: "Couldn't change keep awake", message: plainErrorText(error, `${BRAND.NAME} couldn't change keep awake.`, scope.machineName) }))
+              .finally(() => setSaving(false));
+          }}
+        />
       )}
-    />
-  );
-}
-
-function CliRow({ isThis, onOpen }: { isThis: boolean; onOpen: () => void }) {
-  const [status, setStatus] = useState<Awaited<ReturnType<typeof window.ade.adeCli.getStatus>> | null>(null);
-  const [statusError, setStatusError] = useState(false);
-  const [reloadKey, setReloadKey] = useState(0);
-  useEffect(() => {
-    if (!isThis || !isAdeAvailable(window.ade.adeCli?.getStatus)) return undefined;
-    let cancelled = false;
-    setStatusError(false);
-    void Promise.resolve()
-      .then(() => window.ade.adeCli.getStatus())
-      .then((next) => {
-        if (!cancelled) setStatus(next);
-      })
-      .catch(() => {
-        if (!cancelled) setStatusError(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isThis, reloadKey]);
-  const installed = status?.terminalInstalled;
-  return (
-    <MachineRow
-      icon={<Terminal size={14} />}
-      title={`${BRAND.CLI} command`}
-      value={isThis ? (status ? (installed ? "In your Terminal" : "Agents only — not in your Terminal") : statusError ? "Couldn't check" : "…") : null}
-      control={isThis ? (
-        <span className="inline-flex items-center gap-2">
-          {statusError ? <RowLink label="Retry" onClick={() => setReloadKey((key) => key + 1)} /> : null}
-          <RowLink label="Advanced" onClick={onOpen} />
-        </span>
-      ) : <RowHint />}
     />
   );
 }

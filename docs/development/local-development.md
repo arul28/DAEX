@@ -545,7 +545,7 @@ apps/desktop/release-alpha/ADE-Alpha-local.zip
 ```
 
 Beta is not a local build; it is an update track of the normal install
-(Settings > About > Updates), built by `.github/workflows/beta.yml`. To build one
+(Settings > Updates, on the first page), built by `.github/workflows/beta.yml`. To build one
 branch once: `gh workflow run beta.yml -f preview_ref=<branch>`. See
 [Update tracks](../features/onboarding-and-settings/desktop-auto-update.md#update-tracks-stable-and-beta).
 

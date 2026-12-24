@@ -1260,6 +1260,55 @@ export function checkProjectFlowNoRawHex(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/** Cards whose anchor is built from an id, so no file has it as one string. */
+const BUILT_SETTINGS_ANCHOR = /^ai-provider-/;
+
+/**
+ * Every setting sits on a page that fits it (the table in `settings-map.md`),
+ * and the card its link and its search result point at is really drawn.
+ */
+export function checkSettingsMap(root = DEFAULT_ROOT) {
+  const manifestRel = "apps/desktop/src/shared/settingsManifest.ts";
+  const mapRel = "docs/features/onboarding-and-settings/settings-map.md";
+  const manifest = fs.readFileSync(path.join(root, manifestRel), "utf8");
+  const map = fs.readFileSync(path.join(root, mapRel), "utf8");
+  const errors = [];
+
+  const pages = new Map();
+  for (const [, id, scopes] of map.matchAll(/^\| `([\w-]+)` \|.*\| ([^|]*) \|$/gm)) {
+    pages.set(id, new Set([...scopes.matchAll(/`([\w-]+)`/g)].map((match) => match[1])));
+  }
+  const tabs = /SETTINGS_TAB_IDS = \[([\s\S]*?)\] as const/.exec(manifest)?.[1].replace(/\/\/.*$/gm, "") ?? "";
+  const tabIds = [...tabs.matchAll(/"([\w-]+)"/g)].map((match) => match[1]);
+  for (const tab of tabIds) if (!pages.has(tab)) errors.push(`${mapRel}: add a row for the settings page \`${tab}\`.`);
+  for (const page of pages.keys()) if (!tabIds.includes(page)) errors.push(`${mapRel}: \`${page}\` is not a settings page any more.`);
+
+  const start = manifest.indexOf("export const SETTINGS_ENTRIES");
+  const entries = manifest.slice(start, manifest.indexOf("\n];", start)).split(/\n {2}\{\r?\n/).slice(1).flatMap((block) => {
+    const read = (key) => new RegExp(`^ {4}${key}: "([^"]+)"`, "m").exec(block)?.[1];
+    const entry = { id: read("id"), tab: read("tab"), anchor: read("anchor"), scope: read("scope") };
+    return entry.id && entry.tab && entry.anchor && entry.scope ? [entry] : [];
+  });
+  if (entries.length < 100) return [...errors, `${manifestRel}: only ${entries.length} settings could be read, so this check no longer sees the list.`];
+
+  const renderer = path.join(root, "apps/desktop/src/renderer");
+  const cards = new Set();
+  for (const file of fs.readdirSync(renderer, { recursive: true })) {
+    if (!/\.tsx?$/.test(file) || /\.test\.|browserMock|settingsManifest\.ts$/.test(file)) continue;
+    for (const [, text] of fs.readFileSync(path.join(renderer, file), "utf8").matchAll(/"([a-z][\w-]+)"/g)) cards.add(text);
+  }
+  for (const { id, tab, anchor, scope } of entries) {
+    const allowed = pages.get(tab);
+    if (allowed && !allowed.has(scope)) {
+      errors.push(`${manifestRel}: ${id} has scope "${scope}", which does not fit the page \`${tab}\`. Find its page in ${mapRel}.`);
+    }
+    if (!BUILT_SETTINGS_ANCHOR.test(anchor) && !cards.has(anchor)) {
+      errors.push(`${manifestRel}: ${id} links to #${anchor}, but no card has that anchor.`);
+    }
+  }
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1284,6 +1333,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosNoConfirmationDialogs(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
+    ...checkSettingsMap(root),
   ];
 }
 

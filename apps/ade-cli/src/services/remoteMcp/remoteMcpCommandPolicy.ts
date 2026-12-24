@@ -528,7 +528,7 @@ const ANDROID_RESTART_ADB_REASON =
   "Only the person restarts adb: Restart adb and start in the Android pane, or `daex android start --restart-adb` in a terminal on that machine.";
 const ANDROID_SDK_REASON =
   "Only the user installs the Android SDK and accepts Google's licences, in the DAEX desktop app on that machine: "
-  + "the setup card in the Android tool, or Settings › Android devices. System images: the device picker's System images.";
+  + "the setup card in the Android tool, or Settings › Simulators › Android emulators. System images: the device picker's System images.";
 /**
  * Service credential actions, by domain; `true` means every action. The CLI
  * runs full access as `cto`, which these actions otherwise allow.

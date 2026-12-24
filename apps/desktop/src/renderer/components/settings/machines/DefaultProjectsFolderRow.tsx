@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { FolderSimple } from "@phosphor-icons/react";
 import { ProjectFolderPicker } from "../../projects/ProjectFolderPicker";
 import { MiddleTruncatedPath, welcomeDisplayPath } from "../../projects/projectPathText";
+import { ModernRow } from "../primitives";
 
 export function DefaultProjectsFolderRow({
   machineName,
@@ -61,53 +61,28 @@ export function DefaultProjectsFolderRow({
   };
 
   return (
-    <section className="ade-mx-group">
-      <h2 className="kit-eyebrow ade-mx-group-title">Default projects folder</h2>
-      <div className="ade-mx-group-rows">
-        <div className="ade-mx-srow">
-          <span className="ade-mx-srow-icon" aria-hidden>
-            <FolderSimple size={15} />
+    <>
+      <ModernRow
+        title="New projects go in"
+        hint={(
+          <span role="status">
+            {!online ? "Offline"
+              : error ? "Couldn't read the folder. Check this computer and the folder's permissions."
+                : folder ? <span className="font-mono"><MiddleTruncatedPath path={welcomeDisplayPath(folder)} title={folder} /></span>
+                  : "Checking…"}
           </span>
-          <span className="ade-mx-srow-text">
-            <span className="ade-mx-srow-title font-mono">
-              {!online
-                ? "Offline"
-                : folder
-                  ? <MiddleTruncatedPath path={welcomeDisplayPath(folder)} title={folder} />
-                  : error
-                    ? "Folder unavailable"
-                    : "Checking..."}
-            </span>
-            <span className="ade-mx-srow-value" role="status">
-              {error
-                ? "Check this computer and folder permissions."
-                : "New projects and downloads go here. Existing projects stay where they are."}
-            </span>
-          </span>
-          <span className="ade-mx-srow-control">
-            <button
-              type="button"
-              className="kit-btn kit-btn-ghost"
-              data-size="sm"
-              title="Reset to default"
-              aria-label="Reset to default folder"
-              disabled={!online || busy}
-              onClick={() => void save(null)}
-            >
+        )}
+        control={(
+          <>
+            <button type="button" className="ade-modern-btn" data-variant="ghost" aria-label="Reset to the default folder" disabled={!online || busy} onClick={() => void save(null)}>
               Reset
             </button>
-            <button
-              type="button"
-              className="kit-btn"
-              data-size="sm"
-              disabled={!online || busy}
-              onClick={() => setOpen(true)}
-            >
+            <button type="button" className="ade-modern-btn" disabled={!online || busy} onClick={() => setOpen(true)}>
               Change
             </button>
-          </span>
-        </div>
-      </div>
+          </>
+        )}
+      />
       <ProjectFolderPicker
         open={open && online}
         onOpenChange={setOpen}
@@ -116,6 +91,6 @@ export function DefaultProjectsFolderRow({
         targetId={targetId}
         onSelect={(dir) => void save(dir)}
       />
-    </section>
+    </>
   );
 }

@@ -882,13 +882,12 @@ guests) update and restart a machine from anywhere. One run per process
   refusal for the exact version it runs at launch (also after a fast layer),
   so a refused switch to an older track still shows.
 - **Stop waiting.** A row that waits on an update offers "Stop waiting"
-  (Settings › General and Account rows; the Connections row menu, and the row
+  (Settings › Your computers; the Connections row menu, and the row
   itself after 2 minutes; on the phone, Settings machine updates and the
   update gate). It forgets this computer's attempt, ends a
   canary-first rollout that waits on that machine, and does not stop an
   install that already runs there.
-- **Where.** Settings › General update rows, **Update other machines** on the
-  Account page, `MachinesBehindBanner`, and this computer's restart dialog; all
+- **Where.** Settings › Your computers, `MachinesBehindBanner`, and this computer's restart dialog; all
   share `components/remoteTargets/machineUpdates.ts`. The web client sends the
   same sync command as the phone (`webclient/adapter/federated.ts`), and the
   CLI runs `daex update` on its own machine only.

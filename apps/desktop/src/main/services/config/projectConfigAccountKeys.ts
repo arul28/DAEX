@@ -193,7 +193,7 @@ const AI_KEYS: readonly MovedKeySpec[] = [
     ["claudePluginUiEnabled", "Claude plugin UI"],
     ["promptSuggestionsEnabled", "Prompt suggestions"],
     ["codexPromptSuggestionsEnabled", "Codex prompt suggestions"],
-    ["smartDecisionsEnabled", "Smart decisions"],
+    ["smartDecisionsEnabled", "Smart helper"],
     ["smartChatStatusEnabled", "Smart chat status"],
     ["smartSettleNudgeEnabled", "Settle nudges"],
     ["smartPaletteEnabled", "Smart palette"],

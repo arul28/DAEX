@@ -1743,9 +1743,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex android sdk status --json",
     },
     installSdk: {
-      description: "Start the guided Android SDK install. User-only: the DAEX desktop app sends it (the setup card, or Settings › Android devices); an agent and a terminal are refused. Every licence the install needs must be named in acceptedLicenseIds; surface names where the user accepted them. Progress arrives as android.sdk.install events.",
+      description: "Start the guided Android SDK install. User-only: the DAEX desktop app sends it (the setup card, or Settings › Simulators › Android emulators); an agent and a terminal are refused. Every licence the install needs must be named in acceptedLicenseIds; surface names where the user accepted them. Progress arrives as android.sdk.install events.",
       ...deviceInput({ acceptedLicenseIds: "string[]", "sdkRoot?": "string", "includeAndroidCli?": "boolean", "surface?": "\"setup-card\" | \"settings\"" }),
-      example: "Desktop app only: the setup card, or Settings › Android devices. A terminal is refused.",
+      example: "Desktop app only: the setup card, or Settings › Simulators › Android emulators. A terminal is refused.",
     },
     cancelSdkInstall: {
       description: "Stop the running Android SDK install. Finished parts stay; the partial download is kept for the next install. User-only: the DAEX desktop app sends it.",
@@ -2023,9 +2023,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run android_emulator.getMachinePreferences --json",
     },
     setMachinePreferences: {
-      description: "Change some of this machine's Android preferences; the others stay. Numbers are clamped (bitrate 100-20000 kbit/s, warning 1-100 GiB). User-only: Settings › Android devices sends it. Emits android.preferences.changed.",
+      description: "Change some of this machine's Android preferences; the others stay. Numbers are clamped (bitrate 100-20000 kbit/s, warning 1-100 GiB). User-only: Settings › Simulators › Android emulators sends it. Emits android.preferences.changed.",
       input: "object { tapRings?: boolean, keyBadges?: boolean, autoRecordAgentInput?: boolean, recordingsWarnBytes?: number, remoteBitrateKbpsCap?: number }",
-      example: "Desktop app only: Settings › Android devices. A terminal is refused.",
+      example: "Desktop app only: Settings › Simulators › Android emulators. A terminal is refused.",
     },
     recordList: {
       description: "List the lane's recordings, the running one first.",

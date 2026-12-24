@@ -3,6 +3,7 @@ import {
   ArrowSquareOut,
   ArrowsClockwise,
   ClockCountdown,
+  Desktop,
   DotsThree,
   GitBranch,
   Hourglass,
@@ -24,7 +25,8 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
-import { ModernPage, ModernRows, ModernSection } from "../settings/primitives";
+import { ModernRows, ModernSection, SettingsMore, SettingsMoreRow } from "../settings/primitives";
+import { useAccountMachines } from "../../lib/account";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
 import { Banner } from "../ui/notice";
 import { confirmDialog } from "../ui/dialog";
@@ -91,7 +93,7 @@ import "./sharingSettings.css";
  *   once; that computer drops the guest at its next grant read).
  * - "Lanes shared with you": the shares given to this account (an account
  *   call, no project needed), with Accept, Open and Leave.
- * - "Default access": where the share sheet starts for a new person.
+ * - "Default access", under More: where the share sheet starts for a new person.
  */
 
 type ListState<T> = { status: "loading" | "ready" | "error"; data: T | null; problem: LaneShareProblem | null };
@@ -204,6 +206,8 @@ function LanesYouShared() {
   const pinRef = React.useRef(pin);
   pinRef.current = pin;
   const revokePending = useLaneShareStore((s) => s.revokePending);
+  const { machines } = useAccountMachines(true);
+  const machineNames = React.useMemo(() => new Map(machines.map((machine) => [machine.machineKey, machine.name])), [machines]);
   const [state, setState] = React.useState<ListState<LaneShareGivenEntry[]>>({ status: "loading", data: null, problem: null });
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
@@ -417,6 +421,7 @@ function LanesYouShared() {
                   <SharedByMeRow
                     key={entry.grantId}
                     entry={entry}
+                    computer={entry.machineKey ? machineNames.get(entry.machineKey) ?? null : null}
                     revokePending={revokePending[entry.grantId] === true}
                     onMenu={(point) => setMenu({ point, entry })}
                   />
@@ -456,8 +461,10 @@ function LanesYouShared() {
 }
 
 /** One person you shared a lane with: who and which lane on the left, what they hold under it, actions on the right. */
-function SharedByMeRow({ entry, revokePending, onMenu }: {
+function SharedByMeRow({ entry, computer, revokePending, onMenu }: {
   entry: LaneShareGivenEntry;
+  /** The name of the computer that holds the lane. */
+  computer: string | null;
   revokePending: boolean;
   onMenu: (point: ContextMenuState) => void;
 }) {
@@ -485,6 +492,7 @@ function SharedByMeRow({ entry, revokePending, onMenu }: {
         <Facts
           parts={[
             <Fact key="lane" icon={<GitBranch size={11} weight="bold" aria-hidden />}><span className="ade-shr-lane" title={entry.laneLabel ?? undefined}>{entry.laneLabel ?? "Lane"}</span></Fact>,
+            computer ? <Fact key="computer" icon={<Desktop size={11} aria-hidden />}><span title={`The lane is on ${computer}`} data-ph-mask="">{computer}</span></Fact> : null,
             presence ? <Fact key="presence" tone={here ? "live" : undefined}>{presence}</Fact> : null,
             entry.endsAt != null ? <Fact key="end" icon={<ClockCountdown size={11} aria-hidden />}>{formatLaneShareEnd(entry.endsAt)}</Fact> : null,
             usage ? <span className="ade-shr-num">{usage}</span> : null,
@@ -775,16 +783,18 @@ function DefaultAccess() {
     : null;
   // The older fourth level, kept as saved until a role is picked.
   const legacy = draft?.preset === "comment"
-    ? "Legacy Comment mode. Pick Feedback to include drafts."
-    : draft?.preset === "custom" ? "Custom rights configured below. Pick a role to reset." : null;
+    ? "An older level: comments only. Pick Feedback to add drafts."
+    : draft?.preset === "custom" ? "Your own set of rights, below. Pick a level to start over." : null;
+  const savedRole = laneShareRoleOf(defaults.preset);
 
   return (
-    <ModernSection
-      group="Sharing"
-      anchor="sharing-defaults"
+    <SettingsMoreRow
       title="Default access"
-      hint="Default role for new shares."
+      value={!loaded ? "Checking…" : savedRole === "custom" ? "Your own set of rights" : laneShareRoleLabel(savedRole)}
+      entryIds={["sharing.defaults"]}
+      anchor="sharing-defaults"
     >
+      <p className="ade-modern-muted">What a new person starts with. You can change it on each share.</p>
       {!draft ? <p className="ade-modern-muted">Loading…</p> : (
         <div className="ade-shr-defaults" data-testid="sharing-defaults">
           <div className="ade-shr-defaults-pick">
@@ -837,18 +847,20 @@ function DefaultAccess() {
           </div>
         </div>
       )}
-    </ModernSection>
+    </SettingsMoreRow>
   );
 }
 
 export function SharingSettingsPage() {
   // Each section carries its own anchor, so search and links (`#sharing-with-me`) land on it.
   return (
-    <ModernPage>
+    <div className="ade-settings-stack">
       <RequestsForYou />
       <LanesYouShared />
       <LanesSharedWithYou />
-      <DefaultAccess />
-    </ModernPage>
+      <SettingsMore>
+        <DefaultAccess />
+      </SettingsMore>
+    </div>
   );
 }

@@ -340,7 +340,7 @@ the first `session.list` page (the cross-machine read uses `limit: 200`,
 
 ## Releasing what settled chats were using
 
-Settings › Lanes › "Release what settled chats were using" (off by default,
+Settings › Lanes & pull requests › "Release what settled chats were using" (off by default,
 machine-wide, `<ADE home>/session-lifecycle.json`). Once every live chat in a
 lane has been settled for five minutes (`settledLaneReleaseService.ts`), DAEX
 powers off simulators and emulators those chats' agents booted, stops dev

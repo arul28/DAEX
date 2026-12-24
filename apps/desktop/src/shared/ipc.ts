@@ -892,7 +892,7 @@ export const IPC = {
   androidEmulatorCancelSdkInstall: "ade.androidEmulator.cancelSdkInstall",
   androidEmulatorGetSdkInstallState: "ade.androidEmulator.getSdkInstallState",
   androidEmulatorSetSdkPath: "ade.androidEmulator.setSdkPath",
-  // Rec: the machine's Android preferences (Settings › Android devices).
+  // Rec: the machine's Android preferences (Settings › Simulators › Android emulators).
   androidEmulatorGetMachinePreferences: "ade.androidEmulator.getMachinePreferences",
   androidEmulatorSetMachinePreferences: "ade.androidEmulator.setMachinePreferences",
   androidEmulatorEvent: "ade.androidEmulator.event",

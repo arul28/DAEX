@@ -14,6 +14,7 @@ import type {
   RemoteRuntimeTargetRoute,
   RemoteRuntimeTargetRouteSource,
   RemoteRuntimeUpdateBlock,
+  UpdateWaitingFor,
 } from "../../../shared/types";
 import { isTailnetHostname } from "../../../shared/tailnet";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
@@ -785,6 +786,9 @@ export type ConnectedMachine = {
   updateInstallMode?: RemoteRuntimeConnectionStatus["updateInstallMode"];
   /** Whether automatic update installation is enabled on that machine; undefined on older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** See `RemoteRuntimeConnectResult.updateReadyVersion` and `updateWaitingFor`. */
+  updateReadyVersion?: string | null;
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   /** See `RemoteRuntimeConnectionStatus.hostStartedAt`. */
   hostStartedAt?: number | null;
@@ -806,6 +810,8 @@ export function connectedMachineFromConnection(connection: RemoteRuntimeConnecti
     arch: connection.arch ?? connection.target.lastSeenArch ?? null,
     updateInstallMode: connection.updateInstallMode,
     automaticInstall: connection.automaticInstall,
+    updateReadyVersion: connection.updateReadyVersion,
+    updateWaitingFor: connection.updateWaitingFor,
     downloadUrl: connection.downloadUrl,
     hostStartedAt: connection.hostStartedAt ?? null,
     hostUpdateBlock: connection.hostUpdateBlock ?? null,

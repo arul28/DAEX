@@ -475,7 +475,7 @@ tool if the connected machine supports it.
 
 ### From an iPhone
 
-Tap the connection in the Hub or open Settings → Machines. Choose **Open a
+Tap the connection in the Hub or open Settings → Your computers. Choose **Open a
 screen** on a connected computer, select a screen type where available and
 pick a lane. Machines can search by computer, installation or project. The
 screen picker reads active displays once per running project, for up to

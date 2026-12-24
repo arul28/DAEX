@@ -168,6 +168,22 @@ export function patchDaexVoiceByoStatus(
   void refreshDaexVoiceStatus(true);
 }
 
+/** Whether the first status read still runs: until it ends, a null status says nothing about the plan. */
+export function useDaexVoiceStatusPending(): boolean {
+  const [pending, setPending] = useState(() => !cached && Boolean(window.ade?.voice?.getStatus));
+  useEffect(() => {
+    if (!pending) return undefined;
+    let cancelled = false;
+    void refreshDaexVoiceStatus(false).then(() => {
+      if (!cancelled) setPending(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pending]);
+  return pending;
+}
+
 /** Shared, cache-backed hook for DAEX Voice eligibility & BYO key state. */
 export function useDaexVoiceStatus(enabled: boolean): DaexVoiceStatusResult | null {
   const [status, setStatus] = useState<DaexVoiceStatusResult | null>(() => cached?.value ?? null);

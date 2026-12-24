@@ -1,0 +1,94 @@
+# Settings map
+
+Where each setting goes, and how a settings page is built. Read this before
+you add, move or rename a setting. `node scripts/check-repo-invariants.mjs`
+fails when an entry in `apps/desktop/src/shared/settingsManifest.ts` does not
+fit the table below.
+
+## Find the page
+
+Ask "what THING does this setting change?". Do not ask "where is the value
+stored?".
+
+1. One computer (its shell, its sleep, its restart): **Your computers**, on the
+   page of that computer. Never on a page about something else.
+2. How DAEX looks or reaches the person: **You**.
+3. How agents talk, what runs them, or what they may use: **Agents**.
+4. A project, its lanes or its disk space: **Projects**.
+5. Repair, reset, or rarely opened: **More**.
+
+One setting has one home. Another page may link to it with
+`settingsRouteFor("<entry id>")`, but it does not draw a second control.
+
+## Pages
+
+`Scopes` are the values of `scope` that an entry on the page may have.
+
+| Page id | Name | What goes here | Scopes |
+| --- | --- | --- | --- |
+| `general` | Account & updates | The account, what needs the person, and updates for every computer. | `account`, `machine` |
+| `machines` | Your computers | The one list of computers, and every setting that belongs to one computer. | `account`, `machine` |
+| `ade-cloud` | DAEX Cloud | The plan, cloud computers and lanes, and the sign-ins they use. | `account` |
+| `appearance` | Appearance | Theme, fonts, zoom and terminal text. Not how a chat looks. | `machine` |
+| `notifications` | Notifications | What DAEX tells the person, where, and when it stays quiet. | `account`, `machine` |
+| `keyboard` | Keyboard | Shortcuts, Quick slots, the quick prompt and screen capture. | `machine` |
+| `stats` | Usage | What the person uses and spends, and the most that agents may spend. | `account`, `account-repo` |
+| `chat` | Chat | How chats look, and what helps while the person types. | `account`, `machine`, `account-repo`, `machine-repo` |
+| `voice` | Voice | Voice calls and dictation. | `account` |
+| `agents` | Providers | Each AI provider: its sign-in, keys, models and permissions. | `account`, `machine` |
+| `integrations` | Integrations | Apps and services that agents use: GitHub, Linear, Jira, connected apps, MCP servers. | `account`, `machine`, `account-repo`, `machine-repo` |
+| `ade-mcp` | DAEX MCP | AI apps outside DAEX that use DAEX. | `account`, `machine` |
+| `passwords` | Passwords & Secrets | Logins, codes, passkeys and secrets. | `account` |
+| `browser` | Browser | Where links open, and what agents may do in the DAEX browser. | `machine`, `machine-repo` |
+| `projects` | Your projects | Every project on the account, its copies, and import from another app. | `account`, `machine` |
+| `location` | This project | The open project: its name, its place, its files and its checks. | `account-repo`, `machine-repo`, `machine` |
+| `lanes-git` | Lanes & pull requests | How a lane starts, what goes on a pull request, and what happens when it merges. | `account`, `machine`, `account-repo`, `machine-repo` |
+| `sharing` | Sharing | Who can open the person's lanes, and lanes shared with the person. | `account` |
+| `deleted` | Deleted & Archived | Lanes and chats to bring back. | `machine-repo` |
+| `storage` | Disk space | What takes room, and how to clear it: this project, all projects, the whole computer. | `machine-repo` |
+| `simulators` | Simulators | What recordings and the phone panes show, for iPhone and Android together. | `machine` |
+| `apple` | iPhone simulators | Xcode, simulators and runtimes on one Mac. | `machine`, `account-repo` |
+| `android` | Android emulators | The Android SDK and emulators on one computer. | `machine` |
+| `advanced` | Repair & reset | The background service, the command line, reports, database copies and reset. | `machine` |
+
+## Shape of a page
+
+`settings/primitives/SettingsLead.tsx` has the parts.
+
+1. **Top** (`SettingsLead`): one fact and one main button. Add a picture only
+   when it does a job: the person clicks it, drags it, or sees a choice in it.
+   A picture never moves by itself. For a page about one thing with a state
+   (a computer, the vault, where links open), pass `window` with a `SkyWindow`
+   (`settings/art/`): the drawn thing shows the state. No state, no picture.
+2. **Middle** (`ModernRows`): the few settings that people come for.
+3. **More** (`SettingsMore`, `SettingsMoreRow`): all other settings, closed.
+   Each line shows its value. Give the line the `entryIds` of the settings
+   inside it. A search result or a link then opens the line and scrolls to the
+   exact row, and marks it for 3 seconds (`.ade-settings-flash`).
+
+`SettingsSky` puts the person's background, or the colors of the theme, behind
+the top of every page. A page does not add its own background.
+
+Buttons and menus of the rows in one list make straight columns. A row without
+a button keeps the space empty.
+
+A choice that is not possible here stays visible, dimmed, with the reason.
+Never hide it without a word.
+
+## Add a setting
+
+1. Add the entry to `settingsManifest.ts`: `tab` from the table, the `label`
+   exactly as the row says it, and a new `anchor`.
+2. Put that anchor on the row (`<ModernRow anchor="…">`).
+3. Add to `keywords` the words that people say ("too loud", "disk full"), not
+   only our own words. Cmd-K, the sidebar and `daex settings find` use one
+   search (`shared/settingsSearch.ts`).
+4. When an agent may change it, add it to `shared/settingValues.ts`. Give it an
+   `ask` reason when it spends money, publishes, deletes work, changes the
+   computer or widens what agents may do: the person then gets a card first.
+5. Run `node apps/desktop/scripts/generate-ios-settings-catalog.mjs`. The iPhone
+   reads its labels from the result.
+
+When you move or rename a setting, keep its `id`. An old anchor goes in
+`LEGACY_HASH_ALIASES`, and an old page id in `LEGACY_TAB_ALIASES`, so old links
+still open.

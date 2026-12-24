@@ -1,10 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { CaretDown, ChatCircleText, Plus, Stack } from "@phosphor-icons/react";
+import { CaretDown, ChatCircleText, Plus } from "@phosphor-icons/react";
 import { COLORS } from "../lanes/laneDesignTokens";
 import {
   ModernRow,
-  ModernRows,
-  ModernSection,
   SettingsDisclosure,
   SettingsSelect,
   SettingsTextField,
@@ -143,23 +141,11 @@ function advancedFormFrom(template: LaneTemplate): AdvancedForm {
 // Main section
 // ---------------------------------------------------------------------------
 
-/**
- * Matches `lanes-git.lane-templates` in `settingsManifest.ts`. Every state of
- * this section renders it, so a Cmd-K result or `?tab=lanes-git#lane-templates`
- * deeplink lands here whether templates are still loading or one is open in the
- * editor. `ModernSection` sets the id and its `data-settings-anchor` mirror, so
- * settings search can filter this step too.
- */
-const ANCHOR = "lane-templates";
-const GROUP = "New lanes";
-
-const TITLE = "Template";
-const DESCRIPTION = "Set up new lanes the same way: copy files in, install packages, run a script.";
-
 /** The repository recipes that follow the account (`projectConfigAccountKeys.ts`). */
-const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "tests.suite."] as const;
+const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "lanes.overlayPolicies", "lanes.newLaneDefaults", "tests.suite."] as const;
 
-export function LaneTemplatesSection() {
+/** The project's lane templates and the one new lanes use, read once for the page. */
+export function useLaneTemplates() {
   // A project's templates follow the account (per repository); they are read
   // and written through the machine the Settings page shows, which also adds
   // any templates committed in the repository's shared config.
@@ -168,7 +154,7 @@ export function LaneTemplatesSection() {
   const [templates, setTemplates] = useState<LaneTemplate[]>([]);
   const [defaultId, setDefaultId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [editing, setEditing] = useState<LaneTemplate | null>(null);
+  const [failed, setFailed] = useState(false);
   const projectRoot = useAppStore(selectActiveProjectRoot);
   // Read at call time: a pin rebuilt with the same key must not refetch.
   const pinRef = useRef(pin);
@@ -188,9 +174,11 @@ export function LaneTemplatesSection() {
       ]);
       setTemplates(tpls);
       setDefaultId(defId);
+      setFailed(false);
     } catch {
       setTemplates([]);
       setDefaultId(null);
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -210,14 +198,16 @@ export function LaneTemplatesSection() {
     refreshNewLaneDefaults();
   }, [refresh, refreshNewLaneDefaults]);
 
-  const handleSave = useCallback(async (template: LaneTemplate) => {
+  /** True once saved; the editor stays open with what was typed otherwise. */
+  const handleSave = useCallback(async (template: LaneTemplate): Promise<boolean> => {
     try {
       await window.ade.lanes.saveTemplate({ template }, requirePin(pinRef.current));
-      setEditing(null);
       await refresh();
       refreshNewLaneDefaults();
+      return true;
     } catch (err: unknown) {
-      showToast({ title: "Failed to save template", message: plainErrorText(err, `${BRAND.NAME} couldn't save the template.`), tone: "error" });
+      showToast({ title: "Couldn't save the template", message: plainErrorText(err, `${BRAND.NAME} couldn't save the template.`), tone: "error" });
+      return false;
     }
   }, [refresh, refreshNewLaneDefaults]);
 
@@ -227,124 +217,132 @@ export function LaneTemplatesSection() {
       await refresh();
       refreshNewLaneDefaults();
     } catch (err: unknown) {
-      showToast({ title: "Failed to delete template", message: plainErrorText(err, `${BRAND.NAME} couldn't delete the template.`), tone: "error" });
+      showToast({ title: "Couldn't delete the template", message: plainErrorText(err, `${BRAND.NAME} couldn't delete the template.`), tone: "error" });
     }
   }, [refresh, refreshNewLaneDefaults]);
 
-  const newTemplateButton = (
-    <button type="button" className="ade-modern-btn" onClick={() => setEditing(emptyTemplate())}>
-      <Plus size={12} weight="bold" />
-      New template
-    </button>
-  );
+  return {
+    pin,
+    machineName,
+    templates,
+    defaultId,
+    loading,
+    /** They couldn't be read: "no templates" would be a guess. */
+    failed,
+    retry: refresh,
+    /** After an account answer changed what a new lane uses. */
+    accountAnswered: () => {
+      void refresh();
+      refreshNewLaneDefaults();
+    },
+    setDefault: handleSetDefault,
+    save: handleSave,
+    remove: handleDelete,
+    startTemplateChat,
+    templateChatBusy,
+  };
+}
 
-  // A new chat in this machine's main checkout, with a prompt that asks an
-  // agent to read the repo and write the template. Nothing is sent.
-  const agentSetupButton = (
+export type LaneTemplates = ReturnType<typeof useLaneTemplates>;
+
+/**
+ * The project's lane setup, lane rules, new-lane defaults and test suites
+ * follow the account; one that needs the person, or stays on this computer,
+ * says so here. On the page itself, never inside a closed line.
+ */
+export function LaneAccountNotices({ templates }: { templates: LaneTemplates }) {
+  return <AccountSettingNotices pin={templates.pin} keys={RECIPE_ACCOUNT_KEYS} onResolved={templates.accountAnswered} />;
+}
+
+/** Which template sets up a new lane. With none, the one step most people want: an agent writes it. */
+export function LaneTemplateRow({ templates }: { templates: LaneTemplates }) {
+  const { loading, defaultId } = templates;
+  return (
+    <ModernRow
+      title="Set up new lanes with"
+      hint={templates.failed ? `${BRAND.NAME} couldn't read the lane templates.` : "Copies files in, installs packages, runs a script."}
+      control={loading ? (
+        <span className="ade-st-shimmer ade-nl-wait" />
+      ) : templates.failed ? (
+        <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => void templates.retry()}>Try again</button>
+      ) : templates.templates.length === 0 ? (
+        <AgentSetupButton templates={templates} />
+      ) : (
+        <SettingsSelect
+          value={defaultId ?? ""}
+          onChange={templates.setDefault}
+          ariaLabel="Set up new lanes with"
+          options={[
+            { value: "", label: "Nothing" },
+            ...templates.templates.map((template) => ({ value: template.id, label: template.name })),
+          ]}
+          style={{ minWidth: 200 }}
+        />
+      )}
+    />
+  );
+}
+
+/**
+ * A new chat in this machine's main checkout, with a prompt that asks an
+ * agent to read the repo and write the template. Nothing is sent.
+ */
+function AgentSetupButton({ templates }: { templates: LaneTemplates }) {
+  return (
     <button
       type="button"
       className="ade-modern-btn"
-      disabled={templateChatBusy}
-      title={`Opens a new chat in the main checkout on ${machineName} with a setup prompt. You pick the model and press Send.`}
-      onClick={() => void startTemplateChat()}
+      disabled={templates.templateChatBusy}
+      title={`Opens a new chat in the main checkout on ${templates.machineName} with a setup prompt. You pick the model and press Send.`}
+      onClick={() => void templates.startTemplateChat()}
     >
       <ChatCircleText size={12} weight="bold" />
-      {templateChatBusy ? "Opening chat…" : "Set up with an agent"}
+      {templates.templateChatBusy ? "Opening chat…" : "Let an agent write one"}
     </button>
   );
+}
 
-  if (loading) {
-    return (
-      <ModernSection size="step" group={GROUP} anchor={ANCHOR} title={TITLE} hint={DESCRIPTION}>
-        <p className="ade-modern-muted">Loading templates...</p>
-      </ModernSection>
-    );
-  }
-
+/** Every template: add, edit, delete. */
+export function LaneTemplatesManager({ templates }: { templates: LaneTemplates }) {
+  const [editing, setEditing] = useState<LaneTemplate | null>(null);
   if (editing) {
     return (
-      <ModernSection size="step" group={GROUP} anchor={ANCHOR} title={TITLE} hint={DESCRIPTION}>
-        <div className="ade-lt-editor">
-          <TemplateEditor
-            template={editing}
-            onSave={handleSave}
-            onCancel={() => setEditing(null)}
-          />
-        </div>
-      </ModernSection>
+      <div className="ade-lt-editor">
+        <TemplateEditor
+          template={editing}
+          onSave={async (template) => {
+            if (await templates.save(template)) setEditing(null);
+          }}
+          onCancel={() => setEditing(null)}
+        />
+      </div>
     );
   }
-
   return (
-    <ModernSection
-      size="step"
-      group={GROUP}
-      anchor={ANCHOR}
-      title={TITLE}
-      hint={DESCRIPTION}
-      actions={templates.length > 0 ? <>{agentSetupButton}{newTemplateButton}</> : undefined}
-    >
-      {/* The project's lane setup and test suites follow the account too;
-          one that stays on this computer says why here. */}
-      <AccountSettingNotices pin={pin} keys={RECIPE_ACCOUNT_KEYS} />
-      {templates.length === 0 ? (
-        <div className="ade-lt-empty">
-          <Stack size={22} weight="light" />
-          <div className="ade-ap-rowtitle">No templates yet</div>
-          <p className="ade-modern-muted" style={{ maxWidth: 440, textAlign: "center" }}>
-            A template says what happens when a lane is created: which files get copied in, what gets installed, and what script runs. New lanes start without packages, so an agent can read this repo and write one for you.
-          </p>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-            <button
-              type="button"
-              className="ade-modern-btn"
-              data-tone="primary"
-              disabled={templateChatBusy}
-              title={`Opens a new chat in the main checkout on ${machineName} with a setup prompt. You pick the model and press Send.`}
-              onClick={() => void startTemplateChat()}
-            >
-              <ChatCircleText size={12} weight="bold" />
-              {templateChatBusy ? "Opening chat…" : "Set up with an agent"}
-            </button>
-            <button type="button" className="ade-modern-btn" onClick={() => setEditing(emptyTemplate())}>
-              Create one yourself
-            </button>
-          </div>
+    <div className="ade-lt-manager">
+      {templates.templates.length > 0 ? (
+        <div className="ade-modern-rows" role="table" aria-label="Lane templates">
+          {templates.templates.map((template) => (
+            <TemplateRow
+              key={template.id}
+              template={template}
+              isDefault={template.id === templates.defaultId}
+              onEdit={() => setEditing({ ...template })}
+              onDelete={() => void templates.remove(template.id)}
+            />
+          ))}
         </div>
       ) : (
-        <>
-          <ModernRows>
-            <ModernRow
-              title="New lanes use"
-              hint="New lane too. You can pick another when you make a lane."
-              control={(
-                <SettingsSelect
-                  value={defaultId ?? ""}
-                  onChange={handleSetDefault}
-                  ariaLabel="Default lane template"
-                  options={[
-                    { value: "", label: "None" },
-                    ...templates.map((template) => ({ value: template.id, label: template.name })),
-                  ]}
-                  style={{ minWidth: 200 }}
-                />
-              )}
-            />
-          </ModernRows>
-          <div className="ade-modern-rows" role="table" aria-label="Lane templates">
-            {templates.map((t) => (
-              <TemplateRow
-                key={t.id}
-                template={t}
-                isDefault={t.id === defaultId}
-                onEdit={() => setEditing({ ...t })}
-                onDelete={() => handleDelete(t.id)}
-              />
-            ))}
-          </div>
-        </>
+        <p className="ade-modern-muted">A template says what happens when a lane is made: which files are copied in, what is installed, and which script runs. An agent can read this project and write one for you.</p>
       )}
-    </ModernSection>
+      <div className="ade-lt-actions">
+        <button type="button" className="ade-modern-btn" onClick={() => setEditing(emptyTemplate())}>
+          <Plus size={12} weight="bold" />
+          New template
+        </button>
+        <AgentSetupButton templates={templates} />
+      </div>
+    </div>
   );
 }
 

@@ -250,7 +250,7 @@ import {
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
-import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
+import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock, readMachineUpdateReady } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
@@ -741,6 +741,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
     ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
+  const runningAgents = parts.reduce((total, part) => total + (part.runningAgents ?? 0), 0);
   const waitingOnPersonTurns = parts.reduce((total, part) => total + (part.waitingOnPersonTurns ?? 0), 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
   const activeAgentCliSessions = parts.reduce(
@@ -821,6 +822,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   return {
     idle,
     activeAgentTurns,
+    ...(runningAgents > 0 ? { runningAgents } : {}),
     ...(waitingOnPersonTurns > 0 ? { waitingOnPersonTurns } : {}),
     activeWorkSessions,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
@@ -3797,6 +3799,7 @@ export function createMultiProjectRpcRequestHandler(
       // other computers; null when nothing did, or that version is in since.
       lastUpdateBlock: readMachineUpdateBlock(() => staticInfo.desktopAppVersion),
       ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+      ...readMachineUpdateReady(),
       ...staticInfo.installMode,
     };
   };
@@ -4107,6 +4110,7 @@ export function createMultiProjectRpcRequestHandler(
       return {
         ...brainPingReply(new Date().toISOString()),
         ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+        ...readMachineUpdateReady(),
       };
     }
 

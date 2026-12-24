@@ -6201,11 +6201,11 @@ function androidUserOnlyReason(domain: string, action: string): string {
       : ": only the user sets up the Android SDK and accepts Google's licences in the Android tool";
   }
   if (action === "setMachinePreferences") {
-    return ": only the user changes this machine's Android preferences, in the DAEX desktop app (Settings › Android devices)";
+    return ": only the user changes this machine's Android preferences, in the DAEX desktop app (Settings › Simulators › Android emulators)";
   }
   if (ANDROID_SDK_PERSON_ONLY.has(action)) {
     return ": only the user installs the Android SDK and accepts Google's licences, "
-      + "in the DAEX desktop app (the setup card in the Android tool, or Settings › Android devices)";
+      + "in the DAEX desktop app (the setup card in the Android tool, or Settings › Simulators › Android emulators)";
   }
   return "";
 }

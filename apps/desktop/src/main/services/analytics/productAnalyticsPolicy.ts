@@ -314,10 +314,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // (Start fresh, Use this copy). completed | failed.
   "project_data_restore",
   "project_data_start_fresh",
-  // Settings → Location → Move…: whether people move a
+  // Settings → This project → Move…: whether people move a
   // project at all, and how often a move fails. completed | failed.
   "project_move",
-  // Settings → Location / Lanes → a project health fix (Update paths, Relink
+  // Settings → This project / Lanes → a project health fix (Update paths, Relink
   // lanes, …): whether people use them and how often one fails. completed | failed.
   "project_health_fix",
   // A GitHub clone from the Add project form or onboarding (feature

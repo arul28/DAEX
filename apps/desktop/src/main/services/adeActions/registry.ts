@@ -92,6 +92,7 @@ import type {
 } from "../../../shared/types/agentCliLogin";
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { saveInstallTimingOnAccount } from "../updates/accountInstallTiming";
 import { requestAgentToolForCatalogRead, requestAgentToolForModels, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { buildHarnessLaunchEnv, listHarnessRouteCatalog, probeOpenCodeKeyModelsInBackground } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
@@ -423,7 +424,7 @@ import { createCloudMachines } from "../adeCloud/cloudMachines";
 import { CLOUD_AGENT_LIMITS_VAULT_KEY, createCloudAgentLimitsStore } from "../adeCloud/cloudSleep";
 import { createCloudApiClient } from "../../../shared/cloudApiClient";
 import { AccountMachineDirectoryService } from "../../../../../ade-cli/src/services/account/accountMachineDirectoryService";
-import { getSharedAccountAttestationConfig, getSharedAccountDirectoryBaseUrl } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { getSharedAccountAttestationConfig, getSharedAccountDirectoryBaseUrl, resolveSharedTrafficCopContext } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { listIntegrationConnections, requestIntegrationConnect } from "../integrations/integrationConnectRequest";
 import { createMcpRegistryService } from "../mcp/mcpRegistryService";
@@ -3175,6 +3176,10 @@ function buildSettingsDomainService(runtime: AdeRuntime) {
     android: buildAndroidDomainService(runtime) as unknown as SettingValuesDeps["android"],
     sessions: buildSessionDomainService(runtime) as unknown as SettingValuesDeps["sessions"],
     app: runtime.desktopAppSettings ?? null,
+    saveInstallTimingOnAccount: (timing) => saveInstallTimingOnAccount(timing, {
+      account: () => resolveSharedTrafficCopContext({ authService: runtime.accountAuthService ?? undefined }),
+      logger: runtime.logger,
+    }),
     projectName: projectNameSetting(runtime, accountUserId, accountChanged),
     repository: () => {
       const own = runtime.projectRoot ? accountRepoScopeKey(readGitOriginUrl(runtime.projectRoot)) : null;

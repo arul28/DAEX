@@ -158,6 +158,7 @@ import { isMachineScopeOlderBrainError, MACHINE_SCOPE_PROJECT_ID, machineScopeDo
 // How long a woken machine gets to come back online before the call fails as usual.
 import { CLOUD_WAKE_START_MS, WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs, type WokeForUse } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
+import { readHostUpdateReady, sameHostUpdateReady } from "../../../shared/updateInstallTiming";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 import {
   checkLinkAlive,
@@ -874,6 +875,8 @@ export class RemoteConnectionService {
         hostUpdateBlock: result.hostUpdateBlock ?? null,
         updateInstallMode: result.updateInstallMode,
         automaticInstall: result.automaticInstall,
+        updateReadyVersion: result.updateReadyVersion ?? null,
+        updateWaitingFor: result.updateWaitingFor ?? null,
         downloadUrl: result.downloadUrl ?? null,
         arch: result.arch,
         ...(result.route ? { route: result.route } : {}),
@@ -1655,6 +1658,8 @@ export class RemoteConnectionService {
           hostUpdateBlock: status.version != null ? status.hostUpdateBlock ?? null : null,
           updateInstallMode: status.version != null ? status.updateInstallMode : undefined,
           automaticInstall: status.version != null ? status.automaticInstall : undefined,
+          updateReadyVersion: status.version != null ? status.updateReadyVersion ?? null : null,
+          updateWaitingFor: status.version != null ? status.updateWaitingFor ?? null : null,
           downloadUrl: status.version != null ? status.downloadUrl ?? null : null,
           ...(status.route ? { route: status.route } : {}),
           ...(status.capabilities ? { capabilities: status.capabilities } : {}),
@@ -1986,6 +1991,8 @@ export class RemoteConnectionService {
         hostUpdateBlock: connectedResult.hostUpdateBlock ?? null,
         updateInstallMode: connectedResult.updateInstallMode,
         automaticInstall: connectedResult.automaticInstall,
+        updateReadyVersion: connectedResult.updateReadyVersion ?? null,
+        updateWaitingFor: connectedResult.updateWaitingFor ?? null,
         downloadUrl: connectedResult.downloadUrl ?? null,
         route: connectedResult.route,
         capabilities: connectedResult.capabilities,
@@ -3245,6 +3252,12 @@ export class RemoteConnectionService {
             && this.statusById.get(target.id)?.automaticInstall !== pongAutomaticInstall
           ) {
             this.mergeStatus(target.id, { automaticInstall: pongAutomaticInstall });
+          }
+          // A reply without them means none is ready there now (an older brain never sent any).
+          const updateReady = readHostUpdateReady(pong);
+          if (!sameHostUpdateReady(updateReady, this.statusById.get(target.id) ?? {})) {
+            this.mergeStatus(target.id, updateReady);
+            this.emit();
           }
           // A machine whose ADE froze answers late, and says so: that round
           // trip measured the freeze, not the network, so it is not a sample.

@@ -56,7 +56,7 @@ export type AndroidSdkSetupDeps = {
 /** The words the consent record keeps for where the user accepted the licences. */
 function consentSurfaceLabel(surface: AndroidSdkConsentSurface | null | undefined): string {
   if (surface === "setup-card") return "ADE setup card";
-  if (surface === "settings") return "Settings › Android devices";
+  if (surface === "settings") return "Settings › Simulators › Android emulators";
   return "ADE desktop app";
 }
 

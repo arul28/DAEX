@@ -251,7 +251,8 @@ export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
-import { findSettingsEntries, isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
+import { isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
+import { searchSettings } from "../../desktop/src/shared/settingsSearch";
 import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess";
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
@@ -4954,7 +4955,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Only the user installs the SDK, accepts Google's licences, stops an
   install or picks the SDK folder, in the ${BRAND.NAME} desktop app: the setup card in
-  the Android tool, or Settings › Android devices. ${BRAND.NAME} never accepts a
+  the Android tool, or Settings › Simulators › Android emulators. ${BRAND.NAME} never accepts a
   licence. \`sdk install\`, \`sdk use\` and \`sdk cancel\` refuse a terminal.
   The user also installs and removes system images, in the device picker's
   System images. \`sdk install --image <id>\` and \`sdk remove --image <id>\`
@@ -6084,7 +6085,7 @@ ${ASC_HELP}`,
                                                     Anyone else is refused by ${BRAND.CLOUD_NAME}.
     $ daex cloud work-state --text                On a cloud computer: which lanes have unpushed work
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
-                                                    (enter an invite or promo code in Settings › Account)
+                                                    (enter an invite or promo code at the top of Settings)
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
     $ daex cloud wake <machine> --wait [--timeout 5m]
@@ -6123,7 +6124,7 @@ ${ASC_HELP}`,
 
   Invites: a friend who enters your link gets extra free cloud credits (daex cloud invite says how many), and
   so do you once their first chat runs on ${BRAND.CLOUD_NAME} (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most).
-  A friend's invite or a promo code is entered in Settings › Account, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
+  A friend's invite or a promo code is entered at the top of Settings, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
   An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
   Credits from invites and promo codes never expire; they are used after the plan's credits and before
   extra credits. The free plan is given once per computer and once per GitHub
@@ -24892,7 +24893,7 @@ type SettingsFindRow = {
  * it needs no brain and costs one short line per hit.
  */
 function findSettings(query: string): { query: string; results: SettingsFindRow[] } {
-  const rows: SettingsFindRow[] = findSettingsEntries(query, 3, cliCloudEnabled ? undefined : isAdeCloudSettingEntry).map((entry) => {
+  const rows: SettingsFindRow[] = searchSettings(query, { limit: 3, excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((entry) => {
     const access = settingAgentAccess(entry.id);
     return {
       path: settingsEntryLabel(entry),
@@ -26299,7 +26300,7 @@ function freeModelsLine(freeModels: unknown): string {
 }
 
 /** Where the person enters a code: the app only, never a terminal. */
-const CLOUD_ENTER_INVITE_HINT = "Enter an invite or promo code in Settings › Account.";
+const CLOUD_ENTER_INVITE_HINT = "Enter an invite or promo code at the top of Settings.";
 
 /** `ade cloud invite`: the link, then what it earned. */
 function formatCloudInvite(value: unknown): string {
@@ -39999,7 +40000,7 @@ async function runServe(
             return { settings: stores.settings, passwords: stores.passwords };
           }
         : null,
-      // Settings › Android devices with no project: the same machine settings
+      // Settings › Simulators › Android emulators with no project: the same machine settings
       // file every project's emulator service reads.
       machineScopeAndroid: embedded ? null : async () => {
         const { createAndroidMachineSettingsService } = await import("../../desktop/src/main/services/android/androidMachineSettingsService");

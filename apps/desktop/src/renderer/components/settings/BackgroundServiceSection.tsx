@@ -3,7 +3,7 @@ import type { BackgroundServiceActivity, BackgroundServiceSummary } from "../../
 import { pluralCount } from "../../../shared/formatting";
 import { agentsAre } from "../../../shared/quitPromptModel";
 import { confirmDialog } from "../ui/dialog";
-import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "./primitives";
+import { ModernRow } from "./primitives";
 import { Banner } from "../ui/notice";
 import { extractError } from "../../lib/format";
 import { BRAND } from "../../../shared/brand";
@@ -32,19 +32,17 @@ function stopWarning(activity: BackgroundServiceActivity): string {
 }
 
 /**
- * Settings → Background service: what runs agents on this computer, the off
- * switch, and whether ADE asks before quitting.
+ * What runs agents on this computer, and its off switch.
  *
  * Quitting the app leaves agents running in the login service, which is the
- * point, but people also need an off switch that is not `ade brain stop` in a
+ * point, but people also need an off switch that is not `daex brain stop` in a
  * terminal. Stopping removes the service and quits, because the app cannot
- * run without it; opening ADE again starts it back up. "Ask before quitting"
- * is the way back from the quit prompt's "Don't ask again".
+ * run without it; opening DAEX again starts it back up. "Ask before quitting"
+ * is on the computer's own page.
  */
-export function BackgroundServiceSection() {
+export function BackgroundServiceRow() {
   const api = window.ade?.app;
   const [summary, setSummary] = useState<BackgroundServiceSummary | null>(null);
-  const [ask, setAsk] = useState(true);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -56,25 +54,9 @@ export function BackgroundServiceSection() {
 
   useEffect(() => {
     void refresh();
-    let cancelled = false;
-    void api?.getAskBeforeQuit?.()
-      .then((value) => {
-        if (!cancelled) setAsk(value);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [api, refresh]);
+  }, [refresh]);
 
   if (!api?.getBackgroundService) return null;
-
-  const changeAsk = (next: boolean) => {
-    setAsk(next);
-    void api.setAskBeforeQuit?.(next)
-      .then(setAsk)
-      .catch(() => setAsk(!next));
-  };
 
   const stop = async () => {
     setError(null);
@@ -121,49 +103,33 @@ export function BackgroundServiceSection() {
   };
 
   return (
-    <ModernSection
-      group="Background service"
+    <ModernRow
       anchor="background-service"
       title="Background service"
-      hint={`Runs your agents, terminals and tests, so they keep going after you quit ${BRAND.NAME}.`}
-    >
-      <ModernRows>
-        <ModernRow
-          title="Status"
-          hint={statusLine(summary)}
-          control={summary?.manageable ? (
-            <button
-              type="button"
-              className="ade-modern-btn ade-modern-btn-danger"
-              disabled={stopping}
-              onClick={() => void stop()}
-            >
-              {stopping ? "Stopping…" : `Stop and quit ${BRAND.NAME}`}
-            </button>
-          ) : null}
+      hint={statusLine(summary)}
+      control={summary?.manageable ? (
+        <button
+          type="button"
+          className="ade-modern-btn ade-modern-btn-danger"
+          disabled={stopping}
+          onClick={() => void stop()}
         >
-          {error ? (
-            <Banner
-              layout="inline"
-              model={{
-                id: "background-service-stop-error",
-                tone: "error",
-                title: error,
-                report: { surface: "background_service_stop" },
-                dismiss: { onDismiss: () => setError(null) },
-              }}
-            />
-          ) : null}
-        </ModernRow>
-        {api.setAskBeforeQuit ? (
-          <ModernRow
-            anchor="quit-confirmation"
-            title="Ask before quitting"
-            hint={`Asks while agents are working. ${BRAND.NAME} always warns you when quitting would stop agents.`}
-            control={<SettingsToggle checked={ask} onChange={changeAsk} label="Ask before quitting" />}
-          />
-        ) : null}
-      </ModernRows>
-    </ModernSection>
+          {stopping ? "Stopping…" : `Stop and quit ${BRAND.NAME}`}
+        </button>
+      ) : null}
+    >
+      {error ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "background-service-stop-error",
+            tone: "error",
+            title: error,
+            report: { surface: "background_service_stop" },
+            dismiss: { onDismiss: () => setError(null) },
+          }}
+        />
+      ) : null}
+    </ModernRow>
   );
 }

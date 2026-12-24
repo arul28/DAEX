@@ -700,7 +700,7 @@ export const ANDROID_SDK_PERSON_ONLY_ACTIONS = [
   // P3 system images: a download with a licence, and a removal that can leave AVDs without an image.
   "installSystemImage",
   "removeSystemImage",
-  // Rec: the machine's Android preferences (Settings › Android devices).
+  // Rec: the machine's Android preferences (Settings › Simulators › Android emulators).
   "setMachinePreferences",
 ] as const;
 export type AndroidSdkPersonOnlyAction = (typeof ANDROID_SDK_PERSON_ONLY_ACTIONS)[number];
@@ -786,7 +786,7 @@ export type AndroidEmulatorPreloadApi = {
   sendText(args: AndroidTextArgs, pin?: Pin): Promise<void>;
   rotate(args: AndroidRotateArgs, pin?: Pin): Promise<void>;
   screenshot(args: AndroidScreenshotArgs, pin?: Pin): Promise<AndroidScreenshot>;
-  /** Rec: the machine's Android preferences, on the machine the pin names (Settings › Android devices). */
+  /** Rec: the machine's Android preferences, on the machine the pin names (Settings › Simulators › Android emulators). */
   getMachinePreferences(args?: Record<string, never>, pin?: Pin): Promise<AndroidMachinePreferencesResult>;
   /** Rec: person-only; a partial write keeps the other fields and the SDK folder. */
   setMachinePreferences(args: Partial<AndroidMachinePreferences>, pin?: Pin): Promise<AndroidMachinePreferencesResult>;

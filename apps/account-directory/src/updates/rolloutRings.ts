@@ -16,6 +16,7 @@ import {
   ALL_PLATFORMS,
   DEFAULT_APP_ID,
   DEFAULT_RING_NAME,
+  INSTALL_TIMINGS,
   MAX_MANIFEST_BYTES,
   MAX_NOTE_CHARS,
   RingValidationError,
@@ -30,10 +31,12 @@ import {
   normalizeTrack,
   normalizeVersion,
   parseStoredLayerOffer,
+  type AccountInstallTimingRecord,
   type AccountRingAssignment,
   type LayerOffer,
   type AccountTrackRecord,
   type EffectiveAccountTrack,
+  type InstallTiming,
   type PinnedTagRecord,
   type PinnedTagsSummary,
   type RevokedRelease,
@@ -199,6 +202,37 @@ export async function setAccountUpdateTrack(
       updated_at = excluded.updated_at
   `).bind(userId, normalized, now).run();
   return { userId, track: normalized, updatedAt: now };
+}
+
+export function normalizeInstallTiming(value: unknown): InstallTiming | null {
+  return (INSTALL_TIMINGS as readonly unknown[]).includes(value) ? value as InstallTiming : null;
+}
+
+export async function getAccountInstallTiming(
+  db: D1Database,
+  userId: string,
+): Promise<AccountInstallTimingRecord | null> {
+  const row = await db.prepare(
+    "select install_timing, updated_at from account_update_install_timing where user_id = ?",
+  ).bind(userId).first<{ install_timing: string; updated_at: number }>();
+  const installTiming = normalizeInstallTiming(row?.install_timing);
+  return row && installTiming ? { userId, installTiming, updatedAt: row.updated_at } : null;
+}
+
+export async function setAccountInstallTiming(
+  db: D1Database,
+  userId: string,
+  installTiming: InstallTiming,
+  now = Date.now(),
+): Promise<AccountInstallTimingRecord> {
+  await db.prepare(`
+    insert into account_update_install_timing (user_id, install_timing, updated_at)
+    values (?, ?, ?)
+    on conflict(user_id) do update set
+      install_timing = excluded.install_timing,
+      updated_at = excluded.updated_at
+  `).bind(userId, installTiming, now).run();
+  return { userId, installTiming, updatedAt: now };
 }
 
 /**
@@ -928,10 +962,11 @@ export async function resolveRingTracks(
   };
 }
 
-/** Purges an erased user's update ring assignment and track row (`accountErasure.ts`). */
+/** Purges an erased user's update ring assignment, track and install timing (`accountErasure.ts`). */
 export async function deleteAccountUpdateState(db: D1Database, userId: string): Promise<void> {
   await db.batch([
     db.prepare("delete from account_update_rings where user_id = ?").bind(userId),
     db.prepare("delete from account_update_tracks where user_id = ?").bind(userId),
+    db.prepare("delete from account_update_install_timing where user_id = ?").bind(userId),
   ]);
 }

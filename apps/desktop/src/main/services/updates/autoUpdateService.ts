@@ -9,7 +9,6 @@ import {
 } from "./debBackgroundInstall";
 import type { AppUpdater, UpdateInfo } from "electron-updater";
 import {
-  DEFAULT_AUTO_UPDATE_PREFERENCES,
   isFastLayerUpdateKind,
   isPendingInstallHandoffStep,
   type PendingInstallHandoffStep,
@@ -19,11 +18,20 @@ import {
   type AutoUpdatePhase,
   type AutoUpdatePreferences,
   type AutoUpdateSnapshot,
+  type AutoUpdateSwitches,
   type RecentlyInstalledUpdate,
+  type RuntimeActivityCounts,
+  type UpdateInstallTiming,
   type UpdateInterruptedChat,
   type UpdateTransactionResult,
   type UpdateTransactionStepId,
+  type UpdateWaitingFor,
 } from "../../../shared/types";
+import {
+  installTimingFromPatch,
+  installTimingFromSwitches,
+  switchesFromInstallTiming,
+} from "../../../shared/updateInstallTiming";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import { brainOwnedAppSettings, updateOverrides } from "../settings/brainOwnedAppSettings";
@@ -88,8 +96,12 @@ import {
   createRecentInteractionBlocker,
   createTrueIdleGate,
   createUpcomingScheduleBlocker,
+  GATE_RESET_BLOCKER_ID,
+  OS_INPUT_ACTIVE_BLOCKER_ID,
+  SUSPENDED_BLOCKER_ID,
   type IdleBlocker,
   type PowerSuspendResumeSource,
+  type TrueIdleEvaluation,
 } from "./trueIdleGate";
 import { updateBlockCause } from "../../../shared/updateBlock";
 import { RUNTIME_SERVICE_INSTALL_LOCK_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
@@ -151,6 +163,8 @@ const DEFAULT_AUTO_APPLY_COUNTDOWN_MS = 10_000;
 const DEFAULT_FAST_LAYER_COUNTDOWN_MS = 5_000;
 const DEFAULT_AUTO_APPLY_SUPPRESSION_MS = 4 * 60 * 60_000;
 const DEFAULT_ACTIVITY_CHECK_MS = 5_000;
+/** How often the checks look past a person at the keyboard for what else the update waits for. */
+const WAIT_BEHIND_INPUT_MS = 15_000;
 const DEFAULT_REMOTE_INTERACTION_WINDOW_MS = 3 * 60_000;
 const DEFAULT_SCHEDULED_WORK_LEAD_MS = 3 * 60_000;
 const AUTO_UPDATE_PREFERENCE_ANALYTICS_DEDUPE_MS = 24 * 60 * 60_000;
@@ -443,11 +457,8 @@ type CreateAutoUpdateServiceArgs = {
   /** Resolves true once the person agreed to restart; false when they kept ADE open. */
   relaunchApp?: () => Promise<boolean>;
   forceQuit?: (args: { blockedPhase: string; blockedMs: number }) => void;
-  getRuntimeActivitySummary?: () => Promise<{
+  getRuntimeActivitySummary?: () => Promise<Partial<RuntimeActivityCounts> & {
     idle: boolean;
-    activeAgentTurns?: number;
-    waitingOnPersonTurns?: number;
-    activeAgentCliSessions?: number;
     lastRemoteInteractionAtMs?: number | null;
     nextScheduledWakeAtMs?: number | null;
   }>;
@@ -631,18 +642,10 @@ type PreservedDownloadRetry = {
   releaseNotesUrl: string | null;
 };
 
-function normalizeAutoUpdatePreferences(value: unknown): AutoUpdatePreferences {
-  const candidate = value && typeof value === "object"
-    ? value as Partial<AutoUpdatePreferences>
-    : {};
-  return {
-    automaticInstall: typeof candidate.automaticInstall === "boolean"
-      ? candidate.automaticInstall
-      : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall,
-    onlyWhenIdle: typeof candidate.onlyWhenIdle === "boolean"
-      ? candidate.onlyWhenIdle
-      : DEFAULT_AUTO_UPDATE_PREFERENCES.onlyWhenIdle,
-  };
+/** "Go back" turned automatic install off on this computer, and it is still off. */
+function goBackPausesInstalls(state: GlobalState): boolean {
+  return state.wentBackFrom?.pausedAutomaticInstall === true
+    && state.autoUpdatePreferences?.automaticInstall === false;
 }
 
 export function createEmptyAutoUpdateSnapshot(currentVersion = ""): AutoUpdateSnapshot {
@@ -736,6 +739,7 @@ function cloneSnapshot(snapshot: AutoUpdateSnapshot): AutoUpdateSnapshot {
     parked: snapshot.parked ? { ...snapshot.parked } : null,
     lastInstallFailed: snapshot.lastInstallFailed ? { ...snapshot.lastInstallFailed } : null,
     autoApplyPending: snapshot.autoApplyPending ? { ...snapshot.autoApplyPending } : null,
+    waitingFor: snapshot.waitingFor ? { ...snapshot.waitingFor } : null,
     checkFailure: snapshot.checkFailure ? { ...snapshot.checkFailure } : null,
     ...(snapshot.track
       ? {
@@ -1041,6 +1045,17 @@ export function updateHasRunningAgents(activity: {
     || (activity.activeAgentCliSessions ?? 0) !== 0;
 }
 
+/** What holds an install while the brain is busy, for the reason the app shows. */
+function waitingForActivity(
+  activity: Partial<RuntimeActivityCounts> & { idle: boolean },
+): UpdateWaitingFor {
+  const counted = (reason: "agents" | "terminals", count: number | undefined): UpdateWaitingFor =>
+    count && count > 0 ? { reason, count } : { reason };
+  if (updateHasRunningAgents(activity)) return counted("agents", activity.runningAgents);
+  const terminals = Math.max(activity.activeWorkSessions ?? 0, activity.watchedTerminals ?? 0);
+  return terminals > 0 ? counted("terminals", terminals) : { reason: "other" };
+}
+
 export function createAutoUpdateService({
   logger,
   currentVersion,
@@ -1282,18 +1297,30 @@ export function createAutoUpdateService({
     }
   }
   const effectiveAutoApplyEnabled = autoApplyEnabled && !manualInstallOnly;
-  let autoUpdatePreferences = normalizeAutoUpdatePreferences(
-    initialState.state.autoUpdatePreferences,
-  );
   const machineSettings = brainOwnedAppSettings();
+  let installTiming: UpdateInstallTiming;
+  let goBackPaused = goBackPausesInstalls(initialState.state);
   try {
-    const saved = updateOverrides(machineSettings.read());
-    if (initialState.state.wentBackFrom?.pausedAutomaticInstall) delete saved.automaticInstall;
-    autoUpdatePreferences = { ...autoUpdatePreferences, ...saved };
+    const legacy = initialState.state.autoUpdatePreferences;
+    installTiming = installTimingFromSwitches({
+      ...legacy,
+      // The go-back wrote this `false`, not the person; the choice under it stays.
+      ...(goBackPaused ? { automaticInstall: true } : {}),
+      ...updateOverrides(machineSettings.read()),
+    });
   } catch (error) {
     logger.warn("autoUpdate.machine_settings_load_failed", { message: scrubFreeTextThenCut(formatErrorMessage(error), 300) });
-    autoUpdatePreferences.automaticInstall = false;
+    installTiming = "manual";
   }
+  const effectiveSwitches = (): AutoUpdateSwitches => ({
+    ...switchesFromInstallTiming(installTiming),
+    ...(goBackPaused ? { automaticInstall: false } : {}),
+  });
+  let autoUpdatePreferences = effectiveSwitches();
+  /** Counts the choices made here, so an account answer read before one never undoes it. */
+  let installTimingEdits = 0;
+  /** What the last look at the idle gate or the blockers found; null before the first one. */
+  let gateWaitingFor: UpdateWaitingFor | null = null;
   let accountManagedTrack = false;
   let currentRing: string | null = null;
   // Updater events in Sentry say which rollout ring this account is in.
@@ -1361,10 +1388,15 @@ export function createAutoUpdateService({
         }
       : {});
 
+  const preferencesPatch = (): Pick<AutoUpdateSnapshot, "automaticInstall" | "installTiming"> => ({
+    automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
+    installTiming,
+  });
+
   let snapshot: AutoUpdateSnapshot = {
     ...createEmptyAutoUpdateSnapshot(currentVersion),
     installMode: manualInstallOnly ? "manual" : "automatic",
-    automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
+    ...preferencesPatch(),
     downloadUrl: manualInstallOnly ? `https://github.com/${releaseRepository}/releases/latest` : null,
     recentlyInstalled: initialState.recentlyInstalled,
     lastInstallFailed: initialState.failedInstall
@@ -1505,18 +1537,35 @@ export function createAutoUpdateService({
     }
   }
 
+  function waitingForOf(next: AutoUpdateSnapshot): UpdateWaitingFor | null {
+    if (next.status !== "ready") return null;
+    if (!effectiveAutoApplyEnabled) return { reason: "manual" };
+    if (!autoUpdatePreferences.automaticInstall) return { reason: goBackPaused && installTiming !== "manual" ? "paused" : "manual" };
+    if (rolloutHalted || (next.autoApplySuppressedUntil ?? 0) > nowMs()) return { reason: "paused" };
+    return next.autoApplyPending ? { reason: "countdown" } : gateWaitingFor;
+  }
+
   function patchSnapshot(partial: Partial<AutoUpdateSnapshot>): void {
     const previousStatus = snapshot.status;
     let nextSnapshot = { ...snapshot, ...partial };
     if (nextSnapshot.status !== "ready") {
       resetAutoApplyTracking(false);
+      gateWaitingFor = null;
       nextSnapshot = { ...nextSnapshot, autoApplyPending: null };
     }
-    snapshot = nextSnapshot;
+    snapshot = { ...nextSnapshot, waitingFor: waitingForOf(nextSnapshot) };
     emit();
     if (snapshot.status === "ready" && previousStatus !== "ready") {
       scheduleAutoApply(0);
     }
+  }
+
+  /** Pushes a snapshot only when the reason or its count changed. */
+  function noteWaitingFor(next: UpdateWaitingFor): void {
+    if (snapshot.status !== "ready") return;
+    if (gateWaitingFor?.reason === next.reason && gateWaitingFor.count === next.count) return;
+    gateWaitingFor = next;
+    patchSnapshot({});
   }
 
   /** Record how far the install's quit got in the pending record (see `PendingInstallUpdate.handoffStep`). */
@@ -2263,6 +2312,70 @@ export function createAutoUpdateService({
     });
   };
 
+  const readPreferences = (): AutoUpdatePreferences => ({
+    installTiming,
+    accountManaged: accountManagedTrack,
+    ...autoUpdatePreferences,
+  });
+
+  /**
+   * Keeps the choice where this app, the brain and older builds read it: as
+   * the two switches, in the machine settings and in the desktop state.
+   */
+  function saveInstallTiming(next: UpdateInstallTiming, options: { goBackPaused: boolean }): void {
+    machineSettings.setInstallTiming(next);
+    installTiming = next;
+    goBackPaused = options.goBackPaused;
+    autoUpdatePreferences = effectiveSwitches();
+    const state = readGlobalState(globalStatePath);
+    const saved = state.autoUpdatePreferences;
+    const endsPause = !goBackPaused && state.wentBackFrom?.pausedAutomaticInstall === true;
+    if (
+      !state.autoUpdateDefaultOnMigratedV1
+      || endsPause
+      || saved?.automaticInstall !== autoUpdatePreferences.automaticInstall
+      || saved?.onlyWhenIdle !== autoUpdatePreferences.onlyWhenIdle
+    ) {
+      writeGlobalState(globalStatePath, {
+        ...state,
+        ...(endsPause && state.wentBackFrom
+          ? { wentBackFrom: { ...state.wentBackFrom, pausedAutomaticInstall: false } }
+          : {}),
+        autoUpdateDefaultOnMigratedV1: true,
+        autoUpdatePreferences,
+      });
+    }
+    patchSnapshot(preferencesPatch());
+  }
+
+  function restartAutoApply(): void {
+    gateWaitingFor = null;
+    waitBehindInput = null;
+    resetAutoApplyTracking(true);
+    if (autoUpdatePreferences.automaticInstall) scheduleAutoApply(0);
+  }
+
+  /** The account's choice, made on another computer. A go-back pause is this computer's own and stays. */
+  function adoptAccountInstallTiming(next: UpdateInstallTiming): void {
+    try {
+      const previous = installTiming;
+      saveInstallTiming(next, { goBackPaused: goBackPausesInstalls(readGlobalState(globalStatePath)) });
+      if (previous === next) return;
+      logger.info("autoUpdate.account_install_timing_synced", { from: previous, to: next });
+      restartAutoApply();
+    } catch (error) {
+      logger.warn("autoUpdate.account_install_timing_sync_failed", {
+        installTiming: next,
+        error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "account_install_timing_sync" },
+        fingerprint: ["auto_update", "account_install_timing_sync_failed"],
+      });
+    }
+  }
+
   const refreshTrafficCopPolicyInternal = async (): Promise<{
     policy: TrafficCopUpdatePolicy | null;
     auth: TrafficCopAuthContext | null;
@@ -2296,6 +2409,7 @@ export function createAutoUpdateService({
       if (wasAccountManaged) patchSnapshot(trackPatch());
       return { policy: null, auth, halted: false };
     }
+    const editsBeforeRead = installTimingEdits;
     try {
       const fetcher = fetchTrafficCopPolicyImpl ?? fetchTrafficCopPolicy;
       const policy = await fetcher({
@@ -2305,6 +2419,7 @@ export function createAutoUpdateService({
         platform: trafficCopPlatform,
       });
       accountManagedTrack = true;
+      if (policy.installTiming && installTimingEdits === editsBeforeRead) adoptAccountInstallTiming(policy.installTiming);
       currentRing = policy.ring;
       revokedReleases = policy.revokedVersions;
       if (onAccountTrackPolicy) {
@@ -2326,6 +2441,7 @@ export function createAutoUpdateService({
       trackFeed.refreshSelected();
       const activeTrack = trackFeed.state().switching ?? trackFeed.state().selected;
       const activeHalt = policy.halts[activeTrack] ?? { halted: policy.halted, reason: policy.haltReason };
+      const wasHalted = rolloutHalted != null;
       rolloutHalted = activeHalt.halted ? { reason: activeHalt.reason } : null;
       if (snapshot.version && isVersionRevoked(snapshot.version)) {
         clearRevokedStagedUpdate("policy_revoked", snapshot.version);
@@ -2336,6 +2452,8 @@ export function createAutoUpdateService({
         captureUpdateBlockedAnalytics("halted");
       }
       patchSnapshot(trackPatch());
+      // The halt stopped the idle checks; nothing else starts them for an update that stayed ready.
+      if (wasHalted && !rolloutHalted) scheduleAutoApply(0);
       return { policy, auth, halted: Boolean(rolloutHalted) };
     } catch (error) {
       logger.warn("autoUpdate.policy_fetch_failed", {
@@ -2761,12 +2879,18 @@ export function createAutoUpdateService({
     }
   }
 
+  /** A window reload: the brain, its agents and its terminals keep running. */
+  const isWindowOnlyUpdate = (): boolean => snapshot.updateKind === "layer_renderer_only";
+  /** What the last busy answer of the brain was about. */
+  let runtimeWaitingFor: UpdateWaitingFor = { reason: "other" };
   const runningAgents: IdleBlocker | null = getRuntimeActivitySummary
     ? {
         id: "runtime_activity",
         async check() {
-          return updateHasRunningAgents(await getRuntimeActivitySummary())
-            ? { blocked: true, reason: "runtime_busy" } : { blocked: false };
+          const activity = await getRuntimeActivitySummary();
+          if (!updateHasRunningAgents(activity)) return { blocked: false };
+          runtimeWaitingFor = waitingForActivity(activity);
+          return { blocked: true, reason: "runtime_busy" };
         },
       }
     : null;
@@ -2774,8 +2898,12 @@ export function createAutoUpdateService({
     ? {
         id: "runtime_activity",
         async check() {
+          if (isWindowOnlyUpdate()) return { blocked: false };
           const activity = await getRuntimeActivitySummary();
-          if (!activity.idle || updateHasRunningAgents(activity)) return { blocked: true, reason: "runtime_busy" };
+          if (!activity.idle || updateHasRunningAgents(activity)) {
+            runtimeWaitingFor = waitingForActivity(activity);
+            return { blocked: true, reason: "runtime_busy" };
+          }
           const remoteCheck = await createRecentInteractionBlocker({
             id: "recent_remote_interaction",
             windowMs: remoteInteractionWindowMs,
@@ -2793,7 +2921,11 @@ export function createAutoUpdateService({
       }
     : null;
   const criticalBlockersList: readonly IdleBlocker[] = criticalAutoApplyBlockers ?? [];
-  const automaticBlockers = runningAgents ? [...criticalBlockersList, runningAgents] : criticalBlockersList;
+  /** What holds an automatic install outside the idle gate. A window reload stops no agent, but it interrupts typing. */
+  const automaticBlockers = (): readonly IdleBlocker[] => {
+    if (isWindowOnlyUpdate()) return [...criticalBlockersList, ...(idleBlockers ?? [])];
+    return runningAgents ? [...criticalBlockersList, runningAgents] : criticalBlockersList;
+  };
   const allIdleBlockers: IdleBlocker[] = [
     ...criticalBlockersList,
     ...(idleBlockers ?? []),
@@ -2864,12 +2996,59 @@ export function createAutoUpdateService({
       : !autoUpdatePreferences.onlyWhenIdle;
   }
 
-  async function findBlockingCriticalSafety(blockers = automaticBlockers): Promise<AutoApplyDeferOutcome | null> {
+  function waitingForBlocker(blockedBy: string | null, reason?: string): UpdateWaitingFor {
+    switch (blockedBy) {
+      case "runtime_activity":
+        if (reason === "runtime_busy") return runtimeWaitingFor;
+        return { reason: reason === "recent_remote_interaction" ? "typing" : "other" };
+      case "unsaved_editors": return { reason: "unsaved" };
+      case "os_input_active":
+      case "recent_app_input":
+      case "voice_dictation": return { reason: "typing" };
+      default: return { reason: "other" };
+    }
+  }
+
+  let waitBehindInput: { checkedAt: number; waitingFor: UpdateWaitingFor } | null = null;
+  /**
+   * The gate stops at a person who uses the computer, and that is also the
+   * person who reads the reason. So look further, less often than the gate
+   * runs: running agents explain the wait better than their own typing.
+   */
+  async function lookBehindInput(): Promise<UpdateWaitingFor> {
+    if (waitBehindInput && nowMs() - waitBehindInput.checkedAt < WAIT_BEHIND_INPUT_MS) return waitBehindInput.waitingFor;
+    let waitingFor: UpdateWaitingFor = { reason: "typing" };
+    try {
+      for (const blocker of [...criticalBlockersList, ...(runtimeActivityBlocker ? [runtimeActivityBlocker] : [])]) {
+        const result = await blocker.check();
+        if (!result.blocked) continue;
+        waitingFor = waitingForBlocker(blocker.id, result.reason);
+        break;
+      }
+    } catch {
+      // The gate reports a failing check itself, once nobody uses the computer.
+    }
+    waitBehindInput = { checkedAt: nowMs(), waitingFor };
+    return waitingFor;
+  }
+
+  async function noteGateWait(evaluation: TrueIdleEvaluation): Promise<void> {
+    // A sleep, or a check cut short by one: the next check answers.
+    if (evaluation.blockedBy === SUSPENDED_BLOCKER_ID || evaluation.blockedBy === GATE_RESET_BLOCKER_ID) return;
+    const inputOnly = evaluation.blockedBy === OS_INPUT_ACTIVE_BLOCKER_ID || evaluation.blockedBy === "recent_app_input";
+    if (!inputOnly) waitBehindInput = null;
+    noteWaitingFor(inputOnly ? await lookBehindInput() : waitingForBlocker(evaluation.blockedBy, evaluation.reason));
+  }
+
+  async function findBlockingCriticalSafety(blockers = automaticBlockers()): Promise<AutoApplyDeferOutcome | null> {
     for (const blocker of blockers) {
       try {
         const result = await blocker.check();
-        if (result.blocked) return mapIdleBlockerToDeferOutcome(blocker.id, result.reason);
+        if (!result.blocked) continue;
+        noteWaitingFor(waitingForBlocker(blocker.id, result.reason));
+        return mapIdleBlockerToDeferOutcome(blocker.id, result.reason);
       } catch (error) {
+        noteWaitingFor({ reason: "other" });
         if (!criticalBlockerFailed) {
           criticalBlockerFailed = true;
           logger.warn("autoUpdate.critical_blocker_failed", {
@@ -3076,6 +3255,7 @@ export function createAutoUpdateService({
       }
       if (evaluation.error !== undefined) {
         clearPendingAutoApply();
+        noteWaitingFor({ reason: "other" });
         captureAutoApplyDeferred("defer_safety_check");
         if (!activityCheckFailed) {
           activityCheckFailed = true;
@@ -3101,8 +3281,10 @@ export function createAutoUpdateService({
       if (!evaluation.idleNow) {
         clearPendingAutoApply();
         captureAutoApplyDeferred(mapIdleBlockerToDeferOutcome(evaluation.blockedBy, evaluation.reason));
+        await noteGateWait(evaluation);
         return;
       }
+      noteWaitingFor({ reason: "countdown" });
       if (snapshot.autoApplyPending || !evaluation.ready) return;
       armAutoApplyCountdown();
     } catch (error) {
@@ -3716,7 +3898,11 @@ export function createAutoUpdateService({
     const lossConfirmedHere = options.unsavedWorkConfirmed === true
       && !automatic
       && options.requestedRemotely !== true;
-    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
+    // An automatic apply waits for what an automatic install waits for; a quit already closes the windows.
+    const applyBlockers = automatic && !(options.closeAfterInstall && isWindowOnlyUpdate())
+      ? automaticBlockers()
+      : criticalBlockersList;
+    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(applyBlockers);
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {
@@ -3792,7 +3978,7 @@ export function createAutoUpdateService({
       // A person confirmed a remote update with its running chats listed, so
       // only unsaved edits and dictation hold it.
       if (automatic || options.requestedRemotely) {
-        const blocker = await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
+        const blocker = await findBlockingCriticalSafety(automatic ? automaticBlockers() : criticalBlockersList);
         if (blocker) {
           captureAutoApplyDeferred(blocker);
           patchSnapshot({ ...readySnapshot, autoApplyPending: null });
@@ -4005,7 +4191,7 @@ export function createAutoUpdateService({
           }
         } else {
           // Running chats hold only an automatic install; a remote one continues them.
-          deferOutcome = await findBlockingCriticalSafety(options.automaticInstall ? automaticBlockers : criticalBlockersList);
+          deferOutcome = await findBlockingCriticalSafety(options.automaticInstall ? automaticBlockers() : criticalBlockersList);
         }
         if (deferOutcome) {
           autoApplyDeferred = true;
@@ -4388,32 +4574,13 @@ export function createAutoUpdateService({
     getSnapshot(): AutoUpdateSnapshot {
       return cloneSnapshot(snapshot);
     },
-    getPreferences(): AutoUpdatePreferences {
-      return { ...autoUpdatePreferences };
-    },
+    getPreferences: readPreferences,
+    /** A person's choice for this computer alone. `setDesktopInstallTiming` also saves it to the account. */
     setPreferences(next: unknown): AutoUpdatePreferences {
-      const preferences = normalizeAutoUpdatePreferences(next);
-      machineSettings.patch({
-        "updates.automatic": preferences.automaticInstall,
-        "updates.onlyWhenIdle": preferences.onlyWhenIdle,
-      });
-      autoUpdatePreferences = preferences;
-      const currentState = readGlobalState(globalStatePath);
-      // An explicit opt-out overrides any earlier rollback pause so a later
-      // version passing `wentBackFrom.version` never turns auto-updates back on.
-      const nextWentBackFrom =
-        !autoUpdatePreferences.automaticInstall && currentState.wentBackFrom?.pausedAutomaticInstall === true
-          ? { ...currentState.wentBackFrom, pausedAutomaticInstall: false }
-          : currentState.wentBackFrom;
-      writeGlobalState(globalStatePath, {
-        ...currentState,
-        ...(nextWentBackFrom ? { wentBackFrom: nextWentBackFrom } : {}),
-        autoUpdateDefaultOnMigratedV1: true,
-        autoUpdatePreferences,
-      });
-      patchSnapshot({
-        automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
-      });
+      installTimingEdits += 1;
+      // Picking a choice here ends this computer's go-back pause: a later
+      // version passing `wentBackFrom.version` must not change it again.
+      saveInstallTiming(installTimingFromPatch(next, installTiming), { goBackPaused: false });
       logger.info("autoUpdate.preferences_updated", autoUpdatePreferences);
       productAnalyticsService?.captureInternal({
         event: "ade_feature_used",
@@ -4429,11 +4596,8 @@ export function createAutoUpdateService({
           + `${autoUpdatePreferences.onlyWhenIdle}`,
         minimumIntervalMs: AUTO_UPDATE_PREFERENCE_ANALYTICS_DEDUPE_MS,
       });
-      resetAutoApplyTracking(true);
-      if (autoUpdatePreferences.automaticInstall) {
-        scheduleAutoApply(0);
-      }
-      return { ...autoUpdatePreferences };
+      restartAutoApply();
+      return readPreferences();
     },
     onStateChange(cb: (snapshot: AutoUpdateSnapshot) => void) {
       listeners.add(cb);

@@ -14,7 +14,6 @@ import {
   Coffee,
   GitBranch,
   Key,
-  Scales,
 } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type { MachinePlacementPreference, MachineStats } from "../../../../shared/types/machineStats";
@@ -24,7 +23,7 @@ import { formatStorageBytes } from "../../../../shared/formatting";
 import { useMachinePlacementPreferences } from "../../../state/machinePlacement";
 import { useMachineStatsMap } from "../../../state/machineStats";
 import { showToast } from "../../app/toast/toastStore";
-import { SettingsSelect } from "../primitives";
+import { ModernRow, SettingsSelect } from "../primitives";
 import { freeSpaceLevel } from "../storage/storageView";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
@@ -104,13 +103,13 @@ export function MachineCapabilitiesArea({
   const buildCount = builds.reduce((sum, build) => sum + build.count, 0);
   const signedIn = value.clis?.filter((cli) => cli.signedIn) ?? null;
   const power = powerWords(value.power);
-  const where = isThisMachine ? "this machine" : "that machine";
+  const where = isThisMachine ? "this computer" : "that computer";
 
   return (
     <>
       <section className="ade-mx-group">
         <div className="ade-mx-group-head">
-          <h2 className="kit-eyebrow ade-mx-group-title">Right now</h2>
+          <h2 className="ade-mx-group-title">Right now</h2>
           <button type="button" className="ade-mx-group-action" onClick={refresh} title="Read again">
             <ArrowClockwise size={11} weight="bold" aria-hidden />
             {`Read ${relativeWhen(new Date(value.at).toISOString())}`}
@@ -163,7 +162,7 @@ export function MachineCapabilitiesArea({
       </section>
 
       <section className="ade-mx-group">
-        <h2 className="kit-eyebrow ade-mx-group-title">What it can run</h2>
+        <h2 className="ade-mx-group-title">What it can run</h2>
         <div className="ade-mx-group-rows">
           {value.platform === "darwin" ? (
             <StatRow
@@ -201,10 +200,10 @@ export function MachineCapabilitiesArea({
 }
 
 const PREFERENCE_OPTIONS: ReadonlyArray<{ value: MachinePlacementPreference; label: string; hint: string }> = [
-  { value: "prefer", label: "Prefer", hint: "Gets new work first" },
-  { value: "normal", label: "Normal", hint: "Shares new work by load" },
-  { value: "less-often", label: "Less often", hint: "Gets new work when others are busy" },
-  { value: "manual", label: "Manual only", hint: "Only when you pick it" },
+  { value: "prefer", label: "Prefer", hint: "Gets new work first." },
+  { value: "normal", label: "Normal", hint: "Shares new work with your other computers by how busy they are." },
+  { value: "less-often", label: "Less often", hint: "Gets new work when the others are busy." },
+  { value: "manual", label: "Manual only", hint: "Only when you pick it." },
 ];
 
 /**
@@ -220,10 +219,9 @@ export function MachinePreferenceRow({ machineKey, name }: { machineKey: string 
   const preference = preferenceOf(known ? machineKey : null);
   const hint = PREFERENCE_OPTIONS.find((option) => option.value === preference)?.hint ?? null;
   return (
-    <StatRow
-      icon={<Scales size={14} />}
-      title="New work"
-      value={known ? hint : "Still identifying this computer…"}
+    <ModernRow
+      title="New work goes here"
+      hint={known ? hint : "Still identifying this computer…"}
       control={(
         <SettingsSelect
           ariaLabel={`How often new work goes to ${name}`}
@@ -236,7 +234,7 @@ export function MachinePreferenceRow({ machineKey, name }: { machineKey: string 
             void setPreference(machineKey, next)
               .then(({ synced }) => {
                 // Saved here, but the phone and the other machines still read the old one.
-                if (!synced) showToast({ tone: "warning", title: "Saved on this computer only", message: "Your other machines keep the old setting until you are signed in and online." });
+                if (!synced) showToast({ tone: "warning", title: "Saved on this computer only", message: "Your other computers keep the old setting until you are signed in and online." });
               })
               .catch((error: unknown) => showToast({ tone: "error", title: "Couldn't save the setting", message: plainErrorText(error, `${BRAND.NAME} couldn't save the setting.`, name) }))
               .finally(() => setSaving(false));

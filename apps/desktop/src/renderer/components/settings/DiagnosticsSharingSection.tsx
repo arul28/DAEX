@@ -9,7 +9,7 @@ import {
   useReportDraftState,
   type ReportDraft,
 } from "../app/reportDraft";
-import { ModernRow, ModernRows, ModernSection } from "./primitives";
+import { ModernRow, ModernRows, SettingsMoreRow } from "./primitives";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -24,18 +24,13 @@ import { BRAND } from "../../../shared/brand";
  * user whose app merely FEELS wrong had nowhere to press. That button has to
  * exist somewhere they can always reach.
  */
-export function DiagnosticsSharingSection() {
+export function DiagnosticsSharingLine() {
   return (
-    <ModernSection
-      group="Send a report"
-      anchor="diagnostics-sharing"
-      title={`Send a report to ${BRAND.NAME}`}
-      hint={`Send ${BRAND.NAME} a report about how it is behaving, so it can be looked at.`}
-    >
+    <SettingsMoreRow title={`Send a report to ${BRAND.NAME}`} value="You read it before it goes" entryIds={["general.diagnostics-sharing"]} anchor="diagnostics-sharing">
       <ModernRows>
         <ManualDiagnosticsSend />
       </ModernRows>
-    </ModernSection>
+    </SettingsMoreRow>
   );
 }
 

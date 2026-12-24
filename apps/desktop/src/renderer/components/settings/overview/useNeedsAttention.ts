@@ -104,6 +104,8 @@ export type OverviewSources = {
   report: ProjectHealthReport | null;
   usage: UsageSnapshot | null;
   providers: AiProviderConnectionStatus[];
+  /** GitHub, Linear and Jira, by name: which are connected and which need you. */
+  integrations: { connected: string[]; need: string[]; pending: boolean };
   /** Each read's state, so a card shows "checking" until its own read answers. */
   status: Readonly<Record<ReadKey, ReadStatus>>;
 };
@@ -601,7 +603,7 @@ function machineItems(
       title: `Can't reach ${connection.target.name}`,
       detail: connection.lastError ?? undefined,
       where: connection.target.name,
-      route: settingsRouteFor("account.computers"),
+      route: settingsRouteFor("machines.list"),
     });
   }
   const behind = machinesBehindItem(snapshot, update, selfUpdating, updates);
@@ -612,7 +614,7 @@ function machineItems(
 function syncItems(status: Awaited<ReturnType<typeof window.ade.sync.getStatus>> | null): AttentionItem[] {
   const health = status?.routeHealth;
   if (!health) return [];
-  const route = settingsRouteFor("account.computers");
+  const route = settingsRouteFor("machines.list");
   if (health.relay.relayControlSuppressed) {
     return [{
       id: "sync-relay",
@@ -742,6 +744,19 @@ function jiraItems(jira: JiraConnectionStatus | null): AttentionItem[] {
     where: "Integrations",
     route: settingsRouteFor("integrations.jira"),
   }];
+}
+
+function integrationNames({ values, status }: Reads): OverviewSources["integrations"] {
+  const rows = [
+    { name: "GitHub", connected: values.github?.connected === true, need: githubItems(values.github).length > 0 },
+    { name: "Linear", connected: values.linear?.connected === true, need: linearItems(values.linear).length > 0 },
+    { name: "Jira", connected: values.jira?.connected === true, need: jiraItems(values.jira).length > 0 },
+  ];
+  return {
+    connected: rows.filter((row) => row.connected && !row.need).map((row) => row.name),
+    need: rows.filter((row) => row.need).map((row) => row.name),
+    pending: status.github === "pending" || status.linear === "pending" || status.jira === "pending",
+  };
 }
 
 function connectedProviders(status: Awaited<ReturnType<typeof window.ade.ai.getStatus>> | null): AiProviderConnectionStatus[] {
@@ -984,7 +999,8 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     runtimeHealth: reads.values.runtimeHealth,
     report: reads.values.report,
     usage: reads.values.usage,
-    providers: connectedProviders(reads.values.ai),
+    providers: connectedProviders(reads.values.ai).filter((entry) => !isProviderDisabled(reads.values.projectConfig?.effective.ai, entry.provider)),
+    integrations: integrationNames(reads),
     status: reads.status,
   }), [reads]);
 

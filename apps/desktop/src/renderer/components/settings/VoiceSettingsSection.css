@@ -169,13 +169,21 @@
   min-width: 0;
 }
 
+/* A long status keeps its dot beside the first line. */
+.ade-voice-status:has(> .ade-voice-status-dot) {
+  flex-wrap: nowrap;
+}
+
 .ade-voice-status .ade-modern-btn[data-variant="link"] {
+  flex: none;
   font-size: inherit;
 }
 
 .ade-voice-status-dot {
+  align-self: flex-start;
   width: 6px;
   height: 6px;
+  margin-top: 0.5em;
   border-radius: 999px;
   flex: none;
   background: var(--color-muted-fg);

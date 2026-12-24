@@ -58,7 +58,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
   "sign-in": [
     "account.profile",
     "account.privateNetwork",
-    "account.computers",
+    "machines.list",
     "mcp.servers",
     "mcp.found",
     // Each quick setup adds a server with its keys or sign-in.
@@ -139,6 +139,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "storage.archived-lanes",
     "storage.lane-build-output",
     "storage.session-lifecycle",
+    "lanes-git.release-settled",
     "storage.project-files",
   ],
 };

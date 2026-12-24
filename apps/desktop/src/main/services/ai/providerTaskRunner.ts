@@ -450,7 +450,7 @@ async function runCursorTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
       entry.type === "api-key" && entry.provider === "cursor",
   )?.key?.trim() || getApiKey("cursor")?.trim();
   if (!apiKey) {
-    throw new Error("Cursor tasks require a Cursor API key. Add one in Settings > AI Providers.");
+    throw new Error("Cursor tasks require a Cursor API key. Add one in Settings > Providers.");
   }
   // The pool forks a worker before it can report an unsupported platform, so
   // keep the win32-arm64 blocker on the near side of the fork.

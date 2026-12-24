@@ -6,6 +6,7 @@ import { describeThisComputerRefusal, formatRemovalDate } from "../../lib/thisCo
 import { REMOVED_FROM_ACCOUNT_ACTION_LABEL, removedFromAccountNotice } from "../../../shared/accountDirectory";
 import { useReconnectThisComputer } from "../../hooks/useReconnectThisComputer";
 import { useThisComputerRefusal } from "../../hooks/useThisComputerRefusal";
+import { settingsTabForRoute } from "../../../shared/settingsManifest";
 import { APP_BANNER_PRIORITY, useAppBanner, type BannerModel } from "../ui/notice";
 
 const ACCOUNT_ICON = <UserCircle size={13} weight="fill" />;
@@ -64,9 +65,9 @@ function useAccountBannerModel(navigate: NavigateFunction): BannerModel | null {
 
   // Already on the account page — the bar would point at the page you are on.
   // The page's own card carries the same Reconnect button. Inside a project
-  // the account page is the Account section of Settings.
+  // the account page is the top page of Settings, where Settings opens.
   if (location.pathname === "/account" || location.pathname.startsWith("/account/")) return null;
-  if (location.pathname === "/settings" && new URLSearchParams(location.search).get("tab") === "account") return null;
+  if (location.pathname === "/settings" && settingsTabForRoute(`/settings${location.search}${location.hash}`) === "general") return null;
 
   // Signed out because another device removed this computer: say why.
   if (copy && status?.signedOutNotice?.reason === "removed_from_account") {

@@ -495,10 +495,12 @@ export function MachineOnThisComputer({
   ];
   const open = tiles.find((tile) => tile.id === openId) ?? null;
 
+  const title = scope.isThisMachine ? "On this computer" : `On ${scope.machineName}`;
+
   return (
-    <section className="ade-mx-group ade-on-tiles" aria-label="On this computer" data-testid="machine-on-this-computer">
+    <section className="ade-mx-group ade-on-tiles" aria-label={title} data-testid="machine-on-this-computer">
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <h2 className="kit-eyebrow ade-mx-group-title" style={{ flex: 1 }}>On this computer</h2>
+        <h2 className="ade-mx-group-title" style={{ flex: 1 }} data-ph-mask={scope.isThisMachine ? undefined : ""}>{title}</h2>
         <button
           type="button"
           className="kit-icon-btn"

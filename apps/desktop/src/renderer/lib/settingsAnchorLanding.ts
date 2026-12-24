@@ -1,3 +1,6 @@
+/** How long the setting a search or a link opened stays marked (`.ade-settings-flash`). */
+export const SETTINGS_FLASH_MS = 3_200;
+
 /** How long a deep link keeps its card in view while the page's cards load. */
 const SETTLE_MS = 4_000;
 
