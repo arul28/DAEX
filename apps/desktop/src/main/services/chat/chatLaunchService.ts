@@ -287,6 +287,8 @@ type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   /** The in-flight environment setup, reused when the pipeline re-enters. */
   environment: Promise<EnvironmentOutcome> | null;
   startNow: (() => void) | null;
+  /** A DAEX Cloud start (`holdFirstMessage`): settles once the server answered that the agent starts. */
+  serverAnswered: (() => Promise<void>) | null;
   /** A disk grow is in flight for this launch's setup (its restart may come any moment): Start now waits. */
   growInFlight: boolean;
   /**
@@ -309,6 +311,8 @@ class LaunchCancelledError extends Error {
 
 const MAX_QUEUED_MESSAGES = 10;
 const CANCEL_PIPELINE_WAIT_MS = 15_000;
+/** A DAEX Cloud start's first message waits at most this long for the server's answer. */
+const FIRST_MESSAGE_HOLD_MS = 3_000;
 /** How long a setup stopped by a signal waits for the brain's own shutdown before it fails as itself. */
 const SIGNAL_STOP_SHUTDOWN_WAIT_MS = 10_000;
 
@@ -454,6 +458,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     deliveryAttempts: 0,
     deliveryTimer: null,
     startNow: null,
+    serverAnswered: null,
     growInFlight: false,
     backgroundSetup: null,
     backgroundFailure: null,
@@ -1459,6 +1464,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     setStage(record, "agent", "running");
     publish(record, { persist: false });
     const sessionId = record.snapshot.launchId;
+    // Asked while the chat is made. A cancel ends the wait at once.
+    const { serverAnswered, abort } = runtimeFor(sessionId);
+    const answered = serverAnswered && !record.messageSent && Promise.race([
+      serverAnswered(),
+      delay(FIRST_MESSAGE_HOLD_MS),
+      new Promise((resolve) => abort.signal.addEventListener("abort", resolve, { once: true })),
+    ]);
     const resumingSession = record.snapshot.sessionCreated;
     if (!record.snapshot.sessionCreated) {
       await deps.agentChatService.createSession({
@@ -1478,6 +1490,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       const landed = await openingMessageLanded(sessionId);
       assertActive(record);
       if (landed) record.messageSent = true;
+    }
+    if (answered) {
+      await answered;
+      assertActive(record);
     }
     if (!record.messageSent) {
       transcriptCard.arm(record);
@@ -1824,6 +1840,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     return cloneSnapshot(record.snapshot);
   };
 
+  /** A DAEX Cloud start: no first message before `serverAnswered` settles, so a cancel the computer hasn't heard of yet stops it. */
+  const holdFirstMessage = (launchId: string, serverAnswered: () => Promise<void>): void => {
+    if (records.has(launchId)) runtimeFor(launchId).serverAnswered = serverAnswered;
+  };
+
   const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = records.get(requireLaunchId(args?.launchId));
     if (!record) return null;
@@ -2066,6 +2087,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     get,
     list,
     cancel,
+    holdFirstMessage,
     retry,
     startNow,
     queueMessage,

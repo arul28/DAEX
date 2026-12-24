@@ -145,6 +145,8 @@ export type CloudBootLaunchDeps = {
     get: (launchId: string) => Promise<ChatLaunchSnapshot | null>;
     /** Stops a launch the person cancelled on the server; its finished lane and its chat stay. */
     cancelKeepingLane?: (launchId: string) => Promise<unknown>;
+    /** The first message waits (a few seconds at most) until `serverAnswered` settles. */
+    holdFirstMessage?: (launchId: string, serverAnswered: () => Promise<void>) => void;
     subscribe: (listener: (event: ChatLaunchEvent) => void) => () => void;
   }>;
   /** Signed in: let ADE Cloud sleep this computer when idle (its brain keeps it awake while it works), and name this machine on the computer (`ade_machine_key`). */
@@ -1349,6 +1351,8 @@ async function follow(
         (error: unknown) => logger.warn("cloud_boot_launch.follow_report_failed", { launchId, error: errorText(error) }),
       );
     };
+    // By then the queue holds the report that the agent starts. The server takes that or a cancel, never both.
+    launches.holdFirstMessage?.(launchId, () => queue);
     unsubscribe = launches.subscribe((event) => {
       if (event.type === "launch-updated" && event.launch.launchId === launchId) onSnapshot(event.launch);
       if (event.type === "launch-removed" && event.launchId === launchId) gone();
@@ -1386,7 +1390,7 @@ export type CloudBootLaunchHost = {
   clerkIssuer: () => string;
   projectRegistry: ProjectRegistry;
   /** The launch pipeline of one project's runtime, once its scope is open. */
-  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "cancel" | "subscribe"> | null | undefined>;
+  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "cancel" | "holdFirstMessage" | "subscribe"> | null | undefined>;
   /** This brain's ADE Cloud client (`cloudBrainAccess`). */
   cloudClient: () => Promise<CloudProvider | null>;
   holdCloudWork: HoldCloudWork | null;
@@ -1580,6 +1584,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
           start: (args) => service.start(args),
           get: async (launchId) => service.get({ launchId }),
           cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
+          holdFirstMessage: (launchId, serverAnswered) => service.holdFirstMessage(launchId, serverAnswered),
           subscribe: (listener) => service.subscribe(listener),
         };
       },
