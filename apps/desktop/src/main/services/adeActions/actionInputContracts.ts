@@ -746,7 +746,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes action acknowledgeDependencyStatus --input-json '{\"lockfiles\":[\"Gemfile.lock\"]}'",
     },
     listTemplates: {
-      description: "List this machine's lane templates for the project. Templates live in this machine's local.yaml (in the project's data folder) and never sync; add --machine to read another machine's.",
+      description: "List the project's lane templates. They follow your account per repository; signed out, or with no Git remote, they stay on this computer.",
       input: "none",
       example: "daex lanes templates list --text",
     },
@@ -756,18 +756,18 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes templates show ade-lane --json",
     },
     getDefaultTemplate: {
-      description: "Read the id of the template every new lane on this machine runs, or null.",
+      description: "Read the id of the template every new lane of the project runs, or null.",
       input: "none",
       example: "daex lanes templates default --text",
     },
     setDefaultTemplate: {
-      description: "Choose the template every new lane on this machine runs. Pass null to stop running one.",
+      description: "Choose the template every new lane of the project runs. Pass null to stop running one.",
       input: "object { templateId: string | null }",
       example: "daex lanes templates default ade-lane",
     },
     saveTemplate: {
       description:
-        "Create or replace a lane template on this machine. Steps run in this order: envFiles, docker, dependencies (each command runs directly, "
+        "Create or replace a lane template of the project. Steps run in this order: envFiles, docker, dependencies (each command runs directly, "
         + "without a shell, in its cwd), mountPoints, copyPaths (from the main checkout), setupScript "
         + "(shell commands; injectPrimaryPath sets $PRIMARY_WORKTREE_PATH). setupScript.steps replaces the flat command lists: "
         + "phase \"background\" steps run after the blocking ones while a new-lane agent already works, and consecutive steps with the same group run at the same time. Each command may run 20 minutes.",
@@ -783,7 +783,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes templates apply ade-lane --lane <lane> --text",
     },
     deleteTemplate: {
-      description: "Delete a lane template on this machine.",
+      description: "Delete a lane template of the project.",
       input: "object { templateId: string }",
       example: "daex lanes templates delete ade-lane",
     },
@@ -1475,7 +1475,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   project_config: {
     get: {
-      description: "Read the project's DAEX configuration: shared config, local overrides, and the merged effective result.",
+      description: "Read the project's DAEX configuration: this computer's settings file (`local`; `daex settings path` prints where it is) and the merged effective result with the account's values. `shared` is always empty.",
       input: "no input",
       example: "daex actions run project_config.get --json",
     },

@@ -11905,6 +11905,7 @@ final class ADETests: XCTestCase {
       let recoveryCount,
       let supportedActions,
       let automaticRecoveryAttempted,
+      _,
       _
     ) = health else {
       return XCTFail("Expected provider-neutral turn health.")

@@ -373,6 +373,36 @@ describe("a wake update whose computer went to rest", () => {
     other = null;
     await setStatus("sleeping", newer + 90 * MINUTE, "user");
     expect(await realWake(newer + 150 * MINUTE)).toEqual(["ade@102"]);
+
+    // A wake that read the row, then waited while another one brought the computer back and it reported. The
+    // provider can't say how it is: the row can, and nothing interrupts it.
+    await restsAfter(newer + 150 * MINUTE);
+    await channelImage("ade@103");
+    const back = newer + 240 * MINUTE;
+    updates = [];
+    starts = 0;
+    let first: (() => Promise<void>) | null = async () => {
+      expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), back)).toBe("woken");
+      await recordBootReport(env, await computer(), "1.2.3", back + MINUTE, { health: { dbHealthy: true } });
+      other = Promise.reject(new Error("no answer"));
+      other.catch(() => undefined);
+    };
+    const waits = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (!first || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          const run = first;
+          first = null;
+          await run?.();
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    expect(await prWakeComputer({ ...env, DB: waits, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), back)).toBe("woken");
+    expect([updates, starts]).toEqual([["ade@60"], 0]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
   });
 
   it("blocks rollback-on-wake when persistent disk db_compat_level exceeds previous_db_compat_level and suppresses stale resting alerts", async () => {

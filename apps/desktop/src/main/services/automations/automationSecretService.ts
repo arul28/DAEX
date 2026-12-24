@@ -6,7 +6,8 @@ import { isRecord, nowIso } from "../shared/utils";
 import { createFileVersionTracker } from "../state/durableFile";
 
 type AutomationSecretServiceArgs = {
-  adeDir: string;
+  /** The project's folder in DAEX's home (`projectHome.ts`). */
+  settingsDir: string;
   logger?: Logger | null;
 };
 
@@ -43,7 +44,7 @@ function readPathValue(root: unknown, ref: string): unknown {
 }
 
 export function createAutomationSecretService(args: AutomationSecretServiceArgs) {
-  const secretPath = path.join(args.adeDir, "local.secret.yaml");
+  const secretPath = path.join(args.settingsDir, "local.secret.yaml");
   let cachedDoc: unknown = null;
   let loadedAt: string | null = null;
   let lastError: string | null = null;

@@ -599,6 +599,7 @@ import {
   resolveReachableMachineDesktopBridgeSocketPath,
   resolveReachableMachineRuntimeSocketPath,
 } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { markActiveHostProjectOpen } from "./services/projects/projectCatalog";
 import {
   decodeProjectIconUpload,
@@ -972,6 +973,7 @@ import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders"
 import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { onUpstreamGithubConnected } from "../../desktop/src/main/services/github/githubUpstreamCredential";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
@@ -2084,6 +2086,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a ${BRAND.NAME} setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -24961,6 +24964,16 @@ function buildSettingsPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "settings", "list", query ? { query } : {})],
     };
   }
+  if (sub === "path") {
+    const pathOf = (value: unknown): string => String((value as { paths?: { localPath?: string } } | null)?.paths?.localPath ?? "");
+    return {
+      kind: "execute",
+      label: "settings path",
+      steps: [actionStep("result", "project_config", "get")],
+      shapeResult: (values) => ({ path: pathOf(unwrapActionEnvelope(values.result)) }),
+      formatText: (value) => String((value as { path?: string }).path ?? ""),
+    };
+  }
   if (sub === "get" || sub === "set" || sub === "reset") {
     const on = readRepeatedValues(args, ["--on"]);
     const everywhere = readFlag(args, ["--everywhere"]);
@@ -30253,7 +30266,7 @@ function hasProjectCredentialStoreValue(
 /**
  * Providers with a default key in this machine's API key store (the file the
  * runtime and the CLI share), by name. Keys that moved out of
- * `.ade/local.yaml` live here now, so readiness counts them too. Reads only the
+ * `local.yaml` live here now, so readiness counts them too. Reads only the
  * provider index, never a key.
  */
 function readStoredApiKeyProviders(secretsDir: string): string[] {
@@ -30577,8 +30590,7 @@ function buildReadinessSnapshot(args: {
       : [];
   const projectConfig = values.projectConfig;
   const adeDir = resolveProjectAdeDir(connection.projectRoot);
-  const sharedConfigPath = path.join(adeDir, "ade.yaml");
-  const localConfigPath = path.join(adeDir, "local.yaml");
+  const localConfigPath = projectSettingsFile(connection.projectRoot);
   const attachedSocketAvailable =
     connection.mode === "runtime-socket" ||
     connection.mode === "desktop-socket";
@@ -30643,10 +30655,8 @@ function buildReadinessSnapshot(args: {
       workspaceRoot: connection.workspaceRoot,
       adeDir,
       projectInitialized,
-      sharedConfigPath,
-      sharedConfigPresent: fs.existsSync(sharedConfigPath),
       localConfigPath,
-      localConfigPresent: fs.existsSync(localConfigPath),
+      localConfigPresent: Boolean(localConfigPath && fs.existsSync(localConfigPath)),
     },
     desktop: {
       socketPath: connection.socketPath,
@@ -35469,7 +35479,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry, setMachineProjectReader },
+    { openProjectHomesInBackground, ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -35822,7 +35832,7 @@ async function runServe(
   }
   const syncEnabled = syncRequested && syncCapableHome && serviceBrainPid == null;
   // A repository's name and icon, shared by every machine of the account.
-  // With sync off they stay in each project's `.ade/project-record.json`.
+  // With sync off they stay in `project-record.json` in each project's folder in DAEX's home.
   const [{ createMachineProjectRecords }, { getMachineAccountStores }, projectRecordIcons] = await Promise.all([
     import("./services/projects/projectRecords"),
     import("./services/account/machineAccountStores"),
@@ -35911,6 +35921,13 @@ async function runServe(
   } catch (error) {
     headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
   }
+  // After the start: it reads each project's folder.
+  setTimeout(() => {
+    void openProjectHomesInBackground(projectRegistry, {
+      refused: (record) => projectOpenStrikes.blocked(record.projectId) !== null,
+      logger: headlessProjectLogger,
+    });
+  }, 20_000).unref();
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
@@ -36315,7 +36332,8 @@ async function runServe(
         accountAccessToken: brainAccountAccessToken,
         readGithubToken: async () => {
           const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
-          return await createHeadlessGitHubService(process.cwd(), quiet, brainGithubAccountOptions())
+          // The Upstream sign-in has its own place in the order, and it waits for this check.
+          return await createHeadlessGitHubService(process.cwd(), quiet, { ...brainGithubAccountOptions(), withoutUpstream: true })
             .getGitTransportTokenOrThrowAsync()
             .catch(() => null);
         },
@@ -36332,6 +36350,7 @@ async function runServe(
     const identityTimer = setTimeout(ensureIdentity, 20_000);
     identityTimer.unref?.();
     brainAccountAuthService.onSignedIn(ensureIdentity);
+    onUpstreamGithubConnected(cloudGitIdentity.noteUpstreamConnected);
     // Global git credential helper + stale local helper repair (covers scouts,
     // manual clones, moved computers, and pre-update clones). Never overwrites
     // a helper a person configured.
@@ -37123,7 +37142,8 @@ async function runServe(
   const registerHeadlessMobileProject = async (
     rootPath: string,
   ): Promise<SyncMobileProjectSummary> => {
-    const record = projectRegistry.add(rootPath, {
+    const { addProjectFolder } = await import("./services/projects/renamedFolder");
+    const record = await addProjectFolder(projectRegistry, rootPath, {
       catalogVisibility: "recent",
       registrationSource: "mobile",
     });
@@ -42180,13 +42200,14 @@ function isFailedServiceManagerResult(value: unknown): boolean {
 async function runInit(
   targetPath: string | null,
 ): Promise<{ project: unknown; registryPath: string }> {
-  const [{ resolveMachineAdeLayout }, { ProjectRegistry }] = await Promise.all([
+  const [{ resolveMachineAdeLayout }, { ProjectRegistry }, { addProjectFolder }] = await Promise.all([
     import("./services/projects/machineLayout"),
     import("./services/projects/projectRegistry"),
+    import("./services/projects/renamedFolder"),
   ]);
   const layout = resolveMachineAdeLayout();
   const registry = new ProjectRegistry(layout);
-  const project = registry.add(resolveCliPathArg(targetPath ?? process.cwd()), {
+  const project = await addProjectFolder(registry, resolveCliPathArg(targetPath ?? process.cwd()), {
     catalogVisibility: "recent",
     registrationSource: "cli-explicit",
   });

@@ -375,6 +375,20 @@ export function readGitOriginUrlWithoutGit(projectRoot: string): string | undefi
   }
 }
 
+/**
+ * Whether the config files rule an origin out, without starting git: the
+ * checkout's own is readable, sends git to no other file and has no origin
+ * section in any spelling, and the global and system ones can't name a remote.
+ * False means "cannot tell", not "there is an origin".
+ */
+export function checkoutConfigRulesOutOrigin(projectRoot: string): boolean {
+  const gitDir = resolveGitMetadataDirectory(projectRoot);
+  const config = gitDir ? readCheckoutGitConfig(gitDir) : null;
+  return config?.text != null
+    && !/\[\s*include|\bworktreeConfig\b|\[\s*remote[\s."]+origin\b/i.test(config.text)
+    && inspectGitConfigsSync(config).globalHasNoRemote;
+}
+
 /** The same config-only answers for a whole RPC list, off the event loop. */
 export async function readCheckoutOrigins(projectRoot: string): Promise<{ simple?: string; raw?: string | null }> {
   try {
@@ -444,7 +458,8 @@ function readCheckoutGitConfig(gitDir: string): CheckoutGitConfig {
   const configPath = path.join(resolveGitConfigDirectory(gitDir), "config");
   let text: string | null = null;
   try {
-    text = fs.readFileSync(configPath, "utf8");
+    // Reading a FIFO here would freeze the whole process.
+    if (fs.statSync(configPath).isFile()) text = fs.readFileSync(configPath, "utf8");
   } catch {
     // No readable config: git reads only the global files.
   }

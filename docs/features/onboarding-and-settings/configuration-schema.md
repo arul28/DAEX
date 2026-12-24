@@ -1,8 +1,43 @@
 # Configuration schema
 
-A project's configuration is one machine-local file, `.ade/local.yaml`
-(gitignored), resolved into a strict `EffectiveProjectConfig` that services
-read at runtime. Some keys follow the DAEX account per repository.
+A project's configuration is one file on this computer, `local.yaml` in the
+project's folder in DAEX's home, resolved into a strict
+`EffectiveProjectConfig` that services read at runtime. Most keys follow the
+DAEX account per repository. `daex settings path` prints where the file is.
+
+## Where the file is
+
+No setting is read from the project folder, under `.ade/` or `.daex/`. Each
+project has a folder in DAEX's home (`apps/ade-cli/src/services/projects/projectHome.ts`):
+
+```
+~/.ade/project-data/
++-- <key>/                     # 32 random hex digits; a path changes, the key does not
+|   +-- project.json           # which folder on this computer it belongs to
+|   +-- local.yaml, local.secret.yaml, new-lane-settings.json, project-record.json,
+|       account-settings-move.state.json, automation-rules.state.json, secrets/
+|   +-- timers/                # which chat timers run on this computer: ../chat/README.md
++-- <hash of the path>.home    # the key of the project at a path
+<project>/.ade/project-keys/<key>   # empty and ignored by git; goes along with a copy
+```
+
+- **How a project finds its folder:** the same folder on disk (file number and
+  creation time: a rename, a move on one drive), then the key in the project (a
+  copy, a backup, another drive). A copied project gets a copy of the settings.
+  A new clone in the place of an old one starts empty; the account's settings
+  apply to it as to every clone. Where the file system keeps no creation time,
+  the key alone tells the two apart.
+- **It stays** when the project leaves the list or its folder is deleted, so a
+  copy, or the project itself, can come back with its settings.
+- **Settings from before** (an older DAEX kept them in the project) come over
+  once, at the first open after the update, and only for a project that was in
+  this computer's list before that open, or that came with a cloud move. A
+  project that is new here takes nothing from its folder. The old files stay
+  for the older DAEX; what it changes later is not read.
+- **Hosts** call `openLocalProjectHome` before they read a setting. A reader
+  that must not create anything uses `findProjectHome` or `projectSettingsFile`.
+- A move of a cloud computer carries `project-data/`
+  (`cloud/computerCommands.ts`).
 
 ## Source file map
 
@@ -14,7 +49,7 @@ read at runtime. Some keys follow the DAEX account per repository.
   them.
 - `apps/desktop/src/main/services/config/projectConfigService.ts`: read, coerce,
   merge, validate, save, reload listeners (the largest service in the app).
-- `projectConfigCarryOver.ts`: the one-time `.ade/ade.yaml` carry-over.
+- `projectConfigCarryOver.ts`: the one-time `ade.yaml` carry-over.
 - `localYamlApiKeys.ts`: moves plaintext `ai.apiKeys` out of the file into the
   machine key store.
 - `projectConfigAccountLayer.ts`, `projectConfigAccountKeys.ts`: keys that
@@ -48,12 +83,10 @@ read at runtime. Some keys follow the DAEX account per repository.
 
 ## No trust gate
 
-DAEX does not read repository-committed `.ade/ade.yaml`. If one is in the
-working tree, the first read carries only non-executable keys (`project`,
+DAEX does not read an `ade.yaml` in the project. One comes over with the other
+old settings, and the first read carries only its non-executable keys (`project`,
 `environments`, `github`, `ai`, `linearSync`, `ui`, `browser`) into
-`local.yaml`, local values winning, then deletes the legacy file. A file the
-repository tracks stays as it is; `.ade/ade-yaml-imported` holds the hash of the
-text already carried, so only changed text is read again. Executable
+`local.yaml`, local values winning, then deletes that copy. Executable
 keys (`testSuites`, `laneOverlayPolicies`, `automations`, `laneEnvInit`,
 `laneTemplates`, `defaultLaneTemplate`, `git`, `laneCleanup`) and the top-level
 `providers` bag are dropped. The carried `ai` value is allowlisted: model ids
@@ -73,10 +106,12 @@ Some keys follow the account per repository (rows under `repo:<normalized
 origin>` in the account store, the same scope as automation rules). The key
 table is `projectConfigAccountKeys.ts`: PR polling, transcript gists and
 branch mapping, Jira project keys (joined), the Linear batch prompt, most of
-`ai.*` (`customModelSlugs` joined), `laneEnvInit` and each test suite
-(`tests.suite.<id>`). These stay on the computer: `ai.apiKeys` (the key store),
+`ai.*` (`customModelSlugs` joined), `laneEnvInit`, the lane rules
+(`laneOverlayPolicies`) and each test suite (`tests.suite.<id>`). Lane
+templates, the default template and the project icon follow it through their own
+stores. These stay on the computer: `ai.apiKeys` (the key store),
 `ai.localProviders`, `ai.customProviders`, `ai.chat.continueAfterRestart`, `ai.chat.jevZenCreditEnabled` (spends this
-computer's Zen sign-in), the `writablePaths` lists, `browser`, and
+computer's Zen sign-in), the `writablePaths` lists, `browser`, `laneCleanup`, `laneHotSpares`, and
 `linearSync` (no runtime code reads it).
 
 A key with a `home` in that table is saved elsewhere. Only a person's change
@@ -109,8 +144,8 @@ writes its row; a file's value is never moved up.
   stays in the file; Settings says why.
 - **Checked**: an account value must pass validation alone, or this computer
   ignores it.
-- For one release DAEX mirrors account values into `local.yaml` so an older
-  DAEX on the same computer still reads them.
+- DAEX copies account values into `local.yaml`, so they still apply on this
+  computer when the person signs out.
 
 ## Notable fields
 
