@@ -289,37 +289,80 @@ describe("laneService.create runtime options", () => {
   });
 });
 
+// A cancelled start left `daex/one-word-reply` behind: the lane got its name while its delete ran.
+describe("a lane delete and the lane's branch name", () => {
+  let onStart: (() => void) | null = null;
+  const start = async () => {
+    const { db, repo, root, service } = await setup({ fileCount: 1, onDeleteEvent: () => { onStart?.(); onStart = null; } });
+    const lane = await service.create({ name: "New lane", branchName: "daex/1a2b3c4d", start: { from: "default", on: "local" } });
+    const commit = () => {
+      fs.writeFileSync(path.join(lane.worktreePath, "own.txt"), "own");
+      git(lane.worktreePath, "add", ".");
+      git(lane.worktreePath, "commit", "-q", "-m", "own work");
+    };
+    const name = () => service.applyAutoLaneIdentity({ laneId: lane.id, expectedLaneName: "New lane", temporaryBranch: "daex/1a2b3c4d", laneTitle: "One word reply", branchFragment: "one-word-reply" });
+    const recorded = () => db.get<{ branch_ref: string }>("select branch_ref from lanes where id = ?", [lane.id])?.branch_ref;
+    const branches = () => git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").trim().split("\n");
+    return { db, repo, root, service, lane, commit, name, recorded, branches };
+  };
+
+  it("waits for a rename that is between git and the lane's record", async () => {
+    const { db, repo, service, lane, commit, name, recorded, branches } = await start();
+    try {
+      commit();
+      const naming = name();
+      const renamedRef = path.join(repo, ".git", "refs", "heads", "daex", "one-word-reply");
+      await vi.waitUntil(() => fs.existsSync(renamedRef), { timeout: 20_000, interval: 0 });
+      expect(recorded()).toBe("daex/1a2b3c4d");
+      const deleted = await service.delete({ laneId: lane.id, force: true });
+      await naming;
+      expect(branches()).toEqual(["main"]);
+      // The commit only that branch held is in the saved copy.
+      expect(deleted.savedWork).toBeTruthy();
+    } finally {
+      db.close();
+    }
+  }, 30_000);
+
+  it.each([{ force: true, left: ["main"] }, { force: false, left: ["daex/one-word-reply", "main"] }])("a naming during the delete waits for its end (force: $force)", async ({ force, left }) => {
+    const { db, service, lane, name, recorded, branches } = await start();
+    try {
+      fs.writeFileSync(path.join(lane.worktreePath, "unsaved.txt"), "unsaved");
+      let naming: ReturnType<typeof name> | null = null;
+      onStart = () => { naming = name(); };
+      const deleted = await service.delete({ laneId: lane.id, force }).then(() => true, () => false);
+      await naming;
+      expect(deleted).toBe(force);
+      expect(branches()).toEqual(left);
+      expect(recorded()).toBe(force ? undefined : "daex/one-word-reply");
+    } finally {
+      db.close();
+    }
+  }, 30_000);
+
+  it("never deletes a shared branch the lane is moved to while its delete runs", async () => {
+    const { db, repo, root, service, lane, branches } = await start();
+    try {
+      const remote = path.join(root, "remote.git");
+      git(root, "init", "-q", "--bare", remote);
+      git(repo, "remote", "add", "origin", remote);
+      git(repo, "branch", "develop");
+      git(repo, "push", "-q", "origin", "main", "develop");
+      git(lane.worktreePath, "switch", "-q", "develop");
+      git(repo, "branch", "-D", "daex/1a2b3c4d");
+      onStart = () => service.updateBranchRef(lane.id, "develop");
+      await service.delete({ laneId: lane.id, force: true, deleteRemoteBranch: true });
+      expect(branches()).toEqual(["develop", "main"]);
+      expect(git(remote, "for-each-ref", "--format=%(refname:short)", "refs/heads").trim()).toBe("develop\nmain");
+    } finally {
+      db.close();
+    }
+  }, 30_000);
+});
+
 // The lane git writes a person can stop (the Cancel and Stop buttons). A
 // post-checkout hook that hangs stands in for a stuck checkout; its output goes
 // nowhere, so stopping git closes git's pipes at once.
-// A cancelled start left `daex/one-word-reply` behind: the lane got its name while its delete ran.
-it.each(["the naming comes during the delete", "the rename landed as the delete began"])("deletes the branch a lane has now: %s", async (when) => {
-  let onStart: (() => void) | null = null;
-  const { db, repo, service } = await setup({ fileCount: 1, onDeleteEvent: () => { onStart?.(); onStart = null; } });
-  try {
-    const lane = await service.create({ name: "New lane", branchName: "daex/1a2b3c4d", start: { from: "default", on: "local" } });
-    fs.writeFileSync(path.join(lane.worktreePath, "own.txt"), "own");
-    git(lane.worktreePath, "add", ".");
-    git(lane.worktreePath, "commit", "-q", "-m", "own work");
-    let naming: Promise<unknown> = Promise.resolve();
-    onStart = () => {
-      if (when.startsWith("the naming")) {
-        naming = service.applyAutoLaneIdentity({ laneId: lane.id, expectedLaneName: "New lane", temporaryBranch: "daex/1a2b3c4d", laneTitle: "One word reply", branchFragment: "one-word-reply" });
-        return;
-      }
-      git(lane.worktreePath, "branch", "-m", "daex/1a2b3c4d", "daex/one-word-reply");
-      db.run("update lanes set branch_ref = ? where id = ?", ["daex/one-word-reply", lane.id]);
-    };
-    const deleted = await service.delete({ laneId: lane.id, force: true });
-    await naming;
-    expect(git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").trim()).toBe("main");
-    // The commit only that branch held is in the saved copy.
-    expect(deleted.savedWork).toBeTruthy();
-  } finally {
-    db.close();
-  }
-});
-
 describe("stopping lane git writes", () => {
   function hangCheckouts(repo: string): void {
     fs.writeFileSync(

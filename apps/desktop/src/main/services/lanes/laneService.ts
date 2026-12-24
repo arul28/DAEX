@@ -4950,6 +4950,8 @@ export function createLaneService({
   };
   /** The delete running for each lane, so a second call for it waits for that one. */
   const deleteInFlightByLaneId = new Map<string, LaneDeleteInFlight>();
+  /** Lanes whose branch DAEX renames right now (git, then the row). */
+  const branchMovesRunning = new Map<string, Promise<unknown>>();
   /**
    * External folders left behind after a successful lane delete, keyed by the
    * removed lane id. `dev` and `ino` are the directory itself at delete time,
@@ -6239,7 +6241,15 @@ export function createLaneService({
     findActiveBranchOwner,
     normalizeBranchKey,
     autoLaneIdentityInFlight,
-    isLaneBeingDeleted: (laneId) => deleteInFlightByLaneId.has(laneId),
+    moveUnlessDeleting: (laneId, move) => {
+      if (deleteInFlightByLaneId.has(laneId)) return null;
+      const moving = move().finally(() => branchMovesRunning.delete(laneId));
+      branchMovesRunning.set(laneId, moving);
+      return moving;
+    },
+    laneDeleteEnded: async (laneId) => {
+      await deleteInFlightByLaneId.get(laneId)?.result.catch(() => undefined);
+    },
     renameLane: (args) => laneServiceApi.rename(args),
     settleUpstreamPush: (laneId) => settleUpstreamPush(laneId),
     updateBranchRef: (laneId, branchRef) => laneServiceApi.updateBranchRef(laneId, branchRef),
@@ -6264,6 +6274,10 @@ export function createLaneService({
       remoteName = "origin",
       force = false
     } = args;
+    // The delete removes the branch this row names, so a rename that already runs lands first. No await before this:
+    // `delete()` marks the lane as being deleted in the same step.
+    const branchMove = branchMovesRunning.get(laneId)?.catch(() => undefined);
+    if (branchMove) await Promise.race([branchMove, new Promise((resolve) => { setTimeout(resolve, 10_000).unref?.(); })]);
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Lane not found: ${laneId}`);
     if (laneReclaimInFlight.has(laneId)) {
@@ -6633,16 +6647,6 @@ export function createLaneService({
       let savedWorkPromise: Promise<void> | null = null;
       const ensureWorkSaved = (): Promise<void> => {
         savedWorkPromise ??= (async () => {
-          // A rename that landed as the delete began: its new name is the branch to save and delete. A lane that
-          // only switched branches still has the old one.
-          const branchNow = getLaneRow(laneId)?.branch_ref;
-          if (branchNow && branchNow !== row.branch_ref) {
-            const old = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branchNameForDelete(row.branch_ref, remoteName)}`], { cwd: projectRoot, timeoutMs: 8_000 });
-            if (old.exitCode === 1) {
-              row.branch_ref = branchNow;
-              if (deleteBranch) branchesBeingDeleted.set(laneId, branchNameForDelete(branchNow, remoteName.trim() || "origin"));
-            }
-          }
           const worktreeIsCheckout = hasWorktree
             && fs.existsSync(row.worktree_path)
             && await isExpectedGitWorktreeRoot(row.worktree_path);
