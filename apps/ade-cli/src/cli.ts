@@ -39460,8 +39460,15 @@ async function runServe(
       headlessProjectLogger.warn("project_scaffold.history_fill_pause_clear_failed", { error: error instanceof Error ? error.message : String(error) });
     });
   }
+  // While this computer's launch still makes the lane, a queued message for another chat of it waits (`restoreChat`).
+  let launchSetsUp = bootLaunchEnv != null;
   if (bootLaunchEnv) {
     startCloudBootLaunch(bootLaunchEnv, {
+      onSetupOver: () => {
+        if (!launchSetsUp) return;
+        launchSetsUp = false;
+        cloudRest?.drain("launch");
+      },
       cloudInstanceId,
       adeDir: layout.adeDir,
       secretsDir: layout.secretsDir,
@@ -39765,7 +39772,7 @@ async function runServe(
           });
           return found;
         }
-        return null;
+        return launchSetsUp ? { wait: true } : null;
       },
       chatProvider: async (projectId, sessionId) => {
         const chat = (await cloudChatRuntime(projectId)).agentChatService;

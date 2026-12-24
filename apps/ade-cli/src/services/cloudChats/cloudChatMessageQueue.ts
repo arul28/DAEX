@@ -79,7 +79,8 @@ export type CloudChatQueueDeps = {
   /**
    * The chat is not on this computer, but its lane may be (the account sent the
    * message here so the lane keeps one computer): restores the chat's saved
-   * copy into that lane, with its own id. Null when the lane is not here.
+   * copy into that lane, with its own id. Null when the lane is not here;
+   * `wait` while this computer's launch still makes it.
    */
   restoreChat?: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
   /** The chat's provider here; null when the chat is gone. */

@@ -35,7 +35,7 @@ const USE_NOTED_STATES = ["joined", "waiting_for_sign_in", "running", "failed"] 
  * computer from then on). One that says `skipped` never ran: the launch was
  * stopped on the computer. One indexed write; never fails the report.
  */
-export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, now: number): Promise<void> {
+export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, now: number, states: readonly string[] = USE_NOTED_STATES): Promise<void> {
   try {
     await env.DB.prepare(`
       update cloud_launches set computer_used_at = ? where instance_id = ? and computer_used_at is null
@@ -44,7 +44,7 @@ export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, n
           select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
           where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
         )
-    `).bind(now, instanceId, JSON.stringify(USE_NOTED_STATES), LAUNCH_AGENT_STAGE).run();
+    `).bind(now, instanceId, JSON.stringify(states), LAUNCH_AGENT_STAGE).run();
   } catch (error) {
     reportCloudFailure("cloud.launch_computer_use_note_failed", { instanceId, message: error instanceof Error ? error.name : "unknown" });
   }

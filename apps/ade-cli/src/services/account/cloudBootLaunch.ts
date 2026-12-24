@@ -231,6 +231,8 @@ export type CloudBootLaunchDeps = {
    * repository clones and the lane sets up. Never awaited.
    */
   prefetchAgentTools?: (agent: LaunchAgent) => void;
+  /** The launch's setup is over (its lane is here, or it failed or was cancelled); may be told more than once. */
+  onSetupOver?: () => void;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -1342,6 +1344,8 @@ async function follow(
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
+          // A failed one is followed on for its retry, but makes no lane until then.
+          if (terminal) deps.onSetupOver?.();
           if (terminal && snapshot.phase !== "failed") {
             finalPhase = continueFailed ? "failed" : snapshot.phase;
             environmentClean = !continueFailed && snapshot.phase === "completed" && isEnvironmentCleanForSnapshot(snapshot.stages);
@@ -1414,6 +1418,7 @@ export type CloudBootLaunchHost = {
   continueChat?: CloudBootLaunchDeps["continueChat"];
   /** A lane that came back: its other saved chats come back here (`restoreLaneChats`). */
   restoreLaneChats?: CloudBootLaunchDeps["restoreLaneChats"];
+  onSetupOver?: CloudBootLaunchDeps["onSetupOver"];
   /**
    * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
    * of the project's templates and lane env config), for `preparePrimary`.
@@ -1472,7 +1477,10 @@ export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLau
     if (taken.signInOf) await bootCloudLaunch(taken, bootHost, SIGN_IN_STATE_FILE);
     const launch = taken.signInOf ? taken.ownLaunch : taken;
     if (launch) await bootCloudLaunch(launch, bootHost, BOOT_STATE_FILE);
-  })().finally(onMachineKeyRecorded);
+  })().finally(() => {
+    onMachineKeyRecorded();
+    host.onSetupOver?.();
+  });
 }
 
 async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string | null; signInOf?: string }, host: CloudBootLaunchHost, stateFile: string): Promise<void> {
@@ -1568,6 +1576,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
       typeIntoCli: host.typeIntoCli,
       continueChat: host.continueChat,
       restoreLaneChats: host.restoreLaneChats,
+      onSetupOver: host.onSetupOver,
       prefetchAgentTools: (agent) => {
         const tools = startPinnedToolsForLaunch(agent.kind, agent.provider);
         logger.info("cloud_boot_launch.tools_prefetch", {
