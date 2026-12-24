@@ -178,7 +178,11 @@ computer was deleted, a send answers `409 bot_computer_gone`: the home loses tha
 computer, a new one starts and the message goes once. A new computer makes a new
 chat: until `bots.status` names it (`homeDeviceId`), a kept message waits, and a
 message that names the old chat goes to the scout's chat there (`locateChat` in
-`cli.ts`). A Standard computer of a
+`cli.ts`). The new-scout and Move sheets and Settings › Computer pick the size
+while the computer isn't made yet (`ScoutCloudSize`, iPhone `BotCloudSize`):
+Small unless the person picks another, kept as `sizeId` on the cloud home and
+sent with the start. Afterwards Settings › Computer shows its size and changes
+it. A Standard computer of a
 scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
 resize within its kind works. A turn that fails on its sign-in names the scout's own
 computer, and the strip above the composer opens the settings page that signs in

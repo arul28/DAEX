@@ -647,10 +647,12 @@ const inFlightWebLaunchSends = new Map<BotId, number>();
 function clearDeadCloudHome(botId: BotId): Promise<void> {
   // The launch that made it is over with it: the next start is a new one.
   noteBotActiveLaunchId(botId, null);
+  const home = botsSnapshot().byId.get(botId)?.home;
+  const sizeId = home?.kind === "cloud" ? home.sizeId : null;
   return writeBotPart({
     part: "home",
     botId,
-    value: { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, chosenAt: new Date().toISOString() },
+    value: { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, ...(sizeId ? { sizeId } : {}), chosenAt: new Date().toISOString() },
   });
 }
 
@@ -670,6 +672,7 @@ async function startWebLaunchFor(botId: BotId, messageId: string): Promise<boole
     name: bot?.name || BRAND.BOT_NOUN,
     projectOrigin: bot?.project?.origin ?? null,
     messageId,
+    sizeId: bot?.home?.kind === "cloud" ? bot.home.sizeId ?? null : null,
   });
   const cachedLaunchId = getBotActiveLaunchId(botId);
   let launchId = cachedLaunchId ?? makeLaunchId();

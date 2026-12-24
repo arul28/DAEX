@@ -72,7 +72,8 @@ struct BotRecord: Hashable {
 /// Where a scout lives (`BotHome`).
 enum BotHome: Hashable {
   case machine(deviceId: String, name: String, hostname: String?, chosenAt: String)
-  case cloud(instanceId: String?, deviceId: String?, machineKey: String?, name: String?, chosenAt: String)
+  /// `sizeId`: the size the person picked for its computer; nil is Small.
+  case cloud(instanceId: String?, deviceId: String?, machineKey: String?, name: String?, sizeId: String? = nil, chosenAt: String)
 
   var isCloud: Bool {
     if case .cloud = self { return true }
@@ -81,7 +82,7 @@ enum BotHome: Hashable {
 
   var chosenAt: String {
     switch self {
-    case .machine(_, _, _, let chosenAt), .cloud(_, _, _, _, let chosenAt): return chosenAt
+    case .machine(_, _, _, let chosenAt), .cloud(_, _, _, _, _, let chosenAt): return chosenAt
     }
   }
 
@@ -91,7 +92,7 @@ enum BotHome: Hashable {
       var out: [String: Any] = ["kind": "machine", "deviceId": deviceId, "name": name, "chosenAt": chosenAt]
       if let hostname { out["hostname"] = hostname }
       return out
-    case let .cloud(instanceId, deviceId, machineKey, name, chosenAt):
+    case let .cloud(instanceId, deviceId, machineKey, name, sizeId, chosenAt):
       var out: [String: Any] = [
         "kind": "cloud",
         "instanceId": instanceId as Any? ?? NSNull(),
@@ -100,8 +101,21 @@ enum BotHome: Hashable {
         "chosenAt": chosenAt,
       ]
       if let name { out["name"] = name }
+      if let sizeId { out["sizeId"] = sizeId }
       return out
     }
+  }
+
+  /// The size its DAEX Cloud computer starts at; nil for a home on a person's computer.
+  var cloudSizeId: String? {
+    guard case let .cloud(_, _, _, _, sizeId, _) = self else { return nil }
+    return sizeId ?? cloudDefaultStartSizeId
+  }
+
+  /// A DAEX Cloud home whose computer isn't made yet: the first message makes it.
+  var isUnmadeCloud: Bool {
+    guard case let .cloud(instanceId, deviceId, machineKey, _, _, _) = self else { return false }
+    return nonEmptyTrimmed(instanceId) == nil && nonEmptyTrimmed(deviceId) == nil && nonEmptyTrimmed(machineKey) == nil
   }
 }
 
@@ -515,7 +529,7 @@ enum BotRegistry {
     switch home {
     case let .machine(deviceId, name, hostname, chosenAt):
       return ["version": 1, "deviceId": deviceId, "name": name, "hostname": hostname as Any? ?? NSNull(), "chosenAt": chosenAt]
-    case let .cloud(instanceId, deviceId, _, name, chosenAt):
+    case let .cloud(instanceId, deviceId, _, name, _, chosenAt):
       guard let instanceId, !instanceId.isEmpty else { return nil }
       let shown = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       return [
@@ -725,7 +739,8 @@ enum BotRegistry {
       let machineKey = stringOrNull(object["machineKey"])
       guard instanceId.ok, deviceId.ok, machineKey.ok else { return nil }
       let name = stringOrNull(object["name"])
-      return .cloud(instanceId: instanceId.value, deviceId: deviceId.value, machineKey: machineKey.value, name: name.ok ? name.value : nil, chosenAt: chosenAt)
+      let sizeId = nonEmpty(object["sizeId"]).flatMap { cloudPhoneTierLabel(id: $0) == nil ? nil : $0 }
+      return .cloud(instanceId: instanceId.value, deviceId: deviceId.value, machineKey: machineKey.value, name: name.ok ? name.value : nil, sizeId: sizeId, chosenAt: chosenAt)
     default:
       return nil
     }
@@ -1191,7 +1206,7 @@ extension SyncService {
         accountMachineKey: account?.machineKey,
         awake: !live && account?.online == true
       )
-    case let .cloud(_, deviceId, machineKey, _, _):
+    case let .cloud(_, deviceId, machineKey, _, _, _):
       let accountKey = nonEmptyTrimmed(machineKey)
         ?? deviceId.flatMap { id in AccountService.shared.machine(forFleetKey: HiddenMachineStore.fleetKey(deviceId: id))?.machineKey }
       let fleetKey: String? = {
@@ -1423,7 +1438,8 @@ extension SyncService {
     projectOrigin: String?,
     madeByPerson: Bool,
     launchId: String,
-    clientSendId: String?
+    clientSendId: String?,
+    sizeId: String? = nil
   ) -> RemoteJSONValue {
     var botBody: [String: RemoteJSONValue] = ["botId": .string(botId), "name": .string(name)]
     if let origin = projectOrigin.flatMap({ nonEmptyTrimmed($0) }) { botBody["projectOrigin"] = .string(origin) }
@@ -1432,6 +1448,7 @@ extension SyncService {
       "kind": .string("bot"),
       "bot": .object(botBody),
     ]
+    if let sizeId { body["sizeId"] = .string(sizeId) }
     if madeByPerson {
       body["madeBy"] = .object(["kind": .string("person")])
       if let messageId = nonEmptyTrimmed(clientSendId) {
@@ -1462,7 +1479,8 @@ extension SyncService {
       projectOrigin: bot.project?.origin,
       madeByPerson: bot.record.createdBy == .person,
       launchId: launchId,
-      clientSendId: clientSendId
+      clientSendId: clientSendId,
+      sizeId: bot.home?.cloudSizeId
     )
     return try await client.startLaunch(body)
   }
@@ -1481,7 +1499,7 @@ extension SyncService {
     try await BotsStore.shared.write(BotRegistryWrite(
       part: .home,
       botId: bot.id,
-      value: BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, chosenAt: BotRegistry.nowISO()).json
+      value: BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, sizeId: bot.home?.cloudSizeId, chosenAt: BotRegistry.nowISO()).json
     ))
     guard BotsStore.shared.holdFirstMessage(trimmed, for: bot.id, launchId: launchId, clientSendId: clientSendId) else { throw tooMany }
     BotsStore.shared.noteNewFirstMessageStart(launchId: launchId, for: bot.id)
@@ -1521,8 +1539,9 @@ struct BotHomeChoice: Identifiable, Equatable {
   /// Why it can't be picked now (the server's sentence for DAEX Cloud), or nil.
   var refusal: String?
 
-  func home(now: String = BotRegistry.nowISO()) -> BotHome {
-    if isCloud { return .cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, chosenAt: now) }
+  /// `cloudSizeId`: the size its DAEX Cloud computer starts at; unused for a person's computer.
+  func home(cloudSizeId: String? = nil, now: String = BotRegistry.nowISO()) -> BotHome {
+    if isCloud { return .cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, sizeId: cloudSizeId, chosenAt: now) }
     return .machine(deviceId: deviceId ?? "", name: name, hostname: nil, chosenAt: now)
   }
 }
@@ -1710,7 +1729,7 @@ final class BotsStore: ObservableObject {
     let cleanKey = nonEmptyTrimmed(machineKey)?.lowercased()
     guard cleanInstance != nil || cleanKey != nil else { return nil }
     return registry.bots.first { bot in
-      guard case let .cloud(botInstance, _, botKey, _, _) = bot.home else { return false }
+      guard case let .cloud(botInstance, _, botKey, _, _, _) = bot.home else { return false }
       if let cleanInstance, let botInstance = nonEmptyTrimmed(botInstance), botInstance == cleanInstance {
         return true
       }
@@ -2439,10 +2458,7 @@ final class BotsStore: ObservableObject {
   /// The scout's chat exists on its computer: what a brain took for it is in the chat now.
   private func chatExists(_ botId: String) -> Bool {
     guard let bot = bot(botId) else { return false }
-    if case let .cloud(instanceId, deviceId, machineKey, _, _) = bot.home,
-       nonEmptyTrimmed(instanceId) == nil, nonEmptyTrimmed(deviceId) == nil, nonEmptyTrimmed(machineKey) == nil {
-      return false
-    }
+    if bot.home?.isUnmadeCloud == true { return false }
     return nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0
   }
 

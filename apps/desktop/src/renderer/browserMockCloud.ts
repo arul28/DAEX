@@ -804,6 +804,8 @@ export function applyBrowserMockCloud(ade: any): void {
   // `&mockMacLane=running|queued|starting|stopped`: the computer of the `mockCloudLaneMachine=1` chat (checkout-redesign) is a Mac.
   const macLaneParam = param("mockMacLane") as CloudMacStateName | null;
   const macLaneState = macLaneParam && macLaneParam in CLOUD_MAC_STATE_SENTENCES ? macLaneParam : null;
+  // `?mockScoutComputer`: Research Scout's own computer (`i-mockscout01`) is on the account too.
+  if (param("mockScoutComputer") != null) fix.lanes.push({ id: "i-mockscout01", lane: null, tier: "small", diskGb: 4, state: "running", lastActiveAgoMs: 60_000, createdAgoMs: 5 * HOUR });
   const machines = fix.lanes.map((spec) => {
     const box = machine(spec, now);
     if (!macLaneState || spec.lane !== "checkout-redesign") return box;

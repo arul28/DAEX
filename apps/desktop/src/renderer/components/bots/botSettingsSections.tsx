@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { ArrowsLeftRight, Bell, ChatCircleText, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { CLOUD_COMPUTER_SIGNED_OUT_LABEL } from "../../../shared/cloudMac";
@@ -16,7 +16,8 @@ import { useBotHome, useBotSignedOutComputer, useLocalDeviceId, type BotHomeView
 import { useBotProjectOptions } from "./botProjectOptions";
 import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotMoveSheet } from "./BotComputerPanel";
-import { createBotAgentChatApi } from "./botAgentChatApi";
+import { createBotAgentChatApi, getBotActiveLaunchId, subscribeBotActiveLaunch } from "./botAgentChatApi";
+import { ScoutCloudSizeRow } from "./ScoutCloudSize";
 import { TextingSection } from "./BotTexting";
 import { useScoutTextingAsk, useScoutTexts, type ScoutTextingAsk } from "./scoutTexts";
 import { botLookTintVar } from "./botTheme";
@@ -34,7 +35,7 @@ export function botHomeBadgeFor(home: BotHomeView): BotHomeBadge {
   return home.offline
     ? { label: `${home.label} · Offline`, tone: "warn" }
     : home.kind === "cloud"
-      ? { label: home.resting ? `${BRAND.CLOUD_NAME} · Resting` : BRAND.CLOUD_NAME, tone: "cloud" }
+      ? { label: home.resting && home.machineKey ? `${BRAND.CLOUD_NAME} · Resting` : BRAND.CLOUD_NAME, tone: "cloud" }
       : home.kind === "none"
         ? { label: "No computer yet", tone: "warn" }
         : { label: home.label, tone: "live" };
@@ -136,15 +137,21 @@ function ComputerSection({
   const [moving, setMoving] = useState(false);
   const tint = botLookTintVar(bot.look);
   const signedOutId = useBotSignedOutComputer(home);
+  const launchId = useSyncExternalStore(subscribeBotActiveLaunch, () => getBotActiveLaunchId(bot.id));
+  // No computer yet: nothing rests, it is made by the first message.
+  const unmade = bot.home?.kind === "cloud" && !bot.home.instanceId && !bot.home.machineKey;
+  const starting = unmade && launchId != null;
   const statusLine = home.kind === "none"
     ? "Choose a computer so it can start working."
     : home.offline
       ? `${home.label} is offline. Move it elsewhere or wait until it comes back.`
-      : home.kind === "cloud"
-        ? (home.resting
+      : home.kind !== "cloud"
+        ? `Running locally on ${home.label}.`
+        : unmade
+          ? (starting ? "Its computer is starting." : "Its computer starts with your first message.")
+          : home.resting
             ? `Resting on ${BRAND.CLOUD_NAME}. Reading stays free; a message wakes it automatically.`
-            : `Running on its own ${BRAND.CLOUD_NAME} computer.`)
-        : `Running locally on ${home.label}.`;
+            : `Running on its own ${BRAND.CLOUD_NAME} computer.`;
 
   return (
     <ModernSection
@@ -163,7 +170,7 @@ function ComputerSection({
               {home.kind === "none" ? "No computer yet" : home.label}
             </span>
             <span className="ade-bot-pill">
-              {signedOutId ? CLOUD_COMPUTER_SIGNED_OUT_LABEL : home.offline ? "Offline" : home.kind === "cloud" ? (home.resting ? "Resting" : "Live") : home.kind === "none" ? "Unassigned" : "Connected"}
+              {signedOutId ? CLOUD_COMPUTER_SIGNED_OUT_LABEL : home.offline ? "Offline" : unmade ? (starting ? "Starting" : "Not started") : home.kind === "cloud" ? (home.resting ? "Resting" : "Live") : home.kind === "none" ? "Unassigned" : "Connected"}
             </span>
           </div>
           {signedOutId ? null : <p className="mt-0.5 text-[12px] text-[var(--kit-text-2)]">{statusLine}</p>}
@@ -182,6 +189,7 @@ function ComputerSection({
           Move…
         </button>
       </div>
+      {bot.home?.kind === "cloud" ? <div className="mt-2.5"><ScoutCloudSizeRow bot={bot} starting={starting} /></div> : null}
       {signedOutId ? <CloudSignedOutBanner instanceId={signedOutId} phrase={`${bot.name}'s computer`} style={{ marginTop: 10 }} /> : null}
       <p className="mt-2.5 text-[11.5px] text-[var(--kit-text-3)]">
         Moving carries the full conversation, notes, instructions and routines over automatically.

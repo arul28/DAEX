@@ -3,6 +3,7 @@ import { ArrowRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
 import { cloudAccountComputers } from "../../../shared/cloudComputerLimit";
+import type { CloudTierId } from "../../../shared/cloudTiers";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import type { BotComputerScreen, BotComputerSeat } from "../../../shared/botScreen";
 import type { AgentChatRemoteWorkUse, AgentChatSessionSummary, OpenProjectBinding } from "../../../shared/types";
@@ -23,6 +24,7 @@ import { Dialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { useBotHomeResolver, type BotHomeView } from "./botHome";
 import { botWhereIdOf, useBotWhereOptions } from "./botWhereOptions";
+import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizePick, scoutCloudSizeBlock } from "./ScoutCloudSize";
 import { useBotHomeProjectPin, useBotSeatPin } from "./useBotHomeProjectPin";
 import { BotToolEmpty, BotToolPane, botToolPanelProps, isBotComputerTool, type BotToolSeat } from "./BotComputerTools";
 import { BotAvatar } from "./avatar/BotAvatar";
@@ -507,14 +509,16 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
         ? "known"
         : cloudReadFailed ? "failed" : "reading";
   const cloudFull = cloudLine?.full ?? false;
-  const moveDisabled = !picked || busy || cloudFull || cloudState !== "known";
+  const [cloudSizeId, setCloudSizeId] = useState<CloudTierId>(SCOUT_CLOUD_SIZE_DEFAULT);
+  const moveDisabled = !picked || busy || cloudFull || cloudState !== "known" || (cloudPicked && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null);
   const tint = botLookTintVar(bot.look);
 
   const move = async () => {
     if (moveDisabled || !picked) return;
     setBusy(true);
     setError(null);
-    const next = picked.home();
+    const home = picked.home();
+    const next: BotHome = home.kind === "cloud" ? { ...home, sizeId: cloudSizeId } : home;
     try {
       const target = resolve({ home: next }).target;
       const previous = resolve({ home: bot.home });
@@ -627,6 +631,9 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
                   <button type="button" className="ade-bot-inline-btn" onClick={retryCloudAccountRead}>Retry</button>
                 ) : null}
               </div>
+            ) : null}
+            {cloudPicked && cloudState === "known" && !cloudFull ? (
+              <ScoutCloudSizePick account={cloudAccount} sizeId={cloudSizeId} onChoose={setCloudSizeId} disabled={busy} testId="bot-move-cloud-size" />
             ) : null}
             {cloudLine ? (
               <div className={cn("ade-bot-cloud-note", cloudFull && "ade-bot-cloud-note--warn")}>
