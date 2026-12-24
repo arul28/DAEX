@@ -1355,8 +1355,14 @@ export function createLaneEnvironmentService({
       // An environment file is never a folder. A mount with an empty destination is one: it fills the lane's own folder.
       const copyable = <T extends { source: string; dest: string }>(field: string, root: string, files: T[] | undefined): T[] | undefined => {
         const kept = files?.filter(({ source, dest }) => {
-          const from = path.resolve(root, source);
-          if (!fs.existsSync(from)) return true;
+          // A source outside the root, or on another host, is never looked at: the copy step refuses it.
+          let from: string;
+          try {
+            from = resolvePathWithinRoot(root, source, { allowMissing: true });
+          } catch {
+            return true;
+          }
+          if (isDaexSettingsFile(projectRoot, path.resolve(root, source)) || !fs.existsSync(from)) return true;
           const isFolder = fs.statSync(from).isDirectory();
           return field === "envFiles" ? Boolean(dest) && !isFolder : Boolean(dest) || (dest === "" && isFolder);
         });
@@ -1453,9 +1459,9 @@ export function createLaneEnvironmentService({
         plan({
           id: "template-unreadable",
           kind: "setup-script",
-          label: "Check the template",
+          label: "Check the lane's setup",
           phase: planned.some((entry) => entry.phase === "background") ? "background" : "blocking",
-          run: async () => `This template has parts that can't be read, so they were left out: ${[...new Set(unreadable)].join(", ")}. Open it in Settings > Lanes and write them again.`,
+          run: async () => `This lane's setup has parts that can't be read, so they were left out: ${[...new Set(unreadable)].join(", ")}. Write them again in ${options?.templateId ? "the template (Settings > Lanes) or " : ""}the project's settings.`,
         });
       }
 
