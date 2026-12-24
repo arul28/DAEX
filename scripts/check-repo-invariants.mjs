@@ -865,8 +865,8 @@ const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
-// A static import, or an `import("…")` or `require("…")` call. `typeof import("…")` and `import("…").Name` are types.
-const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']|(?<!\btypeof\s+)\bimport\(\s*["']([^"']+)["']\s*\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w)/gm;
+// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
 
 /**
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
@@ -892,8 +892,8 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
       }
       if (!specifier.startsWith(".")) continue;
       const base = path.resolve(path.dirname(file), specifier);
-      const target = [`${base}.ts`, path.join(base, "index.ts"), base, base.replace(/\.js$/, ".ts")]
-        .find((candidate) => /\.[cm]?[jt]s$/.test(candidate) && fs.existsSync(candidate));
+      const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
+        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fs.existsSync(candidate));
       if (target) queue.push([target, file]);
     }
   }

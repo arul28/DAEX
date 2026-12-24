@@ -75,7 +75,7 @@ export function createHeadlessLinearCredentialService(args: {
    */
   const tokenClientIdKey = "linear.tokenClientId.v1";
   let tokenOverride: string | null = null;
-  /** The stored token that a renewal in memory replaces, when the store did not take the renewal. */
+  /** The stored token that the one in memory replaces, when the store refused the change. */
   let unreplacedToken: string | null = null;
   let tokenDecryptionFailed = false;
 
@@ -100,6 +100,17 @@ export function createHeadlessLinearCredentialService(args: {
       credentialStore.deleteSync(key);
     }
     tokenDecryptionFailed = false;
+  };
+
+  /** Changes the token in memory, then in the store. If the store refuses, the one in memory stays in use. */
+  const replaceToken = (
+    token: string,
+    write: () => void = () => writeCredential(tokenKey, token),
+  ): void => {
+    tokenOverride = token;
+    unreplacedToken = readCredential(tokenKey);
+    write();
+    unreplacedToken = null;
   };
 
   const provenanceStore = createCredentialProvenanceStore({
@@ -140,22 +151,21 @@ export function createHeadlessLinearCredentialService(args: {
       [tokenExpiresAtKey]: oauth?.expiresAt,
       [tokenClientIdKey]: oauth?.clientId,
     };
-    tokenOverride = record.token;
-    unreplacedToken = readCredential(tokenKey);
-    credentialStore.updateSync((values) => {
-      for (const [key, value] of Object.entries(next)) {
-        if (value?.trim()) values[key] = value.trim();
-        else delete values[key];
-      }
+    replaceToken(record.token, () => {
+      credentialStore.updateSync((values) => {
+        for (const [key, value] of Object.entries(next)) {
+          if (value?.trim()) values[key] = value.trim();
+          else delete values[key];
+        }
+      });
     });
-    unreplacedToken = null;
     tokenDecryptionFailed = false;
   };
 
   const clearStoredCredential = (): void => {
-    tokenOverride = "";
     // The access token goes first: after a stop halfway, no connection is left.
-    for (const key of [tokenKey, authModeKey, refreshTokenKey, tokenClientIdKey, tokenExpiresAtKey]) {
+    replaceToken("");
+    for (const key of [authModeKey, refreshTokenKey, tokenClientIdKey, tokenExpiresAtKey]) {
       writeCredential(key, null);
     }
     deleteCredentialProvenance(tokenKey);
@@ -314,15 +324,15 @@ export function createHeadlessLinearCredentialService(args: {
     },
     setToken(nextToken: string) {
       tokenRefresher.forgetOtherOwner();
-      tokenOverride = nextToken.trim();
-      writeCredential(tokenKey, tokenOverride);
+      const token = nextToken.trim();
+      replaceToken(token);
       writeCredential(authModeKey, "manual");
       writeCredential(refreshTokenKey, null);
       writeCredential(tokenClientIdKey, null);
       writeCredential(tokenExpiresAtKey, null);
       setCredentialProvenance(tokenKey, deviceCredentialProvenance());
       deleteCredentialProvenance(refreshTokenKey);
-      accountSync.publish(tokenOverride ? { token: tokenOverride, authMode: "manual", refreshToken: null, expiresAt: null } : null);
+      accountSync.publish(token ? { token, authMode: "manual", refreshToken: null, expiresAt: null } : null);
     },
     setOAuthToken(args: {
       accessToken: string;
@@ -332,8 +342,8 @@ export function createHeadlessLinearCredentialService(args: {
       clientId?: string | null;
     }) {
       tokenRefresher.forgetOtherOwner();
-      tokenOverride = args.accessToken.trim();
-      writeCredential(tokenKey, tokenOverride);
+      const token = args.accessToken.trim();
+      replaceToken(token);
       writeCredential(authModeKey, "oauth");
       writeCredential(refreshTokenKey, args.refreshToken);
       writeCredential(tokenExpiresAtKey, args.expiresAt);
@@ -345,8 +355,8 @@ export function createHeadlessLinearCredentialService(args: {
         deleteCredentialProvenance(refreshTokenKey);
       }
       // A sign-in here makes this machine the one that renews the grant.
-      accountSync.publish(tokenOverride ? {
-        token: tokenOverride,
+      accountSync.publish(token ? {
+        token,
         authMode: "oauth",
         refreshToken: args.refreshToken?.trim() || null,
         expiresAt: args.expiresAt?.trim() || null,
@@ -382,8 +392,7 @@ export function createHeadlessLinearCredentialService(args: {
       const tokenSource = getCredentialProvenance(tokenKey);
       const refreshSource = getCredentialProvenance(refreshTokenKey);
       if (tokenSource.source === "account") {
-        tokenOverride = "";
-        writeCredential(tokenKey, null);
+        replaceToken("");
         writeCredential(authModeKey, null);
         writeCredential(tokenExpiresAtKey, null);
         deleteCredentialProvenance(tokenKey);
