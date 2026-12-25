@@ -1131,10 +1131,17 @@ struct WorkSessionDestinationContent: View {
         scopedSummaries[row.id] = cached
       }
     }
+    let localArchivedStorage = UserDefaults.standard.string(forKey: "ade.work.archivedSessionIds") ?? ""
+    let archivedIds = resolvedWorkArchivedSessionIds(
+      localStorage: localArchivedStorage,
+      chatSummaries: scopedSummaries,
+      sessions: combined
+    )
     let next = workChatChildRoster(
       parentId: sessionId,
       sessions: combined,
       chatSummaries: scopedSummaries,
+      archivedSessionIds: archivedIds,
       focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     )

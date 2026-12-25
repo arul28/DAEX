@@ -29,7 +29,7 @@ import type {
 } from "@muse-code/sdk/dist/src/msp.js";
 import { BRAND } from "../../../shared/brand";
 import { parseMcpToolName } from "../../../shared/permissionPolicy";
-import { isRecord } from "../shared/utils";
+import { readRecord } from "../../../shared/guards";
 import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import {
   isMuseKnownNotification,
@@ -243,10 +243,6 @@ function parseMuseToolArgs(raw: string | undefined): unknown {
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return isRecord(value) ? value : null;
-}
-
 function firstString(record: Record<string, unknown> | null, ...keys: string[]): string | null {
   if (!record) return null;
   for (const key of keys) {
@@ -260,12 +256,12 @@ function firstString(record: Record<string, unknown> | null, ...keys: string[]):
 }
 
 function museShellCommandText(args: unknown): string {
-  const record = asRecord(args);
+  const record = readRecord(args);
   return firstString(record, "command", "cmd", "script", "commandLine", "argv") ?? JSON.stringify(args ?? {});
 }
 
 function museEditPath(args: unknown): string | null {
-  return firstString(asRecord(args), "path", "file_path", "filePath", "target", "file");
+  return firstString(readRecord(args), "path", "file_path", "filePath", "target", "file");
 }
 
 function itemTurnId(item: Item, context: MuseMapContext, state: MuseEventMapperState): string | undefined {
@@ -298,7 +294,7 @@ function unstreamedRemainder(state: MuseEventMapperState, itemId: string, field:
 }
 
 function webSearchQuery(args: unknown): string {
-  return firstString(asRecord(args), "query", "q", "url", "search") ?? "";
+  return firstString(readRecord(args), "query", "q", "url", "search") ?? "";
 }
 
 function subagentDescription(item: Item): string {

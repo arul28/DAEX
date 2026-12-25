@@ -5,6 +5,7 @@ import {
   type AccountStoreWriteOptions,
 } from "../../../shared/types/accountStore";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
+import { isRecord } from "../../../shared/guards";
 
 /** An older brain's answer to a machine method it does not have. */
 const MACHINE_ROUTE_MISSING = /\bMethod not found\b|is unavailable in this runtime/i;
@@ -134,10 +135,6 @@ function writeOptionsArg(callOptions: CallOptions): Record<string, unknown> | un
     extra.where = callOptions.where;
   }
   return Object.keys(extra).length > 0 ? extra : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /** The brain answers `{ domain, action, result }`; older paths answer bare. */

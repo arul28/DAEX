@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { writeFileAtomicAsync } from "../state/durableFile";
 import { BUILT_IN_BROWSER_TAB_LIMIT_MAX } from "../../../shared/types/builtInBrowser";
+import { isRecord } from "../../../shared/guards";
 
 /**
  * v1 persisted whatever the pane had open, including the google.com home page
@@ -275,6 +276,3 @@ async function writeJsonAtomically(filePath: string, value: unknown): Promise<vo
   await writeFileAtomicAsync(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}

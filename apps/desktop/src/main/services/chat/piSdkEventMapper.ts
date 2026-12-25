@@ -17,12 +17,7 @@ import { finiteNumberOrNull, toOptionalString } from "../shared/utils";
 import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { resolveProviderRemediation } from "../../../shared/providerRemediation";
 import { chooseProviderOption, isAllowOptionKind, PI_APPROVAL_OPTIONS, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
+import { readRecord } from "../../../shared/guards";
 
 function addUsageValue(
   usage: PiSdkEventMapperState["usage"],
@@ -107,7 +102,7 @@ export function resetPiSdkEventMapperTurn(state: PiSdkEventMapperState): void {
  * nothing to the conversation.
  */
 function addCacheWarmUsage(entry: Record<string, unknown>, turnId: string | undefined, state: PiSdkEventMapperState): void {
-  const usage = asRecord(entry.usage);
+  const usage = readRecord(entry.usage);
   if (!usage) return;
   const target = turnId ? state.usage : (state.idleCacheWarmUsage ??= { requestCount: 0 });
   addUsageValue(target, "inputTokens", finiteNumberOrNull(usage.input));
@@ -115,7 +110,7 @@ function addCacheWarmUsage(entry: Record<string, unknown>, turnId: string | unde
   addUsageValue(target, "cacheReadTokens", finiteNumberOrNull(usage.cacheRead));
   addUsageValue(target, "cacheCreationTokens", finiteNumberOrNull(usage.cacheWrite));
   addUsageValue(target, "cacheWrite1hTokens", finiteNumberOrNull(usage.cacheWrite1h));
-  addCost(target, asRecord(usage.cost));
+  addCost(target, readRecord(usage.cost));
 }
 
 function mapAssistantMessageEnd(
@@ -124,7 +119,7 @@ function mapAssistantMessageEnd(
   state: PiSdkEventMapperState,
 ): AgentChatEvent[] {
   state.usage.requestCount += 1;
-  const usage = asRecord(message.usage);
+  const usage = readRecord(message.usage);
   const inputTokens = finiteNumberOrNull(usage?.input);
   const outputTokens = finiteNumberOrNull(usage?.output);
   const cacheReadTokens = finiteNumberOrNull(usage?.cacheRead);
@@ -136,7 +131,7 @@ function mapAssistantMessageEnd(
   addUsageValue(state.usage, "cacheCreationTokens", cacheWriteTokens);
   addUsageValue(state.usage, "cacheWrite1hTokens", finiteNumberOrNull(usage?.cacheWrite1h));
   addUsageValue(state.usage, "reasoningTokens", reasoningTokens);
-  addCost(state.usage, asRecord(usage?.cost));
+  addCost(state.usage, readRecord(usage?.cost));
   state.usage.contextTokens = inputTokens != null || cacheReadTokens != null || cacheWriteTokens != null
     ? (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
     : undefined;
@@ -167,20 +162,20 @@ export function mapPiSdkEventToChatEvents(
   compactionId: string | null | undefined,
   state: PiSdkEventMapperState,
 ): AgentChatEvent[] {
-  const record = asRecord(event);
+  const record = readRecord(event);
   if (!record) return [];
   const type = typeof record.type === "string" ? record.type : "";
   if (type === "message_end") {
-    const message = asRecord(record.message);
+    const message = readRecord(record.message);
     return message?.role === "assistant" ? mapAssistantMessageEnd(message, turnId, state) : [];
   }
   if (type === "entry_appended") {
-    const entry = asRecord(record.entry);
+    const entry = readRecord(record.entry);
     if (entry?.type === "usage" && entry.kind === "cache_warm") addCacheWarmUsage(entry, turnId, state);
     return [];
   }
   if (type === "message_update") {
-    const assistant = asRecord(record.assistantMessageEvent);
+    const assistant = readRecord(record.assistantMessageEvent);
     if (!assistant) return [];
     if (assistant.type === "text_delta" && typeof assistant.delta === "string" && assistant.delta.length) {
       return [{ type: "text", text: assistant.delta, turnId }];
@@ -233,7 +228,7 @@ export function mapPiSdkEventToChatEvents(
   if (type === "compaction_start" || type === "compaction_end") {
     // The session's compaction count is the shared emitter's to keep.
     const completed = type === "compaction_end";
-    const result = asRecord(record.result);
+    const result = readRecord(record.result);
     const failed = completed && (record.aborted === true || typeof record.errorMessage === "string" || !result);
     return [{
       type: "context_compact",

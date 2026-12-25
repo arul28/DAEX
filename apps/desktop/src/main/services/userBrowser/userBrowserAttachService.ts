@@ -78,6 +78,7 @@ import {
   type UserBrowserRecordingDeps,
   type UserBrowserRecordingTarget,
 } from "./userBrowserRecording";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export { UserBrowserAttachError };
 
@@ -214,10 +215,6 @@ const READ_ONLY_METHODS = new Set<string>([
 
 const ATTACH_CANCELLED_MESSAGE =
   "This attach was cancelled: the chat detached (or attached again) while it waited. This chat stays on DAEX's browser.";
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** Schemes an agent may navigate the user's tab to. Never the browser's own settings pages. */
 function navigableUrl(raw: string): string {

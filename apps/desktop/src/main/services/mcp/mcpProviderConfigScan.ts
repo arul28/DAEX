@@ -38,6 +38,9 @@ import {
   qwenConfigHome,
   xdgConfigHome,
 } from "../shared/providerConfigHomes";
+import { isRecord } from "../../../shared/guards";
+
+export { isRecord };
 
 export type ScannedMcpServer = McpServerDefinition & { providers: McpConfigProvider[] };
 
@@ -52,10 +55,6 @@ export type ProviderMcpScanArgs = {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 };
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /** A config file may be a megabyte of chat history (`~/.claude.json`); cap what is read. */
 const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
