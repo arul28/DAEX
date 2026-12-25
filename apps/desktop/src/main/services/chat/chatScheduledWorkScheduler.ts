@@ -703,14 +703,15 @@ export function createChatScheduledWorkScheduler(
       : {}),
   });
 
+  const stampPause = (schedule: ChatScheduledWorkRecord): void => {
+    // Later than the change it replaces, also when the clock went back.
+    schedule.pauseChangedAt = Math.max(now(), (schedule.pauseChangedAt ?? 0) + 1);
+    savedPauses.set(schedule.id, pauseOf(schedule));
+  };
+
   const stampPauseChanges = (): void => {
     for (const schedule of schedules.values()) {
-      const pause = pauseOf(schedule);
-      if (pause !== (savedPauses.get(schedule.id) ?? "false:")) {
-        // Later than the change it replaces, also when the clock went back.
-        schedule.pauseChangedAt = Math.max(now(), (schedule.pauseChangedAt ?? 0) + 1);
-      }
-      savedPauses.set(schedule.id, pause);
+      if (pauseOf(schedule) !== (savedPauses.get(schedule.id) ?? "false:")) stampPause(schedule);
     }
   };
 
@@ -1411,7 +1412,8 @@ export function createChatScheduledWorkScheduler(
     // Its refused runs count here too.
     if (persisted.refusedRuns) schedule.refusedRuns = persisted.refusedRuns;
     else delete schedule.refusedRuns;
-    if ((persisted.pauseChangedAt ?? 0) !== (schedule.pauseChangedAt ?? 0)) {
+    // An owner that knows no pause times (an older version) had its status taken over above.
+    if (persisted.pauseChangedAt != null && persisted.pauseChangedAt !== schedule.pauseChangedAt) {
       if (takeNewerPause(schedule, persisted)) savedPauses.set(schedule.id, pauseOf(schedule));
       if (schedule.status === "scheduled" || schedule.status === "paused") {
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
@@ -1730,6 +1732,8 @@ export function createChatScheduledWorkScheduler(
       // A person decided: their pause is not one a reply lifts, and their
       // resume starts the chat's unattended streak over.
       delete schedule.autoPauseReason;
+      // Also when nothing changes here: another brain can hold the opposite.
+      stampPause(schedule);
       if (!paused) clearUnattendedFires(schedule.sessionId);
       if (!paused && pauseOptions?.resumeHere) startHere(schedule);
       if (schedule.status === "scheduled" || schedule.status === "paused") {
@@ -1775,7 +1779,6 @@ export function createChatScheduledWorkScheduler(
       const releaseDelivery = (): void => {
         if (deliveringSessions.get(schedule.sessionId) === delivery) deliveringSessions.delete(schedule.sessionId);
       };
-      const previousStatus = schedule.status;
       const previousLastFiredAt = schedule.lastFiredAt;
       const previousFireAt = schedule.fireAt;
       // A cron's occurrence stays where it was unless it came due meanwhile;
@@ -1793,7 +1796,7 @@ export function createChatScheduledWorkScheduler(
       try {
         await persist();
       } catch (error) {
-        schedule.status = previousStatus;
+        schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete schedule.lastFiredAt;
         else schedule.lastFiredAt = previousLastFiredAt;
         inFlight.delete(scheduleId);
@@ -1830,7 +1833,8 @@ export function createChatScheduledWorkScheduler(
       if (outcomeSummary) current.outcomeSummary = outcomeSummary;
       if (retry) {
         options.releaseFire?.(claimed);
-        current.status = previousStatus;
+        // It can be paused or resumed during the attempt.
+        current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete current.lastFiredAt;
         else current.lastFiredAt = previousLastFiredAt;
         delete current.activeTurnId;
