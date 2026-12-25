@@ -1,7 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 
-import { BRAND } from "../../../shared/brand";
-import { cloudRunnerDeleteSentence, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
+import { cloudRunnerDeleteSentence, runnersDeleteWarning, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { AgentChatSessionSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -199,8 +198,7 @@ export async function readWarningForLaneWithoutComputer(laneId: string, listed: 
   ]);
   inTime = false;
   window.clearTimeout(timer);
-  return borrowedRunnersWarningForLanes([], "lane", sessions, [laneId])
-    ?? (complete ? null : `${BRAND.NAME} couldn't read all its chats. If one of them borrowed a ${BRAND.CLOUD_NAME} computer, that computer is deleted too.`);
+  return runnersDeleteWarning(borrowedRunnersWarningForLanes([], "lane", sessions, [laneId]), !complete, "lane");
 }
 
 /** After a delete that can take borrowed computers with it: the account's list of computers says so now. */
