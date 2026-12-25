@@ -40347,6 +40347,7 @@ async function runServe(
         ? async () => {
             const lifted = liftCloudDeleteFreeze();
             headlessProjectLogger.info("cloud.delete_freeze_lifted", { lifted });
+            cloudKeepAwake.noteUnfrozen();
             return { ok: true, lifted };
           }
         : null,

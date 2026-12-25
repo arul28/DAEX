@@ -668,6 +668,12 @@ export type CloudKeepAwake = {
    * the freeze: the server sleeps the computer all the same.
    */
   holdPings(ms: number): Promise<void>;
+  /**
+   * The server ended the person's Sleep freeze or a delete's (`ade cloud unfreeze`): the computer woke from a
+   * sleep too short for the checks to see, or it stays after all. Counts as a wake: pings again, and `onWoke`.
+   * An idle sleep under way goes on: its own watch ends that one.
+   */
+  noteUnfrozen(): void;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -1768,6 +1774,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     async holdPings(ms) {
       pingsHeldUntil = Math.max(pingsHeldUntil, now() + ms);
       await Promise.all(pingsOut);
+    },
+    noteUnfrozen() {
+      if (!enabled || disposed || freeze) return;
+      pingsHeldUntil = 0;
+      woke(now(), false);
     },
     tick,
   };

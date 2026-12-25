@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CLOUD_COMPUTER_SLEEPING_SENTENCE } from "../power/cloudDeleteFreeze";
+import { CLOUD_COMPUTER_SLEEPING_SENTENCE, cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 
 type MessageDeps = Pick<CloudBootLaunchDeps, "launchId" | "logger" | "stateFile" | "api" | "sendChatMessage" | "waitForChatIdle" | "typeIntoCli">;
 /** The chat the queued messages go to; `cli`: a restored CLI, so each one is typed at its prompt. */
@@ -135,6 +135,14 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
       }
     } else if (message.state !== "queued") {
       continue;
+    }
+    // Going to sleep, or about to be deleted: the chat refuses every send. Unclaimed, the message stays the
+    // server's: it wakes the computer for it, or takes it along to the lane's next computer. A later round here
+    // sends it if the computer stays.
+    if (cloudFreezeRefusal()) {
+      logger.info("cloud_boot_launch.messages_held_for_rest", logMeta);
+      done = false;
+      break;
     }
     // A claim is written here before it is asked for, so a claim whose answer was lost is asked again with the same id.
     const claimId = mine ?? randomBytes(18).toString("base64url");
