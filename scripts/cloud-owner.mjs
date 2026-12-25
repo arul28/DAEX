@@ -234,14 +234,20 @@ async function call(path, body) {
   return parsed;
 }
 
-/** Outcomes that a later run of the same command can still change. */
+/** Outcomes that a run of the same command minutes later can still change. */
 const OPEN_OUTCOME = /^(failed|retry_later)|^skipped:already_(failed|sending)$/;
+/** Held back by the email limit; a second try can ask about it again (frequency_cap). */
+const CAPPED = /^skipped:(already_skipped_cap|frequency_cap)$/;
 const GAVE_UP = /^skipped:already_gave_up$/;
 /** How many accounts ended with an outcome like `pattern`. */
 const tally = (outcomes, pattern) => [...outcomes.values()].filter((outcome) => pattern.test(outcome)).length;
-function reportGaveUp(outcomes) {
-  const accounts = tally(outcomes, GAVE_UP);
-  if (accounts) console.log(`${accounts} accounts are not tried again: 3 tries failed, or the last one is over 12 hours old and may have gone out.`);
+/** What is still open after both passes. The run ends with 1 while the same command can still reach someone. */
+function endCampaign(outcomes) {
+  const [open, capped, gaveUp] = [OPEN_OUTCOME, CAPPED, GAVE_UP].map((pattern) => tally(outcomes, pattern));
+  if (gaveUp) console.log(`${gaveUp} accounts are not tried again: 3 tries failed, or the last one is over 12 hours old and may have gone out.`);
+  if (capped) endUnfinished(`${capped} accounts got another DAEX email in the last days. Run the same command again in 3 days to reach them.`);
+  if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
+  if (!capped && !open) console.log("Done: there is nobody left to send it to.");
 }
 
 /**
@@ -612,10 +618,7 @@ switch (command) {
       // Offset pages shift when an account is deleted mid-run: one more pass from the start reaches
       // anyone that skipped. Accounts already settled cost one database read and get nothing.
       await pass(0, "catch-up");
-      const open = tally(outcomes, OPEN_OUTCOME);
-      reportGaveUp(outcomes);
-      if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
-      else console.log("Done: every account this could reach has the email.");
+      endCampaign(outcomes);
     }
     break;
   }
@@ -643,17 +646,10 @@ switch (command) {
     }
     // A second pass sends to anyone Clerk couldn't answer for, and says what is still open.
     await pass("catch-up");
-    const open = tally(outcomes, OPEN_OUTCOME);
     const already = tally(outcomes, /^skipped:already_sent$/);
     const skipped = tally(outcomes, /^skipped:(?!already_(sent|failed|sending|gave_up)$)/);
-    // A second try can ask about the cap again (frequency_cap).
-    const capped = tally(outcomes, /^skipped:(already_skipped_cap|frequency_cap)$/);
-    console.log(`This run: sent ${sentNow()}, skipped ${skipped}, failed or waiting ${open}.${already ? ` ${already} already had it.` : ""}`);
-    reportGaveUp(outcomes);
-    if (capped) console.log(`${capped} of the skipped got another DAEX email in the last days. Run the same command again in 3 days to reach them.`);
-    if (isHeldBack()) break;
-    if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
-    else console.log("Done: every account this could reach now has the email.");
+    console.log(`This run: sent ${sentNow()}, skipped ${skipped}, failed or waiting ${tally(outcomes, OPEN_OUTCOME)}.${already ? ` ${already} already had it.` : ""}`);
+    if (!isHeldBack()) endCampaign(outcomes);
     break;
   }
   case "ledger": {
