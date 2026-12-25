@@ -40340,13 +40340,16 @@ async function runServe(
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
             if (forSleep) await Promise.all([prepared, cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS)]);
-            return await prepared;
+            const result = await prepared;
+            if (forSleep && result.frozen) cloudKeepAwake.watchPersonSleep();
+            return result;
           }
         : null,
       unfreezeCloudComputer: cloudKeepAwake
         ? async () => {
             const lifted = liftCloudDeleteFreeze();
             headlessProjectLogger.info("cloud.delete_freeze_lifted", { lifted });
+            cloudKeepAwake.noteKept();
             return { ok: true, lifted };
           }
         : null,
