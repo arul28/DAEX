@@ -10,7 +10,7 @@ import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
 import { rowShowsConnected } from "./cloudRestingRows";
-import { machineOnline, refreshCloudSavedChats } from "./cloudSavedChatsSync";
+import { machineOnline, refreshCloudSavedChats, shouldHoldThreadCommentOnDevice } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import {
   buildCrossMachineLaneRows,
@@ -455,13 +455,16 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     });
     let boxState = "running";
     let emit!: (next: unknown) => void;
+    const pin = { kind: "remote", key: `${TARGET}:proj`, targetId: TARGET, runtimeName: "Cloud", transport: "paired", projectId: "proj", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding;
+    // A comment wakes a computer, so it must stay here before the saved chats arrive.
+    let commentHeldAtRead: boolean | null = null;
     window.ade = {
       cloudAccess: { read: async () => ({ enabled: true, state: "on" }), onChanged: () => () => undefined },
       cloud: {
         onStatusChanged: () => () => undefined,
         listMachines: async () => ({ state: "ok", machines: [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
         savedChats: {
-          list: async () => ({
+          list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), {
             nextCursor: null,
             chats: [{
               machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
@@ -480,9 +483,7 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
         },
       },
     } as unknown as typeof window.ade;
-    useAppStore.setState({
-      projectBinding: { kind: "remote", key: `${TARGET}:proj`, targetId: TARGET, runtimeName: "Cloud", transport: "paired", projectId: "proj", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding,
-    });
+    useAppStore.setState({ projectBinding: pin });
     const stop = startCrossMachineLaneSync({
       scopeKey: `remote:${TARGET}:proj`,
       repoDisplayName: "repo",
@@ -508,6 +509,7 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 12_000);
     expect(machineOnline(TARGET)).toBe(false);
     expect(savedCopies()).toEqual(["chat-1"]);
+    expect(commentHeldAtRead).toBe(true);
 
     boxState = "running";
     emit(connection("connected", "second"));

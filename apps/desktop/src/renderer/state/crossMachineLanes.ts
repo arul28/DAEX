@@ -4593,12 +4593,13 @@ function connectWokenCloudComputer(targetId: string, machineKey: string): void {
     .finally(() => backgroundWakeConnects.delete(targetId));
 }
 
-/** Publishes live connection states (including stale-relay sleep marks) for `machineOnline`. */
+/** Publishes live connection states and the computers the account named asleep, for `machineOnline` and the comment rule. */
 function publishCloudConnectionStates(): void {
   const asleepCloudIds = new Set<string>();
   for (const connection of runtime.connections) {
     const id = connection.target.id;
-    if (asleepOnItsConnection(id) || (typeof connection.reconnectingSinceMs === "number" && restingCloud.machineIds.has(id))) {
+    const linkDown = connection.state !== "connected" || typeof connection.reconnectingSinceMs === "number";
+    if (asleepOnItsConnection(id) || (linkDown && restingCloud.machineIds.has(id))) {
       asleepCloudIds.add(id);
     }
   }

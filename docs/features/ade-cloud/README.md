@@ -3239,7 +3239,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **The open tab's own computer** has no rows in the machine list while it is
   awake, so no row dims when it falls asleep. The account's "asleep" answer
   starts the read of its saved chats (`crossMachineLanes.ts`); a dropped
-  connection alone only starts that question.
+  connection alone only starts that question. A comment written before those
+  chats arrive stays on this device (`shouldHoldThreadCommentOnDevice`), because
+  a comment sent to a sleeping computer wakes it.
 - **Saved rows give way to live rows** once the computer answers
   (`reconcileAgentChatSavedCopies` in `shared/chatHistoryMerge.ts`).
 - **Waking**: a send wakes it (15-30 s); the pane shows "Waking the computer...";

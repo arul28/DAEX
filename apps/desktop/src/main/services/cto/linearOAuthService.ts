@@ -16,6 +16,8 @@ const LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token";
 const CALLBACK_PATH = "/oauth/callback";
 const OAUTH_HOST = "127.0.0.1";
 const OAUTH_PORT = 19836;
+const CALLBACK_PORT_WAIT_MS = 500;
+const CALLBACK_PORT_RETRY_MS = 25;
 const LOOPBACK_SESSION_TTL_MS = 10 * 60 * 1000;
 const EXTERNAL_SESSION_TTL_MS = 5 * 60 * 1000;
 
@@ -98,6 +100,51 @@ function closeServerAndWait(server: http.Server): Promise<void> {
       resolve();
     }
   });
+}
+
+function listenOnce(server: http.Server): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      server.off("listening", onListening);
+      server.off("error", onError);
+      server.off("close", onClose);
+    };
+    const onListening = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error("Linear OAuth callback server closed before it started."));
+    };
+    server.once("error", onError);
+    server.once("close", onClose);
+    // Not `listen`'s callback: a try that fails would leave it on the server for the next try.
+    server.once("listening", onListening);
+    server.listen(OAUTH_PORT, OAUTH_HOST);
+  });
+}
+
+/**
+ * Listens on the fixed callback port. The system can hold the port for a moment
+ * after the last sign-in's listener closed, so a port in use is asked for again
+ * for a short time before it counts as another app's.
+ */
+async function listenOnCallbackPort(server: http.Server, stopped: () => boolean): Promise<void> {
+  const deadline = Date.now() + CALLBACK_PORT_WAIT_MS;
+  for (;;) {
+    try {
+      return await listenOnce(server);
+    } catch (error) {
+      if (!isAddressInUseError(error) || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, CALLBACK_PORT_RETRY_MS));
+      if (stopped()) throw error;
+    }
+  }
 }
 
 function writeResponse(
@@ -511,26 +558,7 @@ export function createLinearOAuthService(args: {
     startingServer = server;
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        const cleanup = () => {
-          server.off("error", onError);
-          server.off("close", onClose);
-        };
-        const onError = (error: Error) => {
-          cleanup();
-          reject(error);
-        };
-        const onClose = () => {
-          cleanup();
-          reject(new Error("Linear OAuth callback server closed before it started."));
-        };
-        server.once("error", onError);
-        server.once("close", onClose);
-        server.listen(OAUTH_PORT, OAUTH_HOST, () => {
-          cleanup();
-          resolve();
-        });
-      });
+      await listenOnCallbackPort(server, () => disposed);
     } catch (error) {
       if (startingServer === server) startingServer = null;
       try {

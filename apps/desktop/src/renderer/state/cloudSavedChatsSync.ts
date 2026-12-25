@@ -68,7 +68,7 @@ const goneMachineKeys = new Set<string>();
  * remote tab's own `projectBinding`, which the foreign union excludes.
  */
 let connectionOnlineByTargetId: ReadonlyMap<string, boolean> = new Map();
-/** Connected cloud targets the account named asleep while their relay still reads connected. */
+/** Cloud targets the account named asleep, whether their relay still reads connected or dropped. */
 let asleepCloudTargetIds: ReadonlySet<string> = new Set();
 const connectionOnlineListeners = new Set<() => void>();
 
@@ -1420,6 +1420,8 @@ export function cloudComputerGone(pin: OpenProjectBinding | null | undefined): b
  * carries them: the chat's cloud computer is resting, uses a synthetic saved
  * copy pin (`cloud-saved:`), or points at an offline DAEX Cloud connection.
  * Holding comments here avoids waking a sleeping cloud computer before Send.
+ * The open tab's own computer has no slice until its saved chats arrive: there
+ * the account's "asleep" decides, never the link, which also drops for a moment.
  */
 export function shouldHoldThreadCommentOnDevice(
   machineRests: boolean,
@@ -1429,5 +1431,5 @@ export function shouldHoldThreadCommentOnDevice(
   if (isSavedChatsPin(pin)) return true;
   if (!isCloudPin(pin)) return false;
   const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId];
-  return slice != null && !slice.online;
+  return slice != null ? !slice.online : asleepCloudTargetIds.has(pin.targetId);
 }
