@@ -88,7 +88,7 @@ export type BrainLoopProjectOpen = {
 };
 
 export type BrainLoopWatchdogBreadcrumb = {
-  /** The brain that froze: every brain of this home writes the same file. */
+  /** The brain that froze: every brain of this home writes the same file. Absent when a watchdog outside it did. */
   pid?: number;
   lastCommand: string;
   blockedMs: number;

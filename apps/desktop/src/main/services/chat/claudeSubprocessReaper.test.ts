@@ -13,7 +13,7 @@ import { createClaudeSubprocessReaper, parseEtimeSeconds } from "./claudeSubproc
  * call so it can decide when the tree kill finishes.
  */
 const taskkill = vi.hoisted(() => ({
-  capture: null as null | Array<{ args: string[]; done: (error: Error | null) => void }>,
+  capture: null as null | Array<{ args: string[]; done: (error: Error | null, stdout?: string) => void }>,
 }));
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -21,7 +21,7 @@ vi.mock("node:child_process", async (importOriginal) => {
     ...actual,
     execFile: ((command: string, args: string[], options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
       if (!taskkill.capture) return (actual.execFile as unknown as (...params: unknown[]) => unknown)(command, args, options, callback);
-      taskkill.capture.push({ args, done: (error) => callback(error, "", error ? "Access is denied." : "") });
+      taskkill.capture.push({ args, done: (error, stdout = "") => callback(error, stdout, error ? "Access is denied." : "") });
       return undefined;
     }) as unknown as typeof actual.execFile,
   };
@@ -865,6 +865,38 @@ describe("createClaudeSubprocessReaper", () => {
   });
 
   it.each([
+    ["stops a Claude that outlived its brain", -500, [["/PID", "7300", "/T", "/F"]]],
+    ["leaves a younger program that has its pid now", 5_000, []],
+  ])("on Windows %s", async (_label, startedAfterMs, killed) => {
+    const createdAt = Date.parse("2026-12-24T10:00:00.000Z");
+    const registryPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-")), "registry.json");
+    fs.writeFileSync(registryPath, JSON.stringify([{
+      pid: 7300, ownerPid: 999_001, sessionId: "chat-1", laneId: "lane-1", cwd: "C:\\lane",
+      command: "claude.exe", args: [], createdAt: new Date(createdAt).toISOString(),
+    }]));
+    windowsProcesses.rows = [{ pid: 7300, ppid: 1, started: createdAt + startedAfterMs }];
+    taskkill.capture = [];
+    vi.useFakeTimers();
+    try {
+      createClaudeSubprocessReaper({
+        logger: createLogger(),
+        platform: "win32",
+        registryPath,
+        processKill: (pid) => {
+          if (pid !== 7300) throw new Error("missing");
+          return true;
+        },
+      });
+      // `node.exe` proves nothing: a shim's Claude and the person's own program both run as it.
+      taskkill.capture.shift()!.done(null, '"node.exe","7300","Console","1","12,345 K"');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(taskkill.capture.map(({ args }) => args)).toEqual(killed);
+    } finally {
+      taskkill.capture = null;
+    }
+  });
+
+  it.each([
     ["after a brain crash, only what the dead Claude itself started", 999_001, [["/PID", "4001", "/T", "/F"]]],
     ["nothing when that brain did not crash (an update may run there)", null, []],
   ])("on Windows stops %s", async (_label, crashedPid, killed) => {
@@ -924,14 +956,14 @@ describe("createClaudeSubprocessReaper", () => {
 
   // The moment of a crash is on no disk: only the last sign of life before it, and the next start after it.
   it.each([
-    { name: "a heartbeat, then a restart in seconds", sign: "heartbeat", restartMs: 12_000, strangerMs: 12_001, stops: true },
-    { name: "a heartbeat, then hours down", sign: "heartbeat", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
-    { name: "no heartbeat (its own socket), then a restart in seconds", sign: "registry", restartMs: 12_000, strangerMs: 12_001, stops: true },
-    { name: "no heartbeat (its own socket), then hours down", sign: "registry", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
-    { name: "its own freeze, then hours down", sign: "freeze", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
-    { name: "no heartbeat, and signs of other brains for hours", sign: "registry", others: true, restartMs: 7_200_000, strangerMs: 60_000, stops: true },
-    { name: "no sign of life at all", sign: "none", restartMs: 12_000, strangerMs: 12_001, stops: false },
-  ])("on Windows stops what Claude started until the brain crashed, after $name", async ({ sign, others, restartMs, strangerMs, stops }) => {
+    { name: "a heartbeat, then a restart in seconds", sign: "heartbeat", orphanMs: 10_000, restartMs: 12_000, strangerMs: 12_001, stops: true },
+    { name: "a heartbeat, then hours down", sign: "heartbeat", orphanMs: 17_000, restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "no heartbeat (its own socket), then a restart in seconds", sign: "registry", orphanMs: 10_000, restartMs: 12_000, strangerMs: 12_001, stops: true },
+    { name: "no heartbeat (its own socket), then hours down", sign: "registry", orphanMs: 32_000, restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "its own freeze, then hours down", sign: "freeze", orphanMs: 17_000, restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "no heartbeat, and signs of other brains for hours", sign: "registry", others: true, orphanMs: 10_000, restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "no sign of life at all", sign: "none", orphanMs: 10_000, restartMs: 12_000, strangerMs: 12_001, stops: false },
+  ])("on Windows stops what Claude started until the brain crashed, after $name", async ({ sign, others, orphanMs, restartMs, strangerMs, stops }) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-"));
     const registryPath = path.join(dir, "registry.json");
     const socketPath = path.join(dir, "ade.sock");
@@ -951,10 +983,13 @@ describe("createClaudeSubprocessReaper", () => {
       claude(3456, "chat-orphan", brainStartedAt + 60_000),
       // An earlier brain had the same pid.
       claude(3457, "chat-earlier", brainStartedAt - 60_000),
+      // Gone for longer than its record is kept.
+      { ...claude(3458, "chat-dropped", brainStartedAt + 60_000), goneSinceMs: Date.now() - 7_200_000 },
     ]));
     windowsProcesses.rows = [
       { pid: 4001, ppid: 3456, started: brainStartedAt + 61_000 },
-      { pid: 4002, ppid: 3456, started: lastSignAt + 10_000 },
+      // The next sign was late, and the crash came before it.
+      { pid: 4002, ppid: 3456, started: lastSignAt + orphanMs },
       // Its parent got the pid after the crash, and is gone too.
       { pid: 4003, ppid: 3456, started: lastSignAt + strangerMs },
       { pid: 4004, ppid: 3457, started: brainStartedAt + 60_000 },
@@ -991,6 +1026,7 @@ describe("createClaudeSubprocessReaper", () => {
         heartbeatIntervalMs: 30_000,
         // The newest first, as the table gives them. An earlier brain had the same pid.
         listAllProcesses: () => [
+          { ...seen(othersSignAt), pid: process.pid },
           ...(others ? [seen(othersSignAt)] : []),
           ...(sign === "registry" ? [seen(lastSignAt)] : []),
           seen(brainStartedAt - 3_600_000),
@@ -1006,7 +1042,7 @@ describe("createClaudeSubprocessReaper", () => {
 
       // A chat waits only for a cleanup that can find something.
       expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(stops);
-      expect(reaper.stopsLeftoversOf("chat-earlier")).toBe(false);
+      expect(["chat-earlier", "chat-dropped"].filter(reaper.stopsLeftoversOf)).toEqual([]);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(taskkill.capture.map(({ args }) => args[1])).toEqual(stops ? ["4001", "4002"] : []);
       for (const { done } of taskkill.capture) done(null);

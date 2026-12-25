@@ -74,7 +74,12 @@ type BrainRunRecord = {
 type OwnRun = { filePath: string; pid: number; startedAt: string };
 
 /** The previous brain's run, as epoch ms: its start, and the start of the brain after it. */
-export type BrainRestartCauseRun = { startedAtMs: number; nextStartedAtMs: number };
+export type BrainRestartCauseRun = {
+  startedAtMs: number;
+  nextStartedAtMs: number;
+  /** Its last heartbeat, or its own watchdog's kill; null when neither is surely its own (`crashedBrain`). */
+  lastSignMs: number | null;
+};
 
 type Holder = {
   stoppingForUpdate?: boolean;
@@ -227,17 +232,24 @@ export function recordBrainRunStart(args: {
             ? Date.parse(previous.bootedAt)
             : null,
         },
-        // Beats that began after the previous brain did are from a later brain that got its pid.
-        lastHeartbeatMs: lastHeartbeat?.pid === previous.pid && lastHeartbeat.startedAt <= previousStartedAtMs
-          ? lastHeartbeat.ts
-          : null,
-        wedge: wedge?.pid === previous.pid ? wedge : null,
+        lastHeartbeatMs: lastHeartbeat?.pid === previous.pid ? lastHeartbeat.ts : null,
+        wedge,
         memoryPressure: args.causeFacts.memoryPressure,
         updateRequest: args.causeFacts.updateRequest,
         diskGrow: args.causeFacts.diskGrow ?? null,
       });
+      // All brains of this home share the two files, and a later brain can get
+      // the pid of this one. Its beats began after this run did.
+      const ownSigns = [
+        lastHeartbeat?.pid === previous.pid && lastHeartbeat.startedAt <= previousStartedAtMs ? lastHeartbeat.ts : null,
+        wedge?.pid === previous.pid ? wedge.atMs : null,
+      ].filter((ms): ms is number => ms != null);
       causeRun = cause && Number.isFinite(previousStartedAtMs)
-        ? { startedAtMs: previousStartedAtMs, nextStartedAtMs: nowMs }
+        ? {
+            startedAtMs: previousStartedAtMs,
+            nextStartedAtMs: nowMs,
+            lastSignMs: ownSigns.length > 0 ? Math.max(previousStartedAtMs, ...ownSigns) : null,
+          }
         : null;
     }
     if (
@@ -400,16 +412,13 @@ export function brainRestartCauseRun(): BrainRestartCauseRun | null {
 export function crashedBrain(
   registry: Pick<ProcessRegistryService, "heartbeatIntervalMs" | "listAllProcesses"> | null | undefined,
 ): { pid: number; lived?: { fromMs: number; untilMs: number } } | null {
-  const { restart, cause, causeRun } = holder();
+  const { restart, causeRun } = holder();
   if (!restart) return null;
   const pid = restart.previousPid;
   if (!causeRun) return { pid };
-  const { startedAtMs, nextStartedAtMs } = causeRun;
-  let nextSignMs: number | null = null;
-  // With no sign of life, the cause ends that brain at its own start.
-  if (cause?.endedAtMs != null && cause.endedAtMs > startedAtMs) {
-    nextSignMs = cause.endedAtMs + BRAIN_HEARTBEAT_INTERVAL_MS;
-  } else if (registry) {
+  const { startedAtMs, nextStartedAtMs, lastSignMs } = causeRun;
+  let nextSignMs = lastSignMs == null ? null : lastSignMs + BRAIN_HEARTBEAT_INTERVAL_MS;
+  if (nextSignMs == null && registry) {
     const seenMs = registry.listAllProcesses()
       .filter((row) => row.pid === pid)
       .map((row) => Date.parse(row.lastSeen))

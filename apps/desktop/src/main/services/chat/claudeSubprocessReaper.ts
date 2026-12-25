@@ -7,7 +7,8 @@ import type { SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sd
 import type { Logger } from "../logging/logger";
 import { killWindowsProcessTree, killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
 import { signalProcessGroup } from "../shared/utils";
-import { killOrphansOfDeadWindowsProcesses } from "../devServers/devServerStop";
+import { killOrphansOfDeadWindowsProcesses, readWindowsProcessStartMs } from "../devServers/devServerStop";
+import { PROCESS_START_TIME_TOLERANCE_MS } from "../processes/processStartTime";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { createPrivateKeyStreamFilter, scrubOutputTail } from "../../../shared/sentry/scrub";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
@@ -179,7 +180,10 @@ async function classifyWindowsPidForRecordAsync(
 ): Promise<"matches" | "reused" | "not_running" | "probe_failed"> {
   const probe = await windowsPidImageNameAsync(record.pid);
   if (probe.status !== "running") return probe.status;
-  return windowsExpectedImageNames(record.command).includes(probe.image) ? "matches" : "reused";
+  if (!windowsExpectedImageNames(record.command).includes(probe.image)) return "reused";
+  // `node.exe` or `cmd.exe` can be anyone's. A process younger than the record got the pid later.
+  const startedMs = await readWindowsProcessStartMs(record.pid);
+  return startedMs != null && startedMs - Date.parse(record.createdAt) > PROCESS_START_TIME_TOLERANCE_MS ? "reused" : "matches";
 }
 
 /** What POSIX `ps` can tell us about a bare pid: is it ours, and does it lead a group? */
@@ -723,6 +727,7 @@ export function createClaudeSubprocessReaper(args: {
     writeRegistry(survivors.filter((record) => !live.has(record.pid)));
   };
 
+  reapStaleRegistry("startup");
   /** The chats whose crashed Claude may have left programs that `reapWindowsOrphans` stops. */
   const chatsWithLeftovers = new Set(
     crashedOwner
@@ -731,7 +736,6 @@ export function createClaudeSubprocessReaper(args: {
         .map((record) => record.sessionId)
       : [],
   );
-  reapStaleRegistry("startup");
   let orphanReapDue = crashedOwner != null;
   if (crashedOwner) {
     setTimer(() => {

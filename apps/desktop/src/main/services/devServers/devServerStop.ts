@@ -162,6 +162,11 @@ async function readProcessTable(
   }
 }
 
+/** When the process that has this pid now started (epoch ms); null when it is gone or Windows does not say. */
+export async function readWindowsProcessStartMs(pid: number): Promise<number | null> {
+  return (await readProcessTable("win32"))?.get(pid)?.startedMs ?? null;
+}
+
 /** Windows recycles pids: a parent link is real only when the parent is older than the child. */
 function parentOf(table: ProcessTable, entry: ProcessEntry, platform: NodeJS.Platform): ProcessEntry | null {
   const parent = table.get(entry.ppid);

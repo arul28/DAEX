@@ -58,7 +58,7 @@ export type BrainRestartCauseFacts = {
   previous: PreviousBrainRun | null;
   /** The previous brain's last heartbeat; null when it wrote none or another pid did. */
   lastHeartbeatMs: number | null;
-  /** The previous brain's watchdog breadcrumb, when this start recovered one. */
+  /** The watchdog breadcrumb this start recovered, when there was one. */
   wedge: { atMs: number; freezeCause: "self" | "memory" | "drive" | null } | null;
   /** The last memory or swap breach the resource-pressure monitor recorded, with its facts. */
   memoryPressure: {
@@ -74,12 +74,13 @@ export type BrainRestartCauseFacts = {
 
 /**
  * What a brain start reads before anything rewrites it (`cli.ts`), for
- * `recordBrainRunStart`. The heartbeat and the breadcrumb count only when the
- * previous brain wrote them: all brains of this home share the two files.
+ * `recordBrainRunStart`. The heartbeat counts only when the previous brain
+ * wrote it.
  */
 export type BrainStartFacts = Pick<BrainRestartCauseFacts, "currentVersion" | "memoryPressure" | "updateRequest" | "diskGrow"> & {
   /** `startedAt`: when its writer began to write beats, a moment before that brain's run record. */
   lastHeartbeat: { pid: number; ts: number; startedAt: number } | null;
+  /** `pid`: the brain that froze, which any brain of this home can be; null when a watchdog outside it wrote the breadcrumb. */
   wedge: (NonNullable<BrainRestartCauseFacts["wedge"]> & { pid: number | null }) | null;
 };
 
