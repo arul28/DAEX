@@ -2,10 +2,12 @@ name: Deploy Web Surfaces
 
 # Merged = deployed for the web tier. The desktop/iOS release workflow never
 # touches these seven surfaces (hosted web client on Cloudflare Pages + six
-# Workers), which let production drift silently in the past. Push-to-main
-# deploys exactly the surfaces whose code changed; workflow_dispatch deploys
-# everything (manual full reconcile). Secrets are never exposed to fork PRs
-# because this only runs on push to main and manual dispatch.
+# Workers), which let production drift silently in the past. Push-to-main diffs
+# from the last verified successful deploy on main (failing open to all seven
+# surfaces if any intervening run failed, was cancelled mid-run, cancelled a
+# manual reconcile, or cannot be verified); workflow_dispatch deploys everything
+# (manual full reconcile). Secrets are never exposed to fork PRs because this
+# only runs on push to main and manual dispatch.
 #
 # Every Worker or Pages deploy that is safe to repeat runs through
 # scripts/ci/retry-cloudflare.sh (its header says when it retries). A D1
@@ -41,7 +43,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-web
+  # Non-main manual dispatches get their own noop group so they can never
+  # displace a pending main deploy from the `deploy-web` queue.
+  group: ${{ github.ref == 'refs/heads/main' && 'deploy-web' || format('deploy-web-noop-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -50,20 +54,22 @@ env:
 
 jobs:
   changes:
+    # Never deploy production surfaces from a manual dispatch on another branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Needs `actions: read` to query the last successful deploy-web run on main
-    # so intermediate concurrency-cancelled or failed pushes are never skipped.
+    # Needs `actions: read` to query prior deploy-web runs on main so
+    # intermediate concurrency-cancelled or failed pushes are never skipped.
     permissions:
       contents: read
       actions: read
     outputs:
-      website: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.website == 'true' }}
-      webclient: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.webclient == 'true' }}
-      account-directory: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.account-directory == 'true' }}
-      webhook-relay: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.webhook-relay == 'true' }}
-      tunnel-relay: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.tunnel-relay == 'true' }}
-      push-relay: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.push-relay == 'true' }}
-      password-key-service: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.password-key-service == 'true' }}
+      website: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.website == 'true' }}
+      webclient: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.webclient == 'true' }}
+      account-directory: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.account-directory == 'true' }}
+      webhook-relay: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.webhook-relay == 'true' }}
+      tunnel-relay: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.tunnel-relay == 'true' }}
+      push-relay: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.push-relay == 'true' }}
+      password-key-service: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.password-key-service == 'true' }}
       # The Sentry release every deploy in this run reports under.
       sentry-release: ${{ steps.release.outputs.release }}
       sentry-version: ${{ steps.release.outputs.version }}
@@ -75,6 +81,9 @@ jobs:
           # are fetched just for the checked-out tree.
           fetch-depth: 0
           filter: blob:none
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - name: Resolve Sentry release
         id: release
         # apps/desktop/package.json's version is never bumped; releases are v*
@@ -93,7 +102,7 @@ jobs:
         run: node scripts/ci/resolve-deploy-web-base.mjs
       - uses: dorny/paths-filter@v4
         id: filter
-        if: github.event_name != 'workflow_dispatch' && steps.base.outputs.deploy_all != 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.base.outputs.deploy_all == 'false' && steps.base.outputs.sha != ''
         with:
           base: ${{ steps.base.outputs.sha }}
           ref: ${{ github.sha }}
@@ -262,7 +271,8 @@ jobs:
     # The directory must have PR numbers and Linear issue IDs from the relay
     # before it acknowledges support for one-shot wake filters.
     if: >-
-      ${{ !cancelled() && needs.password-key-service.result != 'failure' &&
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          needs.password-key-service.result != 'failure' &&
           needs.push-relay.result != 'failure' &&
           (needs.webhook-relay.result == 'success' ||
            (needs.changes.outputs.webhook-relay == 'false' && github.event_name != 'workflow_dispatch')) &&
@@ -456,7 +466,7 @@ jobs:
     needs: [changes, password-key-service]
     # Runs after the key service when both changed; still runs when that job
     # was skipped, never after it failed.
-    if: ${{ !cancelled() && needs.password-key-service.result != 'failure' && (needs.changes.outputs.push-relay == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.password-key-service.result != 'failure' && (needs.changes.outputs.push-relay == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
