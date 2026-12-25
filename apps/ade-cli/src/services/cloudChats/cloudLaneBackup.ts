@@ -643,7 +643,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   const commonDirs = new Map<string, Promise<string>>();
   const commonDirOf = (folder: string): Promise<string> => {
     let common = commonDirs.get(folder);
-    if (!common) commonDirs.set(folder, common = git(folder, ["rev-parse", "--git-common-dir"]).then((dir) => path.resolve(folder, dir)));
+    // The real path: a project reached through a link (a cloud Mac's `~/Projects`) is one repository, not two.
+    if (!common) commonDirs.set(folder, common = git(folder, ["rev-parse", "--git-common-dir"]).then((dir) => fs.promises.realpath(path.resolve(folder, dir))));
     return common;
   };
   // One look at GitHub per repository: lanes that are worktrees of one clone share it.
