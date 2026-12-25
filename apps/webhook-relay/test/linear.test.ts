@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, signLinearWebhookBody, type RelayEnv } from "../src/relay";
+import { sqliteD1 } from "./sqliteD1";
 
 type StoredLinearOrganization = {
   org_id: string;
@@ -9,7 +10,6 @@ type StoredLinearOrganization = {
 };
 
 type StoredLinearEvent = {
-  event_seq: number;
   org_id: string;
   event_id: string;
   event_type: string;
@@ -18,124 +18,29 @@ type StoredLinearEvent = {
   body: string;
 };
 
-class FakeD1Statement {
-  private values: unknown[] = [];
+/** The relay's D1 on the real schema, with the stored rows the assertions read as properties. */
+class LinearD1 {
+  private readonly data = sqliteD1();
 
-  constructor(
-    private readonly sql: string,
-    private readonly db: FakeLinearD1Database,
-  ) {}
+  readonly prepare = this.data.DB.prepare;
+  readonly batch = this.data.DB.batch;
+  readonly insert = this.data.insert;
 
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
+  get organizations() {
+    return this.data.stored<StoredLinearOrganization>("linear_organizations");
   }
 
-  async first<T>(): Promise<T | null> {
-    return this.db.first<T>(this.sql, this.values);
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    return { results: this.db.all<T>(this.sql, this.values) };
-  }
-
-  async run(): Promise<{ success: boolean }> {
-    this.db.run(this.sql, this.values);
-    return { success: true };
+  get events() {
+    return this.data.stored<StoredLinearEvent>("linear_events");
   }
 }
 
-class FakeLinearD1Database {
-  organizations: StoredLinearOrganization[] = [];
-  events: StoredLinearEvent[] = [];
-  nextEventSeq = 1;
-
-  prepare(sql: string): FakeD1Statement {
-    return new FakeD1Statement(sql, this);
-  }
-
-  first<T>(sql: string, values: unknown[]): T | null {
-    if (sql.includes("select webhook_secret") && sql.includes("from linear_organizations")) {
-      const row = this.organizations.find((entry) => entry.org_id === values[0]);
-      return row ? ({ webhook_secret: row.webhook_secret, account_id: null } as T) : null;
-    }
-    if (sql.includes("select event_id from linear_events")) {
-      const [organizationId, eventId] = values;
-      const row = this.events.find((entry) => entry.org_id === organizationId && entry.event_id === eventId);
-      return row ? ({ event_id: row.event_id } as T) : null;
-    }
-    if (sql.includes("select rowid as event_seq, event_id from linear_events")) {
-      const [organizationId, eventId] = values;
-      const row = this.events.find((entry) => entry.org_id === organizationId && entry.event_id === eventId);
-      return row ? ({ event_seq: row.event_seq, event_id: row.event_id } as T) : null;
-    }
-    return null;
-  }
-
-  all<T>(sql: string, values: unknown[]): T[] {
-    if (!sql.includes("from linear_events")) return [];
-    const [organizationId] = values;
-    let rows = this.events.filter((entry) => entry.org_id === organizationId);
-    let limit = Number(values[1]);
-    if (sql.includes("rowid >")) {
-      const [, sequence, requestedLimit] = values;
-      rows = rows.filter((entry) => entry.event_seq > Number(sequence));
-      limit = Number(requestedLimit);
-    }
-    const ascending = /order by rowid asc/i.test(sql);
-    return [...rows]
-      .sort((left, right) => (ascending ? left.event_seq - right.event_seq : right.event_seq - left.event_seq))
-      .slice(0, limit)
-      .map((entry) => ({
-        event_seq: entry.event_seq,
-        event_id: entry.event_id,
-        event_type: entry.event_type,
-        action: entry.action,
-        received_at: entry.received_at,
-        body: entry.body,
-      } as T));
-  }
-
-  run(sql: string, values: unknown[]): void {
-    if (sql.includes("insert into linear_organizations")) {
-      const [organizationId, secret, registeredAt, updatedAt] = values.map(String);
-      const existing = this.organizations.find((entry) => entry.org_id === organizationId);
-      if (existing) {
-        existing.webhook_secret = secret!;
-        existing.updated_at = updatedAt!;
-      } else {
-        this.organizations.push({
-          org_id: organizationId!,
-          webhook_secret: secret!,
-          registered_at: registeredAt!,
-          updated_at: updatedAt!,
-        });
-      }
-    }
-    if (sql.includes("insert") && sql.includes("into linear_events")) {
-      this.events.push({
-        event_seq: this.nextEventSeq++,
-        org_id: String(values[0]),
-        event_id: String(values[1]),
-        event_type: String(values[2]),
-        action: String(values[3]),
-        received_at: String(values[4]),
-        body: String(values[5]),
-      });
-    }
-    if (sql.includes("delete from linear_events")) {
-      const cutoff = String(values[0]);
-      this.events = this.events.filter((entry) => entry.received_at >= cutoff);
-    }
-  }
-}
-
-function makeEnv(): RelayEnv & { DB: FakeLinearD1Database } {
+function makeEnv(): RelayEnv & { DB: LinearD1 } {
   return {
-    DB: new FakeLinearD1Database(),
+    DB: new LinearD1(),
     GITHUB_WEBHOOK_SECRET: "github-secret",
     LINEAR_API_BASE_URL: "https://linear.test/graphql",
-  } as unknown as RelayEnv & { DB: FakeLinearD1Database };
+  } as unknown as RelayEnv & { DB: LinearD1 };
 }
 
 function stubLinearViewer(tokens: Record<string, string>, options: { webhookAuthority?: boolean } = {}) {
@@ -507,8 +412,7 @@ describe("Linear webhook relay", () => {
     env.EVENT_RETENTION_DAYS = "1";
     stubLinearViewer({ lin_api_retention: "org-1" });
     await registerOrganization(env, { token: "lin_api_retention" });
-    env.DB.events.push({
-      event_seq: env.DB.nextEventSeq++,
+    env.DB.insert("linear_events", {
       org_id: "org-1",
       event_id: "delivery-old",
       event_type: "Issue",

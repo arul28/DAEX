@@ -1,23 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { handlePasswordsRoute, type PasswordsEnv } from "../src/passwords";
 import { handleKeyServiceRequest } from "../../password-key-service/src/index";
-
-// Vitest 0.34 resolves bare specifiers through Vite, which cannot see
-// `node:sqlite`. `createRequire` loads the builtin directly.
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string) => {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      get(...values: never[]): unknown;
-      all(...values: never[]): unknown[];
-      run(...values: never[]): { changes?: number | bigint };
-    };
-  };
-};
+import { sqliteD1 } from "./sqliteD1";
 
 /**
  * What must hold for Passwords on the relay: an account only ever gets its own
@@ -25,48 +9,15 @@ const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
  * holds no key that opens anything; a write made on an old copy never silently
  * replaces a newer one; and a reset wipes the items under the old key.
  */
-const MIGRATION = fs.readFileSync(
-  path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "migrations", "0013_passwords.sql"),
-  "utf8",
-);
 
-function createEnv(): { env: PasswordsEnv; raw: InstanceType<typeof DatabaseSync> } {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec(MIGRATION);
-  const prepare = (sql: string) => {
-    let bound: unknown[] = [];
-    const statement = {
-      bind(...values: unknown[]) {
-        bound = values;
-        return statement;
-      },
-      async first<T>(): Promise<T | null> {
-        return (raw.prepare(sql).get(...(bound as never[])) ?? null) as T | null;
-      },
-      async all<T>(): Promise<{ results: T[] }> {
-        return { results: raw.prepare(sql).all(...(bound as never[])) as T[] };
-      },
-      async run() {
-        const result = raw.prepare(sql).run(...(bound as never[]));
-        return { success: true, meta: { changes: Number(result.changes ?? 0) } };
-      },
-    };
-    return statement;
-  };
-  const db = {
-    prepare,
-    async batch(statements: Array<{ run(): Promise<unknown> }>) {
-      const results = [];
-      for (const statement of statements) results.push(await statement.run());
-      return results;
-    },
-  } as unknown as D1Database;
+function createEnv() {
+  const { DB, native: raw } = sqliteD1();
   // The real key service, reached the way the service binding reaches it.
   const keyServiceEnv = { PASSWORD_KEK_MASTER: btoa("0123456789abcdef0123456789abcdef"), KEY_SERVICE_AUTH_SECRET: "shared" };
   const fetcher = {
     fetch: (input: string, init: RequestInit) => handleKeyServiceRequest(new Request(input, init), keyServiceEnv),
   } as unknown as Fetcher;
-  return { env: { DB: db, PASSWORD_KEY_SERVICE: fetcher, KEY_SERVICE_AUTH_SECRET: "shared" } as PasswordsEnv, raw };
+  return { env: { DB, PASSWORD_KEY_SERVICE: fetcher, KEY_SERVICE_AUTH_SECRET: "shared" } as PasswordsEnv, raw };
 }
 
 async function call(env: PasswordsEnv, userId: string, method: string, route: string, body?: unknown) {

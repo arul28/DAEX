@@ -531,6 +531,11 @@ and Wrangler bundles it. A Worker that imports it must list
 `apps/worker-common/**` in its `deploy-web.yml` filter
 (`check-repo-invariants.mjs` checks this).
 
+Worker tests run their SQL on `apps/worker-common/test/sqliteD1.ts`: D1 over
+`node:sqlite` with the Worker's real migrations, which each Worker binds in its
+own `test/sqliteD1.ts`. Do not write a stand-in that matches SQL text. The
+helper can also inject faults, hold concurrent reads and fail a batch.
+
 - **`apps/account-directory/`**: Clerk-authenticated machine directory (D1),
   the Git proxy and repository lifecycle (`src/artifacts/`), cross-client
   survey offers and receipts (`src/surveys/`), the OAuth device-authorization

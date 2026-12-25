@@ -158,6 +158,22 @@ function needsPowerShellCallOperator(command: string): boolean {
 }
 
 /**
+ * `-Force`, `--save-dev`, `-ErrorAction:Stop`: a program gets it the same with
+ * or without quotes, but a cmdlet or a script reads a quoted `"-Force"` as a
+ * value and never sets the switch.
+ */
+const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_]+)?$/u;
+
+/**
+ * PowerShell runs a script, a cmdlet or a function itself. It builds no native
+ * command line, so text escaped for one arrives changed. `Verb-Noun` counts only
+ * with its capitals: `docker-compose` is a program. `echo` is `Write-Output`.
+ */
+function isPowerShellOwnCommand(command: string): boolean {
+  return /\.ps1$/iu.test(command) || /^(?:[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*|echo|write)$/u.test(command);
+}
+
+/**
  * Where Windows PowerShell 5.1 cannot carry an argument, the line hands it the
  * whole native command line, already CRT-quoted, through an environment
  * variable after the stop-parsing token: 5.1 passes `--%` text through
@@ -169,7 +185,9 @@ const POWERSHELL_FIVE_NATIVE_ARGS_ENV = "ADE_NATIVE_ARGS";
 function commandArrayToPowerShellLine(command: readonly string[], shellPath: string | null | undefined): string {
   const [executable, ...rest] = command;
   if (executable == null) return "";
-  const mode: PowerShellNativeArgMode = isWindowsPowerShellFive(shellPath)
+  const mode: PowerShellNativeArgMode = isPowerShellOwnCommand(executable)
+    ? "standard"
+    : isWindowsPowerShellFive(shellPath)
     ? "legacy-five"
     : /\.(?:cmd|bat)$/iu.test(executable) ? "legacy-pwsh" : "standard";
   const head = needsPowerShellCallOperator(executable)
@@ -179,7 +197,7 @@ function commandArrayToPowerShellLine(command: readonly string[], shellPath: str
     const nativeArgs = rest.map(quoteCrtCommandLineArg).join(" ");
     return `$env:${POWERSHELL_FIVE_NATIVE_ARGS_ENV} = ${quotePowerShellArg(nativeArgs, "standard")}; ${head} --% %${POWERSHELL_FIVE_NATIVE_ARGS_ENV}%`;
   }
-  return [head, ...rest.map((arg) => quotePowerShellArg(arg, mode))].join(" ");
+  return [head, ...rest.map((arg) => POWERSHELL_PARAMETER_NAME.test(arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
 }
 
 /**
@@ -197,6 +215,16 @@ function commandArrayToCmdLine(command: readonly string[]): string {
     // Unquoted, `a&b` runs `b`: cmd's operators are literal only inside quotes.
     return quoteWindowsArg(flat, /[&|<>^()]/u.test(flat));
   }).join(" ");
+}
+
+/**
+ * A line typed at Git Bash is an interactive one, where `!` recalls history
+ * inside double quotes, and after a `\'` inside `$'…'`.
+ */
+function quoteGitBashArg(arg: string): string {
+  const quoted = quoteShellArg(arg, { platform: "linux" });
+  if (!arg.includes("!")) return quoted;
+  return quoted.startsWith("$'") ? quoted.replace(/!/gu, "\\x21") : `'${arg.replace(/'/gu, "'\\''")}'`;
 }
 
 /**
@@ -218,7 +246,7 @@ export function commandArrayToWindowsShellLine(
 ): string {
   if (!command.length) return "";
   if (target.kind === "cmd") return commandArrayToCmdLine(command);
-  if (target.kind === "git-bash") return commandArrayToLine([...command], { platform: "linux" });
+  if (target.kind === "git-bash") return command.map(quoteGitBashArg).join(" ");
   return commandArrayToPowerShellLine(command, target.shellPath);
 }
 

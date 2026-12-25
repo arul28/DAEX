@@ -167,7 +167,7 @@ it, unless the user asks:
 
 One-shot waits use the project's connected GitHub relay and check current PR state at setup. Inspect or cancel with `daex chat event-waits [--cancel <id>]`. Do not create a cron or saved automation for them.
 
-For ordinary watch and ship, `daex prs unwatch <pr>` stops either; `daex prs watch-status` lists this chat's
+For ordinary watch and ship, `daex prs unwatch <pr>` stops either (no `<pr>`: all of this chat's); `daex prs watch-status` lists this chat's
 watches. Never sleep and re-check a PR.
 
 `<pr>` is a PR number, URL, or DAEX PR id; the watch is for your own chat. Each

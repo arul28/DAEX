@@ -1,34 +1,27 @@
 import { afterEach, vi } from "vitest";
 import { handleRequest, type Env } from "../src/directory";
-import { FakeD1Database } from "./fakeD1";
+import { DirectoryD1 } from "./directoryD1";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 
 /**
  * Shared harness for the suites that drive the directory Worker end to end.
  *
  * The two primitives every one of them needs live next door rather than here:
- * the fake D1 in `./fakeD1` and the JWKS keypair in `./jwks`. What stays is the
+ * the D1 in `./directoryD1` and the JWKS keypair in `./jwks`. What stays is the
  * glue that is specific to THIS Worker — its env, its relay stub, and the
  * request builders that speak its routes.
  */
 
-export {
-  FakeD1Database,
-  FakeD1Statement,
-  type StoredDeviceAuthorization,
-  type StoredMachine,
-  type StoredPairingGrant,
-  type StoredRevocation,
-} from "./fakeD1";
+export { DirectoryD1 } from "./directoryD1";
 export { ISSUER, mintFreshAuthToken, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-export function makeEnv(overrides: Partial<Env> = {}): Env & { DB: FakeD1Database } {
+export function makeEnv(overrides: Partial<Env> = {}): Env & { DB: DirectoryD1 } {
   return {
-    DB: new FakeD1Database(),
+    DB: new DirectoryD1(),
     CLERK_JWKS_URL: jwksEndpoint(),
     CLERK_ISSUER: ISSUER,
     CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
@@ -39,7 +32,7 @@ export function makeEnv(overrides: Partial<Env> = {}): Env & { DB: FakeD1Databas
     // its own tests with a faked fetch.
     MODEL_REGISTRY_REFRESH: "0",
     ...overrides,
-  } as unknown as Env & { DB: FakeD1Database };
+  } as unknown as Env & { DB: DirectoryD1 };
 }
 
 export const RELAY_URL = "https://relay.test";
@@ -167,7 +160,7 @@ export const DEVICE_SECRET = "daemon-device-secret-with-at-least-32-bytes";
  * run, because those steps are exactly what a removed machine cannot perform.
  */
 export async function completeDeviceLogin(
-  env: Env & { DB: FakeD1Database },
+  env: Env & { DB: DirectoryD1 },
   args: { machineKey?: string; sub?: string; now?: number } = {},
 ): Promise<{ grant: string | null; accessToken: string }> {
   const now = args.now ?? Date.now();
@@ -215,7 +208,7 @@ export async function completeDeviceLogin(
 
 /** Register `machine-a`, then remove it, leaving a live revocation. */
 export async function removedMachine(
-  env: Env & { DB: FakeD1Database },
+  env: Env & { DB: DirectoryD1 },
   token: string,
 ): Promise<ReturnType<typeof activityRelayStub>> {
   await register(env, token, "machine-a");
