@@ -2153,9 +2153,9 @@ Connecting GitHub, a card or a paid plan gives the full daily bar.
 With more than three Free accounts on one network in seven days, GitHub or
 card included, each has a $0.50 daily bar on DAEX Free Models. It is written
 from the person's own devices only (a chat reported open; a new computer,
-hosted project, iPhone or automation), never from one of the account's own cloud
-computers. A request from elsewhere in DAEX Cloud's network, such as a VPN there,
-counts too (`counts = 2`). An owner's block with `blockIp` reads the table, but
+hosted project, iPhone or automation), never from the network of one of the
+account's own cloud computers. A request of any other account from DAEX Cloud's
+network, such as a VPN there, counts too (`counts = 2`). An owner's block with `blockIp` reads the table, but
 never a DAEX Cloud address, which other people's computers share:
 `networkBlocked` in its answer says whether one was known. The migration fills it with the unverified accounts'
 week before it, except addresses noted once the account had a cloud computer:

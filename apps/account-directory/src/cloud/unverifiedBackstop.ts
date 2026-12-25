@@ -1,6 +1,6 @@
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
-import { noteFreeNetwork } from "./freeNetworks";
+import { NETWORK_COUNTS, noteFreeNetwork } from "./freeNetworks";
 import { workerKeyedHash } from "./freePlan";
 import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import type { GravityEnv } from "./gravity";
@@ -104,7 +104,7 @@ export async function freeAccountLimits(env: CloudDb, userId: string, now: numbe
     and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
   const row = await env.DB.prepare(`
     select unverified, crowded or (unverified and (tripped or crowded_unverified)) as tight from (
-      select (${unverifiedSql()}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at", "other.counts > 0")} as crowded,
+      select (${unverifiedSql()}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)} as crowded,
         ${crowded("cloud_unverified_ip_accounts", "created_at")} as crowded_unverified,
         exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2) as tripped
       from cloud_accounts where user_id = ?1 and deleted_at is null and not ${PAID_RULES_SQL} and free_github_exempt = 0

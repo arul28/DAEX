@@ -6017,8 +6017,6 @@ func eventCard(
     case .error(let message, let detail, let category, _, let title, let nextAction):
       if let held = workAdeFreeHeldRefusal(message: message, detail: detail) {
         // One free model is held back while others run: the server's sentence, with each way out as a button.
-        // A reset is said in the person's own time, as the day's card above does.
-        let reset = workAdeFreeNextReset(after: workParsedDate(envelope.timestamp) ?? Date())
         var card = WorkEventCardModel(
           id: envelope.id,
           kind: "error",
@@ -6026,7 +6024,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: message.replacingOccurrences(of: "at midnight UTC", with: "at \(workAdeFreeResetTime(reset))", options: .caseInsensitive),
+          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
           bullets: [],
           metadata: [],
           technicalDetail: detail,

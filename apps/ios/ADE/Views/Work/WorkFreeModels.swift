@@ -231,15 +231,23 @@ enum WorkAdeFreeHeldRefusal: String {
 
 /// The code comes in the failure's detail. The minute's limits carry the day's
 /// code too, so only the server's sentence tells a day that is over
-/// (`FLEET_DAY_USED_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
+/// (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
 func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeldRefusal? {
   func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
     message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
   }
   if carries(.noAds) { return .noAds }
   if carries(.connectGitHub) { return .connectGitHub }
-  let dayOver = message.range(of: "(comes back|resets) at midnight UTC", options: [.regularExpression, .caseInsensitive]) != nil
+  let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
   return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
+}
+
+/// How the server's sentences say the reset.
+private let workAdeFreeResetWords = "at midnight UTC"
+
+/// The server's sentence with its reset in the person's own time, for a refusal at `date`.
+func workAdeFreeLocalReset(_ message: String, at date: Date) -> String {
+  message.replacingOccurrences(of: workAdeFreeResetWords, with: "at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))", options: .caseInsensitive)
 }
 
 func workIsAdeFreeModel(_ modelId: String?) -> Bool {

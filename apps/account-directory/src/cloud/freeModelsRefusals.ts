@@ -98,7 +98,7 @@ export const GRAVITY_DAY_USED_MESSAGE = "You've reached today's limit for DeepSe
 export const BUSY_MESSAGE = "DAEX Free Models are busy.";
 /** Every account's day on DAEX's own key is used up, for a model only that key runs. DeepSeek and GLM go on where Gravity runs them. */
 export const FLEET_DAY_USED_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider.";
-/** The same where neither goes on: a viewer in the UK or Australia, where every model runs on that key, or DeepSeek or GLM itself, which Gravity just couldn't answer. */
+/** The same for a viewer in the UK or Australia, where every model runs on that key, so there is no DeepSeek or GLM to switch to. */
 export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to an OpenCode Zen free model or your own provider.";
 /** `free_models_connect_github` where every model runs on DAEX's own key, so there is no DeepSeek or GLM to switch to. */
 export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used today's free limit on these models. Connect GitHub in Settings to unlock the full daily allowance, or switch to an OpenCode Zen free model or your own provider.";

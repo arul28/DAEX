@@ -100,7 +100,7 @@ export function throttleOf(meter: Pick<FreeModelMeter, "calls" | "input_tokens" 
 export const noAdsHere = (meter: Pick<FreeModelMeter, "no_fill_streak"> | null): boolean => (meter?.no_fill_streak ?? 0) >= NO_FILL_PAUSE_STREAK;
 
 /** A turn's card request, or a timed one, that Gravity answered with no ad, while `guard` holds. The meter's clock stays: this is no model call. */
-export function noFillTurnStatement(env: CloudDb, userId: string, now: number, guard: { sql: string; binds: readonly unknown[] }): D1PreparedStatement {
+export function noFillStatement(env: CloudDb, userId: string, now: number, guard: { sql: string; binds: readonly unknown[] }): D1PreparedStatement {
   return env.DB.prepare(`
     insert into cloud_free_model_meters (user_id, since_at, updated_at, no_fill_streak) select ?, ?, ?, 1 where ${guard.sql}
     on conflict (user_id) do update set no_fill_streak = no_fill_streak + 1

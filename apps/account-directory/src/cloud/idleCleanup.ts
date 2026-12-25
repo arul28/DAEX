@@ -341,7 +341,7 @@ export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[]
         ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
         ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
         ...(timersDontCount(computer, state.rule) ? { timersDontCount: true } : {}),
-        ...(computer.bot_id ? { scout: true as const } : {}),
+        ...(computer.bot_launched ? { scout: { name: botNameOf(computer) } } : {}),
         ignoredFiles: ignoredFilesOf(computer),
         held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
       }];
@@ -404,11 +404,16 @@ function logStep(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "use
     .catch((error: unknown) => reportCloudFailure("cloud.idle_cleanup_log_failed", { message: error instanceof Error ? error.message : "unknown" }));
 }
 
+/** The scout a bot's computer is home to: the computer is named "<bot name> · DAEX Scouts" (`launches.ts`). Null for one nobody named. */
+const botNameOf = (computer: Pick<ComputerRow, "name">): string | null => {
+  const name = computer.name?.split(" · ")[0]?.trim();
+  return name && name !== BRAND.BOT_NOUN ? name : null;
+};
+
 const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id">>): string => {
   if (computer.bot_id) {
-    // A bot's computer is named "<bot name> · DAEX Scouts" (`launches.ts`): the email names the bot.
-    const botName = computer.name?.split(" · ")[0]?.trim();
-    return `The ${BRAND.CLOUD_NAME} computer for your ${BRAND.BOT_NOUN}${botName && botName !== BRAND.BOT_NOUN ? ` ${botName}` : ""}`;
+    const botName = botNameOf(computer);
+    return `The ${BRAND.CLOUD_NAME} computer for your ${BRAND.BOT_NOUN}${botName ? ` ${botName}` : ""}`;
   }
   if (computer.runner_chat_id) {
     return `Your borrowed ${BRAND.CLOUD_NAME} runner`;

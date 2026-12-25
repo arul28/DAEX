@@ -6120,52 +6120,32 @@ private struct CloudIphoneIdlePreviewHost: View {
 }
 
 /// A free model that can't answer, as the transcript draws it: held for this
-/// connection, held without GitHub, and every one of them used up for the day.
+/// connection, held without GitHub, its day over, and every one of them used up.
 struct WorkFreeModelErrorPreviewHarness: View {
-  private func card(_ title: String, code: String, body: String) -> WorkEventCardModel {
-    var card = WorkEventCardModel(
-      id: "preview-\(code)",
-      kind: "error",
-      title: title,
-      icon: "hourglass",
-      tint: .warning,
-      timestamp: "2026-12-18T18:02:00Z",
-      turnId: "turn-3",
-      body: body,
-      bullets: [],
-      metadata: [],
-      technicalDetail: code,
-      nextAction: nil
-    )
-    card.offersModelSwitch = true
-    card.errorCategory = "rate_limit"
-    card.turnModelLabel = "GPT-6.2 Sol"
-    card.turnDurationLabel = "1.2s"
+  /// The card the chat draws for this refusal of a GPT-6.2 Sol turn.
+  private func card(_ code: String, _ message: String) -> WorkEventCardModel? {
+    var card = eventCard(for: WorkChatEnvelope(
+      sessionId: "preview", timestamp: "2026-12-18T18:02:00Z", sequence: nil,
+      event: .error(message: message, detail: code, category: "rate_limit", turnId: "turn-3", title: "", nextAction: "")
+    ))
+    card?.turnModelLabel = prettyWorkChatModelName("opencode/ade-free/gpt-6.2-sol")
+    card?.turnDurationLabel = "1.2s"
     return card
   }
 
   private var cards: [WorkEventCardModel] {
-    let noAds = card(
-      WorkAdeFreeHeldRefusal.noAds.title, code: WorkAdeFreeHeldRefusal.noAds.rawValue,
-      body: "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."
-    )
-    var github = card(
-      WorkAdeFreeHeldRefusal.connectGitHub.title, code: WorkAdeFreeHeldRefusal.connectGitHub.rawValue,
-      body: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."
-    )
-    github.offersGitHubConnect = true
-    var usedUp = card(
-      "You've used today's \(Brand.name) Free Models", code: "free_models_used_up",
-      body: "They reset at 7:00 PM. Switch to another model to keep going in this chat."
-    )
-    usedUp.stopsEveryFreeModel = true
-    return [noAds, github, usedUp]
+    [
+      card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
+      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
+      card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
+    ].compactMap { $0 }
   }
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        ForEach(cards, id: \.id) { card in
+        ForEach(cards, id: \.title) { card in
           WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
         }
       }

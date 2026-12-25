@@ -8,7 +8,7 @@ import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from ".
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, daexFreeDayHasRoom, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { cloudChatFreeDefaultModelId, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -26527,11 +26527,9 @@ function AgentChatPaneContent({
     const free = cloudAccountNow()?.freeModels;
     const canUseDaexFree = Boolean(
       !options?.withoutDaex
-      && free?.available
-      && !free.locked
-      && free.throttle !== "paused"
+      && free
+      && daexFreeModelsRunNow(free)
       && free.consent === "granted"
-      && daexFreeDayHasRoom(free)
       && freeModelSendSeenRef.current,
     );
     const pool = adeCloudFreeDraft && adeCloudModelIds ? adeCloudModelIds : effectiveAvailableModelIds;

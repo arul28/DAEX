@@ -594,7 +594,10 @@ struct CloudPhoneAccount: Decodable, Equatable {
     /// A timer woke it or will, and on the plan that isn't use. An older server leaves it out.
     let timersDontCount: Bool?
     /// A scout's own computer: what the scout is lives in the account. An older server leaves it out.
-    let scout: Bool?
+    struct Scout: Decodable, Equatable {
+      let name: String?
+    }
+    let scout: Scout?
     let ignoredFiles: IgnoredFiles?
     let held: Held?
 
@@ -613,7 +616,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       usualDays = c.lenient(Int.self, forKey: .usualDays)
       bigDiskGb = c.lenient(Double.self, forKey: .bigDiskGb)
       timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
-      scout = c.lenient(Bool.self, forKey: .scout)
+      scout = c.lenient(Scout.self, forKey: .scout)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
       held = c.lenient(Held.self, forKey: .held)
     }

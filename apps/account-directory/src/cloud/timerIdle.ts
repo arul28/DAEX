@@ -1,4 +1,4 @@
-import type { CloudComputerFeature } from "./contract";
+import { CLOUD_MAC_QUEUE_JOIN_GRACE_MS, type CloudComputerFeature } from "./contract";
 import { COMP_PLAN_SQL, reportCloudFailure, type CloudDb, type ComputerRow } from "./store";
 
 /**
@@ -23,10 +23,12 @@ const PERSON_USE_FEATURE: CloudComputerFeature = "person_use";
 /** SQL: the computer `alias` tells the server while a person works on it. */
 const reportsUseSql = (alias: string): string => `instr(',' || coalesce(${alias}.ade_features, '') || ',', ',${PERSON_USE_FEATURE},') > 0`;
 
-/** An observed wake this long after a timer's is taken as that timer's own: a Mac may wait an hour for its turn, then takes minutes to boot. */
-const TIMER_WAKE_SEEN_WITHIN_MS = 90 * 60_000;
+/** An observed wake this long after a timer's is taken as that timer's own: a Mac's longest wait for its turn, then the minutes it takes to boot. */
+const TIMER_WAKE_SEEN_WITHIN_MS = CLOUD_MAC_QUEUE_JOIN_GRACE_MS + 30 * 60_000;
 /** Wakes that leave the kept clock as it is: a timer's (`noteTimerWake` kept it), and the server's or the computer's own power changes. */
 const SERVER_WAKES: ReadonlySet<string> = new Set(["timed_wake", "auto_resize", "update", "free", "free_undone", "blocked"]);
+/** Wakes only observed, by the minute's tick (`seen_…`), a webhook, or the watch on a Mac's start (`start_watch…`): nobody asked for them there. */
+const OBSERVED_WAKE = /^(seen|webhook|start_watch)/;
 
 /** SQL: the account is on the idle cleanup's paid rules (`idleRuleOf`: a past-due paid plan too). */
 export const paidIdleSql = (userCol: string): string =>
@@ -77,13 +79,12 @@ export async function noteUsed(env: CloudDb, instanceId: string): Promise<void> 
 
 /**
  * A resting computer was seen or set running (`statusChangeStatements`). Any
- * wake but a timer's or the server's own is use. One only observed (`seen`,
- * a webhook: something reached its address) is a timer's when that timer just
- * fired, once; a second one in that time is not.
+ * wake but a timer's or the server's own is use. One only observed
+ * (`OBSERVED_WAKE`) is a timer's when that timer just fired, once; a second one in that time is not.
  */
 export function wakeSeenStatements(env: CloudDb, instanceId: string, reason: string, now: number, guard: { sql: string; binds: unknown[] }): D1PreparedStatement[] {
   if (SERVER_WAKES.has(reason)) return [];
-  if (!/^(seen|webhook|start_watch)/.test(reason)) {
+  if (!OBSERVED_WAKE.test(reason)) {
     return [usedStatement(env, instanceId, guard)];
   }
   return [
