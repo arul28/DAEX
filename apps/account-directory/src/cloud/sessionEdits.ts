@@ -492,6 +492,8 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
     }
   }
   await env.DB.batch([
+    // The mark goes with this row. A delete that waits for another computer too (`movePendingEditsStatements`) keeps it: the chat is gone here, so an undo is too late.
+    ...(row.deleted_at != null ? [env.DB.prepare("update cloud_session_edits set taken_at = coalesce(taken_at, ?) where user_id = ? and session_id = ? and machine_key <> ? and deleted_at is not null").bind(now, userId, sessionId, machineKey)] : []),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and deleted_with = ? and deleted_at is not null").bind(userId, machineKey, row.deleted_at != null ? sessionId : ""),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?").bind(userId, machineKey, sessionId, updatedAt),
   ]);

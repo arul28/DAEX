@@ -819,10 +819,9 @@ async function register(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<St
 
 /** The old computer is kept (its delete failed): its ADE starts again, and the move is done without it gone. */
 async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult> {
-  // What clients changed during the move: the lane's chats are the new computer's now. Left here too, a later delete of
-  // this computer would hand it over again, over newer changes.
+  // What clients changed during the move: the lane's chats are the new computer's now.
   if (job.source_machine_key && job.target_machine_key && job.source_machine_key !== job.target_machine_key) {
-    await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key }));
+    await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, fromStays: true }));
   }
   // First, so the old computer's ADE, starting again, finds none of the lane's messages left to send.
   await handOverHeldMessages(env, job, ctx);

@@ -155,17 +155,21 @@ export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: stri
  * it, and to subagents deleted with it, is that computer's to do now. Left
  * under the old key it would hide the session everywhere while the new
  * computer kept running it. No `sessionId`: all that waits under the old key.
+ * `fromStays`: the old computer goes on, with the same sessions on its disk. A delete is then for both to do, or the
+ * old one would save the chat again.
  */
 export function movePendingEditsStatements(
   env: Pick<CloudEnv, "DB">,
-  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId?: string; onlyIf?: { sql: string; binds: Array<string | number> } },
+  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId?: string; fromStays?: boolean; onlyIf?: { sql: string; binds: Array<string | number> } },
 ): D1PreparedStatement[] {
-  const { sessionId, onlyIf } = args;
+  const { sessionId, fromStays, onlyIf } = args;
   const which = `e.user_id = ? and e.machine_key = ?${sessionId ? " and (e.session_id = ? or e.deleted_with = ?)" : ""}${onlyIf ? ` and ${onlyIf.sql}` : ""}`;
   const binds = [args.userId, args.fromMachineKey, ...(sessionId ? [sessionId, sessionId] : []), ...(onlyIf?.binds ?? [])];
   return [
     env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}`)).bind(args.toMachineKey, ...binds),
-    env.DB.prepare(`delete from cloud_session_edits as e where ${which}`).bind(...binds),
+    env.DB.prepare(`delete from cloud_session_edits as e where ${which}${fromStays ? " and e.deleted_at is null" : ""}`).bind(...binds),
+    // Its rows are only deletes from here: a value left on one would go over later, over newer ones.
+    ...(fromStays ? [env.DB.prepare(`update cloud_session_edits as e set title_sealed = null, pinned = null, snoozed_until = null, settled_at = null where ${which}`).bind(...binds)] : []),
   ];
 }
 

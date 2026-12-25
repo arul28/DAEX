@@ -126,10 +126,14 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
     // The computer has read the delete: an undo is too late, and says so.
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
+    // A size change that left its old computer: the same delete waits there, unread.
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, updated_at) values ('user-1', 'mk-left', 'main', ?, ?)", NOW, NOW);
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: deleted!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
     expect([...box.r2.store.keys()].some((key) => /\/(main|child|grandchild)~/.test(key))).toBe(false);
+    // This computer deleted it, so an undo stays too late.
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
   });
 
   it("leaves a subagent of another project its own delete, which that project does when it next opens", async () => {
