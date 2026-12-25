@@ -31,11 +31,12 @@ export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location
  * `a#b` are plain words when no file has a matching name. `globStart` is the
  * text that such a name starts with, for a look at the disk.
  *
- * `quoted`: a quote is in it, so it stays a word when its variable is empty.
+ * `splits`: a `$` is outside quotes. A POSIX shell cuts such a value at each space,
+ * and an empty one leaves no word.
  * `cut`: how many letters come before its first quote or `\` that is not at the
  * start. The name of a variable ends there (`"$DAEX_CLI_BIN"_DIR`).
  */
-export type Word = { text: string; unsafe: boolean; globStart?: string; quoted?: boolean; cut?: number };
+export type Word = { text: string; unsafe: boolean; globStart?: string; splits?: boolean; cut?: number };
 /** One command; `piped` when a `|` feeds it, `joined` when the one before it decides whether it runs, `called` when PowerShell's `&` runs it. */
 export type Segment = Word[] & { piped?: boolean; joined?: "&&" | "||"; called?: boolean };
 /** Longer than any read a person or an agent writes, and short enough for every pattern in this file and in `readOnlyShellCommand.ts`. */
@@ -78,7 +79,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   let wordStarted = false;
   let wordUnsafe = false;
   let wordQuoted = false;
-  let wordStays = false;
+  let wordSplits = false;
   let wordCut: number | undefined;
   let wordGlobStart: string | undefined;
   // Where zsh's `x~y` (x, but not y) can start; it is a glob only next to a `^` or `#`.
@@ -103,13 +104,13 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
       // `cd '~/x'` looks for a folder named `~`.
       if (dialect === "bash" && wordQuoted && word.startsWith("~") && FOLDER_PROGRAMS.has(words[0]?.text ?? "")) return false;
-      words.push({ text: word, unsafe: wordUnsafe, quoted: wordStays, cut: wordCut, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
+      words.push({ text: word, unsafe: wordUnsafe, splits: wordSplits, cut: wordCut, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
     }
     word = "";
     wordStarted = false;
     wordUnsafe = false;
     wordQuoted = false;
-    wordStays = false;
+    wordSplits = false;
     wordCut = undefined;
     wordGlobStart = undefined;
     wordTilde = Infinity;
@@ -175,7 +176,6 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       quote = char;
       wordStarted = true;
       wordQuoted = true;
-      wordStays = true;
       continue;
     }
     if (char === "\\" && dialect === "bash") {
@@ -248,7 +248,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
     // `#` starting a word opens a comment, and a quote inside it would hide
     // the lines after it from this parser while the shell runs them.
     if (char === "#" && (!wordStarted || (dialect === "powershell" && word.endsWith(",")))) return null;
-    if (char === "$") wordUnsafe = true;
+    if (char === "$") wordUnsafe = wordSplits = true;
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
     if (char === "~" && wordStarted) wordTilde = Math.min(wordTilde, word.length);
     // `ab#c` is an `a`, any number of `b`, and a `c`.
@@ -383,10 +383,12 @@ function expandsVariable(word: Word, variable: RegExp): boolean {
 /**
  * Whether a POSIX shell puts a path in the place of a first word that
  * `programName` takes for the CLI. It has no `$daex_cli_path` and no
- * `$env:DAEX_CLI_PATH`, so there the next word is the program.
+ * `$env:DAEX_CLI_PATH`, so there the next word is the program. Without quotes
+ * that also happens to `$DAEX_CLI_PATH` when it is not set, and a value with a
+ * space starts what comes before the space.
  */
 export function posixShellRunsCli(first: Word): boolean {
-  return expandsVariable(first, POSIX_CLI_VARIABLE);
+  return !first.splits && expandsVariable(first, POSIX_CLI_VARIABLE);
 }
 
 /**

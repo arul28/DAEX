@@ -162,7 +162,8 @@ describe("ade skill (bundled agent skills)", () => {
       fs.mkdirSync(path.dirname(place(...parts)), { recursive: true });
       fs.symlinkSync(target, place(...parts));
     };
-    const names = (cwd: string) => listAgentSkills({ cwd, includeUser: true, env: { ...process.env, HOME: place("home"), USERPROFILE: place("home"), ADE_AGENT_SKILLS_DIRS: place("kit") } })
+    const kits = [place("kit"), place("project", "resources", "agent-skills"), place("project", "linked", "agent-skills"), place("project", "tools", "agent-skills")];
+    const names = (cwd: string) => listAgentSkills({ cwd, includeUser: true, env: { ...process.env, HOME: place("home"), USERPROFILE: place("home"), ADE_AGENT_SKILLS_DIRS: kits.join(path.delimiter) } })
       .filter((entry) => entry.path.startsWith(root)).map((entry) => entry.name);
     const homedir = vi.spyOn(os, "homedir").mockReturnValue(place("home"));
     try {
@@ -183,16 +184,21 @@ describe("ade skill (bundled agent skills)", () => {
       fs.mkdirSync(place("other", ".git"), { recursive: true });
       skill("other", "apps", "desktop", "resources", "agent-skills", "leak-checkout");
       link(place("other", "apps"), ...app, "apps");
+      // The environment of a chat can name folders of the checkout, and the agent can be in another folder.
+      skill("other", "agent-skills", "leak-named-checkout");
+      link(place("notes"), "project", "resources", "agent-skills");
+      link(place("other"), "project", "linked");
+      skill("project", "tools", "agent-skills", "own-tool");
       // The person's own root is still read when a link of the project leads to it.
       link(place("home", ".claude", "skills"), ...app, ".cursor", "skills");
-      expect(names(place(...app))).toEqual(["from-top", "mine", "own", "shared"]);
+      expect(names(place(...app))).toEqual(["from-top", "mine", "own", "own-tool", "shared"]);
 
       // A checkout of the whole home folder holds the person's files, so it vouches for no link.
       fs.mkdirSync(place("home", ".git"));
       skill("home", "work", ".claude", "skills", "plain");
       skill("home", "notes", "private");
       link(place("home", "notes", "private"), "home", "work", ".claude", "skills", "leak-home");
-      expect(names(place("home", "work"))).toEqual(["mine", "own", "plain"]);
+      expect(names(place("home", "work"))).toEqual(["mine", "own", "own-tool", "plain"]);
     } finally {
       homedir.mockRestore();
       fs.rmSync(root, { recursive: true, force: true });

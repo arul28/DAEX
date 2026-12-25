@@ -142,12 +142,6 @@ const READ_ONLY_ADE: ReadonlySet<string> = new Set([
   "passwords list", "passwords status",
   "secrets list",
 ]);
-/**
- * The groups that are no program on any system DAEX knows. Only these may follow
- * `$DAEX_CLI_PATH` without quotes: when it is not set, the shell runs the next word.
- * `git`, `diff`, `prs`, `linear` and `jira` are programs, so those need `"$DAEX_CLI_PATH"`.
- */
-const ADE_GROUPS_OF_NO_PROGRAM: ReadonlySet<string> = new Set(["lanes", "machines", "projects", "operations", "integrations", "automations", "work-tools"]);
 /** ADE commands that read whatever follows them (`ade search "x"`, `ade help linear`). */
 const ADE_READ_ANY_ARGS: ReadonlySet<string> = new Set(["help", "search"]);
 /** ADE commands that read only on their own (`ade devices`, not `ade devices use ...`). */
@@ -441,10 +435,7 @@ const TRUSTED_SHELL = /^\/(bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^\
 /** The same on Windows. Elsewhere `c:/windows/bash` is a path in the working folder. */
 const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/](windowspowershell[\\/]v1\.0[\\/])?|program files[\\/]powershell[\\/]\d+(-preview)?[\\/])[^\\/]+$/i;
 
-/** `mayVanish`: the CLI is a variable without quotes, so when it is not set, the first of `args` is the program. */
-function adeCommandIsReadOnly(args: string[], mayVanish: boolean): boolean {
-  // zsh runs the word after a `-`, and `-x/run` is a file of the project, so only the name of an option can stand there.
-  if (mayVanish && args.length > 0 && !ADE_GROUPS_OF_NO_PROGRAM.has(args[0]!) && !/^--?[a-z][a-z-]*$/.test(args[0]!)) return false;
+function adeCommandIsReadOnly(args: string[]): boolean {
   if (argvAlwaysShowsHelp(args)) return true;
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -887,7 +878,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
-  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, dialect === "bash" && isVariable && !words[0]!.quoted && !/[\\/]/.test(words[0]!.text));
+  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
   // `-o` is "or" here.
   if (program === "find") return operandsWithReadingOptions("find", args) !== null;
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;

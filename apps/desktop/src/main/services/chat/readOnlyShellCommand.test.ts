@@ -43,18 +43,21 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["\"$ADE_CLI_PATH\" linear issue ADE-296", true],
     ["\"$DAEX_CLI_PATH\" status", true],
     ["\"${DAEX_CLI_BIN_DIR}/daex\" status", true],
-    ["$DAEX_CLI_PATH lanes list", true],
     ["\"$DAEX_CLI_PATH\" lanes create --help", true],
-    // No such variable, so the next word is the program. Without quotes that holds for ours too, when it is not set.
+    // No such variable, so the next word is the program.
     ["$daex_cli_path sh evil.sh --help", false],
+    ["\"$daex_cli_path\" lanes list", false],
+    // Without quotes that holds for ours too, when it is not set.
     ["$DAEX_CLI_PATH sh evil.sh --help", false],
     ["$DAEX_CLI_PATH\\\n sh evil.sh --help", false],
     // zsh runs the word after a `-`.
     ["$DAEX_CLI_PATH - sh evil.sh --help", false],
     ["$DAEX_CLI_PATH -x/run a --help", false],
-    ["$DAEX_CLI_PATH --text lanes list", true],
-    // With the folder's variable the first word is a path, set or not.
-    ["$DAEX_CLI_BIN_DIR/daex linear issue ADE-296", true],
+    // Without quotes a value with a space, `/tools bin`, starts `/tools`.
+    ["$DAEX_CLI_BIN_DIR/daex linear issue ADE-296", false],
+    ["$DAEX_CLI_BIN_DIR/daex git diff", false],
+    ["$DAEX_CLI_BIN_DIR\"/daex\" lanes list", false],
+    ["$DAEX_CLI_PATH\"\" lanes list", false],
     // Folders of the project.
     ["$env:DAEX_CLI_BIN_DIR/daex lanes list", false],
     ["'$DAEX_CLI_BIN_DIR/daex' lanes list", false],
@@ -904,18 +907,15 @@ describe("shellCommandIsReadOnly (powershell)", () => {
   });
 });
 
-// When the variable is not set, the shell runs the word after it, and each of these names a program on some system.
+// When the variable is not set, the shell runs the word after it. When its value has a space, the shell runs the part before the space.
 describe("$DAEX_CLI_PATH without quotes", () => {
   it.each([
     "git diff", "diff file a.ts", "skill list", "sync status", "mcp status", "chat list", "history list", "files tree", "tests list", "status",
     "prs list", "linear issue ADE-296", "jira list", "github issue list", "search x", "help x", "settings find x", "usage limits", "auth status",
+    "lanes list", "machines list", "--text lanes list", "--help",
   ])("does not read %j", (args) => {
     expect(shellCommandIsReadOnly(`$DAEX_CLI_PATH ${args}`, "bash", EMPTY)).toBe(false);
     expect(shellCommandIsReadOnly(`"$DAEX_CLI_PATH" ${args}`, "bash", EMPTY)).toBe(true);
-  });
-
-  it.each(["lanes list", "machines list", "projects list", "operations status", "integrations status", "automations list", "work-tools state"])("reads %j", (args) => {
-    expect(shellCommandIsReadOnly(`$DAEX_CLI_PATH ${args}`, "bash", EMPTY)).toBe(true);
   });
 });
 

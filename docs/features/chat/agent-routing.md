@@ -823,10 +823,9 @@ shell itself and only shows its arguments, so its call can have an operator in `
 variable counts only by its exact name, with no quote or `\` in the name, and when the shell
 expands it (`posixShellRunsCli`):
 `$daex_cli_path` disappears there, and the next word is the program. That also happens to
-`$DAEX_CLI_PATH` without quotes when it is not set. So there only the plain name of an option
-(`--help`, not `-x/run`, which is a file of the project) and the groups in `ADE_GROUPS_OF_NO_PROGRAM` pass, for example `lanes`. No known program has
-such a name. All others, for example `git`, `status` and `chat`, need
-`"$DAEX_CLI_PATH"` with quotes. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
+`$DAEX_CLI_PATH` without quotes when it is not set, and a value with a space starts the part
+before the space. So a POSIX shell line needs the quotes: `"$DAEX_CLI_PATH" lanes list` or
+`"$DAEX_CLI_BIN_DIR/daex" lanes list`. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
 refused when a folder where the shell can be has a file such as `git.cmd` for one of its
 programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
 program gives it, so on Windows a bash line must read as written and in that form

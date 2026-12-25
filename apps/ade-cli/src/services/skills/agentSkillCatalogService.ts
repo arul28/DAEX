@@ -133,17 +133,40 @@ function isInside(root: string, target: string): boolean {
 const ADE_DATA = new RegExp(String.raw`(^|[\\/])${ADE_DIR_NAME_PATTERN}(-[a-z]+)?[\\/](?!(layers[\\/])?skills[\\/]|worktrees[\\/][^\\/]+[\\/])`, "i");
 
 /**
+ * The checkout whose written path holds this folder, or null. A link of a repo can
+ * lead into another checkout, so the search goes down from the top and stops there.
+ */
+function checkoutHolding(folder: string): string | null {
+  const home = realpathOrNull(os.homedir()) ?? os.homedir();
+  const folders: string[] = [];
+  for (let at = folder; at !== path.dirname(at); at = path.dirname(at)) folders.unshift(at);
+  let checkout: string | null = null;
+  for (const at of folders) {
+    const real = realpathOrNull(at);
+    if (!real || (checkout && !isInside(checkout, real))) break;
+    // A checkout of the whole home folder holds the person's files.
+    if (!isInside(real, home) && fs.existsSync(path.join(at, ".git"))) checkout = real;
+  }
+  return checkout;
+}
+
+/**
  * The real folder that every file of these skills must be in, or null for the
  * person's own folders, whose links can go anywhere. A project's skills can link
  * to other folders of its checkout (`.claude/skills/x -> ../../.agents/skills/x`,
  * also from a package of a monorepo). A checkout of the whole home folder does not
- * count, because it holds the person's files. DAEX's own skills stay in their folder.
+ * count, because it holds the person's files. DAEX's own skills stay in their folder,
+ * which can be one of a checkout (`ADE_AGENT_SKILLS_DIRS`): then no link leads out of that.
  * The search for the checkout starts at `cwd` or above it: below it, a link of the
  * repo (`apps -> ../other/apps`) would name another checkout.
  */
 function skillBoundary(skillsRoot: string, source: AgentSkillRootSource, cwd: string): string | null {
   if (source === "user") return null;
-  if (source === "bundled") return realpathOrNull(skillsRoot) ?? path.resolve(skillsRoot);
+  if (source === "bundled") {
+    const real = realpathOrNull(skillsRoot) ?? path.resolve(skillsRoot);
+    const checkout = checkoutHolding(path.dirname(path.resolve(skillsRoot)));
+    return checkout && !isInside(checkout, real) ? checkout : real;
+  }
   const start = path.resolve(cwd);
   const lexical = isInside(start, path.resolve(skillsRoot)) ? start : path.dirname(path.dirname(path.resolve(skillsRoot)));
   const holder = realpathOrNull(lexical) ?? lexical;

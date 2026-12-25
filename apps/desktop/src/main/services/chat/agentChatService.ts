@@ -2187,7 +2187,7 @@ import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskContr
 import { copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, nextCopilotTurnMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
-import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellFolder, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
+import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
   copilotModelCatalogGeneration,
@@ -84415,6 +84415,10 @@ export function createAgentChatService(args: {
         if (!managedApprovalRequired && policyDecision === "allow") {
           return { kind: "approve-once", approvedInteractively: false };
         }
+        // A host that denies by fallback shows no card, so a call that is left to a person would wait for ever.
+        if (permissionPolicyDeniesByFallback(target.session)) {
+          return { kind: "reject", feedback: "Denied by the host permission policy." };
+        }
         // When a host permissionPolicy returned "ask" (unlisted tool or downgraded
         // plan/sandbox-bypass request), never let implicit DAEX exemptions,
         // coarse mode presets or the read-only shell rules silently auto-approve it.
@@ -84440,24 +84444,10 @@ export function createAgentChatService(args: {
           && !policyRequiresAsk
           && copilotDaexServer
           && canAutoApproveDaexOwnMcpServer(target, copilotDaexServer, { readOnly: mode === "plan" })
-          && !permissionPolicyDeniesByFallback(target.session)
         ) {
           return { kind: "approve-once", approvedInteractively: false };
         }
         if (!managedApprovalRequired && !policyRequiresAsk && mode === "full-auto") {
-          return { kind: "approve-once", approvedInteractively: false };
-        }
-        // Plan asks before every shell command. One that only reads (`git log`,
-        // `ade linear issue ADE-296`) runs without a card; any other still asks.
-        if (
-          !managedApprovalRequired
-          && !policyRequiresAsk
-          && mode === "plan"
-          && kind === "shell"
-          && request.hasWriteFileRedirection !== true
-          && shellCommandIsReadOnlyOnPlatform(request.fullCommandText, process.platform, copilotShellFolder(request, target.laneWorktreePath))
-          && !permissionPolicyDeniesByFallback(target.session)
-        ) {
           return { kind: "approve-once", approvedInteractively: false };
         }
         // A shell request that only reads runs without a card (`copilotShellRequestReadsOnly`).
@@ -84465,7 +84455,6 @@ export function createAgentChatService(args: {
           !managedApprovalRequired
           && !policyRequiresAsk
           && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath)
-          && !permissionPolicyDeniesByFallback(target.session)
         ) {
           return { kind: "approve-once", approvedInteractively: false };
         }
