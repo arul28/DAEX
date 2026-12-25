@@ -609,6 +609,7 @@ describe("built-in browser — agents beside the person", () => {
       await vi.advanceTimersByTimeAsync(61_000);
       await service.closeTab({ tabId: service.getStatus().tabs.at(-1)!.id });
       await service.closeTab({ tabId: targetTabId! });
+      service.claim({ ...caller, tabId: popup });
       const next = await service.navigate({ ...caller, url: "https://app.test/3" });
       expect([popup, second]).not.toContain(next.targetTabId);
       expect(popupPage.getURL()).not.toContain("app.test");
@@ -625,6 +626,9 @@ describe("built-in browser — agents beside the person", () => {
     try {
       const { targetTabId } = await service.navigate({ ...caller, url: "https://app.test/1", newTab: true });
       const page = fakes.webContentsInstances.at(-1)!;
+      await service.createTab({ url: "https://mail.test" });
+      await service.switchTab({ tabId: targetTabId! });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
       service.startHandoff({ ...caller, tabId: targetTabId, reason: "sign in" });
       const open = () => {
         page.openWindow("https://accounts.test/oauth", "foreground-tab");
@@ -632,6 +636,7 @@ describe("built-in browser — agents beside the person", () => {
       };
       // Providers close their window when they are done: the sign-in goes on in the page.
       await service.closeTab({ tabId: open().id });
+      expect(service.getStatus().activeTabId).toBe(targetTabId);
       await expect(service.reload({ ...caller, tabId: targetTabId })).rejects.toThrow(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE);
       const popup = open();
       expect(popup.handoff).toMatchObject({ reason: "sign in", startedAtOrigin: null });

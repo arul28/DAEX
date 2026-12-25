@@ -6,6 +6,7 @@ import { CLOUD_SIGN_IN_FREE_MODEL_NOTE, CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignI
 import { isFreeModelId } from "../../../../shared/freeModels";
 import { extractError } from "../../../lib/format";
 import { useTicker } from "../../../lib/ticker";
+import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { cn } from "../../ui/cn";
 import { Banner, NoticeCloseButton } from "../../ui/notice";
@@ -261,6 +262,10 @@ function CloudSignInWayOuts({
   onSwitched: (next: ModelSwitch) => void;
 }) {
   const freeModel = words.freeModelButton ? signIn.freeModel ?? null : null;
+  const consent = useCloudAccount(freeModel !== null)?.freeModels?.consent;
+  // After a no the server starts another free model, one without ads, also before the launch names it.
+  const adsDeclined = freeModel !== null && isAdeFreeModelId(freeModel.modelId) && consent === "declined";
+  const freeModelNote = adsDeclined ? CLOUD_SIGN_IN_ZEN_MODEL_NOTE : words.freeModelNote;
   const [freeModelError, setFreeModelError] = useState<string | null>(null);
   const switched = (choice: CloudSignInModelChoice) => onSwitched(modelSwitchOf(choice, signIn, words));
 
@@ -277,10 +282,10 @@ function CloudSignInWayOuts({
         {freeModel ? (
           <FreeModelWayOut
             launchId={launchId}
-            label={words.freeModelButton!}
+            label={adsDeclined ? "Start with a free model instead" : words.freeModelButton!}
             emphasize={nudge}
             onError={setFreeModelError}
-            onMoved={(declined) => switched({ modelId: freeModel.modelId, label: freeModel.label, declined })}
+            onMoved={(declined) => switched({ modelId: freeModel.modelId, label: freeModel.label, declined: declined || adsDeclined })}
           />
         ) : null}
         <CloudSignInModelSwitcher
@@ -305,7 +310,7 @@ function CloudSignInWayOuts({
           }}
         />
       ) : null}
-      {freeModel && words.freeModelNote ? <p className="text-muted-fg">{words.freeModelNote}</p> : null}
+      {freeModel && freeModelNote ? <p className="text-muted-fg">{freeModelNote}</p> : null}
     </div>
   );
 }

@@ -106,6 +106,8 @@ export type LifecycleCampaign = {
   runsAt?: (scheduledMs: number) => boolean;
   /** How long a failed or capped try waits before the next (default `RETRY_AFTER_MS`); shorter for a campaign whose window is shorter than a day. */
   retryAfterMs?: number;
+  /** How long after a failed or dead try the next may still start (default: no limit). */
+  retryForMs?: number;
   /** Cron campaigns: up to `limit` accounts due now that have no settled row for that occurrence (`openRowSql`). */
   candidates?: (db: D1Database, now: number, limit: number) => Promise<LifecycleCandidate[]>;
   /** `owner_cohort` campaigns: up to `limit` account ids past `after` ("" for the first page), in id order. */
@@ -129,6 +131,12 @@ export function openRowSql(alias: string, occurrenceSql: string): string {
 }
 export const RETRY_AFTER_MS = DAY_MS;
 export const CLAIM_TIMEOUT_MS = 10 * 60_000;
+/**
+ * The owner can run a campaign again days later. A try whose answer was lost
+ * may have reached the inbox, and Resend drops a repeat of it for 24 hours
+ * only: 3 tries, each at most 12 hours after the last, stay within them.
+ */
+const OWNER_RETRY_FOR_MS = 12 * 60 * 60_000;
 export const retryAfterOf = (campaign: Pick<LifecycleCampaign, "retryAfterMs">): number => campaign.retryAfterMs ?? RETRY_AFTER_MS;
 export const openRowBinds = (now: number, retryAfterMs = RETRY_AFTER_MS): [number, number] => [now - retryAfterMs, now - CLAIM_TIMEOUT_MS];
 
@@ -832,6 +840,7 @@ const launchLive: LifecycleCampaign = {
   idempotencyKey: idempotencyFor("lifecycle-launch-live-2026-12", "launch_live"),
   // A failed or capped try can run again the same morning (a re-run of the owner's command).
   retryAfterMs: 10 * 60_000,
+  retryForMs: OWNER_RETRY_FOR_MS,
   async prepare({ db, userId, now, phLink }) {
     const row = await db.prepare(`
       select
@@ -903,6 +912,7 @@ const noGithubUnlocked: LifecycleCampaign = {
   idempotencyKey: idempotencyFor("lifecycle-no-github-unlocked", "no_github_unlocked"),
   // As `launch_live`: the owner runs the command again for a failed or capped try.
   retryAfterMs: 10 * 60_000,
+  retryForMs: OWNER_RETRY_FOR_MS,
   async cohort(db, after, limit) {
     const { results } = await db.prepare(`
       select acct.user_id from cloud_accounts acct

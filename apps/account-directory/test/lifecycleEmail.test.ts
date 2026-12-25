@@ -465,7 +465,7 @@ describe("lifecycle email guards", () => {
     vi.setSystemTime(now);
     const data = sqliteD1();
     const env = environment(data.DB);
-    const reached = ["ok", "dormantComputer", "lost", ...Array.from({ length: 50 }, (_, index) => `fill${index}`)].map((name) => `user_${name}`);
+    const reached = ["ok", "dormantComputer", "lost", "lostAgain", ...Array.from({ length: 50 }, (_, index) => `fill${index}`)].map((name) => `user_${name}`);
     // In the 10% other campaigns hold out: this one has no holdout.
     reached.push(...await pickIds("uh", true, 1, "no_github_unlocked"));
     const skipped = { optedOut: "opted_out", winbackOut: "category_opted_out", team: "internal", clerkLinked: "github_linked", capped: "frequency_cap" };
@@ -490,7 +490,7 @@ describe("lifecycle email guards", () => {
     data.exec("insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, sent_at) values ('user_capped', 'weekly_digest', '2026-W51', 'sent', ?, ?)", now - DAY, now - DAY);
     clerk.user_team = { internal: true };
     clerk.user_clerkLinked = { github: true };
-    answerLost.add("user_lost");
+    answerLost.add("user_lost").add("user_lostAgain");
 
     type Page = { listed: number; nextAfter: string | null; preview?: { subject: string; text: string; html: string }; recipients: Array<{ userId: string; result: string; reason?: string }> };
     const run = async (extra: Record<string, unknown> = {}, worker = env) => {
@@ -522,7 +522,7 @@ describe("lifecycle email guards", () => {
 
     const dry = await run();
     expect(dry.outcomes).toEqual(expected("would_send"));
-    expect(dry.pages.map((page) => [page.listed, page.nextAfter !== null])).toEqual([[50, true], [9, false]]);
+    expect(dry.pages.map((page) => [page.listed, page.nextAfter !== null])).toEqual([[50, true], [10, false]]);
     expect(dry.pages[0]!.preview!.subject).toBe("No GitHub needed for DAEX Cloud");
     expect(dry.outcomes).toEqual(expected("would_send"));
     expect(resendCalls).toEqual([]);
@@ -531,19 +531,25 @@ describe("lifecycle email guards", () => {
     await ownerCall(env, { action: "set", campaign: "no_github_unlocked", enabled: false });
     expect((await ownerCall(env, { action: "send", campaign: "no_github_unlocked", confirm: true })).status).toBe(409);
     await ownerCall(env, { action: "set", campaign: "no_github_unlocked", enabled: true });
-    expect((await run({ confirm: true })).outcomes).toEqual({ ...expected("sent"), user_lost: "failed:resend_unreachable" });
+    expect((await run({ confirm: true })).outcomes).toEqual({ ...expected("sent"), user_lost: "failed:resend_unreachable", user_lostAgain: "failed:resend_unreachable" });
     expect(resendCalls.map((call) => call.to).sort()).toEqual([...reached].sort());
     const email = resendCalls.find((call) => call.to === "user_ok")!;
     expect(email.text.startsWith("Hi there,\n")).toBe(true);
     expect(email.text).toContain("Open DAEX: https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_github_unlocked\n");
     expect(email.headers["List-Unsubscribe"]).toContain("c=winback");
 
-    // Run again: only the failed one is tried, and nobody gets it twice.
+    // Run again: only the failed ones are tried, and nobody gets it twice.
     resendCalls = [];
-    answerLost.clear();
+    answerLost.delete("user_lost");
     vi.setSystemTime(Date.now() + 11 * 60_000);
     await run({ confirm: true });
-    expect(resendCalls.map((call) => call.to)).toEqual(["user_lost"]);
+    expect(resendCalls.map((call) => call.to)).toEqual(["user_lost", "user_lostAgain"]);
+    // Days later Resend no longer drops a repeat, and the lost answer may have been an email that went.
+    resendCalls = [];
+    answerLost.clear();
+    vi.setSystemTime(Date.now() + 4 * DAY);
+    expect((await run({ confirm: true })).outcomes.user_lostAgain).toBe("skipped:already_gave_up");
+    expect(resendCalls.map((call) => call.to)).toEqual(["user_capped"]);
   });
 
   it("weekly_digest cron paces sends under Resend's rate limit and recovers from a transient 429", async () => {

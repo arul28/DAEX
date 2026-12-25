@@ -1,5 +1,5 @@
 import type { AgentChatEvent } from "../../../shared/types";
-import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation, type AdeFreeModelsRefusal } from "./adeFreeModelsRefusal";
+import type { AdeFreeModelsRefusal } from "./adeFreeModelsRefusal";
 import {
   isFreeModelId,
   OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL,
@@ -50,14 +50,9 @@ export function isFreeModelFailureEvent(
   return isFreeModelId(turnModelId);
 }
 
-/** `free_models_limit` is the day's code and also the minute's: these sentences pass in a moment. */
-const PASSES_SOON = /minute|busy|for now/;
-
-/** `at`: when the turn failed, for the time the day resets. */
 export function classifyFreeModelFailure(
   event: Extract<AgentChatEvent, { type: "error" }>,
   modelLabel?: string | null,
-  at = Date.now(),
 ): {
   kind: FreeModelFailureKind;
   headline: string;
@@ -71,20 +66,7 @@ export function classifyFreeModelFailure(
   const detail = event.detail ?? "";
   const lower = `${event.message} ${detail}`.toLowerCase();
 
-  // A day of DAEX Free Models that is over says so in the words of its own card, with the time it resets.
-  const refusal = adeFreeModelsRefusalOf(detail, event.message);
-  if (refusal === "used_up" || refusal === "model_day_over") {
-    const day = adeFreeModelsRefusalPresentation(refusal, "", event.message, at);
-    return { kind: "allowance", headline: day.title, summary: day.body };
-  }
-  if (
-    detail === OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL
-    || lower.includes("free allowance")
-    || lower.includes("used up")
-    || lower.includes("used today's")
-    || lower.includes("today's limit")
-    || (detail === "free_models_limit" && !PASSES_SOON.test(lower))
-  ) {
+  if (detail === OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL || lower.includes("free allowance") || lower.includes("used up")) {
     return {
       kind: "allowance",
       headline: resolvedName

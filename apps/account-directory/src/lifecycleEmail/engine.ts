@@ -112,10 +112,13 @@ async function readSwitches(db: D1Database): Promise<Set<string>> {
   return new Set(results.map((row) => row.campaign_id));
 }
 
-/** SQL over the existing row in an upsert: a row a new try may take over (the cron's `openRowSql`, same rule). Binds ?8 and ?9. */
+/** SQL over the existing row in an upsert: a row a new try may take over (the cron's `openRowSql`, same rule; `retryForMs` is for the owner's campaigns only). Binds ?8 to ?10. */
 // A cap wait is not a send attempt: only failed sends count toward the 3 tries.
-const OPEN_ROW_UPDATE = `((lifecycle_email_log.outcome = 'failed' and lifecycle_email_log.attempts < 3) or lifecycle_email_log.outcome = 'skipped_cap') and lifecycle_email_log.claimed_at < ?8
-  or (lifecycle_email_log.outcome = 'sending' and lifecycle_email_log.claimed_at < ?9)`;
+const OPEN_ROW_UPDATE = `(((lifecycle_email_log.outcome = 'failed' and lifecycle_email_log.attempts < 3) or lifecycle_email_log.outcome = 'skipped_cap') and lifecycle_email_log.claimed_at < ?8
+  or (lifecycle_email_log.outcome = 'sending' and lifecycle_email_log.claimed_at < ?9))
+  and (lifecycle_email_log.outcome = 'skipped_cap' or lifecycle_email_log.claimed_at > ?10)`;
+/** A failed or dead try from before this is not tried again. */
+const oldestRetry = (campaign: LifecycleCampaign, now: number): number => (campaign.retryForMs ? now - campaign.retryForMs : 0);
 
 /** SQL: emails (lifecycle claims and sends, the welcome email sent or being sent) to account ?1 since ?N, other than this campaign occurrence (?2, ?3). */
 const sentSince = (param: string) => `(
@@ -125,9 +128,10 @@ const sentSince = (param: string) => `(
     and ((w.outcome = 'sent' and w.finished_at > ${param}) or (w.finished_at is null and w.claimed_at > ${param}))))`;
 const CAP_OK = `${sentSince("?6")} = 0 and ${sentSince("?7")} < ${CAP_LONG_MAX}`;
 
-type Binds = [string, string, string, string, number, number, number, number, number];
+type Binds = [string, string, string, string, number, number, number, number, number, number];
 const binds = (campaign: LifecycleCampaign, candidate: LifecycleCandidate, outcome: string, now: number): Binds => [
   candidate.userId, campaign.id, candidate.occurrence, outcome, now, now - CAP_SHORT_MS, now - CAP_LONG_MS, now - retryAfterOf(campaign), now - CLAIM_TIMEOUT_MS,
+  oldestRetry(campaign, now),
 ];
 
 /**
@@ -165,20 +169,22 @@ async function finishRow(db: D1Database, campaign: LifecycleCampaign, candidate:
   `).bind(outcome, outcome === "sent" ? now : null, candidate.userId, campaign.id, candidate.occurrence).run();
 }
 
-/** The row's outcome when it settles this occurrence (anything but a try that may run again). */
+/** The row's outcome when it settles this occurrence (anything but a try that may run again); `gave_up`: tried, and never again. */
 async function settledOutcome(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, now: number): Promise<string | null> {
   const row = await db.prepare(`
     select outcome, claimed_at, attempts from lifecycle_email_log where user_id = ? and campaign_id = ? and occurrence = ?
   `).bind(candidate.userId, campaign.id, candidate.occurrence).first<{ outcome: string; claimed_at: number; attempts: number }>();
   if (!row) return null;
-  const retryable = (((row.outcome === "failed" && row.attempts < 3) || row.outcome === "skipped_cap") && row.claimed_at < now - retryAfterOf(campaign))
+  if ((row.outcome === "failed" && row.attempts >= 3)
+    || ((row.outcome === "failed" || row.outcome === "sending") && row.claimed_at <= oldestRetry(campaign, now))) return "gave_up";
+  const retryable = ((row.outcome === "failed" || row.outcome === "skipped_cap") && row.claimed_at < now - retryAfterOf(campaign))
     || (row.outcome === "sending" && row.claimed_at < now - CLAIM_TIMEOUT_MS);
   return retryable ? null : row.outcome;
 }
 
 /** The dry run's read of the cap. */
 async function capAllows(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, now: number): Promise<boolean> {
-  const row = await db.prepare(`select case when ${CAP_OK} then 1 else 0 end as ok where ?4 = ?4 and ?5 = ?5 and ?8 = ?8 and ?9 = ?9`)
+  const row = await db.prepare(`select case when ${CAP_OK} then 1 else 0 end as ok where ?4 = ?4 and ?5 = ?5 and ?8 = ?8 and ?9 = ?9 and ?10 = ?10`)
     .bind(...binds(campaign, candidate, "sending", now)).first<{ ok: number }>();
   return row?.ok === 1;
 }

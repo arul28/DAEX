@@ -111,7 +111,7 @@ Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign sta
                                          replaces [PH_LINK]) and: lifecycle-set launch_live on. --confirm ends
                                          with a catch-up pass and exits 1 if any account is still failed or
                                          waiting. --offset resumes a stopped run at that page. A re-run never
-                                         emails anyone twice and retries a failed send after 10 minutes
+                                         emails anyone twice and retries a failed send from 10 minutes to 12 hours later
   no-github-unlocked [--confirm]         the one-time "No GitHub needed" letter to the Free accounts the old GitHub
                                          rule stopped and that never came back, 50 a request, no holdout. A dry run
                                          unless --confirm: prints the email and how many would get it, sends nothing.
@@ -231,14 +231,21 @@ async function call(path, body) {
 
 /** Outcomes that a later run of the same command can still change. */
 const OPEN_OUTCOME = /^(failed|retry_later)|^skipped:already_(failed|sending)$/;
-const sumOutcomes = (totals, matches) => Object.entries(totals).reduce((sum, [key, accounts]) => (matches(key) ? sum + accounts : sum), 0);
+const GAVE_UP = /^skipped:already_gave_up$/;
+/** How many accounts ended with an outcome like `pattern`. */
+const tally = (outcomes, pattern) => [...outcomes.values()].filter((outcome) => pattern.test(outcome)).length;
+function reportGaveUp(outcomes) {
+  const accounts = tally(outcomes, GAVE_UP);
+  if (accounts) console.log(`${accounts} accounts are not tried again: 3 tries failed, or the last one is over 12 hours old and may have gone out.`);
+}
 
 /**
- * One pass of an owner campaign that pages, from `start`; the outcome counts.
+ * One pass of an owner campaign that pages, from `start`. `outcomes` gets
+ * each account's last outcome of this run; one that got the email keeps `sent`.
  * `cursor` is the page's name in the request ("offset" or "after"), `nextKey`
  * the next one's in the answer.
  */
-async function campaignPass({ campaign, body = {}, cursor, nextKey, start, label, preview, resume }) {
+async function campaignPass({ campaign, body = {}, outcomes, cursor, nextKey, start, label, preview, resume }) {
   if (!token) fail("CLOUD_OWNER_TOKEN is not set. Run it as: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs …");
   const totals = {};
   let listed = 0;
@@ -261,13 +268,15 @@ async function campaignPass({ campaign, body = {}, cursor, nextKey, start, label
       }
     }
     for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
+    for (const { userId, result, reason } of answer.recipients) {
+      if (outcomes.get(userId) !== "sent") outcomes.set(userId, reason ? `${result}:${reason}` : result);
+    }
     console.log(`  ${label} · accounts ${listed + 1} to ${listed + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
     listed += answer.listed;
     page = answer[nextKey] ?? null;
   }
   console.log(`${label}: ${listed} accounts read`);
   console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
-  return totals;
 }
 
 const when = (ms) => (ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "never");
@@ -586,8 +595,9 @@ switch (command) {
     const confirm = options.confirm === true;
     const phLink = options["ph-link"];
     if (confirm && (!phLink || phLink.includes("PH_LINK"))) fail("--confirm needs --ph-link <the Product Hunt link>.");
+    const outcomes = new Map();
     const pass = (start, label, preview = false) => campaignPass({
-      campaign: "launch_live", body: { confirm, ...(phLink ? { phLink } : {}) }, cursor: "offset", nextKey: "nextOffset", start, label, preview,
+      campaign: "launch_live", outcomes, body: { confirm, ...(phLink ? { phLink } : {}) }, cursor: "offset", nextKey: "nextOffset", start, label, preview,
       resume: (offset) => `Resume with the same command and --offset ${offset}.`,
     });
     console.log(confirm ? "SENDING the launch letter" : "Dry run (nothing is sent)");
@@ -595,38 +605,43 @@ switch (command) {
     if (confirm) {
       // Offset pages shift when an account is deleted mid-run: one more pass from the start reaches
       // anyone that skipped. Accounts already settled cost one database read and get nothing.
-      const open = sumOutcomes(await pass(0, "catch-up"), (key) => OPEN_OUTCOME.test(key));
+      await pass(0, "catch-up");
+      const open = tally(outcomes, OPEN_OUTCOME);
+      reportGaveUp(outcomes);
       if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
-      else console.log("Done: every eligible account has the email.");
+      else console.log("Done: every account this could reach has the email.");
     }
     break;
   }
   case "no-github-unlocked": {
     const confirm = options.confirm === true;
+    const outcomes = new Map();
     const pass = (label, preview = false) => campaignPass({
-      campaign: "no_github_unlocked", body: { confirm }, cursor: "after", nextKey: "nextAfter", start: undefined, label, preview,
+      campaign: "no_github_unlocked", outcomes, body: { confirm }, cursor: "after", nextKey: "nextAfter", start: undefined, label, preview,
       resume: () => "Run the same command again: nobody gets it twice.",
     });
     console.log(confirm ? "SENDING the No GitHub needed letter" : "Dry run (nothing is sent)");
-    const first = await pass("pass 1", true);
-    const closed = [["github_gate_closed", "free_github_gate isn't open"], ["creates_paused", "new cloud computers are paused (CLOUD_CREATES_PAUSED)"]]
-      .find(([reason]) => first[`retry_later:${reason}`]);
+    await pass("pass 1", true);
+    const sentNow = () => tally(outcomes, /^sent$/);
+    const closed = [[/^retry_later:github_gate_closed$/, "free_github_gate isn't open"], [/^retry_later:creates_paused$/, "new cloud computers are paused (CLOUD_CREATES_PAUSED)"]]
+      .find(([reason]) => tally(outcomes, reason));
     if (closed) {
-      endUnfinished(`${first[`retry_later:${closed[0]}`]} accounts wait: ${closed[1]}, so the letter would be untrue. ${first.sent ? `${first.sent} got it before that.` : "Nothing was sent."}`);
+      endUnfinished(`${tally(outcomes, closed[0])} accounts wait: ${closed[1]}, so the letter would be untrue. ${sentNow() ? `${sentNow()} got it before that.` : "Nothing was sent."}`);
       break;
     }
     if (!confirm) {
-      console.log(`Eligible now: ${first.would_send ?? 0} accounts would get this email.`);
+      console.log(`Eligible now: ${tally(outcomes, /^would_send$/)} accounts would get this email.`);
       break;
     }
-    // A second pass counts what is still open, and sends to anyone Clerk couldn't answer for.
-    const second = await pass("catch-up");
-    const sent = (first.sent ?? 0) + (second.sent ?? 0);
-    const open = sumOutcomes(second, (key) => OPEN_OUTCOME.test(key));
-    const skipped = sumOutcomes(first, (key) => key.startsWith("skipped:") && !OPEN_OUTCOME.test(key));
-    // The second pass asks again (frequency_cap) once the first try is 10 minutes old.
-    const capped = (second["skipped:already_skipped_cap"] ?? 0) + (second["skipped:frequency_cap"] ?? 0);
-    console.log(`This run: sent ${sent}, skipped ${skipped}, failed or waiting ${open}.`);
+    // A second pass sends to anyone Clerk couldn't answer for, and says what is still open.
+    await pass("catch-up");
+    const open = tally(outcomes, OPEN_OUTCOME);
+    const already = tally(outcomes, /^skipped:already_sent$/);
+    const skipped = tally(outcomes, /^skipped:(?!already_(sent|failed|sending|gave_up)$)/);
+    // A second try can ask about the cap again (frequency_cap).
+    const capped = tally(outcomes, /^skipped:(already_skipped_cap|frequency_cap)$/);
+    console.log(`This run: sent ${sentNow()}, skipped ${skipped}, failed or waiting ${open}.${already ? ` ${already} already had it.` : ""}`);
+    reportGaveUp(outcomes);
     if (capped) console.log(`${capped} of the skipped got another DAEX email in the last days. Run the same command again in 3 days to reach them.`);
     if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
     else console.log("Done: every account this could reach now has the email.");

@@ -3515,7 +3515,12 @@ function createBuiltInBrowserWindowService(args: {
     browserSessions = [...active, ...ended.slice(-remainingEndedCount)];
   };
 
+  /** A window of a sign-in closed: its last other window, else the page that opened them. The sign-in goes on there. */
+  const signInTabAfter = (closed: BrowserTabState | undefined): BrowserTabState | undefined =>
+    closed?.handoff ? tabs.filter((tab) => tab !== closed && tab.handoff === closed.handoff).at(-1) : undefined;
+
   const pruneDestroyedTabs = (): void => {
+    const front = tabs.find((tab) => tab.id === activeTabId);
     const nextTabs = tabs.filter((tab) => !tab.webContents.isDestroyed());
     if (nextTabs.length !== tabs.length) {
       for (const tab of tabs) {
@@ -3532,7 +3537,7 @@ function createBuiltInBrowserWindowService(args: {
       clearSelectionInternal();
     }
     if (activeTabId && !tabs.some((tab) => tab.id === activeTabId)) {
-      activeTabId = tabs[0]?.id ?? null;
+      activeTabId = (signInTabAfter(front) ?? tabs[0])?.id ?? null;
     }
   };
 
@@ -3794,9 +3799,9 @@ function createBuiltInBrowserWindowService(args: {
     to.openedBy = from.openedBy;
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
-    to.keptByPerson = from.keptByPerson;
     // A window opened during a sign-in is the person's, also once that ended.
     to.handoff = from.handoff;
+    to.keptByPerson = from.keptByPerson || from.handoff !== null;
     to.ownerMayReplace = from.ownerMayReplace && !from.handoff;
     if (outsideAppTabs.has(from) && !from.handoff) outsideAppTabs.add(to);
   };
@@ -8698,7 +8703,7 @@ function createBuiltInBrowserWindowService(args: {
       // put another lane's in its place while this one still has its own.
       const laneOf = (tab: BrowserTabState): string | null => tab.groupLaneId ?? tab.ownerLaneId;
       const beside = [...tabs.slice(0, index).reverse(), ...tabs.slice(index)];
-      activeTabId = (beside.find((tab) => laneOf(tab) === laneOf(closing)) ?? beside[0])?.id ?? null;
+      activeTabId = (signInTabAfter(closing) ?? beside.find((tab) => laneOf(tab) === laneOf(closing)) ?? beside[0])?.id ?? null;
     }
     releaseUnusedIsolatedSessions();
     attachViewsToCurrentWindow();
