@@ -2,14 +2,18 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { BRAIN_HEARTBEAT_INTERVAL_MS } from "../../../../../ade-cli/src/services/runtime/brainHeartbeat";
 import type { RestartCause } from "../../../shared/restartCause";
 import { captureError } from "../../../shared/sentry/capture";
 import { sanitizeUpdateRequestedBy, type UpdateRequestedBy } from "../../../shared/types/remoteRuntime";
 import { computerBootedAtMs } from "../processes/processStartTime";
 import { canonicalizeSocketEndpoint } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
-import { deriveBrainRestartCause, type BrainRestartCauseFacts, type BrainStartFacts } from "./brainRestartCause";
+import {
+  BRAIN_HEARTBEAT_INTERVAL_MS,
+  deriveBrainRestartCause,
+  type BrainRestartCauseFacts,
+  type BrainStartFacts,
+} from "./brainRestartCause";
 import type { BrainStopIntent } from "./liveTurnProjects";
 import type { ProcessRegistryService } from "./processRegistryService";
 

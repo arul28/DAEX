@@ -991,6 +991,9 @@ describe("createClaudeSubprocessReaper", () => {
       expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(stops);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(taskkill.capture.map(({ args }) => args[1])).toEqual(stops ? ["4001", "4002"] : []);
+      for (const { done } of taskkill.capture) done(null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(false);
     } finally {
       uptime.mockRestore();
       vi.useRealTimers();

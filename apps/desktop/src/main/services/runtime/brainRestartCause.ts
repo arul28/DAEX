@@ -22,6 +22,8 @@ import type { BrainStopIntent } from "./liveTurnProjects";
  * Pure: the caller reads the files (`brainUnplannedRestart.ts`, `cli.ts`).
  */
 
+/** How often the brain refreshes its heartbeat (`brainHeartbeat.ts`). */
+export const BRAIN_HEARTBEAT_INTERVAL_MS = 15_000;
 /** A memory breach this long before the previous brain's last sign of life still explains its end. */
 export const RESTART_MEMORY_CONTEXT_WINDOW_MS = 15 * 60_000;
 /**
