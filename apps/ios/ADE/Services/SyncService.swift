@@ -18188,7 +18188,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         clearLead: effectiveClear
       )
     }
-    let showReplacedEdit = replaceAccountEdit(.lead, for: trimmedId)
+    let showReplacedEdit: () -> Void = owner.keepsPhoneRow ? replaceAccountEdit(.lead, for: trimmedId) : {}
     applyLocalSessionLead(sessionId: trimmedId, lead: effectiveLead, to: owner)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let leadPayload = leadCommandPayload(effectiveLead)
@@ -18343,10 +18343,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     var dbChanged = false
     do {
-      if owner.keepsPhoneRow {
-        dbChanged = try database.updateSessionLeadIfNonNil(sessionId: trimmedId, to: decoded)
+      // Made a Lead by another device while its computer slept: only the account's edit says so yet.
+      if owner.keepsPhoneRow, let row = database.fetchSession(id: trimmedId), accountSessionEdits.apply(to: row).lead != nil {
+        try database.updateSessionMeta(sessionId: trimmedId, lead: decoded, clearLead: false)
+        replaceAccountEdit(.lead, for: trimmedId)
+        dbChanged = true
       }
-      if dbChanged { replaceAccountEdit(.lead, for: trimmedId) }
     } catch {
       syncChatLog.error("lead_persist_generated_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
       CrashReporting.capture(error, context: ["area": "lead.persist_generated"])
@@ -37107,7 +37109,8 @@ extension SyncService {
     case .dropped:
       break // duplicate / out-of-order replay
     case let .applied(nextProjects, seq):
-      if !rosterLiveOnConnection {
+      let firstOnConnection = !rosterLiveOnConnection
+      if firstOnConnection {
         rosterLiveOnConnection = true
         // Older chats whose read again the last link did not finish.
         readStaleOlderRosterChatsAgain()
@@ -37121,9 +37124,10 @@ extension SyncService {
       // an unconditional write here was ~6 SyncService publishes a second.
       let delivered = delta.deliveredChatRows(in: nextProjects)
       RosterChatLiveMetaStore.shared.ingest(delivered)
-      let previous = rosterProjects.filter { changedProjectIds.contains($0.projectId) }
+      // As a snapshot: its first lists on this connection all count as new.
+      let previous = firstOnConnection ? [] : rosterProjects.filter { changedProjectIds.contains($0.projectId) }
       storeRoster(nextProjects, changedProjectIds: changedProjectIds)
-      readUnlistedBorrowers(after: previous, now: nextProjects.filter { changedProjectIds.contains($0.projectId) })
+      readUnlistedBorrowers(after: previous, now: firstOnConnection ? nextProjects : nextProjects.filter { changedProjectIds.contains($0.projectId) })
       applyChatThreadRosterFreshness(delivered)
       applyRosterToolUse(delivered)
     }
@@ -37693,9 +37697,10 @@ extension SyncService {
         attentionRequestedAt: session.attentionRequestedAt,
         attentionMessage: session.attentionMessage,
         lastTurnFailedAt: session.lastTurnFailedAt,
-        // Carried so a fresher local row keeps its group: the roster merge
-        // reads a nil here as "left the group".
+        // Carried so a fresher local row keeps its group and its Lead role:
+        // the roster merge reads a nil here as "left the group", "no Lead".
         workGroup: session.workGroup,
+        lead: session.lead,
         exitCode: session.exitCode,
         settleOverride: session.settleOverride,
         snoozedUntil: session.snoozedUntil,

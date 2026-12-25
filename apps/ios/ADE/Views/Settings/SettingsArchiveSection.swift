@@ -351,7 +351,7 @@ struct ArchiveEverywhereSections: View {
   private func borrowedComputers(_ entry: ArchiveEntry) -> [CloudServerInstance] {
     let isLane = entry.item.kind == "lane"
     // Another computer can hold a lane with the same id, and so can another copy of the project there.
-    let checkout = syncFleetParseMarkedProjectId(entry.machine.projectId)?.projectId
+    let checkout = syncFleetParseMarkedProjectId(entry.machine.projectId)?.projectId ?? entry.machine.projectId
     let laneId = entry.machine.machineKey.map { workRemoteLaneId(machineKey: $0, laneId: entry.item.id, checkoutProjectId: checkout) } ?? entry.item.id
     let archived = store.entries.filter { $0.machine.id == entry.machine.id && $0.item.kind != "lane" }.map(\.item)
     var chats = isLane ? Set(archived.filter { $0.laneId == entry.item.id }.map(\.id)) : [entry.item.id]

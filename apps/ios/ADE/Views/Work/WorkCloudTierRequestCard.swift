@@ -130,8 +130,6 @@ final class WorkCloudTierRequestRuns: ObservableObject {
       runs[facts.requestId] = .failed("Another change of this computer is already running. Follow it on the \(Brand.cloudName) page.")
       return
     }
-    answerCounts[facts.requestId, default: 0] += 1
-    let answerCount = answerCounts[facts.requestId]
     var background = UIBackgroundTaskIdentifier.invalid
     background = UIApplication.shared.beginBackgroundTask(withName: "ade.cloud.tier-request") {
       UIApplication.shared.endBackgroundTask(background)
@@ -145,6 +143,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     // Free for another try at once: the report below can take minutes.
     changing.remove(facts.instanceId)
     guard let ended else { return }
+    let answerCount = answerCounts[facts.requestId]
     await tellEnd(sync: sync, facts: facts, sessionId: sessionId, end: ended) { [weak self] in
       self?.answerCounts[facts.requestId] == answerCount
     }
@@ -188,6 +187,8 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     let from = box.resources.map { CloudComputerShape(type: box.type, cpu: $0.cpu, memoryGb: $0.memory) }
     if let refusal = cloudSizeDiskRefusal(tier, diskGb: box.resources?.disk, from: from) { return refuse(refusal) }
 
+    // Only now: a try that is refused above leaves the report of the one before it running.
+    answerCounts[facts.requestId, default: 0] += 1
     // The yes first, while the chat's computer is still up: a resize restarts it.
     do {
       try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now")

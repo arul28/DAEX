@@ -422,7 +422,8 @@ struct CloudSavedChatRow: Decodable, Equatable {
     workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
     saysWorkGroup = c.contains(.workGroup)
     lead = c.lenient(SessionLeadConfig.self, forKey: .lead)
-    saysLead = c.contains(.lead)
+    // A role this version can't read says nothing: it is not "no Lead".
+    saysLead = lead != nil || ((try? c.decodeNil(forKey: .lead)) ?? false)
   }
 }
 

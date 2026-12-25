@@ -968,9 +968,14 @@ extension CloudAccountRequestTests {
       CloudSavedChatRow.self,
       from: Data(#"{"machineKey":"mk-cloud-1","chatId":"chat-1","laneId":"lane-1","laneName":"Fix wake","projectId":"proj-1","projectKey":"github.com/acme/app","title":"Fix wake","provider":"claude","toolType":"claude-chat","status":"idle","updatedAt":1700000000000,"lead":{"v":1,"promotedAt":"2026-12-25T10:00:00.000Z","avatar":{"color":"teal"}}}"#.utf8)
     )
-    // A Lead stays one at rest; a newer or broken role never costs the row.
+    // A Lead stays one at rest; a newer or broken role never costs the row, and only null says "no Lead".
     XCTAssertEqual(saved.lead?.promotedAt, "2026-12-25T10:00:00.000Z")
-    XCTAssertNil(try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"mk","chatId":"c","updatedAt":1,"lead":"later"}"#.utf8)).lead)
+    XCTAssertTrue(saved.saysLead)
+    for (field, says) in [(#","lead":"later""#, false), ("", false), (#","lead":null"#, true)] {
+      let row = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"mk","chatId":"c","updatedAt":1\#(field)}"#.utf8))
+      XCTAssertNil(row.lead)
+      XCTAssertEqual(row.saysLead, says, field)
+    }
     let lookup = CloudSavedChatLookup(copy: saved, computerDeleted: false, failed: false)
     XCTAssertEqual(
       ownedLinkSavedChatAnswer(lookup, copyLaneId: "lane-1", stage: .notConnected, computerResting: true),
