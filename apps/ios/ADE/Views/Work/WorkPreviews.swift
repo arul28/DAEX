@@ -2024,6 +2024,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// in needed, a CLI's own failure, and a goal on an OpenCode row. See
   /// `WorkListPreviewData.statesFixture`.
   case workListStates = "work-list-states"
+  /// Two DAEX Leads on the shelf, one with three managed chats. See
+  /// `WorkListPreviewData.leadsFixture`.
+  case workListLeads = "work-list-leads"
   /// An OpenCode chat with a goal (the shared `ChatGoal` record) in the
   /// composer's goal chip. `-adePreviewOpenGoal` opens its sheet.
   case chatGoal = "chat-goal"
@@ -2696,6 +2699,8 @@ struct ADEPreviewScreenHost: View {
       WorkListPreviewHost()
     case .workListStates:
       WorkListPreviewHost(states: true)
+    case .workListLeads:
+      WorkListPreviewHost(leads: true)
     case .chatGoal:
       NavigationStack {
         workPreviewChatSessionView(
@@ -3928,6 +3933,8 @@ final class WorkRootPreviewFixture {
 struct WorkListPreviewHost: View {
   /// `work-list-states`: the provider-work row states instead of the usual list.
   var states = false
+  /// `work-list-leads`: the DAEX Leads shelf.
+  var leads = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @StateObject private var drawer = ActivityDrawerModel()
@@ -3958,7 +3965,8 @@ struct WorkListPreviewHost: View {
     guard !seeded else { return }
     let defaults = UserDefaults.standard
     syncService.pinActiveProjectForPreview(projectId: WorkListPreviewData.projectId)
-    let fixture = states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
+    let fixture = leads ? WorkListPreviewData.leadsFixture()
+      : states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
     let pushAfter = defaults.double(forKey: "adeWorkFixturePushChatAfter")
     if pushAfter > 0 {
       fixture.pushChatSessionId = WorkListPreviewData.parentChatId
@@ -4034,6 +4042,7 @@ enum WorkListPreviewData {
     "chat.cancelCrossMachineHandoff", "chat.retryCrossMachineHandoff", "automations.list", "automations.saveDraft", "automations.deleteRule",
     "session.settleSessions", "session.unsettleSessions", "session.setSettleOverride",
     "session.snoozeSession", "session.wakeSession", "work.deleteSession", "lanes.rename", "lanes.updateAppearance",
+    "work.setLead", "work.generateLeadAvatar",
   ]
 
   static let projectId = "ade-work-list-preview"
@@ -4092,6 +4101,27 @@ enum WorkListPreviewData {
     var parentId: String? = nil
     /// The shared goal record on the chat's summary (`chatGoal`).
     var goal: ChatGoal? = nil
+    var lead: SessionLeadConfig? = nil
+  }
+
+  /// `work-list-leads`: a working Lead with a running, a waiting and a finished
+  /// managed chat, a quiet Lead, and a plain chat below the shelf.
+  static func leadsFixture() -> WorkRootPreviewFixture {
+    let rows: [Row] = [
+      Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
+          preview: "Two threads are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
+      Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
+          preview: "Writing the retry queue.", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-2", lane: sim, title: "Receipt screen on iPhone", state: "needs-you", minutesAgo: 3,
+          preview: "Which empty state do you want?", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-3", lane: perf, title: "Speed up search", state: "done", minutesAgo: 30,
+          preview: "Search answers in 80 ms.", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-bugs", lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
+          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B")),
+      Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
+          preview: "Updating the screenshots for the new lane header."),
+    ]
+    return fixture(rows: rows, lanes: [primary, hub, perf, sim, docs])
   }
 
   /// `work-list-states`: one lane per new row state from the provider work:
@@ -4246,6 +4276,7 @@ enum WorkListPreviewData {
         summary: preview
       )
       session.lastActivityAt = at
+      session.lead = row.lead
       if snoozed {
         session.snoozedAt = at
         session.snoozedUntil = iso(-180)
@@ -6122,52 +6153,32 @@ private struct CloudIphoneIdlePreviewHost: View {
 }
 
 /// A free model that can't answer, as the transcript draws it: held for this
-/// connection, held without GitHub, and every one of them used up for the day.
+/// connection, held without GitHub, its day over, and every one of them used up.
 struct WorkFreeModelErrorPreviewHarness: View {
-  private func card(_ title: String, code: String, body: String) -> WorkEventCardModel {
-    var card = WorkEventCardModel(
-      id: "preview-\(code)",
-      kind: "error",
-      title: title,
-      icon: "hourglass",
-      tint: .warning,
-      timestamp: "2026-12-18T18:02:00Z",
-      turnId: "turn-3",
-      body: body,
-      bullets: [],
-      metadata: [],
-      technicalDetail: code,
-      nextAction: nil
-    )
-    card.offersModelSwitch = true
-    card.errorCategory = "rate_limit"
-    card.turnModelLabel = "GPT-6.2 Sol"
-    card.turnDurationLabel = "1.2s"
+  /// The card the chat draws for this refusal of a GPT-6.2 Sol turn.
+  private func card(_ code: String, _ message: String) -> WorkEventCardModel? {
+    var card = eventCard(for: WorkChatEnvelope(
+      sessionId: "preview", timestamp: "2026-12-18T18:02:00Z", sequence: nil,
+      event: .error(message: message, detail: code, category: "rate_limit", turnId: "turn-3", title: "", nextAction: "")
+    ))
+    card?.turnModelLabel = prettyWorkChatModelName("opencode/ade-free/gpt-6.2-sol")
+    card?.turnDurationLabel = "1.2s"
     return card
   }
 
   private var cards: [WorkEventCardModel] {
-    let noAds = card(
-      WorkAdeFreeHeldRefusal.noAds.title, code: WorkAdeFreeHeldRefusal.noAds.rawValue,
-      body: "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."
-    )
-    var github = card(
-      WorkAdeFreeHeldRefusal.connectGitHub.title, code: WorkAdeFreeHeldRefusal.connectGitHub.rawValue,
-      body: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."
-    )
-    github.offersGitHubConnect = true
-    var usedUp = card(
-      "You've used today's \(Brand.name) Free Models", code: "free_models_used_up",
-      body: "They reset at 7:00 PM. Switch to another model to keep going in this chat."
-    )
-    usedUp.stopsEveryFreeModel = true
-    return [noAds, github, usedUp]
+    [
+      card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
+      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
+      card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
+    ].compactMap { $0 }
   }
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        ForEach(cards, id: \.id) { card in
+        ForEach(cards, id: \.title) { card in
           WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
         }
       }

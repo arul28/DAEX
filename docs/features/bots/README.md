@@ -88,12 +88,12 @@ replaces the person's. `writeProjectCtoRows` writes nothing until
 until this computer knows its addresses (2 minutes at most). A DAEX Cloud
 computer makes no CTO for a folder with no repository.
 
-**A project's main scout** is the third option of the new-chat page's start
-switch (Chat, CLI, the scout's name — or **Scout** before one is created;
-`StartModeSwitch`). Existing project CTOs carry over as main; new or unused
-projects stay clean without auto-creating a CTO row on open, and clicking the
-third tab opens `ProjectScoutSetup` on `/cto` so the person can create one when
-they want. `mainAt` in a scout's project note makes a scout main (the newest
+**A project's main scout** lives in the sidebar's Scouts footer and `/cto`
+(the new-chat page's `StartModeSwitch` offers **Chat · CLI · Lead**, while
+`/cto` and `ProjectScoutSetup` keep `StartModeSwitch` for switching back to a
+Work draft). Existing project CTOs carry over as main; new or unused projects
+stay clean without auto-creating a CTO row on open, and opening `/cto` shows
+`ProjectScoutSetup` so the person can create one when they want. `mainAt` in a scout's project note makes a scout main (the newest
 wins, `projectMainScout`) or, as `null`, turns it off. The new-scout sheet
 (defaulting **Main scout** on once loaded when the project has none yet) and
 Project settings have the switch, on the desktop, the web client and the iPhone;

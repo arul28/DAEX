@@ -1359,6 +1359,11 @@ struct WorkSessionDestinationContent: View {
   @State var scheduledWorkSnapshotsRenderSignature = 0
   @State var chatInfoPresented = false
   @State var makeScoutPresented = false
+  /// The open Lead's own sheets and questions (`WorkLeadPresentations`).
+  @State var customizeLeadTarget: TerminalSessionSummary?
+  @State var scoutLeadTarget: TerminalSessionSummary?
+  @State var leadDeletePlan: WorkLeadDeletePlan?
+  @State var leadErrorMessage: String?
   /// The GitHub issue picker opened from the composer's Issue context menu.
   @State var githubIssueAttachPresented = false
   @State var expandedSubagentDetailIds: Set<String> = []
@@ -1516,6 +1521,19 @@ struct WorkSessionDestinationContent: View {
     artifactContent.removeValue(forKey: artifactId)
     artifactContentURIs.removeValue(forKey: artifactId)
     refreshArtifactContentRenderSignature()
+  }
+
+  /// The chat's Lead identity; nil for any other chat.
+  var chatLead: SessionLeadConfig? {
+    let row = session ?? initialSession
+    guard var lead = row != nil ? row?.lead : syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
+    else { return nil }
+    // Settled here, where the title is known, so every face in the chat matches its row.
+    lead.avatar.definition = resolveLeadAvatarSpec(
+      lead,
+      seed: leadAvatarSeed(title: chatSummary?.title ?? row?.title, sessionId: sessionId)
+    )
+    return lead
   }
 
   var sessionDestinationNavigationTitle: String {
@@ -2483,11 +2501,20 @@ struct WorkSessionDestinationContent: View {
   @ViewBuilder
   private func chatInfoDetailsContent(sections: WorkChatInfoSections, embedded: Bool) -> some View {
     let threadSnapshot = threadModel?.frame?.snapshot ?? .empty
+    let managedLaneNamesById: [String: String] = Dictionary(
+      effectiveChatChildRoster.managed.compactMap { child in
+        let name = threadLaneName(child)
+        return name.isEmpty ? nil : (child.id, name)
+      },
+      uniquingKeysWith: { first, _ in first }
+    )
     WorkChatInfoDetailsSheet(
       sections: sections,
       sessionId: sessionId,
       subagentSnapshots: subagentSnapshots,
       managedChildIds: effectiveChatChildRoster.managedIds,
+      leadConfig: chatLead,
+      managedLaneNamesById: managedLaneNamesById,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
       nextWakeAt: composerChatSummary?.nextWakeAt,
@@ -3129,6 +3156,7 @@ struct WorkSessionDestinationContent: View {
           turnsBehind: currentSideChatStatus.turnsBehind
         )
         : nil,
+      isLead: chatLead != nil,
       offersCall: VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
     )
   }
@@ -3389,8 +3417,9 @@ struct WorkSessionDestinationContent: View {
         )
       }
     }
-    // A plain chat's ⋯ offers "Make this a scout": made on the chat's own machine.
-    .environment(\.workChatMakeScout, personalChat ? { makeScoutPresented = true } : nil)
+    // A plain chat's ⋯ offers "Make this a scout", a Lead's "Save as Scout": made on the chat's own machine.
+    .environment(\.workChatMakeScout, makeScoutAction)
+    .modifier(leadPresentations)
     // Its ⋯ Pin is the account pin: read the account's pins once if nothing has yet.
     .task(id: personalChat) {
       guard personalChat, !BotsStore.shared.loaded, !BotsStore.shared.loading else { return }
@@ -3424,6 +3453,9 @@ struct WorkSessionDestinationContent: View {
         mode: sessionChromeMode,
         title: sessionDestinationNavigationTitle,
         subtitle: sessionDestinationNavigationSubtitle,
+        // A still face: the footer above the composer shows the work.
+        leadAvatar: chatLead.map { LeadAvatarView(lead: $0, seed: sessionId, size: 32, animated: false) },
+        onTapLeadAvatar: customizeLeadAction,
         connectionState: sessionHeaderConnectionState,
         leadingSymbol: "sidebar.left",
         leadingLabel: duoShowsSidebar ? "Hide chats" : "Show chats",
@@ -4742,6 +4774,9 @@ struct WorkSessionDestinationContent: View {
     )
     chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
+    chatView.leadConfig = chatLead
+    chatView.leadPromotion = leadPromotion
+    chatView.onMakeLead = makeLead
     chatView.livePillStore = livePillStore
     // The stand-in for an unread row has no lane to ask about.
     chatView.workToolsEnabled = canUseWorkTools && canComposeChatMessages
@@ -6059,8 +6094,9 @@ extension WorkSessionDestinationContent {
         providerFallback: workChatProviderFamilyFromToolType(currentSession?.toolType),
         model: summary?.model ?? "",
         modelId: summary?.modelId,
-        usageLimitTurnId: usageLimitResume?.turnId,
+        usageLimitTurnId: usageLimitResume?.isWaiting == true ? usageLimitResume?.turnId : nil,
         hasUsageLimitResume: usageLimitResume != nil,
+        isLead: chatLead != nil,
         pendingInputItemId: hostPendingInputItemId,
         claudeGoal: summary?.claudeGoal,
         chatGoal: summary?.chatGoal,
@@ -6530,6 +6566,8 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
   let mode: WorkSessionNavigationChrome
   let title: String
   let subtitle: String?
+  let leadAvatar: LeadAvatarView?
+  let onTapLeadAvatar: (() -> Void)?
   let connectionState: WorkChatHeaderConnectionState
   /// Overrides Back for `.column` and any other mode that supplies one. Nil
   /// keeps the pushed-detail dismiss.
@@ -6561,6 +6599,8 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            leadAvatar: leadAvatar,
+            onTapLeadAvatar: onTapLeadAvatar,
             connectionState: connectionState,
             onBack: {
               if let onBack {
@@ -6600,6 +6640,8 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            leadAvatar: leadAvatar,
+            onTapLeadAvatar: onTapLeadAvatar,
             connectionState: connectionState,
             onBack: { onBack?() },
             trailingControls: trailingControls,
@@ -6622,6 +6664,8 @@ extension View {
     mode: WorkSessionNavigationChrome,
     title: String,
     subtitle: String? = nil,
+    leadAvatar: LeadAvatarView? = nil,
+    onTapLeadAvatar: (() -> Void)? = nil,
     connectionState: WorkChatHeaderConnectionState = .connected,
     leadingSymbol: String = "chevron.left",
     leadingLabel: String = "Back",
@@ -6635,6 +6679,8 @@ extension View {
         mode: mode,
         title: title,
         subtitle: subtitle,
+        leadAvatar: leadAvatar,
+        onTapLeadAvatar: onTapLeadAvatar,
         connectionState: connectionState,
         onBack: onBack,
         leadingSymbol: leadingSymbol,
@@ -6702,6 +6748,10 @@ func workChatHeaderSubtitle(machineName: String?) -> String? {
 struct WorkChatGlassHeader<TrailingControls: View>: View {
   let title: String
   let subtitle: String?
+  /// A Lead's face before its title; nil for any other chat.
+  var leadAvatar: LeadAvatarView? = nil
+  /// Opens the Lead's avatar editor; nil where its computer can't change it.
+  var onTapLeadAvatar: (() -> Void)? = nil
   var connectionState: WorkChatHeaderConnectionState = .connected
   let onBack: () -> Void
   let trailingControls: () -> TrailingControls
@@ -6743,27 +6793,45 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
   }
 
   private var titleCapsule: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      Text(title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-        .truncationMode(.tail)
-      if showsSubtitleSlot {
-        headerSubtitleSlot
+    HStack(spacing: 8) {
+      if let leadAvatar {
+        if let onTapLeadAvatar {
+          Button(action: onTapLeadAvatar) {
+            leadAvatar
+              .frame(minWidth: 40, minHeight: 44)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Customize Lead")
+          .accessibilityIdentifier("Work.Chat.Header.LeadAvatar")
+        } else {
+          leadAvatar
+        }
       }
+      VStack(alignment: .leading, spacing: 0) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        if showsSubtitleSlot {
+          headerSubtitleSlot
+        }
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityAddTraits(.isHeader)
+      .accessibilityIdentifier("Work.Chat.Header.TitleCapsule")
     }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 4)
+    .padding(.leading, leadAvatar == nil ? 16 : onTapLeadAvatar == nil ? 8 : 4)
+    .padding(.trailing, 16)
+    // The avatar's button is already a finger tall.
+    .padding(.vertical, onTapLeadAvatar == nil ? 4 : 0)
     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
     // Stops growing where the pills and the prompt box stop, so the largest
     // text sizes keep a title that fits beside the back button.
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .workChatGlass(in: Capsule(style: .continuous))
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: connectionState)
-    .accessibilityElement(children: .combine)
-    .accessibilityAddTraits(.isHeader)
-    .accessibilityIdentifier("Work.Chat.Header.TitleCapsule")
   }
 
   @ViewBuilder

@@ -5,7 +5,7 @@ import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudFreeModelsUsage } from "./contr
 import { meterOwnKeyStatement } from "./freeModelsMeter";
 import { utcDay } from "./plans";
 import type { CloudSettings } from "./settings";
-import { isCompAccount, planIdOf, reportCloudFailure, type AccountRow } from "./store";
+import { deletedSpendStatement, isCompAccount, planIdOf, reportCloudFailure, type AccountRow } from "./store";
 import { tokenCount } from "./freeModelsStream";
 
 /**
@@ -195,6 +195,7 @@ export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: st
     meterOwnKeyStatement(env, hold.userId, micros, hold.id),
     ...spendStatements(env, hold.userId, "free_models", micros, now, undefined,
       { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, hold.userId] }),
+    deletedSpendStatement(env, "free_models", micros, now, { sql: "select user_id from cloud_free_model_holds where id = ?", binds: [hold.id] }),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),
   ]);
   if (mine?.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);

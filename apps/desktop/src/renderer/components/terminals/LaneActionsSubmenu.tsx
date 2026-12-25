@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { GitBranch } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
@@ -44,6 +44,7 @@ export function LaneActionsSubmenu({
   onToggleWorkPin,
   workPinnedLaneIds,
   workPinLaneId,
+  leadingRows = null,
 }: {
   laneId: string;
   laneName: string;
@@ -67,6 +68,8 @@ export function LaneActionsSubmenu({
   onToggleWorkPin?: (laneId: string) => void;
   workPinnedLaneIds?: string[];
   workPinLaneId?: string;
+  /** The host's own rows, above the shared lane groups (the session menu's Go to lane). */
+  leadingRows?: ReactNode;
 }) {
   const navigate = useNavigate();
   const lanes = useAppStore((s) => s.lanes);
@@ -144,6 +147,12 @@ export function LaneActionsSubmenu({
       panelStyle={{ border: `1px solid ${COLORS.outlineBorder}`, padding: "4px 0" }}
       panelMinWidth={220}
     >
+      {leadingRows ? (
+        <>
+          {leadingRows}
+          <div style={{ height: 1, background: COLORS.border, margin: "4px 0" }} />
+        </>
+      ) : null}
       {lane ? (
         <LaneMenuGroups groups={groups} onClose={onClose} />
       ) : (

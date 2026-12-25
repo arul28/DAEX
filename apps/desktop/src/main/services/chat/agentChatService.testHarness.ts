@@ -1898,6 +1898,13 @@ function createMockSessionService() {
         if (args.toolType !== undefined) row.toolType = args.toolType;
         if (args.resumeCommand !== undefined) row.resumeCommand = args.resumeCommand;
       }
+      return row ?? null;
+    }),
+    setLead: vi.fn((sessionId: string, lead: any) => {
+      const row = sessions.get(sessionId);
+      if (!row) return null;
+      row.lead = lead ?? null;
+      return row;
     }),
     setStatusNote: vi.fn((sessionId: string, note: string | null) => {
       const row = sessions.get(sessionId);

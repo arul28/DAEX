@@ -1,7 +1,7 @@
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import type { SessionWorkGroup } from "../../shared/workGroups";
-import { sameSessionWorkGroupValue } from "../lib/sessionListCache";
-import { selectActiveProjectStateKey, type AppState } from "./appStore";
+import { patchSessionListCacheWorkGroups, sameSessionWorkGroupValue, withSessionWorkGroups } from "../lib/sessionListCache";
+import { rootAppStoreApi, selectActiveProjectStateKey, workViewStoreForProject, type AppState, type AppStoreApi } from "./appStore";
 
 /**
  * Workstream Group changes shown before the machine that owns each chat has
@@ -75,6 +75,27 @@ export function machineOutsideTab(
   return binding && binding.key !== origin.binding?.key ? binding : null;
 }
 
+/**
+ * Puts changed groups in every list kept for `owner`'s tab: the cached reads,
+ * the tab's live store while it is open (another tab can make the change), and
+ * the root store, which keeps the list of a tab that was dropped from memory.
+ */
+export function keepWorkGroups(
+  tabStore: AppStoreApi,
+  changes: WorkGroupChanges,
+  { projectStateKey: key, binding }: WorkGroupWriteOrigin,
+): void {
+  patchSessionListCacheWorkGroups(binding, key, changes);
+  if (!key) return;
+  for (const store of new Set([tabStore, workViewStoreForProject(key), rootAppStoreApi])) {
+    store.setState((prev) => {
+      const rows = prev.sessionsCacheByProject[key];
+      const next = rows && withSessionWorkGroups(rows, changes);
+      return !next || next === rows ? prev : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
+    });
+  }
+}
+
 export type WorkGroupWriteTarget = {
   sessionId: string;
   /** The machine that owns the chat; null for the tab's own. */
@@ -93,10 +114,38 @@ export type WorkGroupSend = (write: {
   signal: AbortSignal;
 }) => Promise<void>;
 
-type Write = { confirmed: { workGroup: SessionWorkGroup | null }; done: Promise<void> };
+type Write = {
+  origin: WorkGroupWriteOrigin;
+  target: WorkGroupWriteTarget;
+  confirmed: { workGroup: SessionWorkGroup | null };
+  done: Promise<void>;
+};
 
 /** The newest unfinished write of each chat, over every Work page: two project tabs can list the same chat. */
 const newestWrites = new Map<string, Write>();
+
+type WorkGroupPage = {
+  /** What the tab shows now, which can be another project or another machine's copy of this one. */
+  tab: () => WorkGroupWriteOrigin;
+  showTabRows: (changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
+};
+
+/** Every open Work page. A page keeps its own rows, so a change made in another tab has to reach it too. */
+const openPages = new Set<WorkGroupPage>();
+
+type Row = { target: WorkGroupWriteTarget; workGroup: SessionWorkGroup | null };
+
+/** Shows the rows of `rows` that the page lists. */
+function showOnPage(page: WorkGroupPage, origin: WorkGroupWriteOrigin, rows: ReadonlyArray<Row>, state: WorkGroupHoldState): void {
+  const tab = page.tab();
+  const tabRows = new Map(rows
+    .filter(({ target }) => {
+      const machine = target.binding ?? origin.binding;
+      return machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey;
+    })
+    .map(({ target, workGroup }) => [target.sessionId, workGroup]));
+  if (tabRows.size > 0) page.showTabRows(tabRows, state);
+}
 
 /** One copy of a chat: a chat that moved to another computer has the same id on both. */
 const chatCopyKey = (origin: WorkGroupWriteOrigin, { sessionId, binding }: WorkGroupWriteTarget): string =>
@@ -108,53 +157,51 @@ const chatCopyKey = (origin: WorkGroupWriteOrigin, { sessionId, binding }: WorkG
  * rolled back to the last group its machine confirmed, also after the tab lost
  * its machine or shows another project.
  */
-export function createWorkGroupWriter(view: {
-  /** What the tab shows now, which can be another project or another machine's copy of this one. */
-  tab: () => WorkGroupWriteOrigin;
+export function createWorkGroupWriter(view: WorkGroupPage & {
   /** Changes the lists kept for a tab on the machine that owns the chats, which can be off screen. */
   keepTabRows: (changes: WorkGroupChanges, owner: WorkGroupWriteOrigin) => void;
-  showTabRows: (changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
   showForeignRows: (binding: OpenProjectBinding, changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
 }) {
-  type Row = { target: WorkGroupWriteTarget; workGroup: SessionWorkGroup | null; newest: boolean };
-  /** The write that decides what this page shows for each chat: its own newest. */
-  const shown = new Map<string, Write>();
-
+  /**
+   * Shows `rows` in every page and list. Only a chat's newest change comes here,
+   * from whichever page made it: an overtaken one shows and holds nothing more,
+   * so it never puts its older group back, on screen or in a list kept for later.
+   */
   const show = (origin: WorkGroupWriteOrigin, rows: ReadonlyArray<Row>, state: WorkGroupHoldState): void => {
-    const tab = view.tab();
+    if (rows.length === 0) return;
     const kept = new Map<string, { owner: WorkGroupWriteOrigin; changes: Map<string, SessionWorkGroup | null> }>();
-    const tabRows = new Map<string, SessionWorkGroup | null>();
     const foreign = new Map<string, { machine: OpenProjectBinding; changes: Map<string, SessionWorkGroup | null> }>();
-    for (const { target: { sessionId, binding }, workGroup, newest } of rows) {
+    for (const { target: { sessionId, binding }, workGroup } of rows) {
       const machine = binding ?? origin.binding;
-      // Every tab shares the kept lists, so only the newest change to a chat
-      // goes in. It goes to the list of the machine that owns the chat, which
-      // can be another tab's: the overtaken change there no longer corrects it.
-      if (newest) {
-        const outside = machineOutsideTab(origin, binding);
-        const owner = outside ? workGroupWriteOrigin({ project: null, projectBinding: outside }) : origin;
-        const entry = kept.get(machine?.key ?? "") ?? { owner, changes: new Map() };
-        entry.changes.set(sessionId, workGroup);
-        kept.set(machine?.key ?? "", entry);
-      }
-      if (machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey) {
-        tabRows.set(sessionId, workGroup);
-      }
+      // The list of the machine that owns the chat, which can be another tab's.
+      const outside = machineOutsideTab(origin, binding);
+      const owner = outside ? workGroupWriteOrigin({ project: null, projectBinding: outside }) : origin;
+      const list = kept.get(machine?.key ?? "") ?? { owner, changes: new Map() };
+      list.changes.set(sessionId, workGroup);
+      kept.set(machine?.key ?? "", list);
       // Also for the tab's own chats: the tab can move to another machine's copy
-      // and back meanwhile, and no hold may stay behind there. Every page shares
-      // that store, so only the newest change to a chat, from any page, shows in it.
-      if (machine && newest) {
-        const entry = foreign.get(machine.key) ?? { machine, changes: new Map() };
-        entry.changes.set(sessionId, workGroup);
-        foreign.set(machine.key, entry);
-      }
+      // and back meanwhile, and no hold may stay behind there.
+      if (!machine) continue;
+      const entry = foreign.get(machine.key) ?? { machine, changes: new Map() };
+      entry.changes.set(sessionId, workGroup);
+      foreign.set(machine.key, entry);
     }
     for (const { owner, changes } of kept.values()) view.keepTabRows(changes, owner);
-    if (tabRows.size > 0) view.showTabRows(tabRows, state);
+    for (const page of openPages) showOnPage(page, origin, rows, state);
     for (const { machine, changes } of foreign.values()) view.showForeignRows(machine, changes, state);
   };
 
   return {
+    /**
+     * The page opened, or shows another project: every change reaches it until
+     * the returned call, also those already on their way, which its next read
+     * would undo.
+     */
+    attach(): () => void {
+      openPages.add(view);
+      for (const { origin, target } of newestWrites.values()) showOnPage(view, origin, [{ target, workGroup: target.next }], "writing");
+      return () => { openPages.delete(view); };
+    },
     /** Shows `targets`, then calls `send` once every earlier change to the same chats has ended. */
     async write(
       origin: WorkGroupWriteOrigin,
@@ -167,20 +214,19 @@ export function createWorkGroupWriter(view: {
       const done = new Promise<void>((resolve) => { finish = resolve; });
       // Overlapping writes share what is confirmed, so the last one to fail
       // rolls back to what an earlier one landed.
-      const writes = targets.map(({ current }, index): Write => ({
-        confirmed: earlier[index]?.confirmed ?? { workGroup: current },
+      const writes = targets.map((target, index): Write => ({
+        origin,
+        target,
+        confirmed: earlier[index]?.confirmed ?? { workGroup: target.current },
         done,
       }));
-      keys.forEach((key, index) => {
-        newestWrites.set(key, writes[index]!);
-        shown.set(key, writes[index]!);
-      });
+      keys.forEach((key, index) => newestWrites.set(key, writes[index]!));
       const isNewest = (index: number) => newestWrites.get(keys[index]!) === writes[index];
       const showNext = () => show(
         origin,
         targets
-          .map((target, index) => ({ target, workGroup: target.next, newest: isNewest(index) }))
-          .filter((_row, index) => shown.get(keys[index]!) === writes[index]),
+          .map((target) => ({ target, workGroup: target.next }))
+          .filter((_row, index) => isNewest(index)),
         "writing",
       );
       const landed = new Map<string, SessionWorkGroup | null>();
@@ -208,16 +254,13 @@ export function createWorkGroupWriter(view: {
         const released: Row[] = [];
         targets.forEach((target, index) => {
           const { sessionId } = target;
-          const key = keys[index]!;
-          const write = writes[index]!;
+          const { confirmed } = writes[index]!;
           const took = landed.has(sessionId);
-          if (took) write.confirmed.workGroup = landed.get(sessionId) ?? null;
-          const newest = isNewest(index);
-          if (newest) newestWrites.delete(key);
-          if (shown.get(key) !== write) return;
-          shown.delete(key);
-          // A change that another page overtook holds nothing: the next read brings the newer one.
-          (took && newest ? settled : released).push({ target, workGroup: write.confirmed.workGroup, newest });
+          if (took) confirmed.workGroup = landed.get(sessionId) ?? null;
+          // The newer change shows and holds its own group now, and ends for every page.
+          if (!isNewest(index)) return;
+          newestWrites.delete(keys[index]!);
+          (took ? settled : released).push({ target, workGroup: confirmed.workGroup });
         });
         finish();
         show(origin, settled, "landed");

@@ -1080,6 +1080,8 @@ import type {
   AgentChatRegenerateSessionMetadataArgs,
   AgentChatRegenerateSessionMetadataResult,
   AgentChatUpdateSessionArgs,
+  SetSessionLeadArgs,
+  GenerateLeadAvatarArgs,
   KeybindingOverride,
   KeybindingsSnapshot,
   OnboardingDetectionResult,
@@ -9983,6 +9985,30 @@ const adeBridge = {
         "listWorkGroups",
         { args: {} },
         () => ipcRenderer.invoke(IPC.sessionsListWorkGroups),
+      );
+    },
+    setLead: async (
+      args: SetSessionLeadArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<TerminalSessionSummary | null> => {
+      return callPinnedOrBoundRuntimeActionOr<TerminalSessionSummary | null>(
+        pin,
+        "session",
+        "setLead",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsSetLead, args),
+      );
+    },
+    generateLeadAvatar: async (
+      args: GenerateLeadAvatarArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<TerminalSessionSummary | null> => {
+      return callPinnedOrBoundRuntimeActionOr<TerminalSessionSummary | null>(
+        pin,
+        "session",
+        "generateLeadAvatar",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsGenerateLeadAvatar, args),
       );
     },
     /**

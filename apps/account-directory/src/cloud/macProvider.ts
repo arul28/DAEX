@@ -1117,7 +1117,8 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
             ...statusChangeStatements(env, row, "stopped", now, "mac_queue_expired"),
           ]);
         } else if (retries++ < MAC_RETRY_PER_TICK) {
-          await startMac(env, row, now, row.instance_id, { retry: true });
+          // Observed, not asked: a person's own start already counted as use, and a timer's never does (`timerIdle.ts`).
+          await startMac(env, row, now, row.instance_id, { retry: true, reason: "start_watch_retry" });
         }
         return;
       }

@@ -338,7 +338,7 @@ export function adeFreeModelsConsentPresentation(serverMessage: string): ChatErr
 /** The refusals that hold one model back while others run: the way on is another model, or GitHub for the second. */
 export const ADE_FREE_MODELS_NO_ADS_CODE = "free_models_no_ads";
 export const ADE_FREE_MODELS_CONNECT_GITHUB_CODE = "free_models_connect_github";
-/** `free_models_no_ads`: ten turns in a row asked for an ad and none could be served, and only ads pay for this model. */
+/** `free_models_no_ads`: ten ad requests in a row found none to serve, and only ads pay for this model. */
 export const ADE_FREE_MODELS_NO_ADS_REFUSAL =
   "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have.";
 /** `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day of the models on DAEX's own key. */

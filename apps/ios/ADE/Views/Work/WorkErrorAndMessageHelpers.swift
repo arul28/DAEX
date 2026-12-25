@@ -664,6 +664,8 @@ struct WorkChatMessageFold {
           scheduledWakeLine: envelope.userMessageScheduledWakeLine,
           guestAuthorName: envelope.userMessageGuestAuthorName,
           botAuthor: envelope.userMessageBotAuthor,
+          leadInternal: envelope.leadInternal,
+          leadUserUpdate: envelope.leadUserUpdate,
           provenance: envelope.userMessageProvenance,
           attachments: attachments
         ))
@@ -683,6 +685,8 @@ struct WorkChatMessageFold {
         messages[itemIndex].markdown = mergeWorkStreamingText(messages[itemIndex].markdown, text)
         messages[itemIndex].textPhase = messages[itemIndex].textPhase ?? textPhase
         messages[itemIndex].replyTo = messages[itemIndex].replyTo ?? envelope.assistantReplyTo
+        if envelope.leadInternal { messages[itemIndex].leadInternal = true }
+        if envelope.leadUserUpdate { messages[itemIndex].leadUserUpdate = true }
         messages[itemIndex].assistantPreview = nil
         metadataTurnKeys[itemIndex].append(metadataKey)
         assistantMessageId = messages[itemIndex].id
@@ -691,15 +695,21 @@ struct WorkChatMessageFold {
          messages[lastIndex].turnId == turnId,
          messages[lastIndex].itemId == itemId,
          assistantTextPhasesAllowMerge(messages[lastIndex].textPhase, textPhase),
+         messages[lastIndex].leadUserUpdate == envelope.leadUserUpdate,
+         messages[lastIndex].leadInternal == envelope.leadInternal,
          canMergeWithPreviousAssistant {
         messages[lastIndex].markdown = mergeWorkStreamingText(messages[lastIndex].markdown, text)
         messages[lastIndex].textPhase = messages[lastIndex].textPhase ?? textPhase
         messages[lastIndex].replyTo = messages[lastIndex].replyTo ?? envelope.assistantReplyTo
+        if envelope.leadInternal { messages[lastIndex].leadInternal = true }
+        if envelope.leadUserUpdate { messages[lastIndex].leadUserUpdate = true }
         messages[lastIndex].assistantPreview = nil
         assistantMessageId = messages[lastIndex].id
-      } else if let duplicate = duplicateAssistantFragment(turnId: turnId, textPhase: textPhase, incoming: text) {
+      } else if let duplicate = duplicateAssistantFragment(turnId: turnId, textPhase: textPhase, leadUserUpdate: envelope.leadUserUpdate, incoming: text) {
         messages[duplicate.index].markdown = duplicate.merged
         messages[duplicate.index].replyTo = messages[duplicate.index].replyTo ?? envelope.assistantReplyTo
+        if envelope.leadInternal { messages[duplicate.index].leadInternal = true }
+        if envelope.leadUserUpdate { messages[duplicate.index].leadUserUpdate = true }
         assistantMessageId = messages[duplicate.index].id
       } else {
         appendAssistant(WorkChatMessage(
@@ -710,6 +720,8 @@ struct WorkChatMessageFold {
           turnId: turnId,
           itemId: itemId,
           textPhase: textPhase,
+          leadInternal: envelope.leadInternal,
+          leadUserUpdate: envelope.leadUserUpdate,
           // A merged message keeps its first fragment's key, as on desktop.
           assistantReactionKey: envelope.assistantMessageReactionKey,
           threadCommentKey: envelope.threadCommentMessageKey,
@@ -920,12 +932,14 @@ struct WorkChatMessageFold {
 
   /// The newest same-turn assistant message the incoming text duplicates, and
   /// the merged text. Only messages of the same non-blank turn qualify.
-  private func duplicateAssistantFragment(turnId: String?, textPhase: String?, incoming: String) -> (index: Int, merged: String)? {
+  private func duplicateAssistantFragment(turnId: String?, textPhase: String?, leadUserUpdate: Bool, incoming: String) -> (index: Int, merged: String)? {
     guard let turnKey = assistantDuplicateTurnKey(turnId),
           let candidates = assistantIndicesByTurn[turnKey] else { return nil }
     for index in candidates.reversed() {
       // The full fold skips a phase-incompatible candidate and keeps looking.
       guard assistantTextPhasesAllowMerge(messages[index].textPhase, textPhase) else { continue }
+      // What a Lead tells the person never joins the notes it wrote to itself.
+      guard messages[index].leadUserUpdate == leadUserUpdate else { continue }
       if let merged = mergedDuplicateAssistantText(existing: messages[index].markdown, incoming: incoming) {
         return (index, merged)
       }
@@ -1735,6 +1749,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.statusSilentTurn = entry.statusSilentTurn
   envelope.statusOpenPendingInputItemIds = entry.statusOpenPendingInputItemIds
   envelope.doneQuiet = entry.doneQuiet
+  envelope.leadInternal = entry.leadInternal
+  envelope.leadUserUpdate = entry.leadUserUpdate
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
@@ -2110,6 +2126,8 @@ private func mergedWorkChatEnvelope(existing: WorkChatEnvelope, incoming: WorkCh
     merged.assistantMessageReactionKey = existing.assistantMessageReactionKey ?? incoming.assistantMessageReactionKey
     merged.assistantReplyTo = existing.assistantReplyTo ?? incoming.assistantReplyTo
     merged.threadCommentMessageKey = existing.threadCommentMessageKey ?? incoming.threadCommentMessageKey
+    merged.leadInternal = existing.leadInternal || incoming.leadInternal
+    merged.leadUserUpdate = existing.leadUserUpdate || incoming.leadUserUpdate
     return merged
   default:
     return incoming

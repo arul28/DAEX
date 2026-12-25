@@ -1378,6 +1378,15 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           parsed.userMessageScheduledWakeLine = workScheduledWakeLine(kind: wake["kind"] as? String, reason: wake["reason"] as? String)
         }
       }
+      if let metadata = eventDict["metadata"] as? [String: Any] {
+        // A child's raw report in a Lead's thread (`leadRelay`) is internal too.
+        if (metadata["leadInternal"] as? Bool) == true || (metadata["leadRelay"] as? Bool) == true {
+          parsed.leadInternal = true
+        }
+        if (metadata["leadUserUpdate"] as? Bool) == true {
+          parsed.leadUserUpdate = true
+        }
+      }
       if type == "status" {
         parsed.statusSilentTurn = eventDict["silentTurn"] as? Bool
         if let rawIds = eventDict["openPendingInputItemIds"] as? [Any] {

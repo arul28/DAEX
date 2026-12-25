@@ -5,22 +5,24 @@ import {
   chatToolProvider,
   filedSubagentsOf,
   spawnNestingPhase,
+  unwrapParentSessionId,
 } from "../../../shared/sessionSpawnNesting";
 import {
   ORPHAN_SUBAGENT_CHAT_ENDED_SUMMARY,
   ORPHAN_SUBAGENT_NO_REPORT_SUMMARY,
 } from "../../../shared/chatOrphanRunReconcile";
-import type { AgentChatSessionStatus, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import type { AgentChatSessionStatus, LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
 import { listSessionsCached } from "../../lib/sessionListCache";
 import { useStableIdentity } from "../../lib/stableIdentity";
-import { projectStateKeyForBinding, useAppStore } from "../../state/appStore";
+import { projectStateKeyForBinding, useAppStore, useRootAppStore } from "../../state/appStore";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { isBackgroundShellCommand } from "../../../shared/chatSubagents";
 import { paneRowChildSessionId, resolveSubagentDisplayStatus, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
-import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatMachineLanes, useChatRuntimeScope } from "./ChatRuntimeScope";
+import { resolveEffectiveLead, useOptimisticLeadVersion, type LeadCrossMachineSlice } from "../leads/leadApi";
 
 /**
  * What the actions pane reads about a chat's child chats from the sessions of
@@ -40,7 +42,14 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
  * Titles and liveness are not read here: the pane's own props carry them.
  */
 
-type ChildChat = { session: TerminalSessionSummary; phase: CanonicalSessionPhase };
+export type ChildChat = {
+  session: TerminalSessionSummary;
+  phase: CanonicalSessionPhase;
+  lane?: LaneSummary | null;
+  binding?: OpenProjectBinding | null;
+  machineId?: string | null;
+  machineName?: string | null;
+};
 
 type ChatChildRoster = {
   /** Filed subagents of this chat, in filing order. */
@@ -81,7 +90,10 @@ function sameChildChat(left: ChildChat | undefined, right: ChildChat): boolean {
     && left.session.spawnKind === right.session.spawnKind
     && left.session.startedAt === right.session.startedAt
     && left.session.endedAt === right.session.endedAt
-    && left.session.lastActivityAt === right.session.lastActivityAt;
+    && left.session.lastActivityAt === right.session.lastActivityAt
+    && (left.session.statusNote ?? null) === (right.session.statusNote ?? null)
+    && (left.machineId ?? null) === (right.machineId ?? null)
+    && (left.binding?.key ?? null) === (right.binding?.key ?? null);
 }
 
 function sameIds(left: readonly string[], right: readonly string[]): boolean {
@@ -116,41 +128,92 @@ export function buildChatChildRoster(
   parentId: string | null | undefined,
   namedChildIds: readonly string[],
   parentLaneIdHint: string | null | undefined,
+  options?: {
+    isLead?: boolean;
+    localLanes?: readonly LaneSummary[];
+    localBinding?: OpenProjectBinding | null;
+    crossMachineSlices?: Readonly<Record<string, LeadCrossMachineSlice>> | null;
+  },
 ): ChatChildRoster {
   const id = parentId?.trim();
-  if (!sessions?.length || !id) return EMPTY_ROSTER;
+  const hasCrossMachine = Boolean(options?.isLead && options.crossMachineSlices);
+  if ((!sessions?.length && !hasCrossMachine) || !id) return EMPTY_ROSTER;
   const nowMs = Date.now();
   const byId = new Map<string, ChildChat>();
-  const filed = filedSubagentsOf(sessions, id, nowMs).map((session) => {
-    const child = { session, phase: spawnNestingPhase(session, nowMs) };
-    byId.set(session.id, child);
-    return child;
-  });
-  // The host names the chat's lane. A CTO chat is in no session list, so the
-  // list cannot be the only source.
+  const localLaneById = new Map<string, LaneSummary>();
+  if (options?.localLanes) {
+    for (const lane of options.localLanes) localLaneById.set(lane.id, lane);
+  }
+  const safeSessions = sessions ?? [];
   const parentLaneId = parentLaneIdHint?.trim()
-    || sessions.find((session) => session.id === id)?.laneId?.trim()
+    || safeSessions.find((session) => session.id === id)?.laneId?.trim()
     || null;
-  const inOtherLane = (session: TerminalSessionSummary): boolean => {
+  const inOtherLane = (session: TerminalSessionSummary, machineId?: string | null): boolean => {
+    if (machineId) return true;
     const laneId = session.laneId?.trim();
     return Boolean(parentLaneId && laneId && laneId !== parentLaneId);
   };
-  // Every chat in another lane that reports back here. The Work list does not
-  // file these under the parent, so without this list the pane would show only
-  // the ones the transcript still names.
+  /** `slice`: the other machine the child runs on; left out, the chat's own. */
+  const toChild = (
+    session: TerminalSessionSummary,
+    slice?: LeadCrossMachineSlice,
+    lanes: ReadonlyMap<string, LaneSummary> = localLaneById,
+  ): ChildChat => ({
+    session,
+    phase: spawnNestingPhase(session, nowMs),
+    lane: lanes.get(session.laneId) ?? null,
+    binding: (slice ? slice.binding : options?.localBinding) ?? null,
+    machineId: slice?.machineId ?? null,
+    machineName: slice?.machineName ?? null,
+  });
+  const filedRaw = filedSubagentsOf(safeSessions, id, nowMs);
+  const filed: ChildChat[] = [];
   const managed: ChildChat[] = [];
+  for (const session of filedRaw) {
+    const child = toChild(session);
+    byId.set(session.id, child);
+    // A Lead's cross-lane children file under it in Work, and belong under Managing here.
+    if (inOtherLane(session, null)) {
+      managed.push(child);
+    } else {
+      filed.push(child);
+    }
+  }
+  // Every chat in another lane that reports back here. The Work list does not
+  // file these under ordinary parents, so without this list the pane would show
+  // only the ones the transcript still names.
   if (parentLaneId) {
-    const reporting = sessions.filter((session) => session.id !== id
+    const reporting = safeSessions.filter((session) => session.id !== id
       && !session.archivedAt
       && session.spawnKind === "subagent"
-      && session.orchestrationParentSessionId?.trim() === id
-      && inOtherLane(session)
+      && unwrapParentSessionId(session.orchestrationParentSessionId) === id
+      && inOtherLane(session, null)
       && !byId.has(session.id));
     for (const session of reporting.sort(compareStartedAt)) {
-      const child = { session, phase: spawnNestingPhase(session, nowMs) };
+      const child = toChild(session);
       byId.set(session.id, child);
       managed.push(child);
     }
+  }
+  // For DAEX Leads, also scan `crossMachineLanesByMachineId` (store read only,
+  // zero polling) so cross-machine and DAEX Cloud managed lanes appear right
+  // inside Chat Actions -> Managing.
+  if (options?.isLead && options.crossMachineSlices) {
+    const crossMatches: ChildChat[] = [];
+    for (const slice of Object.values(options.crossMachineSlices)) {
+      const sliceLaneById = new Map<string, LaneSummary>();
+      for (const lane of slice.lanes) sliceLaneById.set(lane.id, lane);
+      for (const session of slice.sessions) {
+        if (session.id === id || session.archivedAt || byId.has(session.id)) continue;
+        if (session.spawnKind !== "subagent") continue;
+        if (unwrapParentSessionId(session.orchestrationParentSessionId) !== id) continue;
+        const child = toChild(session, slice, sliceLaneById);
+        byId.set(session.id, child);
+        crossMatches.push(child);
+      }
+    }
+    crossMatches.sort((left, right) => compareStartedAt(left.session, right.session));
+    managed.push(...crossMatches);
   }
   // A `chat:<id>` row is only ever written into the chat that spawned that
   // child, so looking the id up among all the machine's sessions finds the same
@@ -159,15 +222,15 @@ export function buildChatChildRoster(
   // index by the raw id as well when no live session holds it.
   if (namedChildIds.length > 0) {
     const sessionById = new Map<string, TerminalSessionSummary>();
-    for (const session of sessions) sessionById.set(session.id, session);
-    for (const session of sessions) {
+    for (const session of safeSessions) sessionById.set(session.id, session);
+    for (const session of safeSessions) {
       const rawId = savedTerminalAddress(session.id)?.sessionId;
       if (rawId && !sessionById.has(rawId)) sessionById.set(rawId, session);
     }
     for (const namedId of namedChildIds) {
       const session = sessionById.get(namedId);
       if (!session) continue;
-      const child = byId.get(session.id) ?? byId.get(namedId) ?? { session, phase: spawnNestingPhase(session, nowMs) };
+      const child = byId.get(session.id) ?? byId.get(namedId) ?? toChild(session);
       if (!byId.has(namedId)) byId.set(namedId, child);
       if (!byId.has(session.id)) byId.set(session.id, child);
     }
@@ -175,7 +238,7 @@ export function buildChatChildRoster(
   if (byId.size === 0) return EMPTY_ROSTER;
   const managedIds = new Set<string>();
   for (const [childId, child] of byId) {
-    if (inOtherLane(child.session)) managedIds.add(childId);
+    if (inOtherLane(child.session, child.machineId)) managedIds.add(childId);
   }
   return { filed, managed, byId, managedIds };
 }
@@ -242,6 +305,8 @@ export function useChatChildRoster(
 } {
   const scope = useChatRuntimeScope();
   const machineSessions = useChatMachineSessions();
+  const localLanes = useChatMachineLanes(scope.binding);
+  useOptimisticLeadVersion();
   const trimmedParentId = parentId?.trim() || "";
   const parentRow = useMemo(
     () => (trimmedParentId && machineSessions?.length
@@ -249,6 +314,10 @@ export function useChatChildRoster(
       : null),
     [machineSessions, trimmedParentId],
   );
+  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, parentRow?.lead));
+  // Subscribe to cross-machine slices ONLY when this chat is a Lead so ordinary
+  // chats pay zero subscription cost.
+  const crossMachineSlices = useRootAppStore((state) => (parentIsLead ? state.crossMachineLanesByMachineId : null));
   const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
   const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
   const targetPin: OpenProjectBinding | null = scope.binding;
@@ -321,8 +390,13 @@ export function useChatChildRoster(
   );
   const roster = useStableIdentity(
     useMemo(
-      () => buildChatChildRoster(sessions, parentId, namedChildIds, parentLaneId),
-      [sessions, parentId, namedChildIds, parentLaneId],
+      () => buildChatChildRoster(sessions, parentId, namedChildIds, parentLaneId, {
+        isLead: parentIsLead,
+        localLanes,
+        localBinding: targetPin,
+        crossMachineSlices,
+      }),
+      [crossMachineSlices, localLanes, namedChildIds, parentId, parentIsLead, parentLaneId, sessions, targetPin],
     ),
     sameRoster,
   );

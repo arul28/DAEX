@@ -234,7 +234,9 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   the one filled button. The words are never amber; only the glyph or the
   mark's dot is. Usage limits have no Retry; `UsageLimitChip` owns them from
   `AgentChatSessionSummary.usageLimitResume`: resume countdown, Cancel /
-  Resume, and **Continue on <account>** when another account has room.
+  Resume, and **Continue on <account>** when another account has room. A DAEX
+  Free Model has no chip (nor the iPhone's pill): its card says which limit it
+  was, when it ends and what to do.
 - **Deferred model handoffs:** a new model in an existing chat changes only the
   composer until the next send. A `model_handoff` divider appears only when the
   provider group changes.
@@ -783,7 +785,8 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
 
 1. **DAEX Voice (default, `gemini-live-1` over WebRTC):** Included on paid DAEX
    plans (`plus`, `pro`, `max`) via `apps/account-directory/src/daexVoice.ts`
-   (with silent daily user/fleet safety caps and per-session settlement in
+   and `daexVoiceLedger.ts` (with silent daily user/fleet safety caps, confirmed
+   token-revocation spend floors, and per-session settlement in
    `voice_usage_days` / `voice_sessions`), or with a user's own Gemini API key
    stored in the OS credential store (macOS Keychain, Windows DPAPI, Linux
    keyring) via `daexVoiceMainService.ts`. Desktop Main exchanges the single

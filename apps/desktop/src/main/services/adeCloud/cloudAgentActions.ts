@@ -1676,7 +1676,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           throw new CloudDeclined(`This ${BRAND.CLOUD_NAME} lane was started from another chat, so only that chat or you can cancel it.`);
         }
       }
-      return await host.cancel(launchId, { deleteComputer });
+      return await host.cancel(launchId, { deleteComputer, ...(isOwnChatLaunch ? { byParent: true } : {}) });
     },
 
     /** Lists pending out-of-chat approval cards (for DAEX desktop & phone). */

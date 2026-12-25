@@ -60,6 +60,8 @@ import {
 import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
+import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "../cloudChats/cloudAttachmentFiles";
@@ -587,6 +589,38 @@ function laneConfigOf(request: CloudServerLaunchRequest): ChatLaunchLaneConfig {
 }
 
 /**
+ * The launch as a child of the chat that asked for it on another machine, when
+ * it carries that chat's grant: recorded before the chat exists, so its first
+ * turn already finds where to report and with what token. The parser drops a
+ * parent named any other way.
+ */
+function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchArgs {
+  const grant = readCloudParentGrant(appArgs);
+  if (!grant || !args.chat) return args;
+  rememberExternalChat(grant.parentSessionId, {
+    scope: null,
+    machineKey: grant.machineKey,
+    machineName: grant.machineName,
+    permissionLevel: grant.permissionLevel,
+    ...cloudGrantReportMode(grant),
+  });
+  // The chat's id is the launch's.
+  rememberChildWakeToken(args.launchId, grant.wakeToken);
+  return {
+    ...args,
+    chat: {
+      ...args.chat,
+      create: {
+        ...args.chat.create,
+        orchestrationParentSessionId: grant.parentSessionId,
+        spawnKind: grant.spawnKind,
+        ...cloudGrantReportMode(grant),
+      },
+    },
+  };
+}
+
+/**
  * The launch as `chat.startLaunch`'s raw payload, before `parseChatLaunchArgs`
  * checks it as it checks every other entry's. A launch from an ADE app
  * carries its own args (`request.launch`): they are the base, so its plan
@@ -1000,7 +1034,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
         return;
       }
-      await launches.start(args);
+      await launches.start(continuing ? args : underGrantedParent(args, request.launch));
       if (continuing && request.chat) {
         pendingContinue = {
           fromMachineKey: continuing.machineKey,
