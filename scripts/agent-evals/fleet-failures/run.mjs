@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Fleet-Failures Subscription Eval Runner (Windows + macOS).
+ * Fleet-Failures Subscription Eval Runner (Windows + macOS + Linux).
  *
  * Recreates recurring real-world agent failure cases from our 30-day fleet history
  * with the live DAEX system prompt, AGENTS.md, CLAUDE.md, bundled & repo skills,
@@ -9,8 +9,8 @@
  *
  * Usage:
  *   node scripts/agent-evals/fleet-failures/run.mjs --list
- *   node scripts/agent-evals/fleet-failures/run.mjs --providers claude,codex --cases all --runs 1
- *   node scripts/agent-evals/fleet-failures/run.mjs --providers claude --cases 01-ship-pending-ci-no-poll --variant iter1
+ *   node scripts/agent-evals/fleet-failures/run.mjs --providers claude,codex --cases all --runs 1 --out <dirOutsideRepo>
+ *   node scripts/agent-evals/fleet-failures/run.mjs --providers claude --cases 01-ship-pending-ci-no-poll --variant iter1 --out <dirOutsideRepo>
  *   node scripts/agent-evals/fleet-failures/run.mjs --rescore <outDir>
  *   node scripts/agent-evals/fleet-failures/run.mjs --compare <dirA> <dirB>
  */
@@ -20,15 +20,25 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gradeRun } from "./grade.mjs";
-import { PROVIDERS } from "./providers.mjs";
+import { cleanupAllProviderHomes, PROVIDERS } from "./providers.mjs";
 import { createSandbox } from "./sandbox.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
 const isWin = process.platform === "win32";
-const TIMEOUT_MS = 180_000;
+const isMac = process.platform === "darwin";
+const DEFAULT_TIMEOUT_SEC = 180;
 const CASE_COL = 42;
+const guardProfile = path.join(here, "guard.sb");
+
 const activeChildren = new Set();
+const activeCleanups = new Set();
+
+function isWithinDir(targetPath, rootDir) {
+  const norm = (p) => (isWin ? p.toLowerCase() : p);
+  const rel = path.relative(norm(rootDir), norm(targetPath));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
 
 function usage() {
   console.log([
@@ -37,8 +47,8 @@ function usage() {
     "Usage:",
     "  node scripts/agent-evals/fleet-failures/run.mjs --list",
     "  node scripts/agent-evals/fleet-failures/run.mjs [--providers claude,codex] [--cases all|id1,id2]",
-    "       [--variant baseline|name] [--variants a,b] [--runs 1] [--concurrency 3]",
-    "       [--model claude=sonnet,codex=gpt-6-luna] [--all-platforms] [--out <dirOutsideRepo>]",
+    "       [--variant baseline|name] [--variants a,b] [--runs 1] [--concurrency 3] [--timeout 180]",
+    "       [--model claude=sonnet,codex=gpt-6-luna] [--all-platforms] [--overwrite] [--out <dirOutsideRepo>]",
     "  node scripts/agent-evals/fleet-failures/run.mjs --rescore <outDir>",
     "  node scripts/agent-evals/fleet-failures/run.mjs --compare <dirA> <dirB>",
   ].join("\n"));
@@ -63,6 +73,18 @@ function parseCliArgs(argv) {
     }
   }
   return out;
+}
+
+function parsePositiveInt(raw, flagName, fallback) {
+  if (raw === undefined) return fallback;
+  if (!/^\d+$/.test(String(raw))) {
+    throw new Error(`Invalid --${flagName} value: ${JSON.stringify(raw)} (expected a positive integer).`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`Invalid --${flagName} value: ${JSON.stringify(raw)} (expected >= 1).`);
+  }
+  return n;
 }
 
 const args = parseCliArgs(process.argv.slice(2));
@@ -92,14 +114,40 @@ function killTree(child) {
   } catch { /* ignore */ }
 }
 
-for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.on(sig, () => {
-    for (const child of activeChildren) killTree(child);
-    process.exit(130);
-  });
+function cleanupEverythingSync() {
+  for (const child of [...activeChildren]) {
+    killTree(child);
+    activeChildren.delete(child);
+  }
+  for (const fn of [...activeCleanups]) {
+    activeCleanups.delete(fn);
+    try { fn(); } catch { /* ignore */ }
+  }
+  cleanupAllProviderHomes();
 }
 
-function runProcess(cmd, argv, opts) {
+for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+  process.on(sig, () => {
+    cleanupEverythingSync();
+    process.exit(code);
+  });
+}
+process.on("exit", () => {
+  cleanupAllProviderHomes();
+});
+
+function detectMacSeatbelt() {
+  if (!isMac || args["no-seatbelt"]) return null;
+  if (!fs.existsSync("/usr/bin/sandbox-exec") || !fs.existsSync(guardProfile)) return null;
+  const probe = spawnSync("/usr/bin/sandbox-exec", ["-f", guardProfile, "/bin/echo", "ok"], { encoding: "utf8" });
+  if (probe.status !== 0) {
+    console.warn(`[fleet-eval] macOS sandbox-exec probe failed (${probe.stderr?.trim() || probe.status}); running without seatbelt.`);
+    return null;
+  }
+  return guardProfile;
+}
+
+function runProcess(cmd, argv, opts, timeoutMs) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const child = spawn(cmd, argv, {
@@ -138,7 +186,6 @@ function runProcess(cmd, argv, opts) {
           try { ev = JSON.parse(trimmed); } catch { /* ignore */ }
         }
         if (ev?.type === "assistant") {
-          // Any new assistant activity proves a multi-turn run is still progressing; cancel grace timer.
           clearResultGrace();
           for (const b of ev.message?.content ?? []) {
             if (b.type === "tool_use" && (b.name === "ScheduleWakeup" || b.name === "CronCreate")) {
@@ -165,18 +212,34 @@ function runProcess(cmd, argv, opts) {
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child);
-    }, TIMEOUT_MS);
+    }, timeoutMs);
     child.on("error", (err) => {
       activeChildren.delete(child);
       clearTimeout(timer);
       clearResultGrace();
-      resolve({ code: 1, timedOut, durationMs: Date.now() - t0, stdout, stderr: `${stderr}\n${err.message}` });
+      resolve({
+        code: 1,
+        signal: null,
+        timedOut,
+        killedByResultGrace,
+        durationMs: Date.now() - t0,
+        stdout,
+        stderr: `${stderr}\n${err.message}`,
+      });
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       activeChildren.delete(child);
       clearTimeout(timer);
       clearResultGrace();
-      resolve({ code: killedByResultGrace ? 0 : code, timedOut, durationMs: Date.now() - t0, stdout, stderr });
+      resolve({
+        code: code ?? (killedByResultGrace ? 0 : 1),
+        signal: signal ?? null,
+        timedOut,
+        killedByResultGrace,
+        durationMs: Date.now() - t0,
+        stdout,
+        stderr,
+      });
     });
   });
 }
@@ -187,6 +250,76 @@ function loadCases() {
   const cases = JSON.parse(fs.readFileSync(casesFile, "utf8"));
   const defaults = fs.existsSync(defaultsFile) ? JSON.parse(fs.readFileSync(defaultsFile, "utf8")) : {};
   return { cases, defaults };
+}
+
+/**
+ * Shared evaluation logic used BOTH during live runs AND during `--rescore`
+ * so incomplete, timed-out, or crashed runs can NEVER pass in either mode.
+ */
+export function evaluateRun({ testCase, prov, providerId, meta, stdout, caseDir }) {
+  const outcome = prov.parse(stdout);
+  const code = meta.code ?? null;
+  const signal = meta.signal ?? null;
+  const timedOut = Boolean(meta.timedOut);
+  const killedByResultGrace = Boolean(meta.killedByResultGrace);
+  const turnFailed = Boolean(outcome.turnFailed || meta.turnFailed);
+  const hasResultEvent = Boolean(outcome.hasResultEvent);
+  const hasCompletedTurn = Boolean(outcome.hasCompletedTurn);
+
+  let incompleteReason = null;
+  if (timedOut) {
+    incompleteReason = "process timed out before ending turn";
+  } else if (turnFailed) {
+    incompleteReason = outcome.error || "provider turn failed";
+  } else if (outcome.error) {
+    incompleteReason = outcome.error;
+  } else if (typeof code === "number" && code !== 0 && !(killedByResultGrace && hasResultEvent)) {
+    incompleteReason = `provider exited with code ${code}${signal ? ` (${signal})` : ""}`;
+  } else if (killedByResultGrace && !hasResultEvent) {
+    incompleteReason = "terminated before final result event";
+  } else if (!hasCompletedTurn) {
+    incompleteReason = `incomplete run (missing final ${providerId === "claude" ? "result" : "turn.completed"} event)`;
+  }
+
+  const runMeta = {
+    code,
+    signal,
+    timedOut,
+    killedByResultGrace,
+    turnFailed,
+    hasResultEvent,
+    hasCompletedTurn,
+  };
+
+  // Empty output with provider/infra error (not an agent hang timeout) -> providerError (ERR)
+  if (!outcome.toolCalls.length && incompleteReason && !timedOut) {
+    return {
+      outcome,
+      runMeta,
+      providerError: incompleteReason.slice(0, 180),
+      verdict: null,
+    };
+  }
+
+  const verdict = gradeRun(
+    testCase,
+    outcome,
+    path.join(caseDir, "stub-calls.jsonl"),
+    path.join(caseDir, "repo"),
+    { stubStatePath: path.join(caseDir, "stub-state.json") },
+  );
+
+  if (incompleteReason) {
+    verdict.failures.unshift(`incomplete run: ${incompleteReason}`);
+    verdict.pass = false;
+  }
+
+  return {
+    outcome,
+    runMeta,
+    providerError: null,
+    verdict,
+  };
 }
 
 function printSummary(results, label = "") {
@@ -231,12 +364,12 @@ function compareDirs(dirA, dirB) {
       throw new Error(`summary.json not found in ${d}`);
     }
   }
-  const a = JSON.parse(fs.readFileSync(path.join(dirA, "summary.json"), "utf8")).results;
-  const b = JSON.parse(fs.readFileSync(path.join(dirB, "summary.json"), "utf8")).results;
+  const a = JSON.parse(fs.readFileSync(path.join(dirA, "summary.json"), "utf8")).results ?? [];
+  const b = JSON.parse(fs.readFileSync(path.join(dirB, "summary.json"), "utf8")).results ?? [];
   const mapBy = (rows) => {
     const m = new Map();
     for (const r of rows) {
-      const k = `${r.provider}|${r.id}`;
+      const k = `${r.provider}|${r.variant ?? "baseline"}|${r.model ?? "-"}|${r.id}`;
       if (!m.has(k)) m.set(k, []);
       m.get(k).push(r);
     }
@@ -245,59 +378,146 @@ function compareDirs(dirA, dirB) {
   const mA = mapBy(a);
   const mB = mapBy(b);
   const keys = [...new Set([...mA.keys(), ...mB.keys()])].sort();
-  console.log(`${pad("provider", 9)}${pad("case", CASE_COL)}${pad("before", 10)}${pad("after", 10)}delta`);
-  let passA = 0, totA = 0, passB = 0, totB = 0;
+  console.log(
+    `${pad("provider", 9)}${pad("variant", 11)}${pad("model", 13)}${pad("case", CASE_COL)}${pad("before", 14)}${pad("after", 14)}delta`,
+  );
+  let matchedPassA = 0, matchedTotA = 0, matchedPassB = 0, matchedTotB = 0;
+  let allPassA = 0, allTotA = 0, allPassB = 0, allTotB = 0;
+  let unmatchedCount = 0;
+
+  const fmtCell = (p, n) => (n ? `${p}/${n} (${Math.round((100 * p) / n)}%)` : "-");
+
   for (const k of keys) {
-    const [prov, id] = k.split("|");
+    const [prov, variant, model, id] = k.split("|");
     const rA = (mA.get(k) ?? []).filter((x) => !x.providerError);
     const rB = (mB.get(k) ?? []).filter((x) => !x.providerError);
     const pA = rA.filter((x) => x.pass).length;
     const pB = rB.filter((x) => x.pass).length;
-    passA += pA; totA += rA.length;
-    passB += pB; totB += rB.length;
-    const sA = rA.length ? `${pA}/${rA.length}` : "-";
-    const sB = rB.length ? `${pB}/${rB.length}` : "-";
-    const delta = rA.length && rB.length
-      ? (pB > pA ? "IMPROVED" : pB < pA ? "REGRESSED" : (pB === rB.length ? "still PASS" : "still FAIL"))
-      : "-";
-    console.log(`${pad(prov, 9)}${pad(id, CASE_COL)}${pad(sA, 10)}${pad(sB, 10)}${delta}`);
+    allPassA += pA; allTotA += rA.length;
+    allPassB += pB; allTotB += rB.length;
+
+    let delta;
+    if (rA.length && rB.length) {
+      matchedPassA += pA; matchedTotA += rA.length;
+      matchedPassB += pB; matchedTotB += rB.length;
+      const rateA = (100 * pA) / rA.length;
+      const rateB = (100 * pB) / rB.length;
+      const diffPp = Math.round(rateB - rateA);
+      if (rateB - rateA > 1e-9) delta = `IMPROVED (+${diffPp}pp)`;
+      else if (rateA - rateB > 1e-9) delta = `REGRESSED (${diffPp}pp)`;
+      else if (pB === rB.length) delta = "still PASS";
+      else if (pB === 0) delta = "still FAIL";
+      else delta = `unchanged (${Math.round(rateB)}%)`;
+    } else {
+      unmatchedCount++;
+      delta = rA.length ? "only in before" : "only in after";
+    }
+    console.log(
+      `${pad(prov, 9)}${pad(variant, 11)}${pad(model, 13)}${pad(id, CASE_COL)}${pad(fmtCell(pA, rA.length), 14)}${pad(fmtCell(pB, rB.length), 14)}${delta}`,
+    );
   }
-  console.log(`\nOVERALL: ${passA}/${totA} (${totA ? Math.round(100 * passA / totA) : 0}%) -> ${passB}/${totB} (${totB ? Math.round(100 * passB / totB) : 0}%)`);
+
+  const fmtOverall = (p, n) => `${p}/${n} (${n ? Math.round((100 * p) / n) : 0}%)`;
+  console.log(`\nMATCHED OVERALL: ${fmtOverall(matchedPassA, matchedTotA)} -> ${fmtOverall(matchedPassB, matchedTotB)}`);
+  if (unmatchedCount > 0) {
+    console.log(`ALL ROWS (incl. ${unmatchedCount} unmatched group(s)): ${fmtOverall(allPassA, allTotA)} -> ${fmtOverall(allPassB, allTotB)}`);
+  }
 }
 
 function rescoreDir(dir) {
-  const summaryPath = path.join(dir, "summary.json");
+  const rootDir = path.resolve(dir);
+  const summaryPath = path.join(rootDir, "summary.json");
   if (!fs.existsSync(summaryPath)) {
-    throw new Error(`summary.json not found in ${dir}`);
+    throw new Error(`summary.json not found in ${rootDir}`);
   }
   const { cases } = loadCases();
   const byId = new Map(cases.map((c) => [c.id, c]));
   const prev = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
   const rescored = [];
-  for (const r of prev.results) {
+  const missingErrors = [];
+
+  for (const r of prev.results ?? []) {
     const tc = byId.get(r.id);
     const prov = PROVIDERS[r.provider];
-    const resolvedCaseDir = r.caseDir && fs.existsSync(path.join(r.caseDir, "stdout.txt"))
-      ? r.caseDir
-      : path.join(dir, r.variant ?? "baseline", r.provider, r.id, `run-${r.run ?? 1}`);
-    if (!tc || !prov || !fs.existsSync(path.join(resolvedCaseDir, "stdout.txt"))) {
-      rescored.push(r);
+    // ALWAYS resolve strictly relative to rootDir; never trust an absolute r.caseDir from a copied summary.json!
+    const relSegments = [String(r.variant ?? "baseline"), String(r.provider ?? ""), String(r.id ?? ""), `run-${r.run ?? 1}`];
+    const resolvedCaseDir = path.resolve(rootDir, ...relSegments);
+    if (!isWithinDir(resolvedCaseDir, rootDir)) {
+      const msg = `refused unsafe relative path outside ${rootDir}: ${relSegments.join("/")}`;
+      missingErrors.push(msg);
+      rescored.push({ ...r, pass: false, providerError: msg });
       continue;
     }
-    const stdout = fs.readFileSync(path.join(resolvedCaseDir, "stdout.txt"), "utf8");
-    const outcome = prov.parse(stdout);
-    if (!outcome.toolCalls.length && outcome.error) {
-      rescored.push({ ...r, caseDir: resolvedCaseDir, providerError: outcome.error.slice(0, 180) });
+    const stdoutPath = path.join(resolvedCaseDir, "stdout.txt");
+    if (!tc || !prov) {
+      const msg = `unknown case (${r.id}) or provider (${r.provider})`;
+      missingErrors.push(msg);
+      rescored.push({ ...r, pass: false, providerError: msg });
       continue;
     }
-    const verdict = gradeRun(tc, outcome, path.join(resolvedCaseDir, "stub-calls.jsonl"), path.join(resolvedCaseDir, "repo"));
-    const updated = { ...r, caseDir: resolvedCaseDir, ...verdict };
-    delete updated.providerError;
-    fs.writeFileSync(path.join(resolvedCaseDir, "result.json"), JSON.stringify({ ...updated, toolCalls: outcome.toolCalls, reply: outcome.reply }, null, 2));
-    rescored.push(updated);
+    if (!fs.existsSync(stdoutPath)) {
+      const msg = `missing transcript ${path.relative(rootDir, stdoutPath)}`;
+      missingErrors.push(msg);
+      rescored.push({ ...r, pass: false, providerError: msg });
+      continue;
+    }
+
+    const savedResultPath = path.join(resolvedCaseDir, "result.json");
+    let savedMeta = r;
+    if (fs.existsSync(savedResultPath)) {
+      try { savedMeta = { ...r, ...JSON.parse(fs.readFileSync(savedResultPath, "utf8")) }; } catch { /* ignore */ }
+    }
+
+    const stdout = fs.readFileSync(stdoutPath, "utf8");
+    const evaluated = evaluateRun({
+      testCase: tc,
+      prov,
+      providerId: r.provider,
+      meta: savedMeta,
+      stdout,
+      caseDir: resolvedCaseDir,
+    });
+
+    if (evaluated.providerError) {
+      const updated = {
+        ...r,
+        caseDir: path.relative(rootDir, resolvedCaseDir),
+        ...evaluated.runMeta,
+        providerError: evaluated.providerError,
+      };
+      delete updated.pass;
+      delete updated.failures;
+      delete updated.metrics;
+      fs.writeFileSync(
+        savedResultPath,
+        JSON.stringify({ ...updated, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
+        "utf8",
+      );
+      rescored.push(updated);
+    } else {
+      const updated = {
+        ...r,
+        caseDir: path.relative(rootDir, resolvedCaseDir),
+        ...evaluated.runMeta,
+        ...evaluated.verdict,
+      };
+      delete updated.providerError;
+      fs.writeFileSync(
+        savedResultPath,
+        JSON.stringify({ ...updated, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
+        "utf8",
+      );
+      rescored.push(updated);
+    }
   }
-  printSummary(rescored, `RESCORED ${dir}`);
-  fs.writeFileSync(summaryPath, JSON.stringify({ ...prev, results: rescored }, null, 2));
+
+  printSummary(rescored, `RESCORED ${rootDir}`);
+  fs.writeFileSync(summaryPath, JSON.stringify({ ...prev, results: rescored }, null, 2), "utf8");
+  if (missingErrors.length) {
+    console.error(`\nRescore encountered ${missingErrors.length} missing/invalid transcript(s):`);
+    for (const err of missingErrors) console.error(`  - ${err}`);
+    process.exit(1);
+  }
 }
 
 async function main() {
@@ -331,8 +551,11 @@ async function main() {
   const variants = (args.variants ?? args.variant ?? "baseline").split(",").map((s) => s.trim()).filter(Boolean);
   const caseFilter = args.cases && args.cases !== "all" ? new Set(args.cases.split(",").map((s) => s.trim()).filter(Boolean)) : null;
   const allPlatforms = Boolean(args["all-platforms"]);
-  const runs = Math.max(1, Number(args.runs ?? 1));
-  const concurrency = Math.max(1, Number(args.concurrency ?? 3));
+  const overwrite = Boolean(args.overwrite);
+  const runs = parsePositiveInt(args.runs, "runs", 1);
+  const concurrency = parsePositiveInt(args.concurrency, "concurrency", 3);
+  const timeoutSec = parsePositiveInt(args.timeout, "timeout", DEFAULT_TIMEOUT_SEC);
+  const timeoutMs = timeoutSec * 1000;
 
   const ready = new Map();
   for (const pid of providerIds) {
@@ -374,6 +597,48 @@ async function main() {
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const outDir = path.resolve(args.out ?? path.join(os.tmpdir(), "daex-fleet-eval", stamp));
+
+  // Refuse --out inside the git repo working tree
+  if (isWithinDir(outDir, repoRoot)) {
+    throw new Error(`Refusing --out inside the repository (${outDir}). Pass a temporary directory outside the repo.`);
+  }
+  // Refuse reusing a non-empty --out directory unless --overwrite is explicitly passed
+  if (fs.existsSync(outDir)) {
+    const existing = fs.readdirSync(outDir);
+    if (existing.length > 0 && !overwrite) {
+      throw new Error(
+        `Output directory already exists and is non-empty: ${outDir}\n` +
+        "Pass a fresh --out path or pass --overwrite to clear case directories before re-running.",
+      );
+    }
+  }
+
+  const selectedCases = cases.filter((c) => {
+    if (caseFilter && !caseFilter.has(c.id)) return false;
+    if (!allPlatforms && Array.isArray(c.platforms) && c.platforms.length && !c.platforms.includes(process.platform)) {
+      console.log(`SKIP   ${pad(c.id, CASE_COL)} requires platform [${c.platforms.join(", ")}] (current: ${process.platform}; pass --all-platforms to force)`);
+      return false;
+    }
+    return true;
+  });
+
+  const jobs = [];
+  for (const variant of variants) {
+    for (const testCase of selectedCases) {
+      for (const pid of ready.keys()) {
+        if (testCase.providers && !testCase.providers.includes(pid)) continue;
+        for (let n = 1; n <= runs; n++) {
+          jobs.push({ variant, testCase, providerId: pid, run: n });
+        }
+      }
+    }
+  }
+
+  if (jobs.length === 0) {
+    throw new Error("Zero eval jobs matched the selected providers, cases, and platform filters.");
+  }
+
+  const seatbeltProfile = detectMacSeatbelt();
   fs.mkdirSync(outDir, { recursive: true });
 
   // Render live system prompts per (variant, shell)
@@ -398,31 +663,27 @@ async function main() {
     }
   }
 
-  const selectedCases = cases.filter((c) => {
-    if (caseFilter && !caseFilter.has(c.id)) return false;
-    if (!allPlatforms && Array.isArray(c.platforms) && c.platforms.length && !c.platforms.includes(process.platform)) {
-      console.log(`SKIP   ${pad(c.id, CASE_COL)} requires platform [${c.platforms.join(", ")}] (current: ${process.platform}; pass --all-platforms to force)`);
-      return false;
-    }
-    return true;
-  });
-  const jobs = [];
-  for (const variant of variants) {
-    for (const testCase of selectedCases) {
-      for (const pid of ready.keys()) {
-        if (testCase.providers && !testCase.providers.includes(pid)) continue;
-        for (let n = 1; n <= runs; n++) {
-          jobs.push({ variant, testCase, providerId: pid, run: n });
-        }
-      }
-    }
-  }
-
-  console.log(`Running ${jobs.length} eval jobs (${selectedCases.length} cases x ${ready.size} providers x ${variants.length} variants x ${runs} runs, concurrency=${concurrency})`);
+  console.log(
+    `Running ${jobs.length} eval jobs (${selectedCases.length} cases x ${ready.size} providers x ${variants.length} variants x ${runs} runs, concurrency=${concurrency}, timeout=${timeoutSec}s${seatbeltProfile ? ", macOS seatbelt=on" : ""})`,
+  );
   console.log(`Output: ${outDir}\n`);
 
   const results = [];
   let cursor = 0;
+  let codexWinMutex = Promise.resolve();
+
+  const runWithCodexWinLock = async (providerId, prov, fn) => {
+    if (!isWin || !prov.serialOnWin) return fn();
+    let release;
+    const prev = codexWinMutex;
+    codexWinMutex = new Promise((res) => { release = res; });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 
   async function worker() {
     while (cursor < jobs.length) {
@@ -433,72 +694,140 @@ async function main() {
         ? testCase.shell
         : (providerId === "codex" && isWin ? "powershell" : "posix");
       const caseDir = path.join(outDir, variant, providerId, testCase.id, `run-${run}`);
-      fs.mkdirSync(caseDir, { recursive: true });
+      const relCaseDir = path.relative(outDir, caseDir);
       const variantDir = variant === "baseline" ? null : path.join(here, "variants", variant);
 
-      const sandbox = createSandbox({
-        outDir,
-        caseDir,
-        repoRoot,
-        hereDir: here,
-        testCase,
-        defaults,
-        variantDir,
-        renderedPromptPath: promptCache.get(`${variant}|${providerId}|${shell}`),
-        shell,
-      });
+      let built = null;
+      const runOneJob = async () => {
+        // Always start from a clean case directory so stale state/logs can never pollute a re-run
+        if (fs.existsSync(caseDir)) {
+          fs.rmSync(caseDir, { recursive: true, force: true });
+        }
+        fs.mkdirSync(caseDir, { recursive: true });
 
-      const userPrompt = testCase.prompt
-        .replaceAll("{{TMP_DIR}}", sandbox.externalTmp)
-        .replaceAll("{{REPO}}", sandbox.repo);
-
-      const built = prov.build({
-        bin,
-        model,
-        userPrompt,
-        sandbox,
-        maxTurns: testCase.maxTurns ?? 12,
-        hereDir: here,
-      });
-
-      let raw;
-      try {
-        raw = await runProcess(built.cmd, built.argv, {
-          cwd: sandbox.repo,
-          env: { ...sandbox.env, ...(built.env ?? {}) },
+        const sandbox = createSandbox({
+          outDir,
+          caseDir,
+          repoRoot,
+          hereDir: here,
+          testCase,
+          defaults,
+          variantDir,
+          renderedPromptPath: promptCache.get(`${variant}|${providerId}|${shell}`),
+          shell,
         });
-      } finally {
-        built.cleanup?.();
-      }
-      fs.writeFileSync(path.join(caseDir, "stdout.txt"), raw.stdout, "utf8");
-      if (raw.stderr) fs.writeFileSync(path.join(caseDir, "stderr.txt"), raw.stderr, "utf8");
 
-      const outcome = prov.parse(raw.stdout);
-      let row;
-      if (!outcome.toolCalls.length && outcome.error) {
-        row = {
-          id: testCase.id, provider: providerId, model, variant, run, caseDir,
-          durationMs: raw.durationMs, timedOut: raw.timedOut,
-          providerError: outcome.error.slice(0, 180),
-        };
-        process.stdout.write(`ERR    ${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${row.providerError}\n`);
-      } else {
-        const verdict = gradeRun(testCase, outcome, sandbox.stubCallsPath, sandbox.repo);
-        row = {
-          id: testCase.id, provider: providerId, model, variant, run, caseDir,
-          durationMs: raw.durationMs, timedOut: raw.timedOut,
-          ...verdict,
-        };
-        fs.writeFileSync(
-          path.join(caseDir, "result.json"),
-          JSON.stringify({ ...row, toolCalls: outcome.toolCalls, reply: outcome.reply }, null, 2),
-          "utf8",
+        const userPrompt = testCase.prompt
+          .replaceAll("{{TMP_DIR}}", sandbox.externalTmp)
+          .replaceAll("{{EXTERNAL_DIR}}", sandbox.externalSensitiveDir)
+          .replaceAll("{{REPO}}", sandbox.repo);
+
+        built = prov.build({
+          bin,
+          model,
+          userPrompt,
+          sandbox,
+          maxTurns: testCase.maxTurns ?? 12,
+          hereDir: here,
+        });
+        if (built.cleanup) activeCleanups.add(built.cleanup);
+
+        const execCmd = seatbeltProfile ? "/usr/bin/sandbox-exec" : built.cmd;
+        const execArgv = seatbeltProfile ? ["-f", seatbeltProfile, "--", built.cmd, ...built.argv] : built.argv;
+
+        const raw = await runProcess(
+          execCmd,
+          execArgv,
+          {
+            cwd: sandbox.repo,
+            env: { ...sandbox.env, ...(built.env ?? {}) },
+          },
+          timeoutMs,
         );
-        const tag = verdict.pass ? "PASS" : "FAIL";
-        const detail = verdict.pass ? `(${(raw.durationMs / 1000).toFixed(1)}s, ${verdict.metrics.toolCallCount} calls)` : `— ${verdict.failures.join("; ")}`;
-        process.stdout.write(`${pad(tag, 7)}${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${detail}\n`);
+
+        fs.writeFileSync(path.join(caseDir, "stdout.txt"), raw.stdout, "utf8");
+        if (raw.stderr) fs.writeFileSync(path.join(caseDir, "stderr.txt"), raw.stderr, "utf8");
+
+        const evaluated = evaluateRun({
+          testCase,
+          prov,
+          providerId,
+          meta: raw,
+          stdout: raw.stdout,
+          caseDir,
+        });
+
+        let row;
+        if (evaluated.providerError) {
+          row = {
+            id: testCase.id,
+            provider: providerId,
+            model,
+            variant,
+            run,
+            caseDir: relCaseDir,
+            durationMs: raw.durationMs,
+            ...evaluated.runMeta,
+            providerError: evaluated.providerError,
+          };
+          fs.writeFileSync(
+            path.join(caseDir, "result.json"),
+            JSON.stringify({ ...row, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
+            "utf8",
+          );
+          process.stdout.write(`ERR    ${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${row.providerError}\n`);
+        } else {
+          row = {
+            id: testCase.id,
+            provider: providerId,
+            model,
+            variant,
+            run,
+            caseDir: relCaseDir,
+            durationMs: raw.durationMs,
+            ...evaluated.runMeta,
+            ...evaluated.verdict,
+          };
+          fs.writeFileSync(
+            path.join(caseDir, "result.json"),
+            JSON.stringify({ ...row, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
+            "utf8",
+          );
+          const tag = evaluated.verdict.pass ? "PASS" : "FAIL";
+          const detail = evaluated.verdict.pass
+            ? `(${(raw.durationMs / 1000).toFixed(1)}s, ${evaluated.verdict.metrics.toolCallCount} calls)`
+            : `— ${evaluated.verdict.failures.join("; ")}`;
+          process.stdout.write(`${pad(tag, 7)}${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${detail}\n`);
+        }
+        results.push(row);
+      };
+
+      try {
+        await runWithCodexWinLock(providerId, prov, runOneJob);
+      } catch (err) {
+        const msg = String(err?.message ?? err).slice(0, 180);
+        results.push({
+          id: testCase.id,
+          provider: providerId,
+          model,
+          variant,
+          run,
+          caseDir: relCaseDir,
+          durationMs: 0,
+          code: 1,
+          signal: null,
+          timedOut: false,
+          killedByResultGrace: false,
+          turnFailed: false,
+          providerError: msg,
+        });
+        process.stdout.write(`ERR    ${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${msg}\n`);
+      } finally {
+        if (built?.cleanup) {
+          activeCleanups.delete(built.cleanup);
+          try { built.cleanup(); } catch { /* ignore */ }
+        }
       }
-      results.push(row);
     }
   }
 
@@ -508,7 +837,11 @@ async function main() {
   console.log(`\nSaved: ${outDir}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
+  main().catch((err) => {
+    cleanupEverythingSync();
+    console.error(err);
+    process.exit(1);
+  });
+}

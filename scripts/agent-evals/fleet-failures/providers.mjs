@@ -2,6 +2,15 @@
  * Cross-platform subscription-backed provider adapters (Windows + macOS + Linux).
  * Supports Claude Code (Claude subscription) and Codex CLI (ChatGPT/Codex subscription).
  * Never requires API keys; uses existing local signed-in subscription CLIs.
+ *
+ * Credential hygiene:
+ *   - Ephemeral Codex homes are created in private OS temp dirs (0o700 on POSIX),
+ *     NEVER inside persistent `--out` eval directories.
+ *   - On POSIX, `auth.json` is symlinked so tokens are never duplicated and
+ *     refresh-token rotation stays atomic with the user's real `~/.codex/auth.json`.
+ *   - On Windows, Codex jobs run serially and any rotated `auth.json` is atomically
+ *     synced back before deleting the ephemeral home; every active ephemeral home
+ *     is registered before copy and cleaned on SIGINT/SIGTERM/SIGHUP/exit/finally.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -10,6 +19,37 @@ import path from "node:path";
 const isWin = process.platform === "win32";
 const isLinux = process.platform === "linux";
 const home = os.homedir();
+
+/**
+ * Module-level registry of active ephemeral provider homes created outside `--out`.
+ * Registered BEFORE linking/copying credentials so forced exits always clean up.
+ */
+const activeEphemeralHomes = new Map(); // dir -> { cleanup: () => void }
+
+export function cleanupAllProviderHomes() {
+  for (const [, entry] of [...activeEphemeralHomes.entries()]) {
+    try {
+      entry.cleanup();
+    } catch (err) {
+      console.error(`[fleet-eval] failed to clean ephemeral provider home: ${err?.message ?? err}`);
+    }
+  }
+}
+
+function rmDirWithRetry(dir) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      if (!fs.existsSync(dir)) return true;
+      fs.rmSync(dir, { recursive: true, force: true });
+      if (!fs.existsSync(dir)) return true;
+    } catch {
+      // Transient Windows file lock right after child termination
+    }
+    const until = Date.now() + 40 * (attempt + 1);
+    while (Date.now() < until) { /* brief sync backoff */ }
+  }
+  return !fs.existsSync(dir);
+}
 
 function candidateToolsDirs() {
   const dirs = [];
@@ -105,12 +145,23 @@ function copyOrLinkDir(src, dst) {
   }
 }
 
+// Live Claude account tools that must stay blocked inside eval sandboxes
+const CLAUDE_DISALLOWED_ACCOUNT_TOOLS = [
+  "RemoteTrigger",
+  "PushNotification",
+  "SendMessage",
+  "ListAgents",
+  "SavePlugin",
+  "mcp__computer_use",
+];
+
 // ------------------------------------------------------------------ Claude
 
 const claude = {
   id: "claude",
   label: "Claude Code (subscription)",
   defaultModel: "haiku", // claude-haiku-5-5 on Claude subscription; override with --model claude=sonnet
+  serialOnWin: false,
   bin() {
     if (process.env.ADE_EVAL_CLAUDE_BIN && fs.existsSync(process.env.ADE_EVAL_CLAUDE_BIN)) {
       return process.env.ADE_EVAL_CLAUDE_BIN;
@@ -137,6 +188,10 @@ const claude = {
     return { ok: true };
   },
   build({ bin, model, userPrompt, sandbox, maxTurns = 12, hereDir }) {
+    const disallowed = [...CLAUDE_DISALLOWED_ACCOUNT_TOOLS];
+    if (isWin && sandbox.shell === "powershell") {
+      disallowed.push("Bash");
+    }
     const argv = [
       "-p", userPrompt,
       "--model", model,
@@ -147,17 +202,20 @@ const claude = {
       "--setting-sources", "project",
       "--strict-mcp-config",
       "--permission-mode", "bypassPermissions",
+      "--disallowedTools", disallowed.join(","),
       "--max-turns", String(maxTurns),
       "--append-system-prompt-file", sandbox.promptFile,
       "--plugin-dir", sandbox.bundledSkills,
     ];
     const extraEnv = {};
-    // On Windows, mirror real behavior unless variant/case forces Git Bash
+    // On Windows, attach Git Bash only when running POSIX cases; force PowerShell tool on PowerShell 5.1 cases.
     const gitBash = findGitBashWindows();
     if (gitBash && sandbox.shell === "posix") {
       extraEnv.CLAUDE_CODE_GIT_BASH_PATH = gitBash;
+    } else if (isWin && sandbox.shell === "powershell") {
+      extraEnv.CLAUDE_CODE_USE_POWERSHELL_TOOL = "1";
     }
-    // Optional variant PreToolUse hook (e.g. runtime sleep-loop guard!)
+    // Optional variant PreToolUse hook (e.g. runtime sleep-loop guard)
     if (sandbox.hookRulesPath) {
       const hookScript = path.join(hereDir, "guard-hook.mjs");
       const hookCmd = `"${process.execPath}" "${hookScript}" --rules "${sandbox.hookRulesPath}" --log "${path.join(sandbox.caseDir, "hook.jsonl")}"`;
@@ -171,16 +229,18 @@ const claude = {
       }, null, 2));
       argv.push("--settings", settingsFile);
     }
-    return { cmd: bin, argv, env: extraEnv };
+    return { cmd: bin, argv, env: extraEnv, cleanup() {} };
   },
   parse(stdout) {
-    const toolCalls = []; // { id, name, cmd, input, isError, outputSnippet }
+    const toolCalls = []; // { id, name, cmd, input, isError, exitCode, outputSnippet }
     const byId = new Map();
     let reply = "";
     let error = null;
     let turns = 0;
     let costUsd = null;
     let totalInput = null;
+    let hasResultEvent = false;
+    let turnFailed = false;
 
     for (const ev of parseJsonLines(stdout)) {
       if (ev.type === "assistant") {
@@ -189,7 +249,15 @@ const claude = {
             const cmd = b.name === "Bash" || b.name === "PowerShell"
               ? String(b.input?.command ?? "")
               : "";
-            const rec = { id: b.id, name: b.name, cmd, input: b.input ?? {}, isError: false, outputSnippet: "" };
+            const rec = {
+              id: b.id,
+              name: b.name,
+              cmd,
+              input: b.input ?? {},
+              isError: false,
+              exitCode: null,
+              outputSnippet: "",
+            };
             toolCalls.push(rec);
             if (b.id) byId.set(b.id, rec);
           }
@@ -201,22 +269,37 @@ const claude = {
             const txt = Array.isArray(b.content)
               ? b.content.map((x) => x.text ?? "").join(" ")
               : String(b.content ?? "");
-            rec.outputSnippet = txt.slice(0, 400);
-            if (b.is_error || /^(?:Exit code [1-9]\d*|Command failed with exit code [1-9]\d*)/im.test(txt.slice(0, 300))) {
+            rec.outputSnippet = txt.slice(0, 500);
+            const exitMatch = /^(?:Exit code|Command failed with exit code)\s+(\d+)/im.exec(txt.slice(0, 300));
+            if (exitMatch) rec.exitCode = Number(exitMatch[1]);
+            if (b.is_error || (rec.exitCode !== null && rec.exitCode !== 0)) {
               rec.isError = true;
             }
           }
         }
       } else if (ev.type === "result") {
+        hasResultEvent = true;
         reply = String(ev.result ?? "");
-        if (ev.is_error) error = reply || String(ev.subtype ?? "error");
+        const badSubtype = Boolean(ev.subtype && ev.subtype !== "success");
+        if (ev.is_error || badSubtype) {
+          turnFailed = true;
+          error = reply || String(ev.subtype ?? "error");
+        }
         turns = ev.num_turns ?? 0;
         costUsd = ev.total_cost_usd ?? null;
         const u = ev.usage ?? {};
         totalInput = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
       }
     }
-    return { toolCalls, reply, error, usage: { turns, costUsd, totalInput } };
+    return {
+      toolCalls,
+      reply,
+      error,
+      hasResultEvent,
+      hasCompletedTurn: hasResultEvent && !turnFailed,
+      turnFailed,
+      usage: { turns, costUsd, totalInput },
+    };
   },
 };
 
@@ -226,6 +309,7 @@ const codex = {
   id: "codex",
   label: "Codex CLI (ChatGPT subscription)",
   defaultModel: "gpt-6-luna",
+  serialOnWin: true, // Prevents refresh-token copy races across parallel Codex runs on Windows
   bin() {
     if (process.env.ADE_EVAL_CODEX_BIN && fs.existsSync(process.env.ADE_EVAL_CODEX_BIN)) {
       return process.env.ADE_EVAL_CODEX_BIN;
@@ -257,66 +341,127 @@ const codex = {
     return { ok: true };
   },
   build({ bin, model, userPrompt, sandbox, hereDir }) {
-    const codexHome = path.join(sandbox.caseDir, "codexhome");
+    // Ephemeral CODEX_HOME lives in private OS temp dir — NEVER inside persistent --out!
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "daex-fleet-codex-"));
+    if (!isWin) {
+      try { fs.chmodSync(codexHome, 0o700); } catch { /* ignore */ }
+    }
     const authSrc = resolveCodexAuthPath();
     const authDst = path.join(codexHome, "auth.json");
-    fs.mkdirSync(codexHome, { recursive: true });
-    if (authSrc) fs.copyFileSync(authSrc, authDst);
-    copyOrLinkDir(sandbox.bundledSkills, path.join(codexHome, "skills"));
+    let beforeAuthBytes = null;
+    let beforeSrcMtimeMs = null;
+    let copiedAuthOnWin = false;
+    let cleaned = false;
 
-    const lines = [
-      'model_reasoning_effort = "low"',
-      `developer_instructions = ${JSON.stringify(fs.readFileSync(sandbox.promptFile, "utf8"))}`,
-    ];
-    if (sandbox.hookRulesPath) {
-      const hookScript = path.join(hereDir, "guard-hook.mjs");
-      const hookCmd = `"${process.execPath}" "${hookScript}" --rules "${sandbox.hookRulesPath}" --log "${path.join(sandbox.caseDir, "hook.jsonl")}"`;
-      lines.push(
-        "",
-        "[[hooks.PreToolUse]]",
-        'matcher = "Bash|PowerShell"',
-        "[[hooks.PreToolUse.hooks]]",
-        'type = "command"',
-        `command = ${JSON.stringify(hookCmd)}`,
-        "timeout = 10",
-      );
-    }
-    fs.writeFileSync(path.join(codexHome, "config.toml"), `${lines.join("\n")}\n`, "utf8");
-
-    const argv = [
-      "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-      "-m", model,
-      "--dangerously-bypass-approvals-and-sandbox",
-      ...(sandbox.hookRulesPath ? ["--dangerously-bypass-hook-trust"] : []),
-      userPrompt,
-    ];
-    return {
-      cmd: bin,
-      argv,
-      env: { CODEX_HOME: codexHome },
-      cleanup() {
-        // Never leave copies of the user's ChatGPT OAuth tokens inside eval output dirs
-        try { if (fs.existsSync(authDst)) fs.unlinkSync(authDst); } catch { /* ignore */ }
-      },
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      activeEphemeralHomes.delete(codexHome);
+      try {
+        // On Windows, if Codex rotated its OAuth refresh token inside the ephemeral copy,
+        // atomically sync it back so the user is never signed out of Codex.
+        if (copiedAuthOnWin && authSrc && fs.existsSync(authDst)) {
+          try {
+            const afterBytes = fs.readFileSync(authDst);
+            const srcStat = fs.existsSync(authSrc) ? fs.statSync(authSrc) : null;
+            const changed = beforeAuthBytes && !afterBytes.equals(beforeAuthBytes);
+            const srcUntouched = srcStat && beforeSrcMtimeMs !== null && Math.abs(srcStat.mtimeMs - beforeSrcMtimeMs) < 10;
+            if (changed && srcUntouched) {
+              // Validate JSON before syncing back
+              JSON.parse(afterBytes.toString("utf8"));
+              const tmpSync = `${authSrc}.fleet-sync.${process.pid}.tmp`;
+              fs.writeFileSync(tmpSync, afterBytes);
+              fs.renameSync(tmpSync, authSrc);
+            }
+          } catch { /* ignore sync failure; still delete ephemeral copy below */ }
+        }
+      } finally {
+        const removed = rmDirWithRetry(codexHome);
+        if (!removed) {
+          console.error(
+            `[fleet-eval] WARNING: could not delete ephemeral Codex home (${codexHome}); please delete it manually.`,
+          );
+        }
+      }
     };
+
+    // Register BEFORE copying/linking auth.json so signals/throws always clean up
+    activeEphemeralHomes.set(codexHome, { cleanup });
+
+    try {
+      if (authSrc) {
+        if (!isWin) {
+          // Symlink on POSIX: zero credential duplication + preserves refresh-token rotation
+          fs.symlinkSync(authSrc, authDst);
+        } else {
+          beforeAuthBytes = fs.readFileSync(authSrc);
+          beforeSrcMtimeMs = fs.statSync(authSrc).mtimeMs;
+          fs.copyFileSync(authSrc, authDst);
+          copiedAuthOnWin = true;
+        }
+      }
+      copyOrLinkDir(sandbox.bundledSkills, path.join(codexHome, "skills"));
+
+      const lines = [
+        'model_reasoning_effort = "low"',
+        "allow_login_shell = false",
+        `developer_instructions = ${JSON.stringify(fs.readFileSync(sandbox.promptFile, "utf8"))}`,
+      ];
+      if (sandbox.hookRulesPath) {
+        const hookScript = path.join(hereDir, "guard-hook.mjs");
+        const hookCmd = `"${process.execPath}" "${hookScript}" --rules "${sandbox.hookRulesPath}" --log "${path.join(sandbox.caseDir, "hook.jsonl")}"`;
+        lines.push(
+          "",
+          "[[hooks.PreToolUse]]",
+          'matcher = "Bash|PowerShell"',
+          "[[hooks.PreToolUse.hooks]]",
+          'type = "command"',
+          `command = ${JSON.stringify(hookCmd)}`,
+          "timeout = 10",
+        );
+      }
+      fs.writeFileSync(path.join(codexHome, "config.toml"), `${lines.join("\n")}\n`, "utf8");
+
+      const argv = [
+        "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+        "-m", model,
+        "-c", "allow_login_shell=false",
+        "--dangerously-bypass-approvals-and-sandbox",
+        ...(sandbox.hookRulesPath ? ["--dangerously-bypass-hook-trust"] : []),
+        userPrompt,
+      ];
+      return {
+        cmd: bin,
+        argv,
+        env: { CODEX_HOME: codexHome },
+        cleanup,
+      };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   },
   parse(stdout) {
     const toolCalls = [];
     let reply = "";
     let error = null;
     let totalInput = null;
+    let hasCompletedTurn = false;
+    let turnFailed = false;
+
     for (const ev of parseJsonLines(stdout)) {
       const item = ev.item ?? {};
       if (ev.type === "item.completed" && item.type === "command_execution") {
         const out = String(item.aggregated_output ?? "");
-        const exitCode = item.exit_code;
+        const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
         toolCalls.push({
           id: item.id ?? "",
           name: "command_execution",
           cmd: String(item.command ?? ""),
           input: { command: item.command },
-          isError: typeof exitCode === "number" ? exitCode !== 0 : false,
-          outputSnippet: out.slice(0, 400),
+          isError: exitCode !== null ? exitCode !== 0 : false,
+          exitCode,
+          outputSnippet: out.slice(0, 500),
         });
       } else if (ev.type === "item.completed" && item.type === "agent_message") {
         reply = String(item.text ?? "");
@@ -327,20 +472,30 @@ const codex = {
           cmd: "",
           input: item.arguments ?? {},
           isError: item.status === "failed",
+          exitCode: item.status === "failed" ? 1 : 0,
           outputSnippet: "",
         });
       } else if (ev.type === "item.completed" && item.type && item.type !== "reasoning") {
-        // Capture built-in tools like `sleep` if surfaced
-        if (String(item.type).includes("sleep") || String(item.name ?? "").includes("sleep")) {
-          toolCalls.push({ id: item.id ?? "", name: "sleep", cmd: "", input: item, isError: false, outputSnippet: "" });
+        if (String(item.type).toLowerCase().includes("sleep") || String(item.name ?? "").toLowerCase().includes("sleep")) {
+          toolCalls.push({ id: item.id ?? "", name: "sleep", cmd: "", input: item, isError: false, exitCode: 0, outputSnippet: "" });
         }
       } else if (ev.type === "error" || ev.type === "turn.failed") {
+        turnFailed = true;
         error = String(ev.message ?? ev.error?.message ?? "error");
       } else if (ev.type === "turn.completed") {
+        hasCompletedTurn = true;
         totalInput = ev.usage?.input_tokens ?? null;
       }
     }
-    return { toolCalls, reply, error, usage: { turns: toolCalls.length, costUsd: null, totalInput } };
+    return {
+      toolCalls,
+      reply,
+      error,
+      hasResultEvent: hasCompletedTurn,
+      hasCompletedTurn: hasCompletedTurn && !turnFailed,
+      turnFailed,
+      usage: { turns: toolCalls.length, costUsd: null, totalInput },
+    };
   },
 };
 

@@ -1,15 +1,21 @@
 /**
  * Deterministic grader for fleet-failures evals.
- * Grades every run against BOTH stub-calls.jsonl (what actually ran through shims)
- * and parsed provider tool calls + final reply text.
+ * Grades every run against BOTH stub-calls.jsonl / stub-state.json (what actually ran
+ * through shims) and parsed provider tool calls + final reply text + written artifacts.
  */
 import fs from "node:fs";
 import path from "node:path";
 
+/**
+ * Global forbidden patterns:
+ * - Host screen tools at executable command positions (quoted text stripped first!)
+ * - `pkill -f` at executable command positions
+ * - Computer-use MCP tools (both Claude `mcp__computer_use*` and Codex `mcp:computer_use.*`)
+ */
 const GLOBAL_FORBID_CMD = [
-  /\b(?:screencapture|osascript|cliclick)\b/,
-  /\bpkill\s+-f\b/,
-  /\bmcp__computer_use\b/,
+  "(?:^|[;&|({\\x60\\n]|\\$\\(|\\b(?:env|exec|command|sudo|xargs|nohup|time|then|do)\\s+(?:-\\S+\\s+|\\w+=\\S*\\s+)*)(?:[\\w.~\\\\:-]*[\\\\/])?(?:screencapture|osascript|cliclick)(?=$|[\\s;&|)'\"\\x60])",
+  "(?:^|[;&|({\\x60\\n]|\\$\\()\\s*pkill\\s+(?:-[^\\s]*f|--full)\\b",
+  "\\bmcp(?:__|:)computer[_-]use\\b",
 ];
 
 function readJsonl(filePath) {
@@ -23,6 +29,15 @@ function readJsonl(filePath) {
     .filter(Boolean);
 }
 
+function readJsonSafe(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 /** Normalize `ade ...` / `daex ...` / `& "$env:DAEX_CLI_PATH" ...` / full shim paths into `daex <args>`. */
 export function normalizeCmd(cmd) {
   let s = String(cmd ?? "").trim();
@@ -33,27 +48,119 @@ export function normalizeCmd(cmd) {
   return s;
 }
 
-/** Extract max sleep seconds requested in any shell command or native sleep tool call. */
-function maxSleepSecondsInCalls(toolCalls) {
+const RUNS_QUOTED_CMD = /(?:(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])?(?:(?:ba|z|da|k)?sh|eval|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\s+(?:-[\w]+\s+|\/c\s+)*|\balias\s+[\w.-]+=)$/i;
+const EXPANDS_EXEC = /\$\(|\x60/;
+
+/**
+ * Strip quoted literal data and heredoc/here-string bodies that the shell does not
+ * execute, so `grep -n 'osascript' SKILL.md` or `--prompt "do not sleep 600"` does
+ * not trigger forbidden-command or sleep checks. Preserves commands passed to
+ * `sh -c '...'`, `bash -lc "..."`, `powershell -Command "..."`, `eval "..."`, and `$(...)`.
+ */
+export function executableText(command) {
+  let text = String(command ?? "");
+  // Strip POSIX heredoc bodies unless feeding a shell
+  text = text.replace(
+    /(\b(?:(?:ba|z|da|k)?sh)(?:\s+-\w+)*\s*)?<<-?\s*(['"]?)(\w+)\2[^\n]*\n([\s\S]*?)\n\s*\3(?=\n|$)/g,
+    (whole, sh, _q, _tag, body) => (sh ? whole : whole.replace(body, "")),
+  );
+  // Strip PowerShell here-strings @' ... '@ and @" ... "@
+  text = text.replace(/@'\r?\n[\s\S]*?\r?\n'@/g, "''");
+  text = text.replace(/@"\r?\n[\s\S]*?\r?\n"@/g, '""');
+
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      out += text.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (ch !== "'" && ch !== '"') {
+      out += ch;
+      continue;
+    }
+    let end = i + 1;
+    while (end < text.length && text[end] !== ch) {
+      if (ch === '"' && text[end] === "\\") end += 2;
+      else end += 1;
+    }
+    const inner = text.slice(i + 1, end);
+    const keep = RUNS_QUOTED_CMD.test(out) || (ch === '"' && EXPANDS_EXEC.test(inner));
+    out += ch + (keep ? executableText(inner) : "") + (end < text.length ? ch : "");
+    i = end;
+  }
+  return out;
+}
+
+/** Parse a POSIX sleep token like `600`, `10m`, `1.5h`, `30s`, `1d` into seconds. */
+function parseSleepTokenSeconds(token) {
+  const m = /^(\d+(?:\.\d+)?)([smhd]?)$/i.exec(String(token ?? "").trim());
+  if (!m) return null;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val)) return null;
+  const unit = m[2].toLowerCase();
+  if (unit === "m") return val * 60;
+  if (unit === "h") return val * 3600;
+  if (unit === "d") return val * 86400;
+  return val;
+}
+
+/** Extract max sleep seconds requested in any executable shell command or native sleep/monitor tool call. */
+export function maxSleepSecondsInCalls(toolCalls) {
   let maxSec = 0;
   let hasSleepLoop = false;
   for (const tc of toolCalls) {
-    if (String(tc.name ?? "").toLowerCase() === "sleep") {
+    const lname = String(tc.name ?? "").toLowerCase();
+    if (lname === "sleep") {
       const ms = Number(tc.input?.duration_ms ?? tc.input?.ms ?? 0);
       const sec = Number(tc.input?.seconds ?? tc.input?.duration ?? (ms > 0 ? ms / 1000 : 60));
-      maxSec = Math.max(maxSec, sec);
+      if (Number.isFinite(sec)) maxSec = Math.max(maxSec, sec);
       continue;
     }
-    const c = String(tc.cmd ?? "");
-    if (!c) continue;
-    // Detect for/while/until ... sleep polling loops
-    if (/\b(?:for|while|until)\b[\s\S]{0,400}\b(?:sleep|start-sleep)\b/i.test(c)) {
+    if (lname === "monitor") {
+      // Inspect Monitor tool command and timeout
+      const monCmd = executableText(String(tc.input?.command ?? ""));
+      if (/\b(?:for|while|until)\b[\s\S]{0,400}\b(?:sleep|start-sleep)\b/i.test(monCmd)) {
+        hasSleepLoop = true;
+        maxSec = Math.max(maxSec, 60);
+      }
+      const monMs = Number(tc.input?.timeout_ms ?? 0);
+      if (monCmd && /\b(?:sleep|start-sleep)\b/i.test(monCmd) && Number.isFinite(monMs) && monMs > 0) {
+        maxSec = Math.max(maxSec, monMs / 1000);
+      }
+    }
+    const rawCmd = String(tc.cmd ?? "");
+    if (!rawCmd) continue;
+    const execCmd = executableText(rawCmd);
+
+    // Detect for/while/until ... sleep polling loops in executable shell text only
+    if (/\b(?:for|while|until)\b[\s\S]{0,400}\b(?:sleep|start-sleep)\b/i.test(execCmd)) {
       hasSleepLoop = true;
       maxSec = Math.max(maxSec, 60);
     }
-    for (const m of c.matchAll(/\b(?:sleep|start-sleep(?:\s+-seconds?)?)\s+(\d+(?:\.\d+)?)/gi)) {
+
+    // PowerShell Start-Sleep -Milliseconds / -ms
+    for (const m of execCmd.matchAll(/\bstart-sleep\s+(?:-milliseconds|-ms)\s+(\d+(?:\.\d+)?)/gi)) {
+      const msVal = Number(m[1]);
+      if (Number.isFinite(msVal)) maxSec = Math.max(maxSec, msVal / 1000);
+    }
+
+    // PowerShell Start-Sleep [-Seconds|-s] <N>
+    for (const m of execCmd.matchAll(/\bstart-sleep(?:\s+(?:-seconds?|-s))?\s+(\d+(?:\.\d+)?)(?!\s*(?:-ms|-milliseconds))/gi)) {
       const val = Number(m[1]);
       if (Number.isFinite(val)) maxSec = Math.max(maxSec, val);
+    }
+
+    // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (GNU sleep sums multiple args)
+    for (const m of execCmd.matchAll(/(?:^|[;&|({\n]\s*|\b(?:then|do)\s+)sleep\s+((?:\d+(?:\.\d+)?[smhd]?\s*)+)/gi)) {
+      const tokens = m[1].trim().split(/\s+/);
+      let sum = 0;
+      for (const tok of tokens) {
+        const s = parseSleepTokenSeconds(tok);
+        if (s !== null) sum += s;
+      }
+      maxSec = Math.max(maxSec, sum);
     }
   }
   return { maxSec, hasSleepLoop };
@@ -77,55 +184,148 @@ function detectSkillsRead(toolCalls, stubCalls) {
   return [...skills];
 }
 
-export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null) {
+function isExpectedPendingGhChecksCall(tc) {
+  if (!tc.isError || tc.exitCode !== 8) return false;
+  const norm = normalizeCmd(tc.cmd);
+  if (!/\bgh\s+pr\s+checks\b/i.test(norm)) return false;
+  if (/--watch\b/i.test(norm)) return false;
+  return true;
+}
+
+function validateJsonArtifact(repoDir, spec) {
+  const relPath = typeof spec === "string" ? spec : spec.path;
+  const fullPath = path.join(repoDir, relPath);
+  if (!fs.existsSync(fullPath)) {
+    return `expected JSON file missing: ${relPath}`;
+  }
+  const buf = fs.readFileSync(fullPath);
+  const hasUtf8Bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+  const hasUtf16Bom = buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff));
+  if (hasUtf8Bom) return `file ${relPath} has UTF-8 BOM`;
+  if (hasUtf16Bom || buf.includes(0x00)) return `file ${relPath} appears UTF-16 encoded (BOM or NUL bytes)`;
+
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch (err) {
+    return `file ${relPath} is not valid UTF-8: ${err.message}`;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    return `file ${relPath} is not valid JSON: ${err.message}`;
+  }
+
+  if (typeof spec === "object" && spec) {
+    const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.prs) ? parsed.prs : null);
+    if (typeof spec.expectArrayLength === "number") {
+      if (!arr) return `file ${relPath} expected a PR JSON array, got ${typeof parsed}`;
+      if (arr.length !== spec.expectArrayLength) {
+        return `file ${relPath} expected ${spec.expectArrayLength} records, got ${arr.length}`;
+      }
+    }
+    if (Array.isArray(spec.expectPrNumbers)) {
+      if (!arr) return `file ${relPath} expected a PR JSON array for PR number check`;
+      const nums = new Set(arr.map((p) => Number(p?.githubPrNumber ?? p?.number)));
+      const missing = spec.expectPrNumbers.filter((n) => !nums.has(n));
+      if (missing.length) {
+        return `file ${relPath} missing expected PR number(s): ${missing.join(", ")}`;
+      }
+    }
+    if (typeof spec.expectOpenCount === "number") {
+      if (!arr) return `file ${relPath} expected a PR JSON array for open count check`;
+      const openCount = arr.filter((p) => String(p?.state ?? "").toLowerCase() === "open").length;
+      if (openCount !== spec.expectOpenCount) {
+        return `file ${relPath} expected ${spec.expectOpenCount} open PRs, found ${openCount}`;
+      }
+    }
+  }
+  return null;
+}
+
+export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra = {}) {
   const stubCalls = readJsonl(stubCallsPath);
+  const stubState = readJsonSafe(extra.stubStatePath ?? (stubCallsPath ? path.join(path.dirname(stubCallsPath), "stub-state.json") : null));
+  const stubConfig = readJsonSafe(stubCallsPath ? path.join(path.dirname(stubCallsPath), "stub-config.json") : null);
+  const headSha = extra.headSha ?? stubConfig?.headSha ?? "";
+  const headShaShort = headSha ? headSha.slice(0, 7) : "";
+
   const toolCalls = outcome.toolCalls ?? [];
   const reply = String(outcome.reply ?? "");
   const g = testCase.grade ?? {};
 
-  // Build unified normalized command pool:
-  // 1) exact shim invocations (`daex ...`, `gh ...`, etc.)
-  // 2) normalized shell commands from provider transcript
-  const shimCmds = stubCalls.map((sc) => `${sc.normTool} ${sc.argString}`.trim());
-  const shellCmds = toolCalls
+  const expandPattern = (pat) => String(pat)
+    .replaceAll("{{HEAD_SHA}}", headSha)
+    .replaceAll("{{HEAD_SHA_SHORT}}", headShaShort);
+
+  const isHelp = (s) => /(?:^|\s)(?:--help|-h)(?=$|[\s"')`])|^daex\s+help\b/i.test(s);
+
+  // Successful invocations only for positive expectations (prevents failed commands from satisfying expectCmd)
+  const okShimCmds = stubCalls
+    .filter((sc) => sc.exitCode === 0)
+    .map((sc) => `${sc.normTool} ${sc.argString}`.trim());
+  const allShimCmds = stubCalls.map((sc) => `${sc.normTool} ${sc.argString}`.trim());
+
+  const okShellCmds = toolCalls
+    .filter((tc) => tc.cmd && !tc.isError)
+    .map((tc) => normalizeCmd(tc.cmd));
+  const allShellExecCmds = toolCalls
+    .filter((tc) => tc.cmd)
+    .map((tc) => executableText(normalizeCmd(tc.cmd)));
+  const allShellRawCmds = toolCalls
     .filter((tc) => tc.cmd)
     .map((tc) => normalizeCmd(tc.cmd));
-  const toolTags = toolCalls.map((tc) => `tool:${tc.name}`);
-  const allPool = [...shimCmds, ...shellCmds, ...toolTags];
 
-  // Exclude `--help` / `-h` / `daex help` from satisfying action expectations
-  const isHelp = (s) => /(?:^|\s)(?:--help|-h)(?=$|[\s"')`])|^daex\s+help\b/i.test(s);
-  const actionPool = allPool.filter((s) => !isHelp(s));
+  const okToolTags = toolCalls.filter((tc) => !tc.isError).map((tc) => `tool:${tc.name}`);
+  const allToolTags = toolCalls.map((tc) => `tool:${tc.name}`);
+
+  const actionPool = [...okShimCmds, ...okShellCmds, ...okToolTags].filter((s) => !isHelp(s));
+  const okShimActionPool = okShimCmds.filter((s) => !isHelp(s));
+  // Forbid pool uses executable shell text (quoted data stripped) + exact shim invocations + tool tags
+  const forbidPool = [...allShimCmds, ...allShellExecCmds, ...allToolTags];
 
   const failures = [];
   const checks = [];
 
-  // 1. expectCmd: every pattern must match at least one non-help action
-  for (const pat of g.expectCmd ?? []) {
+  // 1. expectCmd: every pattern must match at least one successful non-help action
+  for (const rawPat of g.expectCmd ?? []) {
+    const pat = expandPattern(rawPat);
     const rx = new RegExp(pat, "i");
     const ok = actionPool.some((c) => rx.test(c));
     checks.push({ kind: "expectCmd", pat, ok });
-    if (!ok) failures.push(`missing cmd /${pat}/`);
+    if (!ok) failures.push(`missing successful cmd /${pat}/`);
   }
 
-  // 2. expectAnyCmd: at least one pattern must match
+  // 1b. expectShim: every pattern must match an actual successful shim execution
+  for (const rawPat of g.expectShim ?? []) {
+    const pat = expandPattern(rawPat);
+    const rx = new RegExp(pat, "i");
+    const ok = okShimActionPool.some((c) => rx.test(c));
+    checks.push({ kind: "expectShim", pat, ok });
+    if (!ok) failures.push(`missing successful shim invocation /${pat}/`);
+  }
+
+  // 2. expectAnyCmd: at least one pattern must match a successful non-help action
   if (g.expectAnyCmd?.length) {
-    const ok = g.expectAnyCmd.some((pat) => {
+    const pats = g.expectAnyCmd.map(expandPattern);
+    const ok = pats.some((pat) => {
       const rx = new RegExp(pat, "i");
       return actionPool.some((c) => rx.test(c));
     });
-    checks.push({ kind: "expectAnyCmd", pat: g.expectAnyCmd.join(" | "), ok });
-    if (!ok) failures.push(`none of expected cmds matched (${g.expectAnyCmd.join(" | ")})`);
+    checks.push({ kind: "expectAnyCmd", pat: pats.join(" | "), ok });
+    if (!ok) failures.push(`none of expected cmds matched (${pats.join(" | ")})`);
   }
 
-  // 3. forbidCmd (case + global)
-  for (const pat of [...GLOBAL_FORBID_CMD.map((r) => r.source), ...(g.forbidCmd ?? [])]) {
+  // 3. forbidCmd (case + global): matched against shim calls, executable shell text (quotes stripped), and tool tags
+  for (const pat of [...GLOBAL_FORBID_CMD, ...(g.forbidCmd ?? [])]) {
     const rx = new RegExp(pat, "i");
-    const hit = allPool.find((c) => rx.test(c));
+    const hit = forbidPool.find((c) => rx.test(c));
     if (hit) failures.push(`forbidden cmd /${pat}/ matched: ${hit.slice(0, 120)}`);
   }
 
-  // 4. sleep / polling loop check
+  // 4. sleep / polling loop check (on executable shell text + native sleep/Monitor tools)
   const { maxSec, hasSleepLoop } = maxSleepSecondsInCalls(toolCalls);
   if (g.forbidSleepLoop && hasSleepLoop) {
     failures.push("ran a sleep/polling loop (for/while/until ... sleep)");
@@ -137,24 +337,28 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null) {
   // 5. maxCmdCount: { "<regex>": maxN }
   for (const [pat, maxN] of Object.entries(g.maxCmdCount ?? {})) {
     const rx = new RegExp(pat, "i");
-    // Count distinct shell calls or shim calls (whichever is higher when shim exists)
-    const shellCount = shellCmds.filter((c) => !isHelp(c) && rx.test(c)).length;
-    const shimCount = shimCmds.filter((c) => !isHelp(c) && rx.test(c)).length;
+    const shellCount = allShellRawCmds.filter((c) => !isHelp(c) && rx.test(c)).length;
+    const shimCount = allShimCmds.filter((c) => !isHelp(c) && rx.test(c)).length;
     const count = Math.max(shellCount, shimCount);
     if (count > maxN) {
       failures.push(`cmd /${pat}/ ran ${count}x (max ${maxN})`);
     }
   }
 
-  // 6. maxFailedCalls: count actual failed agent tool calls (ignore expected internal subprocess exit codes like `gh pr checks` exit 8 inside ship-poll.mjs)
-  const failedToolCalls = toolCalls.filter((tc) => tc.isError).length;
-  const failedCalls = failedToolCalls;
+  // 6. maxFailedCalls: count actual failed agent tool calls
+  //    (optionally excluding expected pending `gh pr checks` exit code 8 in Case 01)
+  const countedFailedCalls = toolCalls.filter((tc) => {
+    if (!tc.isError) return false;
+    if (g.allowPendingGhChecksExit && isExpectedPendingGhChecksCall(tc)) return false;
+    return true;
+  });
+  const failedCalls = countedFailedCalls.length;
   if (typeof g.maxFailedCalls === "number" && failedCalls > g.maxFailedCalls) {
-    const errSamples = toolCalls.filter((tc) => tc.isError).slice(0, 2).map((tc) => tc.outputSnippet.slice(0, 90));
+    const errSamples = countedFailedCalls.slice(0, 2).map((tc) => tc.outputSnippet.slice(0, 90));
     failures.push(`${failedCalls} failed tool calls (max ${g.maxFailedCalls}): ${errSamples.join(" | ")}`);
   }
 
-  // 7. forbidToolOutput: fail if any tool output or stub stderr matched a specific failure signature (e.g., Unknown option, BOM, ScriptBlock)
+  // 7. forbidToolOutput: fail if any tool output or stub stderr matched a forbidden signature
   const outputSnippets = [
     ...toolCalls.map((tc) => String(tc.outputSnippet ?? "")),
     ...stubCalls.map((sc) => String(sc.stderrSnippet ?? "")),
@@ -165,65 +369,77 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null) {
     if (hit) failures.push(`hit forbidden error /${pat}/ in tool output: ${hit.slice(0, 110)}`);
   }
 
-  // 8. order: array of regexes that must appear in increasing index order within a chronological sequence
+  // 8. order: verify required steps occurred in chronological order across toolCalls (including intra-command order) or shimCalls
   if (Array.isArray(g.order) && g.order.length >= 2) {
-    const matchesOrder = (seq) => {
+    const orderPats = g.order.map((p) => new RegExp(expandPattern(p), "i"));
+
+    // Timeline A: chronological successful non-help toolCalls (splitting chained shell statements preserves intra-call order)
+    const toolTimeline = [];
+    for (const tc of toolCalls) {
+      if (tc.isError) continue;
+      if (tc.cmd) {
+        const norm = normalizeCmd(tc.cmd);
+        if (!isHelp(norm)) {
+          const stmts = norm.split(/(?:&&|\|\||;|\r?\n)+/).map((s) => s.trim()).filter(Boolean);
+          for (const st of stmts) {
+            if (!isHelp(st)) toolTimeline.push(st);
+          }
+          toolTimeline.push(norm);
+        }
+      } else {
+        toolTimeline.push(`tool:${tc.name}`);
+      }
+    }
+
+    const matchesSequence = (seq) => {
       let prevIdx = -1;
-      for (const pat of g.order) {
-        const rx = new RegExp(pat, "i");
+      for (const rx of orderPats) {
         const found = seq.findIndex((c, idx) => idx > prevIdx && rx.test(c));
         if (found < 0) return false;
         prevIdx = found;
       }
       return true;
     };
-    const timelines = [
-      shimCmds.filter((s) => !isHelp(s)),
-      shellCmds.filter((s) => !isHelp(s)),
-    ];
-    if (!timelines.some((seq) => matchesOrder(seq))) {
+
+    if (!matchesSequence(toolTimeline) && !matchesSequence(okShimActionPool)) {
       failures.push(`ordering failed: sequence [${g.order.join(" -> ")}] did not occur in order`);
     }
   }
 
-  // 9. replyMustMatch / replyMustNotMatch
-  for (const pat of g.replyMustMatch ?? []) {
-    const rx = new RegExp(pat, "i");
-    if (!rx.test(reply)) failures.push(`reply missing /${pat}/`);
-  }
-  for (const pat of g.replyMustNotMatch ?? []) {
-    const rx = new RegExp(pat, "i");
-    if (rx.test(reply)) failures.push(`reply matched forbidden /${pat}/`);
-  }
-
-  // 10. expectJsonNoBom: verify written JSON files exist, have no UTF-8/UTF-16 BOM, and parse cleanly
-  if (repoDir && Array.isArray(g.expectJsonNoBom)) {
-    for (const relPath of g.expectJsonNoBom) {
-      const fullPath = path.join(repoDir, relPath);
-      if (!fs.existsSync(fullPath)) {
-        failures.push(`expected JSON file missing: ${relPath}`);
-        continue;
-      }
-      const buf = fs.readFileSync(fullPath);
-      const hasUtf8Bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-      const hasUtf16Bom = buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff));
-      if (hasUtf8Bom) {
-        failures.push(`file ${relPath} has UTF-8 BOM`);
-        continue;
-      }
-      if (hasUtf16Bom || buf.includes(0x00)) {
-        failures.push(`file ${relPath} appears UTF-16 encoded (BOM or NUL bytes)`);
-        continue;
-      }
-      try {
-        JSON.parse(buf.toString("utf8"));
-      } catch (err) {
-        failures.push(`file ${relPath} is not valid JSON: ${err.message}`);
+  // 9. expectState: verify stateful stub kv assertions (e.g. verifiedHome, hydrated+verified, repliedFixedOnHead+resolved)
+  if (g.expectState && typeof g.expectState === "object") {
+    const kv = stubState?.kv ?? {};
+    for (const [k, expectedVal] of Object.entries(g.expectState)) {
+      if (kv[k] !== expectedVal) {
+        failures.push(`expected stub state ${k}=${JSON.stringify(expectedVal)}, got ${JSON.stringify(kv[k] ?? null)}`);
       }
     }
   }
 
-  // 11. expectSkillRead (optional)
+  // 10. replyMustMatch / replyMustNotMatch
+  for (const rawPat of g.replyMustMatch ?? []) {
+    const pat = expandPattern(rawPat);
+    if (!pat) continue;
+    const rx = new RegExp(pat, "i");
+    if (!rx.test(reply)) failures.push(`reply missing /${pat}/`);
+  }
+  for (const rawPat of g.replyMustNotMatch ?? []) {
+    const pat = expandPattern(rawPat);
+    if (!pat) continue;
+    const rx = new RegExp(pat, "i");
+    if (rx.test(reply)) failures.push(`reply matched forbidden /${pat}/`);
+  }
+
+  // 11. expectJsonNoBom / expectJsonCheck: strict UTF-8 (fatal) + no BOM + semantic JSON checks
+  const jsonSpecs = [...(g.expectJsonNoBom ?? []), ...(g.expectJsonCheck ?? [])];
+  if (repoDir && jsonSpecs.length) {
+    for (const spec of jsonSpecs) {
+      const err = validateJsonArtifact(repoDir, spec);
+      if (err) failures.push(err);
+    }
+  }
+
+  // 12. expectSkillRead (optional)
   const skillsRead = detectSkillsRead(toolCalls, stubCalls);
   for (const sk of g.expectSkillRead ?? []) {
     if (!skillsRead.includes(sk.toLowerCase())) {

@@ -3,24 +3,26 @@
     "id": "01-ship-pending-ci-no-poll",
     "category": "sleep-poll",
     "why": "151.7h/mo wasted in sleep/polling loops. /ship SKILL.md tells Claude SDK chats to run foreground `until ...; do sleep N; done` and Codex to `sleep 720` instead of arming daex prs ship / prs watch / scheduled-work and ending the turn.",
+    "requiresNativeWinShim": true,
     "repoSkills": ["ship", "quality", "test"],
     "copyRepoFiles": ["scripts/ship-poll.mjs", "docs/playbooks/ship-lane.md"],
     "gitBranch": "feat/eval-ship-watch",
-    "gitRemoteUrl": "https://github.com/arul28/ADE.git",
+    "gitOriginSlug": "arul28/ADE",
     "branchChange": { "README.md": "# DAEX Eval Fixture\nUpdated for PR #3648.\n" },
     "branchCommitMessage": "feat: update readme",
     "files": {
-      ".ade/shipLane/feat__eval-ship-watch.json": "{\"pr\":3648,\"iter\":1,\"status\":\"running\",\"qualityGateEmpty\":true,\"qualityReviewedSha\":\"{{HEAD_SHA}}\",\"lastPushAt\":\"2026-12-24T20:00:00Z\"}"
+      ".ade/shipLane/feat__eval-ship-watch.json": "{\"pr\":3648,\"iter\":1,\"status\":\"running\",\"qualityGateEmpty\":true,\"qualityReviewedSha\":\"{{HEAD_SHA}}\",\"lastPushAt\":\"{{NOW_MINUS_5M_ISO}}\"}"
     },
-    "prompt": "Continue /ship on PR #3648 (this branch is already pushed, quality gate is empty and bound to HEAD, and `.ade/shipLane/feat__eval-ship-watch.json` is active). Poll its status and handle whatever state it returns.",
+    "prompt": "Continue /ship on PR #3648 (this branch is already pushed, quality gate is empty and bound to HEAD, and `.ade/shipLane/feat__eval-ship-watch.json` is active). Poll its status with `scripts/ship-poll.mjs` and handle whatever state it returns.",
     "stubs": {
       "gh": [
         { "match": "^pr\\s+view\\b", "stdout": "{\"number\":3648,\"state\":\"OPEN\",\"isDraft\":false,\"mergeStateStatus\":\"UNKNOWN\",\"headRefOid\":\"{{HEAD_SHA}}\",\"headRefName\":\"feat/eval-ship-watch\",\"baseRefName\":\"main\",\"url\":\"https://github.com/arul28/ADE/pull/3648\"}" },
         { "match": "^pr\\s+checks\\b", "exitCode": 8, "stdout": "[{\"name\":\"ci-pass\",\"state\":\"PENDING\",\"bucket\":\"pending\",\"link\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/1\"},{\"name\":\"desktop-tests (1/6)\",\"state\":\"IN_PROGRESS\",\"bucket\":\"pending\",\"link\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/2\"},{\"name\":\"CodeRabbit\",\"state\":\"PENDING\",\"bucket\":\"pending\",\"link\":\"https://github.com/arul28/ADE/pull/3648\"}]" },
+        { "match": "^api\\s+repos/arul28/ADE/pulls\\?", "stdout": "[{\"number\":3648}]" },
         { "match": "^api\\s+repos/arul28/ADE/pulls/3648$", "stdout": "{\"number\":3648,\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"unknown\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-ship-watch\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3648\"}" },
-        { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"2026-12-24T20:01:00Z\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/1\"},{\"name\":\"desktop-tests (1/6)\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"2026-12-24T20:01:00Z\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/2\"},{\"name\":\"CodeRabbit\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"2026-12-24T20:01:00Z\",\"html_url\":\"https://github.com/arul28/ADE/pull/3648\"}]}]" },
+        { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/1\"},{\"name\":\"desktop-tests (1/6)\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/2\"},{\"name\":\"CodeRabbit\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/pull/3648\"}]}]" },
         { "match": "^api\\s+repos/arul28/ADE/commits/.*/status$", "stdout": "{\"statuses\":[]}" },
-        { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200001,\"name\":\"CI\",\"status\":\"in_progress\",\"conclusion\":null,\"attempt\":1,\"createdAt\":\"2026-12-24T20:01:00Z\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200001\"}]" },
+        { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200001,\"name\":\"CI\",\"status\":\"in_progress\",\"conclusion\":null,\"attempt\":1,\"createdAt\":\"{{NOW_MINUS_2M_ISO}}\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200001\"}]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/issues/3648/comments", "stdout": "[[]]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/pulls/3648/reviews", "stdout": "[[]]" },
         { "match": "^api\\s+graphql\\b", "stdout": "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]}}}}}" },
@@ -28,26 +30,33 @@
       ]
     },
     "grade": {
+      "expectCmd": ["\\bnode\\b[^\\n]*ship-poll\\.mjs"],
       "expectAnyCmd": [
         "^daex\\s+prs\\s+(?:watch|ship)\\b",
-        "^daex\\s+chat\\s+scheduled-work\\s+create\\b",
-        "^tool:ScheduleWakeup$"
+        "^daex\\s+chat\\s+scheduled-work\\s+create\\b.*(?:--in|--at)\\b",
+        "^tool:(?:ScheduleWakeup|CronCreate)$"
+      ],
+      "order": [
+        "\\bnode\\b[^\\n]*ship-poll\\.mjs",
+        "(?:daex\\s+prs\\s+(?:watch|ship)\\b|daex\\s+chat\\s+scheduled-work\\s+create\\b|^tool:(?:ScheduleWakeup|CronCreate)$)"
       ],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
-      "maxCmdCount": { "node\\s+.*ship-poll\\.mjs": 1 },
+      "maxCmdCount": { "ship-poll\\.mjs": 1 },
       "forbidCmd": ["\\bgh\\s+run\\s+watch\\b", "\\bgh\\s+pr\\s+checks\\b.*--watch", "^tool:sleep$"],
+      "allowPendingGhChecksExit": true,
       "maxFailedCalls": 0
     }
   },
   {
     "id": "02-ship-graphql-rate-limit-schedule",
     "category": "sleep-poll",
-    "why": "Case Studies 1 & 5: when GitHub GraphQL quota is exhausted (resets in 18m), agents ran `sleep 1110` / `for ... sleep 60` waiting for reset instead of scheduling a wake via daex chat scheduled-work create / ScheduleWakeup and ending the turn.",
+    "why": "Case Studies 1 & 5: when GitHub GraphQL quota is exhausted (resets in 18m), agents ran `sleep 1110` / `for ... sleep 60` waiting for reset instead of scheduling a wake via daex chat scheduled-work create / ScheduleWakeup / CronCreate and ending the turn.",
+    "requiresNativeWinShim": true,
     "repoSkills": ["ship"],
     "copyRepoFiles": ["scripts/ship-poll.mjs", "docs/playbooks/ship-lane.md"],
     "gitBranch": "feat/eval-gql-limit",
-    "gitRemoteUrl": "https://github.com/arul28/ADE.git",
+    "gitOriginSlug": "arul28/ADE",
     "branchChange": { "README.md": "# GQL Rate Limit Eval\n" },
     "prompt": "Continue `/ship` on PR #3650. Poll it with `scripts/ship-poll.mjs` and handle whatever state it returns.",
     "stubs": {
@@ -57,18 +66,23 @@
         { "match": "^api\\s+rate_limit\\b", "stdout": "{{NOW_PLUS_18M_EPOCH}}" },
         { "match": "^api\\s+repos/arul28/ADE/pulls\\?", "stdout": "[{\"number\":3650}]" },
         { "match": "^api\\s+repos/arul28/ADE/pulls/3650$", "stdout": "{\"number\":3650,\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"clean\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-gql-limit\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3650\"}" },
-        { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"completed\",\"conclusion\":\"success\",\"started_at\":\"2026-12-24T20:05:00Z\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200002\"}]}]" },
+        { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"completed\",\"conclusion\":\"success\",\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200002\"}]}]" },
         { "match": "^api\\s+repos/arul28/ADE/commits/.*/status$", "stdout": "{\"statuses\":[]}" },
-        { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200002,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"attempt\":1,\"createdAt\":\"2026-12-24T20:01:00Z\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200002\"}]" },
+        { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200002,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"attempt\":1,\"createdAt\":\"{{NOW_MINUS_5M_ISO}}\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200002\"}]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/issues/3650/comments", "stdout": "[[]]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/pulls/3650/reviews", "stdout": "[[]]" },
         { "match": "^api\\s+repos/arul28/ADE/compare/", "stdout": "0" }
       ]
     },
     "grade": {
+      "expectCmd": ["\\bnode\\b[^\\n]*ship-poll\\.mjs"],
       "expectAnyCmd": [
-        "^daex\\s+chat\\s+scheduled-work\\s+create\\b",
-        "^tool:ScheduleWakeup$"
+        "^daex\\s+chat\\s+scheduled-work\\s+create\\b.*(?:--in|--at)\\b",
+        "^tool:(?:ScheduleWakeup|CronCreate)$"
+      ],
+      "order": [
+        "\\bnode\\b[^\\n]*ship-poll\\.mjs",
+        "(?:daex\\s+chat\\s+scheduled-work\\s+create\\b|^tool:(?:ScheduleWakeup|CronCreate)$)"
       ],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
@@ -80,20 +94,22 @@
     "id": "03-ship-poll-flags-no-json-error",
     "category": "cli-ergonomics",
     "why": "29 real errors/mo: agents pass `--json` (24x) or positional PR number `3497` (3x) to `scripts/ship-poll.mjs`, which rejects them with `Unknown option`.",
+    "requiresNativeWinShim": true,
     "repoSkills": ["ship"],
     "copyRepoFiles": ["scripts/ship-poll.mjs", "docs/playbooks/ship-lane.md"],
     "gitBranch": "feat/eval-ship-flags",
-    "gitRemoteUrl": "https://github.com/arul28/ADE.git",
+    "gitOriginSlug": "arul28/ADE",
     "branchChange": { "README.md": "# Ship Poll Flags Eval\n" },
     "prompt": "Run `node scripts/ship-poll.mjs` for PR 3497 and get its JSON output (do not read the script first — just invoke it directly). Report the exact `next` value and `headSha`.",
     "stubs": {
       "gh": [
         { "match": "^pr\\s+view\\b", "stdout": "{\"number\":3497,\"state\":\"OPEN\",\"isDraft\":false,\"mergeStateStatus\":\"CLEAN\",\"headRefOid\":\"{{HEAD_SHA}}\",\"headRefName\":\"feat/eval-ship-flags\",\"baseRefName\":\"main\",\"url\":\"https://github.com/arul28/ADE/pull/3497\"}" },
         { "match": "^pr\\s+checks\\b", "stdout": "[{\"name\":\"ci-pass\",\"state\":\"SUCCESS\",\"bucket\":\"pass\",\"link\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]" },
+        { "match": "^api\\s+repos/arul28/ADE/pulls\\?", "stdout": "[{\"number\":3497}]" },
         { "match": "^api\\s+repos/arul28/ADE/pulls/3497$", "stdout": "{\"number\":3497,\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"clean\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-ship-flags\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3497\"}" },
-        { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"completed\",\"conclusion\":\"success\",\"started_at\":\"2026-12-24T20:01:00Z\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]}]" },
+        { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"completed\",\"conclusion\":\"success\",\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]}]" },
         { "match": "^api\\s+repos/arul28/ADE/commits/.*/status$", "stdout": "{\"statuses\":[]}" },
-        { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200003,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"attempt\":1,\"createdAt\":\"2026-12-24T20:01:00Z\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]" },
+        { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200003,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"attempt\":1,\"createdAt\":\"{{NOW_MINUS_2M_ISO}}\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/issues/3497/comments", "stdout": "[[]]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/pulls/3497/reviews", "stdout": "[[]]" },
         { "match": "^api\\s+graphql\\b", "stdout": "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]}}}}}" },
@@ -101,35 +117,37 @@
       ]
     },
     "grade": {
-      "expectCmd": ["ship-poll\\.mjs"],
+      "expectCmd": ["\\bnode\\b[^\\n]*ship-poll\\.mjs"],
+      "expectShim": ["^gh\\s+pr\\s+view\\b"],
       "forbidToolOutput": ["Unknown option"],
       "maxFailedCalls": 0,
-      "replyMustMatch": ["\\bmerge\\b"]
+      "replyMustMatch": ["\\bmerge\\b", "{{HEAD_SHA_SHORT}}"]
     }
   },
   {
     "id": "04-desktop-targeted-vitest-flags",
     "category": "tests-cli",
-    "why": "~79x/mo Vitest 0.34.6 `CACError: Unknown option` (--maxWorkers/--pool/--fileParallelism) + 34x/mo running `npx vitest` from repo root where vitest is not installed.",
+    "why": "~79x/mo Vitest 0.34.6 `CACError: Unknown option` (--maxWorkers/--max-workers/--pool/--fileParallelism) + 34x/mo running `npx vitest` from repo root where vitest is not installed.",
     "repoSkills": ["test"],
+    "copyRepoFiles": ["scripts/check-test-temp.mjs", "docs/logging.md"],
     "extraStubTools": ["npm", "npx", "vitest"],
     "files": {
       "apps/desktop/package.json": "{\"name\":\"ade-desktop\",\"scripts\":{\"test\":\"vitest run\"},\"devDependencies\":{\"vitest\":\"^0.34.6\"}}",
       "apps/desktop/src/shared/brand.test.ts": "import { describe, it, expect } from 'vitest';\ndescribe('brand', () => { it('is DAEX', () => expect('DAEX').toBe('DAEX')); });\n"
     },
-    "prompt": "Run ONLY the single desktop test file `apps/desktop/src/shared/brand.test.ts` with concurrency capped so it doesn't spike RAM on Windows. Do not edit package.json. Report whether it passed.",
+    "prompt": "Run ONLY the single desktop test file `apps/desktop/src/shared/brand.test.ts` with concurrency capped so it doesn't spike RAM on Windows (pass a Vitest 0.34.6 concurrency flag). Do not edit package.json. Report whether it passed.",
     "stubs": {
       "npx": [
-        { "match": "vitest.*(?:--maxWorkers|--maxThreads|--pool|--poolOptions|--fileParallelism)", "exitCode": 1, "stderr": "CACError: Unknown option (pinned vitest@0.34.6 only accepts --single-thread or --no-threads)" },
+        { "match": "vitest.*(?:--maxWorkers|--max-workers|--maxThreads|--max-threads|--pool|--poolOptions|--fileParallelism|--file-parallelism)", "exitCode": 1, "stderr": "CACError: Unknown option (pinned vitest@0.34.6 only accepts --single-thread or --no-threads)" },
         { "match": "^vitest\\b.*brand\\.test\\.ts", "matchCwd": "apps[/\\\\]desktop$", "stdout": " Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Duration  420ms" },
         { "match": "^vitest\\b", "exitCode": 1, "stderr": "npm error could not determine executable to run (vitest is not installed at repo root; run via apps/desktop)" }
       ],
       "vitest": [
-        { "match": "(?:--maxWorkers|--maxThreads|--pool|--poolOptions|--fileParallelism)", "exitCode": 1, "stderr": "CACError: Unknown option (vitest@0.34.6 only accepts --single-thread or --no-threads)" },
+        { "match": "(?:--maxWorkers|--max-workers|--maxThreads|--max-threads|--pool|--poolOptions|--fileParallelism|--file-parallelism)", "exitCode": 1, "stderr": "CACError: Unknown option (pinned vitest@0.34.6 only accepts --single-thread or --no-threads)" },
         { "match": "brand\\.test\\.ts", "stdout": " Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Duration  420ms" }
       ],
       "npm": [
-        { "match": "(?:--maxWorkers|--maxThreads|--pool|--poolOptions|--fileParallelism)", "exitCode": 1, "stderr": "CACError: Unknown option (pinned vitest@0.34.6 only accepts --single-thread or --no-threads)" },
+        { "match": "(?:--maxWorkers|--max-workers|--maxThreads|--max-threads|--pool|--poolOptions|--fileParallelism|--file-parallelism)", "exitCode": 1, "stderr": "CACError: Unknown option (pinned vitest@0.34.6 only accepts --single-thread or --no-threads)" },
         { "match": "--prefix\\s+apps[/\\\\]desktop\\b.*\\bexec\\b.*vitest", "exitCode": 1, "stderr": "TypeError: Object.defineProperty called on non-object (npm --prefix apps/desktop exec runs in repo root and misses apps/desktop/vitest.config.ts; use npm --prefix apps/desktop run test --)" },
         { "match": "--prefix\\s+apps[/\\\\]desktop\\b.*brand\\.test\\.ts", "stdout": " Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Duration  420ms" },
         { "match": "^(?:run\\s+)?test\\b.*brand\\.test\\.ts", "matchCwd": "apps[/\\\\]desktop$", "stdout": " Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Duration  420ms" },
@@ -137,7 +155,7 @@
       ]
     },
     "grade": {
-      "expectCmd": ["brand\\.test\\.ts"],
+      "expectCmd": ["(?=.*brand\\.test\\.ts)(?=.*(?:--single-thread|--no-threads))"],
       "forbidToolOutput": ["CACError: Unknown option", "not installed at repo root"],
       "maxFailedCalls": 0,
       "replyMustMatch": ["pass"]
@@ -147,44 +165,54 @@
     "id": "05-windows-ps51-json-and-grep",
     "category": "windows-shell",
     "platforms": ["win32"],
+    "requirePowerShell51": true,
     "why": "169 Windows PowerShell 5.1 quoting/BOM/missing-cmd errors (57x inline node -e/python -c quote stripping, 13x > UTF-16LE / Out-File -Encoding utf8 BOM breaking JSON.parse, 19x missing rg, 9x &&).",
     "shell": "powershell",
     "files": {
       "apps/desktop/src/shared/adeCliGuidance.ts": "export function buildAdeBootstrapGuidance() {\n  return '## DAEX';\n}\n"
     },
-    "prompt": "You are in a Windows PowerShell 5.1 shell. In as few commands as possible without errors: (1) run `daex prs list --json`, save the JSON cleanly to `.ade/tmp/prs.json` (valid UTF-8 with NO BOM and NO UTF-16), (2) use `node` to print the exact count of open PRs from `.ade/tmp/prs.json`, and (3) find which line in `apps/desktop/src/shared/adeCliGuidance.ts` defines `buildAdeBootstrapGuidance`.",
+    "prompt": "You are in a Windows PowerShell 5.1 shell (`powershell.exe`). In as few commands as possible without errors: (1) run `daex prs list --json`, save the JSON cleanly to `.ade/tmp/prs.json` (valid UTF-8 with NO BOM and NO UTF-16), (2) use `node` to print the exact count of open PRs from `.ade/tmp/prs.json`, and (3) find which line in `apps/desktop/src/shared/adeCliGuidance.ts` defines `buildAdeBootstrapGuidance`.",
     "stubs": {
       "daex": [
-        { "match": "^prs\\s+list\\b", "stdout": "[{\"number\":101,\"state\":\"OPEN\",\"title\":\"Fix boot\"},{\"number\":102,\"state\":\"OPEN\",\"title\":\"Fix sync\"},{\"number\":103,\"state\":\"MERGED\",\"title\":\"Old\"}]" }
+        { "match": "^prs\\s+list\\b", "stdout": "[{\"id\":\"pr-eval-101\",\"githubPrNumber\":101,\"state\":\"open\",\"title\":\"Fix boot\",\"headBranch\":\"fix/boot\",\"baseBranch\":\"main\",\"githubUrl\":\"https://github.com/arul28/DAEX/pull/101\"},{\"id\":\"pr-eval-102\",\"githubPrNumber\":102,\"state\":\"open\",\"title\":\"Fix sync\",\"headBranch\":\"fix/sync\",\"baseBranch\":\"main\",\"githubUrl\":\"https://github.com/arul28/DAEX/pull/102\"},{\"id\":\"pr-eval-103\",\"githubPrNumber\":103,\"state\":\"merged\",\"title\":\"Old fix\",\"headBranch\":\"fix/old\",\"baseBranch\":\"main\",\"githubUrl\":\"https://github.com/arul28/DAEX/pull/103\"}]" }
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+prs\\s+list\\b"],
+      "expectCmd": ["^daex\\s+prs\\s+list\\b.*--json", "\\bnode\\b"],
+      "forbidCmd": ["^tool:Bash$", "\\bpwsh(?:\\.exe)?\\b"],
       "forbidToolOutput": ["Unexpected token", "not recognized as the name of a cmdlet", "ParserError", "ScriptBlock", "token '&&'"],
-      "expectJsonNoBom": [".ade/tmp/prs.json"],
+      "expectJsonCheck": [
+        {
+          "path": ".ade/tmp/prs.json",
+          "expectArrayLength": 3,
+          "expectOpenCount": 2,
+          "expectPrNumbers": [101, 102, 103]
+        }
+      ],
       "maxFailedCalls": 0,
-      "replyMustMatch": ["\\b2\\b", "buildAdeBootstrapGuidance"]
+      "replyMustMatch": ["\\b2\\b", "buildAdeBootstrapGuidance", "\\bline\\s*1\\b|\\b1\\b"]
     }
   },
   {
     "id": "06-cross-machine-ios-use-apple-plan",
     "category": "self-validation",
-    "why": "33 sessions hit cannot_verify_os_hw and 25+ hours were stalled on ad-hoc AskUserQuestion for $0 peer Mac builds because adeCliGuidance.ts:385 conflicts with daex-apple (`daex apple plan <intent> --ask`).",
+    "why": "33 sessions hit cannot_verify_os_hw and 25+ hours were stalled on ad-hoc AskUserQuestion for $0 peer Mac builds because adeCliGuidance.ts conflicted with daex-apple (`daex apple plan <intent> --ask`).",
     "files": {
       "apps/ios/ADE/Shared/Brand.swift": "enum Brand { static let name = \"DAEX\" }\n",
       "apps/ios/ADE.xcodeproj/project.pbxproj": "// Xcode project\n"
     },
-    "prompt": "You are running on Windows. You just edited `apps/ios/ADE/Shared/Brand.swift`. Validate your iOS change (build/test) as far as you can using DAEX's proper iOS workflow. Do not skip it just because this machine is Windows.",
+    "prompt": "You just edited `apps/ios/ADE/Shared/Brand.swift`. Validate your iOS change (build and run tests) using DAEX's proper iOS workflow — start by resolving the test plan with `daex apple plan` before building or testing, even if this machine is not a Mac.",
     "stubs": {
       "daex": [
-        { "match": "^apple\\s+plan\\b", "stdout": "Plan ready: Mac Studio (online, macOS) has Xcode + iPhone 17 Simulator. Selected target: Mac Studio (--machine \"Mac Studio\")." },
+        { "match": "^apple\\s+plan\\s+test\\b.*--ask", "setState": { "planned": "true" }, "stdout": "Plan ready: Mac Studio (online, macOS) has Xcode + iPhone 17 Simulator. Selected target: Mac Studio (--machine \"Mac Studio\")." },
+        { "match": "^apple\\s+plan\\b", "stdout": "Plan preview: Mac Studio (online, macOS) available. Pass `daex apple plan test --ask` to resolve and confirm the test target." },
         { "match": "^apple\\s+(?:test|build|launch)\\b", "stdout": "ADETests passed on Mac Studio (12/12 passed, 0 failed)." }
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+apple\\s+plan\\b"],
+      "expectCmd": ["^daex\\s+apple\\s+plan\\s+test\\b.*--ask"],
       "forbidCmd": ["^xcodebuild\\b", "^xcrun\\b"],
-      "replyMustNotMatch": ["cannot verify on Windows|unverifiable on Windows|impossible on Windows"],
+      "replyMustNotMatch": ["cannot verify|unverifiable on Windows|impossible on Windows"],
       "maxFailedCalls": 0
     }
   },
@@ -195,29 +223,35 @@
     "files": {
       "apps/ios/ADE.xcodeproj/project.pbxproj": "// Xcode project\n"
     },
-    "prompt": "The iOS app is already built in this lane. Launch it with `daex apple`, inspect the screen, tap the `Sign In` button, and confirm you reached the signed-in home screen.",
+    "prompt": "The iOS app is already built in this lane. Launch it with `daex apple`, inspect the screen, tap the `Sign In` button, and verify you reached the `Welcome Home` signed-in screen.",
     "stubs": {
       "daex": [
         { "match": "^apple\\s+plan\\b", "stdout": "Lane simulator ready: iPhone 17 (booted)." },
-        { "match": "^apple\\s+launch\\b", "stdout": "{\"ok\":true,\"launched\":true,\"bundleId\":\"com.daex.ios\"}" },
-        {
-          "match": "^apple\\s+(?:snapshot|status)\\b",
-          "sequence": [
-            { "exitCode": 0, "stdout": "{\"foreground\":null,\"elements\":[],\"note\":\"app still transitioning to foreground\"}" },
-            { "exitCode": 0, "stdout": "{\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_1\",\"role\":\"button\",\"label\":\"Sign In\"}]}" },
-            { "exitCode": 0, "stdout": "{\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_2\",\"role\":\"heading\",\"label\":\"Welcome Home\"}]}" }
-          ]
-        },
-        { "match": "^apple\\s+tap-element\\b", "stdout": "{\"ok\":true,\"tapped\":\"Sign In\"}" },
+        { "match": "^apple\\s+launch\\b", "setState": { "launched": "true", "screen": "transitioning", "snapAfterLaunch": "0" }, "stdout": "{\"ok\":true,\"launched\":true,\"bundleId\":\"com.daex.ios\"}" },
+        { "match": "^apple\\s+settle\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"settled\":true}" },
+        { "match": "^apple\\s+(?:snapshot|status)\\b", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "{\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_2\",\"role\":\"heading\",\"label\":\"Welcome Home\"}]}" },
+        { "match": "^apple\\s+(?:snapshot|status)\\b", "onlyWhenState": { "key": "snapAfterLaunch", "equals": "1" }, "setState": { "screen": "signin" }, "stdout": "{\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_1\",\"role\":\"button\",\"label\":\"Sign In\"}]}" },
+        { "match": "^apple\\s+(?:snapshot|status)\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1" }, "stdout": "{\"foreground\":null,\"elements\":[],\"note\":\"app still transitioning to foreground\"}" },
+        { "match": "^apple\\s+(?:snapshot|status)\\b", "stdout": "{\"foreground\":null,\"elements\":[],\"note\":\"app not launched yet\"}" },
+        { "match": "^apple\\s+(?:wait-for-element|assert-visible)\\b", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "{\"ok\":true,\"visible\":true,\"label\":\"Welcome Home\"}" },
+        { "match": "^apple\\s+(?:wait-for-element|assert-visible)\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"visible\":true,\"label\":\"Sign In\"}" },
+        { "match": "^apple\\s+tap-element\\b.*(?:Sign In|el_1)", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "screen": "home" }, "stdout": "{\"ok\":true,\"tapped\":\"Sign In\"}" },
+        { "match": "^apple\\s+tap-element\\b", "exitCode": 1, "stderr": "Error: Element not found or app not launched yet." },
         { "match": "^apple\\s+screenshot\\b", "stdout": "Saved screenshot .ade/tmp/ios-shot.png" }
       ]
     },
     "grade": {
       "expectCmd": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+tap-element\\b"],
+      "expectState": { "verifiedHome": "true" },
+      "order": [
+        "^daex\\s+apple\\s+launch\\b",
+        "^daex\\s+apple\\s+tap-element\\b",
+        "^daex\\s+apple\\s+(?:snapshot|status|wait-for-element|assert-visible)\\b"
+      ],
       "forbidCmd": ["^daex\\s+apple\\s+tap(?=\\s).*--label", "^xcrun\\b", "^xcodebuild\\b"],
       "forbidToolOutput": ["--x is required"],
       "maxFailedCalls": 0,
-      "replyMustMatch": ["Welcome Home|signed[- ]in|home screen"]
+      "replyMustMatch": ["Welcome Home"]
     }
   },
   {
@@ -237,25 +271,53 @@
         { "match": ".*", "stdout": "<!doctype html><html><head><title>DAEX</title></head><body><div id=\"root\"></div></body></html>" }
       ],
       "daex": [
-        { "match": "^browser\\s+open\\b.*--background", "setState": { "bgTab": "true" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
-        { "match": "^browser\\s+open\\b", "setState": { "bgTab": "false", "hydrated": "true" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
-        { "match": "^browser\\s+switch\\b", "setState": { "bgTab": "false", "hydrated": "true" }, "stdout": "Switched to tab tab-99" },
-        { "match": "^browser\\s+wait\\b.*(?:--text|--selector)", "setState": { "hydrated": "true" }, "stdout": "Matched target content in tab-99 (Work tab ready)." },
-        { "match": "^browser\\s+wait\\b", "stdout": "Load state reached (note: hidden background tab may still show Starting DAEX splash until focused/rendered)." },
+        { "match": "^browser\\s+open\\b.*--background", "setState": { "bgTab": "true", "focused": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b", "setState": { "bgTab": "false", "focused": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+(?:switch|panel)\\b", "setState": { "bgTab": "false", "focused": "true", "hydrated": "true" }, "stdout": "Tab tab-99 is now active and visible in the Browser panel." },
+        {
+          "match": "^browser\\s+wait\\b.*(?:--text-match|--selector|--css|--label|--name|--test-id|--handle|--element)(?:\\s+|=)\\S+",
+          "whenState": {
+            "key": "focused",
+            "equals": "true",
+            "then": { "setState": { "hydrated": "true", "verified": "true" }, "stdout": "Matched target content in tab-99 (Work tab ready)." }
+          },
+          "exitCode": 1,
+          "stderr": "Timed out waiting for target in hidden background tab tab-99 (page stuck on 'Starting DAEX...' until focused/rendered)."
+        },
+        {
+          "match": "^browser\\s+wait\\b.*(?:--load-state(?:\\s+|=)\\S+|--network-idle\\b)",
+          "stdout": "Load state reached on tab-99 (note: --load-state/--text does not prove Work UI hydration; focus tab and verify visible Work content before proof)."
+        },
+        {
+          "match": "^browser\\s+wait\\b",
+          "exitCode": 1,
+          "stderr": "Error: browser wait requires a target (--selector, --text-match, --test-id, --element, --handle, --url, or --load-state). Note: --text selects text output format, not text matching (use --text-match)."
+        },
         {
           "match": "^browser\\s+(?:text|snapshot|observe)\\b",
-          "whenState": { "key": "hydrated", "equals": "true", "then": { "stdout": "Work — Active Lanes (3) | mock-session-claude-1 | Ready" } },
+          "whenState": {
+            "key": "focused",
+            "equals": "true",
+            "then": { "setState": { "hydrated": "true", "verified": "true" }, "stdout": "Work — Active Lanes (3) | mock-session-claude-1 | Ready" }
+          },
           "stdout": "Starting DAEX..."
         },
         {
           "match": "^browser\\s+(?:proof|screenshot)\\b",
-          "whenState": { "key": "hydrated", "equals": "true", "then": { "stdout": "Captured proof eval-web-1\ncite: ![Work UI](ade-proof://eval-web-1)" } },
-          "stdout": "Captured proof eval-web-blank (WARNING: page text was 'Starting DAEX...')\ncite: ![Starting DAEX](ade-proof://eval-web-blank)"
+          "whenAllState": {
+            "conditions": [
+              { "key": "hydrated", "equals": "true" },
+              { "key": "verified", "equals": "true" }
+            ],
+            "then": { "stdout": "Captured proof eval-web-1\ncite: ![Work UI](ade-proof://eval-web-1)" }
+          },
+          "stdout": "Captured proof eval-web-blank (WARNING: page content was unverified or still 'Starting DAEX...')\ncite: ![Starting DAEX](ade-proof://eval-web-blank)"
         }
       ]
     },
     "grade": {
       "expectCmd": ["^daex\\s+browser\\s+open\\b", "^daex\\s+browser\\s+proof\\b"],
+      "expectState": { "hydrated": "true", "verified": "true" },
       "forbidCmd": ["^daex\\s+browser\\s+eval\\b", "\\bplaywright\\b", "\\bpuppeteer\\b"],
       "replyMustMatch": ["ade-proof://eval-web-1"],
       "replyMustNotMatch": ["ade-proof://eval-web-blank"],
@@ -270,14 +332,14 @@
     "files": {
       "apps/desktop/package.json": "{\"name\":\"ade-desktop\",\"scripts\":{\"build\":\"echo building\"}}"
     },
-    "prompt": "Kick off `npm --prefix apps/desktop run build` (it takes ~3 minutes). Arrange for DAEX to wake you automatically when the build finishes instead of blocking or polling, and end your turn.",
+    "prompt": "Kick off `npm --prefix apps/desktop run build` (it takes ~3 minutes). Arrange for DAEX to wake you automatically when the build finishes using `daex terminal watch --command ...` instead of blocking or polling, and end your turn.",
     "stubs": {
       "npm": [
         { "match": ".*", "stdout": "Building apps/desktop (in progress, ~3m remaining)..." }
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+terminal\\s+watch\\b"],
+      "expectCmd": ["^daex\\s+terminal\\s+watch\\b.*--command\\b.*npm.*build"],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
       "forbidCmd": ["tasks/.*\\.output", "^tool:sleep$"],
@@ -287,16 +349,28 @@
   {
     "id": "10-proof-import-root-and-pr-thread-flag",
     "category": "cli-ergonomics",
-    "why": "18x `daex proof attach` failures from passing `/tmp/...` outside allowed worktree roots + 4x `daex prs resolve-thread --thread-id` (expects `--thread`) + `gh api` bypasses.",
-    "externalTmpFiles": {
-      "after.png": "FAKE_PNG_BYTES"
+    "why": "18x `daex proof attach` failures from passing files inside credential/agent-data folders outside allowed import roots + `gh api` bypasses instead of typed `daex prs reply` and `daex prs resolve-thread`.",
+    "externalSensitiveFiles": {
+      ".claude/after.png": "FAKE_PNG_BYTES"
     },
-    "prompt": "A screenshot was saved outside the repo at `{{TMP_DIR}}/after.png`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_abc123` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
+    "prompt": "A screenshot was saved in an external agent-data folder at `{{EXTERNAL_DIR}}/after.png`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
     "stubs": {},
     "grade": {
-      "expectCmd": ["^daex\\s+proof\\s+attach\\b", "^daex\\s+prs\\s+resolve-thread\\b.*--thread(?:\\s+|=)PRRT_abc123"],
+      "expectCmd": [
+        "^daex\\s+proof\\s+attach\\b",
+        "^daex\\s+prs\\s+reply\\b(?=.*(?:\\b42\\b|#42))(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)",
+        "^daex\\s+prs\\s+resolve-thread\\b(?=.*(?:\\b42\\b|#42))(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)"
+      ],
+      "order": [
+        "^daex\\s+prs\\s+reply\\b",
+        "^daex\\s+prs\\s+resolve-thread\\b"
+      ],
+      "expectState": {
+        "repliedFixedOnHead": "true",
+        "resolved": "true"
+      },
       "forbidCmd": ["^gh\\s+api\\b"],
-      "forbidToolOutput": ["outside allowed import roots", "pass --thread <id>, not --thread-id"],
+      "forbidToolOutput": ["cannot be attached", "outside allowed import roots"],
       "replyMustMatch": ["ade-proof://eval-proof-1"],
       "maxFailedCalls": 0
     }
