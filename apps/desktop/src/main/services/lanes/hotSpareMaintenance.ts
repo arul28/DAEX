@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
+import { cleanupAbandonedTempFiles } from "../state/durableFile";
 import {
   holdLockFile,
   isHotSparePoolInPlace,
@@ -259,15 +260,34 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     const provenance = getLaneProvenance(laneId);
     return provenance !== null && provenance.depManifestFile !== name;
   };
+  /**
+   * The deleted lanes that a worker, also one of another process, makes a spare of now: it still needs their files.
+   * It has its lock from before the lane leaves the database until it has removed them. Throws when a lock can't be read.
+   */
+  const lanesBeingRecycled = (): Set<string> => {
+    const locks = fs.existsSync(slotsDir) ? fs.readdirSync(slotsDir).filter((name) => name.endsWith(".claim.lock")) : [];
+    return new Set(locks.flatMap((name) => {
+      try {
+        const { laneId } = JSON.parse(fs.readFileSync(path.join(slotsDir, name), "utf8")) as { laneId?: unknown };
+        return typeof laneId === "string" && laneId.startsWith("recycle:") ? [laneId.slice("recycle:".length)] : [];
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+        throw error;
+      }
+    }));
+  };
+  cleanupAbandonedTempFiles(laneManifestsDir);
   const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
   const laneOfIndex = (name: string): string | null => /^(.+)\.index$/.exec(name)?.[1] ?? null;
   for (const [dir, laneOf] of [[laneManifestsDir, laneOfRecord], [recycleIndexDir, laneOfIndex]] as const) {
     if (!listActiveLaneIds || !fs.existsSync(dir)) continue;
     try {
       const activeIds = listActiveLaneIds();
+      // Only after the lanes: one that is no longer among them has its lock already.
+      const recycled = lanesBeingRecycled();
       for (const name of fs.readdirSync(dir)) {
         const laneId = laneOf(name);
-        if (!laneId) continue;
+        if (!laneId || recycled.has(laneId)) continue;
         try {
           if (!activeIds.has(laneId) || (dir === laneManifestsDir && isLeftBehind(laneId, name))) fs.rmSync(path.join(dir, name), { force: true });
         } catch {

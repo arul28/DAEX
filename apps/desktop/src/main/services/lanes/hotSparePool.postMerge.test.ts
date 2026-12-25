@@ -56,8 +56,9 @@ async function claimedLane() {
   const log = (event: string) => { events.push(event); };
   const logger = { debug: log, info: log, warn: log, error: log } as never;
   const worktreesDir = path.join(root, ".ade", "worktrees");
+  const hooks = { freeDisk: async (): Promise<number | null> => null };
   const poolFor = (lanes?: string[]) => createLaneHotSparePool({
-    projectRoot: root, worktreesDir, defaultBaseRef: "main", logger, getFreeDiskBytesFn: async () => null, defaultRacyWaitMs: 0,
+    projectRoot: root, worktreesDir, defaultBaseRef: "main", logger, getFreeDiskBytesFn: () => hooks.freeDisk(), defaultRacyWaitMs: 0,
     ...(lanes ? { listActiveLaneIds: () => new Set(lanes) } : {}),
   });
   const pool = poolFor();
@@ -74,7 +75,7 @@ async function claimedLane() {
     fs.rmSync(path.join(root, ".git", "worktrees", "lane"), { recursive: true });
     return pool.recycleOrRemoveTrash({ laneId: LANE_ID, trashPath, fallbackRemove, racyWaitMs: 0 });
   };
-  return { root, pool, poolFor, lane: lane.worktreePath, service, laneInfo: lane as never, events, record, recycle, manifestsDir: path.join(pool.poolRoot, "lane-manifests") };
+  return { root, hooks, pool, poolFor, lane: lane.worktreePath, service, laneInfo: lane as never, events, record, recycle, manifestsDir: path.join(pool.poolRoot, "lane-manifests") };
 }
 
 describe("the record of a lane whose setup copies packages itself", () => {
@@ -267,10 +268,38 @@ describe("the record of a lane whose setup copies packages itself", () => {
     fs.utimesSync(path.join(manifestsDir, left), longAgo, longAgo);
     const indexDir = path.join(pool.poolRoot, "recycle-index");
     for (const id of [LANE_ID, "deleted"]) write(indexDir, `${id}.index`, "index");
+    const temp = `.${LANE_ID}.meta.json.tmp-1-0a0a`;
+    write(manifestsDir, temp, "{");
+    fs.utimesSync(path.join(manifestsDir, temp), new Date(0), new Date(0));
     write(manifestsDir, "deleted.0a0a0a0a.dep-manifest.json.writing", { pid: process.pid });
     await poolFor([LANE_ID]).recoverAndMaintain();
     expect(fs.readdirSync(manifestsDir).sort()).toEqual([record()!.depManifestFile!, `${LANE_ID}.meta.json`].sort());
     expect(fs.readdirSync(indexDir)).toEqual([`${LANE_ID}.index`]);
+  });
+
+  it("keeps its files while the deleted lane becomes a spare, whatever their age, and not after that", async () => {
+    const { root, hooks, pool, poolFor, recycle, manifestsDir } = await claimedLane();
+    const indexDir = path.join(pool.poolRoot, "recycle-index");
+    const files = () => [manifestsDir, indexDir].flatMap((dir) => fs.readdirSync(dir)).sort();
+    pool.captureIndexForRecycle(LANE_ID, path.join(root, ".git", "worktrees", "lane"));
+    const before = files();
+    expect(before).toEqual([`${LANE_ID}.dep-manifest.json`, `${LANE_ID}.index`, `${LANE_ID}.meta.json`]);
+    for (const dir of [manifestsDir, indexDir]) for (const name of fs.readdirSync(dir)) fs.utimesSync(path.join(dir, name), new Date(0), new Date(0));
+    let during: string[] = [];
+    // The recycler asks for the free disk space before it reads any of them.
+    hooks.freeDisk = async () => {
+      hooks.freeDisk = async () => null;
+      await poolFor([]).recoverAndMaintain();
+      during = files();
+      return null;
+    };
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: [WEB, "node_modules"] });
+    expect(during).toEqual(before);
+    expect(files()).toEqual([]);
+    // One that a program held, so the recycler could not remove it.
+    write(indexDir, `${LANE_ID}.index`, "index");
+    await poolFor([]).recoverAndMaintain();
+    expect(files()).toEqual([]);
   });
 
   it("keeps its manifest while the lane is there, also when it is replaced during a check", async () => {
