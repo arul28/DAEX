@@ -10,7 +10,7 @@ import { createBotRegistryStore, type BotRegistrySettings } from "./botRegistryS
 import { leaveScoutsToTakeCommand } from "../../../../account-directory/src/cloud/computerCommands";
 import { clearCloudScoutsArriving, cloudScoutsArriving, cloudScoutsToTakeFile } from "../power/cloudMoveMark";
 import { ownCloudScoutId } from "./cloudBootBot";
-import { createCloudScoutHandoff, type CloudScoutHandoffAsk, type CloudScoutHandoffDeps } from "./cloudScoutHandoff";
+import { createCloudScoutHandoff, readCloudScoutHandoffAsk, type CloudScoutHandoffAsk, type CloudScoutHandoffDeps } from "./cloudScoutHandoff";
 
 /**
  * The step of a DAEX Cloud move after which the server deletes the old
@@ -214,17 +214,23 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     expect(c.setRunOn.mock.calls).toEqual([[{ id: "rule-old" }]]);
   });
 
-  it.each([["device", OLD.deviceId], ["account key", OLD.machineKey.toUpperCase()]])("takes along a Scout made on the old computer, whose home names only that computer's %s", async (_label, deviceId) => {
+  it.each([
+    ["device", OLD.deviceId, null, { sizeId: undefined, shapeId: undefined }],
+    // A size with no tier goes in both fields, as every other home holds it.
+    ["account key", OLD.machineKey.toUpperCase(), "c-4x16", { sizeId: "medium", shapeId: "c-4x16" }],
+  ])("takes along a Scout made on the old computer, whose home names only that computer's %s", async (_label, deviceId, size, sizes) => {
     const c = computer({ [OWN]: onOld, [GUEST]: byDevice(deviceId), [ELSEWHERE]: onMac });
     c.put(botSettingKey("status", GUEST), { ...c.status(GUEST), homeDeviceId: OLD.deviceId });
 
-    expect(await c.handoff().adopt({ ...ASK, sizeId: null })).toEqual({ ok: true, scouts: [OWN, GUEST], warnings: [] });
+    const { sizeId } = readCloudScoutHandoffAsk({ from: OLD.instanceId, size })!;
+    expect(await c.handoff().adopt({ ...ASK, sizeId })).toEqual({ ok: true, scouts: [OWN, GUEST], warnings: [] });
 
-    // This computer's size is none of the main list's: the old one's isn't kept.
+    // This computer's size, or none when the server named none: the old one's isn't kept.
     const { sizeId: _size, ...here } = HERE;
     for (const botId of [OWN, GUEST]) {
-      expect(c.home(botId)).toMatchObject(here);
-      expect(c.home(botId)).not.toHaveProperty("sizeId");
+      const home = c.home(botId) as Partial<typeof HERE & { shapeId: string }>;
+      expect(home).toMatchObject(here);
+      expect([home.sizeId, home.shapeId]).toEqual([sizes.sizeId, sizes.shapeId]);
     }
     expect(c.home(ELSEWHERE)).toEqual(onMac);
     expect(c.noteFilesMoved.mock.calls.map(([move]) => move.fromDeviceId)).toEqual([OLD.deviceId, OLD.deviceId]);

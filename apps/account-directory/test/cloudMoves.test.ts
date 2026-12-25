@@ -879,8 +879,8 @@ describe("a move of a computer a Scout lives on", () => {
   });
   const queuedFor = () => harness.rows("select instance_id, state from cloud_chat_messages");
   /** The new computer is there, signed in, and its DAEX can take a Scout. */
-  const joined = async () => {
-    expect((await start()).status).toBe(201);
+  const joined = async (body?: Row) => {
+    expect((await start(body)).status).toBe(201);
     await drive("scouts_join");
     await signIn();
     updated(TARGET);
@@ -915,14 +915,16 @@ describe("a move of a computer a Scout lives on", () => {
   });
 
   it.each<[string, 1 | 0 | null, Row, string?]>([
-    ["its own", 1, { ade_bot_id: SCOUT }],
+    ["its own, to a size with no tier", 1, { ade_bot_id: SCOUT }],
     ["a CTO from before Scouts", 0, { ade_cto_home: "1" }],
     ["one the person moved onto a lane's computer", null, {}],
     ["one an agent there made for \"this computer\", whose home names only the device", null, {}, "dev_source"],
   ])("takes along %s: the new computer takes over before the old one goes, and only then gets its messages", async (_label, launched, named, deviceId) => {
     seedHome(launched);
     if (deviceId) homes = [{ botId: GUEST, deviceId }];
-    await joined();
+    // The homes name the new computer's size, so a size with no tier goes by its own id.
+    const size = launched === 1 ? "c-4x16" : "medium";
+    await joined(launched === 1 ? { shapeId: size } : {});
     const steps = new Set<string>();
     const until = async (last: string) => { for (let tick = 0; tick < 120 && job().step !== last; tick += 1) { steps.add(String(job().step)); await step(); } expect(job().step).toBe(last); };
     // The size check counts the Scout's files too.
@@ -952,7 +954,7 @@ describe("a move of a computer a Scout lives on", () => {
     const { ade_bot_id, ade_cto_home } = providerCalls(harness, /POST .*\/instances$/)[0]!.body!.metadata as Row;
     expect({ ade_bot_id, ade_cto_home }).toEqual({ ade_bot_id: undefined, ade_cto_home: undefined, ...named });
     // Only a Scout's own computer is named as its own on the new one.
-    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size medium${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
+    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size ${size}${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
     // A server from before this doesn't know these steps: after a rollback it undoes the move, where it would else copy no Scout and delete the old computer.
     expect([...steps].filter((name) => !name.startsWith("scouts_") && !["make", "delete_source", "confirm_delete", "rename"].includes(name))).toEqual([]);
   });

@@ -68,7 +68,7 @@ import {
 import { BOT_COMPUTER_BUSY_MESSAGE, MOVE_UNDONE_DELETE_REASON, liveBotLaunchSql, machineLaunchMinVersion, markDeleteOwed, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
-import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, sizeKeyOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { computerDeviceId, scoutsHomedOn } from "./scoutFacts";
 import {
@@ -923,6 +923,8 @@ async function adoptScouts(ctx: JobContext, onInstanceId: string, ask: ScoutAdop
 const ownScoutOf = async (env: CloudEnv, computer: ComputerRow | null): Promise<string | null> =>
   (computer?.bot_id && await botLinkLaunched(env, computer.instance_id) ? computer.bot_id : null);
 
+const sizeWordOf = (size: CloudSize | null): string | null => size && sizeKeyOf(size);
+
 /** What the new computer takes over from the old one. */
 const handoffAsk = async (env: CloudEnv, job: JobRow, holder: ComputerRow | null): Promise<ScoutAdoption> => ({
   jobId: job.job_id,
@@ -930,7 +932,7 @@ const handoffAsk = async (env: CloudEnv, job: JobRow, holder: ComputerRow | null
   fromMachineKey: job.source_machine_key,
   fromDeviceId: factsOf(job).sourceDeviceId,
   ownScoutId: await ownScoutOf(env, holder),
-  sizeId: sizeOf(paramsOf(job))?.tier,
+  sizeId: sizeWordOf(sizeOf(paramsOf(job))),
 });
 
 /**
@@ -997,7 +999,7 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
   if (taken && taken.length === 0) return true;
   const answer = await adoptScouts(ctx, source.instance_id, {
     jobId: job.job_id, fromInstanceId: target.instanceId, fromMachineKey: target.machineKey, ownScoutId: await ownScoutOf(env, source),
-    sizeId: cloudSizeFor(source.type, source.cpu, source.memory_gb)?.tier, back: true,
+    sizeId: sizeWordOf(cloudSizeFor(source.type, source.cpu, source.memory_gb)), back: true,
   });
   logCloud("cloud.move_scouts_taken_back", { jobId: job.job_id, sourceId: source.instance_id, answer: answer.kind });
   if (answer.kind !== "done") return false;
