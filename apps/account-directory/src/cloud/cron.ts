@@ -27,6 +27,8 @@ import { createComputerProvider } from "./computerProvider";
 import { runMacDriveUpkeep } from "./macDrives";
 import { isMacRow, runMacTick } from "./macProvider";
 import { runPlanLimitChecks } from "./planCleanup";
+import { inMoveOrUpdate, movingSourcesOf } from "./idleCleanup";
+import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
 import { computersInJobs } from "./jobs";
@@ -41,6 +43,7 @@ import {
   diskDayStatement,
   hasNoFreePlan,
   freeShareSql,
+  freeWakeStatements,
   goneFromProviderStatements,
   groupByUser,
   hoursState,
@@ -667,8 +670,11 @@ async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], n
  */
 async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
   // Its brain checks in, so the note it wrote is what it sees now (versions before 1.2.153 write it on a change only).
+  const movingSources = movingSourcesOf(computers);
   const awake = computers.filter((computer) => !isMacRow(computer) && computer.status === "running" && computer.idle_claimed_at == null
-    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS && silentMs(computer, now) <= NO_CHECK_IN_MS);
+    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS && silentMs(computer, now) <= NO_CHECK_IN_MS
+    // A move or a disk that grows has no job row, and a restart would end it.
+    && computer.disk_reserved_at == null && !inMoveOrUpdate(computer, movingSources));
   if (awake.length === 0) return;
   const rows = (await env.DB.prepare(`
     select instance_id from cloud_computer_activity
@@ -689,8 +695,9 @@ async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, co
       const state = await provider.exec(computer.instance_id, KEEP_AWAKE_STATE_COMMAND, ASK_WHY_AWAKE_TIMEOUT_MS);
       const onlyTimer = state.exitCode === 0 && onlyTimerKeepsAwake(state.stdout);
       logCloud("cloud.long_awake_asked", { instanceId: computer.instance_id, awakeMs: now - computer.status_changed_at!, onlyTimer, target });
-      // The answer can take a while: a sign-in asked for meanwhile goes first.
-      if (!onlyTimer || (await computersSigningIn(env, now)).includes(computer.instance_id)) return;
+      // The answer can take a while: a sign-in asked for meanwhile goes first. A person's last act or a queued message
+      // isn't in the note either, and waits as it does for an idle sleep.
+      if (!onlyTimer || (await computersSigningIn(env, now)).includes(computer.instance_id) || await idleSleepBusy(env, computer, now)) return;
       await startCloudUpdate(env, provider, computer, {
         reason: "idle",
         target,
@@ -878,10 +885,30 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   }
 }
 
+/**
+ * Writes the free time of an earlier day (an update's window) to its day while the computer stays awake. It is
+ * otherwise written when the stretch closes, and the reconcile of that day, which runs next, would charge it. A
+ * window of today stays: a sign-in that finishes still charges its wait from it.
+ */
+function recordEndedFreeWindow(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
+  const start = computer.free_wake_started_at;
+  if (start == null || computer.free_wake_until == null || computer.free_wake_until > now || utcDay(start) === utcDay(now)) return [];
+  const guard = statusGuard(computer);
+  const statements = [
+    ...freeWakeStatements(env, computer, now, guard),
+    env.DB.prepare(`update cloud_computers set free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
+      .bind(computer.instance_id, ...guard.binds),
+  ];
+  computer.free_wake_started_at = null;
+  computer.free_wake_until = null;
+  return statements;
+}
+
 async function settleOpenStretches(env: CloudEnv, computers: TickComputer[], now: number): Promise<void> {
   const statements: D1PreparedStatement[] = [];
   for (const computer of computers) {
     if (computer.awake_since == null || computer.awake_since > now) continue;
+    statements.push(...recordEndedFreeWindow(env, computer, now));
     // Guarded: a sleep since this tick read the row has already charged this stretch.
     statements.push(...restartStretchStatements(env, computer, now));
   }

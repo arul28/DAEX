@@ -30,6 +30,7 @@ import { sqliteD1 } from "./sqliteD1";
 
 const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const ID = "abcde12345";
 
 let env: CloudEnv;
@@ -213,14 +214,17 @@ describe("a wake update whose computer went to rest", () => {
     ["runs a command keeps its version", { reasons: ["schedule", "terminal"] }, [[7, 0]], []],
     ["has a question open to its person keeps its version", { reasons: ["schedule"], waitingOnPerson: true }, [[7, 0]], []],
     ["had an agent at work in the last hours isn't asked", null, [[7, 0], [6, 1], [5, 0], [0, 0]], []],
-  ])("a computer that never rests and %s", async (_label, says, reports, expected) => {
-    const HOUR = 60 * MINUTE;
+    ["has a disk that grows isn't asked", null, [[7, 0]], [], `update cloud_computers set disk_gb = 8, disk_reserved_at = ${NOW}`],
+    ["was woken by its person a moment ago keeps its version", { reasons: ["schedule"] }, [[7, 0]], [],
+      `insert into cloud_power_log (instance_id, user_id, action, reason, created_at) values ('${ID}', 'user_1', 'wake', 'user', ${NOW - 1_000})`],
+  ])("a computer that never rests and %s", async (_label, says, reports, expected, first = "") => {
     await setStatus("running", NOW - 30 * HOUR, "seen_by_tick");
     await run("insert into machines (user_id, machine_key, name, last_seen_at) select user_id, 'machine-1', 'Lane', ? from cloud_computers", NOW);
     await run("update cloud_computers set machine_key = 'machine-1'");
     for (const [hoursAgo, runningAgents] of reports) {
       await recordActivity(env, { instance_id: ID, provider: "agent37" }, { busy: true, idleSince: null, sleepsAt: null, runningAgents, reportedAt: NOW - hoursAgo * HOUR }, NOW);
     }
+    if (first) await run(first);
     let asked = 0;
     await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
       now: NOW,
@@ -237,6 +241,28 @@ describe("a wake update whose computer went to rest", () => {
     });
     expect([asked, updates]).toEqual([says ? 1 : 0, expected]);
     expect(await computer()).toMatchObject({ template_version: expected[0] ?? "ade@60" });
+  });
+
+  it("an update's minutes stay free on a computer that is still awake when their day is settled", async () => {
+    await run(`insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
+      values ('user_1', 'pro', 100000, ?, ?, ?, ?)`, NOW - 48 * HOUR, NOW + 480 * HOUR, NOW, NOW);
+    await run("insert into cloud_settings (key, value, updated_at) values ('last_daily_day', '2026-12-22', ?)", NOW);
+    await setStatus("running", NOW - HOUR, "user");
+    await startCloudUpdate(env, provider, await computer(), { reason: "idle", target: "ade@70", expectsReport: true, now: NOW });
+    await recordBootReport(env, await computer(), "1.2.3", NOW + 10 * MINUTE, { health: { dbHealthy: true } });
+    // It ran from 11:00 to the end of the day: 13 hours at the provider, 10 minutes of them for the update.
+    await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+      now: NOW + 14 * HOUR + 5 * MINUTE,
+      provider: {
+        ...provider,
+        listInstances: async () => [{ id: ID, status: "running", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        getInstance: async () => ({ id: ID, status: "running" }),
+        billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+        usage: async ({ from }: { from: string }) => ({ instances: from === "2026-12-22" ? [{ id: ID, awakeMinutes: 13 * 60, costMicros: 10_000 }] : [] }),
+      } as unknown as CloudProvider,
+    });
+    expect(await env.DB.prepare("select metered_ms, free_ms, provider_minutes, corrected_milli from cloud_computer_days where day = '2026-12-22'").first())
+      .toEqual({ metered_ms: 13 * HOUR - 10 * MINUTE, free_ms: 10 * MINUTE, provider_minutes: 13 * 60, corrected_milli: 0 });
   });
 
   it("the sign-in it is handed goes through on an old DAEX that a dead brain's lock blocks, and a lock in use stays", () => {

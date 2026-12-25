@@ -649,11 +649,11 @@ export async function runIdleCleanup(env: CloudEnv, provider: CloudProvider, now
 type Fresh = { computer: ComputerRow; account: AccountRow; state: IdleState };
 
 /** The computers a move is copying from (another row's `moving_from`), as `planCleanup.ts` `pickable` reads them. */
-const movingSourcesOf = (computers: Pick<ComputerRow, "moving_from">[]): Set<string> =>
+export const movingSourcesOf = (computers: Pick<ComputerRow, "moving_from">[]): Set<string> =>
   new Set(computers.map((computer) => computer.moving_from).filter((id): id is string => id != null));
 
-/** A move's new computer, its source, or a computer mid-update: the cleanup leaves it alone. */
-const inMoveOrUpdate = (computer: ComputerRow, movingSources: Set<string>): boolean =>
+/** A move's new computer, its source, or a computer mid-update: the cleanup and the update of a computer that never rests leave it alone. */
+export const inMoveOrUpdate = (computer: ComputerRow, movingSources: Set<string>): boolean =>
   computer.moving_from != null || movingSources.has(computer.instance_id) || computer.update_state === "updating";
 
 /**

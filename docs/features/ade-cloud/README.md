@@ -2805,7 +2805,10 @@ automatically; a computer follows the track of the app that made it.
 A computer that a chat's timer always keeps awake reaches neither of the two, so
 the server gives it the idle update (`updateKeptAwakeByTimer` in `cron.ts`): after
 6 hours awake with no agent at work, when the computer itself says that only a
-timer keeps it awake and no question waits for the person.
+timer keeps it awake and no question waits for the person. A person's use, a queued
+message, a move or a disk that grows puts it off. The update's free minutes of a day
+are written before that day's reconcile (`recordEndedFreeWindow`), also while the
+computer stays awake.
 While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
 Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
