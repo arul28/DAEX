@@ -477,7 +477,7 @@ describe("Cursor SDK policy", () => {
       const leaves = [
         `cd ${sub} && cd .. && rm notes`, `pushd ${sub}; pushd ..; rm notes`, `cd ${app} && cd .. && rm notes`, `cd -P ${app} && cd .. && rm notes`,
         `bash -c "cd ${sub} && cd .. && rm notes"`, `cd ${sub} && c""d "."".." && rm notes`, `cd ${sub} && rm $PWD/../notes`,
-        `cd ${sub} && cd "$(dirname "$PWD")" && rm notes`, `cd ${src} && cd ${sub} && popd`,
+        `cd ${sub} && cd "$(dirname "$PWD")" && rm notes`, `cd ${src} && cd ${sub} && popd`, `git -C ${app} init ../other`, `make -C ${app} DEST=../other`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
       const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`];
@@ -499,7 +499,9 @@ describe("Cursor SDK policy", () => {
       const names = ["outside", "outside/a.txt", "chain", "secret", "secret/a.txt", "circle", "circle/a.txt", "inside", "inside/a.txt", "src/new/a.txt"];
       expect(names.map((name) => [name, answer(name).decision])).toEqual(names.map((name) => [name, /new|inside/.test(name) ? "ask" : "deny"]));
       expect(answer("secret").reason).toContain("protected");
-      expect(decide("agent", "shell", { command: "echo x > ./outside" }, { laneRoot: lane }).decision).toBe("deny");
+      const writes = ["> ./outside", "> outside", ">> outside", ">| outside", "&> chain", "2> secret", "> new.txt", "> inside", "2>&1"];
+      expect(writes.map((to) => [to, decide("agent", "shell", { command: `echo x ${to}` }, { laneRoot: lane }).decision]))
+        .toEqual(writes.map((to) => [to, /new|inside|&1/.test(to) ? "ask" : "deny"]));
     });
   });
 

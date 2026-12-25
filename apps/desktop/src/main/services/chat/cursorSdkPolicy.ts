@@ -768,8 +768,9 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
     }
     if (!moves.goesUp) structure.folders.set(cursor, physical || moves.changes < 2 ? "any-link" : "lane-link");
   };
-  /** `git -C <folder>`, unless the command runs or removes something that DAEX does not see. */
+  /** `git -C <folder>`, unless the command runs or removes something that DAEX does not see, or goes up from there. */
   const runInFolder = (name: string, valueOption: RegExp, index: number) => {
+    if (moves.goesUp) return;
     const folders: number[] = [];
     let cursor = index + 1;
     // tar's first word can be its options without a dash (`tar xzf a.tgz`), and its `f` takes the next word.
@@ -853,6 +854,13 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
   return structure;
 }
 
+/** `> notes`: a file by its position, also when its name has no slash. `NUL` is no file on Windows. */
+function isWrittenFile(words: string[], index: number): boolean {
+  const operator = words[index - 1] === "|" ? words[index - 2] : words[index - 1];
+  return /^(?:>>?|>&|&>)$/u.test(operator ?? "")
+    && !stopsNotePromptScan(words[index] ?? "") && !(process.platform === "win32" && /^nul:?$/iu.test(words[index] ?? ""));
+}
+
 /** `moves` is what the whole command line does, also for a command text inside it. */
 function collectShellCommandPaths(command: string, out: PathCandidate[], moves: FolderMoves = folderMovesOf(command)): void {
   const words = shellWords(command);
@@ -877,7 +885,7 @@ function collectShellCommandPaths(command: string, out: PathCandidate[], moves: 
       out.push({ path: assignmentValue });
       continue;
     }
-    if (looksLikePathToken(token)) out.push({ path: token, runsIn: structure.folders.get(index) });
+    if (looksLikePathToken(token) || (token && isWrittenFile(words, index))) out.push({ path: token, runsIn: structure.folders.get(index) });
   }
 }
 

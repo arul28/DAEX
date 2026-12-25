@@ -80658,8 +80658,10 @@ export function createAgentChatService(args: {
      */
     const startIsOutdated = (): boolean => {
       assertStillCursorChat();
-      return resolveCursorRuntimeModelSdkId(managed.session) !== startModelSdkId
+      const changed = resolveCursorRuntimeModelSdkId(managed.session) !== startModelSdkId
         || cursorSdkPoolKeyFor(managed, resolveCursorSdkPolicy(managed.session), launchModelSdkId, launchModelParams) !== poolKey;
+      if (changed) logger.info("agent_chat.cursor_sdk_start_outdated", { sessionId: managed.session.id });
+      return changed;
     };
 
     if (managed.runtime?.kind === "cursor") {
@@ -106456,10 +106458,10 @@ export function createAgentChatService(args: {
       // The same model on another preset or saved key is another route, and it can have another effort.
       // A preset or a key that a newer switch only dropped is not one that this switch can undo.
       const samePreset = requestedPresetIdArg === undefined ? ["", presetBefore].includes(presetNow()) : presetNow() === requestedPresetId;
-      const sameCredential = policy.clearCredential === true ? !credentialNow()
-        : policy.credentialId?.trim() ? credentialNow() === policy.credentialId.trim()
-          // A preset brings its own account, so a move onto it drops the chat's key.
-          : requestedPreset !== null || ["", credentialBefore].includes(credentialNow());
+      const keyOfUpdate = policy.clearCredential === true ? "" : policy.credentialId?.trim() || null;
+      // A preset brings its own account, so a move onto it drops the chat's key.
+      const sameCredential = keyOfUpdate !== null ? credentialNow() === keyOfUpdate
+        : requestedPreset !== null || ["", credentialBefore].includes(credentialNow());
       const sameModelNow = samePreset && sameCredential
         && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
       const accessMovedOn = touchesPermissions && newest.access.update > updateNumber && newest.access.to !== accessSetBy(update);

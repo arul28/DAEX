@@ -490,8 +490,9 @@ With `mcp` on, the worker adds `createMcpExtension()`,
   `fullAuto` only partitions the pool; it is not the SDK's `local.force`.
   Links count by where they lead, also when the target does not exist yet. A
   command may name a link outside the lane only as the folder to run in (`cd`,
-  `git -C`) and only when the link leads into the lane; with `..`, `popd` or a
-  second `cd` in the command, not at all.
+  `git -C`), only when the link leads into the lane, and only when the command
+  has no `..`. With a second `cd` or a `popd`, the link must lead to the lane's
+  own folder, or the `cd` must have `-P`.
 - A worker answers calls by the access it starts with. When the chat's access or
   model changes while a worker starts, `ensureCursorSdkRuntime` releases it and
   starts again; a chat that left Cursor opens none.
