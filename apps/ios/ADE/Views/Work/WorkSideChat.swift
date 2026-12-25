@@ -701,7 +701,7 @@ struct WorkSideChatPanel: View {
             } message: {
               Text(cloudPrependingBorrowedDelete(
                 borrowedComputers(),
-                subject: .chat,
+                subject: .sideChat,
                 to: "The side chat is deleted for good. You can start a new one from the chat's actions."
               ))
             }

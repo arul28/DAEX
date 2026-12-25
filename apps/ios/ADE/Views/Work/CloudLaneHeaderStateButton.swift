@@ -31,15 +31,13 @@ struct CloudLaneHeaderStateButton: View {
   @ObservedObject private var computerActions = CloudComputerActions.shared
   @ObservedObject private var botsStore = BotsStore.shared
   @State private var open = false
-  @State private var openBorrowed: CloudBorrowedSheetTarget?
+  /// The borrowed computer whose sheet is open. Its button stays while it shows, so a delete's
+  /// last line can be read after the computer left the list.
+  @State private var openBorrowed: CloudServerInstance?
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var syncService: SyncService { syncPublishes.service }
-
-  private struct CloudBorrowedSheetTarget: Identifiable {
-    let id: String
-  }
 
   /// A wide header has room for the words ("Linux · Awake"); a narrow one,
   /// or the largest text sizes, keep the round mark with its dot.
@@ -137,29 +135,22 @@ struct CloudLaneHeaderStateButton: View {
   }
 
   var body: some View {
-    let borrowed = syncService.cloudBorrowedInstances(forChatId: chatId)
-    let chatOnCloud = fleetKey.map { syncService.isCloudFleetKey($0) } == true
+    let live = syncService.cloudBorrowedInstances(forChatId: chatId)
+    let borrowed = live + [openBorrowed].compactMap { $0 }.filter { open in !live.contains { $0.id == open.id } }
     if shown != nil || !borrowed.isEmpty {
       if inToolbar {
         Group {
           if let shown, let fleetKey {
             laneButton(shown, fleetKey: fleetKey)
           }
-          ForEach(borrowed, id: \.id) { runner in
-            borrowedButton(runner, hostsSheet: runner.id == borrowed.first?.id, chatOnCloud: chatOnCloud)
-          }
+          ForEach(borrowed, id: \.id) { borrowedButton($0) }
         }
       } else {
         HStack(spacing: 8) {
           if let shown, let fleetKey {
             laneButton(shown, fleetKey: fleetKey)
           }
-          ForEach(borrowed, id: \.id) { runner in
-            borrowedButton(runner, hostsSheet: false, chatOnCloud: chatOnCloud)
-          }
-        }
-        .sheet(item: $openBorrowed) { target in
-          borrowedSheet(target, chatOnCloud: chatOnCloud)
+          ForEach(borrowed, id: \.id) { borrowedButton($0) }
         }
       }
     }
@@ -215,15 +206,15 @@ struct CloudLaneHeaderStateButton: View {
   }
 
   @ViewBuilder
-  private func borrowedButton(_ runner: CloudServerInstance, hostsSheet: Bool, chatOnCloud: Bool) -> some View {
+  private func borrowedButton(_ runner: CloudServerInstance) -> some View {
     let runnerShown = shown(forBorrowed: runner)
     let due = store.deletingSoon(instanceId: runner.id) != nil
     let osWord = runner.isMac ? "Mac" : "Linux"
     let noun = runner.isMac ? "Borrowed \(CloudMacWords.name)" : "Borrowed \(Brand.cloudName) computer"
     let accessibilityStateLabel = "\(noun), \(runnerShown.word.lowercased())\(due ? ". Deleted soon because it isn't used" : "")"
-    let button = Group {
+    Group {
       if inToolbar {
-        Button { ADEHaptics.light(); openBorrowed = CloudBorrowedSheetTarget(id: runner.id) } label: {
+        Button { ADEHaptics.light(); openBorrowed = runner } label: {
           Label("\(osWord) · borrowed · \(runnerShown.word)", systemImage: runnerShown.symbol)
             .foregroundStyle(runnerShown.trouble || due ? ADEColor.warning : (runnerShown.dim ? ADEColor.textSecondary : ADEColor.textPrimary))
         }
@@ -231,11 +222,11 @@ struct CloudLaneHeaderStateButton: View {
         .accessibilityHint("Shows this borrowed computer's state and actions.")
         .accessibilityIdentifier("Work.Chat.Header.CloudBorrowed.\(runner.id)")
       } else {
-        Button { ADEHaptics.light(); openBorrowed = CloudBorrowedSheetTarget(id: runner.id) } label: {
+        Button { ADEHaptics.light(); openBorrowed = runner } label: {
           if showsPill {
             statePill(runnerShown, due: due, borrowed: true)
           } else {
-            circle(runnerShown, due: due)
+            circle(runnerShown, due: due, borrowed: true)
           }
         }
         .buttonStyle(.plain)
@@ -244,21 +235,19 @@ struct CloudLaneHeaderStateButton: View {
         .accessibilityIdentifier("Work.Chat.Header.CloudBorrowed.\(runner.id)")
       }
     }
-    if hostsSheet {
-      button.sheet(item: $openBorrowed) { target in
-        borrowedSheet(target, chatOnCloud: chatOnCloud)
-      }
-    } else {
-      button
+    .sheet(isPresented: Binding(get: { openBorrowed?.id == runner.id }, set: { if !$0 { openBorrowed = nil } })) {
+      CloudLaneStatusSheet(
+        subject: .borrowed(instanceId: runner.id, chatComputer: chatComputer),
+        inTerminal: inTerminal,
+        turnRunning: turnRunning
+      )
     }
   }
 
-  private func borrowedSheet(_ target: CloudBorrowedSheetTarget, chatOnCloud: Bool) -> some View {
-    CloudLaneStatusSheet(
-      subject: .borrowed(instanceId: target.id, chatOnCloud: chatOnCloud),
-      inTerminal: inTerminal,
-      turnRunning: turnRunning
-    )
+  /// The cloud computer the chat itself runs on; nil on a person's own machine, and after that computer was deleted.
+  private var chatComputer: String? {
+    guard let own = syncService.cloudServerInstance(fleetKey: fleetKey), !own.isGone else { return nil }
+    return own.isMac ? "Mac" : "Linux computer"
   }
 
   /// The glass pill: the kind's mark, "Linux · Awake" (or "Mac · borrowed · On"), the state dot.
@@ -305,12 +294,20 @@ struct CloudLaneHeaderStateButton: View {
     .opacity(shown.dim && !shown.mac ? 0.6 : 1)
   }
 
-  /// The round mark with its state dot, for a narrow header.
-  private func circle(_ shown: Shown, due: Bool) -> some View {
+  /// The round mark with its state dot, for a narrow header. A dashed ring marks a borrowed computer.
+  private func circle(_ shown: Shown, due: Bool, borrowed: Bool = false) -> some View {
     mark(shown, size: 16)
       .frame(width: 44, height: 44)
       .contentShape(Circle())
       .workChatGlass(in: Circle(), interactive: true)
+    .overlay {
+      if borrowed {
+        Circle()
+          .inset(by: 4)
+          .strokeBorder(ADEColor.textMuted, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+          .accessibilityHidden(true)
+      }
+    }
     .overlay(alignment: .bottomTrailing) {
       if shown.waking {
         ProgressView()

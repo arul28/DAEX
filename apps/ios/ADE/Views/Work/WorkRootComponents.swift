@@ -1264,14 +1264,15 @@ struct WorkSessionListRow: View {
           }
           .tint(ADEColor.danger)
         } else if shouldShowDeleteAction {
-          Button("Delete chat", role: .destructive) {
+          // No destructive role: SwiftUI then takes the row out at the tap, before the delete question has its answer.
+          Button("Delete chat") {
             onDelete(session)
           }
           .tint(ADEColor.danger)
         } else if canDeleteStoppedSession(status: rowStatus) {
           // A stopped CLI or shell row. Until `work.deleteSession` was wired there
           // was no way at all to delete one of these from a phone.
-          Button("Delete session", role: .destructive) {
+          Button("Delete session") {
             onDeleteSession(session)
           }
           .tint(ADEColor.danger)

@@ -2878,6 +2878,19 @@ enum CloudSessionRest {
   case deleted
 }
 
+/// A chat in no list here that owns a borrowed computer, or a parent of one, and the computer that answered for it.
+struct UnlistedBorrower {
+  let machineKey: String
+  let chat: AgentChatSessionSummary
+}
+
+/// One read of such a chat, in one project of one computer.
+struct UnlistedBorrowerAsk: Hashable {
+  let chatId: String
+  let machineKey: String
+  let projectId: String
+}
+
 /// A session deleted while its computer rested.
 struct CloudDeleteWaiting: Equatable {
   let accountKey: String
@@ -2934,36 +2947,38 @@ extension SyncService {
   }
 
   /// `chatIds` with every side chat and subagent under them that this phone knows, those in another lane left out when `lanes` go.
+  /// A chat's live row says whose subagent it is: an older copy still names the parent of a thread that was released.
   private func chatIdsDeletedWith(_ chatIds: Set<String>, inLanes lanes: Set<String>?, keepsSubagents: Bool) -> Set<String> {
     var children: [String: Set<String>] = [:]
+    var placed = Set<String>()
     func link(_ parent: String?, _ child: String?) {
       guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
       children[parent, default: []].insert(child)
     }
-    func linkSubagent(_ parent: String?, _ child: String?, lane: String?, isSubagent: Bool) {
-      if keepsSubagents || !isSubagent { return }
+    /// `isSubagent` nil: this row doesn't say (an older computer), so the next one does.
+    func place(_ child: String, under parent: String?, lane: String?, isSubagent: Bool?) {
+      guard let isSubagent, placed.insert(child).inserted, isSubagent, !keepsSubagents else { return }
       if let lanes, let lane = nonEmptyTrimmed(lane), !lanes.contains(lane) { return }
       link(workParentChatRowId(parent), child)
     }
-    func linkRow(_ chat: RemoteRosterChat) {
-      linkSubagent(chat.orchestrationParentSessionId, chat.id, lane: chat.laneId, isSubagent: chat.spawnKind == .subagent)
+    func placeRow(_ chat: RemoteRosterChat) {
+      place(chat.id, under: chat.orchestrationParentSessionId, lane: chat.laneId, isSubagent: chat.spawnKind.map { $0 == .subagent })
       link(chat.id, chat.sideChatSessionId)
     }
-    func linkSummary(_ chat: AgentChatSessionSummary) {
-      linkSubagent(chat.orchestrationParentSessionId, chat.sessionId, lane: chat.laneId, isSubagent: chat.spawnKind == .subagent)
+    func placeSummary(_ chat: AgentChatSessionSummary) {
+      place(chat.sessionId, under: chat.orchestrationParentSessionId, lane: chat.laneId, isSubagent: chat.spawnKind.map { $0 == .subagent })
       link(chat.sideChatParentSessionId, chat.sessionId)
       link(chat.sessionId, chat.sideChatSessionId)
     }
-    for project in rosterProjectsIncludingOlderChats { project.chats.forEach(linkRow) }
+    for project in rosterProjectsIncludingOlderChats { project.chats.forEach(placeRow) }
     for machine in machineFleet?.machines ?? [] {
-      for project in machine.projects { project.chats.forEach(linkRow) }
+      for project in machine.projects { project.chats.forEach(placeRow) }
     }
-    let listed = listedChatIds
-    for (id, summary) in unlistedBorrowers where !listed.contains(id) { linkSummary(summary) }
-    chatSummaryCache.values.forEach(linkSummary)
-    personalChatSessions.forEach(linkSummary)
+    personalChatSessions.forEach(placeSummary)
+    chatSummaryCache.values.forEach(placeSummary)
+    unlistedBorrowers.values.forEach { placeSummary($0.chat) }
     for row in cloudSavedChats {
-      linkSubagent(row.parentChatId, row.chatId, lane: row.laneId, isSubagent: row.spawnKind == "subagent" || row.isNativeSubagentCopy)
+      place(row.chatId, under: row.parentChatId, lane: row.laneId, isSubagent: row.spawnKind == "subagent" || row.isNativeSubagentCopy)
     }
 
     var family = chatIds
@@ -2974,52 +2989,101 @@ extension SyncService {
     return family
   }
 
-  /// Every chat a list on this phone holds.
-  private var listedChatIds: Set<String> {
-    var ids = Set(cloudSavedChats.map(\.chatId))
-    ids.formUnion(chatSummaryCache.keys)
-    ids.formUnion(personalChatSessions.map(\.sessionId))
-    for project in rosterProjectsIncludingOlderChats { ids.formUnion(project.chats.map(\.id)) }
-    for machine in machineFleet?.machines ?? [] {
-      for project in machine.projects { ids.formUnion(project.chats.map(\.id)) }
+  /// Every chat a list on this phone holds, with the parents its rows name.
+  private var listedChatParents: [String: Set<String>] {
+    var parents: [String: Set<String>] = [:]
+    func add(_ id: String, _ parent: String?, _ mainChat: String? = nil) {
+      parents[id, default: []].formUnion([workParentChatRowId(parent), nonEmptyTrimmed(mainChat)].compactMap { $0 })
     }
-    return ids
+    for row in cloudSavedChats { add(row.chatId, row.parentChatId) }
+    for (id, chat) in chatSummaryCache { add(id, chat.orchestrationParentSessionId, chat.sideChatParentSessionId) }
+    for chat in personalChatSessions { add(chat.sessionId, chat.orchestrationParentSessionId, chat.sideChatParentSessionId) }
+    for project in rosterProjectsIncludingOlderChats + (machineFleet?.machines ?? []).flatMap(\.projects) {
+      for chat in project.chats { add(chat.id, chat.orchestrationParentSessionId) }
+    }
+    return parents
   }
 
-  /// Reads, in the open project on the connected computer, the chats that own a
-  /// borrowed computer and that no list holds (the lists leave out finished
-  /// subagents), with their parents: a delete question then names that computer.
+  /// Reads the chats that own a borrowed computer, or a parent of one, and that
+  /// no list holds (the lists leave out finished subagents), on every connected
+  /// computer: the question of a delete above them then names that computer.
   private func readUnlistedBorrowers() {
     let owners = Set(liveBorrowedInstances.compactMap { nonEmptyTrimmed($0.runnerChatId) })
-    guard !owners.isEmpty, let machine = focusedMachineKey, let project = activeProjectId,
-          canSendLiveRequests(), supportsRemoteAction("chat.getSummary") else { return }
-    for owner in owners.subtracting(listedChatIds) {
-      let asked = "\(machine)|\(project)|\(owner)"
-      guard unlistedBorrowersAsked.insert(asked).inserted else { continue }
-      Task { @MainActor [weak self] in
-        do {
-          var next: String? = owner
-          for _ in 0..<4 {
-            guard let self, let id = next else { return }
-            let summary = try await self.sendDecodableCommand(
+    guard !owners.isEmpty else { return }
+    let listed = listedChatParents
+    // A chat that left the lists again is read again: only its list row knew what changed meanwhile.
+    unlistedBorrowers = unlistedBorrowers.filter { listed[$0.key] == nil }
+    unlistedBorrowersAsked = unlistedBorrowersAsked.filter { listed[$0.chatId] == nil }
+    readUnlisted(unlistedAbove(owners, listed: listed), stepsLeft: 4)
+  }
+
+  /// These chats, and the parents above them, down to the first ones that no list holds.
+  private func unlistedAbove(_ chatIds: Set<String>, listed: [String: Set<String>]) -> Set<String> {
+    var unlisted = Set<String>()
+    var seen = Set<String>()
+    var queue = Array(chatIds)
+    while let id = queue.popLast() {
+      guard seen.insert(id).inserted else { continue }
+      if let parents = listed[id] { queue.append(contentsOf: parents) } else { unlisted.insert(id) }
+    }
+    return unlisted
+  }
+
+  /// The projects that can hold a chat no list holds: the open one, and on
+  /// every connected computer those of a repository a computer was borrowed
+  /// for. Not a closed one: a request that names it would start it.
+  private func borrowerProjects() -> [(machineKey: String, projectId: String)] {
+    let action = "chat.getSummary"
+    let origins = liveBorrowedInstances.map(\.runnerProjectOrigin)
+    let repositories = Set(origins.compactMap { workRepoIdentity(originUrl: $0) })
+    // A computer that names no repository can be any project's.
+    let anyProject = origins.contains { workRepoIdentity(originUrl: $0) == nil }
+    func open(_ projects: [RemoteRosterProject]) -> [String] {
+      projects.filter { $0.booted && (anyProject || workRepoIdentity(originUrl: $0.repoOriginUrl).map(repositories.contains) == true) }.map(\.projectId)
+    }
+    var found: [(machineKey: String, projectId: String)] = []
+    if let focused = focusedMachineKey, canSendLiveRequests(), supportsRemoteAction(action) {
+      let ids = Set(open(rosterProjectsIncludingOlderChats) + [activeProjectId].compactMap { $0 })
+      found += ids.map { (focused, $0) }
+    }
+    for machine in machineFleet?.machines ?? [] where machine.machineKey != focusedMachineKey && machine.rosterAnswered {
+      guard machineFleet?.connection(for: machine.machineKey)?.supportsAction(action) == true else { continue }
+      found += open(machine.projects).map { (machine.machineKey, $0) }
+    }
+    return found
+  }
+
+  /// A subagent can run on another computer than its parent, so each one is asked for each chat, once.
+  private func readUnlisted(_ chatIds: Set<String>, stepsLeft: Int) {
+    guard stepsLeft > 0, !chatIds.isEmpty else { return }
+    for place in borrowerProjects() {
+      for chatId in chatIds {
+        let ask = UnlistedBorrowerAsk(chatId: chatId, machineKey: place.machineKey, projectId: place.projectId)
+        guard unlistedBorrowersAsked.insert(ask).inserted else { continue }
+        Task { @MainActor [weak self] in
+          do {
+            guard let self else { return }
+            let chat = try await self.sendDecodableCommand(
               action: "chat.getSummary",
-              args: ["sessionId": id],
+              args: ["sessionId": chatId],
               disconnectOnTimeout: false,
               // Shorter than the pause between two list reads, or a computer that never answers starts them in a loop.
               timeoutNanoseconds: 10_000_000_000,
-              targetProjectId: project,
+              targetProjectId: syncFleetMarkedProjectId(machineKey: place.machineKey, projectId: place.projectId),
               queueWhenOffline: false,
               as: AgentChatSessionSummary.self
             )
-            guard self.focusedMachineKey == machine, self.activeProjectId == project else { throw CancellationError() }
-            self.unlistedBorrowers[id] = summary
-            next = workParentChatRowId(summary.orchestrationParentSessionId).flatMap { self.listedChatIds.contains($0) ? nil : $0 }
+            // Another account since, or a list holds the chat now.
+            guard self.unlistedBorrowersAsked.contains(ask) else { return }
+            self.unlistedBorrowers[chatId] = UnlistedBorrower(machineKey: place.machineKey, chat: chat)
+            let parents = [workParentChatRowId(chat.orchestrationParentSessionId), nonEmptyTrimmed(chat.sideChatParentSessionId)]
+            self.readUnlisted(self.unlistedAbove(Set(parents.compactMap { $0 }), listed: self.listedChatParents), stepsLeft: stepsLeft - 1)
+          } catch is DecodingError {
+            // The empty answer: this project has no such chat, so it is not asked again.
+          } catch {
+            self?.unlistedBorrowersAsked.remove(ask)
+            cloudServerLog.info("borrowed computer's chat not read, asks again error=\(String(describing: error), privacy: .public)")
           }
-        } catch is DecodingError {
-          // The empty answer: this project has no such chat, so it is not asked again.
-        } catch {
-          self?.unlistedBorrowersAsked.remove(asked)
-          cloudServerLog.info("borrowed computer's chat not read, asks again error=\(String(describing: error), privacy: .public)")
         }
       }
     }
@@ -3039,40 +3103,60 @@ extension SyncService {
   /// Live borrowed DAEX Cloud computers owned by any chat in `laneId`
   /// (accepts either a plain lane id or a remote `machineKey::laneId`).
   /// `accountMachineKey`: the lane's own cloud computer, which goes with it:
-  /// every chat it saved goes too, whatever lane that chat is in.
+  /// every chat on it goes too, whatever lane that chat is in.
   func cloudBorrowedInstances(forLaneId laneId: String, accountMachineKey: String? = nil) -> [CloudServerInstance] {
+    guard !liveBorrowedInstances.isEmpty else { return [] }
     let parsed = workParseRemoteLaneId(laneId)
     let plainLaneId = parsed?.laneId ?? laneId
-    let fleetKey = parsed?.machineKey
-    let lowerAccountKey = (accountMachineKey ?? fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) })?.lowercased()
-    var chatIds = Set<String>()
-    for row in cloudSavedChats where row.laneId == plainLaneId || accountMachineKey != nil {
-      if let lowerAccountKey, row.machineKey.lowercased() != lowerAccountKey { continue }
-      chatIds.insert(row.chatId)
+    let fleetKey = parsed?.machineKey ?? accountMachineKey.map { cloudFleetKey(accountMachineKey: $0) } ?? focusedMachineKey
+    let chats = chatIds(
+      on: fleetKey,
+      accountMachineKey: accountMachineKey ?? fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) },
+      inLane: accountMachineKey == nil ? plainLaneId : nil
+    )
+    return cloudBorrowedInstances(deletingChats: chats, inLanes: [plainLaneId, laneId])
+  }
+
+  /// Those that go with a whole cloud computer that holds no lane: what the chats on it borrowed.
+  func cloudBorrowedInstances(onComputer accountMachineKey: String?) -> [CloudServerInstance] {
+    guard let accountMachineKey, !liveBorrowedInstances.isEmpty else { return [] }
+    let chats = chatIds(on: cloudFleetKey(accountMachineKey: accountMachineKey), accountMachineKey: accountMachineKey, inLane: nil)
+    return cloudBorrowedInstances(deletingChats: chats, inLanes: [])
+  }
+
+  /// The chats this phone knows on one computer (`fleetKey` nil: on any), all of them or those of one lane.
+  /// Two computers can hold a lane with the same id, so a chat counts only for the computer it is on.
+  private func chatIds(on fleetKey: String?, accountMachineKey: String?, inLane laneId: String?) -> Set<String> {
+    func inLane(_ lane: String?) -> Bool {
+      guard let laneId else { return true }
+      return lane == laneId || lane.flatMap { workParseRemoteLaneId($0)?.laneId } == laneId
     }
-    if fleetKey == nil || fleetKey == focusedMachineKey {
-      for project in rosterProjectsIncludingOlderChats {
-        for chat in project.chats where chat.laneId == plainLaneId || chat.laneId == laneId {
-          chatIds.insert(chat.id)
-        }
-      }
-      for chats in [chatSummaryCache, unlistedBorrowers] {
-        for (id, summary) in chats where summary.laneId == plainLaneId || summary.laneId == laneId {
-          chatIds.insert(id)
-        }
-      }
+    func here(_ machineKey: String?) -> Bool { fleetKey == nil || machineKey == fleetKey }
+    var ids = Set<String>()
+    func add(_ projects: [RemoteRosterProject]) {
+      for project in projects { ids.formUnion(project.chats.filter { inLane($0.laneId) }.map(\.id)) }
     }
-    if let fleet = machineFleet {
-      for machine in fleet.machines {
-        if let fleetKey, machine.machineKey != fleetKey { continue }
-        for project in machine.projects {
-          for chat in project.chats where chat.laneId == plainLaneId || chat.laneId == laneId {
-            chatIds.insert(chat.id)
-          }
-        }
-      }
+    if here(focusedMachineKey) { add(rosterProjectsIncludingOlderChats) }
+    for machine in machineFleet?.machines ?? [] where here(machine.machineKey) { add(machine.projects) }
+    for (id, chat) in chatSummaryCache where inLane(chat.laneId) && here(remoteChatMachineKey(sessionId: id) ?? focusedMachineKey) { ids.insert(id) }
+    for (id, read) in unlistedBorrowers where inLane(read.chat.laneId) && here(read.machineKey) { ids.insert(id) }
+    let accountKey = accountMachineKey?.lowercased()
+    for row in cloudSavedChats where inLane(row.laneId) && (fleetKey == nil || row.machineKey.lowercased() == accountKey) { ids.insert(row.chatId) }
+    return ids
+  }
+
+  /// Whether this phone knows that a chat lives on a DAEX Cloud computer of its own. Ads in the chat pay for that
+  /// computer, so one it borrowed keeps the full price.
+  func livesOnCloudComputer(chatId: String?) -> Bool {
+    guard let id = nonEmptyTrimmed(chatId) else { return false }
+    if cloudSavedChats.contains(where: { $0.chatId == id }) { return true }
+    if let scout = BotsStore.shared.bots.first(where: { $0.status?.sessionId == id }) {
+      if case .cloud = scout.home { return true }
+      return false
     }
-    return cloudBorrowedInstances(deletingChats: chatIds, inLanes: [plainLaneId, laneId])
+    func holds(_ projects: [RemoteRosterProject]) -> Bool { projects.contains { $0.chats.contains { $0.id == id } } }
+    if isCloudFleetKey(focusedMachineKey), holds(rosterProjectsIncludingOlderChats) { return true }
+    return (machineFleet?.machines ?? []).contains { isCloudFleetKey($0.machineKey) && holds($0.projects) }
   }
 
   /// Best-known display title for a chat id on this phone, for labelling borrowed computers.

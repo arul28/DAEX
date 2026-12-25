@@ -244,6 +244,9 @@ struct CloudAdPriceWords: Equatable {
   let pricing: CloudPricingState
   /// The account is on the Free plan (the notice and the switch say Small is free).
   let freePlan: Bool
+  /// The words are for a computer that a chat on DAEX Cloud borrowed: that chat's ads lower the price of its own
+  /// computer only, so nothing here may promise the price with ads for this one.
+  private(set) var adsCoverAnother = false
 
   init(pricing: CloudPricingState, freePlan: Bool) {
     self.pricing = pricing
@@ -255,6 +258,19 @@ struct CloudAdPriceWords: Equatable {
     guard let pricing = cloudPricing() else { return nil }
     let plan = AccountCloudStore.shared.account?.currentPlanId ?? account?.currentPlanId
     self.init(pricing: pricing, freePlan: plan == "free")
+  }
+
+  /// The words for one computer of the account's list.
+  @MainActor init?(_ account: CloudPhoneAccount?, for machine: CloudPhoneMachine) {
+    self.init(account)
+    adsCoverAnother = machine.isBorrowed && SyncMenuSafePublisher.shared.service.livesOnCloudComputer(chatId: machine.runnerChatId)
+  }
+
+  /// These words for one computer; `borrowedByCloudChat` as `SyncService.livesOnCloudComputer` says of the chat that borrowed it.
+  func forComputer(borrowedByCloudChat: Bool) -> CloudAdPriceWords {
+    var words = self
+    words.adsCoverAnother = borrowedByCloudChat
+    return words
   }
 
   private var ads: CloudPricingState.Ads { pricing.ads }
@@ -339,7 +355,7 @@ struct CloudAdPriceWords: Equatable {
   /// bare number when the price now carries the unit, the whole rate when
   /// the price now is Free. Nil with one price.
   func otherPrice(_ price: CloudShownPrice) -> String? {
-    guard ads.available, !price.onePrice else { return nil }
+    guard ads.available, !price.onePrice, price.isAd || !adsCoverAnother else { return nil }
     let other = price.otherMilli <= 0 ? "Free" : price.nowMilli <= 0 ? per(price.otherMilli, price.unit) : number(price.otherMilli)
     return "\(other) \(price.isAd ? "with no ads" : "with ads")"
   }
@@ -358,6 +374,7 @@ struct CloudAdPriceWords: Equatable {
     case "cli_session": return "Full price: a CLI session runs here"
     case "automation": return "Full price: an automation runs here"
     case "outside_agent": return "Full price: an outside agent works here"
+    case "not_in_use" where adsCoverAnother: return Self.adsCoverAnotherLine
     case "not_in_use":
       guard let span = cloudAdWindowPhrase(ads.windowMinutes) else { return "Full price: no chat in use lately" }
       return "Full price: no chat in use \(span)"
@@ -387,7 +404,7 @@ struct CloudAdPriceWords: Equatable {
     case "cli_session": return "CLI session"
     case "automation": return "automation"
     case "outside_agent": return "outside agent"
-    case "not_in_use": return "no chat in use"
+    case "not_in_use" where !adsCoverAnother: return "no chat in use"
     default: return "full price"
     }
   }
@@ -404,12 +421,13 @@ struct CloudAdPriceWords: Equatable {
     guard ads.available, !price.onePrice else { return nil }
     if price.isAd {
       let until = price.adUntil.map(timeText)
-      if !ads.on { return until.map { "Price with ads until \($0)." } ?? Self.adTimeLine }
+      if !ads.on || adsCoverAnother { return until.map { "Price with ads until \($0)." } ?? (ads.on ? "Price with ads." : Self.adTimeLine) }
       return until.map { "Price with ads until \($0), or later while you keep chatting." } ?? "Price with ads."
     }
     switch price.reason {
     case "ads_off": return "Full price: ads are off in Settings."
     case "no_ads_here": return nil
+    case "not_in_use" where adsCoverAnother: return "\(Self.adsCoverAnotherLine)."
     case "not_in_use":
       if inChat && ads.on { return nextMessageLine(price) }
       return cloudAdWindowPhrase(ads.windowMinutes).map { "Full price: no chat used it \($0)." } ?? "Full price: no chat used it lately."
@@ -426,6 +444,8 @@ struct CloudAdPriceWords: Equatable {
   private func nextMessageLine(_ price: CloudShownPrice) -> String {
     "Full price until your next message. Then \(price.otherMilli <= 0 ? "free" : per(price.otherMilli, price.unit)) with ads."
   }
+
+  private static let adsCoverAnotherLine = "Full price: this chat's ads cover its own computer"
 
   // MARK: The notice and the switch
 

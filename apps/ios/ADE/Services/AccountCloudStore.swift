@@ -379,7 +379,7 @@ final class AccountCloudStore: ObservableObject {
     do {
       for machineKey in machineKeys.sorted() {
         do {
-          try await client.deleteSavedChats(machineKey: machineKey, laneId: lane.laneId)
+          try await client.deleteSavedChats(machineKey: machineKey, laneId: lane.laneId, ended: true)
         } catch CloudServerClient.Failure.noAccess {
           // Nothing saved under that computer.
         }

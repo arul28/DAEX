@@ -444,9 +444,7 @@ struct CloudMachineControls: View {
           }
           // A scout's computer goes with the scout, in its settings.
           if machine.isBorrowed || (machine.noLane && scout == nil && botsStore.loaded) {
-            let label = machine.isBorrowed
-              ? (machine.isMac ? "Delete borrowed Mac" : "Delete borrowed computer")
-              : "Delete computer"
+            let label = machine.isBorrowed ? CloudBorrowedDeleteWords.button(mac: machine.isMac) : "Delete computer"
             Button(role: .destructive) { confirmDelete = true } label: { Label(label, systemImage: "trash") }
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
@@ -490,7 +488,7 @@ struct CloudMachineControls: View {
         }
       } else if machine.isBorrowed {
         if store.canManage {
-          Text("Deleting it stops and removes this borrowed \(machine.isMac ? "Mac" : "computer") on \(Brand.cloudName). Your chat and code stay untouched.")
+          Text("Deleting it removes everything saved only on it. \(CloudBorrowedDeleteWords.borrowerStays)")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -517,20 +515,24 @@ struct CloudMachineControls: View {
     }
     .alert(
       machine.isBorrowed
-        ? (machine.isMac ? "Delete this borrowed Mac?" : "Delete this borrowed computer?")
+        ? "Delete this \(CloudBorrowedDeleteWords.noun(mac: machine.isMac))?"
         : "Delete \(machine.displayName)?",
       isPresented: $confirmDelete
     ) {
       Button(
-        machine.isBorrowed ? (machine.isMac ? "Delete Mac" : "Delete computer") : "Delete it",
+        machine.isBorrowed ? CloudBorrowedDeleteWords.button(mac: machine.isMac) : "Delete it",
         role: .destructive
       ) { Task { await store.deleteComputer(machine) } }
       Button("Cancel", role: .cancel) {}
     } message: {
       if machine.isBorrowed {
-        Text("Stops and deletes this borrowed \(machine.isMac ? "Mac" : "computer") on \(Brand.cloudName) so it stops using credits. Your chat and code stay untouched.")
+        Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.borrowerStays))
       } else {
-        Text("Everything on its disk is gone for good: repos, lanes, and any work not pushed.")
+        Text(cloudPrependingBorrowedDelete(
+          store.syncService.cloudBorrowedInstances(onComputer: machine.machineKey),
+          subject: .computer,
+          to: "Everything on its disk is gone for good: repos, lanes, and any work not pushed."
+        ))
       }
     }
     .alert(machine.isMac ? "Delete the Mac and its drive without saving?" : "Delete the computer without saving?", isPresented: $confirmDeleteUnsaved) {
@@ -549,7 +551,7 @@ struct CloudMachineControls: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(heldWords?.confirmBody ?? "")
+      Text(heldWords.map { cloudHeldDeleteBody($0, machineKey: machine.machineKey, sync: store.syncService) } ?? "")
     }
     .alert(
       CloudComputerActionWords.freeTitle(machine.displayName, mac: machine.isMac),
@@ -1073,7 +1075,7 @@ enum CloudLaneComputerDelete {
         }
       } else {
         do {
-          try await client.deleteSavedChats(machineKey: machineKey, laneId: laneId)
+          try await client.deleteSavedChats(machineKey: machineKey, laneId: laneId, ended: true)
         } catch {
           chatsLeft = true
         }
@@ -1125,11 +1127,10 @@ struct CloudLaneDeleteSheet: View {
             ADESettingsNotice(message: failure, tone: .crit, dismiss: { self.failure = nil })
           }
           let borrowed = syncService.cloudBorrowedInstances(forLaneId: target.laneId, accountMachineKey: target.accountMachineKey)
-          Text(cloudPrependingBorrowedDelete(
-            borrowed,
-            subject: .lane,
-            to: "\(Brand.name) deletes the lane, its computer and its chats."
-          ))
+          if let borrowedWarning = cloudBorrowedDeleteSentence(borrowed, subject: .lane) {
+            ADESettingsNotice(message: borrowedWarning, tone: .warn)
+          }
+          Text("\(Brand.name) deletes the lane, its computer and its chats.")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)

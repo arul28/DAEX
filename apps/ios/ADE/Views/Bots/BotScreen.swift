@@ -750,7 +750,7 @@ struct BotPageChrome: ViewModifier {
           if !pillHasRow { pillItem }
           ToolbarSpacer(.fixed, placement: .topBarTrailing)
           ToolbarItemGroup(placement: .topBarTrailing) {
-            CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name, chatId: bot.status?.sessionId)
+            CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name, chatId: live.sessionId ?? bot.status?.sessionId)
             callItem
             settingsItem
           }
@@ -765,7 +765,7 @@ struct BotPageChrome: ViewModifier {
         .toolbar {
           if duo.hasSideRail {
             ToolbarItemGroup(placement: .topBarTrailing) {
-              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name, chatId: bot.status?.sessionId)
+              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name, chatId: live.sessionId ?? bot.status?.sessionId)
               Button(action: onProfile) {
                 Label("\(bot.name) info", systemImage: "info.circle")
               }
@@ -841,7 +841,7 @@ struct BotPageChrome: ViewModifier {
         .layoutPriority(1)
 
       if !duo.hasSideRail {
-        CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, turnRunning: live.turnActive, displayName: bot.name, chatId: bot.status?.sessionId)
+        CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, turnRunning: live.turnActive, displayName: bot.name, chatId: live.sessionId ?? bot.status?.sessionId)
         if voice.value.enabled {
           Button(action: call) {
             WorkChatGlassCircleLabel(systemName: "phone", glyphSize: 17)

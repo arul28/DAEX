@@ -80,7 +80,7 @@ func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bo
   return CloudComputerOutcome(
     ok: true,
     message: isBorrowed
-      ? "Your chat and code stay untouched."
+      ? CloudBorrowedDeleteWords.borrowerStays
       : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
   )
 }
@@ -114,6 +114,14 @@ func signInCloudComputerAgain(_ box: CloudServerInstance, sync: SyncService) asy
 }
 
 /// What the Clear caches and Free computer confirms say, on every screen.
+/// The "Delete anyway" question of a computer kept after a failed save. One with no lane takes
+/// its chats along, and what they borrowed; with a lane, the chats stay.
+@MainActor
+func cloudHeldDeleteBody(_ words: CloudIdleHeldWords, machineKey: String?, sync: SyncService) -> String {
+  guard !words.hasLane else { return words.confirmBody }
+  return cloudPrependingBorrowedDelete(sync.cloudBorrowedInstances(onComputer: machineKey), subject: .computer, to: words.confirmBody)
+}
+
 enum CloudComputerActionWords {
   static func clearTitle(_ name: String) -> String { "Clear caches on \(name)?" }
 

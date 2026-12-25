@@ -1150,8 +1150,9 @@ struct CloudServerClient {
   }
 
   /// Deletes the saved chats of one lane of a computer (`DELETE /cloud/chats/:m/lanes/:lane`).
-  func deleteSavedChats(machineKey: String, laneId: String) async throws {
-    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/lanes/\(segment(laneId))", timeout: 30)
+  /// `ended`: the chats themselves are over, not only this copy, so the server deletes the computers they borrowed too.
+  func deleteSavedChats(machineKey: String, laneId: String, ended: Bool) async throws {
+    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/lanes/\(segment(laneId))", query: ended ? [URLQueryItem(name: "ended", value: "1")] : [], timeout: 30)
   }
 
   /// Deletes one saved chat of a computer (`DELETE /cloud/chats/:m/:chat`).

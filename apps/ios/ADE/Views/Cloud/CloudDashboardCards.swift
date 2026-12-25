@@ -912,7 +912,7 @@ struct CloudMachineRow: View {
   /// under Pricing v3; today's line otherwise (asleep: the state word says it).
   private var line: String {
     let base = cloudMachineLine(machine, tier: tier, now: now, words: words)
-    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account),
+    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account, for: machine),
           let listed = adWords.pricing.computer(machine.instanceId) else { return base }
     // The server lists a Mac's price per hour; a Mac is priced by the minute ("Mac · 4/min with ads").
     let price = CloudShownPrice(computer: listed, mac: machine.isMac)

@@ -774,9 +774,13 @@ func cloudComputersPhrase(_ count: Int) -> String {
 /// Whose borrowed DAEX Cloud computers a delete question warns about.
 enum CloudBorrowedDeleteSubject: Equatable {
   case chat
+  case sideChat
   case chats
+  case session
   case lane
   case lanes
+  /// A cloud computer that holds no lane.
+  case computer
   case scout
 }
 
@@ -790,12 +794,42 @@ func cloudBorrowedDeleteSentence(
   let owner: String
   switch subject {
   case .chat: owner = "this chat borrowed"
+  case .sideChat: owner = "the side chat borrowed"
   case .chats: owner = "these chats borrowed"
+  case .session: owner = "this session borrowed"
   case .lane: owner = "this lane's chats borrowed"
   case .lanes: owner = "these lanes' chats borrowed"
+  case .computer: owner = "this computer's chats borrowed"
   case .scout: owner = "this scout borrowed"
   }
-  return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). Anything saved only on \(borrowed.count == 1 ? "it" : "them") is gone."
+  return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). \(cloudBorrowedFilesGo(borrowed.count))"
+}
+
+private func cloudBorrowedFilesGo(_ count: Int) -> String {
+  "Anything saved only on \(count == 1 ? "it" : "them") is gone."
+}
+
+/// The delete question of a borrowed computer alone (the desktop's `deleteRunnerNow` and `BORROWED_COMPUTER_GOES`).
+enum CloudBorrowedDeleteWords {
+  /// "borrowed Mac": what a person calls one in a sentence.
+  static func noun(mac: Bool) -> String { mac ? "borrowed Mac" : "borrowed computer" }
+  static func name(mac: Bool) -> String { mac ? "Borrowed Mac" : "Borrowed computer" }
+  static func button(mac: Bool) -> String { "Delete \(noun(mac: mac))" }
+
+  /// What stays. In the borrowing chat: its own computer (`ownComputer`: "Mac", "Linux computer"), or its machine when it has none.
+  static func chatStays(ownComputer: String?) -> String {
+    ownComputer.map { "This chat and its \($0) stay." } ?? "This chat and the code on its machine stay."
+  }
+
+  /// In a list of computers.
+  static let borrowerStays = "The chat that borrowed it stays."
+
+  static func message(stays: String) -> String {
+    "\(cloudBorrowedFilesGo(1)) It stops and uses no more credits. \(stays)"
+  }
+
+  /// Where only the computer goes and no price shows (the computer limit).
+  static let goes = "\(cloudBorrowedFilesGo(1)) \(borrowerStays)"
 }
 
 /// "the DAEX Cloud Mac", "the DAEX Cloud computer and DAEX Cloud Mac".
@@ -812,7 +846,7 @@ private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
 func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
   let sentences = [
     cloudBorrowedDeleteSentence(lead, subject: .chat),
-    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed.",
+    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
   ].compactMap { $0 }
   return sentences.isEmpty ? nil : sentences.joined(separator: " ")
 }

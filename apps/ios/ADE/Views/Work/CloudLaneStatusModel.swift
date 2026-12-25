@@ -349,7 +349,9 @@ func cloudLaneStatusModel(
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
   // The new-computer line's words (`CloudStartWords`), so a size reads one price everywhere.
   // A second computer borrowed by a cloud-hosted chat runs at full price: omit ad pricing here.
-  let rateAdWords = (isBorrowed && chatRunsOnCloudComputer) ? nil : adWords
+  let adsCoverAnother = isBorrowed && chatRunsOnCloudComputer
+  let adWords = adWords?.forComputer(borrowedByCloudChat: adsCoverAnother)
+  let rateAdWords = adsCoverAnother ? nil : adWords
   let rateWhenOn: String? = isMac
     ? offer.flatMap { $0.creditMilliPerMinute > 0 ? CloudStartWords.macPrice($0, words: words, ad: rateAdWords) : nil }
     : tier.map { CloudStartWords.linuxPrice($0, words: words, ad: rateAdWords) }
@@ -390,16 +392,10 @@ func cloudLaneStatusModel(
     if let adWords, let listed = adWords.pricing.computer(instance?.id) {
       let now = CloudShownPrice(computer: listed, mac: isMac)
       let other = adWords.otherPrice(now)
-      let why: String?
-      if isBorrowed && chatRunsOnCloudComputer && !now.isAd && !now.onePrice && adWords.pricing.ads.available && adWords.pricing.ads.on && now.reason == "not_in_use" {
-        why = "Full price: this chat's ads cover its own computer."
-      } else {
-        why = adWords.whyLine(now, timeText: timeText, inChat: inChat && !(isBorrowed && chatRunsOnCloudComputer))
-      }
       price = CloudLaneStatusPrice(
         text: adWords.rateNow(now),
         other: other,
-        why: why,
+        why: adWords.whyLine(now, timeText: timeText, inChat: inChat),
         reduced: other == nil ? nil : now.isAd
       )
     } else if adWords == nil, let rateWhenOn {

@@ -3829,7 +3829,7 @@ struct WorkRootListScreen: View, Equatable {
         let base = syncService.cloudSessionRest(session.id) == .deleted
           ? "Its computer was deleted, so this can't be undone."
           : ""
-        Text(cloudPrependingBorrowedDelete(borrowed, subject: .chat, to: base))
+        Text(cloudPrependingBorrowedDelete(borrowed, subject: isChatSession(session) ? .chat : .session, to: base))
       }
       .alert("Stop the turn and restart?", isPresented: Binding(
         get: { restartStopTurnTarget != nil },
