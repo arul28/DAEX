@@ -5,7 +5,7 @@
  * from `app.ts`, and `app.css`.
  *
  *   node scripts/generate-remote-mcp-app.mjs           # write
- *   node scripts/generate-remote-mcp-app.mjs --check   # exit 1 when the generated file is stale (npm test runs it)
+ *   node scripts/generate-remote-mcp-app.mjs --check   # exit 1 when the generated file is stale (CI and npm run test:ci run it)
  *
  * Why a generated module and not a text import: the HTML ships inside the
  * brain, which runs as the tsup bundle, from source under `tsx`, and under
