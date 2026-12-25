@@ -110,8 +110,10 @@ type Handed = {
   /** Its message in the chat. */
   id: string;
   textId: string;
-  /** The turn it was handed to is over, and `owed` with it: starting on it now is a turn of its own, whose last message answers it. */
+  /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
   left?: true;
+  /** That turn failed and nothing was said yet: `owed` and `more` still count this text. */
+  counted?: true;
   /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
   waiting?: string;
 };
@@ -723,7 +725,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   const neverRead = (gone: Handed[]): void => {
     state.handed = state.handed.filter((entry) => !gone.includes(entry));
     // Counted as read when they were handed over.
-    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - gone.filter(({ left }) => !left).length);
+    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - gone.filter(({ left, counted }) => !left || counted).length);
     state.owed = open > 0;
     state.more = Math.max(0, open - 1);
     save();
@@ -743,6 +745,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     state.owed = false;
     state.more = 0;
     state.answered = false;
+    for (const handed of state.handed) delete handed.counted;
     save();
   };
 
@@ -770,6 +773,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
     for (const handed of state.handed) {
+      // Until the turn is settled: below, or after a failure's wait.
+      if (!handed.left && state.owed) handed.counted = true;
       handed.left = true;
       // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
       if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;

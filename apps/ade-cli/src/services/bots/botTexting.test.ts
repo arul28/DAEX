@@ -234,8 +234,19 @@ describe("texting a scout from its home computer", () => {
     scout.emit(read("t9"), done("turn-7", "failed"), ...joins("t10", "s10"));
     await vi.advanceTimersByTimeAsync(30_000);
     vi.useRealTimers();
-    scout.emit(text("Done.", "m7"), done("turn-8"));
+    scout.emit({ ...queued("s10"), status: "started" }, text("Done.", "m7"), done("turn-8"));
     await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Done."]));
+
+    // A restart right after a failed turn, before that was said: the person hears of the lost text, and nothing from the app.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t11", text: "still there?" });
+    scout.emit(...joins("t11", "s11"), done("turn-9", "failed"));
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(8)).toEqual([missed]));
+    scout.emit(inApp, text("A third app answer.", "m8"), done("turn-10"));
+    await scout.arrive({ id: "t12", text: "hello?" });
+    scout.emit(read("t12"), text("Hi.", "m9"), done("turn-11"));
+    await vi.waitFor(() => expect(scout.words().slice(9)).toEqual(["Hi."]));
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
