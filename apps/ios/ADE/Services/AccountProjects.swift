@@ -410,9 +410,7 @@ struct AccountProjectsClient {
       return (data, http.statusCode)
     }
     var (data, status) = try await send(token)
-    if status == 401 {
-      // No fresh token (offline) proves nothing about the sign-in.
-      guard let fresh = await refreshToken() else { throw ListError.transport }
+    if status == 401, let fresh = await refreshToken() {
       (data, status) = try await send(fresh)
     }
     switch status {
@@ -596,8 +594,8 @@ struct AccountChangesRetry {
   private static let failuresToReport = 3
 
   private var failures = 0
-  /// Waits that ended in a 401. Other failures do not start the count again,
-  /// so a refused sign-in on a bad connection stops too.
+  /// Waits that ended in a 401, also when no new token came. Other failures do
+  /// not start the count again, so a refused sign-in on a bad connection stops.
   private var refusals = 0
 
   /// The account answered a list read, so it accepts the sign-in.

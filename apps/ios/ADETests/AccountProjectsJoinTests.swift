@@ -426,20 +426,25 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(cursor, 9)
     XCTAssertEqual(AccountProjectsStub.tokens, ["Bearer expired", "Bearer new"])
 
-    AccountProjectsStub.tokens = []
     AccountProjectsStub.answer = refusal
     var retry = AccountChangesRetry()
-    var steps: [Step] = []
-    repeat {
-      do {
-        _ = try await client.changes(baseURL: base, token: "old", since: 8) { "new" }
-        XCTFail("A refused sign-in was accepted.")
-      } catch {
-        steps.append(retry.step(after: error))
-      }
-    } while steps.last?.pause != nil && steps.count < 10
-    XCTAssertEqual(steps, [Step(pause: 15, isReported: false), Step(pause: 30, isReported: false), Step(pause: nil, isReported: true)])
-    XCTAssertEqual(AccountProjectsStub.tokens.count, 6)
+    // With a new token each time, and with none (the session ended).
+    for (token, requests) in [("new", 6), (nil, 3)] as [(String?, Int)] {
+      AccountProjectsStub.tokens = []
+      retry = AccountChangesRetry()
+      var steps: [Step] = []
+      repeat {
+        do {
+          _ = try await client.changes(baseURL: base, token: "old", since: 8) { token }
+          XCTFail("A refused sign-in was accepted.")
+          break
+        } catch {
+          steps.append(retry.step(after: error))
+        }
+      } while steps.last?.pause != nil && steps.count < 10
+      XCTAssertEqual(steps, [Step(pause: 15, isReported: false), Step(pause: 30, isReported: false), Step(pause: nil, isReported: true)])
+      XCTAssertEqual(AccountProjectsStub.tokens.count, requests)
+    }
 
     // A phone that sleeps in every wait, with a list read on each return.
     for _ in 0..<5 {
