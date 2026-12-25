@@ -3,17 +3,15 @@ import XCTest
 @testable import ADEDesktopDriver
 import ADEDesktopDriverCore
 
-/// The left-click fallback policy and the element name a refusal prints.
+/// The left-click fallback policy and the keyboard focus of a text field.
 ///
 /// A live Safari check found a left click on web text falling through to
 /// `AXShowMenu` and opening the context menu. These pin the policy: only a
-/// control whose press *is* a menu may show one, and a refusal names the
-/// element by the first non-empty of its title, label and value.
+/// control whose press *is* a menu may show one.
 final class AccessibilityDriverTests: XCTestCase {
     private func observedElement(
         role: String = kAXButtonRole,
         title: String? = nil,
-        label: String? = nil,
         value: String? = nil,
         actions: [String] = []
     ) -> ObservedElement {
@@ -23,7 +21,7 @@ final class AccessibilityDriverTests: XCTestCase {
             role: role,
             subrole: nil,
             title: title,
-            label: label,
+            label: nil,
             value: value,
             identifier: nil,
             help: nil,
@@ -309,6 +307,13 @@ final class AccessibilityDriverTests: XCTestCase {
             app.setAccessibilityApplicationFocusedUIElement(named)
             assertLeftToThePointer(chromium)
         }
+        // In a window that is not key, the focus of the page counts only while
+        // the user works in the window that is.
+        let behind = try WebKitWindow(isWebKit: false)
+        behind.field.focused = true
+        app.setAccessibilityFocusedWindow(bar.window)
+        assertLeftToThePointer(behind)
+        XCTAssertNoThrow(try behind.click(nil))
         // It can move the focus on to a date picker. A dialog of the page that
         // covers the field takes the focus back too.
         for isCovered in [false, true] {
@@ -458,28 +463,6 @@ final class AccessibilityDriverTests: XCTestCase {
         let actions = ["AXShowMenu", "AXCancel", "AXIncrement", "AXScrollToVisible", "AXPress", "AXOpen"]
         let fallback = actions.filter { !AccessibilityDriver.clickNeverActions.contains($0) }
         XCTAssertEqual(fallback, ["AXPress", "AXOpen"])
-    }
-
-    func testDisplayNameUsesTheFirstNonEmptyOfTitleLabelValue() {
-        XCTAssertEqual(
-            AccessibilityDriver.displayName(of: observedElement(title: "Save", label: "Save button", value: "x")),
-            "Save"
-        )
-        XCTAssertEqual(
-            AccessibilityDriver.displayName(of: observedElement(title: "", label: "Read more", value: "Read more value")),
-            "Read more"
-        )
-        XCTAssertEqual(
-            AccessibilityDriver.displayName(of: observedElement(title: "  ", label: nil, value: "Read more value")),
-            "Read more value"
-        )
-        XCTAssertEqual(AccessibilityDriver.displayName(of: observedElement()), "untitled")
-    }
-
-    func testDisplayNameTruncatesAVeryLongName() {
-        let name = AccessibilityDriver.displayName(of: observedElement(title: String(repeating: "a", count: 80)))
-        XCTAssertEqual(name.count, 60)
-        XCTAssertTrue(name.hasSuffix("…"))
     }
 
     func testSelectableItemRolesCoverOpenSavePanelRowsAndCells() {

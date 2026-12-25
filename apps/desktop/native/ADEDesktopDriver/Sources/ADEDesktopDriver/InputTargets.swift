@@ -26,12 +26,23 @@ extension DriverRuntime {
 
     /// The element's window becomes its app's key window, unless the user is
     /// working in that app: their own window keeps the keyboard.
-    func makeKeyWindow(of record: ObservedElement) {
-        guard let windowId = record.windowId, !isAppActive(record.pid) else { return }
+    func makeKeyWindow(of record: ObservedElement, laneId: String) {
+        guard let windowId = record.windowId, !isUserWorking(in: record.pid, laneId: laneId) else { return }
         backgroundInput.makeKeyWindow(
             BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame),
             replacing: accessibility.keyWindowId(pid: record.pid)
         )
+    }
+
+    /// Whether the user is working in an app: it is in front, with a window on
+    /// their own screen. An app of the lane can be in front with no such window,
+    /// as on a DAEX Cloud Mac, and its windows are all the lane's to use.
+    func isUserWorking(
+        in pid: pid_t, laneId: String, rows: @autoclosure () -> [WindowHitTest.WindowServerRow] = onScreenRows()
+    ) -> Bool {
+        guard isAppActive(pid) else { return false }
+        guard let lane = windows.placement(forLane: laneId)?.frame else { return true }
+        return WindowHitTest.hasWindowOnUserScreen(rows(), pid: pid, laneDisplays: Self.adeDisplayFrames(including: lane))
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {
