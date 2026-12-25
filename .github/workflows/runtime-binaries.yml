@@ -68,7 +68,10 @@ jobs:
 
       - name: Install ADE CLI dependencies
         shell: bash
-        run: cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh
+        # A second try: npm does not repeat a download that stops in the middle.
+        run: |
+          cd apps/ade-cli
+          npm ci --no-audit --no-fund --maxsockets=50 || npm ci --no-audit --no-fund --maxsockets=50
 
       - name: Delete retired Linux npm download caches on main
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
