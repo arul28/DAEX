@@ -53,6 +53,7 @@ import {
   patchSessionListCacheRow,
   patchSessionListCacheWorkGroups,
   removeSessionListCacheRow,
+  sameSessionWorkGroupValue,
   setSessionWorkGroups,
   withSessionWorkGroups,
   WORK_SESSION_LIST_QUERY,
@@ -150,8 +151,12 @@ import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
 import {
   chatLaunchAwaitingHostRowOn,
   chatLaunchBindingKey,
+  clearChatLaunchPendingWorkGroup,
+  getChatLaunchEntry,
+  getChatLaunchPendingWorkGroup,
   noteChatLaunchSourceRead,
   retireChatLaunchBridges,
+  setChatLaunchPendingWorkGroup,
   useChatLaunchRowSources,
 } from "../../state/chatLaunchStore";
 import {
@@ -2146,15 +2151,48 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     [],
   );
 
+  /** A launch whose real chat row is not listed in the roster yet (still booting or awaiting first listing). */
+  const unlistedLaunchForSession = useCallback(
+    (sessionId: string) => {
+      if (listedChatSessionIds.has(sessionId)) return null;
+      const entry = getChatLaunchEntry(sessionId);
+      return entry && entry.snapshot.phase !== "cancelled" ? entry : null;
+    },
+    [listedChatSessionIds],
+  );
+
+  const writeWorkGroupAssignments = useCallback(
+    async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<boolean> => {
+      if (members.length === 0) return false;
+      const origin = workGroupWriteOrigin(appStore.getState());
+      const targets = workGroupTargets(origin, members, () => nextGroup);
+      let landedAny = false;
+      await workGroupWriter.write(origin, targets, async ({ landed }) => {
+        await setWorkGroupOnEach(origin, targets, nextGroup, landed);
+        landedAny = landed.size > 0;
+      });
+      refreshForeignWorkGroups(origin, targets);
+      return landedAny;
+    },
+    [appStore, workGroupTargets, workGroupWriter],
+  );
+
   const assignWorkGroupSessions = useCallback(
     async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<void> => {
       if (members.length === 0) return;
-      const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, members, () => nextGroup);
-      await workGroupWriter.write(origin, targets, ({ landed }) => setWorkGroupOnEach(origin, targets, nextGroup, landed));
-      refreshForeignWorkGroups(origin, targets);
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, nextGroup);
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0) return;
+      await writeWorkGroupAssignments(persistedMembers, nextGroup);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [unlistedLaunchForSession, writeWorkGroupAssignments],
   );
 
   const dissolveWorkGroupSessions = useCallback(
@@ -2166,7 +2204,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const groupIds = Array.from(new Set(args.groupIds.filter((id) => id.trim().length > 0)));
       if (groupIds.length === 0) return;
       const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, args.members, () => null);
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of args.members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, null);
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
+      const targets = workGroupTargets(origin, persistedMembers, () => null);
       const api = window.ade?.sessions?.dissolveWorkGroup;
       await workGroupWriter.write(origin, targets, ({ confirmed, landed }) => changeWorkGroupsOnMachines({
         origin,
@@ -2188,7 +2236,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }));
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [appStore, unlistedLaunchForSession, workGroupTargets, workGroupWriter],
   );
 
   const updateWorkGroupSessions = useCallback(
@@ -2204,9 +2252,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const origin = workGroupWriteOrigin(appStore.getState());
       const { updated } = args;
       const patch = { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null };
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of args.members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          const current = member.currentGroup === undefined
+            ? (getChatLaunchPendingWorkGroup(pendingLaunch.launchId)?.workGroup ?? pendingLaunch.snapshot.workGroup ?? null)
+            : member.currentGroup;
+          const nextId = args.selfHealSplitIds ? updated.id : (current?.id ?? updated.id);
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, { id: nextId, ...patch });
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
       // Each chat keeps showing the id it has: an ungroup made before this lands
       // names the ids on screen.
-      const targets = workGroupTargets(origin, args.members, (current) => ({ id: current?.id ?? updated.id, ...patch }));
+      const targets = workGroupTargets(origin, persistedMembers, (current) => ({ id: current?.id ?? updated.id, ...patch }));
       const api = window.ade?.sessions?.updateWorkGroup;
       await workGroupWriter.write(origin, targets, async ({ confirmed, landed, signal }) => {
         await changeWorkGroupsOnMachines({
@@ -2234,8 +2296,83 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       });
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [appStore, unlistedLaunchForSession, workGroupTargets, workGroupWriter],
   );
+
+  // Flush any Workstream Group edit queued while a launch was booting as soon
+  // as its real chat row appears in the local roster, a cross-machine slice, or
+  // an off-page lookup.
+  const flushingLaunchWorkGroupsRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    for (const source of chatLaunchRowSources) {
+      const { launchId, sessionId } = source.snapshot;
+      if (!source.pendingWorkGroup) {
+        flushingLaunchWorkGroupsRef.current.delete(launchId);
+        continue;
+      }
+      if (!sessionId) continue;
+      let realRow: TerminalSessionSummary | null = null;
+      let targetBinding: OpenProjectBinding | null = null;
+      let fromLookup = false;
+      const localRow = hostSessions.find((row) => row.id === sessionId) ?? null;
+      if (localRow) {
+        realRow = localRow;
+        targetBinding = null;
+      } else {
+        for (const machine of retainedCrossMachineSlices) {
+          const laneIds = new Set(machine.lanes.map((lane) => lane.id));
+          const found = machine.sessions.find((row) => row.id === sessionId && laneIds.has(row.laneId)) ?? null;
+          if (found) {
+            realRow = found;
+            targetBinding = machine.binding ?? source.binding;
+            break;
+          }
+        }
+        if (!realRow && source.hostRow) {
+          realRow = source.hostRow;
+          targetBinding = source.binding;
+          fromLookup = true;
+        }
+      }
+      if (!realRow) continue;
+      const desired = source.pendingWorkGroup.workGroup;
+      const priorFlush = flushingLaunchWorkGroupsRef.current.get(launchId);
+      if (sameSessionWorkGroupValue(realRow.workGroup ?? null, desired) && !(fromLookup && priorFlush)) {
+        clearChatLaunchPendingWorkGroup(launchId);
+        flushingLaunchWorkGroupsRef.current.delete(launchId);
+        continue;
+      }
+      const desiredJson = JSON.stringify(desired ?? null);
+      const flushKey = `${fromLookup ? "lookup" : "listed"}:${desiredJson}`;
+      if (priorFlush === flushKey) continue;
+      flushingLaunchWorkGroupsRef.current.set(launchId, flushKey);
+      void writeWorkGroupAssignments(
+        [{ sessionId, binding: targetBinding, currentGroup: realRow.workGroup ?? null }],
+        desired,
+      ).then((landed) => {
+        // After a confirmed write on a single off-page lookup (`hostRow`), keep
+        // the pending overlay and lookup dedupe key until the real row is listed
+        // so the stale `hostRow` does not briefly jump back to the old group.
+        // If the write failed, clear the pending overlay so the UI reverts.
+        if (fromLookup && landed) return;
+        const currentPending = getChatLaunchPendingWorkGroup(launchId);
+        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
+          clearChatLaunchPendingWorkGroup(launchId);
+        }
+        if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) {
+          flushingLaunchWorkGroupsRef.current.delete(launchId);
+        }
+      }, () => {
+        const currentPending = getChatLaunchPendingWorkGroup(launchId);
+        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
+          clearChatLaunchPendingWorkGroup(launchId);
+        }
+        if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) {
+          flushingLaunchWorkGroupsRef.current.delete(launchId);
+        }
+      });
+    }
+  }, [chatLaunchRowSources, hostSessions, retainedCrossMachineSlices, writeWorkGroupAssignments]);
   const togglePinnedSession = useCallback(
     (sessionId: string) => {
       const session = sessionsById.get(sessionId);

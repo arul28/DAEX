@@ -2894,7 +2894,12 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
     ...create
   } = draft.create;
   const provider = asString(create.provider) ?? "codex";
-  if (process.env.ADE_CHAT_SESSION_ID?.trim() && (parent || spawnKind)) {
+  const ambientChat = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
+  const parentId = asString(parent);
+  // Explicit `--parent <other>` targets another session, not the ambient caller:
+  // prevent the cloud launch from inheriting or minting a group on the caller.
+  const explicitOtherParent = Boolean(parentId && parentId !== ambientChat);
+  if (ambientChat && (parent || spawnKind)) {
     process.stderr.write(`note: a chat on ${BRAND.CLOUD_NAME} starts as its own chat, so it doesn't report back to you. Read it with daex chat read --machine <its computer>.\n`);
   }
   const modelId = asString(create.modelId) ?? asString(create.model);
@@ -2912,7 +2917,12 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
     ...(laneName ? { laneName } : {}),
     ...(linearIssue || laneName ? { laneConfig: { mode: "new", ...(linearIssue ? { linearIssue } : {}) } } : {}),
     chat: {
-      create: { ...create, provider, model: asString(create.model) ?? "" },
+      create: {
+        ...create,
+        ...(explicitOtherParent ? { noParent: true } : {}),
+        provider,
+        model: asString(create.model) ?? "",
+      },
       message: { text: prompt },
     },
   };

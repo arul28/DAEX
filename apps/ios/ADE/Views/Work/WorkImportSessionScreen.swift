@@ -705,6 +705,7 @@ struct WorkImportSessionScreen: View {
         }
         .padding(.bottom, 32)
       }
+      .scrollIndicators(.hidden)
       .scrollContentBackground(.hidden)
       // A task of its own: SwiftUI cancels the refresh when the list it was
       // pulled on is rebuilt, and that would stop the scan half way.

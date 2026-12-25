@@ -135,6 +135,14 @@ export function ListSkeleton({ rows = 3 }: { rows?: number }) {
   );
 }
 
+export function DevToolsEmpty({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="ade-modern-rows">
+      <div className="ade-dev-empty">{children}</div>
+    </div>
+  );
+}
+
 export function ShowAll({ total, open, onToggle }: { total: number; open: boolean; onToggle: () => void }) {
   if (total <= LIST_PREVIEW) return null;
   return (

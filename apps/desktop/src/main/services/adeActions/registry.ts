@@ -41,6 +41,7 @@ import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPart
 import { createHash } from "node:crypto";
 import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
 export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
+import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import { ingestSceneSnapshot } from "../scenes/sceneSnapshotIngest";
 import {
@@ -6074,10 +6075,11 @@ function normalizeChatTarget(
   return "chat" in value && value.chat ? value : { chat: value as CloudCardChatService };
 }
 
-function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
+function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "sessionService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
   return runtime.agentChatService
     ? {
         chat: runtime.agentChatService,
+        sessions: runtime.sessionService ?? null,
         projectRoot: runtime.projectRoot ?? null,
         projectScoutId: runtime.projectScoutId ?? null,
         projectId: runtime.projectId ?? null,
@@ -6118,7 +6120,7 @@ async function requireChatHolding(
   return holder;
 }
 
-function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
+export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
   const local = localChatHolding(runtime);
   const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
   if (!localHasCards && !cloudCardChatLocator) return null;
@@ -6177,6 +6179,45 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
       return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
+    },
+    planWorkGroup: async (chatSessionId, { originUrl }) => {
+      const holder = await chatHolding(chatSessionId);
+      // Skip scopes with no project root; personal chat runtimes use a non-git
+      // state root and are excluded by the origin / same-project check below.
+      if (!holder?.projectRoot) return null;
+      const launchOrigin = originUrl ? normalizeGitRemoteIdentity(originUrl) : null;
+      const holderOriginRaw = readGitOriginUrl(holder.projectRoot);
+      const holderOrigin = holderOriginRaw ? normalizeGitRemoteIdentity(holderOriginRaw) : null;
+      if (launchOrigin && holderOrigin) {
+        if (holderOrigin !== launchOrigin) {
+          const userId = runtime.accountAuthService?.getStatus().userId ?? null;
+          const aliases = repositoryKeysOnThisComputer(`repo:${launchOrigin}`, userId)
+            .read.map((key) => key.replace(/^repo:/, ""));
+          if (!aliases.includes(holderOrigin)) return null;
+        }
+      } else if (launchOrigin && !holderOrigin) {
+        const sameId = Boolean(holder.projectId && runtime.projectId && holder.projectId === runtime.projectId);
+        const sameRoot = Boolean(runtime.projectRoot && (
+          process.platform === "win32"
+            ? path.resolve(holder.projectRoot).toLowerCase() === path.resolve(runtime.projectRoot).toLowerCase()
+            : path.resolve(holder.projectRoot) === path.resolve(runtime.projectRoot)
+        ));
+        if (!sameId && !sameRoot) return null;
+      }
+      if (typeof holder.chat.planWorkGroupForRemoteChild === "function") {
+        return holder.chat.planWorkGroupForRemoteChild(chatSessionId);
+      }
+      const existingGroup = holder.sessions?.get(chatSessionId)?.workGroup ?? null;
+      return existingGroup ? { group: existingGroup, createdForParent: false } : null;
+    },
+    setParentWorkGroup: async (chatSessionId, group) => {
+      const holder = await chatHolding(chatSessionId);
+      const sessions = holder?.sessions ?? null;
+      if (!sessions) return;
+      const row = sessions.get(chatSessionId);
+      if (row && !row.workGroup && !sessions.isManuallyUngrouped?.(chatSessionId)) {
+        sessions.setWorkGroup(chatSessionId, group);
+      }
     },
     ...(typeof local?.chat.emitAdeCard === "function" || cloudCardChatLocator
       ? {

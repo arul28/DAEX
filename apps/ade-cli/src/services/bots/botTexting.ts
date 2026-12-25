@@ -126,9 +126,8 @@ type Handed = {
 type State = {
   v: 1;
   botId: BotId | null;
-  /** When texting was set up (the row's `at`), and with which phone (`CloudScoutTextsConnected`). */
+  /** The setup this is of: when it was made (`CloudScoutTextsConnected`, and the row's `at`). */
   at: string | null;
-  phone: string | null;
   sessionId: string | null;
   /** Where the person last wrote to this scout, and when they last texted. */
   lastFrom: "text" | "app";
@@ -195,7 +194,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, at: null, phone: null, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], typedInApp: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
+  ({ v: 1, botId, at: null, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], typedInApp: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -330,9 +329,7 @@ export function createBotTexting(deps: BotTextingDeps) {
           const api = await deps.api();
           if (!isLive(own)) break;
           if (!api) throw new Error("signed out");
-          // Not connected since a setup or an update: which phone this is for isn't known yet.
-          if (!own.phone) throw new Error("no phone yet");
-          const answer = await api.sendScoutText({ ...body, phone: own.phone });
+          const answer = await api.sendScoutText({ ...body, ...(own.at ? { at: own.at } : {}) });
           if (body.kind !== "typing") Object.assign(told, { at: now(), failed: null });
           return answer;
         } catch (error) {
@@ -341,7 +338,7 @@ export function createBotTexting(deps: BotTextingDeps) {
             const code = error instanceof CloudApiError ? error.code : "error";
             if (body.kind !== "typing") told.failed = code;
             logger.warn("bots.text_not_sent", { botId: body.botId, kind: body.kind, code });
-            // Turned off, moved to another scout, or set up with another phone: the row says so soon.
+            // Turned off, moved to another scout, or set up again: `connect` hears which.
             if (error instanceof CloudApiError && error.code === "not_texting" && isLive(own)) reconnect(CONNECT_RETRY_MS[0]);
             return refused ? "refused" : "failed";
           }
@@ -575,9 +572,14 @@ export function createBotTexting(deps: BotTextingDeps) {
     return refs;
   };
 
-  /** `own`: the state of the scout it was sent to. Texting can have moved to another one since. */
+  /** Texting was set up again since, maybe with another phone: nothing sent before may join what that one asks. */
+  const stopIfSetUpAgain = (own: State): void => {
+    if (state !== own && state.botId === own.botId) throw new Error(MOVED);
+  };
+  /** `own`: the state of the scout it was sent to. Texting can have moved to another one since: it still goes to that one. */
   const deliver = async (host: BotTextingHost, event: TextEvent, own: State): Promise<void> => {
     const attachments = await download(host, event.files);
+    stopIfSetUpAgain(own);
     if (!event.text.trim() && !attachments.length) return;
     if (!own.unread.includes(event.id)) own.unread.push(event.id);
     save();
@@ -736,6 +738,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     own.closes = null;
     if (request) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
+      stopIfSetUpAgain(own);
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
         // One a restart left open is closed by the message itself, with no "no" to the agent.
@@ -795,12 +798,12 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!event) return { outcome: "ignored" };
     // Every scout's texts share one hook, and this computer may not have heard yet that texting moved, or was set up again.
     const isOurs = () => event.botId === state.botId && currentKey !== "";
-    const isOtherPhone = () => Boolean(event.phone && state.phone && event.phone !== state.phone);
     const known = isOurs();
     const heard = await hear();
-    if (!isOurs() || (!heard && isOtherPhone())) {
-      // For a scout nobody texts any more: old, and dropped.
-      if (heard && deps.texting()?.botId !== event.botId) return { outcome: "ignored" };
+    if (!isOurs()) {
+      const row = deps.texting();
+      // For a scout nobody texts any more: old, and dropped. (Not when it is newer than the row, which can be read a moment too early.)
+      if (heard && row?.botId !== event.botId && !(row && event.at && event.at > row.at)) return { outcome: "ignored" };
       // Another computer's now, or not known yet: left on the relay.
       const tried = (tries.get(event.id) ?? 0) + 1;
       tries.set(event.id, tried);
@@ -810,8 +813,9 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!known) tries.delete(event.id);
     const botId = state.botId;
     if (!botId || state.seen.includes(event.id)) return { outcome: "ignored" };
+    if (event.at) enter(botId, event.at);
     // Sent before texting was set up again, maybe from another phone: old, like what waited here then.
-    if (isOtherPhone() || Date.parse(request.receivedAt ?? "") < Date.parse(state.at ?? "")) return { outcome: "ignored" };
+    if (Date.parse(event.at ?? request.receivedAt ?? "") < Date.parse(state.at ?? "")) return { outcome: "ignored" };
     const own = state;
     try {
       await handle(botId, event);
@@ -1147,19 +1151,19 @@ export function createBotTexting(deps: BotTextingDeps) {
       const answer = await api.connectScoutTexts(botId);
       if (own !== lineTry) return;
       // The server says this scout isn't the one texted. True for good, or a setup still being saved there.
-      if (!answer?.hookId || !answer.phone) {
+      if (!answer?.hookId || (answer.at && state.at && answer.at < state.at)) {
         const wait = CONNECT_RETRY_MS[attempt];
         if (wait !== undefined) connectLater(botId, attempt + 1, wait);
         return;
       }
-      if (answer.phone !== state.phone) {
-        // Maybe set up with another phone while this computer slept or was signed out. What is kept here is for the last one then.
+      if (answer.at) {
+        // Set up again while this computer slept or was signed out: nothing kept here is for that one.
+        enter(botId, answer.at);
+      } else {
+        // The server doesn't know when: what is kept goes out only once the account was read.
         const heard = await hear();
         if (own !== lineTry) return;
-        if (!heard) throw new Error("texting may have another phone now, and the account's scouts couldn't be read");
-        if (state.phone) startFresh(botId, state.at);
-        state.phone = answer.phone;
-        save();
+        if (!heard) throw new Error("the account's scouts couldn't be read");
       }
       hookId = answer.hookId;
       logger.info("bots.texting_connected", { botId });
@@ -1225,6 +1229,23 @@ export function createBotTexting(deps: BotTextingDeps) {
     nextOutgoingRetryAt = null;
   };
 
+  /**
+   * Makes `state` that of the setup made at `at`, with nothing from an older one. One that is of a newer setup
+   * stays: the account's row can be read late, and what the server says of a setup can be older than the last row.
+   */
+  function enter(botId: BotId, at: string): void {
+    if (state.botId === botId && state.at !== null && state.at >= at) return;
+    // Written by 1.2.154-beta.4 or older, which didn't keep `at`: it is this setup's when a text came since.
+    const made = Date.parse(at);
+    if (state.botId === botId && state.at === null && state.lastTextAt >= made) {
+      state.at = at;
+      state.outgoing = state.outgoing.filter((entry) => entry.at >= made);
+      save();
+      return;
+    }
+    startFresh(botId, at);
+  }
+
   /** Reads the account's scouts now. False when it couldn't: what this computer knows still holds. */
   async function hear(): Promise<boolean> {
     const heard = await deps.pull().catch(() => false);
@@ -1255,12 +1276,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     currentKey = key;
     stopLine();
     if (!here) return;
-    // Another scout, or set up again since, maybe with another phone.
-    if (state.botId !== here.botId || (state.at !== null && state.at !== here.at)) startFresh(here.botId, here.at);
-    else if (state.at === null) {
-      state.at = here.at;
-      save();
-    }
+    enter(here.botId, here.at);
     void connect(here.botId);
   }
 

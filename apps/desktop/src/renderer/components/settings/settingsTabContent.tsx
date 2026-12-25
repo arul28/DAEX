@@ -47,7 +47,6 @@ const AdeUsageSection = React.lazy(() => import("./AdeUsageSection").then((m) =>
 const AdeMcpPage = React.lazy(() => import("./AdeMcpPage").then((m) => ({ default: m.AdeMcpPage })));
 const SharingSettingsPage = React.lazy(() => import("../laneShare/SharingSettingsPage").then((m) => ({ default: m.SharingSettingsPage })));
 const ProjectsSettingsPage = React.lazy(() => import("./projects/ProjectsSettingsPage").then((m) => ({ default: m.ProjectsSettingsPage })));
-const CaptureGestureSection = React.lazy(() => import("./CaptureGestureSection").then((m) => ({ default: m.CaptureGestureSection })));
 const CloudSection = React.lazy(() => import("./CloudSection").then((m) => ({ default: m.CloudSection })));
 const NotificationsPage = React.lazy(() => import("./notifications/NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
 const McpServersSection = React.lazy(() => import("./mcp/McpServersSection").then((m) => ({ default: m.McpServersSection })));
@@ -504,7 +503,7 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // Plain IPC to the main process DAEX runs in, so always This computer.
   advanced: [{ entryIds: "tab", render: () => <SettingsColumn wide><RepairPage /></SettingsColumn>, machine: "local" }],
   browser: [{ entryIds: "tab", render: () => <SettingsColumn wide><BrowserPage /></SettingsColumn>, machine: "local" }],
-  appearance: [{ entryIds: "tab", render: () => <AppearanceSection /> }],
+  appearance: [{ entryIds: "tab", render: () => <SettingsColumn wide><AppearanceSection /></SettingsColumn> }],
   // The recording choices and the SDK are the computer's: the machine route,
   // so the page shows for every online computer and never waits on a
   // project's drive.
@@ -520,13 +519,13 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   voice: [
     {
       entryIds: "tab",
-      render: () => <VoiceSettingsSection />,
+      render: () => <SettingsColumn wide><VoiceSettingsSection /></SettingsColumn>,
     },
   ],
   keyboard: [
     {
       entryIds: "tab",
-      render: () => <KeyboardPage />,
+      render: () => <SettingsColumn wide><KeyboardPage /></SettingsColumn>,
       machine: "local",
     },
   ],

@@ -16,7 +16,7 @@ import {
 import { DownloadSimple, UploadSimple } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
-import { SettingsDisclosure, SettingsSectionAction } from "./primitives";
+import { SettingsSectionAction } from "./primitives";
 import { showToast } from "../app/toast/toastStore";
 import { upsertCustomTheme } from "./themeCustomizerModel";
 import { openExternalUrl } from "../../lib/openExternal";
@@ -181,30 +181,35 @@ const THEME_SOURCES: readonly ThemeLink[] = [
 /**
  * What Import and Export do, with where to find themes: one line each.
  *
- * It sits under the gallery as a closed disclosure, so it costs no space until
- * someone wants it. The facts it states are the ones the importer enforces:
- * which files it reads, and that an imported theme stays on this computer.
+ * Rendered inside Appearance's "Theme files" More line, so it costs no space
+ * until someone opens it. The facts it states are the ones the importer
+ * enforces: which files it reads, and that an imported theme stays on this
+ * computer.
  */
 export function ThemeFilesHelp() {
   return (
-    <SettingsDisclosure summary="Theme files">
-      <dl className="ade-theme-files">
-        <dt>Import</dt>
-        <dd>
-          A {BRAND.NAME} theme or any VS Code colour theme (<code>.json</code>), saved on this computer. For a{" "}
-          <code>.vsix</code>, unzip it and pick a file in <code>themes/</code>.
-        </dd>
-        <dt>Export</dt>
-        <dd>Saves the active theme as a <code>.json</code> file and copies it, to use on another computer.</dd>
-        <dt>Find</dt>
-        <dd className="ade-theme-files-links">
-          {THEME_SOURCES.map((link) => (
-            <button key={link.url} type="button" className="ade-theme-files-link" onClick={() => openExternalUrl(link.url)}>
-              {link.label}
-            </button>
-          ))}
-        </dd>
-      </dl>
-    </SettingsDisclosure>
+    <dl className="ade-theme-files">
+      <dt>Import</dt>
+      <dd>
+        A {BRAND.NAME} theme or any VS Code colour theme (<code>.json</code>), saved on this computer. For a{" "}
+        <code>.vsix</code>, unzip it and pick a file in <code>themes/</code>.
+      </dd>
+      <dt>Export</dt>
+      <dd>Saves the active theme as a <code>.json</code> file and copies it, to use on another computer.</dd>
+      <dt>Find</dt>
+      <dd className="ade-theme-files-links">
+        {THEME_SOURCES.map((link) => (
+          <button
+            key={link.url}
+            type="button"
+            className="ade-modern-btn"
+            data-size="sm"
+            onClick={() => openExternalUrl(link.url)}
+          >
+            {link.label}
+          </button>
+        ))}
+      </dd>
+    </dl>
   );
 }

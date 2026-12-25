@@ -346,6 +346,7 @@ struct RemoteProjectAddSheet: View {
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
           }
+          .scrollIndicators(.hidden)
           .scrollEdgeEffectStyle(.soft, for: .top)
           .safeAreaInset(edge: .bottom) {
             pinnedBottomAction

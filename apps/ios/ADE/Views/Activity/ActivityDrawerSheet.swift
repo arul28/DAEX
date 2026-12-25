@@ -221,6 +221,7 @@ struct ActivityDrawerSheet: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
     }
 
     private var inboxList: some View {
@@ -234,6 +235,7 @@ struct ActivityDrawerSheet: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
     }
 
     private func entryCell(_ entry: ActivityListEntry) -> some View {

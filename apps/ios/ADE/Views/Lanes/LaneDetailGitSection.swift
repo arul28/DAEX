@@ -31,6 +31,7 @@ struct LaneGitPlaceholder: View {
         }
       }
     }
+    .scrollIndicators(.hidden)
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
     .background(ADEColor.pageBackground)
@@ -151,6 +152,7 @@ struct LaneCommitFilesSheet: View {
                   .contentShape(Rectangle())
               }
             }
+            .scrollIndicators(.hidden)
           }
         } else if let problem {
           ADEEmptyStateView(
