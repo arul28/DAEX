@@ -497,10 +497,23 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     const cli = await makeLaneWithMac("cli", "ffffffff-ffff-4fff-8fff-ffffffffffff");
 
     expect((await send("DELETE", `/cloud/instances/${a.laneId}`, { keepLane: { branchRef: "main" } })).status).toBe(200);
-    expect((await send("DELETE", `/cloud/instances/${b.laneId}`, { reason: "moved" })).status).toBe(200);
     for (const { laneId } of [c, restored, cli]) {
       expect((await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", keepChats: true })).status).toBe(200);
     }
+    // Past the limit on new computers in one hour.
+    await db.DB.prepare("update cloud_computers set created_at = created_at - ?").bind(DAY).run();
+    // A size change: the lane goes to a new computer, then the old one goes.
+    const movedTo = await send("POST", "/cloud/instances", {
+      type: "default",
+      resources: { cpu: 4, memory: 8 },
+      moveFromInstanceId: b.laneId,
+      metadata: { ade_machine_key: "mk-moved-to" },
+    });
+    expect(movedTo.status).toBe(201);
+    const movedToId = ((await movedTo.json()) as { id: string }).id;
+    expect((await send("DELETE", `/cloud/instances/${b.laneId}`, { reason: "moved" })).status).toBe(200);
+    // The move is over (`moveEndedStatement`).
+    await db.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(movedToId).run();
 
     const isGone = async (macId: string) => {
       const row = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ?")
@@ -532,21 +545,39 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(await isGone(a.macId)).toBe(false);
     expect(await isGone(restored.macId)).toBe(true);
     expect(await isGone(cli.macId)).toBe(true);
-    // A size change put the lane on a new computer, which has saved nothing yet: a CLI whose old copy is deleted
-    // meanwhile still runs there.
-    await nextComputer("lane-moved", null);
-    await db.DB.prepare(`
+    // The size change's new computer has saved nothing yet: a chat or CLI whose old copy is deleted meanwhile still
+    // runs there, in a lane or in none.
+    const saveCli = (laneId: string | null) => db.DB.prepare(`
       insert into cloud_session_copies (user_id, machine_key, session_id, instance_id, lane_id, kind, r2_key, updated_at)
-      values (?, 'mk-moved', 'chat-moved', ?, 'lane-moved', 'cli', 'sessions/u/moved', ?)
-    `).bind(OWNER, b.laneId, NOW).run();
-    expect((await send("DELETE", "/cloud/sessions/mk-moved/chat-moved?ended=1")).status).toBe(200);
-    expect(await isGone(b.macId)).toBe(false);
-    await nextComputer("lane-moved", NOW);
+      values (?, 'mk-moved', 'chat-moved', ?, ?, 'cli', 'sessions/u/moved', ?)
+    `).bind(OWNER, b.laneId, laneId, NOW).run();
     // A move clears the old computer's copies: its chats go on elsewhere. "Delete lane" on what is left ends them.
     expect((await send("DELETE", "/cloud/chats/mk-moved/chat-moved")).status).toBe(200);
     expect((await send("DELETE", "/cloud/chats/mk-keep-chats/lanes/lane-keep-chats?ended=1")).status).toBe(200);
-    expect(await isGone(b.macId)).toBe(false);
     expect(await isGone(c.macId)).toBe(true);
+    for (const laneId of ["lane-moved", null]) {
+      await saveCli(laneId);
+      expect((await send("DELETE", "/cloud/sessions/mk-moved/chat-moved?ended=1")).status).toBe(200);
+      expect(await isGone(b.macId)).toBe(false);
+    }
+    // The new computer was freed and the lane came back on a third one, with its chats only: the CLI ended.
+    await db.DB.prepare("update cloud_computers set deleted_at = ? where instance_id = ?").bind(NOW, movedToId).run();
+    await nextComputer("lane-moved", null);
+    await saveCli("lane-moved");
+    expect((await send("DELETE", "/cloud/sessions/mk-moved/chat-moved?ended=1")).status).toBe(200);
+    expect(await isGone(b.macId)).toBe(true);
+
+    // The size change's new computer is deleted: a chat whose copy still names the old one ends with it.
+    await db.DB.batch([
+      db.DB.prepare("update cloud_computers set deleted_at = null where instance_id = ?").bind(movedToId),
+      db.DB.prepare(`
+        insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, updated_at)
+        values (?, 'mk-moved', 'chat-keep-lane', ?, 'chats/u/keep-lane', ?)
+      `).bind(OWNER, b.laneId, NOW),
+    ]);
+    expect(await isGone(a.macId)).toBe(false);
+    expect((await send("DELETE", `/cloud/instances/${movedToId}`, { reason: "user" })).status).toBe(200);
+    expect(await isGone(a.macId)).toBe(true);
   });
 
   it("never touches another account's runner or a borrowed Mac whose chat lives on another live computer or on the person's own machine", async () => {
@@ -777,6 +808,22 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
 
     Object.assign(env, { CLOUD_CHATS: memoryBucket() });
     if (which === "deleted before its computer was freed") {
+      // While what it borrowed can't be read, a delete says so: an app reads "nothing deleted" as "already gone".
+      const prepare = db.DB.prepare.bind(db.DB);
+      // One chat of two is enough: the other one is deleted.
+      await db.DB.prepare("insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, updated_at) values (?, 'mk-earlier', 'other-chat', ?, 'chats/u/other', ?)")
+        .bind(OWNER, earlier, NOW).run();
+      let busy = true;
+      const failing = vi.spyOn(db.DB, "prepare").mockImplementation((sql: string) => {
+        if (busy && sql.includes("from cloud_chat_runners r")) {
+          busy = false;
+          throw new Error("database busy");
+        }
+        return prepare(sql);
+      });
+      expect((await send("POST", "/cloud/chats/mk-earlier/edits", { sessionIds: ["gone-chat", "other-chat"], edit: { deleted: true, permanent: true } })).status).toBe(503);
+      failing.mockRestore();
+      expect((await db.DB.prepare("select chat_id from cloud_chat_copies").all()).results).toEqual([{ chat_id: "gone-chat" }]);
       await db.DB.prepare("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, updated_at) values (?, 'mk-earlier', 'gone-chat', ?, ?)")
         .bind(OWNER, at - 4 * DAY, at - 4 * DAY).run();
       await runCloudMinuteCron(env, { now: at, provider: createComputerProvider(env)! });
