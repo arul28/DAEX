@@ -259,6 +259,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   let turnReports = false;
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
+  /** What the person typed in DAEX while a turn ran (`steerId`): Claude may answer it in a turn of its own. */
+  const typedInApp = new Set<string>();
   const runId = deps.runId ?? PROCESS_RUN;
   let releasing: Promise<void> | null = null;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
@@ -874,9 +876,10 @@ export function createBotTexting(deps: BotTextingDeps) {
       save();
       startTyping(botId);
     } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata)) {
-      // They go on in DAEX, where they see that the last turn failed: this turn's answer stays there.
-      if (!event.steerId) state.snag = null;
       state.lastFrom = "app";
+      if (event.steerId) typedInApp.add(event.steerId);
+      // It starts a turn. They go on in DAEX, where they see that the last one failed: the answer stays there.
+      if (!event.steerId || state.turnIn !== runId) state.snag = null;
       save();
     }
   };
@@ -964,7 +967,14 @@ export function createBotTexting(deps: BotTextingDeps) {
         return;
       case "command_lifecycle": {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
-        if (!handed) return;
+        if (!handed) {
+          // The same, for one that waited in Claude's queue.
+          if (event.status === "started" && typedInApp.delete(event.steerId ?? "") && state.turnIn !== runId) {
+            state.snag = null;
+            save();
+          }
+          return;
+        }
         if (event.status === "cancelled" || event.status === "discarded") return takeBack(handed);
         if (event.status === "queued") {
           handed.waiting = runId;
@@ -1057,6 +1067,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     hookId = null;
     drain.stop();
     stopTyping();
+    // Starts over with the line (`connect`).
+    stopQuietWait();
   }
 
   const connectLater = (key: string, botId: BotId, attempt: number, wait: number): void => {
@@ -1140,9 +1152,9 @@ export function createBotTexting(deps: BotTextingDeps) {
       reaction = null;
       turnReports = false;
       startedWork.clear();
+      typedInApp.clear();
       tries.clear();
       stopHeldTimer();
-      stopQuietWait();
     }
     void connect(key, here.botId);
   }
