@@ -1131,4 +1131,68 @@ describe("createCloudRestSave PR wakes", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("confirms github.workflow_run_completed waits on workflowRunWaits and falls back on HTTP 400 from an older directory", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-wf-waits-"));
+    try {
+      const waitUntil = "2099-01-01T00:00:00Z";
+      const prWait: RoutineEventFilter = { type: "github.pr_merged", repo: "acme/widgets", numbers: [42], waitUntil };
+      const wfWait: RoutineEventFilter = { type: "github.workflow_run_completed", repo: "acme/widgets", workflow: "ci.yml", branch: "main", waitUntil };
+      const setCloudCoverageProblem = vi.fn();
+      const runtime = {
+        projectId: "project-1",
+        projectRoot: dir,
+        sessionService: { list: () => [] },
+        laneService: { list: async () => [] },
+        automationService: { listRules: () => [], eventWaits: { setCloudCoverageProblem } },
+        agentChatService: { eventWaitFilters: () => [prWait, wfWait] },
+      } as unknown as AdeRuntime;
+
+      // 1. Older directory rejects workflow_run_completed with 400: retry drops only the workflow wait,
+      // registers the PR wait cleanly, and leaves coverage unconfirmed.
+      const calls: Array<{ topics: string[]; filters?: Record<string, RoutineEventFilter[]> }> = [];
+      let rejectWorkflow = true;
+      let advertiseWorkflow = false;
+      const api = {
+        putGitSummary: async () => ({ kept: false }),
+        setPrWakes: async () => ({ watches: 0, serverWatched: true }),
+        putEventWakes: vi.fn(async (_instance: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) => {
+          calls.push({ topics, filters });
+          if (rejectWorkflow && Object.values(filters ?? {}).some(list => list.some(f => f.type === "github.workflow_run_completed"))) {
+            throw Object.assign(new Error("Invalid event wait filters."), { status: 400 });
+          }
+          return { topics, waitFilterVersion: 1 as const, ...(advertiseWorkflow ? { workflowRunWaits: true as const } : {}) };
+        }),
+      } as unknown as CloudApiClient;
+
+      const runSave = () => createCloudRestSave({
+        adeHome: path.join(dir, "home"),
+        instanceId: "instance-wf",
+        logger: { info: () => {}, warn: () => {} },
+        api: async () => api,
+        machineKey: () => "machine-wf",
+        accountUserId: () => "user-1",
+        openRuntimes: async () => [{ projectId: "project-1", runtime }],
+        flushChats: async () => ({}) as CloudChatUploadPendingResult,
+      }).save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+
+      await runSave();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.topics).toEqual(["github-repo:acme/widgets"]);
+      expect(calls[1]!.filters?.["github-repo:acme/widgets"]).toEqual([prWait]);
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.stringMatching(/could not confirm/i));
+
+      // 2. Directory accepts 200 without workflowRunWaits: still unconfirmed.
+      rejectWorkflow = false;
+      await runSave();
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.stringMatching(/could not confirm/i));
+
+      // 3. Upgraded directory returns workflowRunWaits: true -> confirmed and clears coverage problem.
+      advertiseWorkflow = true;
+      await runSave();
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(null);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

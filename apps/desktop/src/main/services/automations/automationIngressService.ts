@@ -1482,7 +1482,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
               branch: fact.branch ?? null,
               sha: fact.sha ?? undefined,
               conclusion: fact.conclusion ?? undefined,
-              headRepo: sameHeadRepo ? (name ?? null) : (fact.headRepo ?? null),
+              headRepo: sameHeadRepo ? (name ?? null) : null,
               htmlUrl: fact.htmlUrl,
             });
           }

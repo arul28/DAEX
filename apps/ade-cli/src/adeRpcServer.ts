@@ -593,7 +593,7 @@ const TOOL_SPECS: ToolSpec[] = [
         numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
         match: { type: "string", enum: ["all", "any"], default: "all" },
         targetBranch: { type: "string", minLength: 1, maxLength: 255 },
-        runId: { type: "string", pattern: "^[1-9]\\d{0,15}$" },
+        runId: { type: "string", pattern: "^[1-9]\\d{0,15}$", description: "Decimal workflow run ID (positive safe integer <= 9007199254740991)." },
         workflow: { type: "string", minLength: 1, maxLength: 255 },
         branch: { type: "string", minLength: 1, maxLength: 255 },
         sha: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" },

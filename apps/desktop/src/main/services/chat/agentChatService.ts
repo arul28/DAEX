@@ -49,8 +49,8 @@ import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { restsOnRecoveredHistory, withImportedTurnBoundaries, withRecoveredHistoryEnd } from "../../../shared/importedTurnBoundaries";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
-import { normalizeGithubUrl, normalizeWorkflowRef, normalizeWorkflowRunId, normalizeWorkflowSha } from "../../../shared/routineEventFilter";
-import type { WorkflowRunQuery, WorkflowRunSnapshot } from "./chatEventWaitRegistry";
+import { normalizeGithubUrl, normalizeWorkflowRunId, normalizeWorkflowSha, workflowMatchesSelector } from "../../../shared/routineEventFilter";
+import type { WorkflowRunQuery, WorkflowRunReadResult, WorkflowRunSnapshot } from "./chatEventWaitRegistry";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import { compareTextInsensitive } from "../../../shared/formatting";
@@ -96352,14 +96352,15 @@ export function createAgentChatService(args: {
 
   const extractWorkflowFilename = (selector?: string): string | null => {
     if (!selector) return null;
-    const normalized = normalizeWorkflowRef(selector);
-    if (!normalized || /\s/.test(normalized)) return null;
-    const segments = normalized.split("/").filter(Boolean);
+    // Preserve original filename case: GitHub's `/actions/workflows/{file}/runs` is case-sensitive.
+    const cleaned = selector.trim().replaceAll("\\", "/").replace(/^\.\//, "").replace(/@.+$/, "").trim();
+    if (!cleaned || /\s/.test(cleaned)) return null;
+    const segments = cleaned.split("/").filter(Boolean);
     const file = segments[segments.length - 1];
     return file && /\.(?:ya?ml)$/i.test(file) ? file : null;
   };
 
-  const readEventWaitWorkflowRuns = async (fullName: string, query: WorkflowRunQuery): Promise<WorkflowRunSnapshot[]> => {
+  const readEventWaitWorkflowRuns = async (fullName: string, query: WorkflowRunQuery): Promise<WorkflowRunReadResult> => {
     const repo = await githubService?.detectRepo?.();
     const apiRequest = githubService?.apiRequest;
     if (!repo || !apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
@@ -96374,11 +96375,12 @@ export function createAgentChatService(args: {
         repo,
       });
       const mapped = mapRestWorkflowRun(data, repoFull);
-      return mapped ? [mapped] : [];
+      return { runs: mapped ? [mapped] : [], truncated: false };
     }
-    const fetchPages = async (runsPath: string): Promise<WorkflowRunSnapshot[]> => {
+    const fetchPages = async (runsPath: string): Promise<{ runs: WorkflowRunSnapshot[]; truncated: boolean }> => {
       const collected: WorkflowRunSnapshot[] = [];
       const maxPages = 10; // GitHub Actions REST caps filtered listings at 1,000 items (10 x 100).
+      let truncated = false;
       for (let page = 1; page <= maxPages; page += 1) {
         const { data } = await apiRequest<{ total_count?: number; workflow_runs?: RestWorkflowRunPayload[] }>({
           method: "GET",
@@ -96389,7 +96391,6 @@ export function createAgentChatService(args: {
             page,
             ...(query.sha ? { head_sha: query.sha } : {}),
             ...(query.branch ? { branch: query.branch } : {}),
-            ...(query.createdAfter ? { created: `>=${query.createdAfter}` } : {}),
           },
           repo,
         });
@@ -96399,14 +96400,25 @@ export function createAgentChatService(args: {
           if (mapped) collected.push(mapped);
         }
         const totalCount = typeof data?.total_count === "number" ? data.total_count : null;
-        if (runs.length < 100 || (totalCount !== null && page * 100 >= totalCount)) break;
+        if (runs.length < 100 || (totalCount !== null && page * 100 >= totalCount)) {
+          truncated = false;
+          break;
+        }
+        if (page === maxPages) {
+          truncated = totalCount === null || totalCount > maxPages * 100;
+        }
       }
-      return collected;
+      return { runs: collected, truncated };
     };
     const workflowFile = extractWorkflowFilename(query.workflow);
     if (workflowFile) {
       try {
-        return await fetchPages(`${repoBase}/workflows/${encodeURIComponent(workflowFile)}/runs`);
+        const narrowed = await fetchPages(`${repoBase}/workflows/${encodeURIComponent(workflowFile)}/runs`);
+        // If another workflow's literal display name equals this filename (e.g. name: "ci.yml"),
+        // fall back to the repository-wide listing when the filename query yielded no match.
+        if (narrowed.runs.some(run => workflowMatchesSelector(query.workflow!, run.workflowName, run.workflowPath))) {
+          return narrowed;
+        }
       } catch (error) {
         const status = typeof error === "object" && error !== null && "status" in error
           ? (error as { status?: unknown }).status

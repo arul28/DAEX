@@ -415,5 +415,72 @@ describe("one-shot chat event delivery", () => {
     await registry.reconcile(repo, "cursor-1");
     expect(failingRecover).toHaveBeenCalledTimes(3);
     expect(registry.list({ sessionId: "chat4", includeHistory: true })[0]?.status).toBe("failed");
+
+    // Transient 503 during arming rejects historical buffered attempt-1 completions, keeps warning, and clears warning on live match.
+    const staleAt = new Date(Date.now() - 86_400_000).toISOString();
+    const waitWith503 = await registry.arm(
+      { sessionId: "chat5", event: "github.workflow_run_completed", runId: "51820141750" },
+      {
+        repo,
+        readWorkflowRuns: async () => {
+          // 300 unrelated completions must not crowd out the target runId buffer, and stale attempt 1 must be ignored.
+          for (let i = 0; i < 300; i += 1) {
+            registry.signal({ event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: repo, runId: String(900000 + i), runAttempt: 1 });
+          }
+          registry.signal({ event: "github.workflow_run_completed", at: staleAt, repo, headRepo: repo, runId: "51820141750", runAttempt: 1, conclusion: "failure" });
+          throw Object.assign(new Error("GitHub 503"), { status: 503 });
+        },
+      },
+    );
+    expect(waitWith503.status).toBe("waiting");
+    expect(waitWith503.warning).toMatch(/Initial GitHub check failed/i);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: repo,
+      runId: "51820141750", runAttempt: 2, conclusion: "success",
+    })).toBe(true);
+    expect(registry.list({ sessionId: "chat5" })[0]?.warning).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Racing 404 does not discard a matching live completion buffered during the initial check;
+    // fork claiming the old name after a rename is rejected.
+    const buffered404 = await registry.arm(
+      { sessionId: "chat6", event: "github.workflow_run_completed", runId: "51820141751" },
+      {
+        repo,
+        readWorkflowRuns: async () => {
+          registry.signal({ event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: repo, runId: "51820141751", runAttempt: 1, conclusion: "success" });
+          throw Object.assign(new Error("Not Found"), { status: 404 });
+        },
+      },
+    );
+    expect(buffered404.status).toBe("ready");
+    await expect(registry.arm(
+      { sessionId: "chat6", event: "github.workflow_run_completed", runId: "51820141752", branch: "main" },
+      {
+        repo: "org/old-name",
+        readWorkflowRuns: async () => [{
+          runId: "51820141752", runAttempt: 1, status: "completed", conclusion: "success",
+          workflowName: "CI", branch: "main", sha: fullSha,
+          repo: "org/new-name", headRepo: "org/old-name", updatedAt: new Date().toISOString(),
+        }],
+      },
+    )).rejects.toThrow(/does not match/i);
+
+    // Slow initial REST read crossing wait deadline does not backdate a provably post-deadline completion.
+    const slowDeadlineWait = await registry.arm(
+      { sessionId: "chat7", event: "github.workflow_run_completed", runId: "51820141753", timeoutSeconds: 1 },
+      {
+        repo,
+        readWorkflowRuns: async () => {
+          vi.setSystemTime(Date.now() + 3_000);
+          return [{
+            runId: "51820141753", runAttempt: 1, status: "completed", conclusion: "success",
+            workflowName: "CI", branch: "main", sha: fullSha,
+            repo, headRepo: repo, updatedAt: new Date(Date.now() - 500).toISOString(),
+          }];
+        },
+      },
+    );
+    expect(slowDeadlineWait.status).toBe("waiting");
   });
 });

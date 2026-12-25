@@ -8421,8 +8421,14 @@ function parseCliArgs(argv: string[]): ParsedCli {
     timeoutMs: 10 * 60 * 1000,
   };
 
+  let pendingWaitValue = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
+    if (pendingWaitValue) {
+      command.push(token);
+      pendingWaitValue = false;
+      continue;
+    }
     // `daex asc …`: every word after `asc` is asc's own (`--pretty`, `--output json`).
     if (command.length === 1 && command[0]?.toLowerCase() === "asc") {
       command.push(...argv.slice(index));
@@ -8492,16 +8498,17 @@ function parseCliArgs(argv: string[]): ParsedCli {
       options.socketPath = restoreNamedPipePath(requireValue(token.slice("--socket=".length), "--socket"));
       continue;
     }
+    if (command[0] === "chat" && command[1] === "wait-event" && WAIT_VALUE_FLAGS.has(token)) {
+      command.push(token);
+      pendingWaitValue = true;
+      continue;
+    }
     if (token === "--compact") {
       options.pretty = false;
       continue;
     }
     if (token === "--pretty") {
       options.pretty = true;
-      continue;
-    }
-    if (command[0] === "chat" && command[1] === "wait-event" && WAIT_VALUE_FLAGS.has(argv[index - 1] ?? "")) {
-      command.push(token);
       continue;
     }
     if (isCommandTextValue(argv, index, command)) {

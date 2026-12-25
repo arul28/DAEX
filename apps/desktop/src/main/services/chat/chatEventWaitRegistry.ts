@@ -60,8 +60,14 @@ export type WorkflowRunQuery = {
   sha?: string;
   branch?: string;
   workflow?: string;
-  createdAfter?: string;
 };
+
+export type WorkflowRunReadResult =
+  | WorkflowRunSnapshot[]
+  | { runs: WorkflowRunSnapshot[]; truncated?: boolean };
+
+const unpackWorkflowRunResult = (result: WorkflowRunReadResult): { runs: WorkflowRunSnapshot[]; truncated: boolean } =>
+  Array.isArray(result) ? { runs: result, truncated: false } : { runs: result.runs, truncated: Boolean(result.truncated) };
 
 type EndpointService = {
   createEndpoint: (args: { label: string }) => Promise<AutomationWebhookEndpoint>;
@@ -79,7 +85,7 @@ type WaitOwner = {
   /** Resolve a 7-39 character commit SHA prefix to a full 40-character lowercase SHA. */
   resolveCommitSha?: (sha: string) => Promise<string>;
   /** One initial REST read for workflow runs closes the subscribe vs already-completed race. */
-  readWorkflowRuns?: (query: WorkflowRunQuery) => Promise<WorkflowRunSnapshot[]>;
+  readWorkflowRuns?: (query: WorkflowRunQuery) => Promise<WorkflowRunReadResult>;
 };
 
 type Row = { payload: string };
@@ -98,7 +104,7 @@ export function createChatEventWaitRegistry(deps: {
   projectId: string;
   logger: Logger;
   recoverPr?: (repo: string, number: number) => ReturnType<NonNullable<WaitOwner["readPr"]>>;
-  recoverWorkflowRuns?: (repo: string, query: WorkflowRunQuery) => Promise<WorkflowRunSnapshot[]>;
+  recoverWorkflowRuns?: (repo: string, query: WorkflowRunQuery) => Promise<WorkflowRunReadResult>;
   changed: (sessionId: string) => void;
   deliver: (wait: ChatEventWait, recovering: boolean) => Promise<"delivered" | "deferred" | "cancelled" | "pending">;
 }) {
@@ -120,7 +126,7 @@ export function createChatEventWaitRegistry(deps: {
   // A Linear or workflow_run delivery can cross async setup/lookup. Keep
   // normalized facts for setups in flight so no live delivery is missed.
   const armingLinear = new Map<string, { event: string; facts: WaitSignal[] }>();
-  const armingWorkflow = new Map<string, { facts: WaitSignal[] }>();
+  const armingWorkflow = new Map<string, { repo?: string; runId: string; facts: WaitSignal[]; overflowed: boolean }>();
   const deferredSessions = new Set<string>();
   const reservations = new Map<string, string>();
   const pending = new Map<string, Promise<ChatEventWait & { webhookUrl?: string }>>();
@@ -386,10 +392,22 @@ export function createChatEventWaitRegistry(deps: {
       branch: snapshot.branch ?? null,
       sha: snapshot.sha ?? undefined,
       conclusion: snapshot.conclusion ?? undefined,
-      headRepo: sameHeadRepo ? (effectiveRepo ?? null) : (snapshot.headRepo ?? null),
+      // When the payload's own repository and head_repository differ, never pass
+      // the foreign head string through (it could equal an aliased old repo name).
+      headRepo: sameHeadRepo ? (effectiveRepo ?? null) : null,
       htmlUrl: snapshot.htmlUrl,
       fromRest: true,
     };
+  };
+
+  const initialRestSignalTime = (snapshot: WorkflowRunSnapshot, wait: Pick<ChatEventWait, "createdAt" | "expiresAt">): string | null => {
+    const expiresMs = Date.parse(wait.expiresAt);
+    // While we are still before the wait deadline, stamp with createdAt so local
+    // clock lag cannot reject an already-completed run as post-expiry. If a slow
+    // initial REST read crossed the deadline, require a parseable pre-deadline updatedAt.
+    if (Date.now() < expiresMs) return wait.createdAt;
+    const updatedMs = snapshot.updatedAt ? Date.parse(snapshot.updatedAt) : NaN;
+    return Number.isFinite(updatedMs) && updatedMs < expiresMs ? new Date(updatedMs).toISOString() : null;
   };
 
   function apply(wait: ChatEventWait, signal: WaitSignal, retryCoverage = true): boolean {
@@ -456,10 +474,10 @@ export function createChatEventWaitRegistry(deps: {
         ...(signal.conclusion ? { conclusion: signal.conclusion } : {}),
         ...(signal.htmlUrl ? { htmlUrl: signal.htmlUrl } : {}),
       };
-      if (change(wait, { ...wait, matchedRun, status: "ready", error: undefined })) return true;
+      if (change(wait, { ...wait, matchedRun, status: "ready", error: undefined, warning: undefined })) return true;
       const current = read(wait.id);
       if (!current) return false;
-      return retryCoverage && current.error !== wait.error && apply(current, signal, false);
+      return retryCoverage && (current.error !== wait.error || current.warning !== wait.warning) && apply(current, signal, false);
     }
 
     const matched = [...wait.matched];
@@ -490,8 +508,12 @@ export function createChatEventWaitRegistry(deps: {
       }
     }
     if (event.event === "github.workflow_run_completed") {
+      const eventRunId = normalizeWorkflowRunId(event.runId);
       for (const setup of armingWorkflow.values()) {
-        if (setup.facts.length <= 256) setup.facts.push(event);
+        if (!eventRunId || setup.runId !== eventRunId) continue;
+        if (setup.repo && !same(setup.repo, event.repo)) continue;
+        if (setup.facts.length < 256) setup.facts.push(event);
+        else setup.overflowed = true;
       }
     }
     // Ingress commits its cursor only after the whole page succeeds.
@@ -594,24 +616,36 @@ export function createChatEventWaitRegistry(deps: {
       const precheckWorkflowRunId = workflowRun && runId && owner.readWorkflowRuns ? runId : null;
       if (webhook || isLinear || precheckWorkflowRunId) reservations.set(key, args.sessionId);
       const facts: WaitSignal[] = [];
-      const workflowSetupFacts: WaitSignal[] = [];
+      const workflowSetupState = { repo, runId: precheckWorkflowRunId ?? "", facts: [] as WaitSignal[], overflowed: false };
       let minRunAttempt: number | undefined;
       let initialWarning: string | undefined;
       let initialRunSnapshot: WorkflowRunSnapshot | null = null;
-      if (workflowRun && runId) {
-        const priorAttempt = maxDeliveredAttemptForRun(args.sessionId, repo, runId);
-        if (priorAttempt > 0) minRunAttempt = priorAttempt + 1;
+      // Snapshot delivered (runId, attempt) pairs BEFORE any async precheck so two sibling
+      // waits armed within the same millisecond never suppress each other.
+      const deliveredBeforeArm = new Set<string>();
+      if (workflowRun) {
+        for (const { wait: prior } of deliveredWorkflowRowsForSession(args.sessionId)) {
+          if (repo && !same(prior.repo, repo)) continue;
+          if (prior.matchedRun) {
+            deliveredBeforeArm.add(`${prior.matchedRun.runId}:${prior.matchedRun.runAttempt ?? 1}`);
+          }
+        }
+        if (runId) {
+          const priorAttempt = maxDeliveredAttemptForRun(args.sessionId, repo, runId);
+          if (priorAttempt > 0) minRunAttempt = priorAttempt + 1;
+        }
       }
       if (isLinear) {
         armingLinear.set(key, { event: args.event, facts });
         await linear?.prepare();
       }
       if (precheckWorkflowRunId) {
-        // Buffer live workflow_run deliveries while reading this run ID so a delayed
-        // attempt-1 webhook cannot consume a wait armed while attempt 2 is running.
-        armingWorkflow.set(key, { facts: workflowSetupFacts });
+        // Buffer only live deliveries for THIS repo + runId while reading REST so
+        // unrelated repo traffic cannot overflow the buffer and a delayed attempt-1
+        // webhook cannot consume a wait armed while attempt 2 is running.
+        armingWorkflow.set(key, workflowSetupState);
         try {
-          const snapshots = await owner.readWorkflowRuns!({ runId: precheckWorkflowRunId });
+          const { runs: snapshots } = unpackWorkflowRunResult(await owner.readWorkflowRuns!({ runId: precheckWorkflowRunId }));
           const match = snapshots.find(s => s.runId === precheckWorkflowRunId) ?? null;
           if (match) {
             // GitHub reruns preserve branch, SHA, workflow, and repository; fail fast on
@@ -636,7 +670,7 @@ export function createChatEventWaitRegistry(deps: {
             }
             if (match.status.toLowerCase() !== "completed") {
               minRunAttempt = Math.max(minRunAttempt ?? 1, match.runAttempt);
-            } else if (wasWorkflowRunAttemptDeliveredBefore(args.sessionId, repo, match.runId, match.runAttempt, now)) {
+            } else if (deliveredBeforeArm.has(`${match.runId}:${match.runAttempt}`)) {
               throw new Error(`Workflow run #${match.runId} (attempt ${match.runAttempt}) already woke this chat. Do not re-arm it until a new attempt starts.`);
             } else {
               initialRunSnapshot = match;
@@ -645,23 +679,49 @@ export function createChatEventWaitRegistry(deps: {
         } catch (error) {
           armingWorkflow.delete(key);
           reservations.delete(key);
-          if (isHttpNotFound(error)) {
-            throw new Error(`Workflow run #${precheckWorkflowRunId} was not found in ${repo}.`);
-          }
           if (error instanceof Error && (
             error.message.includes("does not match the requested")
             || error.message.includes("already woke this chat")
           )) {
             throw error;
           }
-          initialWarning = `Initial GitHub check failed (${error instanceof Error ? error.message : String(error)}); still listening on the webhook relay.`;
-          deps.logger.warn("chat.event_wait_workflow_initial_read_failed", {
-            repo,
-            runId: precheckWorkflowRunId,
-            error: error instanceof Error ? error.message : String(error),
+          const hasBufferedCandidate = workflowSetupState.facts.some(fact => {
+            const attempt = typeof fact.runAttempt === "number" && Number.isSafeInteger(fact.runAttempt) && fact.runAttempt > 0 ? fact.runAttempt : 1;
+            const occurred = Date.parse(fact.at);
+            return occurred >= now - CLOCK_SKEW_SLACK_MS
+              && !deliveredBeforeArm.has(`${precheckWorkflowRunId}:${attempt}`)
+              && workflowRunMatchesFilter(
+                { runId, minRunAttempt, workflow, branch, sha, repo },
+                {
+                  repo: fact.repo ?? repo ?? null,
+                  headRepo: fact.headRepo,
+                  runId: precheckWorkflowRunId,
+                  runAttempt: attempt,
+                  workflowName: fact.workflowName ?? null,
+                  workflowPath: fact.workflowPath ?? null,
+                  branch: fact.branch,
+                  sha: fact.sha ?? null,
+                  conclusion: fact.conclusion ?? null,
+                },
+              );
           });
+          if (isHttpNotFound(error) && !hasBufferedCandidate) {
+            throw new Error(`Workflow run #${precheckWorkflowRunId} was not found in ${repo}.`);
+          }
+          if (!hasBufferedCandidate) {
+            initialWarning = `Initial GitHub check failed (${error instanceof Error ? error.message : String(error)}); still listening on the webhook relay.`;
+            deps.logger.warn("chat.event_wait_workflow_initial_read_failed", {
+              repo,
+              runId: precheckWorkflowRunId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
         armingWorkflow.delete(key);
+        if (workflowSetupState.overflowed) {
+          reservations.delete(key);
+          throw new Error("Too many workflow deliveries during setup. Retry.");
+        }
       }
       const linearIssueId = commentKey ? await linear?.resolveIssue(commentKey) : undefined;
       const endpoint = webhook ? await endpoints!.createEndpoint({ label: title }) : undefined;
@@ -714,10 +774,14 @@ export function createChatEventWaitRegistry(deps: {
       // Linear waits and pre-checked runId waits have one condition. The first match consumes the wait.
       let matchedDuringSetup = facts.some(fact => apply(wait, fact));
       if (!matchedDuringSetup && initialRunSnapshot) {
-        matchedDuringSetup = apply(wait, snapshotToWorkflowSignal(initialRunSnapshot, repo, wait.createdAt));
+        const at = initialRestSignalTime(initialRunSnapshot, wait);
+        if (at) matchedDuringSetup = apply(wait, snapshotToWorkflowSignal(initialRunSnapshot, repo, at));
       }
-      if (!matchedDuringSetup && workflowSetupFacts.length > 0) {
-        matchedDuringSetup = workflowSetupFacts.some(fact => {
+      if (!matchedDuringSetup && workflowSetupState.facts.length > 0) {
+        matchedDuringSetup = workflowSetupState.facts.some(fact => {
+          // When initial REST verification failed, reject historical buffered deliveries
+          // predating arming so an unverified older attempt cannot consume a rerun wait.
+          if (initialWarning && Date.parse(fact.at) < now - CLOCK_SKEW_SLACK_MS) return false;
           const latest = read(wait.id);
           return Boolean(latest && apply(latest, fact));
         });
@@ -761,14 +825,14 @@ export function createChatEventWaitRegistry(deps: {
       if (workflowRun && owner.readWorkflowRuns && !runId && sha) {
         // Subscribe before the REST check so a concurrent webhook is never missed.
         try {
-          const snapshots = await owner.readWorkflowRuns({ sha, branch, workflow });
+          const { runs: snapshots } = unpackWorkflowRunResult(await owner.readWorkflowRuns({ sha, branch, workflow }));
           const latest = read(wait.id);
           if (latest && latest.status === "waiting") {
             for (const snapshot of snapshots) {
               if (snapshot.status.toLowerCase() !== "completed") continue;
-              // Force at: wait.createdAt on initial arm check so local clock lag > timeoutSeconds
-              // cannot reject an already-completed run as post-expiry.
-              const sig = snapshotToWorkflowSignal(snapshot, repo, wait.createdAt);
+              const at = initialRestSignalTime(snapshot, latest);
+              if (!at) continue;
+              const sig = snapshotToWorkflowSignal(snapshot, repo, at);
               if (apply(latest, sig)) break;
             }
           }
@@ -807,7 +871,10 @@ export function createChatEventWaitRegistry(deps: {
 
   return {
     arm, cancel, signal, list, filters,
-    has: (family: "github" | "linear") => (family === "linear" && armingLinear.size > 0) || has(family),
+    has: (family: "github" | "linear") =>
+      (family === "linear" && armingLinear.size > 0)
+      || (family === "github" && armingWorkflow.size > 0)
+      || has(family),
     waitingHookIds: () => rows("status='waiting' and event='webhook'").flatMap(wait => wait.hookId ? [wait.hookId] : []),
     beginGithubDrain() {
       githubDrains++;
@@ -923,17 +990,13 @@ export function createChatEventWaitRegistry(deps: {
             const group = queryGroups.get(groupKey);
             if (!group) continue;
             if (stopped) throw new Error("Event waits stopped during relay recovery.");
-            // Bound non-runId scans to runs created no earlier than 24h before the group's earliest wait.
-            let query: WorkflowRunQuery = group.query;
-            if (!query.runId && !query.sha) {
-              const earliestWaitMs = Math.min(...group.waits.map(w => Date.parse(w.createdAt)).filter(Number.isFinite));
-              if (Number.isFinite(earliestWaitMs)) {
-                query = { ...query, createdAfter: new Date(Math.max(0, earliestWaitMs - day)).toISOString() };
-              }
-            }
+            const query: WorkflowRunQuery = group.query;
             let snapshots: WorkflowRunSnapshot[];
+            let truncated = false;
             try {
-              snapshots = await deps.recoverWorkflowRuns(repo, query);
+              const unpacked = unpackWorkflowRunResult(await deps.recoverWorkflowRuns(repo, query));
+              snapshots = unpacked.runs;
+              truncated = unpacked.truncated;
             } catch (error) {
               failedKeys.add(groupKey);
               workflowCause = error;
@@ -942,6 +1005,7 @@ export function createChatEventWaitRegistry(deps: {
             for (const wait of group.waits) {
               const current = read(wait.id);
               if (!current || current.status !== "waiting") continue;
+              let matched = false;
               for (const snapshot of snapshots) {
                 if (snapshot.status.toLowerCase() !== "completed") continue;
                 // A REST snapshot without a parseable timestamp cannot prove it completed before expiry.
@@ -949,7 +1013,17 @@ export function createChatEventWaitRegistry(deps: {
                 const sig = snapshotToWorkflowSignal(snapshot, repo, new Date(Date.parse(snapshot.updatedAt)).toISOString());
                 if (apply(current, sig)) {
                   schedule(true);
+                  matched = true;
                   break;
+                }
+              }
+              if (!matched && truncated) {
+                const latest = read(wait.id);
+                if (latest?.status === "waiting") {
+                  change(latest, {
+                    ...latest,
+                    warning: "GitHub returned more than 1,000 workflow runs during relay recovery; an older completion may have been missed.",
+                  });
                 }
               }
             }
