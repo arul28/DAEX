@@ -76,6 +76,17 @@ describe("DAEX Cloud sizes", () => {
     expect(computer(harness).disk_gb).toBe(status === 200 ? body.disk ?? diskGb : diskGb);
   });
 
+  it("a create at a legacy size is refused, but one that worked while the size was offered still answers its computer", async () => {
+    seedAccount(harness, OWNER, PRO);
+    seedComputer(harness, { type: "vm", cpu: 2, memory_gb: 4, request_id: "req-before" });
+    provide(harness, INSTANCE, "running", { ade_request_id: "req-before" });
+    const create = (requestId: string) => harness.send(OWNER, "POST", "/cloud/instances", { type: "vm", resources: { cpu: 2, memory: 4 }, metadata: { ade_request_id: requestId } });
+    const again = await create("req-before");
+    expect([again.status, ((await again.json()) as { id?: string }).id]).toEqual([200, INSTANCE]);
+    expect((await create("req-new")).status).toBe(400);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toEqual([]);
+  });
+
   it("a lane freed on a size with no tier comes back at that very size, never as Small", async () => {
     const LANE = "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21";
     const shape = { type: "default", cpu: 4, memory_gb: 16 };
@@ -153,6 +164,8 @@ describe("DAEX Cloud big disks, asleep", () => {
     Object.assign(harness.env, { POSTHOG_PROJECT_TOKEN: "phc_test" });
     seedAccount(harness, OWNER, PRO);
     seedStopped(XLARGE, 100);
+    // Gone before the run that reports the day.
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW + HOUR, INSTANCE);
     harness.insert("cloud_disk_days", { user_id: OWNER, day, peak_gb: 100, plan_gb: 0, billable: 100, free: 0 });
     for (const [id, bytes] of [["sized", 10 * 1024 ** 3], ["unsized", null]] as const) {
       harness.insert("cloud_repo_snapshots", {

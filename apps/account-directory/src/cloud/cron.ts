@@ -881,18 +881,27 @@ async function writeDiskBaseline(env: CloudEnv, computers: TickComputer[], now: 
 async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, computers: TickComputer[], day: string): Promise<void> {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const start = Date.parse(`${day}T00:00:00Z`);
-  const [rows, diskRows, costRows] = await Promise.all([
+  const end = start + 86_400_000;
+  const [rows, diskRows, largestRows, costRows] = await Promise.all([
     env.DB.prepare(`
       select user_id, action, count(*) as n from cloud_power_log
       where created_at >= ? and created_at < ? group by user_id, action
-    `).bind(start, start + 86_400_000).all<{ user_id: string; action: string; n: number }>(),
-    env.DB.prepare("select user_id from cloud_disk_days where day = ? and peak_gb > 0").bind(day).all<{ user_id: string }>(),
+    `).bind(start, end).all<{ user_id: string; action: string; n: number }>(),
+    env.DB.prepare("select user_id, peak_gb from cloud_disk_days where day = ? and peak_gb > 0").bind(day).all<{ user_id: string; peak_gb: number }>(),
+    // The computers of that day, one deleted since too. A Mac's drive is no disk DAEX pays for by the GB.
+    env.DB.prepare(`
+      select user_id, max(disk_gb) as gb from cloud_computers
+      where created_at < ? and (deleted_at is null or deleted_at >= ?) and type <> 'mac' and instance_id not like 'pending:%' group by user_id
+    `).bind(end, start).all<{ user_id: string; gb: number }>(),
     env.DB.prepare(`
       select user_id, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
         snapshot_unknown_count as unknownSnapshots, container_count as containers, vm_count as vms
       from cloud_account_days where day = ?
     `).bind(day).all<CloudDayCost & { user_id: string }>(),
   ]);
+  const peaks = new Map((diskRows.results ?? []).map((row) => [row.user_id, row.peak_gb]));
+  // Never more than all the account's disks held that day, so a grow after midnight isn't counted in it.
+  const largest = new Map((largestRows.results ?? []).map((row) => [row.user_id, Math.min(row.gb, peaks.get(row.user_id) ?? row.gb)]));
   const costs = new Map((costRows.results ?? []).map((row) => [row.user_id, row]));
   const counts = new Map<string, { wakes: number; sleeps: number; stops: number; starts: number }>(
     (diskRows.results ?? []).map((row) => [row.user_id, { wakes: 0, sleeps: 0, stops: 0, starts: 0 }]),
@@ -913,9 +922,8 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   for (const account of accounts) {
     const entry = counts.get(account.user_id);
     if (!entry) continue;
-    const own = owned.get(account.user_id) ?? [];
     captureCloudDay(env, (send) => { sends.push(send); }, account.user_id, day, planIdOf(account), {
-      ...entry, computers: own.length, largestDiskGb: Math.max(0, ...own.map((computer) => computer.disk_gb)), cost: costs.get(account.user_id) ?? null,
+      ...entry, computers: owned.get(account.user_id)?.length ?? 0, largestDiskGb: largest.get(account.user_id) ?? 0, cost: costs.get(account.user_id) ?? null,
     }, isCompAccount(account));
     if (sends.length === 6) await Promise.all(sends.splice(0));
   }

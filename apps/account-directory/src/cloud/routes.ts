@@ -1443,11 +1443,7 @@ async function handleCreate(request: Request, env: CloudEnv, userId: string, pro
   // Pricing v3: the app makes a new lane's computer for a person's first message (`adProof`, as on `/start`).
   const raw = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const ids = raw ? proofIds(raw.chatId, raw.messageId) : null;
-  // A move may still ask for a legacy full computer: apps in use move a 2 CPU, 4 GB or a 4 CPU, 32 GB computer to that very shape.
-  const size = body.moveFromInstanceId === undefined ? createSizeOf(body) : null;
-  const legacy = size ? legacyRefusal(null, size) : null;
-  if (legacy) return legacy;
-  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
+  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, refuseLegacySize: true, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
 }
 
 /**
@@ -1508,6 +1504,10 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const replay = await replayAndFinish(env, provider, userId, repeatedId, now, waitUntil);
     if (replay) return replay;
   }
+  // A move may still ask for a legacy full computer: apps in use move a 2 CPU, 4 GB or a 4 CPU, 32 GB computer to that very shape.
+  const isMove = body.moveFromInstanceId !== undefined;
+  const legacySize = extras.refuseLegacySize && !isMove ? legacyRefusal(null, size) : null;
+  if (legacySize) return refused(legacySize);
 
   const [onBeta, targets, accountCtx] = await Promise.all([
     asked === "beta" ? Promise.resolve(true) : accountOnBeta(env, userId, now),
@@ -1522,7 +1522,6 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     return refused(fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503));
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
-  const isMove = body.moveFromInstanceId !== undefined;
   const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return refused(network.refusal);
   const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
