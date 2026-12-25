@@ -149,7 +149,7 @@ async function purgeDeletedScoutKeptData(
   for (const candidate of purgeable.slice(0, RELEASES_PER_TICK)) {
     const fresh = await askRelay(relay, secret, [candidate]);
     if (!scoutDeletedAndAlone(candidate, fresh?.get(candidate.user_id))) continue;
-    if (await purgeDeletedComputerSavedData(env, candidate)) {
+    if (await purgeDeletedComputerSavedData(env, candidate, { now })) {
       logCloud("cloud.bot_kept_data_purged", { userId: candidate.user_id, instanceId: candidate.instance_id, botId: candidate.bot_id });
     }
   }

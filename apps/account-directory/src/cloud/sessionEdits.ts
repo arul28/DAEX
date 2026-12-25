@@ -430,6 +430,8 @@ async function keepGroupEdits(env: CloudEnv, userId: string, machineKey: string,
  * The computer deletes a chat's subagents with it only in the projects it has open. One that can be in another
  * keeps a delete of its own, which that project does when it next opens; until then no list shows it. Without a
  * saved copy it is gone already: the computer removes the copy of what it deletes.
+ * With `computerGone` nobody else gives back what these chats borrowed, and their copies are how a next try
+ * finds it: while that fails, the edit stays for the next tick.
  */
 async function finishEdit(env: CloudEnv, userId: string, machineKey: string, sessionId: string, updatedAt: number, now: number, computerGone = false): Promise<void> {
   // Taken first: from here an undo finds nothing to take back, while the copies below go.
@@ -451,7 +453,9 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
       await env.DB.prepare("update cloud_session_edits set deleted_with = null where user_id = ? and machine_key = ? and deleted_with = ? and session_id in (select value from json_each(?))")
         .bind(userId, machineKey, sessionId, JSON.stringify(kept)).run();
     }
-    for (const id of [...subagents.map((entry) => entry.session_id), sessionId]) {
+    const ended = [...subagents.map((entry) => entry.session_id), sessionId];
+    if (computerGone && !await releaseBorrowed(env, userId, ended, { instanceId: null, machineKey }, { now })) return;
+    for (const id of ended) {
       for (const key of await copyKeys(env, userId, id)) await deleteCopies(env, userId, key, id);
     }
   }

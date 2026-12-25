@@ -5322,8 +5322,8 @@ describe("ADE Cloud server launcher", () => {
       let refusing = true;
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
-        // The provider bills the day's awake minutes: the wait up to the stop at the cancel.
-        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 13, total_micros: 100_000 }] : [] }), { status: 200 });
+        // The provider bills the day's awake minutes: the wait up to the stop at the cancel, and three more its free time doesn't hold.
+        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 16, total_micros: 100_000 }] : [] }), { status: 200 });
         const method = init?.method ?? (input instanceof Request ? input.method : "GET");
         if (refusing && new RegExp(`/instances/${MADE}$`).test(url) && method === "DELETE") return new Response(JSON.stringify({ error: { code: "upstream" } }), { status: 500 });
         return network(input, init);
@@ -5332,7 +5332,7 @@ describe("ADE Cloud server launcher", () => {
       await harness.tick();
       expect(harness.row("select value from cloud_settings where key = 'last_daily_day'").value).toBe("2026-11-10");
       expect(harness.row("select provider_minutes, corrected_milli, reconciled_at from cloud_computer_days where instance_id = ? and day = '2026-11-09'", MADE))
-        .toEqual({ provider_minutes: 13, corrected_milli: 0, reconciled_at: clock });
+        .toEqual({ provider_minutes: 16, corrected_milli: 0, reconciled_at: clock });
       expect(usedMilli(harness)).toBe(0);
       refusing = false;
       clock += MIN;
