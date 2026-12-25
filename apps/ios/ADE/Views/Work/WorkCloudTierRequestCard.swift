@@ -273,6 +273,8 @@ struct WorkCloudTierRequestCard: View {
   var canAct: Bool = true
   @ObservedObject private var runs = WorkCloudTierRequestRuns.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  /// Who borrowed the computer can come after the card, and changes its prices.
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
 
   var body: some View {
     if let facts = WorkCloudTierRequestFacts(card), !sessionId.isEmpty {
@@ -341,7 +343,7 @@ struct WorkCloudTierRequestCard: View {
     // Pricing v3: the computer's own price now, and both prices of the new size.
     // One borrowed by a chat that runs on a cloud computer itself has the full price: no ad pays for it.
     let pricing = cloudPricing()
-    let fullPrice = SyncService.shared?.cloudServerInstances.first { $0.id == facts.instanceId }?.borrowedByCloudChat == true
+    let fullPrice = syncPublishes.service.cloudServerInstances.first { $0.id == facts.instanceId }?.borrowedByCloudChat == true
     func atPriceNow(_ tier: CloudPhoneTier) -> CloudPhoneTier { fullPrice ? tier : tier.atPriceNow(pricing) }
     let line = CloudAdPriceWords(accountCloud.account)?
       .forComputer(borrowedByCloudChat: fullPrice)

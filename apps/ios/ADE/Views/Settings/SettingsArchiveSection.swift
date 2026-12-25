@@ -350,8 +350,9 @@ struct ArchiveEverywhereSections: View {
   /// borrowed, its archived chats' too (the phone's own lists may not have those).
   private func borrowedComputers(_ entry: ArchiveEntry) -> [CloudServerInstance] {
     let isLane = entry.item.kind == "lane"
-    // Another computer can hold a lane with the same id.
-    let laneId = entry.machine.machineKey.map { workRemoteLaneId(machineKey: $0, laneId: entry.item.id) } ?? entry.item.id
+    // Another computer can hold a lane with the same id, and so can another copy of the project there.
+    let checkout = syncFleetParseMarkedProjectId(entry.machine.projectId)?.projectId
+    let laneId = entry.machine.machineKey.map { workRemoteLaneId(machineKey: $0, laneId: entry.item.id, checkoutProjectId: checkout) } ?? entry.item.id
     let archived = store.entries.filter { $0.machine.id == entry.machine.id && $0.item.kind != "lane" }.map(\.item)
     var chats = isLane ? Set(archived.filter { $0.laneId == entry.item.id }.map(\.id)) : [entry.item.id]
     // Subagents of subagents go too; a lane's delete leaves those in another lane.
@@ -362,10 +363,9 @@ struct ArchiveEverywhereSections: View {
       chats.formUnion(below)
       grew = !below.isEmpty
     }
-    let live = isLane ? syncService.cloudBorrowedInstances(forLaneId: laneId) : []
-    let seen = Set(live.map(\.id))
-    return live + syncService.cloudBorrowedInstances(deletingChats: chats, inLanes: isLane ? [entry.item.id] : nil, on: entry.machine.machineKey ?? syncService.focusedMachineKey)
-      .filter { !seen.contains($0.id) }
+    return isLane
+      ? syncService.cloudBorrowedInstances(forLaneId: laneId, archived: chats)
+      : syncService.cloudBorrowedInstances(deletingChats: chats, on: entry.machine.machineKey ?? syncService.focusedMachineKey)
   }
 
   private func row(_ entry: ArchiveEntry) -> some View {

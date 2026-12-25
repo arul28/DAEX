@@ -37057,6 +37057,7 @@ extension SyncService {
     applyChatThreadRosterFreshness(nextProjects)
     applyRosterToolUse(nextProjects)
     readStaleOlderRosterChatsAgain()
+    readUnlistedBorrowers()
   }
 
   /// Keeps `next`, and publishes it only when a screen can draw it
@@ -39922,6 +39923,8 @@ extension SyncService {
     if let turnsBehind = result.turnsBehind {
       noteSideChatLiveStatus(mainSessionId: mainId, answering: nil, turnsBehind: turnsBehind)
     }
+    // It ended the old side chat.
+    if reuse == .fresh { refreshBorrowedAfterDelete() }
     return result
   }
 

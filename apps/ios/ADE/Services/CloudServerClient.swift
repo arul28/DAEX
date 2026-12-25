@@ -376,11 +376,13 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// nothing of one (`saysWorkGroup`): an older computer or server.
   var workGroup: SessionWorkGroup?
   var saysWorkGroup: Bool
+  /// The chat's Lead role, so it stays a Lead at rest. Nil for none, and from an older computer or server.
+  let lead: SessionLeadConfig?
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil, workGroup
+    case pinned, snoozedUntil, workGroup, lead
   }
 
   init(from decoder: Decoder) throws {
@@ -412,6 +414,7 @@ struct CloudSavedChatRow: Decodable, Equatable {
     snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
     workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
     saysWorkGroup = c.contains(.workGroup)
+    lead = c.lenient(SessionLeadConfig.self, forKey: .lead)
   }
 }
 

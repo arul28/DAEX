@@ -25,6 +25,8 @@ struct CloudLaneHeaderStateButton: View {
   /// Optional chat session id: when set, any live borrowed DAEX Cloud computers
   /// owned by this chat appear beside the lane's computer (or alone on a local chat).
   var chatId: String? = nil
+  /// Only what the chat borrowed: another header shows its own computer already (a side chat's main chat).
+  var borrowedOnly = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
@@ -64,6 +66,7 @@ struct CloudLaneHeaderStateButton: View {
   }
 
   private var shown: Shown? {
+    if borrowedOnly { return nil }
     let state = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store)
     let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
     let computer = CloudLaneComputerWords(instance)

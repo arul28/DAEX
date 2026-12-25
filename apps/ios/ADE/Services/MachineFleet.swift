@@ -1349,7 +1349,9 @@ final class MachineFleet: ObservableObject {
           && $0.usesSavedProjects == $1.usesSavedProjects
           && (!$0.usesSavedProjects || $0.projects == $1.projects)
       }
+      let sentLists = next.contains { machine in machine.rosterAnswered && !machines.contains { $0.machineKey == machine.machineKey && $0.rosterAnswered } }
       machines = next
+      if sentLists { syncService?.readUnlistedBorrowers() }
       if rostersChanged {
         scheduleProjectMachinesUpdate()
         syncFleetRosterFocusScope()
