@@ -191,8 +191,15 @@ export const rulesRead = (repo: string): Read<UpstreamRulesAnswer> => ({
   freshMs: 5 * MINUTE,
   compact: (body) => {
     try {
-      const bytes = Uint8Array.from(atob(text((body as Json).content).replace(/\s/g, "")), (char) => char.charCodeAt(0));
-      return parseUpstreamRules(new TextDecoder().decode(bytes));
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
+      }
+      const raw = body as Json;
+      if (raw.type !== "file" || raw.encoding !== "base64" || typeof raw.content !== "string") {
+        return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
+      }
+      const bytes = Uint8Array.from(atob(raw.content.replace(/\s/g, "")), (char) => char.charCodeAt(0));
+      return parseUpstreamRules(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } catch {
       return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
     }
