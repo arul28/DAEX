@@ -78,24 +78,39 @@ export async function pendingValues(env: Pick<CloudEnv, "DB">, keys: UserKeys, u
  * The same, for the row a computer saves now, whose own values would take
  * them back. A computer on an older DAEX never does an edit: a delete waiting
  * for it ends once the session is used there again, or it would take that
- * later work the day the computer updates.
+ * later work the day the computer updates. The same for a Workstream Group
+ * change and a computer that says nothing of groups in its row, so can't make
+ * one (`groupEnded`): the copy then says nothing of a group either, as its computer.
  */
 export async function pendingValuesAtSave(
   env: Pick<CloudEnv, "DB">,
   keys: UserKeys,
   computer: Pick<ComputerRow, "ade_version_at" | "ade_features">,
-  saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null },
+  saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null; saysGroup: boolean },
   now: number,
-): Promise<{ values: SummaryPatch; editedAt: number | null }> {
+): Promise<{ values: SummaryPatch; editedAt: number | null; groupEnded: boolean }> {
   const { userId, machineKey, sessionId } = saved;
   const row = await pendingEdit(env, userId, machineKey, sessionId);
-  if (!row) return { values: {}, editedAt: null };
+  if (!row) return { values: {}, editedAt: null, groupEnded: false };
   const olderDaex = computer.ade_version_at != null && !namesFeature(computer.ade_features, SESSION_EDITS_FEATURE);
   if (olderDaex && row.deleted_at != null && (saved.lastActivityMs ?? 0) > row.deleted_at) {
     await takeBackDelete(env, userId, machineKey, row.deleted_with ?? sessionId, now);
     logCloud("cloud.session_delete_outlived", { userId, machineKey, sessionId });
   }
-  return { values: await editValues(keys, row), editedAt: row.updated_at };
+  const values = await editValues(keys, row);
+  const groupEnded = !saved.saysGroup && values.workGroup !== undefined && (saved.lastActivityMs ?? 0) > row.updated_at;
+  if (groupEnded) {
+    delete values.workGroup;
+    const edit = [userId, machineKey, sessionId, row.updated_at];
+    await env.DB.batch([
+      env.DB.prepare("update cloud_session_edits set title_sealed = ? where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
+        .bind(values.title === undefined ? null : await sealEditText(keys, userId, sessionId, { title: values.title }), ...edit),
+      env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
+        .bind(...edit),
+    ]);
+    logCloud("cloud.session_group_outlived", { userId, machineKey, sessionId });
+  }
+  return { values, editedAt: row.updated_at, groupEnded };
 }
 
 /**

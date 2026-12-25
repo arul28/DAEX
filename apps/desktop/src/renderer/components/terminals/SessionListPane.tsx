@@ -6818,14 +6818,11 @@ export const SessionListPane = React.memo(function SessionListPane({
               targets,
             )),
           );
-          if (allMatchingIds.size > 1 && allMatchingSessionIds.length > 0) {
+          void updateAll.then(() => {
             // Self-heal legacy split cross-machine group ids across ALL sessions
             // (active, settled, snoozed, and filtered) onto the single canonical group.
-            assignWorkGroupTargets(allMatchingSessionIds, updated);
-            void updateAll.then(() => refreshRemoteBindings(targets));
-            return;
-          }
-          void updateAll.then(() => {
+            // After the rename, whose rows still carry the old ids: at the same time, the last write would decide the id.
+            if (allMatchingIds.size > 1 && allMatchingSessionIds.length > 0) assignWorkGroupTargets(allMatchingSessionIds, updated);
             refreshRemoteBindings(targets);
           });
         }}

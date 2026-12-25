@@ -77,6 +77,22 @@ async function sleepingComputer() {
   return { env, exec, r2, save, call, list, ids, pending, pendingPage, nudged };
 }
 
+/** Runs `step` once, after the next edit read the words that wait and before it writes them. */
+function betweenReadAndWrite(box: { env: CloudEnv }, step: () => Promise<unknown>) {
+  const { DB } = box.env;
+  const prepare = DB.prepare.bind(DB);
+  DB.prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (!sql.includes("select user_id, session_id, title_sealed from cloud_session_edits")) return statement;
+    DB.prepare = prepare;
+    return { bind: (...values: unknown[]) => ({ all: async () => {
+      const read = await statement.bind(...values).all();
+      await step();
+      return read;
+    } }) } as unknown as D1PreparedStatement;
+  };
+}
+
 describe("changes to a chat whose cloud computer is not awake", () => {
   it("hides a deleted chat with its subagents at once, and undo brings them all back", async () => {
     const box = await sleepingComputer();
@@ -262,18 +278,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     // A name and a group from two devices both stay. An older computer did only the name: the group waits for its update.
     // The name lands after the group's request read the words that wait, and before it wrote them.
     await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "Older name" } });
-    const { DB } = box.env;
-    const prepare = DB.prepare.bind(DB);
-    DB.prepare = (sql: string) => {
-      const statement = prepare(sql);
-      if (!sql.includes("select user_id, session_id, title_sealed from cloud_session_edits")) return statement;
-      DB.prepare = prepare;
-      return { bind: (...values: unknown[]) => ({ all: async () => {
-        const read = await statement.bind(...values).all();
-        await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } });
-        return read;
-      } }) } as unknown as D1PreparedStatement;
-    };
+    betweenReadAndWrite(box, () => box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } }));
     await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: other } });
     expect(await box.pending()).toMatchObject([{ title: "New name", workGroup: other }]);
     await answer();
@@ -298,6 +303,38 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       expect(results.length).toBeGreaterThan(0);
       expect(JSON.stringify(results)).not.toMatch(/Sleepy|wg-sleepy/);
     }
+  });
+
+  it("never makes a Workstream Group change again: not one its computer finished, nor one that waits on an older computer past the chat's next use", async () => {
+    const box = await sleepingComputer();
+    const old = { id: "wg-old", name: "Old group" };
+    const peer = async () => (await box.list()).find((chat) => chat.chatId === "peer")!;
+    const at = (ms: number) => new Date(NOW + ms).toISOString();
+
+    // The computer finishes the group while a rename that read it is on its way: the rename brings nothing back.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: old } });
+    const [first] = await box.pending();
+    betweenReadAndWrite(box, () => box.call("POST", "/applied", { applied: [{ sessionId: "peer", updatedAt: first!.updatedAt, workGroup: true }] }));
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } });
+    const [rename] = await box.pending();
+    expect(rename).toMatchObject({ title: "New name" });
+    expect(rename).not.toHaveProperty("workGroup");
+
+    // A computer that does groups has yet to do this one: the chat's use ends nothing.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: old } }, "user-1", NOW + 2000);
+    await box.save("peer", { workGroup: null, lastActivityAt: at(60_000) }, 2);
+    expect(await peer()).toMatchObject({ workGroup: old });
+    // An older one can't. Its save from before the edit leaves the edit waiting; one after the chat's next use ends the group alone.
+    await box.save("peer", { lastActivityAt: at(1000) }, 3);
+    expect(await box.pending()).toMatchObject([{ title: "New name", workGroup: old }]);
+    await box.save("peer", { lastActivityAt: at(60_000) }, 4);
+    const [left] = await box.pending();
+    expect(left).toMatchObject({ title: "New name" });
+    expect(left).not.toHaveProperty("workGroup");
+    expect(await peer()).not.toHaveProperty("workGroup");
+    // Updated, it says what the person chose there since.
+    await box.save("peer", { workGroup: { id: "wg-new", name: "New group" }, lastActivityAt: at(60_000) }, 5);
+    expect(await peer()).toMatchObject({ workGroup: { id: "wg-new" } });
   });
 
   it("ends a delete an older computer never does once the chat is used there again, never one a current computer will do", async () => {

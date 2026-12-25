@@ -1457,7 +1457,7 @@ extension SyncService {
     return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
   }
 
-  /// Deletes, renames, pins, snoozes or settles a session whose computer isn't
+  /// Deletes, renames, pins, groups, snoozes or settles a session whose computer isn't
   /// awake, through the account: every device shows it now, and the computer
   /// does the same at its next wake. Nothing wakes here. False when the
   /// session's own computer takes the change (it is live, or not a cloud one).
@@ -1530,6 +1530,7 @@ extension SyncService {
         case .pinned(let pinned): row.pinned = pinned
         case .snoozedUntil(let until): row.snoozedUntil = until
         case .settled: row.settledAt = settledAt
+        case .workGroup(let group): row.workGroup = group
         case .deleted: return nil
         }
         return row

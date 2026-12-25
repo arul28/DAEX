@@ -32,7 +32,7 @@ import { SAVED_CHATS_MACHINE_PREFIX, cloudLaneColorOf, isNativeSubagentCopy, sav
 import { isAdeAvailable } from "../lib/adeAvailability";
 import {
   cloudConnectionMachineKey,
-  goneCloudMachineKey,
+  goneSavedChatsMachineKey,
   isCloudPin,
   isSavedChatsMachineId,
   isSavedChatsPin,
@@ -51,7 +51,7 @@ import {
 } from "./cloudSavedChats";
 import { sendThroughAdeCloudQueue } from "./adeCloudChatQueue";
 import { startAdeCloudRestingReads } from "./adeCloudRestingReads";
-import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTerminals";
+import { isSavedTerminalSession, savedTerminalAddress, savedTerminalSession } from "./cloudSavedTerminals";
 import { prRowKey, savedLanePrs } from "./savedPullRequests";
 import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
@@ -1320,6 +1320,19 @@ export function cloudMachineKeyAtRest(pin: OpenProjectBinding | null | undefined
   if (!machineOnline(pin.targetId)) {
     const fromConnection = cloudConnectionMachineKey(pin.targetId) ?? goneCloudMachineKey(pin.targetId);
     if (fromConnection) return fromConnection;
+  }
+  return null;
+}
+
+/** The account key of a deleted computer whose connection this window still has: its saved chats, or only CLIs and shells, show under that connection. */
+export function goneCloudMachineKey(machineId: string): string | null {
+  const fromChats = goneSavedChatsMachineKey(machineId);
+  if (fromChats) return fromChats;
+  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId];
+  if (slice?.computerGone !== true) return null;
+  for (const session of slice.sessions) {
+    const address = savedTerminalAddress(session.id);
+    if (address) return address.machineKey;
   }
   return null;
 }

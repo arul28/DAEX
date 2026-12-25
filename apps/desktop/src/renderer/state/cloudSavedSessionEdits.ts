@@ -13,8 +13,8 @@ import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
-import { cloudConnectionMachineKey, goneCloudMachineKey, savedChatLocation } from "./cloudSavedChats";
-import { forgetCloudSavedChatsDeleted, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
+import { cloudConnectionMachineKey, savedChatLocation } from "./cloudSavedChats";
+import { forgetCloudSavedChatsDeleted, goneCloudMachineKey, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
 import { savedTerminalAddress } from "./cloudSavedTerminals";
 
 /** `/settle` and `/edits` under `/cloud/chats/:m` take at most 200 ids; a group of rows can be larger. */

@@ -236,7 +236,10 @@ async function editDelete(env: CloudEnv, userId: string, computer: ComputerRow |
   return changed;
 }
 
-/** The edit of each session with these words, merged into the words it waits with: two devices at once lose neither's. */
+/**
+ * The edit of each session with these words, merged into the words it waits with: two devices at once lose
+ * neither's. An edit read here and finished by its computer before this writes is never made again.
+ */
 async function writeEdits(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, sessionIds: string[], text: EditText, edit: CloudSessionEdit, settledAt: number | undefined, now: number): Promise<void> {
   const setsText = Object.keys(text).length > 0;
   let left = sessionIds;
@@ -246,22 +249,28 @@ async function writeEdits(env: CloudEnv, keys: UserKeys, userId: string, machine
     `).bind(userId, machineKey, JSON.stringify(left)).all<Pick<EditRow, "user_id" | "session_id" | "title_sealed">>()).results ?? []).map((row) => [row.session_id, row] as const));
     const written = await env.DB.batch(await Promise.all(left.map(async (id) => {
       const row = held.get(id);
-      return env.DB.prepare(`
-        insert into cloud_session_edits (user_id, machine_key, session_id, title_sealed, pinned, snoozed_until, settled_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)
-        on conflict (user_id, machine_key, session_id) do update set
-          title_sealed = coalesce(excluded.title_sealed, title_sealed), pinned = coalesce(excluded.pinned, pinned),
-          snoozed_until = coalesce(excluded.snoozed_until, snoozed_until), settled_at = coalesce(excluded.settled_at, settled_at),
-          updated_at = max(updated_at + 1, excluded.updated_at)
-        where excluded.title_sealed is null or title_sealed is ?
-      `).bind(
-        userId, machineKey, id,
+      const values = [
         setsText ? await sealEditText(keys, userId, id, { ...(row ? await openEditText(keys, row) : {}), ...text }) : null,
         edit.pinned === undefined ? null : edit.pinned ? 1 : 0,
         edit.snoozedUntil === undefined ? null : edit.snoozedUntil ? Date.parse(edit.snoozedUntil) : 0,
         settledAt ?? null,
         now,
-        row?.title_sealed ?? null,
-      );
+      ];
+      if (row) {
+        return env.DB.prepare(`
+          update cloud_session_edits set
+            title_sealed = ?, pinned = coalesce(?, pinned), snoozed_until = coalesce(?, snoozed_until), settled_at = coalesce(?, settled_at),
+            updated_at = max(updated_at + 1, ?)
+          where user_id = ? and machine_key = ? and session_id = ? and title_sealed is ?
+        `).bind(...values, userId, machineKey, id, row.title_sealed);
+      }
+      return env.DB.prepare(`
+        insert into cloud_session_edits (user_id, machine_key, session_id, title_sealed, pinned, snoozed_until, settled_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict (user_id, machine_key, session_id) do update set
+          pinned = coalesce(excluded.pinned, pinned), snoozed_until = coalesce(excluded.snoozed_until, snoozed_until),
+          settled_at = coalesce(excluded.settled_at, settled_at), updated_at = max(updated_at + 1, excluded.updated_at)
+        where excluded.title_sealed is null
+      `).bind(userId, machineKey, id, ...values);
     })));
     left = left.filter((_id, index) => (written[index]?.meta?.changes ?? 0) === 0);
   }
@@ -321,23 +330,37 @@ async function handlePending(env: CloudEnv, keys: UserKeys, userId: string, mach
   return json({ edits, nextCursor } satisfies CloudPendingSessionEdits);
 }
 
+type AppliedEdit = { sessionId: string; updatedAt: number };
+const appliedKey = (edit: AppliedEdit): string => `${edit.sessionId} ${edit.updatedAt}`;
+
 /**
- * An older computer did this edit but not its Workstream Group, which it does
- * not know: only the group stays, for the day it updates. False when the edit
- * has none.
+ * An older computer did these edits but not their Workstream Groups, which it
+ * does not know: only the group of each stays, for the day it updates or the
+ * session is used there again (`pendingValuesAtSave`). Answers which edits stay.
  */
-async function keepGroupEdit(env: CloudEnv, userId: string, machineKey: string, sessionId: string, updatedAt: number, now: number): Promise<boolean> {
-  const row = await env.DB.prepare("select * from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and deleted_at is null and title_sealed is not null")
-    .bind(userId, machineKey, sessionId, updatedAt).first<EditRow>();
-  if (!row) return false;
+async function keepGroupEdits(env: CloudEnv, userId: string, machineKey: string, done: AppliedEdit[], now: number): Promise<Set<string>> {
+  const asked = new Set(done.map(appliedKey));
+  const rows = !done.length ? [] : ((await env.DB.prepare(`
+    select user_id, session_id, title_sealed, updated_at from cloud_session_edits
+    where user_id = ? and machine_key = ? and session_id in (select value from json_each(?)) and deleted_at is null and title_sealed is not null
+  `).bind(userId, machineKey, JSON.stringify(done.map((edit) => edit.sessionId))).all<Pick<EditRow, "user_id" | "session_id" | "title_sealed" | "updated_at">>()).results ?? [])
+    .map((row) => ({ row, key: appliedKey({ sessionId: row.session_id, updatedAt: row.updated_at }) }))
+    .filter(({ key }) => asked.has(key));
+  if (!rows.length) return new Set();
   const keys = await userKeys(env, userId, now);
-  // Not readable now: the edit stays whole, and the computer is asked again.
-  if (!keys) return true;
-  const { workGroup } = await openEditText(keys, row);
-  if (workGroup === undefined) return false;
-  await env.DB.prepare("update cloud_session_edits set title_sealed = ?, pinned = null, snoozed_until = null, settled_at = null where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
-    .bind(await sealEditText(keys, userId, sessionId, { workGroup }), userId, machineKey, sessionId, updatedAt).run();
-  return true;
+  // Not readable now: the edits stay whole, and the computer is asked again.
+  if (!keys) return new Set(rows.map(({ key }) => key));
+  const kept = new Set<string>();
+  const writes: D1PreparedStatement[] = [];
+  for (const { row, key } of rows) {
+    const { workGroup } = await openEditText(keys, row);
+    if (workGroup === undefined) continue;
+    kept.add(key);
+    writes.push(env.DB.prepare("update cloud_session_edits set title_sealed = ?, pinned = null, snoozed_until = null, settled_at = null where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
+      .bind(await sealEditText(keys, userId, row.session_id, { workGroup }), userId, machineKey, row.session_id, row.updated_at));
+  }
+  if (writes.length) await env.DB.batch(writes);
+  return kept;
 }
 
 /**
@@ -380,11 +403,13 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
 async function handleApplied(request: Request, env: CloudEnv, userId: string, machineKey: string, now: number): Promise<Response> {
   const body = await readJson(request);
   const applied: unknown[] = Array.isArray(body?.applied) ? body.applied.slice(0, CLOUD_PENDING_EDITS_MAX) : [];
-  for (const entry of applied) {
+  const done = applied.flatMap((entry) => {
     const { sessionId, updatedAt, workGroup } = (entry ?? {}) as { sessionId?: unknown; updatedAt?: unknown; workGroup?: unknown };
-    if (typeof sessionId !== "string" || !ROW_ID.test(sessionId) || typeof updatedAt !== "number") continue;
-    if (workGroup !== true && await keepGroupEdit(env, userId, machineKey, sessionId, updatedAt, now)) continue;
-    await finishEdit(env, userId, machineKey, sessionId, updatedAt, now);
+    return typeof sessionId === "string" && ROW_ID.test(sessionId) && typeof updatedAt === "number" ? [{ sessionId, updatedAt, group: workGroup === true }] : [];
+  });
+  const kept = await keepGroupEdits(env, userId, machineKey, done.filter((edit) => !edit.group), now);
+  for (const edit of done) {
+    if (!kept.has(appliedKey(edit))) await finishEdit(env, userId, machineKey, edit.sessionId, edit.updatedAt, now);
   }
   return json({ ok: true });
 }

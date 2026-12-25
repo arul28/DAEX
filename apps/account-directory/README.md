@@ -1175,7 +1175,10 @@ take it out; malformed is a 400). A group edit waits in `title_sealed` as a
 sealed `{ title?, workGroup? }`; a title alone stays a plain sealed string, which
 older server versions read. A computer that does groups answers
 `/edits/applied` with `workGroup: true`. Without it, the rest of the edit ends
-and the group waits until that computer updates.
+and the group waits until that computer updates, or until the session is used
+there again: a save that says nothing of a group, with a `lastActivityAt` later
+than the edit, ends the waiting group (`cloud.session_group_outlived`), and the
+copy says nothing of one either, as its computer.
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git

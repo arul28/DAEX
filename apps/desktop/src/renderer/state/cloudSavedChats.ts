@@ -243,8 +243,8 @@ export function savedChatLocationForSession(sessionId: string): SavedChatLocatio
   return null;
 }
 
-/** The account key of a deleted computer whose connection this window still has: its saved copies show under that connection. */
-export function goneCloudMachineKey(machineId: string): string | null {
+/** The account key of a deleted computer whose saved chats show under a connection this window still has. */
+export function goneSavedChatsMachineKey(machineId: string): string | null {
   for (const location of locations.values()) {
     if (location.computerGone && location.machineId === machineId) return location.machineKey;
   }

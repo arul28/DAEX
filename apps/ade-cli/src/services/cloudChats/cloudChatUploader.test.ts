@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudSavedChatRowInput } from "../../../../desktop/src/shared/cloudSavedChats";
-import { createCloudChatUploader } from "./cloudChatUploader";
+import { createCloudChatUploader, savedSessionEditedAt } from "./cloudChatUploader";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -86,6 +86,12 @@ describe("the saved copy of a cloud chat", () => {
       await uploader.uploadPending(5_000);
     }
     expect(puts.slice(5).map((put) => put.workGroup)).toEqual([{ id: "wg-1", name: "Group" }, null]);
+
+    // Awake, a group change is sent when it is made; any other write to the row sends nothing.
+    uploader.noteWorkGroup(sessionId, null);
+    workGroup = { id: "wg-2", name: "Other" };
+    uploader.noteWorkGroup(sessionId, workGroup);
+    await vi.waitFor(() => expect(puts.slice(7).map((put) => put.workGroup)).toEqual([workGroup]));
     uploader.dispose();
   });
 
@@ -327,12 +333,16 @@ describe("the saved copy of a cloud chat", () => {
     settledUploader.dispose();
   });
 
-  it("says it did the Workstream Group of an edit, so the server knows this version does groups", async () => {
+  it("does the Workstream Group of an edit an older version did without it, says so, and marks a CLI's saved copy as changed", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-uploader-"));
     dirs.push(root);
     const transcripts = path.join(root, "transcripts");
     fs.mkdirSync(transcripts);
     const answers: unknown[] = [];
+    const done: string[] = [];
+    // The older version renamed the chat; the server never heard.
+    fs.mkdirSync(path.join(root, ".ade", "cloud"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".ade", "cloud", "saved-chats.json"), JSON.stringify({ v: 1, machineKey: "machine1", chats: {}, deletes: [], doneEdits: [{ sessionId: "chat-1", updatedAt: 5 }] }));
     const uploader = createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
       adeDir: path.join(root, ".ade"),
@@ -341,20 +351,25 @@ describe("the saved copy of a cloud chat", () => {
       getAccessToken: async () => "token",
       getMachineKey: () => "machine1",
       readChatRow: async () => null,
-      applySavedEdit: async () => true,
+      applySavedEdit: async (edit) => {
+        done.push(edit.sessionId);
+        return true;
+      },
       flushTranscript: async () => {},
       redactSecrets: (text) => text,
       fetch: (async (url: string, init?: RequestInit) => {
         const { pathname } = new URL(String(url));
         if (pathname.endsWith("/edits")) {
-          return new Response(JSON.stringify({ edits: [{ sessionId: "chat-1", workGroup: null, updatedAt: 5 }, { sessionId: "chat-2", title: "Name", updatedAt: 6 }], nextCursor: null }));
+          return new Response(JSON.stringify({ edits: [{ sessionId: "chat-1", title: "Name", workGroup: null, updatedAt: 5 }, { sessionId: "chat-2", title: "Name", updatedAt: 6 }], nextCursor: null }));
         }
         if (pathname.endsWith("/edits/applied")) answers.push(...(JSON.parse(String(init?.body)) as { applied: unknown[] }).applied);
         return new Response("{}");
       }) as typeof fetch,
     });
     expect(await uploader.applySavedChanges()).toBe(2);
+    expect(done).toEqual(["chat-1", "chat-2"]);
     expect(answers).toEqual([{ sessionId: "chat-1", updatedAt: 5, workGroup: true }, { sessionId: "chat-2", updatedAt: 6 }]);
+    expect(savedSessionEditedAt("chat-1")).toBe(5);
     uploader.dispose();
   });
 

@@ -331,10 +331,10 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     updatedAt: now,
   };
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
-  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs }, now);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs, saysGroup: rowInput.workGroup !== undefined }, now);
   const { settledAt: editedSettle, ...edited } = pending.values;
   // An older computer says nothing about the group: the copy keeps the one it has.
-  const workGroup = rowInput.workGroup !== undefined || !existing ? rowInput.workGroup : cloudWorkGroupOf((await openSummary(keys, existing))?.workGroup);
+  const workGroup = rowInput.workGroup !== undefined || !existing || pending.groupEnded ? rowInput.workGroup : cloudWorkGroupOf((await openSummary(keys, existing))?.workGroup);
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,

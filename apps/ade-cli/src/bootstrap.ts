@@ -1780,6 +1780,7 @@ export async function createAdeRuntime(args: {
     sessionService.onChanged((event) => {
       pushEvent("runtime", { type: "terminal_session_changed", event });
       const session = sessionService.get(event.sessionId);
+      if (session) cloudChatUploaderRef.current?.noteWorkGroup(session.id, session.workGroup ?? null);
       // Lane sharing: guests of the lane see a new or removed session at once,
       // other updates at most every few seconds; nothing runs with no guest.
       syncService?.getLaneShareService().noteLaneChanged(session?.laneId ?? null, event.reason !== "meta-updated");

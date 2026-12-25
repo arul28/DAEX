@@ -294,7 +294,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (plain.byteLength > CLOUD_SESSION_MAX_BYTES) return fail("copy_too_large", "That session copy is too large to save.", 413);
   if (!keys) return unavailable();
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
-  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity, saysGroup: input.workGroup !== undefined }, now);
   const aad = summaryAad(userId, machineKey, sessionId);
   const sealSummary = (workGroup: CloudSessionRow["workGroup"]) => sealJson(keys, aad, {
     title: input.title,
@@ -337,7 +337,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
     }
     // An older computer says nothing about the group: the copy keeps the one it has now.
-    const held = input.workGroup === undefined && existing ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined : null;
+    const held = input.workGroup === undefined && existing && !pending.groupEnded ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined : null;
     summary = await sealSummary(input.workGroup !== undefined ? input.workGroup : cloudWorkGroupOf(held?.workGroup));
     if (attempt === 0) {
       // Recorded before the upload: a save that dies before it publishes leaves no object no sweep finds.

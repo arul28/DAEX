@@ -9,7 +9,7 @@ import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChat
 import { PartialSavedChatsSettleError, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
 import { replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
-import { savedTerminalSession } from "./cloudSavedTerminals";
+import { SAVED_TERMINAL_PREFIX, savedTerminalSession } from "./cloudSavedTerminals";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
 import { useCloudMachines, watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
@@ -502,6 +502,17 @@ describe("settling a saved cloud chat with no live computer", () => {
       pinKey: gone.key,
       location: { machineKey: "key-gone", readMachineKey: "key-gone", chatId: "chat-gone", machineId: "target-gone", computerGone: true, row: {} as never },
     }]);
+    expect(cloudMachineKeyAtRest(gone)).toBe("key-gone");
+    // Only a CLI or shell copy is left of it.
+    replaceSavedChatLocations([]);
+    useAppStore.getState().mergeCrossMachineLanes({
+      ...asleepSlice!,
+      machineId: "target-gone",
+      targetId: "target-gone",
+      binding: gone,
+      computerGone: true,
+      sessions: [{ ...asleepSlice!.sessions[0]!, id: `${SAVED_TERMINAL_PREFIX}key-gone:cli-1`, toolType: "codex" }],
+    });
     expect(cloudMachineKeyAtRest(gone)).toBe("key-gone");
   });
 

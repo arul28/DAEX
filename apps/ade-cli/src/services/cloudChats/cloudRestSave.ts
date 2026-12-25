@@ -166,6 +166,8 @@ export type CloudRestSaveDeps = {
   uploadSubagentCopy?: (parentSessionId: string, copy: { chatId: string; text: string; title: string | null; lastActivityAt: string | null }) => Promise<boolean>;
   /** The chats with a saved copy on the account server, by the copy's generation (`savedCloudChats`). Left out, no proof is saved. */
   savedChats?: () => ReadonlyMap<string, number>;
+  /** When a client last changed a CLI's or shell's saved copy itself (`savedSessionEditedAt`): that copy is saved again. */
+  sessionEditedAt?: (sessionId: string) => number | undefined;
   /** The ffmpeg that makes proof pictures (`findProofFfmpeg`); tests pass their own. */
   proofFfmpeg?: () => Promise<ProofFfmpeg | null>;
   /** Every lane on the computer for its backup (`cloudLaneBackup.ts`). Left out, no backup is made. */
@@ -1130,6 +1132,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           chatSessionId: rowChatSessionId || undefined,
           parentChatId: rowParentChatId || undefined,
           workGroup: workGroup || undefined,
+          editedAt: deps.sessionEditedAt?.(row.id),
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.

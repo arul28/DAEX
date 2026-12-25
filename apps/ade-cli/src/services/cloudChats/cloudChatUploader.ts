@@ -26,6 +26,7 @@ import {
 } from "../../../../desktop/src/shared/cloudSavedChats";
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
+import { redactedWorkGroup, type SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
@@ -67,7 +68,7 @@ function marksKey(row: CloudSavedChatRowInput): string {
 }
 
 /** The Workstream Group of a row as one comparable string; "" when it is in none. */
-function groupKey(row: CloudSavedChatRowInput): string {
+function groupKey(row: Pick<CloudSavedChatRowInput, "workGroup">): string {
   return row.workGroup ? JSON.stringify(row.workGroup) : "";
 }
 
@@ -89,7 +90,11 @@ type StateFile = {
   subagentCopies?: Record<string, string[]>;
   /** Edits done here that the server hasn't confirmed: answered again, never done again (a chat reopened since stays). */
   doneEdits?: CloudSessionEditsAppliedRequest["applied"];
+  /** CLI or shell id → its newest edit done here (`savedSessionEditedAt`), the last `EDITED_SESSIONS_KEPT` of them. */
+  editedSessions?: Record<string, number>;
 };
+/** Above the copies a computer keeps; one that falls out is only saved once more. */
+const EDITED_SESSIONS_KEPT = 200;
 const emptyState = (): StateFile => ({ v: 1, machineKey: null, chats: {}, deletes: [], subagentCopies: {} });
 
 export type CloudChatUploaderDeps = {
@@ -140,6 +145,10 @@ export type CloudChatUploader = {
   noteTurnEnded(sessionId: string, turnStatus?: string): void;
   /** The chat's name changed (a title set after its turn ended): its saved copy gets the new row. */
   noteRowChanged(sessionId: string): void;
+  /** The chat's row was written while the computer is on: its saved copy gets the new row when its Workstream Group is another one than the copy has. */
+  noteWorkGroup(sessionId: string, group: SessionWorkGroup | null): void;
+  /** When a client made the newest edit done here to a CLI or shell; undefined when none was. */
+  sessionEditedAt(sessionId: string): number | undefined;
   /** A chat was deleted: its copy goes too. */
   noteChatDeleted(sessionId: string): void;
   /** A lane was deleted: every copy of its chats goes too. */
@@ -261,6 +270,19 @@ export function savedCloudChats(): Map<string, number> {
   const chats = new Map<string, number>();
   for (const uploader of uploaders) for (const { id, generation } of uploader.savedChats()) chats.set(id, generation);
   return chats;
+}
+
+/**
+ * When a client made the newest edit this computer did to a CLI or shell. The
+ * account changed the saved copy by itself, so what this computer last saved
+ * of it (`cloudRestSave.ts`) says nothing about what the copy holds now.
+ */
+export function savedSessionEditedAt(sessionId: string): number | undefined {
+  for (const uploader of uploaders) {
+    const editedAt = uploader.sessionEditedAt(sessionId);
+    if (editedAt !== undefined) return editedAt;
+  }
+  return undefined;
 }
 
 /** Whether the chat was deleted on this computer and the server doesn't know yet: its saved copy must not come back. */
@@ -938,6 +960,9 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       const deletes = new Set(edits.filter((edit) => edit.deleted).map((edit) => edit.sessionId));
       for (const id of failedDeletes) if (!deletes.has(id)) failedDeletes.delete(id);
     }
+    // Done before this computer updated, by a version that knows no groups: the group is still to do.
+    const groupEdits = new Set(edits.filter((edit) => edit.workGroup !== undefined).map(keyOf));
+    applied = applied.filter((done) => done.workGroup === true || !groupEdits.has(keyOf(done)));
     const doneBefore = new Set(applied.map(keyOf));
     let doneNow = 0;
     for (const edit of edits) {
@@ -951,6 +976,10 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         applied = [...applied, { sessionId: edit.sessionId, updatedAt: edit.updatedAt, ...(edit.workGroup !== undefined ? { workGroup: true as const } : {}) }];
         doneNow += 1;
         state.doneEdits = applied;
+        if (!edit.deleted && !state.chats[edit.sessionId]) {
+          const { [edit.sessionId]: _older, ...others } = state.editedSessions ?? {};
+          state.editedSessions = Object.fromEntries([...Object.entries(others), [edit.sessionId, edit.updatedAt]].slice(-EDITED_SESSIONS_KEPT));
+        }
         persist();
         if (!edit.deleted) uploader.noteRowChanged(edit.sessionId);
       } catch (error) {
@@ -1119,6 +1148,14 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       persist();
       void schedule(sessionId);
     },
+    noteWorkGroup(sessionId, group) {
+      const entry = state.chats[sessionId];
+      if (disposed || !entry || entry.seq < 1) return;
+      // While an upload runs, `entry.group` is not what the copy gets: the row goes again.
+      if (!running.has(sessionId) && groupKey({ workGroup: redactedWorkGroup(group, deps.redactSecrets) }) === (entry.group ?? "")) return;
+      uploader.noteRowChanged(sessionId);
+    },
+    sessionEditedAt: (sessionId) => (disposed ? undefined : state.editedSessions?.[sessionId]),
     noteChatDeleted(sessionId) {
       if (!sessionId) return;
       delete state.chats[sessionId];
