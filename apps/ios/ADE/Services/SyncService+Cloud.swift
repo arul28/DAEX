@@ -2883,26 +2883,28 @@ extension SyncService {
 
   /// The live DAEX Cloud computers that go when `chatIds` are deleted: a delete
   /// takes their side chats and subagents too, and what those borrowed.
-  func cloudBorrowedInstances(deletingChats chatIds: Set<String>) -> [CloudServerInstance] {
+  /// `lanes`: the lanes that go; a subagent in another lane stays.
+  func cloudBorrowedInstances(deletingChats chatIds: Set<String>, inLanes lanes: Set<String>? = nil) -> [CloudServerInstance] {
     let borrowed = liveBorrowedInstances
     guard !borrowed.isEmpty, !chatIds.isEmpty else { return [] }
-    let family = chatIdsDeletedWith(chatIds)
+    let family = chatIdsDeletedWith(chatIds, inLanes: lanes)
     return borrowed.filter { $0.runnerChatId.map(family.contains) == true }
   }
 
-  /// `chatIds` with every side chat and subagent under them that this phone knows.
-  private func chatIdsDeletedWith(_ chatIds: Set<String>) -> Set<String> {
+  /// `chatIds` with every side chat and subagent under them that this phone knows, those in another lane left out when `lanes` go.
+  private func chatIdsDeletedWith(_ chatIds: Set<String>, inLanes lanes: Set<String>?) -> Set<String> {
     var children: [String: Set<String>] = [:]
-    func link(_ parent: String?, _ child: String?) {
+    func link(_ parent: String?, _ child: String?, lane: String? = nil) {
       guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
+      if let lanes, let lane = nonEmptyTrimmed(lane), !lanes.contains(lane) { return }
       children[parent, default: []].insert(child)
     }
     func linkRow(_ chat: RemoteRosterChat) {
-      link(chat.orchestrationParentSessionId, chat.id)
+      link(chat.orchestrationParentSessionId, chat.id, lane: chat.laneId)
       link(chat.id, chat.sideChatSessionId)
     }
     func linkSummary(_ chat: AgentChatSessionSummary) {
-      link(chat.orchestrationParentSessionId, chat.sessionId)
+      link(chat.orchestrationParentSessionId, chat.sessionId, lane: chat.laneId)
       link(chat.sideChatParentSessionId, chat.sessionId)
       link(chat.sessionId, chat.sideChatSessionId)
     }
@@ -2912,7 +2914,7 @@ extension SyncService {
     }
     chatSummaryCache.values.forEach(linkSummary)
     personalChatSessions.forEach(linkSummary)
-    for row in cloudSavedChats { link(row.parentChatId, row.chatId) }
+    for row in cloudSavedChats { link(row.parentChatId, row.chatId, lane: row.laneId) }
 
     var family = chatIds
     var next = Array(chatIds)
@@ -2965,7 +2967,7 @@ extension SyncService {
         }
       }
     }
-    return cloudBorrowedInstances(deletingChats: chatIds)
+    return cloudBorrowedInstances(deletingChats: chatIds, inLanes: [plainLaneId, laneId])
   }
 
   /// Best-known display title for a chat id on this phone, for labelling borrowed computers.
