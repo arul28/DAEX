@@ -368,7 +368,9 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t5", text: "newer" });
     await scout.arrive({ id: "t6", text: "newest" });
     expect(taken().slice(3)).toEqual(["older", "older"]);
-    await vi.advanceTimersByTimeAsync(15_000);
+    // Nor does a restart in that wait leave them behind the card.
+    scout.restart();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(taken().slice(5)).toEqual(["older", "newer", "newest"]);
 
     // One the chat never takes doesn't hold the others for good: the person hears it, and they go on.

@@ -139,6 +139,8 @@ type State = {
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
   held: TextEvent[];
+  /** The card a restart left open that the newest text closes: `held` doesn't wait for it. */
+  closes: string | null;
   outgoing: Outgoing[];
   /** Relay deliveries already handled, newest last. */
   seen: string[];
@@ -178,7 +180,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], closes: null, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -570,15 +572,15 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
 
   /**
-   * Sends the scout what waited behind a question, once none is open but `closes`: a card a restart left, which the
-   * person's newer text closes anyway. A text the chat doesn't take is tried again, as often as one that never waited.
+   * Sends the scout what waited behind a question, once none is open but the one the newest text `closes`. A text the
+   * chat doesn't take is tried again, as often as one that never waited.
    */
-  const sendHeld = async (botId: BotId, closes: string | null): Promise<void> => {
+  const sendHeld = async (botId: BotId): Promise<void> => {
     try {
       const host = await deps.host(botId);
       const blocked = (): boolean => {
         const request = blockingRequest(host);
-        return request !== null && pendingInputItemId(request) !== closes;
+        return request !== null && pendingInputItemId(request) !== state.closes;
       };
       while (state.botId === botId && state.held.length && !blocked()) {
         const next = state.held[0]!;
@@ -606,26 +608,25 @@ export function createBotTexting(deps: BotTextingDeps) {
         save();
         await giveUpOn(botId, next.id);
       }
-      if (state.held.length) releaseHeldSoon(botId, closes);
+      if (state.held.length) releaseHeldSoon();
     }
   };
 
-  /** The newest text knows best which card it closes. */
-  const releaseHeldSoon = (botId: BotId, closes: string | null): void => {
-    if (retryHeldTimer) clearTimeout(retryHeldTimer);
-    retryHeldTimer = disposed ? null : setTimeout(() => {
+  const releaseHeldSoon = (): void => {
+    if (disposed) return;
+    retryHeldTimer ??= setTimeout(() => {
       retryHeldTimer = null;
       // Texting went off or moved meanwhile: they wait for the line (`connect`).
-      if (currentKey) void releaseHeld(botId, closes);
+      if (currentKey && state.botId) void releaseHeld(state.botId);
     }, HANDLE_RETRY_MS);
-    retryHeldTimer?.unref?.();
+    retryHeldTimer.unref?.();
   };
 
   /** One at a time. A caller waits for the one under way, then sends what that one had to leave. */
-  const releaseHeld = async (botId: BotId, closes: string | null = null): Promise<void> => {
+  const releaseHeld = async (botId: BotId): Promise<void> => {
     while (releasing) await releasing;
     if (!state.held.length) return;
-    releasing = sendHeld(botId, closes).finally(() => { releasing = null; });
+    releasing = sendHeld(botId).finally(() => { releasing = null; });
     await releasing;
   };
 
@@ -648,14 +649,14 @@ export function createBotTexting(deps: BotTextingDeps) {
       return;
     }
     const words = event.text.trim();
-    let closes: string | null = null;
+    state.closes = null;
     if (request) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
         // One a restart left open is closed by the message itself, with no "no" to the agent.
         if (leftByRestart(host, request)) {
-          closes = pendingInputItemId(request);
+          state.closes = pendingInputItemId(request);
         } else {
           await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
         }
@@ -665,7 +666,8 @@ export function createBotTexting(deps: BotTextingDeps) {
         return;
       }
     }
-    await releaseHeld(botId, closes);
+    // A try that waits for its time stays there: quick texts must not use up the tries of the one before them.
+    if (!retryHeldTimer) await releaseHeld(botId);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
@@ -676,7 +678,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     // The chat didn't take an older text yet: this one goes after it.
     if (state.held.length) {
       hold(event);
-      releaseHeldSoon(botId, closes);
+      releaseHeldSoon();
       return;
     }
     await deliver(host, event);
