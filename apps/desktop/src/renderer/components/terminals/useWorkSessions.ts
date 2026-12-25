@@ -19,7 +19,7 @@ import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
-import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
+import { nextScheduledWakeDeadlineMs, nextTurnStallDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -3964,25 +3964,31 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     ],
   );
 
-  // Exactly one timer, armed only while something is snoozed or parked on a
-  // scheduled wake, firing at the soonest deadline (clamped so a 100-year
-  // "until I'm asked" snooze can't overflow setTimeout). A wake's deadline is
-  // when it turns overdue, which moves its card out of Waiting. No polling and
-  // no document-level listener.
+  // Exactly one timer, armed only while something is snoozed, parked on a
+  // scheduled wake, or mid-turn with a turn-stall deadline, firing at the
+  // soonest deadline (clamped so a 100-year "until I'm asked" snooze can't
+  // overflow setTimeout). A wake's deadline is when it turns overdue and a
+  // subagent's turn-stall deadline is when it stops keeping a resting parent
+  // in Waiting; both move the affected card out of Waiting. No polling and no
+  // document-level listener.
   //
   // Reads the complete Work roster, NOT a filtered view, on purpose: a snoozed
-  // row hidden by search, lane, status chips, or a foreign-machine slice must
-  // still schedule its own wake so its filing bucket is fresh when visible.
+  // row or stalled subagent hidden by search, lane, status chips, or a
+  // foreign-machine slice must still schedule its own wake so its filing
+  // bucket and Board Waiting column stay fresh when visible.
   useEffect(() => {
     if (!isWorkRoute) return undefined;
-    const deadlines = [nextSnoozeDeadlineMs(allKnownSessions), nextScheduledWakeDeadlineMs(allKnownSessions)]
-      .filter((value): value is number => value != null);
+    const deadlines = [
+      nextSnoozeDeadlineMs(allKnownSessions, filingNowMs),
+      nextScheduledWakeDeadlineMs(allKnownSessions, filingNowMs),
+      nextTurnStallDeadlineMs(allKnownSessions, filingNowMs),
+    ].filter((value): value is number => value != null);
     if (deadlines.length === 0) return undefined;
     const deadlineMs = Math.min(...deadlines);
-    const delay = Math.min(Math.max(deadlineMs - Date.now(), 250), SNOOZE_TICK_MAX_DELAY_MS);
+    const delay = Math.min(Math.max(deadlineMs - Date.now() + 50, 250), SNOOZE_TICK_MAX_DELAY_MS);
     const timer = window.setTimeout(() => setSnoozeEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, filingNowMs, isWorkRoute, snoozeEpoch]);
 
   const sessionsGroupedByLane = useMemo(() => {
     if (sessionListOrganization !== "by-lane") return null;
