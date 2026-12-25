@@ -90852,6 +90852,30 @@ export function createAgentChatService(args: {
     unsent: (reason) => Promise.reject(unsentError(sessionId, reason, undefined)),
   });
 
+  const hasTranscriptClientSendId = async (sessionId: string, targetClientSendId: string): Promise<boolean> => {
+    try {
+      const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
+      const matched = ({ event }: AgentChatEventEnvelope) =>
+        event.type === "user_message" && event.clientSendId === targetClientSendId;
+      if (log.envelopes.some(matched)) return true;
+      if (!log.truncated) return false;
+      const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
+      if (!transcriptPath) return false;
+      let beforeOffset = log.startOffset;
+      let pages = 0;
+      while (beforeOffset > 0 && pages < 10 && !serviceDisposed) {
+        pages += 1;
+        const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
+        if (page.envelopes.some(matched)) return true;
+        if (page.startOffset >= beforeOffset) break;
+        beforeOffset = page.startOffset;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
   /**
    * `messageSession` (the CLI's `ade chat send`, MCP, drafts). A retry that
    * carries the client id of a message already written answers with the first
@@ -90877,6 +90901,7 @@ export function createAgentChatService(args: {
       awaitingInputBefore: false,
       delivery: "sent",
     }),
+    args.metadata?.terminalWatchWake ? { namesSteer: true } : undefined,
   ));
 
   const pendingInputBlocksMessageError = (managed: ManagedChatSession): Error => {
@@ -90939,6 +90964,14 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     const statusBefore = managed.session.status;
     const awaitingInputBefore = hasLivePendingInput(managed) || Boolean(noteSender && childNoteBlocked(managed));
+    const remoteTwSendId = metadata?.terminalWatchWake ? normalizeClientSendId(clientSendId) : null;
+    if (
+      remoteTwSendId
+      && (remoteTwSendId.startsWith("remote-tw:") || remoteTwSendId.startsWith("remote-tw-lost:"))
+      && await hasTranscriptClientSendId(sessionId, remoteTwSendId)
+    ) {
+      return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "sendMessage", delivery: "sent" };
+    }
     const key = noteSender && normalizeClientSendId(clientSendId);
     const retryId = noteSender && key ? childNoteId(noteSender, key) : null;
     if (retryId && managed.deliveredChildNoteIds?.has(retryId)) {
@@ -91125,6 +91158,7 @@ export function createAgentChatService(args: {
         };
       }
       const wakeId = randomUUID();
+      clientSends.noteSteer(sessionId, wakeId);
       const queued = enqueueSteerOrDrop(
         managed,
         runtime,
