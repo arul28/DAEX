@@ -633,10 +633,20 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertThrowsError(try service.laneRepo(laneId: both))
     let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
     let picked = try await sent("lanes.rename") {
-      try? await service.renameLane(service.laneId(both, in: clone), name: "Renamed")
+      try? await service.renameLane(service.copyLaneIds(of: [clone]).laneId(both, in: clone), name: "Renamed")
     }
     XCTAssertEqual(picked.projectId, "clone")
     XCTAssertEqual(picked.args?["laneId"] as? String, "lane-both")
+
+    // Settings › Sharing changes who can open a lane, so it acts only in the
+    // copy that has it: not when both do, nor when neither is known to.
+    let copies = [
+      ProjectCopyMachine(id: "", name: "Mac Studio", projectId: nil, rootPath: nil),
+      ProjectCopyMachine(repo: clone),
+    ]
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-clone"), .one(copies[1]))
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-both"), .ambiguous(machineName: "Mac Studio"))
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-nowhere"), .unknown(machineName: "Mac Studio"))
 
     // The clone's Lead is found before its chat opens, and from either scope
     // an open chat has; a chat of the clone names the clone for its lane.

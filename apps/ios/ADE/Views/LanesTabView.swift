@@ -562,9 +562,7 @@ struct LanesTabView: View, Equatable {
     for machine in remoteLanes.otherMachines where machine.isLive && !syncService.isCloudFleetKey(machine.machineKey) {
       // The new lane goes to the machine's main copy: only its lanes can be a
       // base or a parent there, not those of its other copies.
-      let lanes = syncService.lanes(
-        machine.snapshots.map(\.lane), ofCheckout: machine.projectId, machineKey: machine.machineKey
-      )
+      let lanes = machine.snapshots.filter { $0.checkoutProjectId == machine.projectId }.map(\.lane)
       machines.append(LaneCreateMachine(
         id: machine.machineKey,
         name: machine.name,

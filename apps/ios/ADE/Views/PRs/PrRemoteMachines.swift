@@ -23,6 +23,7 @@ struct PrRemoteLaneLink: Equatable {
   let repoName: String
   let githubPrNumber: Int
   /// Namespaced lane id (`fleet|<machineKey>|<laneId>`).
+  /// It names its checkout too when another copy there has the same id.
   let laneId: String
   let laneName: String?
   let machineKey: String
@@ -62,6 +63,9 @@ struct PrMachineContext: Equatable {
   /// The other machines that are off (`showsOffline`).
   var offlineKeys: Set<String> = []
   var focusedIsOffline = false
+  /// By lane id, for the lanes of a machine's second copy of the project: the
+  /// machine and the copy's folder (`ProjectCopyMachine.secondCopyFolders`).
+  var laneCopyNames: [String: String] = [:]
 
   static let single = PrMachineContext(focusedName: "This machine")
 
@@ -73,6 +77,12 @@ struct PrMachineContext: Equatable {
     guard spansMachines, let laneId, !laneId.isEmpty else { return nil }
     if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey { return remoteNames[remote.machineKey] }
     return focusedName
+  }
+
+  /// What the lane picker adds to a lane: its machine, and its folder when that
+  /// machine has another copy of the project with the same lanes.
+  func pickerPlace(forLaneId laneId: String) -> String? {
+    laneCopyNames[laneId] ?? machineName(forLaneId: laneId)
   }
 
   /// That name, only while the machine is off: the lane then takes no actions.
@@ -173,6 +183,8 @@ final class PrRemoteMachinesModel: ObservableObject {
     var runningCount: Int
     /// Its lanes from the last roster, with namespaced ids. Empty when not live.
     var lanes: [LaneSummary]
+    /// By lane id: the name of the second copy a lane is in.
+    var laneCopyNames: [String: String] = [:]
     /// Its PR ↔ lane links, from its last answer when it is not live.
     var links: [PrRemoteLaneLink]
     var id: String { machineKey }
@@ -285,6 +297,8 @@ final class PrRemoteMachinesModel: ObservableObject {
       lastRead[key] = rows
     }
     var next: [Machine] = []
+    let ids = sync.copyLaneIds(of: current)
+    let folders = ProjectCopyMachine.secondCopyFolders(of: current, focusedMachineKey: sync.focusedMachineKey)
     for repo in current {
       let isFocused = repo.machineKey == sync.focusedMachineKey
       let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
@@ -294,8 +308,11 @@ final class PrRemoteMachinesModel: ObservableObject {
       var lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
       let names = Dictionary(lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
       // Two copies on one machine can hold a lane with one id: the picker
-      // lists both, and the pick goes to its own.
-      for index in lanes.indices { lanes[index].id = sync.laneId(lanes[index].id, in: repo) }
+      // lists both, and a pick or a PR's lane goes to its own.
+      for index in lanes.indices { lanes[index].id = ids.laneId(lanes[index].id, in: repo) }
+      let laneCopyNames = folders[repo.id].map { folder in
+        Dictionary(lanes.map { ($0.id, "\(repo.machineName) (\(folder))") }, uniquingKeysWith: { first, _ in first })
+      } ?? [:]
       let links: [PrRemoteLaneLink] = (lastRead[key] ?? []).compactMap { row in
         guard row.unmapped != true, let laneId = row.laneId, !laneId.isEmpty else { return nil }
         // The router namespaced the reply's lane ids; do it here too when an
@@ -307,7 +324,7 @@ final class PrRemoteMachinesModel: ObservableObject {
           repoOwner: row.repoOwner,
           repoName: row.repoName,
           githubPrNumber: row.githubPrNumber,
-          laneId: tagged,
+          laneId: ids.laneId(tagged, in: repo),
           laneName: names[tagged],
           machineKey: repo.machineKey,
           machineName: repo.machineName
@@ -317,7 +334,10 @@ final class PrRemoteMachinesModel: ObservableObject {
       // Another checkout of a listed machine joins that machine's entry.
       if let index = next.firstIndex(where: { $0.machineKey == repo.machineKey }) {
         next[index].runningCount += runningCount
-        if isLive { next[index].lanes += lanes }
+        if isLive {
+          next[index].lanes += lanes
+          next[index].laneCopyNames.merge(laneCopyNames) { first, _ in first }
+        }
         next[index].links += links
         continue
       }
@@ -330,6 +350,7 @@ final class PrRemoteMachinesModel: ObservableObject {
         isFocused: isFocused,
         runningCount: runningCount,
         lanes: isLive ? lanes : [],
+        laneCopyNames: isLive ? laneCopyNames : [:],
         links: links
       ))
     }

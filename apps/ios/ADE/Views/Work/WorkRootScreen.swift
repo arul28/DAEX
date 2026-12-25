@@ -265,7 +265,10 @@ private extension View {
 private struct WorkViewStateScopeModifier: ViewModifier {
   let filterPanelOpen: Bool
   let signature: WorkProjectViewState
+  /// The focused computer, once it has told which folders it has.
+  let checkoutsKnownOn: String?
   let applyScope: () -> Void
+  let onCheckoutsKnown: () -> Void
   let onFiltersOpened: () -> Void
   let persist: () -> Void
 
@@ -277,7 +280,13 @@ private struct WorkViewStateScopeModifier: ViewModifier {
         if isOpen { onFiltersOpened() }
       }
       .onChange(of: signature) { _, _ in persist() }
-      .task { applyScope() }
+      .task {
+        applyScope()
+        if checkoutsKnownOn != nil { onCheckoutsKnown() }
+      }
+      .onChange(of: checkoutsKnownOn) { _, machineKey in
+        if machineKey != nil { onCheckoutsKnown() }
+      }
   }
 }
 
@@ -453,6 +462,8 @@ struct WorkRootSyncInputs: Equatable {
   /// answer after a reconnect can be an empty delta that moves no revision,
   /// yet it is what lets Work leave out rows whose lane no computer has.
   var rosterLiveOnConnection = false
+  /// `focusedMachineKey`, once `SyncService.focusedCheckoutsAreKnown`.
+  var checkoutsKnownOn: String?
   var chatLaunchRevision = 0
   /// Side chats opened or ended live: the rows' marks and hiding follow.
   var sideChatRevision = 0
@@ -546,6 +557,7 @@ struct WorkRootSyncInputs: Equatable {
     let activeProject = sync.activeProject
     rosterRevision = sync.rosterRevision(for: activeProject)
     rosterLiveOnConnection = sync.rosterLiveOnConnection
+    checkoutsKnownOn = sync.focusedCheckoutsAreKnown ? sync.focusedMachineKey : nil
     chatLaunchRevision = sync.chatLaunchRevision
     sideChatRevision = sync.sideChatRevision
     knownIdentitySessionIds = sync.knownIdentitySessionIds
@@ -1178,17 +1190,28 @@ struct WorkRootListScreen: View, Equatable {
     guard nextScope != workViewStateScopeKey else { return }
     if workViewStateScopeKey != nil { persistWorkViewState() }
     workViewStateScopeKey = nextScope
-    if handsOver, let machineKey = syncService.focusedMachineKey {
-      let isOther = syncService.isLaneOfOtherCheckout
-      workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?
-        .rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
-      showWorkViewState(currentWorkViewState.rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther))
+    if handsOver, syncService.focusedMachineKey != nil {
+      rekeyWorkViewState()
       persistWorkViewState()
       return
     }
     workViewStateDeeplinkActive = false
     workViewStateBeforeDeeplink = nil
     showWorkViewState(WorkViewStateStore.load(scope: nextScope))
+  }
+
+  /// The view's lane ids as the focused computer's rows name them. Until that
+  /// computer has told which folders it has, no id says if its lane is the open
+  /// project's: they all stay, and this runs again when it has.
+  func rekeyWorkViewState() {
+    guard let machineKey = syncService.focusedMachineKey else { return }
+    let areKnown = syncService.focusedCheckoutsAreKnown
+    let isOther = { (laneId: String) in !areKnown || syncService.isLaneOfOtherCheckout(laneId) }
+    workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?
+      .rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+    let current = currentWorkViewState
+    let next = current.rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+    if next != current { showWorkViewState(next) }
   }
 
   private func showWorkViewState(_ next: WorkProjectViewState) {
@@ -3478,7 +3501,9 @@ struct WorkRootListScreen: View, Equatable {
       .modifier(WorkViewStateScopeModifier(
         filterPanelOpen: filterPanelOpen,
         signature: currentWorkViewState,
+        checkoutsKnownOn: inputs.checkoutsKnownOn,
         applyScope: { applyWorkViewStateScope() },
+        onCheckoutsKnown: rekeyWorkViewState,
         onFiltersOpened: restoreWorkViewStateAfterDeeplink,
         persist: persistWorkViewState
       ))

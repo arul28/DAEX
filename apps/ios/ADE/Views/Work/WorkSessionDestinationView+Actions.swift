@@ -1717,14 +1717,24 @@ extension WorkSessionDestinationContent {
       errorMessage = "Open \(machine)'s projects from the Hub to browse its files."
       return
     }
+    guard !isReadOnlyQuickLook else {
+      errorMessage = "Open this chat's project to browse its files."
+      return
+    }
     guard let session else { return }
 
     do {
-      let workspaces = try await syncService.listWorkspaces()
       // As the header names it: never the open project's lane for a chat of
       // another checkout that carries the same plain id.
-      guard let workspace = workFilesWorkspace(for: isCrossProject ? headerMenuLaneId : session.laneId, in: workspaces) else {
-        errorMessage = "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
+      let isOtherCheckout = isOtherCheckoutChatOfOpenProject
+      let laneId = isOtherCheckout ? syncService.laneId(headerMenuLaneId, ofChat: session.id) : session.laneId
+      let found = isOtherCheckout
+        ? try await filesWorkspaceOfOtherCheckout(laneId: laneId, sync: syncService)
+        : workFilesWorkspace(for: laneId, in: try await syncService.listWorkspaces())
+      guard let workspace = found else {
+        errorMessage = isOtherCheckout
+          ? "This chat's lane is no longer in its copy of the project."
+          : "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
         return
       }
 
@@ -1753,20 +1763,20 @@ extension WorkSessionDestinationContent {
       case .file(let resolvedPath):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: resolvedPath
         )
       case .directory(let resolvedPath):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: resolvedPath,
           pathKind: .directory
         )
       case .ambiguous(let name):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: nil,
           searchQuery: name
         )
@@ -1778,7 +1788,7 @@ extension WorkSessionDestinationContent {
         if relativePath.contains("/") {
           syncService.requestedFilesNavigation = FilesNavigationRequest(
             workspaceId: workspace.id,
-            laneId: session.laneId,
+            laneId: laneId,
             relativePath: relativePath
           )
         } else {
@@ -1835,8 +1845,10 @@ extension WorkSessionDestinationContent {
   }
 
   func openSessionLane() {
-    guard session ?? initialSession != nil else { return }
-    syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: headerMenuLaneId)
+    guard let current = session ?? initialSession else { return }
+    syncService.requestedLaneNavigation = LaneNavigationRequest(
+      laneId: syncService.laneId(headerMenuLaneId, ofChat: current.id)
+    )
   }
 
   /// Routes a standalone spawned chat back to its parent through the same
@@ -1971,7 +1983,7 @@ extension WorkSessionDestinationContent {
   /// The chat's row with its newest Lead config and title, for the Lead sheets and calls.
   private var leadRow: TerminalSessionSummary? {
     guard var row = session ?? initialSession ?? syncService.localSession(id: sessionId) else { return nil }
-    row.lead = syncService.currentLead(sessionId: sessionId) ?? row.lead
+    row.lead = isRemoteOnlyChat ? liveLead : syncService.currentLead(sessionId: sessionId) ?? row.lead
     if let title = composerChatSummary?.title, !title.isEmpty { row.title = title }
     return row
   }

@@ -35,18 +35,28 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
     if sync.presentedLink.showsLive {
       machines.append(ProjectCopyMachine(id: "", name: sync.focusedMachineDisplayName, projectId: nil, rootPath: nil))
     }
-    var named = Set([sync.focusedMachineKey].compactMap { $0 })
     let others = sync.presentedLink.showsLive ? sync.focusedMachineOtherCheckouts() : []
     let remote = sync.listedRemoteReposForActiveProject().filter { sync.machineFleet?.isLive($0.machineKey) == true }
+    let folders = secondCopyFolders(of: others + remote, focusedMachineKey: sync.focusedMachineKey)
     for repo in others + remote {
       var copy = ProjectCopyMachine(repo: repo)
-      // A machine's second checkout says which folder it is.
-      if !named.insert(repo.machineKey).inserted, let root = repo.rootPath {
-        copy.name += " (\(root.split(separator: "/").suffix(2).joined(separator: "/")))"
-      }
+      if let folder = folders[repo.id] { copy.name += " (\(folder))" }
       machines.append(copy)
     }
     return machines
+  }
+
+  /// The folder a list that shows every copy of the project says for a
+  /// machine's second one ("dev/ade-2"), by `WorkRemoteMachineRepo.id`. The
+  /// first copy goes by the machine's name alone; on the focused machine that
+  /// is the open project.
+  static func secondCopyFolders(of repos: [WorkRemoteMachineRepo], focusedMachineKey: String?) -> [String: String] {
+    var named = Set([focusedMachineKey].compactMap { $0 })
+    var folders: [String: String] = [:]
+    for repo in repos where !named.insert(repo.machineKey).inserted {
+      folders[repo.id] = repo.rootPath.map { $0.split(separator: "/").suffix(2).joined(separator: "/") }
+    }
+    return folders
   }
 
   init(id: String, name: String, projectId: String?, rootPath: String?, machineKey: String? = nil) {

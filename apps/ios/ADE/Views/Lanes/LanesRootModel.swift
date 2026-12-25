@@ -316,8 +316,7 @@ final class LanesRootModel: ObservableObject {
   }
 
   func knowsLane(_ laneId: String) -> Bool {
-    laneSnapshots.contains { $0.lane.id == laneId }
-      || remoteLanes.machines.contains { machine in machine.snapshots.contains { $0.lane.id == laneId } }
+    laneSnapshots.contains { $0.lane.id == laneId } || remoteLanes.listedId(laneId) != nil
   }
 
   // MARK: The list

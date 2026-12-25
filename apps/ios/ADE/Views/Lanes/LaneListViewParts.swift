@@ -1087,15 +1087,17 @@ extension LanesTabView {
       let visibleIds = Set(loadedSnapshots.map(\.lane.id))
       // A remote id is dropped only once its machine's lanes are loaded and
       // no longer hold it; a machine not read yet keeps its ids.
+      // By the plain ids: a lane's own id changes when a second copy of the
+      // project comes or goes, and Work pins a lane without its copy.
       let remoteIdsByMachine = Dictionary(
-        remoteLanes.machines.map { ($0.machineKey, Set($0.snapshots.map(\.lane.id))) },
+        remoteLanes.machines.map { ($0.machineKey, Set($0.snapshots.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId })) },
         uniquingKeysWith: { first, _ in first }
       )
       let isStillHere = { (id: String) -> Bool in
         guard let remote = workParseRemoteLaneId(id) else { return visibleIds.contains(id) }
-        return remoteIdsByMachine[remote.machineKey]?.contains(id) ?? true
+        return remoteIdsByMachine[remote.machineKey]?.contains(remote.laneId) ?? true
       }
-      let nextOpenLaneIds = openLaneIds.filter(isStillHere)
+      let nextOpenLaneIds = openLaneIds.filter(isStillHere).map { remoteLanes.listedId($0) ?? $0 }
       if nextOpenLaneIds != openLaneIds {
         openLaneIds = nextOpenLaneIds
       }
@@ -1175,20 +1177,22 @@ extension LanesTabView {
     let remoteRequest = workParseRemoteLaneId(requestedId)
     let plainId = remoteRequest?.laneId ?? requestedId
     let remoteRows = remoteLanes.machines.lazy.flatMap(\.snapshots).map(\.lane.id)
-    // The exact id first: it carries the computer, so another computer's copy
-    // of the same lane never takes its place.
-    if laneSnapshots.contains(where: { $0.lane.id == requestedId }) || remoteRows.contains(requestedId) {
-      return requestedId
-    }
+    // The lane's own row first: its id carries the computer, so another
+    // computer's copy of the same lane never takes its place.
+    if laneSnapshots.contains(where: { $0.lane.id == requestedId }) { return requestedId }
+    if let listed = remoteLanes.listedId(requestedId) { return listed }
     // This computer's own copy, unless the request names another computer, or
     // another folder on this one.
     if !syncService.isLaneOfOtherCheckout(requestedId),
        laneSnapshots.contains(where: { $0.lane.id == plainId }) {
       return plainId
     }
-    // Any computer's copy only when the request names none.
-    guard remoteRequest == nil else { return nil }
-    return remoteRows.first { workParseRemoteLaneId($0)?.laneId == plainId }
+    // Any computer's copy only when the request names none. A request that names
+    // the computer and not which of its copies opens the main one's lane.
+    return remoteRows.first { row in
+      guard let row = workParseRemoteLaneId(row), row.laneId == plainId else { return false }
+      return remoteRequest.map { $0.machineKey == row.machineKey && $0.checkoutProjectId == nil } ?? true
+    }
   }
 
   /// A requested lane this phone does not list yet: its machine is asked.

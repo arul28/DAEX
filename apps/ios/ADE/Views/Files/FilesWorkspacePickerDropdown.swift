@@ -133,7 +133,7 @@ struct FilesWorkspacePickerDropdown: View {
 func filesWorkspaceSubtitle(_ workspace: FilesWorkspace) -> String {
   let base = filesWorkspaceBranchLabel(workspace)
   guard let machine = workspace.machineName else { return base }
-  return "\(base) · \(machine)"
+  return "\(base) · \(machine)" + (workspace.copyFolder.map { " (\($0))" } ?? "")
 }
 
 private func filesWorkspaceBranchLabel(_ workspace: FilesWorkspace) -> String {
@@ -249,8 +249,8 @@ private struct FilesWorkspacePickerSheet: View {
 
   private func row(_ workspace: FilesWorkspace, unavailable: String?) -> some View {
     let isSelected = workspace.id == selectedWorkspaceId
-    // The section header names the machine.
-    let subtitle = filesWorkspaceBranchLabel(workspace)
+    // The section header names the machine, not which copy there it is.
+    let subtitle = filesWorkspaceBranchLabel(workspace) + (workspace.copyFolder.map { " · \($0)" } ?? "")
     let lane = filesWorkspaceLaneSummary(workspace, lanes: lanes)
     return Button {
       onSelect(workspace.id)

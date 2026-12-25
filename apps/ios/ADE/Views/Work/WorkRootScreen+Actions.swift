@@ -1066,7 +1066,7 @@ extension WorkRootListScreen {
   }
 
   func goToLane(_ session: TerminalSessionSummary) {
-    let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
+    let laneId = syncService.laneId(resolvedWorkNavigationLaneId(for: session, lanes: lanes), ofChat: session.id)
     Task { @MainActor in
       // Context-menu actions fire before iOS finishes dismissing the menu. Wait
       // briefly so Lanes can present detail without feeling sluggish.

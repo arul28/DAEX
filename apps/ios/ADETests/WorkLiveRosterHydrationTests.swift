@@ -50,20 +50,24 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
       )
     }
     var checkouts = [try checkout("main", lanes: ["lane-main"]), try checkout("clone", lanes: ["lane-clone"])]
+    // "lane@clone" is a lane id that names its copy.
     func owner(
       _ laneIds: [String],
       named: String? = nil,
       answeredBy: [String: String] = [:],
       openProject: Set<String>? = nil
     ) throws -> String? {
-      let ids = laneIds.map { workRemoteLaneId(machineKey: "mac-b", laneId: $0) }
+      let ids = laneIds.map { id in
+        let parts = id.split(separator: "@").map(String.init)
+        return workRemoteLaneId(machineKey: "mac-b", laneId: parts[0], checkoutProjectId: parts.count > 1 ? parts[1] : nil)
+      }
       let target = try XCTUnwrap(syncRemoteLaneTarget(args: ["laneIds": ids]))
       return try syncLaneCheckout(
         for: target,
         in: checkouts,
         namedProjectId: named,
         answeredBy: { answeredBy[$0] },
-        openProjectHolds: openProject.map { held in { held.contains($0) } }
+        openProject: openProject.map { held in (ids: ["open"], holds: { held.contains($0) }) }
       )?.projectId
     }
 
@@ -86,6 +90,30 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertNil(try owner(["lane-open"], openProject: ["lane-open"]))
     XCTAssertNil(try owner(["lane-new"], openProject: ["lane-open"]))
     XCTAssertThrowsError(try owner(["lane-open", "lane-clone"], openProject: ["lane-open"]))
+    XCTAssertNil(try owner(["lane-both"], named: "open", openProject: ["lane-both"]))
+
+    // A lane id that names its copy goes there or nowhere, on either computer.
+    XCTAssertEqual(try owner(["lane-both@clone"]), "clone")
+    XCTAssertEqual(try owner(["lane-both@clone"], named: "main", openProject: ["lane-both"]), "clone")
+    XCTAssertNil(try owner(["lane-both@open"], openProject: ["lane-both"]))
+    XCTAssertThrowsError(try owner(["lane-both@gone"]), "Another copy never stands in for one that is gone.")
+    XCTAssertThrowsError(try owner(["lane-both@gone"], openProject: ["lane-both"]))
+
+    // With a lane whose id names none: that lane has to be in the same copy.
+    XCTAssertEqual(try owner(["lane-both@clone", "lane-clone"]), "clone")
+    XCTAssertThrowsError(try owner(["lane-both@main", "lane-clone"]))
+    XCTAssertThrowsError(try owner(["lane-both@open", "lane-clone"], openProject: ["lane-both"]))
+    XCTAssertThrowsError(try owner(["lane-both@clone", "lane-open"], openProject: ["lane-both", "lane-open"]))
+    XCTAssertThrowsError(try owner(["lane-both@main", "lane-both@clone"]))
+
+    // The reply names the copy that was asked, so the next command goes there too.
+    let reply = syncTagRemoteLaneIds(
+      in: ["laneId": "lane-both", "baseLaneId": "lane-clone"], machineKey: "mac-b", projectId: "clone", namedLaneIds: ["lane-both"]
+    ) as? [String: String]
+    XCTAssertEqual(reply, [
+      "laneId": workRemoteLaneId(machineKey: "mac-b", laneId: "lane-both", checkoutProjectId: "clone"),
+      "baseLaneId": workRemoteLaneId(machineKey: "mac-b", laneId: "lane-clone"),
+    ])
   }
 
   func testNewerLocalActivityDoesNotReplaceNewerRemoteAwaitingLifecycle() {

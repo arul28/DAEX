@@ -18102,16 +18102,24 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
-    let baseline = database.fetchSession(id: trimmedId)?.lead
-    try database.updateSessionMeta(
-      sessionId: trimmedId,
-      lead: effectiveLead,
-      clearLead: effectiveClear
-    )
-    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
-
     let scope = chatCommandScope(for: trimmedId)
     let targetProjectId = projectKey ?? scope.projectId
+    // The phone's rows are the open project's. A folder copied with its `.ade`
+    // has chats with the same ids: a change to one there is not one here.
+    let changesOwnRow = targetProjectId.map { target in
+      let marked = syncFleetParseMarkedProjectId(target)
+      return (marked == nil || marked?.machineKey == focusedMachineKey)
+        && isActiveProject(id: marked?.projectId ?? target, rootPath: scope.rootPath)
+    } ?? true
+    let baseline = changesOwnRow ? database.fetchSession(id: trimmedId)?.lead : nil
+    if changesOwnRow {
+      try database.updateSessionMeta(
+        sessionId: trimmedId,
+        lead: effectiveLead,
+        clearLead: effectiveClear
+      )
+      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    }
     let leadPayload = leadCommandPayload(effectiveLead)
 
     do {
@@ -18135,8 +18143,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         targetProjectRootPath: scope.rootPath
       )
     } catch {
-      try? database.restoreSessionLead(sessionId: trimmedId, to: baseline, ifStill: effectiveLead)
-      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      if changesOwnRow {
+        try? database.restoreSessionLead(sessionId: trimmedId, to: baseline, ifStill: effectiveLead)
+        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      }
       throw error
     }
   }
@@ -38464,11 +38474,15 @@ extension SyncService {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
     func focusedRow(projectId: String?, rootPath: String?) -> RemoteRosterChat? {
-      rosterProjectsIncludingOlderChats.first { project in
+      guard let project = rosterProjects.first(where: { project in
         projectId.map { $0 == project.projectId } ?? (rootPath != nil && project.rootPath == rootPath)
-      }?.chats.first { $0.id == trimmed }
+      }) else { return nil }
+      return project.mergingOlderChats(rosterOlderChats[project.projectId]).chats.first { $0.id == trimmed }
     }
-    func find(in machine: MachineFleet.Machine) -> RemoteRosterChat? {
+    func find(in machine: MachineFleet.Machine, projectId: String? = nil) -> RemoteRosterChat? {
+      // Two copies there can list a chat with one id: its own project first.
+      if let project = machine.projects.first(where: { $0.projectId == projectId }),
+         let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
       for project in machine.projects {
         if let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
       }
@@ -38477,7 +38491,9 @@ extension SyncService {
     if let entry = remoteMachineChatsBySession[trimmed] {
       // The focused computer's other checkout: its rows are in the focused roster.
       if entry.machineKey == focusedMachineKey { return focusedRow(projectId: entry.projectId, rootPath: nil) }
-      if let machine = machineFleet?.machine(for: entry.machineKey), let chat = find(in: machine) { return chat }
+      if let machine = machineFleet?.machine(for: entry.machineKey), let chat = find(in: machine, projectId: entry.projectId) {
+        return chat
+      }
     } else if case let .foreignProject(projectId, projectRootPath) = chatCommandScopeBySession[trimmed] {
       return focusedRow(projectId: projectId, rootPath: projectRootPath)
     } else if let chat = focusedOtherCheckoutChat(["sessionId": trimmed]) {
@@ -38753,6 +38769,13 @@ extension SyncService {
     // import, the PRs tab's PR list) names lanes in its reply.
     let marked = syncFleetParseMarkedProjectId(targetProjectId)
     let replyNamesLanes = laneTarget != nil || action.hasPrefix("lanes.") || action.hasPrefix("prs.")
+    // A lane asked for in one of two copies that both have it: the reply's lanes
+    // name that copy too, as the lists do.
+    let namedLaneIds = laneTarget.flatMap { target -> Set<String>? in
+      guard target.checkoutProjectId != nil else { return nil }
+      let shared = copyLaneIds(of: checkoutsOfActiveProject(on: target.machineKey)).shared[target.machineKey] ?? []
+      return shared.union(target.laneIds)
+    } ?? []
     // Another checkout on the focused machine: the focused link carries it, in
     // that project. Sent now or not at all, as to another machine, and tagged.
     if let marked, replyNamesLanes, marked.machineKey == focusedMachineKey,
@@ -38768,7 +38791,9 @@ extension SyncService {
         fallbackToActiveProjectScope: false,
         keepsProjectForRuntimeAction: true
       )
-      return .routed(syncTagRemoteLaneIds(in: result, machineKey: marked.machineKey, projectId: marked.projectId))
+      return .routed(syncTagRemoteLaneIds(
+        in: result, machineKey: marked.machineKey, projectId: marked.projectId, namedLaneIds: namedLaneIds
+      ))
     }
     if let route = try syncFleetRoute(
       action: action,
@@ -38792,7 +38817,8 @@ extension SyncService {
         in: result,
         machineKey: replyMachineKey,
         // A work copy's project is no checkout of this repository.
-        projectId: workCopyProject == nil ? route.projectId : nil
+        projectId: workCopyProject == nil ? route.projectId : nil,
+        namedLaneIds: namedLaneIds
       ))
     }
     try await waitForResumingLink(targetProjectId: targetProjectId)

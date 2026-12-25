@@ -807,14 +807,19 @@ private struct LaneDetailContent: View, Equatable {
   /// the new lane goes there, and this lane is where the changes are copied from.
   private var sameMachineLanes: [LaneSummary] {
     let machineKey = workParseRemoteLaneId(laneId)?.machineKey
-    var lanes = allLaneSnapshots.map(\.lane).filter { workParseRemoteLaneId($0.id)?.machineKey == machineKey }
-    if let machineKey, let checkout = sync.remoteLaneRepo(laneId: laneId) {
-      lanes = sync.lanes(lanes, ofCheckout: checkout.projectId, machineKey: machineKey)
+    var lanes = allLaneSnapshots.filter { workParseRemoteLaneId($0.lane.id)?.machineKey == machineKey }
+    if let checkoutProjectId = snapshot.checkoutProjectId {
+      lanes = lanes.filter { $0.checkoutProjectId == checkoutProjectId }
+    } else if machineKey != nil, let checkout = sync.remoteLaneRepo(laneId: laneId) {
+      // Work's lanes do not say their checkout: its roster does.
+      let listed = Set(checkout.lanes.map(\.id))
+      lanes = lanes.filter { workParseRemoteLaneId($0.lane.id).map { listed.contains($0.laneId) } == true }
     }
-    if !lanes.contains(where: { $0.id == laneId }) {
-      lanes.append(currentSnapshot.lane)
+    var shown = lanes.map(\.lane)
+    if !shown.contains(where: { $0.id == laneId }) {
+      shown.append(currentSnapshot.lane)
     }
-    return lanes
+    return shown
   }
 
   /// Where `lanes.create` goes: nil for the open project, else this lane's

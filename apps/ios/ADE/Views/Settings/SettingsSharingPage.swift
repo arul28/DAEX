@@ -153,17 +153,18 @@ struct SettingsSharingPage: View {
         }
         ForEach(requests) { request in
           let isWake = request.kind == "wake"
-          let liveMachine = isWake
-            ? ProjectCopyMachine.everyLiveCopy(sync: syncService).first
-            : syncService.laneShareLiveMachine(accountMachineKey: request.machineKey, laneId: request.laneId)
+          let copy: LaneShareLiveCopy = isWake
+            ? ProjectCopyMachine.everyLiveCopy(sync: syncService).first.map { .one($0) } ?? .offline
+            : syncService.laneShareLiveCopy(accountMachineKey: request.machineKey, laneId: request.laneId)
           let sameProject = isWake || syncService.laneShareMatchesOpenProject(repoKey: request.repoKey)
-          let machine = sameProject ? liveMachine : nil
-          let differentProjectName: String? = (!isWake && liveMachine != nil && !sameProject)
+          let machine = sameProject ? copy.machine : nil
+          // No open copy is known to have the lane: its project says where to go.
+          let differentProjectName: String? = copy.isUnknown || (copy != .offline && !sameProject)
             ? (request.projectLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
             : nil
-          let offlineName: String? = liveMachine == nil
+          let offlineName: String? = machine == nil && differentProjectName == nil
             ? (isWake ? "Computer offline" : (syncService.laneShareMachineName(accountMachineKey: request.machineKey)
-              ?? syncService.laneShareLiveCopies(accountMachineKey: request.machineKey, laneId: request.laneId).first?.name
+              ?? copy.machineName
               ?? "Computer offline"))
             : nil
           LaneShareRequestRow(
@@ -268,19 +269,18 @@ struct SettingsSharingPage: View {
           .adeSettingsListRow()
       }
       ForEach(groups) { group in
-        let copies = syncService.laneShareLiveCopies(accountMachineKey: group.machineKey, laneId: group.laneId)
-        let liveMachine = copies.count == 1 ? copies.first : nil
+        let copy = syncService.laneShareLiveCopy(accountMachineKey: group.machineKey, laneId: group.laneId)
         let sameProject = syncService.laneShareMatchesOpenProject(repoKey: group.repoKey)
-        let editableMachine = sameProject ? liveMachine : nil
+        let editableMachine = sameProject ? copy.machine : nil
         Button {
           open(group, on: editableMachine)
         } label: {
           SettingsSharingLaneHeaderRow(
             group: group,
-            machineName: liveMachine?.name ?? syncService.laneShareMachineName(accountMachineKey: group.machineKey) ?? copies.first?.name,
-            live: !copies.isEmpty,
-            ownerIsUnclear: copies.count > 1,
-            sameProject: sameProject
+            machineName: copy.machine?.name ?? syncService.laneShareMachineName(accountMachineKey: group.machineKey) ?? copy.machineName,
+            live: copy != .offline,
+            opensOnMachine: copy.isAmbiguous,
+            opensProject: !sameProject || copy.isUnknown
           )
           .contentShape(Rectangle())
         }
@@ -458,12 +458,13 @@ private struct SettingsSharingLaneHeaderRow: View {
   let group: SettingsSharingLaneGroup
   let machineName: String?
   let live: Bool
-  /// Several copies of the project on that computer can hold the lane, so
-  /// nothing here says which one an edit would reach.
-  var ownerIsUnclear = false
-  var sameProject = true
+  /// Two copies of the project on that computer have the lane, so nothing here
+  /// says which one an edit would reach.
+  var opensOnMachine = false
+  /// The lane is another project's, or no open copy is known to have it.
+  var opensProject = false
 
-  private var editable: Bool { live && sameProject && !ownerIsUnclear }
+  private var editable: Bool { live && !opensProject && !opensOnMachine }
 
   var body: some View {
     HStack(spacing: 12) {
@@ -500,7 +501,7 @@ private struct SettingsSharingLaneHeaderRow: View {
         ? "Opens sharing settings"
         : (!live
           ? "Computer offline. Swipe a person to stop sharing."
-          : "Open \(sameProject ? "it on \(machineName ?? "its computer")" : (group.projectLabel.isEmpty ? "this project" : group.projectLabel)) to manage sharing. Swipe a person to stop sharing.")
+          : "Open \(!opensProject ? "it on \(machineName ?? "its computer")" : (group.projectLabel.isEmpty ? "this project" : group.projectLabel)) to manage sharing. Swipe a person to stop sharing.")
     )
   }
 
@@ -510,12 +511,12 @@ private struct SettingsSharingLaneHeaderRow: View {
       Text("Computer offline")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textMuted)
-    } else if !sameProject {
+    } else if opensProject {
       Text(group.projectLabel.isEmpty ? "Open project" : "Open \(group.projectLabel)")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
-    } else if ownerIsUnclear {
+    } else if opensOnMachine {
       Text(machineName.map { "Open on \($0)" } ?? "Open on its computer")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textMuted)
@@ -802,48 +803,6 @@ private struct SettingsSharingDefaultsSection: View {
 // MARK: - Machines of directory rows
 
 extension SyncService {
-  /// The live copy of the open project on the account machine `accountMachineKey`,
-  /// where a directory row's action (Let in, the share sheet) can run now. Nil
-  /// also when several copies there can hold the lane (`laneShareLiveCopies`):
-  /// a guess would change the access of another copy's lane.
-  func laneShareLiveMachine(accountMachineKey: String?, laneId: String?) -> ProjectCopyMachine? {
-    let copies = laneShareLiveCopies(accountMachineKey: accountMachineKey, laneId: laneId)
-    return copies.count == 1 ? copies.first : nil
-  }
-
-  /// The live copies on that machine that can hold the lane: none while it is
-  /// offline, one when it is known, and several when two copies list the lane
-  /// or none is known to.
-  func laneShareLiveCopies(accountMachineKey: String?, laneId: String?) -> [ProjectCopyMachine] {
-    guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return [] }
-    let copies = ProjectCopyMachine.everyLiveCopy(sync: self).filter { machine in
-      let fleetKey = machine.machineKey ?? focusedMachineKey
-      return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
-    }
-    guard copies.count > 1, let laneId = nonEmptyTrimmed(laneId) else { return copies }
-    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let open = activeProject.flatMap { rosterProject(for: $0) }
-    let checkouts = Dictionary(
-      (focusedMachineOtherCheckouts() + remoteReposForActiveProject()).map { ($0.id, $0) },
-      uniquingKeysWith: { first, _ in first }
-    )
-    let listing = copies.filter { copy in
-      (copy.isFocused ? open?.lanes : checkouts[copy.id]?.lanes)?.contains { $0.id == plainLaneId } == true
-    }
-    if !listing.isEmpty { return listing }
-    // An archived lane, or one made a moment ago: its chats or a reply name it.
-    let known = copies.filter { copy in
-      if copy.isFocused { return open?.chats.contains { $0.laneId == plainLaneId } == true }
-      guard let checkout = checkouts[copy.id] else { return false }
-      return workCheckout(
-        holdingLane: plainLaneId,
-        in: [checkout],
-        answeredBy: SyncLaneCheckouts.shared.projectId(laneId: workRemoteLaneId(machineKey: checkout.machineKey, laneId: plainLaneId))
-      ) != nil
-    }
-    return known.isEmpty ? copies : known
-  }
-
   /// The account machine's name, for "Open on <machine>".
   func laneShareMachineName(accountMachineKey: String?) -> String? {
     guard let key = accountMachineKey?.lowercased(), !key.isEmpty else { return nil }

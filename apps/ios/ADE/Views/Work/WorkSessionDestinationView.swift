@@ -249,6 +249,7 @@ struct WorkDestinationRemoteRosterMeta: Equatable {
   var spawnKind: AgentChatSpawnKind?
   var orchestrationParentSessionId: String?
   var savedSettings: [String: RemoteJSONValue]?
+  var lead: SessionLeadConfig?
 
   init(_ chat: RemoteRosterChat) {
     self.title = chat.title
@@ -263,6 +264,7 @@ struct WorkDestinationRemoteRosterMeta: Equatable {
     self.spawnKind = chat.spawnKind
     self.orchestrationParentSessionId = chat.orchestrationParentSessionId
     self.savedSettings = chat.savedSettings
+    self.lead = chat.lead
   }
 }
 
@@ -380,8 +382,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let isProjectCloudFleetKey = !personalChat && isCloudFleetKey
     let remoteConnection = syncService.remoteChatConnection(for: sessionId)
     let cachedSummary = syncService.chatSummaryCache[sessionId]
-    let needsRemoteRosterLookup = isRemoteMachineChat
-      || isOtherCheckoutChatOfOpenProject
+    let needsRemoteRosterLookup = isCrossProject
       || routedRemoteMachineKey != nil
       || isProjectCloudFleetKey
       || (cachedSummary == nil && initialChatSummary == nil)
@@ -431,24 +432,9 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let laneShareState: LaneShareHeaderState?
     let laneShareMenuTarget: LaneShareTarget?
     if let shareLaneId {
-      let lane = syncService.laneShareLoadedLane(shareLaneId, in: lanes)
-      let fallbackName = initialSession?.laneName ?? ""
-      let isPrimary = syncService.laneShareLaneIsPrimary(laneId: shareLaneId, laneName: fallbackName, loaded: lane)
-      let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(fallbackName))
-      laneShareState = syncService.laneShareHeaderState(
-        laneId: shareLaneId,
-        laneName: displayLaneName,
-        isPrimary: isPrimary
-      )
-      if let lane, lane.archivedAt != nil {
-        laneShareMenuTarget = nil
-      } else {
-        laneShareMenuTarget = syncService.laneShareMenuTarget(
-          laneId: shareLaneId,
-          laneName: displayLaneName,
-          isPrimary: isPrimary
-        )
-      }
+      let lane = syncService.laneShareChatLane(laneId: shareLaneId, laneName: initialSession?.laneName ?? "", in: lanes)
+      laneShareState = syncService.laneShareHeaderState(for: lane)
+      laneShareMenuTarget = syncService.laneShareMenuTarget(for: lane)
     } else {
       laneShareState = nil
       laneShareMenuTarget = nil
@@ -1555,11 +1541,19 @@ struct WorkSessionDestinationContent: View {
     refreshArtifactContentRenderSignature()
   }
 
+  /// The chat's Lead as its computer has it now. The phone's rows are the open
+  /// project's: a chat of another one is told by the roster, also when it says
+  /// there is no Lead any more. The row it opened with counts until then.
+  var liveLead: SessionLeadConfig? {
+    let row = session ?? initialSession
+    if isRemoteOnlyChat, let listed = syncInputs.remoteRosterMeta { return listed.lead }
+    return row != nil ? row?.lead : syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
+  }
+
   /// The chat's Lead identity; nil for any other chat.
   var chatLead: SessionLeadConfig? {
     let row = session ?? initialSession
-    guard var lead = row != nil ? row?.lead : syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
-    else { return nil }
+    guard var lead = liveLead else { return nil }
     // Settled here, where the title is known, so every face in the chat matches its row.
     lead.avatar.definition = resolveLeadAvatarSpec(
       lead,
@@ -2076,38 +2070,22 @@ struct WorkSessionDestinationContent: View {
 
   /// A chat in another checkout of the open project (another machine's, or
   /// another folder on this one), not a chat of another project.
-  var isOtherCheckoutChatOfOpenProject: Bool {
-    guard isCrossProject, let context = chatContext,
-          let machineKey = context.machineKey ?? syncService.focusedMachineKey else { return false }
-    return syncService.isCheckoutOfActiveProject(
-      machineKey: machineKey,
-      projectId: context.projectId,
-      rootPath: context.projectRootPath
-    )
-  }
+  var isOtherCheckoutChatOfOpenProject: Bool { syncInputs.isOtherCheckoutChatOfOpenProject }
 
   /// The chat's lane for the ⋯ menu's "Share lane…" (the main checkout too),
   /// nil when the phone can't share it now.
   var chatLaneShareMenuTarget: LaneShareTarget? {
+    chatShareLane.flatMap(syncService.laneShareMenuTarget(for:))
+  }
+
+  private var chatShareLane: LaneShareChatLane? {
     guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    let lane = syncService.laneShareLoadedLane(laneId, in: lanes)
-    if let lane, lane.archivedAt != nil { return nil }
-    let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
-    let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
-    return syncService.laneShareMenuTarget(
-      laneId: laneId,
-      laneName: displayLaneName,
-      isPrimary: isPrimary
-    )
+    return syncService.laneShareChatLane(laneId: laneId, laneName: current.laneName, in: lanes)
   }
 
   /// The chat lane's share mark: nil while the lane is not shared.
   var chatLaneShareState: LaneShareHeaderState? {
-    guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    let lane = syncService.laneShareLoadedLane(laneId, in: lanes)
-    let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
-    let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
-    return syncService.laneShareHeaderState(laneId: laneId, laneName: displayLaneName, isPrimary: isPrimary)
+    chatShareLane.flatMap(syncService.laneShareHeaderState(for:))
   }
 
   /// This chat's turn runs now: the header's Sleep asks first without
@@ -2301,7 +2279,10 @@ struct WorkSessionDestinationContent: View {
     case .git:
       WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
     case .files:
-      FilesRootScreen(preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
+      FilesRootScreen(
+        preferredLaneId: duoToolLaneId.isEmpty ? nil : syncService.laneId(duoToolLaneId, ofChat: sessionId),
+        embeddedInPane: true
+      )
     case .simulator:
       duoResolvedDevicePane(kind: .ios, tab: .ios, seed: seed, overrideLaneId: targetLaneId)
     case .cloudIphone:
