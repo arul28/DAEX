@@ -252,6 +252,8 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
   const stopping = new Map<string, Promise<MacDesktopRecordingStatus>>();
   /** A recording that ended on its own (cap, idle, disk, interrupted) and no `stop` has collected yet. */
   const uncollected = createUncollectedRecordingSlot<string, MacDesktopRecordingStatus>();
+  /** Ended recordings being filed by a later stop that had a caption: one filing each. */
+  const lateFilings = new WeakMap<MacDesktopRecordingStatus, Promise<MacDesktopRecordingStatus>>();
   /** Told once the helper has closed a lane's recording file (`saveBeforeClose`). */
   const fileClosed = new Map<string, () => void>();
   /** laneId → where the running recording's raw file goes and what it becomes. */
@@ -320,8 +322,12 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     fileProof = true,
     stopCaption: string | null = null,
   ): Promise<MacDesktopRecordingStatus> => {
-    const fileLate = (ended: MacDesktopRecordingStatus): Promise<MacDesktopRecordingStatus> =>
-      fileEndedRecording(laneId, ended, stopperChatSessionId, fileProof, stopCaption);
+    const fileLate = (ended: MacDesktopRecordingStatus): Promise<MacDesktopRecordingStatus> => {
+      if (!stopCaption || !ended.filePath || ended.proofArtifactId || ended.lastError) return Promise.resolve(ended);
+      const filing = lateFilings.get(ended) ?? fileEndedRecording(laneId, ended, ended.filePath, stopperChatSessionId, fileProof, stopCaption);
+      lateFilings.set(ended, filing);
+      return filing;
+    };
     const inFlight = stopping.get(laneId);
     if (inFlight) {
       return inFlight.then((ended) => {
@@ -396,18 +402,18 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
   const fileEndedRecording = async (
     laneId: string,
     ended: MacDesktopRecordingStatus,
+    filePath: string,
     stopperChatSessionId: string | null,
     fileProof: boolean,
-    stopCaption: string | null,
+    stopCaption: string,
   ): Promise<MacDesktopRecordingStatus> => {
-    if (!stopCaption || !ended.filePath || ended.proofArtifactId || ended.lastError) return ended;
     const startedAtMs = ended.startedAt ? Date.parse(ended.startedAt) : Number.NaN;
     const recordedTo = Number.isFinite(startedAtMs) ? startedAtMs + (ended.wallDurationMs ?? 0) : deps.now();
     const status: MacDesktopRecordingStatus = {
       ...ended,
       caption: stopCaption,
       proofArtifactId: fileProof ? await fileAsProof(laneId, {
-        filePath: ended.filePath,
+        filePath,
         chatSessionId: ended.chatSessionId ?? stopperChatSessionId,
         title: stopCaption,
         lead: stopCaption,

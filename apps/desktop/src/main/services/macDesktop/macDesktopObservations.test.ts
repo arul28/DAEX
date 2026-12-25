@@ -10,6 +10,7 @@ import {
   MAC_DESKTOP_OBSERVATION_RETENTION,
 } from "./macDesktopObservations";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { createMacDesktopRecording, type MacDesktopRecordingDeps } from "./macDesktopRecording";
 // Windows needs Developer Mode or admin rights for a directory symlink, but
 // not for a junction. Node reads a junction as a symlink, as ADE sees one.
 const DIRECTORY_LINK_TYPE = process.platform === "win32" ? "junction" : "dir";
@@ -52,6 +53,60 @@ function observation(id: string, elementCount = 2): MacDesktopObservation {
     caption: null,
   };
 }
+
+it("files a recording once, under the caption its stop names, also when another stop had already ended it", async () => {
+  const root = makeRoot();
+  const clip = path.join(root, "clip.mp4");
+  const engine = {
+    id: "chromium",
+    canRead: () => true,
+    analyze: async () => ({ version: 1, width: 640, height: 480, durationSeconds: 1, frames: [{ t: 0, changed: 1 }] }),
+    render: async ({ output }: { output: string }) => {
+      fs.writeFileSync(output, "demo");
+      return { bytes: 4, durationSeconds: 1, frames: 1 };
+    },
+  };
+  const titles: Array<string | null | undefined> = [];
+  const recording = createMacDesktopRecording({
+    logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    now: () => Date.now(),
+    isDarwin: false,
+    seatPlatform: "linux",
+    emit: () => {},
+    observations: createMacDesktopObservations({
+      projectRoot: root,
+      ingestArtifacts: (request) => {
+        titles.push(...request.inputs.map((input) => input.title));
+        return { artifacts: [{ id: `proof-${titles.length}` }], links: [] } as never;
+      },
+    }),
+    ensureProvider: async () => ({
+      startRecording: async () => ({}),
+      stopRecording: async () => {
+        fs.writeFileSync(clip, "video");
+        return { filePath: clip, durationMs: 1_000 };
+      },
+    }),
+    demoEngines: { engines: () => [engine] },
+    activeProvider: () => null,
+    requireDisplay: () => {},
+    assertPermission: () => {},
+    recordingNotRunning: () => new Error("not running"),
+  } as unknown as MacDesktopRecordingDeps);
+
+  await recording.startRecording({ laneId: "lane-1", chatSessionId: "chat-1" });
+  const [, second, third] = await Promise.all([
+    recording.stopRecording({ laneId: "lane-1" }),
+    recording.stopRecording({ laneId: "lane-1", caption: "Saved dialog" }),
+    recording.stopRecording({ laneId: "lane-1", caption: "Saved dialog again" }),
+  ]);
+  expect(second).toMatchObject({ caption: "Saved dialog", proofArtifactId: "proof-1" });
+  expect(third.proofArtifactId).toBe("proof-1");
+
+  await recording.startRecording({ laneId: "lane-1", caption: "Before", chatSessionId: "chat-1" });
+  await expect(recording.stopRecording({ laneId: "lane-1", caption: "After" })).resolves.toMatchObject({ caption: "After" });
+  expect(titles).toEqual(["Saved dialog", "After"]);
+});
 
 describe("macDesktopObservations handles", () => {
   it("resolves a handle from a retained observation", () => {

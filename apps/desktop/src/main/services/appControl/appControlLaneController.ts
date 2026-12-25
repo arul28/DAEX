@@ -2106,7 +2106,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       || (activeSession.id === leaving && activeSession.status === "stopping");
   };
 
-  const connect = async (connectArgs: AppControlConnectArgs): Promise<AppControlSession> => {
+  const connectNow = async (connectArgs: AppControlConnectArgs): Promise<AppControlSession> => {
     requireSupportedDriver(connectArgs.driver);
     if (!connectArgs.force && !(await sessionIsReplaceable())) {
       throw new AdeExpectedError("App Control already has an active session on this lane. Pass force=true to replace it.", "user");
@@ -2153,11 +2153,17 @@ export function createAppControlLaneController(context: AppControlLaneController
   };
 
   /**
-   * Launches on this lane run one at a time. Two at once (the panel always
-   * forces) would both pick the same shell to reuse and run two processes in
-   * one row; in turn, the second simply replaces the first.
+   * Launches and connects on this lane run one at a time. Two launches at once
+   * (the panel always forces) would both pick the same shell to reuse and run
+   * two processes in one row; in turn, the second simply replaces the first.
    */
   let launchQueue: Promise<unknown> = Promise.resolve();
+  const inTurn = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = launchQueue.then(task);
+    launchQueue = run.catch(() => {});
+    return run;
+  };
+  const connect = (connectArgs: AppControlConnectArgs): Promise<AppControlSession> => inTurn(() => connectNow(connectArgs));
   /**
    * Set by `dispose`, never by the `stop` a replacement runs: a launch still
    * waiting (on the lane screen, the old app's stop, a free port) when the
@@ -2167,11 +2173,7 @@ export function createAppControlLaneController(context: AppControlLaneController
   const throwIfDisposed = (): void => {
     if (disposed) throw new AdeExpectedError("App Control on this lane was closed before the app started.", "user");
   };
-  const launch = (launchArgs: AppControlLaunchArgs = {}): Promise<AppControlSession> => {
-    const run = launchQueue.then(() => launchNow(launchArgs));
-    launchQueue = run.catch(() => {});
-    return run;
-  };
+  const launch = (launchArgs: AppControlLaunchArgs = {}): Promise<AppControlSession> => inTurn(() => launchNow(launchArgs));
 
   const launchNow = async (launchArgs: AppControlLaunchArgs): Promise<AppControlSession> => {
     throwIfDisposed();

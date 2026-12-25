@@ -20,6 +20,7 @@ import { createBuiltInBrowserHandoffSessionListener } from "./builtInBrowserHand
 
 const fakes = vi.hoisted(() => {
   type Handler = (...args: unknown[]) => void;
+  type OpenHandler = (details: { url: string; disposition: string }) => { createWindow?: (options: object) => unknown } | null;
 
   class FakeDebugger {
     attached = false;
@@ -81,7 +82,15 @@ const fakes = vi.hoisted(() => {
     getTitle = (): string => "Example";
     setAudioMuted = (): void => undefined;
     setUserAgent = (): void => undefined;
-    setWindowOpenHandler = (): void => undefined;
+    private windowOpenHandler: OpenHandler | null = null;
+    setWindowOpenHandler = (handler: OpenHandler): void => {
+      this.windowOpenHandler = handler;
+    };
+    openWindow = (url: string, disposition: string) => this.windowOpenHandler?.({ url, disposition })?.createWindow?.({});
+    throttlingCalls: boolean[] = [];
+    setBackgroundThrottling = (allowed: boolean): void => {
+      this.throttlingCalls.push(allowed);
+    };
     setZoomFactor = (factor: number): void => {
       this.zoomFactors.push(factor);
     };
@@ -257,6 +266,180 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((next) => { resolve = next; });
+  return { promise, resolve };
+}
+
+/** A service in a focused window, with the pane closed until `setBounds` shows it. */
+function attachedService() {
+  const collector = collectEvents();
+  const service = createBuiltInBrowserService({ onEvent: collector.onEvent, stateFilePath: null, permissionFilePath: null });
+  const listeners: Array<{ event: string; handler: () => void }> = [];
+  const children: unknown[] = [];
+  let focused = true;
+  const on = (event: string, handler: () => void) => void listeners.push({ event, handler });
+  const webContents = {
+    focusCalls: 0, isDestroyed: () => false, focus: () => { webContents.focusCalls += 1; },
+    on: () => undefined, once: () => undefined, removeListener: () => undefined,
+  };
+  const win = {
+    id: 1, isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => focused,
+    getContentBounds: () => ({ x: 0, y: 0, width: 1280, height: 720 }), webContents, on, once: on, removeListener: () => undefined,
+    contentView: {
+      children,
+      addChildView: (view: unknown) => { if (!children.includes(view)) children.push(view); },
+      removeChildView: (view: unknown) => { if (children.includes(view)) children.splice(children.indexOf(view), 1); },
+    },
+    setFocused: (next: boolean) => { focused = next; },
+    emit: (event: string) => { for (const entry of [...listeners]) if (entry.event === event) entry.handler(); },
+  };
+  service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
+  return { service, win, collector };
+}
+
+describe("built-in browser — agents beside the person", () => {
+  it("follows an agent's open only from its own tab, never from the person's page or while they use it", async () => {
+    const { service } = attachedService();
+    const now = vi.spyOn(Date, "now");
+    try {
+      const user = await service.createTab({ url: "https://start.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
+      const first = await service.navigate({ ...agent, newTab: true, url: "https://first.test" });
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // The person moves to the agent's tab: now its next tab may follow.
+      await service.switchTab({ tabId: first.targetTabId! });
+      now.mockReturnValue(Date.now() + 60_000);
+      const next = await service.createTab({ ...agent, url: "https://next.test" });
+      expect(service.getStatus().activeTabId).toBe(next.targetTabId);
+      fakes.webContentsInstances.at(-1)!.emit("before-mouse-event", {}, { type: "mouseDown" });
+      const second = await service.createTab({ ...agent, url: "https://second.test" });
+      expect(second.targetTabId).not.toBe(next.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(next.targetTabId);
+    } finally {
+      now.mockRestore();
+      service.dispose();
+    }
+  });
+
+  it("keeps an agent's popups, panel requests and keyboard focus away from the person's page", async () => {
+    const { service, win, collector } = attachedService();
+    const popupFrom = (wc: (typeof fakes.webContentsInstances)[number] | undefined, url: string) => {
+      wc?.openWindow(url, "foreground-tab");
+      return service.getStatus().tabs.at(-1)!.id;
+    };
+    try {
+      const user = await service.createTab({ url: "https://user.test" });
+      const userPage = fakes.webContentsInstances.at(-1);
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      await service.navigate({ url: "https://agent.test", newTab: true, activate: false, background: true, laneId: "lane-b", chatSessionId: "chat-b" });
+      const agentPage = fakes.webContentsInstances.at(-1)!;
+      collector.events.length = 0;
+
+      const hiddenPopup = popupFrom(agentPage, "https://agent.test/popup");
+      expect(hiddenPopup).not.toBe(user.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      expect(collector.events.filter((event) => event.type === "open-request")).toEqual([]);
+
+      // A page nobody sees took the keyboard: it goes back to the app.
+      const before = win.webContents.focusCalls;
+      Object.assign(agentPage, { isFocused: () => true });
+      agentPage.emit("focus");
+      await vi.waitFor(() => expect(win.webContents.focusCalls).toBeGreaterThan(before));
+      Object.assign(agentPage, { isFocused: () => false });
+
+      // The person's own popup still comes to the front.
+      expect(service.getStatus().activeTabId).not.toBe(popupFrom(userPage, "https://user.test/popup") === user.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(service.getStatus().tabs.at(-1)!.id);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("returns the keyboard when the window comes back and the page that had it is parked", async () => {
+    const { service, win } = attachedService();
+    try {
+      await service.createTab({ url: "https://user.test" });
+      const page = fakes.webContentsInstances.at(-1)!;
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      Object.assign(page, { isFocused: () => true });
+      page.emit("focus");
+      // The person leaves the window, and the pane closes meanwhile.
+      win.setFocused(false);
+      await service.setBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
+      const before = win.webContents.focusCalls;
+      win.setFocused(true);
+      win.emit("focus");
+      expect(win.webContents.focusCalls).toBeGreaterThan(before);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps --keep-rendering through later opens, and wakes the page each navigation brings", async () => {
+    const { service } = attachedService();
+    const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
+    const keeps = (tabId: string) => service.getStatus().tabs.find((tab) => tab.id === tabId)?.viewportState?.keepRendering;
+    try {
+      const { targetTabId } = await service.navigate({ ...agent, url: "https://app.test/1", newTab: true, keepRendering: true });
+      const tabId = targetTabId!;
+      const page = fakes.webContentsInstances.at(-1)!;
+      page.throttlingCalls.length = 0;
+      await service.navigate({ ...agent, tabId, url: "https://app.test/2" });
+      expect(keeps(tabId)).toBe(true);
+      // Electron applies the setting to the page there is, not to the next one.
+      expect(page.throttlingCalls).toContain(false);
+      await service.navigate({ ...agent, tabId, url: "https://app.test/3", keepRendering: false });
+      expect(keeps(tabId)).toBe(false);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("never changes a phone-size override under the screenshot that renders it", async () => {
+    const { service, win } = attachedService();
+    const shot = createDeferred<unknown>();
+    const sent: string[] = [];
+    fakes.setSendCommand(async (method) => {
+      if (method === "Emulation.setDeviceMetricsOverride" || method === "Page.captureScreenshot") sent.push(method);
+      return method === "Page.captureScreenshot" ? await shot.promise : {};
+    });
+    try {
+      const { targetTabId } = await service.createTab({ url: "https://phone.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      await service.setEmulation({ tabId: targetTabId!, width: 390, height: 844, mobile: true });
+      sent.length = 0;
+      const capture = service.captureScreenshot({ tabId: targetTabId! });
+      await vi.waitFor(() => expect(sent.at(-1)).toBe("Page.captureScreenshot"));
+      const duringCapture = sent.length;
+      // The pane gets narrower: the phone is drawn at another scale.
+      await service.setBounds({ x: 0, y: 0, width: 200, height: 480, scale: 0.5, visible: true });
+      expect(sent).toHaveLength(duringCapture);
+      shot.resolve({ data: "dGVzdA==" });
+      await capture;
+      await vi.waitFor(() => expect(sent.at(-1)).toBe("Emulation.setDeviceMetricsOverride"));
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("ends a wait when its tab closes", async () => {
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.createTab({ url: "https://app.test" });
+      const page = fakes.webContentsInstances.at(-1)!;
+      const waiting = service.wait({ tabId: targetTabId!, text: "never", timeoutMs: 60_000, observe: false });
+      page.isDestroyed = () => true;
+      page.emit("destroyed");
+      await expect(waiting).rejects.toThrow(/closed|destroyed/i);
+    } finally {
+      service.dispose();
+    }
+  });
 });
 
 describe("built-in browser login handoff — ownership flip", () => {

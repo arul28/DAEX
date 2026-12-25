@@ -207,8 +207,16 @@ same broker.
   App Control and lane desktop observations. Handles still resolve against
   recent observations. Browser actions that start a new main document wait
   for DOM readiness and paint within a bounded budget.
+- **An agent never moves the person's browser.** The tab in front changes for an
+  agent only from that chat's own tab (`agentMayTakeFront`), popups come forward
+  only from a tab in front, and a page nobody sees gives the keyboard back
+  (`returnStrayFocus`). `--panel` and handoffs emit `open-request` with
+  `laneId`/`chatSessionId`; the pane that shows that chat opens the tab, or the
+  request waits up to 10 min for it (`renderer/lib/agentBrowserOpens.ts`).
 - **Hidden browser tabs have no compositor surface.** Opening a tab with
   `--background` (`--bg`) keeps it inactive and leaves the Browser panel closed.
+  With no DAEX Desktop to hold it, that open fails; other opens fall back to the
+  lane's screen.
   Image observations, `screenshot`, `proof` and `record` park a hidden tab
   attached just past every display for the capture (warmed ~120 ms if never
   shown), then detached. A minimized or hidden window draws nothing, so on macOS
@@ -217,7 +225,10 @@ same broker.
   Mac app is hidden: showing any window un-hides the app. With no window open,
   or on Linux with the window minimized, optional image requests answer with the
   DOM and `screenshotUnavailable`; `screenshot` and `proof`
-  (`requireScreenshot: true`) fail.
+  (`requireScreenshot: true`) fail. A `--keep-rendering` tab off screen is always
+  drawn in the stand-in window. Electron's throttling switch applies to one page,
+  so each navigation sends it again (`keepNavigatedPageDrawing`): without that, a
+  page in a covered window draws nothing.
 - **Continuous paths & mobile helpers.** `drag --path "x1,y1;x2,y2;..."` (2–128
   points) works across browser, App Control, and lane screens; `batch` accepts
   up to 64 drag steps (256 total segments), routing >2-point mobile drags to
@@ -266,7 +277,7 @@ One answer covers every site. Keys in the dialog's first 0.6 s are ignored.
 Grants live in the desktop's global state. Electron main decides for every
 caller (local chat, brain bridge, remote runtime). When asked, an agent command
 waits up to two minutes; each desktop call returns `approval_pending` after
-15 s (keeping the bridge's 30 s liveness) and the CLI re-runs it. A Block fails
+15 s (within the bridge's 60 s for opening a page) and the CLI re-runs it. A Block fails
 with `approval_blocked`. Unanswered prompts close after 10 minutes. Protocol
 blocks, site-permission prompts, login handoffs, chat/lane tagging and tab
 leases do not change with the setting.

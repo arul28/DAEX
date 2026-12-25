@@ -6313,8 +6313,13 @@ function createBuiltInBrowserWindowService(args: {
     input: { chatSessionId?: string | null; laneId?: string | null; agentCaller?: boolean },
   ): void => {
     if (isAgentCall(input) || input.agentCaller === true) return;
-    if (!tabIsAttendedOnScreen(tab.id) || !win?.isFocused?.() || tab.webContents.isDestroyed()) return;
-    tab.webContents.focus?.();
+    const focus = (): void => {
+      if (disposed || !tabIsAttendedOnScreen(tab.id) || !win?.isFocused?.() || tab.webContents.isDestroyed()) return;
+      if (!pageIsFocused(tab)) tab.webContents.focus?.();
+    };
+    focus();
+    // A tab made in this turn cannot take it yet.
+    setImmediate(focus);
   };
 
   /* ── Recording viewport (see `builtInBrowserRecordingViewport.ts`) ─────── */
