@@ -1016,14 +1016,8 @@ function pathGuardReason(args: {
     }
     const resolved = resolveCandidatePath(candidate, cwd, args.userHomeDir);
     const realResolved = realPathWithNearestExistingAncestor(resolved);
-    const relative = path.relative(laneRoot, resolved);
-    const realRelative = path.relative(laneRootReal, realResolved);
-    if (
-      relative.startsWith("..")
-      || path.isAbsolute(relative)
-      || realRelative.startsWith("..")
-      || path.isAbsolute(realRelative)
-    ) {
+    // By the real paths only: one folder can have two names (macOS `/var` is `/private/var`).
+    if (!isWithinPath(laneRootReal, realResolved)) {
       if (isAllowedCursorSupportRead({
         candidatePath: resolved,
         laneRoot,
@@ -1042,11 +1036,8 @@ function pathGuardReason(args: {
       }
       return `Path is outside the active lane: ${candidate}`;
     }
-    const normalizedRel = relative.split(path.sep).join("/");
-    const isSecretReal = secretsRootsReal.some((secretsRootReal) => {
-      const realSecretsRelative = path.relative(secretsRootReal, realResolved);
-      return realSecretsRelative === "" || (!realSecretsRelative.startsWith("..") && !path.isAbsolute(realSecretsRelative));
-    });
+    const normalizedRel = path.relative(laneRootReal, realResolved).split(path.sep).join("/");
+    const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, realResolved));
     const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
     if (
       relUnderDataFolder === ".daex/secrets"

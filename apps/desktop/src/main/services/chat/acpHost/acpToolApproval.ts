@@ -10,6 +10,7 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
+import { parseMcpToolName } from "../../../../shared/permissionPolicy";
 import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
 import { shellInvocationIsReadOnly } from "../readOnlyShellCommand";
 import { WINDOWS_URL_PATH } from "./acpDialects/antigravitySessionUpdates";
@@ -143,6 +144,29 @@ const READING_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch"]);
 /** Kimi's tools that only read. Its request names the tool in the title, and gives no kind (2.10.0). */
 const KIMI_READING_TITLES: ReadonlySet<unknown> = new Set(["Read", "Grep", "Glob", "ReadMediaFile", "FetchURL", "WebSearch"]);
 
+/** `mcp__github__get_issue`, `call_mcp_tool`, and Grok's `github__get_issue`. */
+function saysMcp(name: string): boolean {
+  return /^\s*mcp|(?:\b|_)mcp(?:\b|_)|__/i.test(name);
+}
+
+/** A tool with its server before it: `mcp_github_get`, `daex-apps_send`, `github__get`, `github:get`. Not `__init__`, `C:` or `a.ts:12`. */
+function namesMcpTool(word: string): boolean {
+  return parseMcpToolName(word) !== null || /^(?!__).+?__./.test(word) || /^[^:]+:(?!\d+(?:[-:,]\d+)*$)./.test(word);
+}
+
+/**
+ * Whether a title names an MCP tool, in any word: "get_issue (github MCP Server)", "Call mcp__github__get_issue".
+ * A path is judged by its first folder. A file that the call says it reads can have such a name, and so can the
+ * text of a search, which is in quotes.
+ */
+function titleNamesMcpTool(toolCall: ToolCall, title: string): boolean {
+  const said = toolCall.kind === "search" ? title.replace(/(^|[\s(:])(['"`]).*?\2(?=$|[\s),:])/g, "$1") : title;
+  if (/\bmcp server\)|^(?:\w+\s+)?mcp\s+tool\b/i.test(said)) return true;
+  const isFile = (word: string): boolean => /\.\w+$/.test(word)
+    && (toolCall.locations ?? []).some((location) => typeof location?.path === "string" && location.path.endsWith(word));
+  return said.split(/[\s"'`()[\]{}<>,;]+/).some((word) => namesMcpTool(word.split(/[\\/]/, 1)[0]!) && !isFile(word));
+}
+
 /**
  * Whether a call is one of the agent's own tools that only read, by the kind that the
  * agent gives it. An MCP server says itself what kind its tools are, and a command is
@@ -155,17 +179,10 @@ export function acpOwnToolReads(provider: string, toolCall: ToolCall): boolean {
   if (!reads || !inputsAgree(toolCall)) return false;
   const meta = record(toolCall._meta);
   const names: unknown[] = [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name].filter((name) => !isEmpty(name));
-  const title = typeof toolCall.title === "string" ? toolCall.title.trim().replace(/^run\s+/i, "") : "";
-  if (!names.length) {
-    // "get_issue (github MCP Server)", "Run mcp__github__get_issue". Later words may name a file such as `pkg/__init__.py`.
-    if (!title || /\bmcp server\)/i.test(title)) return false;
-    names.push(title.split(/\s/, 1)[0]);
-  } else if (/^mcp__[^\s/]+__|^[^'"`(]*\(.*\bmcp server\)/i.test(title)) {
-    // The title can say it when the name does not. A search for that text has it in quotes.
-    return false;
-  }
-  // `mcp__github__get_issue`, and Grok's `github__get_issue`.
-  if (names.some((name) => typeof name !== "string" || /^\s*mcp|\bmcp\b|__/i.test(name))) return false;
+  const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  if (names.some((name) => typeof name !== "string" || name.includes(":") || saysMcp(name) || namesMcpTool(name))) return false;
+  if (!names.length && (!title || saysMcp(title.split(/\s/, 1)[0]!))) return false;
+  if (titleNamesMcpTool(toolCall, title)) return false;
   return !Object.keys(record(toolCall.rawInput) ?? {}).some((key) => COMMAND_LIKE_KEYS.has(foldedKey(key)) || MCP_WRAPPER_KEYS.has(foldedKey(key)));
 }
 

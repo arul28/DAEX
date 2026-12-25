@@ -381,6 +381,30 @@ describe("Cursor SDK policy", () => {
     });
   });
 
+  // macOS opens `/var/x` as `/private/var/x`, and a person can open a project through a link.
+  it("judges a path by its real place when the lane and the call name one folder in two ways", () => {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const real = path.join(fs.realpathSync.native(root), "lane");
+      const link = path.join(root, "link");
+      fs.mkdirSync(path.join(real, ".daex", "secrets"), { recursive: true });
+      fs.mkdirSync(path.join(root, "outside"));
+      fs.symlinkSync(real, link, "junction");
+      for (const [laneRoot, cwd] of [[real, link], [link, real]] as const) {
+        const answer = (tool: string, file: string) =>
+          evaluateCursorSdkHook({
+            request: { ...summarizeCursorHook({ toolName: tool, toolInput: { path: file } }, laneRoot), cwd },
+            policy: resolveCursorSdkPolicy({ cursorModeId: "agent" }),
+            laneRoot,
+          });
+        expect([answer("read", "src/a.ts"), answer("read", path.join(cwd, "src", "a.ts"))]).toEqual(["allow", "allow"]);
+        expect([
+          answer("read", ".daex/secrets/key"), answer("read", path.join(cwd, ".DAEX", "secrets", "key")),
+          answer("read", path.join(root, "outside", "a.ts")), answer("read", "../outside/a.ts"),
+        ]).toEqual(["deny", "deny", "deny", "deny"]);
+      }
+    });
+  });
+
   it.skipIf(process.platform === "win32")("denies symlink escapes through paths that appear to be inside the lane", () => {
     withTempRoot("ade-cursor-policy-", (root) => {
       const laneRoot = path.join(root, "lane");

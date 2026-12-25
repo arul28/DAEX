@@ -25,6 +25,8 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
+import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
@@ -554,6 +556,32 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     expect(prompts[0]).toContain("first");
     expect(prompts[1]).toContain("second");
     service.forceDisposeAll();
+  });
+
+  it("keeps a compaction that starts while a model switch waits for the account's list", async () => {
+    const pooled = installFakePiWorker();
+    let compacted = (_: unknown): void => {};
+    pooled.compact = vi.fn(() => new Promise((resolve) => { compacted = resolve; }));
+    let listArrives = (_: boolean): void => {};
+    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation(() => new Promise<boolean>((resolve) => { listArrives = resolve; }));
+    try {
+      const { service } = createService();
+      const { id: sessionId, modelId } = await createPiSession(service);
+      const change = service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon" });
+      await vi.waitFor(() => expect(readList).toHaveBeenCalled());
+      const compaction = service.sendMessage({ sessionId, text: "/compact" });
+      await vi.waitFor(() => expect(pooled.compact).toHaveBeenCalled());
+      replaceDynamicAcpModelDescriptors("antigravity", [createDynamicAcpModelDescriptor("antigravity", "gemini-4-argon")]);
+      listArrives(true);
+      await expect(change).rejects.toThrow("started to work");
+      compacted({});
+      await compaction;
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe(modelId);
+      service.forceDisposeAll();
+    } finally {
+      readList.mockRestore();
+      replaceDynamicAcpModelDescriptors("antigravity", []);
+    }
   });
 
   // A Stop during the start ends the first turn. The message waiting on that
