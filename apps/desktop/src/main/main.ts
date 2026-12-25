@@ -14048,6 +14048,7 @@ app.whenReady().then(async () => {
       const found = builtInBrowserService.locateWebContents(wc);
       return found?.collection === "personal" ? found.tabId : null;
     },
+    onHeard: () => musicRouter?.otherSound(),
   });
 
   // Settings' controls for the ADE account's GitHub App sign-in. Account-scoped:

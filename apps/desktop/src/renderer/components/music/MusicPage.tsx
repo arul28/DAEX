@@ -220,6 +220,9 @@ function AppleMusicPage() {
         <div className="ade-music-center">
           <MusicGate icon={<MusicNotes size={30} weight="fill" />} title="Apple Music isn't available here" testId="music-unsupported">
             <p>{message ?? "Apple Music is available on Windows and macOS."}</p>
+            <button type="button" className="kit-btn" onClick={() => void musicActions.selectProvider("spotify")}>
+              Use Spotify
+            </button>
             <AppleMusicBadge height={24} />
           </MusicGate>
         </div>

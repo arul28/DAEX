@@ -82,7 +82,6 @@ export function registerMusicIpc(args: {
   const onNowPlayingState = createMusicNowPlayingBridge({
     nowPlaying: getNowPlayingService,
     command: (command) => router.command(command),
-    otherSound: () => router.otherSound(),
   });
   const broadcast = (state: MusicState) => {
     for (const win of BrowserWindow.getAllWindows()) {
@@ -115,7 +114,7 @@ export function registerMusicIpc(args: {
     installed: async () => spotifyInstalled(),
     broadcast: (state) => router?.onSpotifyState(state),
   });
-  router = createMusicRouter({ apple, spotify, settings, broadcast, logger: args.logger });
+  router = createMusicRouter({ apple, spotify, settings, hasApple: hostExecutable !== null, broadcast, logger: args.logger });
   const service = router;
   void removeOldSpotifySignIn({ userDataDir: app.getPath("userData"), hostExecutable, logger: args.logger });
   let asleepAt = 0;
