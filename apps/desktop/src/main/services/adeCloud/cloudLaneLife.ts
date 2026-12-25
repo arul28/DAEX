@@ -133,8 +133,6 @@ const SAVE_FRESH_MS = 2 * 60_000;
 /** How long a cancel of a move waits for ADE's answer (the server ends a step first) before it answers with the job as it is. */
 const MOVE_CANCEL_WAIT_MS = 30_000;
 const MOVE_STOPPED_MESSAGE = `The move already stopped. ${BRAND.NAME} is cleaning up.`;
-/** A chat that couldn't be told how its change ended (its machine restarting or pairing) is retried quickly first, then backs off. */
-const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000] as const;
 /** A disk-only job that stopped after its save: its own note goes (a newer grow's note stays). */
 const clearGrowNoteCommand = (jobId: string): string =>
   `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`;
@@ -165,7 +163,7 @@ type JobRecord = {
     pin: OpenProjectBinding;
     requestedFromLaneComputer?: boolean;
     told?: CloudTierRequestReport | null;
-    /** Set when `TELL_CHAT_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
+    /** Set when `TIER_REQUEST_TELL_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
     tellFailed?: boolean;
   };
 };
@@ -295,7 +293,6 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
 
   /** Jobs whose chat is being told now, one telling at a time per job (`createTierRequestTelling`). */
   const telling = createTierRequestTelling<CloudTierRequestReport>({
-    retryMs: TELL_CHAT_RETRY_MS,
     onFailed: (error, { key, end, attempt, final }) => {
       logger.warn?.("cloud.lane_job_chat_tell_failed", { jobId: key, outcome: end, attempt, final, error: getErrorMessage(error) });
       if (final) {
@@ -303,8 +300,10 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         if (record) {
           // A wait that couldn't be told is let go; the end is still told.
           if (record.request && end === "waiting") record.request.told = end;
-          else if (record.request) record.request.tellFailed = true;
-          if (record.job.requestResumePending) record.job.requestResumePending = false;
+          else {
+            if (record.request) record.request.tellFailed = true;
+            if (record.job.requestResumePending) record.job.requestResumePending = false;
+          }
           persist(record);
           deps.emit(structuredClone(record.job));
         }
@@ -359,9 +358,10 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     telling.note(job.jobId, {
       read: () => (disposed ? null : cloudTierRequestReportOfJob(job)),
       tell: async (outcome) => {
-        // `read` just gave this end; if the job runs now, the try fails and nothing is marked told.
-        const args = cloudTierRequestReportArgs(job, request);
-        await calls.callAction(await chatPinNow(record, request.pin, calls), { domain: "cloud", action: "tier_request_answer", args });
+        const pin = await chatPinNow(record, request.pin, calls);
+        // To reach the chat can wake its machine. The change may have gone on (or its lane moved) by then.
+        if (disposed || cloudTierRequestReportOfJob(job) !== outcome) return;
+        await calls.callAction(pin, { domain: "cloud", action: "tier_request_answer", args: cloudTierRequestReportArgs(job, request) });
         logger.info?.("cloud.lane_job_chat_told", { jobId: job.jobId, outcome });
       },
       isTold: (outcome) => request.told === outcome,

@@ -288,25 +288,26 @@ export function cloudTierRequestProjectRef(
 export type CloudTierRequestTell<End extends string = string> = {
   /** The end (or the wait) to tell now, or null while the change runs (a Retry too). */
   read: () => End | null;
-  /** Tells the chat that end; throws when its machine can't take it now. */
+  /** Tells the chat that end; throws when its machine can't take it now. Returns with nothing sent when `read` gives another end by then. */
   tell: (end: End) => Promise<void>;
   isTold: (end: End) => boolean;
   /** That end was told, and the change still ends so (a Retry that started meanwhile keeps its own end to tell). */
   markTold: (end: End) => void;
 };
 
+/** The waits between tries of a telling: quick first (the chat's machine restarts, wakes or pairs), then long. */
+export const TIER_REQUEST_TELL_RETRY_MS: readonly number[] = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000];
+
 /**
  * Tells the chat whose size request started a change how it ended: the loop
- * this app's main process and ADE Web's tab share, each with its own reach
- * and retry schedule. One telling per key at a time; each try reads the end
+ * this app's main process and ADE Web's tab share, each with its own reach.
+ * One telling per key at a time; each try reads the end
  * again, so a change that runs again is told when it ends; a new end starts
  * its tries over; an end told stops it; and an end that comes while a try
  * waits wakes that wait, so it is told at once. A woken wait clears its timer.
  */
 export function createTierRequestTelling<End extends string = string>(options: {
-  /** The waits between tries; after the last, the end is left untold. */
-  retryMs: readonly number[];
-  /** A try that failed; `final` when no try follows. */
+  /** A try that failed; `final` when no try of that end follows (`TIER_REQUEST_TELL_RETRY_MS` is over). */
   onFailed: (error: unknown, info: { key: string; end: End; attempt: number; final: boolean }) => void;
 }) {
   type Telling = { calls: CloudTierRequestTell<End>; trying: End | null; wake: (() => void) | null };
@@ -336,8 +337,11 @@ export function createTierRequestTelling<End extends string = string>(options: {
           await telling.calls.tell(end);
           if (telling.calls.read() === end) telling.calls.markTold(end);
         } catch (error) {
-          const wait = options.retryMs[attempt];
-          options.onFailed(error, { key, end, attempt, final: wait == null });
+          // The change went on while this try ran: what it says now is told at once, with its own tries.
+          const wentOn = telling.calls.read() !== end;
+          const wait = TIER_REQUEST_TELL_RETRY_MS[attempt];
+          options.onFailed(error, { key, end, attempt, final: !wentOn && wait == null });
+          if (wentOn) continue;
           attempt += 1;
           if (wait == null) return;
           await waitOrWake(telling, wait);

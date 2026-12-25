@@ -7,6 +7,7 @@ import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
   cloudTierRequestOfCard,
+  cloudTierRequestReportOfJob,
   isCloudTierRequestClosed,
   isCloudTierRequestCurrent,
   type CloudTierRequest,
@@ -239,9 +240,9 @@ function useTierRequestAnswer(input: {
     rememberDismissed(request.requestId);
     setError(null);
   };
-  /** The change started: the card says so for every surface at once. What runs it tells a wait and the end, again when this fails. */
+  /** The change started: the card says so for every surface at once. A wait and the end are told by what runs the change (`cloudTierRequestReportOfJob`). */
   const started = async (job: CloudLaneJobSnapshot): Promise<void> => {
-    if (!cloudTierRequestAnswersAvailable()) return;
+    if (!cloudTierRequestAnswersAvailable() || cloudTierRequestReportOfJob(job)) return;
     try {
       await send(job.timing);
     } catch (startError) {

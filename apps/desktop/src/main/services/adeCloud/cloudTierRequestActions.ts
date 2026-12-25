@@ -74,6 +74,13 @@ function oneAtATime<T>(key: string, run: () => Promise<T>): Promise<T> {
  */
 const dismissalsOnTheWay = new Map<string, { heard: boolean }>();
 
+/**
+ * What the agent was told that its card doesn't say, by chat and request: a
+ * new emit of the card would hide that the person wrote since
+ * (`standingAnswer`). The card's next emit writes it.
+ */
+const toldOffCard = new Map<string, string>();
+
 type AskedTierRequest = AdeCardRead & { request: CloudTierRequest };
 
 /** The chat's requests for one computer, oldest first, without the ones another request or answer closed. */
@@ -239,10 +246,13 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           // Nor does a change that stopped when they kept the size since: it has its size, and the agent knows the no.
           if (answeredBefore?.answer === "dismiss" && (outcome === "failed" || outcome === "cancelled")) return null;
           const told = cloudTierRequestToldKey(answer, outcome);
-          const toldBefore = cloudTierRequestToldOfCard(card);
+          const toldBefore = toldOffCard.get(requestKey) ?? cloudTierRequestToldOfCard(card);
           if (toldBefore === told) return null;
           const message = cloudTierRequestAgentMessage(request, { answer, outcome, error, keptTarget });
-          const mark = (toldNow: string | null) => postCard(chatSessionId, buildCloudTierRequestAnsweredCard(card, request, { answer, outcome, error, keptTarget, told: toldNow }));
+          const mark = async (toldNow: string | null) => {
+            await postCard(chatSessionId, buildCloudTierRequestAnsweredCard(card, request, { answer, outcome, error, keptTarget, told: toldNow }));
+            toldOffCard.delete(requestKey);
+          };
           // One answer covers every card of the chat that still asks about this computer.
           const closeOthers = async () => {
             if (answeredBefore) return;
@@ -250,15 +260,19 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           };
           // The change restarted this chat's own computer and the person already wrote here since: no stale
           // "Sends next" wake then, a quiet notice for them instead.
-          const alreadyResumed = outcome === "online" && request.ownComputer === true
+          const alreadyResumed = outcome === "online" && request.ownComputer === true && deps.approvals?.noteForNextTurn !== undefined
             && await deps.approvals?.chatResumedSince?.(chatSessionId, card.createdAt ?? null).catch(() => false) === true;
           const deliver = (message.via === "wake" && !alreadyResumed ? deps.approvals?.tellAgent : deps.approvals?.noteForNextTurn) ?? null;
-          // Shown at once. "Told" is written after the send, or a crash between the two would leave the agent waiting for good.
-          await mark(toldBefore);
+          // Shown at once, unless the card says it already (a try again). "Told" is written after the send, or a crash
+          // between the two would leave the agent waiting for good.
+          if (outcome || answeredBefore?.answer !== answer) await mark(toldBefore);
           await closeOthers();
           const markTold = () => oneAtATime(chatSessionId, async () => {
             // A new emit of the card starts "the person wrote since" over (`standingAnswer`): what they wrote meanwhile stays the newest.
-            if (!outcome && (await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT)).some((entry) => entry.card.cardId === card.cardId && entry.personWroteSince)) return;
+            if (!outcome && (await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT)).some((entry) => entry.card.cardId === card.cardId && entry.personWroteSince)) {
+              toldOffCard.set(requestKey, told);
+              return;
+            }
             await mark(told);
           }).catch((markError: unknown) => {
             // It may then hear it twice; that is better than never.

@@ -1277,7 +1277,12 @@ describe("ADE Cloud agent actions: approvals", () => {
     );
     // What the card says was told while the agent is being told: a crash then must leave it untold.
     const saidToldMeanwhile: Array<string | null> = [];
-    const tellAgent = vi.fn(async () => { saidToldMeanwhile.push(cloudTierRequestToldOfCard(storedCard)); });
+    let writesMeanwhile = false;
+    let personWroteSince = false;
+    const tellAgent = vi.fn(async () => {
+      saidToldMeanwhile.push(cloudTierRequestToldOfCard(storedCard));
+      personWroteSince = writesMeanwhile;
+    });
     const notices: string[] = [];
     const notes: string[] = [];
     let noteFailed = false;
@@ -1296,8 +1301,11 @@ describe("ADE Cloud agent actions: approvals", () => {
           }
           notes.push(note);
         },
-        readCards: async () => [{ card: storedCard, personWroteSince: false }],
-        postCard: async (_id, card) => { storedCard = card; },
+        readCards: async () => [{ card: storedCard, personWroteSince }],
+        postCard: async (_id, card) => {
+          storedCard = card;
+          personWroteSince = false;
+        },
         tellAgent,
         chatResumedSince: async () => true,
       },
@@ -1339,6 +1347,17 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(tellAgent).toHaveBeenCalledTimes(1);
     expect(saidToldMeanwhile).toEqual([null]);
     expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
+
+    // Two screens keep the size while the person writes: the agent is told once, and what they wrote stays the newest.
+    storedCard = buildCloudTierRequestCard(
+      { requestId: "req_two_screens", instanceId: "inst_1", computerName: "DAEX Cloud Approval Flow", fromSizeId: "medium", toSizeId: "xlarge", toLabel: "X-Large", reason: "Needs more memory", chatSessionId: "chat_1" },
+      { from: "Medium", rate: "2×" },
+    );
+    writesMeanwhile = true;
+    const keep = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_two_screens", answer: "dismiss" });
+    await expect(Promise.all([keep(), keep()])).resolves.toEqual([{ answered: true, toldAgent: true }, { answered: true, toldAgent: false }]);
+    expect(tellAgent).toHaveBeenCalledTimes(2);
+    expect(personWroteSince).toBe(true);
   });
 
   it("keeps one open size request per computer, and lets one answer end them all", async () => {
