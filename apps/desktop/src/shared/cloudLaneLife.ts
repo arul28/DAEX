@@ -11,7 +11,7 @@
 
 import type { CloudMacPhase } from "./cloudMac";
 import type { AdeCardPayload } from "./adeCard";
-import type { CloudTierId } from "./cloudTiers";
+import { cloudSizeFields, cloudSizeOfFields, isCloudTierId, type CloudOwnSizeId, type CloudSizeId, type CloudTierId } from "./cloudTiers";
 import type { CloudLaneWithoutComputer } from "./cloudLaneLaunch";
 import type { ChatLaunchStageStatus } from "./types/chatLaunch";
 import type { OpenProjectBinding } from "./types/core";
@@ -279,8 +279,20 @@ export type CloudLaneJobSnapshot = {
   /** The lane's name: the computer keeps (or a moved one gets) this name. */
   laneName: string;
   projectOrigin: string | null;
+  /** The size it had: its tier, or null with its own id in `fromShapeId` when it has none. */
   fromSizeId: CloudTierId | null;
+  fromShapeId?: CloudOwnSizeId | null;
+  /** The size it gets: its tier, or the nearest one beside its own id in `toShapeId`. Read them with `cloudLaneJobSizes`. */
   toSizeId: CloudTierId;
+  toShapeId?: CloudOwnSizeId | null;
+  /**
+   * A move that failed after the old computer was gone: the new one has the
+   * lane's files and stays (`CloudMoveRecord.sourceDeleted`). `machineKey` is
+   * how the person opens it; null while it never came online.
+   */
+  keptTarget?: { instanceId: string; machineKey: string | null } | null;
+  /** A move that stopped, while the server still undoes it (`cloudMoveStillUndoing`): it runs, and can't be cancelled. */
+  undoing?: boolean;
   phase: CloudLaneJobPhase;
   stages: CloudLaneJobStage[];
   error: string | null;
@@ -305,10 +317,46 @@ export type CloudLaneJobSnapshot = {
   dismissedAt?: string | null;
 };
 
+/** The sizes a job changes between, as the app names one; `from` is null when it isn't known. */
+export function cloudLaneJobSizes(job: Pick<CloudLaneJobSnapshot, "fromSizeId" | "fromShapeId" | "toSizeId" | "toShapeId">): { from: CloudSizeId | null; to: CloudSizeId } {
+  return {
+    from: cloudSizeOfFields({ sizeId: job.fromSizeId, shapeId: job.fromShapeId }),
+    to: cloudSizeOfFields({ sizeId: job.toSizeId, shapeId: job.toShapeId }) ?? job.toSizeId,
+  };
+}
+
+/** Those sizes as a job's record holds them, so an app that knows only tiers still reads one. */
+export function cloudLaneJobSizeFields(from: CloudSizeId | null, to: CloudSizeId): Pick<CloudLaneJobSnapshot, "fromSizeId" | "fromShapeId" | "toSizeId" | "toShapeId"> {
+  const target = cloudSizeFields(to);
+  return {
+    fromSizeId: isCloudTierId(from) ? from : null,
+    ...(from && !isCloudTierId(from) ? { fromShapeId: from } : {}),
+    toSizeId: target.sizeId,
+    ...(target.shapeId ? { toShapeId: target.shapeId } : {}),
+  };
+}
+
 /** The job still waits for the agent or runs its steps. */
 export function cloudLaneJobIsLive(job: Pick<CloudLaneJobSnapshot, "phase">): boolean {
   return job.phase === "waiting" || job.phase === "running";
 }
+
+/**
+ * A move reads `failed` as soon as it stops, and its undo runs after that
+ * (seconds, or minutes when a computer doesn't answer). Only the undo's end
+ * says which computer the lane is on (`sourceDeleted`, `keptTarget`), so until
+ * then the move still runs: a card closed or a chat told now would miss it. An
+ * older server names no step, so its `failed` is the end.
+ */
+export function cloudMoveStillUndoing(record: { state: string; step?: string }): boolean {
+  return record.state === "failed" && record.step === "undo";
+}
+
+/** What the card says meanwhile. */
+export const CLOUD_MOVE_UNDOING_DETAIL = `The move stopped. ${BRAND.NAME} is cleaning up…`;
+
+/** The server no longer knows a move an app followed (404): nothing says how it ended, so the card stops there. */
+export const CLOUD_MOVE_LOST_MESSAGE = `${BRAND.CLOUD_NAME} lost track of the move. Check the computer's card.`;
 
 /** One change of a computer at a time: a second one (a confirm, a Retry) is refused with this. */
 export const CLOUD_LANE_CHANGE_RUNNING_MESSAGE = "A change is already running for this lane.";
@@ -360,7 +408,8 @@ export type CloudLaneLifeResults = {
 
 export type CloudLaneChangeTierArgs = {
   instanceId: string;
-  sizeId: CloudTierId;
+  /** The new size: a tier, or a size's own id. An older app sends tiers only. */
+  sizeId: CloudSizeId;
   timing: CloudLaneTierTiming;
   /**
    * A resize only: grow the disk to this many GB in the same step. A size
@@ -426,7 +475,8 @@ export function cloudJoinApprovalWaitText(): string {
 
 /** A resize that keeps the size and grows only the disk (the Android pane's Grow the disk). */
 export function cloudLaneJobGrowsDiskOnly(job: CloudLaneJobSnapshot): job is CloudLaneJobSnapshot & { diskGb: number } {
-  return job.kind === "resize" && job.fromSizeId === job.toSizeId && typeof job.diskGb === "number" && job.diskGb > 0;
+  const { from, to } = cloudLaneJobSizes(job);
+  return job.kind === "resize" && from === to && typeof job.diskGb === "number" && job.diskGb > 0;
 }
 
 // ---------------------------------------------------------------------------

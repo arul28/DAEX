@@ -33,7 +33,7 @@ import {
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf } from "../../../../shared/cloudAdPriceWords";
-import { cloudTiers } from "../../../../shared/cloudTiers";
+import { cloudSizeShortLabel, cloudTiers } from "../../../../shared/cloudTiers";
 import { resolveSettingsHash } from "../../../../shared/settingsManifest";
 import { useLocation } from "react-router-dom";
 import { ipcErrorMessage } from "../../../lib/format";
@@ -791,7 +791,7 @@ function LaneTable({
               </span>
               <span className="adecd-tsize">
                 {lane.isMac ? <>Mac{lane.rateLabel ? <em className="kit-num">{lane.rateLabel}</em> : null}</>
-                  : lane.tier ? <>{lane.tier.label}<em className="kit-num">{lane.rateLabel}</em></> : "—"}
+                  : lane.tier ? <>{cloudSizeShortLabel(lane.tier)}<em className="kit-num">{lane.rateLabel}</em></> : "—"}
               </span>
               {status ? (
                 <span className="adecd-state" data-state={status.state} title={status.title ?? undefined}><i />{status.label}</span>

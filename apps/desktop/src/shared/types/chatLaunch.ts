@@ -160,7 +160,7 @@ export type ChatLaunchCloudRefusal = {
 export type ChatLaunchCloudState = {
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
-  /** The computer's size by its own id when it has no tier (setup needed 16 GB); `sizeId` is then the tier nearest to it. */
+  /** The computer's size by its own id when it has no tier (picked, or its setup needed 16 GB); `sizeId` is then the tier nearest to it. */
   shapeId?: string;
   /** How the size was chosen (`CloudLaunchSizeChoice`); absent is `picked`. */
   sizeChoice?: "default" | "picked";
@@ -506,8 +506,10 @@ export type ChatLaunchArgs = {
 };
 
 export type ChatLaunchCloudTarget = {
-  /** The size, as `cloudTiers` names it: `small`, `medium`, `large` or `xlarge`. */
+  /** The size's tier: `small`, `medium`, `large` or `xlarge`; the nearest one when it has none. */
   sizeId: string;
+  /** The size's own id when it has no tier (`cloudSizeFields`): it wins over `sizeId`. */
+  shapeId?: string;
   /**
    * How it was chosen (`CloudLaunchSizeChoice`): `default` when nobody picked
    * one for this launch, so ADE may move it up when its setup needs

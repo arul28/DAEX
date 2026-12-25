@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { savedChatsMachineKey, type CloudChatComputer } from "../../../shared/cloudSavedChats";
 import { CLOUD_KEPT_LANE_FATE, cloudComputerFateSentence, type CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
-import { cloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeNameOf, cloudSizeOfFields, isCloudTierId, type CloudSizeId, type CloudTierId } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { sameRepository } from "../../../shared/repositoryAliases";
@@ -235,9 +235,24 @@ export function cloudLaneWithoutComputerBranch(kept: CloudLaneWithoutComputer | 
  */
 export const CLOUD_QUEUE_SIZE_ID: CloudTierId = "small";
 
-/** A tier's name as the account's catalog gives it ("Small"). */
-export function cloudTierLabel(account: CloudAccountState | null | undefined, id: CloudTierId): string {
-  return cloudTier(cloudCatalogOf(account), id)?.label ?? `${id.slice(0, 1).toUpperCase()}${id.slice(1)}`;
+/**
+ * The size a kept lane's last computer had, which the message that continues
+ * one of its chats makes again; null for a Mac's lane, or when an older server
+ * doesn't say.
+ */
+export function cloudKeptLaneSize(kept: CloudLaneWithoutComputer | null): CloudSizeId | null {
+  return cloudSizeOfFields(kept);
+}
+
+/** That size when the message must name it to get it again: one with no tier. The server makes a tier again by itself. */
+export function cloudKeptLaneSizeToAsk(kept: CloudLaneWithoutComputer | null): CloudSizeId | null {
+  const size = cloudKeptLaneSize(kept);
+  return isCloudTierId(size) ? null : size;
+}
+
+/** A size's name as the account's catalog gives it ("Small", "Standard 16 GB"). */
+export function cloudTierLabel(account: CloudAccountState | null | undefined, id: CloudSizeId): string {
+  return cloudSizeNameOf(cloudCatalogOf(account), id);
 }
 
 /**

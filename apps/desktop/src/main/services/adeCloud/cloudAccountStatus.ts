@@ -20,7 +20,7 @@ import {
   type CloudPlanId,
 } from "../../../shared/adeCloud";
 import { cloudLaneStartBlock, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
-import { cloudHoursOnSizesLine, cloudTierOfMachine, cloudTierUsesHours, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudHoursOnSizesLine, cloudOfferedSize, cloudSizeListLabel, cloudTierOfMachine, cloudTierUsesHours, cloudTiers, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
   cloudAdsSentence,
@@ -91,9 +91,9 @@ export type CloudStatusComputer = {
   name: string | null;
   machineKey: string | null;
   lane: { id: string; name: string; projectOrigin: string | null } | null;
-  /** The ADE Cloud lane size it runs at, or null at a size the lane sizes don't cover (an older computer). */
-  size: { id: CloudTierId; label: string } | null;
-  /** "Large · full computer · 4 CPU · 8 GB" (the lane size), else what the computer is. */
+  /** The size it runs at (offered for new lanes or not), or null at one the catalog doesn't list. */
+  size: { id: CloudSizeId; label: string } | null;
+  /** "Large · full computer · 4 CPU · 8 GB", "Standard · 4 CPU · 16 GB", else what the computer is. */
   sizeLabel: string;
   /** Hours of the plan per hour awake, from the account's catalog. */
   hoursRate: number | null;
@@ -238,12 +238,14 @@ export type CloudAccountStatus = {
   /** True when `lanesComputerDeleted` came from only the newest saved chats: a lane known only from older ones can be missing. */
   lanesComputerDeletedPartial?: boolean;
   /**
-   * The lane sizes ADE Cloud offers now, Small first; rates are the catalog's
-   * (hours of the plan per hour awake: 0 for Small, which never uses hours).
+   * The sizes DAEX Cloud offers now, Standard first and smallest first; rates
+   * are the catalog's (hours of the plan per hour awake: 0 for Small, which
+   * never uses hours). `shapeId` is the size's own id, `diskMaxGb` how far its
+   * disk may grow (null from an older server).
    */
-  sizes: Array<{ id: CloudTierId; label: string; kind: "standard" | "full"; cpu: number; memoryGb: number; hoursRate: number; usesHours: boolean; isDefault: boolean }>;
+  sizes: Array<{ id: CloudSizeId; shapeId: string; diskMaxGb: number | null; label: string; kind: "standard" | "full"; cpu: number; memoryGb: number; hoursRate: number; usesHours: boolean; isDefault: boolean }>;
   /** The size a new lane starts with when none is named; null when this ADE can't read the person's saved choice. */
-  defaultSize: CloudTierId | null;
+  defaultSize: CloudSizeId | null;
   /** A plain sentence when part of the picture couldn't be read, else null. */
   message: string | null;
   /**
@@ -269,7 +271,7 @@ export type CloudStatusPricing = {
     setting: string;
   };
   /** Each size's price a hour: "8 credits an hour with ads · 10 with no ads". */
-  sizes: Array<{ id: CloudTierId; price: string }>;
+  sizes: Array<{ id: CloudSizeId; price: string }>;
   /** Each computer's price now, and why it has the full price while ads are on. */
   computers: Array<{ instanceId: string; now: "ad" | "full"; price: string; creditsPerMinute?: number; reason: string | null; adUntil: string | null }>;
   /** The live iPhone's price now, or null when none runs. */
@@ -353,13 +355,15 @@ export function canStartLaneOf(result: CloudMachinesResult): CloudCanStartLane {
  */
 export function buildCloudAccountStatus(input: {
   result: CloudMachinesResult;
-  defaultSize: CloudTierId | null;
+  defaultSize: CloudSizeId | null;
 }): CloudAccountStatus {
-  const { result, defaultSize } = input;
+  const { result } = input;
   const canStartLane = canStartLaneOf(result);
   const account = result.state === "ok" ? result.account : null;
   const catalog = cloudCatalogOf(account);
   const tiers = cloudTiers(catalog);
+  const allSizes = cloudAllSizes(catalog);
+  const defaultSize = input.defaultSize && (cloudOfferedSize(catalog, input.defaultSize)?.id ?? null);
   const deletesAt = new Map((account?.dueForDeletion ?? []).map((entry) => [entry.instanceId, new Date(entry.deletesAt).toISOString()]));
   const offer = cloudMacOfferOf(account);
   const ad = offer?.adCreditMilliPerMinute;
@@ -396,7 +400,7 @@ export function buildCloudAccountStatus(input: {
         ...(box.signedOut ? { signedOut: true as const } : {}),
       };
     }
-    const tier = cloudTierOfMachine(box, tiers);
+    const tier = cloudTierOfMachine(box, allSizes);
     return {
       instanceId: box.instanceId,
       name: box.name,
@@ -404,9 +408,7 @@ export function buildCloudAccountStatus(input: {
       lane: box.lane ? { id: box.lane.laneId, name: box.lane.laneName, projectOrigin: box.lane.projectOrigin } : null,
       size: tier ? { id: tier.id, label: tier.label } : null,
       // The lane size's own name: the older shape names call a full 4 CPU / 8 GB "Medium".
-      sizeLabel: tier
-        ? `${tier.label} · ${tier.type === "vm" ? "full computer" : "standard"} · ${tier.cpu} CPU · ${tier.memoryGb} GB`
-        : describeCloudMachineSize(box, catalog),
+      sizeLabel: tier ? cloudSizeListLabel(tier) : describeCloudMachineSize(box, catalog),
       hoursRate: tier ? tier.multiplierMilli / 1000 : box.hoursRate,
       state: box.state,
       lastUsedAt: box.lastActiveAtMs != null ? new Date(box.lastActiveAtMs).toISOString() : null,
@@ -490,10 +492,12 @@ export function buildCloudAccountStatus(input: {
     lanes,
     sizes: tiers.map((tier) => ({
       id: tier.id,
+      shapeId: tier.shapeId,
       label: tier.label,
       kind: tier.type === "vm" ? "full" as const : "standard" as const,
       cpu: tier.cpu,
       memoryGb: tier.memoryGb,
+      diskMaxGb: tier.diskMaxGb,
       hoursRate: tier.multiplierMilli / 1000,
       usesHours: cloudTierUsesHours(tier),
       isDefault: tier.id === defaultSize,

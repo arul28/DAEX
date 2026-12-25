@@ -141,9 +141,10 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, `owedDeletes.ts`, and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
-account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
-`cloudMentions.ts` (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`),
-`cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`,
+account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts` (the
+size model every surface reads), `cloudMentions.ts` (`@cloud:linux`,
+`@cloud:linux?size=<tier>`, `@cloud:mac`),
+`cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`, `cloudMoveFit.ts`,
 `cloudTierRequest.ts`.
 
 UI: `renderer/components/settings/cloudDashboard/*`,
@@ -437,7 +438,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   [Chat > DAEX Cloud lanes](../chat/README.md#daex-cloud-lanes).
 - **The composer**: one DAEX Cloud row in "Run on"; a size button (default
   `cloudDefaultTier`, Small). A size pick there, or in the new lane dialog,
-  saves `cloudDefaultTier`, as the Linux | Mac pick saves `cloudDefaultOs`; a
+  saves `cloudDefaultTier` (a tier, or the size's own id when it has none; an
+  app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`; a
   Linear batch and a deleted computer's banner keep their own pick. Send turns
   off when the account is out of credits,
   at its computer limit, or the disk is full.
@@ -532,7 +534,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   Recently deleted for 30 days. A subagent that can be in another project of that
   computer (another repository or lane) keeps a delete of its own, which that project
   does when it next opens (`finishEdit`). One on another cloud computer that is still
-  there goes on. An undo works until a computer has read the delete (`taken_at`),
+  there, or on the person's own machine without the chat, goes on (`subagentsElsewhere`). An undo works until a computer has read the delete (`taken_at`),
   whichever computer it waits for. Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
@@ -544,7 +546,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   also one that keeps its old computer: there a delete is for both, since the old one has the
   chat on its disk too. An edit that waits there already stays: of each
   value the newer one counts, a title and a Workstream Group apart, and a delete counts
-  (`handOverEditsSql`). Fix this server forward
+  (`handOverEditsSql`). Each goes over once (`handed_to`), and a new computer that is on is told to
+  read them (`tellNewComputerOfEdits`). Fix this server forward
   rather than rolling it back past `0142`: an older one lists the chats that are
   waiting to be deleted again.
 
@@ -700,6 +703,25 @@ Medium-hour; the person sees credits.
   the four rows, else Small, as apps in use say. The DAEX Cloud iPhone draws one credit a minute,
   charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
+- **How apps show sizes** (`shared/cloudTiers.ts`): two kinds, **Standard**
+  (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
+  Windows VM), each a row of steps from least to most memory
+  (`cloudSizeKinds`). `CloudSizeStepper.tsx` draws them everywhere a size is
+  picked: the kind, then ◀ ▶ (or the arrow keys) through its steps, with each
+  step's CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
+  size appears when the server lists it and nothing in an app names one. A
+  server from before `id` and `offered` lists its four rows, which give the same
+  two kinds with two steps each.
+  - An app holds a size as one word (`CloudSizeId`): the tier when it has one,
+    else the size's own id (`c-4x16`). A request carries both fields the server
+    reads (`cloudSizeFields`): `sizeId`, the nearest tier for a server or app
+    that knows only tiers, and `shapeId` when the size has no tier.
+  - A computer at a size nobody can pick any more (`legacy`, or not listed)
+    still shows its real CPU, memory and rate, and is never offered again.
+  - A borrowed computer (runner), `@DAEX Cloud` in a message and a device source
+    stay on the four tiers.
+  - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
+    `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. A computer whose disk is over its
   size's maximum (from before the maximum came down) keeps it: it can't grow
@@ -2536,9 +2558,27 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
 
 ### A new lane
 
-- `daex chat create --machine cloud [--size small|medium|large|xlarge] --prompt
-  "..."` makes one computer for one new lane and starts the chat there; no `--size`
-  uses `CLOUD_DEFAULT_TIER_SETTING_KEY`, else Small.
+- `daex chat create --machine cloud [--type standard|full] [--memory <GB>]
+  --prompt "..."` makes one computer for one new lane and starts the chat there;
+  no size uses `CLOUD_DEFAULT_TIER_SETTING_KEY`, else Small. `--type` alone is that
+  kind's smallest size; `--memory` alone is the cheapest size with that much.
+  `--size small|medium|large|xlarge` names one of the four sizes with a name,
+  `--shape <id>` any size exactly (`daex cloud status` lists them), and two ways of
+  naming a size in one command are refused. The CLI sends one word and the machine that starts the lane
+  reads it against the live list (`cloudSizeWordOf`, `cloudSizeOfWord`). On a chat,
+  `--type` also takes the chat's own type, so there it is a size only with a kind's
+  name. DAEX MCP takes them on `chat_start` and `lanes_create` as `cloud_type` and
+  `memory_gb`.
+- `daex cloud resize <machine>` takes the same flags, and they mean the same:
+  `--size large` is the size Large, 4 CPU and 8 GB. Asked for memory or a kind, it
+  never picks fewer CPUs than the computer has while a size with as many fits.
+  Its older spellings, `--shape large`, `--shape 4x8`, `--size 4x8` and a bare
+  `resize <machine> large`, stay what they were before the sizes had names: CPU and
+  memory of the computer's own kind, where Large was 4 CPU and 16 GB
+  (`cloudOlderShapeId`). They go to the machine as `shape`, a size's name as `size`,
+  so an older command never lowers an X-Large to 8 GB. When a size change does lower
+  the memory, the approval card, the agent's request, the change card and the
+  command's answer say so (`cloudMemoryDownText`).
 - `daex chat launch --machine cloud` (from the pushed branch; `--on
   uncommitted|local`, `--lane`, `--project`, `--clone` refused; a Linear issue
   must be whole JSON).
@@ -3012,7 +3052,9 @@ never a pin.
     copies, not by the disk (`moveFit.ts`): the files its last usage report
     counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
     maximum. No report from its last time awake, or no room, refuses with the
-    numbers, the sizes that fit and Clear caches. The report can be old, so after
+    numbers, the sizes that fit and Clear caches. The desktop and web size picker says
+    the same before the click (`shared/cloudMoveFit.ts`), except for a report that
+    is too old, which only the server knows. The report can be old, so after
     the wake, before any chat stops, the `fit` step measures the files that would
     be copied and the free disk of the new computer; no room there undoes the
     move: the new computer goes and the old one stays as it was, awake. The size
@@ -3041,8 +3083,22 @@ never a pin.
   - An undone move deletes its new computer. While the provider refuses that delete
     the computer is stopped, gone from every list and free, and the minute sweep
     tries again until it goes (`markDeleteOwed`, as for a cancelled start).
-- **An agent asks**: `daex cloud resize --request --size large --reason "..."`
-  (`cloud.tier_request`) posts a card; the person answers above the prompt box;
+- **A failed move that kept its new computer** (`keepTarget`: the old one is
+  gone) offers **Open the new computer** in place of Retry
+  (`openKeptMoveTarget`): it connects that computer and opens the lane there, or
+  opens Settings › DAEX Cloud when this app doesn't know it. The server says
+  `failed` before its undo ends, and only that end says which computer the lane is
+  on, so until then the change still runs for the card and the asking chat
+  (`cloudMoveStillUndoing`).
+- **The app only follows a server's move.** The server deletes the old computer, or
+  the new one when it undoes the move; the app never deletes either. After a
+  relaunch it reads the move by its id and goes on from what the server says. A move
+  the server undid leaves the job on the old computer, and Retry starts a new move
+  from it (`cloudLaneLife.ts`, `CloudMoveUndone`). One the server no longer knows
+  ends as failed. DAEX on the web tells the asking chat of a move that ended with no tab
+  open once, when the next one lists it (`createWebToldEnds`).
+- **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`
+  (`--type`, `--shape` and `--size` work too; `cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
   user-only), and the outcome is told to the agent (`tellRequestingChat`,
   `createTierRequestTelling`). An unwatched agent cannot resize.
@@ -3052,6 +3108,8 @@ never a pin.
   that computer. A no, or a yes whose change hasn't ended, stands for a repeat of
   that size for a day or until the person writes in the chat: the agent gets that
   answer and no card is posted.
+  The card's size rows hold the exact size: a tier, or a size's own id
+  (`vm-2x8`), which an app that knows only the four tiers refuses.
 
 ### Lanes, chats and saved work from the CLI
 

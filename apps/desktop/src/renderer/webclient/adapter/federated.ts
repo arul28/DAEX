@@ -49,7 +49,7 @@ import { runAdeCloudAccountCall, type AdeCloudAccountCallFn } from "../../../sha
 import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
 import type { AdeCloudBridge } from "../../../shared/adeCloud/chatQueue";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer, type CloudChatSendRequest } from "../../../shared/adeCloudMachine";
-import { isCloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeIdOf, cloudSizeRequest } from "../../../shared/cloudTiers";
 import { CloudApiError, bumpSharedCloudWriteEpoch, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode, type CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
@@ -1617,7 +1617,7 @@ export function createFederatedWebAdapter({
       const provider = field(request.provider, 64);
       const modelId = field(request.modelId, 256);
       const settings = cloudChatMessageSettingsOf(request.settings);
-      const sizeId = isCloudTierId(request.sizeId) ? request.sizeId : null;
+      const size = cloudSizeIdOf(request.sizeId);
       try {
         const api = cloudApiOrThrow();
         const result = await api.sendChatMessage(machineKey, chatId, {
@@ -1626,7 +1626,7 @@ export function createFederatedWebAdapter({
           ...(provider ? { provider } : {}),
           ...(modelId ? { modelId } : {}),
           ...(settings ? { settings } : {}),
-          ...(sizeId ? { sizeId } : {}),
+          ...(size ? cloudSizeRequest(size) : {}),
         });
         const dropped = await droppedControlsAnswer(api, { machineKey, chatId, messageId, settings }, result, (event, meta) => console.warn(`[cloud] ${event}`, meta));
         if (dropped) return dropped;

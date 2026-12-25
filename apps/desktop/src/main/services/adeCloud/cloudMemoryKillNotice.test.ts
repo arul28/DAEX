@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
-import { CLOUD_MEMORY_STEPS } from "../../../shared/cloudTiers";
+import { cloudCatalogOf } from "../../../shared/adeCloud";
+import { cloudOfferableSizes, cloudSizeOfWord, cloudSizeWithMoreMemory, cloudSizeWordOf, cloudTiers } from "../../../shared/cloudTiers";
 import { cloudMemoryKillResizeHint, shellResultLooksKilled } from "./cloudMemoryKillNotice";
 
 // Whether a killed shell command waits for the memory guard's report: a miss
@@ -22,31 +22,29 @@ describe("shellResultLooksKilled", () => {
   });
 });
 
-// The size an agent is told to ask the person for: the command must be one
-// `cloud.tier_request` takes today, and a standard computer's next step isn't
-// a full one at four times the credits unless the line says so.
+// The size an agent is told to ask the person for: the command must name one
+// the request then takes, and a standard computer's next step isn't a full one
+// at several times the credits unless the line says so.
 describe("cloudMemoryKillResizeHint", () => {
-  it.each<[string, number, "default" | "vm", string | null, boolean]>([
-    ["a Small", 3.8, "default", "medium", false],
-    ["a Medium, whose next step a card can't ask for yet", 7.7, "default", "xlarge", true],
-    ["a standard 16 GB computer", 15.6, "default", null, false],
-    ["a standard 32 GB computer", 31.3, "default", null, false],
-    ["a full 8 GB computer", 7.8, "vm", "xlarge", false],
-    ["an X-Large", 15.7, "vm", null, false],
-  ])("%s", (_label, memoryGb, type, size, saysFullComputer) => {
+  it.each<[string, number, "default" | "vm"]>([
+    ["a Small", 3.8, "default"],
+    ["a Medium", 7.7, "default"],
+    ["a standard 16 GB computer", 15.6, "default"],
+    ["a standard 32 GB computer", 31.3, "default"],
+    ["a full 8 GB computer", 7.8, "vm"],
+    ["an X-Large", 15.7, "vm"],
+    ["a full 32 GB computer", 31.3, "vm"],
+  ])("%s asks for the next size there is, on today's sizes and once the server offers every one", (_label, memoryGb, type) => {
+    const today = cloudCatalogOf(null);
+    const offerable = new Set(cloudOfferableSizes(today).map((size) => size.shapeId as string));
+    const every = { ...today, sizes: today.sizes.map((size) => ({ ...size, offered: offerable.has(size.id!) })) };
     const hint = cloudMemoryKillResizeHint(memoryGb, type);
-    expect(/--size (\S+)/.exec(hint)?.[1] ?? null).toBe(size);
-    expect(hint.includes("is a full computer")).toBe(saysFullComputer);
-    if (!size) expect(hint).toMatch(/no bigger size to ask for/);
-  });
-
-  it("steps through the sizes the server has", () => {
-    for (const type of ["default", "vm"] as const) {
-      const current = cloudCatalog({ pro: true, max: true }).sizes.filter((size) => size.type === type);
-      for (const { size, memoryGb } of CLOUD_MEMORY_STEPS[type]) {
-        expect(current.find((entry) => (entry.tier ?? entry.id) === size)?.memoryGb).toBe(memoryGb);
-      }
-      expect(Math.max(...CLOUD_MEMORY_STEPS[type].map((step) => step.memoryGb))).toBe(Math.max(...current.map((size) => size.memoryGb)));
+    const asked = /--memory (\d+)/.exec(hint)?.[1] ?? null;
+    for (const catalog of [today, every]) {
+      const next = cloudSizeWithMoreMemory(type, memoryGb, cloudTiers(catalog));
+      expect(asked && (cloudSizeOfWord(catalog, cloudSizeWordOf({ memoryGb: asked }), { type, memoryGb }).size?.id ?? null)).toBe(next?.id ?? null);
+      if (next && next.type !== type) expect(hint).toContain("full computer");
+      if (!next) expect(hint).toMatch(/no bigger size to ask for|doesn't offer one now/);
     }
   });
 });

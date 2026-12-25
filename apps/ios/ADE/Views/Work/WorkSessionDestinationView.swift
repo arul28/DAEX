@@ -1102,6 +1102,10 @@ struct WorkSessionDestinationContent: View {
   /// Memoized child roster merging `chatChildRoster` with `hydratedLaneSubagentSessions`
   /// so streaming updates never rebuild the roster or copy `chatSummaryCache`.
   @State private var mergedChatChildRoster: WorkChatChildRoster?
+  /// A Lead's child chats as their own computers have them now: its footer
+  /// shows their status lines, and the list's copy above stops while a chat
+  /// covers it on a phone.
+  @State private var liveLeadChildren: [String: TerminalSessionSummary] = [:]
 
   var effectiveChatChildRoster: WorkChatChildRoster {
     mergedChatChildRoster ?? chatChildRoster
@@ -3783,6 +3787,7 @@ struct WorkSessionDestinationContent: View {
       },
       onWorkProjectionTick: {
         guard !column.wrappedValue.isRemoteOnlyChat else { return }
+        column.wrappedValue.refreshLiveLeadChildren()
         guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else { return }
         Task { await column.wrappedValue.refreshSessionRowFromLocalStore() }
       },
@@ -4853,6 +4858,7 @@ struct WorkSessionDestinationContent: View {
     chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
+    chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
     chatView.leadPromotion = leadPromotion
     chatView.onMakeLead = makeLead
     chatView.livePillStore = livePillStore
@@ -5138,12 +5144,13 @@ struct WorkSessionDestinationContent: View {
       .eraseToAnyPublisher()
   }
 
-  /// Non-nil only for non-personal remote/foreign chats so local and personal
-  /// chats skip fleet/roster Lead watching completely on every render.
+  /// Non-nil only for non-personal remote/foreign chats, and for a local Lead,
+  /// whose crew may work on other computers, so every other chat skips
+  /// fleet/roster Lead watching completely on every render.
   /// Includes fleet attachment so the watcher restarts if `machineFleet`
   /// attaches after the chat opens.
   private var remoteRosterLeadWatchKey: String? {
-    guard isRemoteOnlyChat, !personalChat else { return nil }
+    guard !personalChat, isRemoteOnlyChat || (session ?? initialSession)?.lead != nil else { return nil }
     return "\(sessionId)|\(syncService.focusedMachineKey ?? "")|\(syncService.machineFleet == nil)"
   }
 
@@ -5188,23 +5195,32 @@ struct WorkSessionDestinationContent: View {
   /// strip an open Lead's identity.
   @MainActor
   private func watchRemoteRosterLead() async {
-    guard isRemoteOnlyChat, !personalChat else { return }
+    guard !personalChat else { return }
     let syncService = syncService
+    let followsOwnRow = isRemoteOnlyChat
     let dedup = WorkLastValueBox<WorkRemoteRosterLeadSnapshot>()
 
     await withTaskGroup(of: Void.self) { group in
       group.addTask { @MainActor in
         for await _ in syncService.$rosterRevision.values {
-          emitRemoteRosterLeadSnapshot(resolvedRemoteRosterLeadSnapshot(), dedup: dedup)
+          if followsOwnRow {
+            emitRemoteRosterLeadSnapshot(resolvedRemoteRosterLeadSnapshot(), dedup: dedup)
+            followRemoteRosterStatusNote()
+          }
+          refreshLiveLeadChildren()
         }
       }
       if let fleet = syncService.machineFleet {
         group.addTask { @MainActor in
           for await machines in fleet.$machines.values {
-            emitRemoteRosterLeadSnapshot(
-              resolvedRemoteRosterLeadSnapshot(fleetMachines: machines),
-              dedup: dedup
-            )
+            if followsOwnRow {
+              emitRemoteRosterLeadSnapshot(
+                resolvedRemoteRosterLeadSnapshot(fleetMachines: machines),
+                dedup: dedup
+              )
+              followRemoteRosterStatusNote(fleetMachines: machines)
+            }
+            refreshLiveLeadChildren(fleetMachines: machines)
           }
         }
       }
@@ -5266,6 +5282,53 @@ struct WorkSessionDestinationContent: View {
       initial.lead = resolved
       session = initial
     }
+  }
+
+  /// The Lead's own status line, for its footer. A saved copy of a sleeping
+  /// computer says nothing new, so only a live row counts.
+  @MainActor
+  private func followRemoteRosterStatusNote(fleetMachines: [MachineFleet.Machine]? = nil) {
+    guard var row = session ?? initialSession, row.lead != nil,
+          let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId, fleetMachines: fleetMachines),
+          !lookup.usesSavedProjects, row.statusNote != lookup.chat.statusNote
+    else { return }
+    row.statusNote = lookup.chat.statusNote
+    session = row
+  }
+
+  /// Reads a Lead's child chats again: the ones the list knows, and the ones
+  /// its transcript started since the list last built.
+  @MainActor
+  func refreshLiveLeadChildren(fleetMachines: [MachineFleet.Machine]? = nil) {
+    guard (session ?? initialSession)?.lead != nil else { return }
+    let known = effectiveChatChildRoster.childrenById
+    let ids = Set(known.keys).union(subagentSnapshots.compactMap(workChatInfoChildSessionId))
+    var next: [String: TerminalSessionSummary] = [:]
+    for id in ids {
+      next[id] = liveChildRow(id: id, known: known[id], fleetMachines: fleetMachines)
+    }
+    guard next != liveLeadChildren else { return }
+    liveLeadChildren = next
+    refreshSubagentSnapshots()
+  }
+
+  /// A child chat's row on its own computer; nil when only a saved copy has it.
+  @MainActor
+  private func liveChildRow(
+    id: String,
+    known: TerminalSessionSummary?,
+    fleetMachines: [MachineFleet.Machine]?
+  ) -> TerminalSessionSummary? {
+    // A folder copied with its `.ade` has chats with the same ids: a child on
+    // another computer never reads this project's row.
+    let isElsewhere = isRemoteOnlyChat || known.map { workParseRemoteLaneId($0.laneId) != nil } == true
+    if !isElsewhere, let row = syncService.localSession(id: id) { return row }
+    guard let lookup = syncService.remoteMachineRosterChatLookup(sessionId: id, fleetMachines: fleetMachines),
+          !lookup.usesSavedProjects
+    else { return nil }
+    var row = lookup.chat.asTerminalSessionSummary(laneName: known?.laneName ?? "")
+    if let known { row.laneId = known.laneId }
+    return row
   }
 
   @MainActor
@@ -5403,6 +5466,7 @@ struct WorkSessionDestinationContent: View {
           fromSavedCloudCopy: lookup.usesSavedProjects
         )
         followRemoteRosterLead(snapshot)
+        followRemoteRosterStatusNote()
       }
     } else if let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
       session = refreshedSession
@@ -5755,7 +5819,7 @@ struct WorkSessionDestinationContent: View {
   @MainActor
   func refreshSubagentSnapshots() {
     let local = buildWorkSubagentSnapshots(from: transcript)
-    let roster = effectiveChatChildRoster
+    let roster = effectiveChatChildRoster.withLiveRows(liveLeadChildren)
     let next = workChatInfoSubagentsWithChildChats(
       mergeWorkSubagentSnapshots(local: local, remote: remoteSubagentSnapshots),
       roster: roster,

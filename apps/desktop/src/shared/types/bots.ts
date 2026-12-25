@@ -14,7 +14,7 @@
  * colours, the avatar states and `defaultBotLookFor`); change both together.
  */
 
-import type { CloudTierId } from "../cloudTiers";
+import type { CloudOwnSizeId, CloudTierId } from "../cloudTiers";
 import type { CtoPersonality } from "./cto";
 import type { ScreenControlState } from "./screenControl";
 
@@ -171,6 +171,8 @@ export type BotHome =
       name?: string | null;
       /** The size the person picked for its computer, for each one made for it. Left out: Small. */
       sizeId?: CloudTierId | null;
+      /** That size's own id when it has no tier (`cloudSizeFields`): it wins over `sizeId`, then the nearest tier. */
+      shapeId?: CloudOwnSizeId | null;
       chosenAt: string;
     };
 
