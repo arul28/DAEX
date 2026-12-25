@@ -1664,20 +1664,20 @@ describe("cloud idle sleep freeze", () => {
     }
   });
 
-  it.each(["", "ask", "look", "slept", "save prepares", "look prepares", "ask prepares"])("lifts the freeze at once when the server refuses the ask or slept the computer after it, opens the relay link and counts a wake, but not for the person's Sleep that came meanwhile (%s)", async (sleepAt) => {
+  it.each(["", "ask", "look", "slept", "save prepares", "look prepares", "ask prepares", "slept prepares"])("lifts the freeze at once when the server refuses the ask or slept the computer after it, opens the relay link and counts a wake, but not for the person's Sleep that came meanwhile (%s)", async (sleepAt) => {
     // The person's Sleep still saves the chats: only its own freeze is there.
     const prepareAt = (step: string): void => { if (sleepAt === `${step} prepares`) freezeCloudComputerForSleep(computer.now()); };
     const computer: ReturnType<typeof idleComputer> = idleComputer({ busyAtLastLook: sleepAt === "look", duringSave: () => prepareAt("save"), duringLastLook: (keepAwake) => { prepareAt("look"); if (sleepAt === "look") keepAwake.watchPersonSleep(); },
       ask: async () => {
-        if (sleepAt === "slept") return await new Promise(() => [0, 1].forEach((ms) => { computer.keepAwake.noteSlept(computer.now() + ms); computer.events.push(`slept ${computer.holds()}`); }));
-        prepareAt("ask");
+        ["slept", "ask"].forEach(prepareAt);
+        if (sleepAt.startsWith("slept")) return await new Promise(() => [0, 1].forEach((ms) => { computer.keepAwake.noteSlept(computer.now() + ms); computer.events.push(`slept ${computer.holds()}`); }));
         if (sleepAt === "ask") computer.keepAwake.watchPersonSleep();
         throw Object.assign(new Error("This computer just got work, so it stays awake for now."), { code: "computer_busy" });
       },
     });
     try {
       await computer.reachIdleStep();
-      if (sleepAt.endsWith("prepares")) return expect([await computer.keepAwake.tick(), cloudFreezeHolds("sleep", computer.now()), computer.holds(), computer.steps().filter((step) => /^(ask|woke)/.test(step))]).toEqual([undefined, true, false, sleepAt === "ask prepares" ? ["ask frozen=true"] : []]);
+      if (sleepAt.endsWith("prepares")) return expect([await computer.keepAwake.tick(), cloudFreezeHolds("sleep", computer.now()), computer.holds(), computer.steps().filter((step) => /^(ask|woke)/.test(step)), await computer.passAwake(minute), await computer.keepAwake.tick(), computer.steps().filter((step) => /^woke/.test(step))]).toEqual([undefined, true, false, /^(ask|slept)/.test(sleepAt) ? ["ask frozen=true"] : [], undefined, undefined, /^(ask|slept)/.test(sleepAt) ? ["woke frozen=false"] : []]);
       expect(computer.holds()).toBe(/ask|look/.test(sleepAt));
       if (sleepAt) return expect(computer.steps().filter((step) => /^(slept|woke|relay resume)/.test(step))).toEqual(sleepAt === "slept" ? ["slept true", "relay resume woke", "woke frozen=false", "slept false"] : []);
       expect(computer.steps().slice(-3)).toEqual(["ask frozen=true", "relay resume refused", "woke frozen=false"]);

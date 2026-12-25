@@ -167,7 +167,7 @@ const CONNECT_RETRY_MS = [3_000, 30_000, 60_000, 5 * 60_000, 15 * 60_000] as con
 const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
 const HANDLE_TRIES = 3;
 const HANDLE_RETRY_MS = 15_000;
-/** The waits for a scout's chat that doesn't open, while texts wait for it. The last one repeats. */
+/** The waits for a scout's chat that doesn't open, while texts wait for it. After the last one the person hears that they didn't go. */
 const HOST_RETRY_MS = [HANDLE_RETRY_MS, 60_000, 5 * 60_000, 15 * 60_000] as const;
 const QUESTION_CHARS = 1_200;
 const MISSED = "I missed your last text. Can you send it again?";
@@ -240,6 +240,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
   let retryHeldTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextHeldRetryAt: number | null = null;
   let snagTimer: ReturnType<typeof setTimeout> | null = null;
   let askTimer: ReturnType<typeof setTimeout> | null = null;
   let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -588,7 +589,14 @@ export function createBotTexting(deps: BotTextingDeps) {
       hostTries = 0;
     } catch (error) {
       logger.warn("bots.text_not_taken", { botId, held: true, tried: 0, error: errorText(error) });
-      if (state.botId === botId) releaseHeldSoon(HOST_RETRY_MS[Math.min(hostTries++, HOST_RETRY_MS.length - 1)]);
+      const [first, ...others] = state.botId === botId ? state.held : [];
+      if (!first) return;
+      const wait = HOST_RETRY_MS[hostTries++];
+      if (wait !== undefined) return releaseHeldSoon(wait);
+      hostTries = 0;
+      state.held = [];
+      for (const { id } of others) markSeen(id);
+      await giveUpOn(botId, first.id);
       return;
     }
     try {
@@ -629,11 +637,13 @@ export function createBotTexting(deps: BotTextingDeps) {
   const stopHeldTimer = (): void => {
     if (retryHeldTimer) clearTimeout(retryHeldTimer);
     retryHeldTimer = null;
+    nextHeldRetryAt = null;
   };
   const releaseHeldSoon = (after: number = HANDLE_RETRY_MS): void => {
-    if (disposed) return;
-    retryHeldTimer ??= setTimeout(() => {
-      retryHeldTimer = null;
+    if (disposed || retryHeldTimer) return;
+    nextHeldRetryAt = now() + after;
+    retryHeldTimer = setTimeout(() => {
+      stopHeldTimer();
       // Texting went off or moved meanwhile: they wait for the line (`connect`).
       if (currentKey && state.botId) void releaseHeld(state.botId);
     }, after);
@@ -1221,10 +1231,12 @@ export function createBotTexting(deps: BotTextingDeps) {
     setUp,
     /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
     hookId: (): string | null => hookId,
-    /** When a held text reply next retries (or soon while one is in flight), so a cloud computer doesn't sleep before it goes out. */
+    /** When a text that waits, in or out, is next tried (soon while a reply is in flight), so a cloud computer doesn't sleep before it goes. */
     nextWakeAt: (): number | null => {
-      if (disposed || !currentKey || !state.outgoing.length) return null;
-      return nextOutgoingRetryAt ?? now() + 1_000;
+      if (disposed || !currentKey) return null;
+      const held = state.held.length ? nextHeldRetryAt : null;
+      if (!state.outgoing.length) return held;
+      return Math.min(nextOutgoingRetryAt ?? now() + 1_000, held ?? Infinity);
     },
     /**
      * `daex scouts text` from the scout's own chat. Null when that chat isn't

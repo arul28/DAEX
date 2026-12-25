@@ -3591,8 +3591,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         return;
       }
       const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
-      // Not for one that still runs with a cleanup's claim on it: it did not sleep.
-      const sleptAt = isRestingStatus(computer.status) && !isMacRow(computer) ? Date.now() : null;
+      // Asleep, or on its way up from that. One that still runs with a cleanup's claim on it did not sleep.
+      const sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : Date.now();
       let updated = false;
       if (!wasAwake) {
         ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));

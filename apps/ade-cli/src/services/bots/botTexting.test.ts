@@ -424,10 +424,11 @@ describe("texting a scout from its home computer", () => {
     scout.line.failHost = true;
     scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
     await vi.advanceTimersByTimeAsync(10 * 60_000);
+    // A cloud computer stays up, or wakes, for the next try.
+    expect(scout.texting().nextWakeAt()! - Date.now()).toBeGreaterThan(0);
     scout.line.failHost = false;
     await vi.advanceTimersByTimeAsync(15 * 60_000);
-    expect(taken().slice(12)).toEqual(["patient"]);
-    expect(scout.words()).toEqual(before);
+    expect([taken().slice(12), scout.words(), scout.texting().nextWakeAt()]).toEqual([["patient"], before, null]);
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

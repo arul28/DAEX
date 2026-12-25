@@ -896,8 +896,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    * Ends the idle sleep's freeze, once: lifted, the relay link open again.
    * `came_work`: work came before the ask, which never went out. Every other
    * end is after the ask (refused, failed, did not sleep, woke) and counts
-   * as a wake. Not when an idle sleep fails while the person's Sleep saves the
-   * chats: it then ends alone, or the door opens in the middle of that save.
+   * as a wake. While the person's Sleep saves the chats, an idle sleep's freeze
+   * ends alone, or the door opens in the middle of that save: a check after it
+   * counts the wake.
    */
   const endFreeze = (why: "came_work" | "refused" | "did_not_sleep" | "woke"): void => {
     const current = freeze;
@@ -907,14 +908,15 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     // An ask still open (its answer lost to the sleep) no longer holds the checks back.
     current.leaveAsk?.();
     liftCloudIdleSleepFreeze(now());
-    const leavesPersonSleep = !current.person && why !== "woke" && personSleepHolds();
+    const leavesPersonSleep = !current.person && personSleepHolds();
     if (current.answered && !leavesPersonSleep) pingsHeldUntil = 0;
     if (current.relayPaused) options.relayLink?.resume(why);
     const askedMsAgo = current.askedAt == null ? null : now() - current.askedAt;
     options.logger?.info("cloud.idle_sleep_freeze_lifted", { why, askedMsAgo });
     if (why === "did_not_sleep") options.logger?.warn("cloud.idle_sleep_did_not_happen", { askedMsAgo, askOpen: sleepAskedAt != null });
-    if (leavesPersonSleep) askedToSleep = false;
-    else if (why !== "came_work") woke(now(), why === "woke");
+    if (why === "came_work") return;
+    if (leavesPersonSleep) askedToSleep = true;
+    else woke(now(), why === "woke");
   };
 
   /**
@@ -1334,7 +1336,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // and may have ended again (`woke`): the computer then gets its full idle wait.
       if (disposed || freeze || !askedToSleep) return;
       if (personSleepHolds()) {
-        askedToSleep = false;
+        askedToSleep = rest.slept();
         return;
       }
       if (rest.slept()) {
@@ -1386,6 +1388,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // The person's Sleep began during the look: it sleeps the computer, after its own save.
       if (personSleepHolds()) {
         endFreeze("came_work");
+        askedToSleep = false;
         return;
       }
       // Nothing came: devices stop reaching it directly, and send through the account.
@@ -1588,8 +1591,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         // From the ask on, the freeze's watch reads the clocks and asks the server (a step of the wall clock reads the same).
         if (gapWake && !(freeze.watch && options.readSleepState)) endFreeze("woke");
       } else if (askedToSleep || gapWake) {
-        // A wake: messages queued while it slept go now (`cloudChatMessageQueue.ts`).
-        woke(at, gapWake);
+        // A wake: messages queued while it slept go now (`cloudChatMessageQueue.ts`), or after the person's Sleep that began since.
+        if (personSleepHolds()) askedToSleep = true;
+        else woke(at, gapWake);
       }
       lastTickAt = at;
       noteHeldReasons(state.reasons, at);
