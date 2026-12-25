@@ -2,27 +2,30 @@
 # Prints what an ADE release needs to ship, and whether main's CI lets it tag.
 #
 #   bash scripts/release-tools/scope.sh
-#   bash scripts/release-tools/scope.sh --paths <surface>
+#   bash scripts/release-tools/scope.sh --log <surface> <baseline commit>
 #
 # Read-only. Prints one block per tier plus the ci-pass state of origin/main.
-# With --paths it prints only the git paths that deploy a Cloudflare surface.
-set -uo pipefail
+# With --log it lists the commits that a Cloudflare surface has not deployed.
+set -ufo pipefail   # -f: the paths below hold * for git, not for the shell
 REPO="${GH_REPO:-arul28/DAEX}"
-
-git fetch origin --tags --prune -q
 
 # A surface's inputs are its filter in main's deploy-web.yml, one per line.
 surface_paths() {
   git show origin/main:.github/workflows/deploy-web.yml | awk -v surface="$1:" '
-    inside && $1 == "-" { gsub(/"/, "", $2); print ":(glob)" $2; next }
-    inside && $1 !~ /^#/ { exit }
-    $0 ~ /^ +filters:/ { filters = 1 }
+    done { next }
+    inside && $1 == "-" { gsub(/["\047]/, "", $2); print ":(glob)" $2; next }
+    inside && NF && $1 !~ /^#/ { done = 1 }
+    /^ +filters:/ { filters = 1 }
     filters && NF == 1 && $1 == surface { inside = 1 }'
 }
-if [ "${1:-}" = --paths ]; then
-  surface_paths "${2:?name a surface}"
+if [ "${1:-}" = --log ]; then
+  paths="$(surface_paths "${2:?name a surface}")"
+  [ -n "$paths" ] || { echo "deploy-web.yml has no filter named $2" >&2; exit 1; }
+  git log --oneline "${3:?name the baseline commit}..origin/main" -- $paths
   exit
 fi
+
+git fetch origin --tags --prune -q
 
 # Desktop: product files changed since the newest stable tag. Beta tags
 # (vX.Y.Z-beta.N) are not releases of the stable tier, and git's version sort

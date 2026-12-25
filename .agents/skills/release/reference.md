@@ -1142,11 +1142,11 @@ Run the loop through `bash -c '…'` when the conductor's shell is zsh.
 Treat it as **changed** and reconcile it fully; never treat an unknown baseline
 as "unchanged". Run this in `bash` — `zsh` does not word-split `$runs`.
 
-Then list what each surface has not deployed, from its own baseline (`$base`
-from above). `scope.sh --paths` reads the surface's filter in `deploy-web.yml`:
+Then list what each surface has not deployed, from its own baseline above. The
+script reads the surface's filter in `deploy-web.yml`:
 
 ```bash
-git log "$base..origin/main" --oneline -- $(bash scripts/release-tools/scope.sh --paths "$surface")
+bash scripts/release-tools/scope.sh --log <surface> <base>
 ```
 
 The desktop-tag diff (`git log $LAST_TAG..origin/main -- apps/...`) is a

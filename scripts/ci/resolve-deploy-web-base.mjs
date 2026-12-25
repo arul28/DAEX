@@ -13,7 +13,8 @@
  *   that may have deployed, returns `reason: "superseded"` and exits non-zero so
  *   re-running an old push or `workflow_dispatch` neither rolls production back
  *   nor records a green run that would poison the next diff base. A cancelled
- *   run counts unless GitHub shows that it never started a job.
+ *   run counts when it started a job; a rerun also stops when GitHub does not
+ *   say whether it did.
  * - A newer failed/timed-out run, a cancelled `workflow_dispatch`, a rerun
  *   baseline (`run_attempt > 1`), or a push run cancelled after starting jobs
  *   (`filter=all`, `total_count > 0`) fails open to `deploy_all=true` so
@@ -118,27 +119,6 @@ function safeBool(fn) {
 function parseRunAttempt(raw) {
   const parsed = Number.parseInt(String(raw ?? "1"), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-}
-
-/**
- * Returns the newest run whose `head_sha` is a strict descendant of
- * `normalizedHead` and that may have deployed it (meaning deploying `HEAD`
- * would roll production backwards). `readCancelledJobs` is asked only about
- * cancelled descendants, after every other run.
- */
-async function findSupersedingRun(runs, normalizedHead, isAncestor, readCancelledJobs) {
-  const descendantShas = new Map([[normalizedHead, false]]);
-  const isDescendant = (run) => {
-    const sha = run.head_sha.toLowerCase();
-    if (!descendantShas.has(sha)) descendantShas.set(sha, safeBool(() => isAncestor(normalizedHead, sha)));
-    return descendantShas.get(sha);
-  };
-  const executed = runs.find((run) => run.conclusion !== "cancelled" && isDescendant(run));
-  if (executed) return executed;
-  for (const run of runs) {
-    if (run.conclusion === "cancelled" && isDescendant(run) && (await readCancelledJobs(run)) !== "none") return run;
-  }
-  return null;
 }
 
 async function fetchJsonWithRetry({
@@ -267,9 +247,26 @@ export async function resolveDeployWebBase({
     cancelledJobs.set(run.id, jobs);
     return jobs;
   };
+
+  const newerCommits = new Map([[normalizedHead, false]]);
+  const hasNewerCommit = (run) => {
+    const sha = run.head_sha.toLowerCase();
+    if (!newerCommits.has(sha)) newerCommits.set(sha, safeBool(() => isAncestor(normalizedHead, sha)));
+    return newerCommits.get(sha);
+  };
+  const superseded = (run) => ({ deployAll: false, sha: normalizedHead, reason: "superseded", runId: run.id ?? null });
+  /** The answer when one of `runs` may have deployed a strict descendant of `HEAD`, else null. */
   const supersededBy = async (runs) => {
-    const run = await findSupersedingRun(runs, normalizedHead, isAncestor, readCancelledJobs);
-    return run && { deployAll: false, sha: normalizedHead, reason: "superseded", runId: run.id ?? null };
+    const executed = runs.find((run) => run.conclusion !== "cancelled" && hasNewerCommit(run));
+    if (executed) return superseded(executed);
+    // One deploy runs at a time, so what a first attempt sees cancelled behind it
+    // was still in the queue. The loop over `newerRuns` below looks for proof of
+    // the opposite.
+    if (attempt <= 1) return null;
+    for (const run of runs) {
+      if (run.conclusion === "cancelled" && hasNewerCommit(run) && (await readCancelledJobs(run)) !== "none") return superseded(run);
+    }
+    return null;
   };
 
   // Rerunning an older `workflow_dispatch` (attempt > 1) must not roll
@@ -302,8 +299,8 @@ export async function resolveDeployWebBase({
   // On the common fast path (attempt 1 push, attempt 1 base, no newer runs),
   // `baseIsAncestor` is already proven and no extra git checks are needed.
   // Runs older than the base matter only when re-running or after a rerun base.
-  const superseded = await supersededBy(attempt > 1 || baseRunAttempt > 1 ? sorted : newerRuns);
-  if (superseded) return superseded;
+  const stop = await supersededBy(attempt > 1 || baseRunAttempt > 1 ? sorted : newerRuns);
+  if (stop) return stop;
 
   // "Re-run failed jobs" on an older failed run skips `changes` (reusing old
   // outputs) and records `run_attempt > 1` on success. Fail open once so the
@@ -327,11 +324,13 @@ export async function resolveDeployWebBase({
   //   superseded by a push and must not be silently dropped.
   // - A cancelled `push` is safe to skip ONLY when it never started jobs across
   //   any attempt (`filter=all`, `total_count === 0`).
+  // - A cancelled run that did start on a newer commit supersedes `HEAD`.
   const failOpen = (reason, run) => ({ deployAll: true, sha: "", reason, runId: run.id ?? null });
   for (const newer of newerRuns) {
     if (newer.conclusion !== "cancelled") return failOpen("prior_failed_run_since_base", newer);
-    if (newer.event === "workflow_dispatch") return failOpen("cancelled_dispatch_since_base", newer);
     const jobs = await readCancelledJobs(newer);
+    if (jobs === "started" && hasNewerCommit(newer)) return superseded(newer);
+    if (newer.event === "workflow_dispatch") return failOpen("cancelled_dispatch_since_base", newer);
     if (jobs === "over_limit") return failOpen("too_many_cancelled_pushes", newer);
     if (jobs === "unknown") return failOpen("cancelled_run_jobs_check_failed", newer);
     if (jobs === "started") return failOpen("cancelled_running_push_since_base", newer);

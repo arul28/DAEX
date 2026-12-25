@@ -376,7 +376,7 @@ test("blocks rollbacks across sequential reruns, rerun bases, and newer failed r
   assert.deepEqual(rerunBAgainstRerunBase, { deployAll: false, sha: SHA_B, reason: "superseded", runId: 190 });
 });
 
-test("a cancelled newer run blocks a stale rerun when it may have deployed, and only then", async () => {
+test("a cancelled newer run stops an older deploy when it may have deployed, and only then", async () => {
   const started = { total_count: 9, jobs: [{ id: 1, name: "website", conclusion: "success" }] };
   const inQueue = { total_count: 0, jobs: [] };
   const refused = { ok: false, status: 403, json: async () => ({}) };
@@ -410,6 +410,13 @@ test("a cancelled newer run blocks a stale rerun when it may have deployed, and 
       const rerunOfB = makeRun({ id: 103, run_attempt: 2, head_sha: SHA_B, run_started_at: "2026-12-25T18:20:00Z" });
       assert.deepEqual(await resolve("push", SHA_B, [rerunOfB, newer, base], jobs), { ...superseded, sha: SHA_B });
     }
+  }
+
+  // A first attempt needs proof: a newer run was most likely still in the queue, and a failed read must not stop a deploy.
+  for (const [event, reason] of [["push", "cancelled_run_jobs_check_failed"], ["workflow_dispatch", "cancelled_dispatch_since_base"]]) {
+    const newer = cancelled({ event });
+    assert.equal((await resolve("push", SHA_B, [newer, base], started, "1")).reason, "superseded");
+    assert.deepEqual(await resolve("push", SHA_B, [newer, base], refused, "1"), { deployAll: true, sha: "", reason, runId: 102 });
   }
 
   // A run cancelled in the queue deployed nothing, so what it would have replaced still deploys.

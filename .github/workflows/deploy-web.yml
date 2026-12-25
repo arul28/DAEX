@@ -42,6 +42,7 @@ on:
       - "apps/desktop/vite.*.mjs"
       - "apps/desktop/postcss.config.cjs"
       - "apps/desktop/tailwind.config.cjs"
+      - "apps/desktop/tailwind.gate.config.cjs"
       - "apps/desktop/scripts/sceneThreeBundle.mjs"
       - "apps/account-directory/**"
       - "apps/webhook-relay/**"
@@ -125,8 +126,8 @@ jobs:
           ref: ${{ github.sha }}
           # A surface's filter lists every file it bundles, and `on.push.paths`
           # covers every filter. check-repo-invariants.mjs compares both with
-          # the real imports. A package, build or config file is not an import:
-          # add it here by hand.
+          # the real imports. It cannot see a lockfile, a build script or the
+          # config of a build tool: add those here by hand.
           filters: |
             # The site and its worker import shared code from both apps (plans, plan cards, promo codes,
             # the free-model list, Gravity attribution, legal links, …) and those import further files,
@@ -153,6 +154,7 @@ jobs:
               - "apps/desktop/vite.*.mjs"
               - "apps/desktop/postcss.config.cjs"
               - "apps/desktop/tailwind.config.cjs"
+              - "apps/desktop/tailwind.gate.config.cjs"
               - "apps/desktop/scripts/sceneThreeBundle.mjs"
             account-directory:
               - "apps/account-directory/**"

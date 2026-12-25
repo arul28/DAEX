@@ -977,20 +977,29 @@ const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
-// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `typeof import("…")` and `import("…").Name` are types.
-const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
+// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `import type`, `import { type Name }`, `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b|\{\s*(?:type\s+[\w$]+(?:\s+as\s+[\w$]+)?\s*(?:,\s*|(?=\})))+\})(?:(?:[\w$]+\s*,?\s*)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^{}"'`;]*\})?\s*from\s*)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
 
-/** The specifiers that `text`, the source of `file`, imports at runtime, each with the file it names in this repository. */
-function runtimeImports(file, text, cache = null) {
-  return [...text.matchAll(RUNTIME_IMPORT_RE)].map(([, fixed, required, called]) => {
+const IMPORT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".json"];
+const CSS_IMPORT_RE = /@(?:import|config|plugin)\s+["']([^"']+)["']/g;
+
+/** The specifiers that `file` imports at runtime, each with the file it names in this repository. */
+function runtimeImports(file, cache = null) {
+  const css = file.endsWith(".css");
+  if (!css && !CODE_FILE_RE.test(file)) return [];
+  const source = readFileFromCacheOrDisk(file, cache);
+  const imports = [...withoutComments(source).matchAll(css ? CSS_IMPORT_RE : RUNTIME_IMPORT_RE)];
+  if (imports.length === 0) return [];
+  const code = withoutComments(source, { blankText: true });
+  // Text in a string or a template that looks like an import is blank in `code`.
+  return imports.filter((match) => code[match.index + match[0].search(/\S/)] !== " ").map(([, fixed, required, called]) => {
     const specifier = fixed ?? required ?? called;
     if (!specifier.startsWith(".")) return { specifier };
     const base = path.resolve(path.dirname(file), specifier.replace(/\?.*$/, ""));
     const target = [
-      ...[".ts", ".tsx", ".js", ".mjs"].map((ext) => base + ext),
-      path.join(base, "index.ts"),
-      path.join(base, "index.tsx"),
-      ...(path.extname(base) ? [base, base.replace(/\.([cm]?)js$/, ".$1ts")] : []),
+      ...IMPORT_EXTENSIONS.map((ext) => base + ext),
+      ...IMPORT_EXTENSIONS.map((ext) => path.join(base, `index${ext}`)),
+      ...(path.extname(base) ? [base, base.replace(/\.([cm]?)js$/, ".$1ts"), base.replace(/\.js$/, ".tsx")] : []),
     ].find((candidate) => fileExistsCached(candidate, cache));
     return { specifier, target };
   });
@@ -1011,7 +1020,7 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT, { cache =
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const { specifier, target } of runtimeImports(file, withoutComments(readFileFromCacheOrDisk(file, cache)), cache)) {
+    for (const { specifier, target } of runtimeImports(file, cache)) {
       if (/^electron(?:\/|$)/.test(specifier)) {
         const chain = [];
         for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
@@ -1541,19 +1550,14 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
 const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
 /** Where the bundles start, besides the `main` that a Worker's `wrangler.jsonc` names. */
 const DEPLOY_WEB_PAGES = {
-  website: ["apps/web/src/main.tsx"],
+  website: ["apps/web/src/main.tsx", "apps/web/src/entry-server.tsx"],
   webclient: ["apps/desktop/src/renderer/webclient/main.tsx", "apps/desktop/src/renderer/webclient/linkStatus/main.ts"],
 };
 
 const isWorkerTsEntry = (entry) => /\.tsx?$/.test(entry.name);
 
-/** The quoted list entries of a piece of `deploy-web.yml`, and whether one of them covers a path. */
-function deployWebPaths(yaml) {
-  const globs = [...yaml.matchAll(/^ *- "([^"]+)"\r?$/gm)].map((match) => match[1]);
-  const patterns = globs.map((glob) => new RegExp(`^${glob.split(/(\*\*?)/).map((part) =>
-    part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("")}$`));
-  return { globs, cover: (rel) => patterns.some((pattern) => pattern.test(rel)) };
-}
+/** The one-word list entries of a piece of `deploy-web.yml`. */
+const deployWebGlobs = (yaml) => [...yaml.matchAll(/^ *- (["']?)([^"'\s]+)\1\s*?(?: #.*)?\r?$/gm)].map((match) => match[2]);
 
 /**
  * `deploy-web.yml` deploys a surface only when a path in its filter changed. A
@@ -1561,7 +1565,8 @@ function deployWebPaths(yaml) {
  * code (a Worker's Sentry scrubber, say) after a merge.
  */
 export function checkDeployWebPaths(root = DEFAULT_ROOT, { cache = null } = {}) {
-  const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+  const workflow = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8");
+  const [triggerText, filterText = ""] = workflow.split(/^ +filters: \|\r?$/m);
   const entries = new Map(Object.entries(DEPLOY_WEB_PAGES));
   for (const app of fs.readdirSync(path.join(root, "apps"))) {
     const config = path.join(root, "apps", app, "wrangler.jsonc");
@@ -1571,9 +1576,12 @@ export function checkDeployWebPaths(root = DEFAULT_ROOT, { cache = null } = {}) 
     entries.set(surface, [path.posix.join("apps", app, main), ...(entries.get(surface) ?? [])]);
   }
   const errors = [];
-  const triggered = deployWebPaths(triggers);
+  if (/^ *- ["']?!/m.test(workflow)) errors.push(`${DEPLOY_WEB_REL}: a path that starts with "!" hides files from this check. List what deploys.`);
+  const triggers = deployWebGlobs(triggerText);
   for (const [surface, starts] of entries) {
-    const filter = deployWebPaths(new RegExp(`^ +${surface}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "");
+    const filter = deployWebGlobs(new RegExp(`^ +${surface}:\\r?\\n((?:(?: +(?:-|#).*)?\\r?\\n)+)`, "m").exec(filterText)?.[1] ?? "");
+    const patterns = filter.map((glob) => new RegExp(`^${glob.split(/(\*\*?)/).map((part) =>
+      part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("")}$`));
     const missing = [];
     const queue = starts.map((rel) => path.join(root, rel));
     const seen = new Set(queue);
@@ -1583,20 +1591,24 @@ export function checkDeployWebPaths(root = DEFAULT_ROOT, { cache = null } = {}) 
         errors.push(`${rel}: ${surface} does not start here. Correct DEPLOY_WEB_PAGES, or \`main\` in wrangler.jsonc.`);
         continue;
       }
-      if (!filter.cover(rel)) missing.push(rel);
-      if (!CODE_FILE_RE.test(file)) continue;
-      for (const { target } of runtimeImports(file, withoutComments(readFileFromCacheOrDisk(file, cache)), cache)) {
+      if (!patterns.some((pattern) => pattern.test(rel))) missing.push(rel);
+      for (const { specifier, target } of runtimeImports(file, cache)) {
         // A package comes from a lockfile, which the filters list by hand.
-        if (!target || seen.has(target) || target.includes(`${path.sep}node_modules${path.sep}`)) continue;
-        seen.add(target);
-        queue.push(target);
+        if (!specifier.startsWith(".") || specifier.includes("/node_modules/") || seen.has(target)) continue;
+        if (target) {
+          seen.add(target);
+          queue.push(target);
+        } else {
+          errors.push(`${rel}: this check cannot find the file that "${specifier}" names, so it cannot follow what ${surface} bundles.`);
+        }
       }
     }
     if (missing.length > 0) {
       const names = missing.sort().slice(0, 12).join(", ") + (missing.length > 12 ? ` and ${missing.length - 12} more` : "");
       errors.push(`${DEPLOY_WEB_REL}: ${surface} bundles files that its filter must list: ${names}.`);
     }
-    const silent = filter.globs.filter((glob) => !triggered.cover(glob));
+    const silent = filter.filter((glob) =>
+      !triggers.some((trigger) => trigger === glob || (trigger.endsWith("/**") && glob.startsWith(trigger.slice(0, -2)))));
     if (silent.length > 0) {
       errors.push(`${DEPLOY_WEB_REL}: on.push.paths must cover what the ${surface} filter lists: ${silent.join(", ")}.`);
     }
