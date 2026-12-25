@@ -10,6 +10,8 @@ import {
   useChatTurnRetry,
 } from "./chatCardPrimitives";
 
+export type TurnFailureAction = { label: string; onClick: () => void } | { label: string; to: string };
+
 /**
  * A failed turn in the transcript: one line, no box. The tone glyph and title
  * make it hard to miss; Retry and Details are quiet links. What the provider
@@ -24,7 +26,7 @@ export function TurnFailureLine({
   repeatCount = 1,
   disabled,
   onRetry,
-  action,
+  actions = [],
 }: {
   presentation: ChatErrorPresentation;
   /** Overrides the presentation's title (a model at capacity). */
@@ -35,11 +37,11 @@ export function TurnFailureLine({
   /** Resolves to an error message when the retry could not start. */
   onRetry?: () => Promise<string | null>;
   /**
-   * The one step that fixes this failure (unlocking ADE Free Models), as a
-   * quiet link before Retry. `to` opens a page of the app instead (the spend
-   * cap's settings).
+   * The steps that fix this failure (unlocking ADE Free Models), as quiet
+   * links before Retry, the best one first. `to` opens a page of the app
+   * instead (the spend cap's settings).
    */
-  action?: { label: string; onClick: () => void } | { label: string; to: string };
+  actions?: TurnFailureAction[];
 }) {
   const { retryPending, retryError, retry } = useChatTurnRetry(onRetry);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -54,13 +56,13 @@ export function TurnFailureLine({
         {repeatCount > 1 ? (
           <span className="tabular-nums text-fg/40" title={`Failed the same way ${repeatCount} times`}>×{repeatCount}</span>
         ) : null}
-        {action && "to" in action ? (
-          <AppLink to={action.to} label={action.label} />
-        ) : action ? (
-          <button type="button" className={LINK_CLASS} onClick={action.onClick}>
+        {actions.map((action) => "to" in action ? (
+          <AppLink key={action.label} to={action.to} label={action.label} />
+        ) : (
+          <button key={action.label} type="button" className={LINK_CLASS} onClick={action.onClick}>
             {action.label}
           </button>
-        ) : null}
+        ))}
         {onRetry ? (
           <button type="button" className={LINK_CLASS} disabled={disabled || retryPending} onClick={() => { void retry(); }}>
             {retryPending ? "Retrying…" : "Retry"}

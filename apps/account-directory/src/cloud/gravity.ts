@@ -50,7 +50,7 @@ import {
   type SponsoredRequester,
 } from "./sponsoredConsent";
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
-import { readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { noteNoFillTurn, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
@@ -1646,6 +1646,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
     return none("unavailable");
   }
+  // The turn's own card request, answered with no ad: one more in a row. A second request of the turn adds none, a
+  // real ad for it sets the streak back (`askGravity`), and Gravity failing to answer (above) is nobody's streak.
+  if (free && live && cardRequest && !isPrefetch && !answer.ad) await noteFill(() => noteNoFillTurn(env, userId, now));
   // A background prefetch that got no card releases its claim (or restores `send_no_fill` on a quiet retry):
   // never poison `prefetch:latest` for 24h or consume the visible open's retry on a no-fill warm-up.
   if (isPrefetch && !answer.ad) {
@@ -1795,7 +1798,16 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
     else delete ad.gravity.favicon;
   }
   if (ad) await countLater(env, now, userId, askCounts(ask).fill, waitUntil);
+  // A real ad, for any chat and any kind of request: this account's network gets ads (`freeModelsMeter.ts`).
+  if (ad && live) await noteFill(() => noteRealFill(env, userId));
   return ad ? { ad } : { ad: null, reason: "no_fill" };
+}
+
+/** The no-ads streak's write (`freeModelsMeter.ts`): a failed one never costs the person their card. */
+async function noteFill(write: () => Promise<void>): Promise<void> {
+  await write().catch((error: unknown) => {
+    reportCloudFailure("cloud.free_models.fill_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+  });
 }
 
 /** The day's own count of the server's coverage requests (`askFreeModelCoverage`): never a reply's. */

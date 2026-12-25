@@ -6163,6 +6163,27 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
     return card
   }
 
+  private func freeModelHeldCard(_ refusal: WorkAdeFreeHeldRefusal, body: String) -> WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "preview-\(refusal.rawValue)",
+      kind: "error",
+      title: refusal.title,
+      icon: "hourglass",
+      tint: .warning,
+      timestamp: "2026-12-18T18:02:00Z",
+      turnId: "turn-3",
+      body: body,
+      bullets: [],
+      metadata: [],
+      technicalDetail: refusal.rawValue,
+      nextAction: nil
+    )
+    card.offersModelSwitch = true
+    card.offersGitHubConnect = refusal == .connectGitHub
+    card.errorCategory = "rate_limit"
+    return card
+  }
+
   private func previewCloudBadge(state: WorkChatHeaderConnectionState) -> some View {
     let dotColor: Color = state == .connected ? ADEColor.success : ADEColor.warning
     return CloudLogo(size: 14)
@@ -6263,6 +6284,27 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
             .foregroundStyle(ADEColor.textMuted)
           WorkTurnErrorBlockView(
             card: githubAuthErrorCard,
+            detailsExpanded: false,
+            onRetry: {},
+            onSwitchModel: {},
+            onConnectGitHub: {}
+          )
+
+          Text("4 · Free model held: no ads on this connection")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: freeModelHeldCard(.noAds, body: "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
+            detailsExpanded: false,
+            onRetry: {},
+            onSwitchModel: {}
+          )
+
+          Text("5 · Free model held: the day without GitHub")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: freeModelHeldCard(.connectGitHub, body: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
             detailsExpanded: false,
             onRetry: {},
             onSwitchModel: {},

@@ -753,9 +753,28 @@ hours (`cloud_idle_email_tries`), and moves the delete back. An account with no
 address has the in-app warning only. A resize or a disk grow counts as use.
 Never sooner than the stored `idle_deletes_at` plus
 the last email's gap; never for an account out of credits, or a computer awake,
-moving, updating or with a booked wake. Use, credits back, a booked wake or
-**Keep it** (`POST /cloud/instances/:id/keep`, no wake) restart the clock. A
-computer is deleted only while it rests with every lane saved
+moving, updating or with a booked wake (on Free, a watched pull request only). Use, credits back or
+**Keep it** (`POST /cloud/instances/:id/keep`, no wake) restart the clock.
+
+**A timer is not use on Free** (`timerIdle.ts`, migration `0156`
+`cloud_timer_idle`). A chat's scheduled message, an automation's schedule or a
+scout's routine wakes a Free computer as always, but the clock stays where it
+was before the first of those wakes, so an hourly schedule can't hold a
+computer nobody opens. The warning email says so. A person's use drops the row
+and starts the clock over: a start, a command, a sign-in, a message sent there,
+Sleep, Stop, Update or a look at a Mac's screen, or the computer's own
+`POST /cloud/instances/:id/use`, which its brain sends at most once an hour
+while a paired person works on it (`syncRemoteUse.ts`). Webhook, event, pull
+request and shared-lane wakes count as use as before, also of a computer a
+timer already has awake. A timer's wake that is refused or given up on leaves
+no mark, so the next wake seen is not taken as its own. A computer whose DAEX is too old to send
+`/use` (no `person_use` in `ade_features`) gets no row: its timers go on
+counting. Paid plans keep no row: timers count, and a wake booked weeks ahead
+holds the computer. The notices say "schedules don't count" where the server
+sends `timersDontCount` (`idleCleanupEntries`). A warning always gives its full day first, so a
+computer that only a schedule kept is never deleted the day this began.
+
+A computer is deleted only while it rests with every lane saved
 (`saveBeforeDelete`, needs `backup_rest_at`); otherwise it is held with a reason
 and re-read with a doubling wait. The lane stays (reason `idle_cleanup`) and the
 next message makes a new computer. The warning lists ignored files that would be
@@ -1537,7 +1556,11 @@ the only caller of `inference.trygravity.ai`.
   from the US turns a yes not given from such a browser into a no);
   `POST /cloud/free-models/seen` (`chatId`, `device`: someone has that chat
   open, kept with Cloudflare's `cf-connecting-ip`, user agent, device and
-  country, only while the yes holds); OpenAI-compatible
+  country, only while the yes holds). A yes (403 `free_models_consent`) and an
+  open chat (`ok: false`) are not taken from the network of the account's own
+  cloud computers (`cloudNetworkOf`), which would make every computer a viewer
+  in the US; a no is, and the server's own `launch:` record is not a request.
+  OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
 - **Each call** is checked in order: the switch, the GitHub lock, the yes, the chat id, a
@@ -1551,12 +1574,15 @@ the only caller of `inference.trygravity.ai`.
   `GRAVITY_COUNTRIES` ad country - `GB,AU` - while DAEX's own-key fallback is
   on and consent is to terms version 2+, routing directly to OpenRouter and
   never calling Gravity Inference), the hashed email
-  (an iPhone viewer without tracking allowed has none), then 50 a minute per
-  account, 550 a minute for every account together (both answered 429
-  `free_models_limit` with `retry-after`, the seconds to the next minute, which
-  OpenCode waits out; the desktop's retry row shows the server's sentence and
-  the wait), the account's daily bar (below, a 403), the no-ads
-  meter (below), and Gravity's 8 MiB. The alias becomes Gravity's
+  (an iPhone viewer without tracking allowed has none), the no-cards meter
+  (below), 50 a minute per account (429 `free_models_limit` with
+  `retry-after`, the seconds to the next minute, which OpenCode waits out; the
+  desktop's retry row shows the server's sentence and the wait), the size and
+  the model; for a call only DAEX's own key can take, the account's run of
+  turns with no ad and its network's limit without GitHub (both below, a 403);
+  the account's daily bar (below, a 403); then the limits of the upstream that
+  takes it: at Gravity 550 a minute for every account together (a 429 as
+  above), on DAEX's key the two limits on DAEX's money (below). The alias becomes Gravity's
   model id, `n` and audio go, the output limit is held to 1-65,536, and the
   server adds `session_id` (the chat's ad session, the same hash the ads
   send), `email_hash`, `user_ip` (the viewer's address, never the chat
@@ -1623,16 +1649,34 @@ the only caller of `inference.trygravity.ai`.
   age out of the day its ads count in, so a pause never holds for good).
   The lines allow two of the longest replies (100-200 OpenCode steps each,
   50-100K input tokens a step) with no ad between them; a person in the app
-  asks for an ad with every turn. The account state's `freeModels.throttle`
+  asks for an ad with every turn. DAEX's own money has its own, lower lines:
+  $0.50 on DAEX's key with no card request slows the account, $1.00 pauses it
+  (`own_key_micros`, the settled cost of each call), and both hold Terra and
+  Sol like every other model. A card request covers what the key spends in the
+  half hour after it (`card_at`, `CARD_COVERS_MS`): one long reply can cost more
+  than a dollar, and it did ask for its ad. The account state's `freeModels.throttle`
   says `slowed` or `paused`. The daily report counts accounts slowed and
   paused (`fm_slowed`, `fm_paused`, once a stretch).
+- **No ad to show, no own-key model** (`no_fill_streak`, `noAdsHere`). Terra
+  and Sol, and every model for a UK or Australian viewer, cost DAEX money on
+  every call, so they need ads that really come. Each turn whose card request
+  Gravity answered with no ad counts one; one real ad, for any request of the
+  account, sets the count back to 0, so a person who gets ads now and then, on
+  a VPN or not, never comes near the line. Gravity failing to answer, or a
+  limit or rule of DAEX's, counts nothing. At 10 (`NO_FILL_PAUSE_STREAK`)
+  those calls answer 403 `free_models_no_ads` until a real ad comes; a day of
+  quiet doesn't end it. The models Gravity hosts, OpenCode Zen and the
+  person's own providers go on, and the app asks for an ad with the refused
+  turn too, so the first one served brings the models back.
 - **Refusal events**: every call refused with a 403, 424 or 429 is also one
   `ade_free_models_refused` PostHog event (`captureFreeModelsRefusal` in
   `cloud/analytics.ts`, after the answer) with the closed `code`
   (`free_models_*` or Gravity's `provider_rate_limited`), `http_status`,
   `scope` (`gate`, `paused`, `slowed`, `account_minute`, `global_minute`,
-  `daily` for the bar, `gravity_daily` for an account whose yes names only
-  Gravity past its 2,900 calls there, `upstream` with `upstream` gravity or
+  `daily` for the bar, `unverified_daily` and `network` for the two limits of
+  an account with neither GitHub nor a card, `fleet_daily` for every account's
+  day on DAEX's key, `no_ads`, `gravity_daily` for an account past its 2,900
+  calls at Gravity whose calls there DAEX's key may not take or has no room for, `upstream` with `upstream` gravity or
   fallback) and `plan`. The
   desktop's `ade_error` keeps its coarse `rate_limit`: the server decides the
   refusal for every client version, so it names it. Each refusal also counts
@@ -1736,7 +1780,8 @@ the only caller of `inference.trygravity.ai`.
   to OpenRouter's OpenAI-compatible API instead, under the same
   alias and with the same ads, also past the account's 2,900 calls a UTC day at
   Gravity; never for the account's own minute or its empty bar, an
-  account the meter slowed or paused, an account whose yes is to terms older
+  account the meter slowed or paused, one that gets no ads, one on a network
+  past its limit without GitHub, an account whose yes is to terms older
   than `FREE_MODELS_OTHER_PROVIDERS_VERSION` (read from the consent row the
   call already loads; such a call stays on Gravity and nothing is reserved),
   or a call any rule refused. A call it answered counts in the meter and the
@@ -1773,8 +1818,16 @@ the only caller of `inference.trygravity.ai`.
   is only busy; after Gravity failed it, each such part goes as a short text
   note); at most
   1 MiB sent. Money, per UTC day in integer micros (`cloud_free_model_spend`):
-  bounded by each account's bar (above) and by nothing for every account
-  together, so the OpenRouter balance is the only overall cap. When the call
+  bounded by each account's bar (above), and for every account together by
+  `free_models_fallback_hard_daily_usd` (default $40). One statement
+  (`holdAllowance`) reads both and holds the call's estimate, so calls at once
+  can't share the last of the room. Under the hard cap a call counts at the most
+  it can cost until its real cost is in (`most_micros`, about 32 cents for a
+  small Sol call; the account's own limits count the usual 8), so no answer, however long,
+  takes the day past it, and near the cap a busy minute asks calls to wait. At it, no call goes on DAEX's key until
+  midnight UTC: Gravity's models go on at Gravity, and the others answer 403
+  `free_models_limit` with a sentence that says when they come back (a 429 to
+  wait out while running calls only hold the rest). When the call
   ends its hold becomes the cost OpenRouter reported (`usage.cost`), or with
   none the tokens at the ceiling (Sentry `cloud.free_models.cost_missing`). An
   answer that ended without its usage (the person stopped it) keeps its hold,
@@ -1803,7 +1856,10 @@ the only caller of `inference.trygravity.ai`.
   nobody; that call, like the ones after it, gets
   the answer it gets without the fallback. The owner is
   emailed once a day when every account together passed
-  `free_models_fallback_daily_usd` (default $20); it stops nobody. The fallback's usage never rides on a
+  `free_models_fallback_daily_usd` (default $20), which stops nobody, and
+  once when the hard cap stopped a call. This spend is part of the month's
+  cost and, but for accounts on paid rules, of the free use the owner's cap
+  reads (`costReport.ts`). The fallback's usage never rides on a
   card (only Gravity's calls' does).
 - **The relay** (`apps/desktop/src/main/services/freeModels/freeModelsRelay.ts`,
   one per process, desktop main and the brain): OpenCode's `ade-free` provider
@@ -1819,10 +1875,10 @@ the only caller of `inference.trygravity.ai`.
   `free_models_unreachable` and log `free_models_relay.upstream_failed` with
   the `stage` (`connect` or `answer`), `code` and `elapsedMs`.
 - **Errors** are OpenAI-shaped (`{error: {message, type, code}}`,
-  `CloudFreeModelsErrorCode`). Only Gravity's retry-safe
-  `provider_rate_limited`, a slowed account's 429 and the two minute limits'
-  429s are 429s; every other
-  refusal is a 4xx OpenCode doesn't retry (Gravity failing is 424). A context too long is OpenAI's
+  `CloudFreeModelsErrorCode`). A refusal is a 429 only where a short wait
+  helps: an upstream busy for seconds, a slowed account, the minute's limits, a
+  limit that running calls hold until they end, and a turn whose own ad request
+  is still out. Every other refusal is a 4xx OpenCode doesn't retry (Gravity failing is 424). A context too long is OpenAI's
   `context_length_exceeded`, which OpenCode compacts on. A refused key or a
   suspended account reaches Sentry (`cloud.free_models.gravity_refused`)
   and reads as unavailable; Gravity's words pass only for a request it found
@@ -1993,7 +2049,7 @@ What the server bounds, and what only the app bounds:
 | The Free Models meter: reset only on a card request really made, once per turn and once per timed slot | |
 | A kept answer backs only from its turn's own request, and only the targets that request named | |
 | Proofs from the account's own cloud computers' networks never count; a DAEX Free Models card request from there never goes and starts no meter over, with Pricing v3 on or off | |
-| DAEX Free Models' money: each account's daily bar (`free_models_fallback_account_daily_usd`, default $3), the call's estimate held against it in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
+| DAEX Free Models' money: each account's daily bar (`free_models_fallback_account_daily_usd`, default $3), $0.50 of it on DAEX's own key with neither GitHub nor a card, and every account's day there together (`free_models_fallback_hard_daily_usd`, default $40), the call's estimate held against all three in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
 | Rate buckets on every sponsored path | |
 | Timed cards: only in a turn with a send request on record (12 hours, before its reply's end; one send ask, or one the limit refused, opens it for up to one card per spacing), only for the targets it named; one per chat and one per computer or phone every `gravity_timed_minutes` (setting, default 15), the first counted from the turn's send; the account's gap; `gravity_card_daily` a UTC day (setting, default 60) | That the person used the window lately (`gravity_active_minutes`, a presence report) |
 | Routed cards: only for a lane in the server's launch record, never the parent's computer, the lane's computer still the account's, not deleted and awake at the proof's write, which comes before the partner is asked; one window, no backing, no cleared opening; the gap (`gravity_card_gap_minutes`, setting, default 5; 1 minute after no card); `gravity_routed_daily` a UTC day (setting, default 96) | Which chat made the lane (`madeBy.chatSessionId`), that the lane's own chat was saved by the lane's own computer, and that the parent chat sent is the one on screen |
@@ -2059,11 +2115,29 @@ alerts the owner and switches `open` to `on`. Reopening is manual.
 
 The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
 If more than three unverified accounts use a network in seven days, each
-can create only one Small computer and has a $0.50 daily Free Models limit.
-A backstop trip also tightens that model limit for 24 hours. At 20 accounts
-in 24 hours, the server returns 429 for new hosted projects, new computers
-and model turns. A network also gets at most 10 computer creation requests
-and 15 hosted project creation requests per hour.
+can create only one Small computer, and each has the $0.50 daily bar below. A
+backstop trip does both to every such account for 24 hours. At 20 accounts in 24 hours, the server
+refuses new hosted projects, new computers and calls on DAEX's own model key.
+A network also
+gets at most 10 computer creation requests, 15 hosted project creation
+requests and 1,500 model calls per hour, all its unverified accounts together.
+
+On DAEX Free Models such an account may use $0.50 a UTC day of DAEX's own key
+(Terra, Sol, and every model for a UK or Australian viewer), ads or not: a
+call goes while what it usually costs still fits. Past it, or on a network past its limit, a call answers 403
+`free_models_connect_github`; DeepSeek and GLM at Gravity go on, and the
+refusal's row in the chat has **Connect GitHub** and **Switch model**.
+Connecting GitHub, a card or a paid plan gives the full daily bar.
+
+**Crowded networks hold every Free account** (`freeNetworks.ts`,
+`cloud_free_ip_accounts`, a keyed hash of the same prefix, kept seven days).
+With more than three Free accounts on one network in seven days, GitHub or
+card included, each has a $0.50 daily bar on DAEX Free Models. It is written
+from the person's own devices only (a chat reported open; a new computer,
+hosted project, iPhone or automation), never from DAEX Cloud's network, and an
+owner's block with `blockIp` reads it: `networkBlocked` in its answer says
+whether one was known.
+Paid accounts and ones the owner exempted (`free_github_exempt`) are not held.
 
 ## Referrals and the free plan
 

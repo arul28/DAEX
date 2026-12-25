@@ -145,7 +145,7 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
       return {
         kicker: `${BRAND.NAME} Free Models`,
         title: `Ads pay for ${BRAND.NAME} Free Models so you don't have to`,
-        lead: `This chat uses ${BRAND.NAME} Free Models — hosted AI models we provide with no API key or paid subscription required. Showing a sponsored card here helps pay for the model so we can keep offering them free.`,
+        lead: `This chat uses ${BRAND.NAME} Free Models — hosted AI models we provide with no API key or paid subscription required. Showing a sponsored card here helps pay for the model so we can keep offering them free. If no ad can be served on your connection, some of these models pause until one can.`,
         sectionLabel: "Model in this chat",
         item: { name: `${BRAND.NAME} Free Models`, meta: "Supported by ads · no credits used" },
         turnOff: `Switch this chat to your own provider, or turn ${BRAND.NAME} Free Models off in Settings → ${BRAND.CLOUD_NAME}. They have their own switch: the Ads switch there is for ${BRAND.CLOUD_NAME} prices and doesn't change these chats.`,

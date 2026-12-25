@@ -173,6 +173,12 @@ export async function claimTurn(env: GravityEnv, userId: string, chatId: string,
   return (claim?.meta?.changes ?? 0) === 1;
 }
 
+/** Whether a card request of this chat is with Gravity now (a claim older than `STALE_CLAIM_MS` died). */
+export async function cardRequestOut(env: GravityEnv, userId: string, chatId: string, now: number): Promise<boolean> {
+  return await env.DB.prepare("select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and ad_json is null and reason in (?, ?) and created_at >= ? limit 1")
+    .bind(userId, chatId, PENDING_TURN, PENDING_RETRY, now - STALE_CLAIM_MS).first() !== null;
+}
+
 /**
  * Saves the answer of the request that claimed the row at `claimedAt` (its
  * `now`), only while that claim still holds it: a request whose claim was

@@ -2522,6 +2522,8 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// `kind == "error"`: the chat's model can't go on, so the card offers the
   /// model picker (desktop "Switch model").
   var offersModelSwitch = false
+  /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
+  var offersGitHubConnect = false
   /// `kind == "error"`: how often this same failure came in a row, this one
   /// included (desktop `repeatCount`).
   var failureCount = 1

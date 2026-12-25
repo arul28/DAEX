@@ -729,7 +729,11 @@ it.
     prompt box (`AdeFreeModelsComposerNote.tsx`); a refused turn
     (`free_models_locked`, `free_models_no_cards`, `adeFreeModelsRefusal.ts`)
     reads plainly in the transcript, and a reply refused for no ads still
-    asks for its ad so the chat can run again (`lastFinishedTurn`). The
+    asks for its ad so the chat can run again (`lastFinishedTurn`).
+    `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
+    a **Switch model** button on its row, and `free_models_connect_github`
+    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and
     its `free_models_*` code the detail, never "Authentication failed" or a

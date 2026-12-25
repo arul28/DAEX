@@ -1723,7 +1723,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var authAction: WorkTurnErrorAuthAction? {
-    workTurnErrorAuthAction(
+    if card.offersGitHubConnect { return .connectGitHub }
+    return workTurnErrorAuthAction(
       title: card.title,
       body: card.body ?? "",
       technicalDetail: card.technicalDetail,
@@ -1734,7 +1735,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   private var displayTitle: String {
     workTurnErrorDisplayTitle(
       card.title,
-      authAction: authAction,
+      // GitHub isn't broken there, only not connected: the card's own title stands.
+      authAction: card.offersGitHubConnect ? nil : authAction,
       body: card.body,
       technicalDetail: card.technicalDetail
     )

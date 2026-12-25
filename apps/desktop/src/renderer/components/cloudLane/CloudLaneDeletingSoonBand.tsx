@@ -6,7 +6,7 @@ import { Banner } from "../ui/notice";
 import { keepCloudComputer } from "./CloudLaneHeaderButton";
 import { CloudIdleHeldBanner, heldIdleEntry } from "./cloudIdleHeld";
 import { cloudQueueSizeLabel } from "./cloudLanesWithoutComputer";
-import { idleCleanupWhen } from "../../../shared/adeCloud";
+import { idleCleanupWhen, type CloudIdleCleanupEntry } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -16,17 +16,21 @@ import { BRAND } from "../../../shared/brand";
  * and the size is the one a message after the delete starts its new computer
  * at (`cloudQueueSizeLabel`).
  */
-function deletingSoonWords(deletesAt: number, now: number, sizeLabel: string, scout: boolean): { title: string; detail: string } {
-  const when = `is ${idleCleanupWhen(deletesAt, now)}`;
+function deletingSoonWords(due: CloudIdleCleanupEntry, now: number, sizeLabel: string, scout: boolean): { title: string; detail: string } {
+  const when = `is ${idleCleanupWhen(due.deletesAt, now)}`;
+  // On Free a timer wakes the computer and is still not use: without this, a daily schedule makes the first sentence look wrong.
+  const unused = due.timersDontCount
+    ? `You haven't used it lately, and ${scout ? "routines" : "schedules"} don't count on Free.`
+    : "It isn't being used.";
   if (scout) {
     return {
       title: `This ${BRAND.BOT_NOUN}'s cloud computer ${when}`,
-      detail: `It isn't being used. Its memory, skills and routines stay in your ${BRAND.NAME} account. Your next message makes a new computer.`,
+      detail: `${unused} Its memory, skills and routines stay in your ${BRAND.NAME} account. Your next message makes a new computer.`,
     };
   }
   return {
     title: `This lane's cloud computer ${when}`,
-    detail: `It isn't being used. Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first, and the lane and its chats stay. `
+    detail: `${unused} Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first, and the lane and its chats stay. `
       + "Files git ignores, such as .env, aren't saved. "
       + `Your next message makes a new computer at ${sizeLabel}.`,
   };
@@ -77,7 +81,7 @@ export function CloudLaneDeletingSoonBand({ laneId, scout = null, style }: {
       />
     );
   }
-  const words = deletingSoonWords(due.deletesAt, now, cloudQueueSizeLabel(account), scout != null);
+  const words = deletingSoonWords(due, now, cloudQueueSizeLabel(account), scout != null);
   return (
     <Banner
       layout="inline"

@@ -1,5 +1,7 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
+import { alertSignupBurst, recordSignupIp } from "../cloud/abuseSignals";
 import { captureGithubAppConnect } from "../cloud/analytics";
+import type { CloudEnv } from "../cloud/store";
 import { logGithubApp } from "../logging";
 import { trustedWebClientOrigins } from "../trustedOrigin";
 import {
@@ -65,6 +67,19 @@ async function authRateKey(request: Request): Promise<string> {
     || request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
     || "unknown";
   return `ip:${(await sha256Hex(ip)).slice(0, 32)}`;
+}
+
+/**
+ * The person's own address behind an account this sign-in just made, for the
+ * sign-up burst alarm (`cloud/abuseSignals.ts`). Clerk's `user.created` can't
+ * give it: it saw this Worker make the account, so the webhook skips it.
+ * Neither step throws.
+ */
+async function noteSignupAddress(request: Request, env: GithubAppEnv, userId: string, now: number): Promise<void> {
+  const cloudEnv = env as GithubAppEnv & CloudEnv;
+  const ip = request.headers.get("cf-connecting-ip")?.trim().toLowerCase() || null;
+  const ipHash = await recordSignupIp(cloudEnv, userId, ip, now);
+  if (ipHash) await alertSignupBurst(cloudEnv, userId, ipHash, now);
 }
 
 function redeemJson(
@@ -403,6 +418,10 @@ export async function handleAccountAuthRedeem(
     row.id,
     Date.now(),
   );
+  if (resolved.isNewAccount) {
+    const noted = noteSignupAddress(request, env, resolved.userId, Date.now());
+    if (waitUntil) waitUntil(noted); else await noted;
+  }
 
   return redeemJson(row, {
     status: "done",

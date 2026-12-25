@@ -284,11 +284,12 @@ import { liveTranscriptTurnId, parentChatEvents } from "./chatHistoryWindow";
 import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
-import { TurnFailureLine } from "./TurnFailureLine";
+import { TurnFailureLine, type TurnFailureAction } from "./TurnFailureLine";
 import { FreeModelFailureRecovery } from "./FreeModelFailureRecovery";
 import { isFreeModelFailureEvent } from "./freeModelFailure";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { classifyProviderFailure, foldTurnFailureRows } from "./turnFailureRows";
 import {
   isUsageLimitTurn,
@@ -5171,6 +5172,19 @@ function renderEvent(
         </div>
       );
     }
+    const switchModel: TurnFailureAction[] = options?.onChooseProviderFailureModel
+      ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
+      : [];
+    const failureActions = ((): TurnFailureAction[] => {
+      if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
+      if (freeModelsRefusal === "connect_github") {
+        return [{ label: "Connect GitHub", onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) }, ...switchModel];
+      }
+      if (freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads") return switchModel;
+      // A send the spend cap refused (`agentChatService` refusedBySpendCap).
+      if (errorCategory === "budget") return [{ label: "Change spend cap", to: settingsRouteFor("agents.budget") }];
+      return [];
+    })();
     return (
       <div className="flex flex-col gap-2">
         <TurnFailureLine
@@ -5178,12 +5192,7 @@ function renderEvent(
           title={recovery?.kind === "capacity" ? "Model at capacity" : undefined}
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
-          {...(freeModelsRefusal === "locked"
-            ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
-            : errorCategory === "budget"
-              // A send the spend cap refused (`agentChatService` refusedBySpendCap).
-              ? { action: { label: "Change spend cap", to: settingsRouteFor("agents.budget") } }
-              : {})}
+          actions={failureActions}
           onRetry={options?.onRetryProviderFailure
             ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}

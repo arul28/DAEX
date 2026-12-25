@@ -1,11 +1,13 @@
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
+import { noteFreeNetwork } from "./freeNetworks";
 import { workerKeyedHash } from "./freePlan";
 import { isUnverifiedFreeAccount } from "./freePlanGithub";
+import type { GravityEnv } from "./gravity";
 import { fail } from "./http";
 import { utcDay } from "./plans";
 import { readCloudSettings, writeCloudSetting } from "./settings";
-import { isProduction, logCloud, unverifiedSql, spendStatements, type AccountRow, type CloudDb, type CloudEnv } from "./store";
+import { PAID_RULES_SQL, isProduction, logCloud, unverifiedSql, spendStatements, type AccountRow, type CloudDb, type CloudEnv } from "./store";
 
 export { spendStatements };
 
@@ -13,6 +15,14 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 type Kind = "compute" | "free_models" | "artifacts" | "revyl" | "nomac";
 type Operation = "hosted_create" | "cloud_create" | "free_model_turn";
+/**
+ * Attempts one network may make an hour, all its unverified accounts together.
+ * A model call is one attempt: 1,500 is a few people at full work (a long
+ * reply is up to 200 calls), and an account alone may make 50 a minute.
+ */
+const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create: 15, free_model_turn: 1_500 };
+/** More Free accounts than this on one network in a week make it crowded. */
+const CROWDED_NETWORK_ACCOUNTS = 3;
 
 export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
   const ip = (request.headers.get("cf-connecting-ip") || (!isProduction(env) && env.CLOUD_ENVIRONMENT !== "production" && request.headers.get("x-forwarded-for")?.split(",")[0]) || "").trim();
@@ -34,6 +44,13 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
 }
 
+/**
+ * The limits of a network's accounts with neither GitHub nor a card, all
+ * together (`soft`: the least a create offers). A request that makes something
+ * is also noted as the network of any Free account (`freeNetworks.ts`). A model
+ * call isn't: its request is rebuilt from the viewer's address, with nothing to
+ * tell DAEX Cloud's own network by, and `/seen` noted that network already.
+ */
 export async function unverifiedLimit(
   env: CloudEnv,
   request: Request,
@@ -43,6 +60,7 @@ export async function unverifiedLimit(
   waitUntil?: CloudWaitUntil,
 ) {
   const none = { refusal: null, soft: false };
+  if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
   if (!(await isUnverifiedFreeAccount(env, account))) return none;
   let hash = await clientPrefixHash(env, request);
   if (!hash) {
@@ -63,23 +81,42 @@ export async function unverifiedLimit(
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = ?").bind(hash, hour, kind),
   ]);
   const { week, day } = counts.results[0] as { week: number; day: number };
-  const cap = kind === "cloud_create" ? 10 : kind === "hosted_create" ? 15 : Infinity;
-  const hard = day >= 20 || Number(window.results[0].count) > cap;
+  const hard = day >= 20 || Number(window.results[0].count) > HOURLY_CAP[kind];
   if (hard) {
     logCloud("cloud.unverified_ip_rate_limited", { kind });
     captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
   }
   // A fresh network cannot undo a prior restriction or a recent global trip.
-  const soft = week > 3 || (kind === "cloud_create" && !hard && await tightenedBar(env, account.user_id, now));
+  const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));
   return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "Connect GitHub or add a card to continue on this network.", 429) : null };
 }
 
-export async function tightenedBar(env: CloudDb, userId: string, now: number): Promise<boolean> {
-  return !!await env.DB.prepare(`select 1 from cloud_accounts where user_id = ?1 and ${unverifiedSql()}
-    and (exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2)
-      or exists (select 1 from cloud_unverified_ip_accounts mine where mine.user_id = ?1 and mine.created_at >= ?3
-        and (select count(*) from cloud_unverified_ip_accounts other where other.ip_prefix_hash = mine.ip_prefix_hash and other.created_at >= ?3) > 3))`)
-    .bind(userId, now - DAY, now - 7 * DAY).first();
+/**
+ * What holds a Free account's day on DAEX Free Models below the usual bar, in one read.
+ * - `unverified`: neither GitHub nor a card, and not exempt.
+ * - `tight`: its network had more than `CROWDED_NETWORK_ACCOUNTS` Free accounts in the last week, with GitHub or
+ *   a card or without (`freeNetworks.ts`); or it is unverified, and the spending backstop tripped in the last day or
+ *   that many unverified accounts used its network (`unverifiedLimit`, which also reads networks no device reported).
+ * An account the owner exempted is neither, and a paid one never is.
+ */
+export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ unverified: boolean; tight: boolean }> {
+  const crowded = (table: string, at: string) => `exists (select 1 from ${table} mine where mine.user_id = ?1 and mine.${at} >= ?3
+    and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3) > ${CROWDED_NETWORK_ACCOUNTS})`;
+  const row = await env.DB.prepare(`
+    select unverified, crowded or (unverified and (tripped or crowded_unverified)) as tight from (
+      select (${unverifiedSql()}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at")} as crowded,
+        ${crowded("cloud_unverified_ip_accounts", "created_at")} as crowded_unverified,
+        exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2) as tripped
+      from cloud_accounts where user_id = ?1 and deleted_at is null and not ${PAID_RULES_SQL} and free_github_exempt = 0
+    )
+  `).bind(userId, now - DAY, now - 7 * DAY).first<{ unverified: number; tight: number }>();
+  return { unverified: row?.unverified === 1, tight: row?.tight === 1 };
+}
+
+/** Whether a new computer of an unverified account gets the least a create offers (`soft`). A verified account is held on DAEX Free Models only (`freeAccountLimits`). */
+export async function tightUnverifiedCreates(env: CloudDb, userId: string, now: number): Promise<boolean> {
+  const { unverified, tight } = await freeAccountLimits(env, userId, now);
+  return unverified && tight;
 }
 
 // Include the whole boundary hour: a conservative rolling 24 to <25 hours.
@@ -141,5 +178,6 @@ export async function pruneUnverifiedSpend(env: CloudDb, now: number) {
     env.DB.prepare("delete from cloud_unverified_meters where updated_at < ?").bind(now - 3 * DAY),
     env.DB.prepare("delete from cloud_unverified_ip_windows where window_hour < ?").bind(hour - 48),
     env.DB.prepare("delete from cloud_unverified_ip_accounts where created_at < ?").bind(now - 7 * DAY),
+    env.DB.prepare("delete from cloud_free_ip_accounts where seen_at < ?").bind(now - 7 * DAY),
   ]);
 }

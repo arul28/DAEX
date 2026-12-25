@@ -56,11 +56,12 @@ function idleDetail(entry: CloudIdleCleanupEntry): string {
   const head = entry.idleDays
     ? `Computers${entry.usualDays != null ? " with a disk this size" : ""} unused for ${entry.idleDays} days are deleted; this one goes on ${when}.`
     : `It isn't used, so ${BRAND.CLOUD_NAME} deletes it on ${when}.`;
+  const schedules = entry.timersDontCount ? " On Free, schedules don't count as use." : "";
   const save = entry.laneName
     ? ` Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME}, and the lane and its chats stay.`
     : ` Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first.`;
   const outside = entry.laneName && entry.bigDiskGb != null ? ` ${CLOUD_IDLE_OUTSIDE_LANE_SENTENCE}` : "";
-  return `${head}${save}${outside}${ignoredDetail(entry)}`;
+  return `${head}${schedules}${save}${outside}${ignoredDetail(entry)}`;
 }
 
 /** The lane row's short mark: "Deleted in 1 day", or "Not deleted" for a computer kept after a failed save. */

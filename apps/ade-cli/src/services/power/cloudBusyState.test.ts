@@ -327,7 +327,9 @@ describe("the steps before the idle sleep", () => {
 // Money: a launch's sign-in wait is free until a person uses the computer. A file saved from the
 // phone or the web ends it once, and only while the wait runs; what the server hears elsewhere does not.
 // Data: a wait the server thinks unused can end with the delete of the computer, so a lost report goes again.
-it("a file saved from the phone or the web ends the free sign-in wait, once, and only during the wait", async () => {
+// Outside a wait any use is told once an hour: on Free the idle cleanup deletes a computer it hears of no person on.
+it("a file saved from the phone or the web ends the free sign-in wait, once, and other use is told once an hour outside it", async () => {
+  let at = 10 * 60 * 60_000;
   const recordComputerUse = vi.fn(async () => ({}));
   recordComputerUse.mockRejectedValueOnce(new Error("offline"));
   const rest = createCloudComputerRest({
@@ -335,13 +337,10 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
     api: async () => ({ recordComputerUse }) as never,
     logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never,
     holdFor: () => null,
+    now: () => at,
   });
   const use = createSyncRemoteUse({ keepAwake: null, rest, rules, noteInteraction: () => {} });
   const settled = () => new Promise((resolve) => setImmediate(resolve));
-
-  use.onRemoteFileWrite();
-  await settled();
-  expect(recordComputerUse).not.toHaveBeenCalled();
 
   rest.noteSignInWait(true);
   use.onRemoteUse({ action: "git.getChanges", args: {} });
@@ -379,4 +378,10 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
   use.onRemoteFileWrite();
   await settled();
   expect(recordComputerUse).toHaveBeenCalledTimes(3);
+  for (const minutes of [59, 2, 1]) {
+    at += minutes * 60_000;
+    use.onRemoteUse("terminal_input");
+    await settled();
+  }
+  expect(recordComputerUse).toHaveBeenCalledTimes(4);
 });

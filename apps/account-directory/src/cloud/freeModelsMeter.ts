@@ -35,6 +35,21 @@ import type { CloudDb } from "./store";
 // two of the longest replies with no card between them. Paused at twice that.
 // A chat's first reply starts from wherever the account's meter is, far under
 // either line after any card request.
+//
+// The same two lines hold in money: what DAEX's own key spent on the account
+// with no card asked for (`own_key_micros`, settled by `freeModelsBar.ts`).
+// The models only that key runs cost far more a call than Gravity's, so an
+// account that asks for no card reaches the dollar lines long before the calls.
+// A card request covers the money of the `CARD_COVERS_MS` after it (`card_at`):
+// one long reply can cost more than a dollar, and it did ask for its ad.
+//
+// A second rule, for accounts that do ask but whose network never gets an ad:
+// `no_fill_streak` counts the turns in a row whose card request Gravity answered
+// with no ad. One real ad, for any request of the account, sets it back to 0,
+// so a person who gets ads, on a VPN or not, never gets near the line. At
+// `NO_FILL_PAUSE_STREAK` the models only DAEX's own key runs are refused
+// (`free_models_no_ads`) until a real ad; Gravity's models go on, and each of
+// their turns asks again. Gravity failing to answer counts as nothing.
 
 /**
  * A meter with no call going through for this long starts over by itself: a
@@ -46,33 +61,73 @@ export const METER_QUIET_RESET_MS = 24 * 60 * 60_000;
 
 /** Calls, or input tokens, with no card request before the account is slowed. */
 export const SLOW_AFTER_CALLS = 200;
-export const SLOW_AFTER_INPUT_TOKENS = 16_000_000;
+const SLOW_AFTER_INPUT_TOKENS = 16_000_000;
 /** Calls, or input tokens, with no card request before the account is paused (`free_models_no_cards`). */
 export const PAUSE_AFTER_CALLS = 400;
-export const PAUSE_AFTER_INPUT_TOKENS = 32_000_000;
+const PAUSE_AFTER_INPUT_TOKENS = 32_000_000;
+/** DAEX's own money, in micros, spent with no card request before the account is slowed ($0.50), then paused ($1.00). */
+const SLOW_AFTER_OWN_KEY_MICROS = 500_000;
+const PAUSE_AFTER_OWN_KEY_MICROS = 1_000_000;
+/** What DAEX's own key spends this long after a card request is that request's: a long reply runs on. */
+const CARD_COVERS_MS = 30 * 60_000;
+/** Turns in a row with no ad to show that pause the models only DAEX's own key runs (`free_models_no_ads`). */
+const NO_FILL_PAUSE_STREAK = 10;
 
-export type FreeModelMeter = { calls: number; input_tokens: number; slowed_at: number | null; paused_at: number | null; updated_at: number };
+export type FreeModelMeter = {
+  calls: number;
+  input_tokens: number;
+  own_key_micros: number;
+  no_fill_streak: number;
+  slowed_at: number | null;
+  paused_at: number | null;
+  updated_at: number;
+};
 
 export async function readFreeModelMeter(env: CloudDb, userId: string): Promise<FreeModelMeter | null> {
-  return env.DB.prepare("select calls, input_tokens, slowed_at, paused_at, updated_at from cloud_free_model_meters where user_id = ?")
+  return env.DB.prepare("select calls, input_tokens, own_key_micros, no_fill_streak, slowed_at, paused_at, updated_at from cloud_free_model_meters where user_id = ?")
     .bind(userId).first<FreeModelMeter>();
 }
 
 /** Where the meter puts the account now, or null while it runs normally. */
-export function throttleOf(meter: Pick<FreeModelMeter, "calls" | "input_tokens" | "updated_at"> | null, now: number): CloudFreeModelsThrottle | null {
+export function throttleOf(meter: Pick<FreeModelMeter, "calls" | "input_tokens" | "own_key_micros" | "updated_at"> | null, now: number): CloudFreeModelsThrottle | null {
   if (!meter || now - meter.updated_at > METER_QUIET_RESET_MS) return null;
-  if (meter.calls >= PAUSE_AFTER_CALLS || meter.input_tokens >= PAUSE_AFTER_INPUT_TOKENS) return "paused";
-  if (meter.calls >= SLOW_AFTER_CALLS || meter.input_tokens >= SLOW_AFTER_INPUT_TOKENS) return "slowed";
+  if (meter.calls >= PAUSE_AFTER_CALLS || meter.input_tokens >= PAUSE_AFTER_INPUT_TOKENS || meter.own_key_micros >= PAUSE_AFTER_OWN_KEY_MICROS) return "paused";
+  if (meter.calls >= SLOW_AFTER_CALLS || meter.input_tokens >= SLOW_AFTER_INPUT_TOKENS || meter.own_key_micros >= SLOW_AFTER_OWN_KEY_MICROS) return "slowed";
   return null;
 }
 
-/** One model call that goes to Gravity; after a quiet day, the first of a new stretch. */
+/** Whether the account's network gets no ads, so the models only DAEX's own key runs wait for one. A quiet day doesn't end it: only a real ad does. */
+export const noAdsHere = (meter: Pick<FreeModelMeter, "no_fill_streak"> | null): boolean => (meter?.no_fill_streak ?? 0) >= NO_FILL_PAUSE_STREAK;
+
+/** A turn's card request that Gravity answered with no ad. The meter's clock stays: this is no model call. */
+export async function noteNoFillTurn(env: CloudDb, userId: string, now: number): Promise<void> {
+  await env.DB.prepare(`
+    insert into cloud_free_model_meters (user_id, since_at, updated_at, no_fill_streak) values (?, ?, ?, 1)
+    on conflict (user_id) do update set no_fill_streak = no_fill_streak + 1
+  `).bind(userId, now, now).run();
+}
+
+/** A real ad came for the account: the streak is over. Writes nothing while there is none. */
+export async function noteRealFill(env: CloudDb, userId: string): Promise<void> {
+  await env.DB.prepare("update cloud_free_model_meters set no_fill_streak = 0 where user_id = ? and no_fill_streak > 0").bind(userId).run();
+}
+
+/** What a call on DAEX's own key cost, once settled, where no card request covers it: only while its hold is there, so a second settle adds nothing. */
+export function meterOwnKeyStatement(env: CloudDb, userId: string, micros: number, holdId: string, now: number): D1PreparedStatement {
+  return env.DB.prepare(`
+    update cloud_free_model_meters set own_key_micros = own_key_micros + ?
+    where user_id = ? and (card_at is null or card_at < ?) and exists (select 1 from cloud_free_model_holds where id = ?)
+  `).bind(micros, userId, now - CARD_COVERS_MS, holdId);
+}
+
+/** One model call, whoever answers it; after a quiet day, the first of a new stretch. */
 export function meterCallStatement(env: CloudDb, userId: string, now: number): D1PreparedStatement {
   const quiet = `cloud_free_model_meters.updated_at < ${now - METER_QUIET_RESET_MS}`;
   return env.DB.prepare(`
     insert into cloud_free_model_meters (user_id, calls, input_tokens, since_at, updated_at) values (?, 1, 0, ?, ?)
     on conflict (user_id) do update set calls = case when ${quiet} then 1 else calls + 1 end,
       input_tokens = case when ${quiet} then 0 else input_tokens end,
+      own_key_micros = case when ${quiet} then 0 else own_key_micros end,
       since_at = case when ${quiet} then excluded.since_at else since_at end,
       slowed_at = case when ${quiet} then null else slowed_at end,
       paused_at = case when ${quiet} then null else paused_at end,
@@ -93,9 +148,11 @@ export function meterTokensStatement(env: CloudDb, userId: string, inputTokens: 
  */
 export function meterResetStatement(env: CloudDb, userId: string, now: number, guard: { sql: string; binds: readonly unknown[] }): D1PreparedStatement {
   return env.DB.prepare(`
-    update cloud_free_model_meters set calls = 0, input_tokens = 0, since_at = ?, slowed_at = null, paused_at = null, updated_at = ?
-    where user_id = ? and (calls > 0 or input_tokens > 0 or slowed_at is not null) and ${guard.sql}
-  `).bind(now, now, userId, ...guard.binds);
+    insert into cloud_free_model_meters (user_id, calls, input_tokens, since_at, updated_at, card_at)
+    select ?, 0, 0, ?, ?, ? where ${guard.sql}
+    on conflict (user_id) do update set calls = 0, input_tokens = 0, own_key_micros = 0, since_at = excluded.since_at,
+      slowed_at = null, paused_at = null, updated_at = excluded.updated_at, card_at = excluded.card_at
+  `).bind(userId, now, now, now, ...guard.binds);
 }
 
 /**

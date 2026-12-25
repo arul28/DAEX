@@ -1,5 +1,11 @@
 import { BRAND } from "../../../shared/brand";
-import { ADE_FREE_MODELS_REFUSAL_CODE, adeFreeNextReset, adeFreeResetTime } from "../../../shared/adeFreeModels";
+import {
+  ADE_FREE_MODELS_CONNECT_GITHUB_CODE,
+  ADE_FREE_MODELS_NO_ADS_CODE,
+  ADE_FREE_MODELS_REFUSAL_CODE,
+  adeFreeNextReset,
+  adeFreeResetTime,
+} from "../../../shared/adeFreeModels";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 
 /**
@@ -11,24 +17,38 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * - `locked`: the GitHub rule holds them; a card (no charge) unlocks them.
  * - `no_cards`: a long stretch of work with no ad asked for; a message sent
  *   with the chat on screen asks for one and lets them run again.
+ * - `no_ads`: ads were asked for and none could be served on this connection,
+ *   turn after turn, so the models only ads pay for stop; another model runs.
+ * - `connect_github`: an account with neither GitHub nor a card used its
+ *   smaller day of these models. GitHub opens the whole day; others still run.
  * - `used_up`: the account's day of these models is used; every one stops until
  *   midnight UTC, so the way on is another model.
+ * - `model_day_over`: this model's day is over for everyone on DAEX's key, or
+ *   the account's day at Gravity is; another model runs until midnight UTC.
  * - `other`: any other `free_models_*` refusal (turned off, a country, the
  *   busy limit…): the server's own sentence is the line.
  */
-export type AdeFreeModelsRefusal = "locked" | "no_cards" | "used_up" | "other";
+export type AdeFreeModelsRefusal = "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "model_day_over" | "other";
+
+/** Whether an ad shown now can end the refusal, so its failed turn still asks for one (`sponsoredTurn.ts`). */
+export const adeFreeModelsRefusalWantsAd = (refusal: AdeFreeModelsRefusal | null): boolean => refusal === "no_cards" || refusal === "no_ads";
 
 const LOCKED = [/free_models_locked/, /to unlock (?:ADE|DAEX) Free Models/i];
 const NO_CARDS = [/free_models_no_cards/, /(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i];
 /** The server's sentence for the day (`DAY_USED_MESSAGE`); the minute's limits carry the same code. */
 const USED_UP = /used today's (?:ADE|DAEX) Free Models/i;
+/** Its sentences for a day over for some models only (`FLEET_DAY_USED_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`). */
+const MODEL_DAY_OVER = /(?:comes back|resets) at midnight UTC/i;
 
 export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined>): AdeFreeModelsRefusal | null {
   const text = texts.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
   if (!text || !/free.?models/i.test(text)) return null;
   if (LOCKED.some((pattern) => pattern.test(text))) return "locked";
   if (NO_CARDS.some((pattern) => pattern.test(text))) return "no_cards";
+  if (text.includes(ADE_FREE_MODELS_NO_ADS_CODE)) return "no_ads";
+  if (text.includes(ADE_FREE_MODELS_CONNECT_GITHUB_CODE)) return "connect_github";
   if (USED_UP.test(text)) return "used_up";
+  if (MODEL_DAY_OVER.test(text)) return "model_day_over";
   if (ADE_FREE_MODELS_REFUSAL_CODE.test(text)) return "other";
   return null;
 }
@@ -42,23 +62,24 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
       technicalDetail,
     };
   }
-  // The line is the server's own sentence (it names the way out); the transcript shows only the title.
-  if (refusal === "other") {
+  if (refusal === "locked") {
     return {
-      title: serverMessage.trim() || `${BRAND.NAME} Free Models didn't answer. Try again in a moment.`,
-      body: "",
+      title: `${BRAND.NAME} Free Models are locked`,
+      body: "Add a card (no charge) to unlock them. This chat is kept; retry once they're unlocked.",
       technicalDetail,
     };
   }
-  return refusal === "locked"
-    ? {
-        title: `${BRAND.NAME} Free Models are locked`,
-        body: "Add a card (no charge) to unlock them. This chat is kept; retry once they're unlocked.",
-        technicalDetail,
-      }
-    : {
-        title: `${BRAND.NAME} Free Models are paused`,
-        body: `No ad was asked for during a long stretch of work, and ads pay for ${BRAND.NAME} Free Models. Send a message with this chat on screen: the ad it asks for brings them back.`,
-        technicalDetail,
-      };
+  if (refusal === "no_cards") {
+    return {
+      title: `${BRAND.NAME} Free Models are paused`,
+      body: `No ad was asked for during a long stretch of work, and ads pay for ${BRAND.NAME} Free Models. Send a message with this chat on screen: the ad it asks for brings them back.`,
+      technicalDetail,
+    };
+  }
+  // The line is the server's own sentence (it names the way out); the transcript shows only the title.
+  return {
+    title: serverMessage.trim() || `${BRAND.NAME} Free Models didn't answer. Try again in a moment.`,
+    body: "",
+    technicalDetail,
+  };
 }

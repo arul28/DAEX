@@ -26,6 +26,7 @@ import { readConsent, sponsoredRequester, startsOnFor, yesHolds, type ConsentRow
 import { freeRuleCharges, smallLookUntil, type FreeRuleAccount } from "./sponsoredSmall";
 import { adTerms, gravitySwitches, pricingV3Mode, pricingV3Reaches, type PricingV3Mode, type SponsoredMode } from "./sponsoredSwitch";
 import { isPendingId, loadAccount, logCloud, reportCloudFailure, settleStatements, shownPlanIdOf, statusGuard, stretchChargeEnd, type AccountRow, type ComputerRow, type StatusGuard } from "./store";
+import { usedStatement } from "./timerIdle";
 
 /**
  * Pricing v3: the ad price (`docs/features/ade-cloud/README.md`, "Plans,
@@ -1139,6 +1140,8 @@ function settleProof(env: GravityEnv, userId: string, proof: { kind: "reply" | "
       const guard = there(row);
       return env.DB.prepare(raiseTargetSql(column, `select ?, ?, ?, ? where ${guard.sql}`)).bind(key, userId, row.targetAt, now, ...guard.binds);
     })),
+    // A person's message is use, on a computer a timer woke too (`timerIdle.ts`).
+    ...(proof.kind === "sent" && all.instanceId ? [usedStatement(env, all.instanceId, { sql: `user_id = ? and (${anyThere.sql})`, binds: [userId, ...anyThere.binds] })] : []),
     // The first one starts the hours an unanswered notice's proofs count for (`UNANSWERED_PROOF_MS`).
     ...(proof.freeModel ? [] : [env.DB.prepare(`update cloud_accounts set ad_first_proof_at = ? where user_id = ? and ad_first_proof_at is null and (${anyThere.sql})`).bind(now, userId, ...anyThere.binds)]),
   ]);

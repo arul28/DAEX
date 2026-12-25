@@ -112,7 +112,7 @@ struct WorkSponsoredWhySheet: View {
 
   private var valueLine: String {
     if case .freeModels = context {
-      return "Ads help pay for the AI model so you can chat for free on any computer."
+      return "Ads help pay for the AI model so you can chat for free on any computer. If no ad can be served on your connection, some of these models pause until one can."
     }
     if discountPct > 0 {
       return "Keeping ads on saves you \(discountPct)% on \(Brand.cloudName) computers and Cloud iPhone — it's how we keep cloud compute so affordable."

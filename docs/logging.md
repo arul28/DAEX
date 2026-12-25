@@ -563,7 +563,8 @@ snapshot queue rates without paths, repo names, or IDs.
 
 **What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
 power change, a disk or any cost that day, so an account whose computers slept
-all day, or with only repository snapshots stored, is in it. A Mac's minutes are
+all day, or with only repository snapshots stored, is in it. What its DAEX Free
+Models cost is not: those run with no computer. A Mac's minutes are
 in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
 `phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
 on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
@@ -749,7 +750,8 @@ The events:
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),
   `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
-  `global_minute`, `daily`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
+  `global_minute`, `daily`, `unverified_daily`, `fleet_daily`, `no_ads`,
+  `network`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
   `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
   account, code and scope a UTC day. Never the prompt, chat, address or IP.
 - `ade_free_models_bar` when an account's daily bar of DAEX Free Models passes

@@ -164,7 +164,9 @@ DAEX Cloud deletes unused computers on its own: on Free after 3 days unused
 (warned at 2), on a paid plan after 10 (warned at 7). A bigger disk goes
 sooner: over 20 GB after 4 days on a paid plan (warned at 2), over 40 GB after
 2 on any plan (warned at 1). A computer that a saved automation or a waiting
-chat's event can wake keeps its plan's days. Each lane's unpushed work is saved
+chat's event can wake keeps its plan's days. On Free, scheduled messages,
+scheduled automations and routines don't count as use; a watched pull request
+does. Each lane's unpushed work is saved
 in DAEX Cloud first (nothing is committed or pushed) and the lane stays; a
 computer whose work isn't saved is kept. Files git ignores (`.env`, a local
 database) and anything outside the lane's folder (Docker volumes, virtual

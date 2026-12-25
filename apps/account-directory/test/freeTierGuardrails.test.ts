@@ -1,0 +1,313 @@
+import { createHmac } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CLOUD_FREE_MODELS_TERMS_VERSION } from "../src/cloud/contract";
+import { refreshCostEstimate } from "../src/cloud/costReport";
+import { runIdleCleanup } from "../src/cloud/idleCleanup";
+import { createCloudProvider } from "../src/cloud/provider";
+import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
+import { statusChangeStatements, type ComputerRow } from "../src/cloud/store";
+import { runCloudWakes } from "../src/cloudWake";
+import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { mintToken } from "./jwks";
+
+/**
+ * What keeps the free tier from costing DAEX without end, through the real
+ * routes and migrations: the caps on DAEX's own model key, the no-ads pause,
+ * the network rules, and the idle clock a schedule can't move. Only the
+ * network is faked.
+ */
+
+let clock = NOW;
+let token = "";
+let harness: Harness;
+const originalFetch = globalThis.fetch;
+
+beforeEach(async () => {
+  clock = NOW;
+  // Minted against the real clock: the token check reads it, not the mocked one below.
+  token = await mintToken({ sub: OWNER });
+  vi.spyOn(Date, "now").mockImplementation(() => clock);
+  harness = buildCloudHarness({ getToken: () => token, getClock: () => clock });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  globalThis.fetch = originalFetch;
+});
+
+describe("free computers", () => {
+  it("a Free computer only its own schedule wakes is warned and deleted by the clock from before those wakes; a person's use restarts it", async () => {
+    Object.assign(harness.env, { RESEND_API_KEY: "resend-key", CLERK_SECRET_KEY: "sk_test" });
+    seedAccount(harness, OWNER);
+    // The account's address, for every email the run sends.
+    for (let index = 0; index < 8; index += 1) {
+      harness.net.once.push({ match: /GET https:\/\/api\.clerk\.com\/v1\/users\//, reply: harness.net.reply({ primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: "person@example.test" }] }) });
+    }
+    const run = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
+    const emails = () => providerCalls(harness, /POST https:\/\/api\.resend\.com/).map((call) => ({ subject: String(call.body?.subject), text: String(call.body?.text) }));
+    const wokenByTimer = async (used = false) => {
+      harness.exec("insert or replace into cloud_wakes (user_id, instance_id, wake_url, wake_at, updated_at) values (?, ?, 'https://box.agent37.app', ?, ?)", OWNER, INSTANCE, clock, clock);
+      await runCloudWakes(harness.env as never, { now: clock, checkLinuxWake: linuxTimedWakeCheck(harness.env), fetchImpl: async () => new Response("ok") });
+      // The tick sees it running, and asleep again ten minutes later.
+      for (const status of ["running", "sleeping"]) {
+        const [row] = harness.rows("select * from cloud_computers where instance_id = ?", INSTANCE) as unknown as ComputerRow[];
+        await harness.DB.batch(statusChangeStatements(harness.env, row!, status, clock, "seen_by_tick"));
+        clock += 10 * MINUTE;
+        // Its own DAEX says someone works on it.
+        if (used && status === "running") expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/use`, {})).status).toBe(200);
+      }
+      harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current', backup_report_id = ? where instance_id = ?", clock, "b".repeat(32), INSTANCE);
+      provide(harness, INSTANCE, "sleeping");
+    };
+    seedComputer(harness, {
+      status: "sleeping", awake_since: null, last_awake_at: clock - HOUR, status_changed_at: clock - HOUR, lane_id: "lane_pricing", lane_name: "pricing-page",
+      lane_project_origin: "github.com/acme/web", lane_branch: "ade/pricing-page", backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: clock - HOUR, ade_features: "chat_queue",
+    });
+    provide(harness, INSTANCE, "sleeping");
+    // Its DAEX is too old to say when a person works on it: its timers go on counting as use, or it would go under them.
+    await wokenByTimer();
+    expect(harness.rows("select * from cloud_timer_idle")).toEqual([]);
+    harness.exec("update cloud_computers set ade_features = 'chat_queue,person_use' where instance_id = ?", INSTANCE);
+    const start = clock;
+    // Every six hours for two days: each wake moves when it was last awake, and none moves its idle clock.
+    for (let hour = 0; hour <= 48; hour += 6) {
+      clock = start + hour * HOUR;
+      await wokenByTimer();
+      await run();
+    }
+    expect(computer(harness).last_awake_at).toBeGreaterThan(start + 48 * HOUR);
+    expect(emails().map((email) => email.subject)).toEqual(["The computer for pricing-page will be deleted in 1 day"]);
+    expect(emails()[0]!.text).toContain("scheduled messages and automations don't count as using it");
+    // The person works on it, awake by a timer or not: the warning goes, and its clock starts there.
+    await wokenByTimer(true);
+    const usedAt = clock;
+    await run();
+    expect(computer(harness).idle_warned_at).toBeNull();
+    // Nobody comes back: only the schedule runs, and it is deleted three days after that use.
+    for (let hour = 1; hour <= 80 && !computer(harness).deleted_at; hour += 1) {
+      clock = usedAt + hour * HOUR;
+      if (hour % 6 === 0) await wokenByTimer();
+      await run();
+    }
+    expect(Number(computer(harness).deleted_at) - usedAt).toBeGreaterThan(3 * DAY - HOUR);
+    expect(Number(computer(harness).deleted_at) - usedAt).toBeLessThan(3 * DAY + 2 * HOUR);
+    expect(harness.rows("select * from cloud_timer_idle")).toEqual([]);
+  });
+
+  it("the sign-up webhook stores no address for an account the one-step GitHub sign-in made: Clerk saw this Worker's", async () => {
+    const secret = Buffer.from("clerk-webhook-secret-for-this-test");
+    for (const account of [{ id: "user_made_here", private_metadata: { daex_signup_method: "github" } }, { id: "user_by_email" }]) {
+      const body = JSON.stringify({ type: "user.created", data: { ...account, created_at: NOW }, event_attributes: { http_request: { client_ip: "203.0.113.9", user_agent: "x" } } });
+      const timestamp = String(Math.floor(NOW / 1000));
+      const signature = createHmac("sha256", secret).update(`msg_${account.id}.${timestamp}.${body}`).digest("base64");
+      await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+        method: "POST", headers: { "svix-id": `msg_${account.id}`, "svix-timestamp": timestamp, "svix-signature": `v1,${signature}` }, body,
+      }), { DB: harness.DB, CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${secret.toString("base64")}`, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as never);
+    }
+    expect(harness.rows("select user_id from cloud_signup_ips")).toEqual([{ user_id: "user_by_email" }]);
+  });
+});
+
+describe("DAEX Free Models on DAEX's own key", () => {
+  const PERSON_IP = "203.0.113.7";
+  const DEVICE = { type: "desktop", os: "macos", osVersion: "15.1", ua: "ADE/1.2.133" };
+  const SOL = { model: "ade-free/gpt-6.2-sol" };
+  const day = new Date(NOW).toISOString().slice(0, 10);
+  /** An answer's stream; `cost` is OpenRouter's own figure for it. */
+  const answer = (cost?: number) => () => new Response([
+    `data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"Hi"}}]}`,
+    `data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":1500,"completion_tokens":40${cost == null ? "" : `,"cost":${cost}`}}}`,
+    "data: [DONE]",
+    "",
+  ].join("\n\n"), { status: 200, headers: { "content-type": "text/event-stream" } });
+  /** Gravity's ads API: an ad, none to serve (a VPN, a datacenter address), or an error. */
+  let ads: "fill" | "none" | "down";
+  /** The calls DAEX's own key paid for, and OpenRouter's answer. */
+  let ownKeyCalls: number;
+  let ownKeyAnswer: () => Response | Promise<Response>;
+  const setting = (key: string, value: string) => harness.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
+  const spent = (micros: number) => harness.exec("insert or replace into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) values (?, ?, ?, 1, 0)", day, OWNER, micros);
+  const code = async (response: Response) => ((await response.json()) as { error: Row }).error.code;
+  const chat = (body: Row = {}) => harness.send(OWNER, "POST", "/cloud/free-models/v1/chat/completions", {
+    model: "ade-free/deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], stream: true, ...body,
+  }, { "x-ade-chat-id": "chat-1", "cf-connecting-ip": "198.51.100.9" });
+  /** A request from the person's own device, at home in the US unless `cf` says otherwise. */
+  const fromPerson = (method: string, path: string, body: Row, cf: Row = { country: "US", regionCode: "TX" }) => {
+    const request = new Request(`https://directory.test${path}`, {
+      method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": PERSON_IP }, body: JSON.stringify(body),
+    });
+    Object.defineProperty(request, "cf", { value: cf });
+    return handleCloudRequest(request, harness.env);
+  };
+
+  beforeEach(() => {
+    ads = "fill";
+    ownKeyCalls = 0;
+    ownKeyAnswer = answer(0.000123);
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith("https://inference.trygravity.ai/")) return answer()();
+      if (url.startsWith("https://openrouter.ai/")) {
+        ownKeyCalls += 1;
+        return ownKeyAnswer();
+      }
+      if (/trygravity\./.test(url)) {
+        if (ads === "down") return new Response("{}", { status: 503 });
+        if (ads === "none") return new Response(null, { status: 204 });
+        return Response.json([{ adText: "Serverless Postgres.", title: "Neon", brandName: "Neon", clickUrl: "https://api.trygravity.ai/track/click?p=1" }]);
+      }
+      return inner(input as RequestInfo, init);
+    });
+    Object.assign(harness.env, {
+      GRAVITY_API_KEY: "gravity-key", GRAVITY_INFERENCE_KEY: "gr_inf_secret_key_1", GRAVITY_INFERENCE: "all", GRAVITY_LIVE: "1",
+      OPENROUTER_FREE_MODELS_KEY: "sk-or-v1-test", FREE_MODELS_FALLBACK: "on",
+    });
+    for (const [key, value] of [["gravity_inference", "all"], ["gravity_live", "on"], ["free_models_fallback", "on"], ["free_models_own_key", "all"], ["free_models_fallback_account_daily_usd", "3"]]) setting(key!, value!);
+    seedAccount(harness, OWNER, { plan: "paid", paid_plan: "pro" });
+    harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
+    harness.insert("cloud_free_model_viewers", { user_id: OWNER, chat_id: "chat-1", ip: PERSON_IP, ua: "ADE/1", device_type: "desktop", os: "macos", country: "US", seen_at: NOW });
+  });
+
+  it("a DAEX Cloud computer can't stand in for a person in the US: from its own network a yes and an open chat are not taken, and from a person's they are", async () => {
+    const CLOUD_NET = 24940;
+    seedComputer(harness, { net_asn: CLOUD_NET });
+    harness.exec("delete from cloud_free_model_consent");
+    harness.exec("delete from cloud_free_model_viewers");
+    const yes = (asn: number) => fromPerson("PUT", "/cloud/free-models/consent", { consent: "granted" }, { country: "US", regionCode: "TX", asn });
+    const seen = async (asn: number) => (await fromPerson("POST", "/cloud/free-models/seen", { chatId: "chat-1", device: DEVICE }, { country: "US", regionCode: "TX", asn })).json();
+    const refused = await yes(CLOUD_NET);
+    expect([refused.status, ((await refused.json()) as { error: Row }).error.code, harness.rows("select * from cloud_free_model_consent")]).toEqual([403, "free_models_consent", []]);
+    expect((await yes(7922)).status).toBe(200);
+    expect([await seen(CLOUD_NET), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ ok: false }, []]);
+    expect([await seen(7922), harness.rows("select country from cloud_free_model_viewers")]).toEqual([{ ok: true }, [{ country: "US" }]]);
+    // Turning them off is taken from anywhere.
+    expect((await fromPerson("PUT", "/cloud/free-models/consent", { consent: "declined" }, { country: "US", regionCode: "TX", asn: CLOUD_NET })).status).toBe(200);
+  });
+
+  it("every account together never passes the hard daily cap, calls at once included; then only DAEX's own key stops, with a plain sentence and one email to the owner", async () => {
+    Object.assign(harness.env, { RESEND_API_KEY: "re_test", CLOUD_ALERT_EMAIL: "owner@example.test" });
+    setting("free_models_fallback_hard_daily_usd", "20");
+    // 50 cents left: room for the longest Sol answer (32 cents) of one call, whoever asks, and not for two of them.
+    harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 19_500_000, calls: 9 });
+    // Another account's long answer, just stopped before its cost came: it still counts at the most it can cost, not at
+    // the guess, but as held, not spent. The cost comes in minutes, so nobody is told to come back at midnight.
+    harness.insert("cloud_free_model_holds", { id: "stopped", day, user_id: "other", micros: 2_000, most_micros: 320_000, created_at: NOW - 16 * 60_000, stopped_at: NOW });
+    expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([429, 0]);
+    harness.exec("delete from cloud_free_model_holds");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ownKeyAnswer = async () => { await held; return answer(0.25)(); };
+    const calls = [chat(SOL), chat(SOL), chat(SOL)];
+    const loser = await Promise.race(calls);
+    // The rest is held, not spent: worth another try in a minute.
+    expect([loser.status, await code(loser)]).toEqual([429, "free_models_limit"]);
+    release();
+    const answers = await Promise.all(calls);
+    await Promise.all(answers.filter((response) => response.ok).map((response) => response.text()));
+    expect([answers.map((response) => response.status).sort(), ownKeyCalls]).toEqual([[200, 429, 429], 1]);
+    expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBe(19_750_000);
+    for (const _ of [1, 2]) {
+      const stopped = await chat(SOL);
+      expect(await stopped.json()).toEqual({ error: { type: "invalid_request_error", code: "free_models_limit", message: expect.stringContaining("It comes back at midnight UTC") } });
+      expect(stopped.status).toBe(403);
+    }
+    await vi.waitFor(() => expect(harness.rows("select kind from cloud_owner_alerts where kind = 'free_models_fallback_hard_cap' and sent_at is not null")).toHaveLength(1));
+    // Gravity's models cost DAEX nothing: they go on.
+    expect([(await chat()).status, ownKeyCalls]).toEqual([200, 1]);
+  });
+
+  it("DAEX's own money spent with no card asked for slows the account at 50 cents and pauses it at a dollar, long before the calls would; a card request covers the half hour after it", async () => {
+    setting("free_models_fallback_account_daily_usd", "10");
+    ownKeyAnswer = answer(0.3);
+    const statuses: Array<[number, string | null]> = [];
+    for (let call = 0; call < 6; call += 1) {
+      const response = await chat(SOL);
+      statuses.push([response.status, response.ok ? (await response.text(), null) : String(await code(response))]);
+    }
+    // 30 and 60 cents go; slowed, two more in the minute take it past the dollar.
+    expect(statuses).toEqual([[200, null], [200, null], [200, null], [200, null], [403, "free_models_no_cards"], [403, "free_models_no_cards"]]);
+    harness.exec("update cloud_free_model_meters set own_key_micros = 500000 where user_id = ?", OWNER);
+    expect(await code(await chat(SOL))).toBe("free_models_no_cards");
+    expect(harness.row("select calls from cloud_free_model_meters where user_id = ?", OWNER).calls).toBeLessThan(10);
+    // The next message asks for its ad: one long reply may cost more than a dollar.
+    await fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId: "msg-1", phase: "send", device: DEVICE, messages: [{ role: "user", content: "hi" }] });
+    const reply = async (calls: number) => {
+      const codes: unknown[] = [];
+      for (let call = 0; call < calls; call += 1) {
+        const response = await chat(SOL);
+        codes.push(response.ok ? (await response.text(), null) : await code(response));
+      }
+      return codes;
+    };
+    expect(await reply(5)).toEqual([null, null, null, null, null]);
+    clock += 31 * MINUTE;
+    harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+    expect(await reply(5)).toEqual([null, null, null, null, "free_models_no_cards"]);
+  });
+
+  it("ten turns in a row with no ad to serve stop only the models DAEX pays for, until a real ad; one ad in between starts the count over", async () => {
+    let turn = 0;
+    const sendTurn = async () => {
+      turn += 1;
+      clock += 60_000;
+      harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+      const ad = await fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId: `msg-${turn}`, phase: "send", device: DEVICE, messages: [{ role: "user", content: "hi" }] });
+      const reply = await chat(SOL);
+      return [((await ad.json()) as { ad: Row | null }).ad != null, reply.ok ? (await reply.text(), null) : await code(reply)];
+    };
+    const streak = () => harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER).no_fill_streak;
+    await (await chat(SOL)).text();
+    ads = "none";
+    for (let count = 0; count < 9; count += 1) expect(await sendTurn()).toEqual([false, null]);
+    // A home connection gets an ad now and then: never held.
+    ads = "fill";
+    expect([await sendTurn(), streak()]).toEqual([[true, null], 0]);
+    ads = "none";
+    for (let count = 0; count < 9; count += 1) expect(await sendTurn()).toEqual([false, null]);
+    // Gravity failing to answer is nobody's streak.
+    ads = "down";
+    expect([(await sendTurn())[1], streak()]).toEqual([null, 9]);
+    ads = "none";
+    expect(await sendTurn()).toEqual([false, "free_models_no_ads"]);
+    const refused = await chat(SOL);
+    expect([refused.status, ((await refused.json()) as { error: Row }).error.message]).toEqual([403, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."]);
+    expect((await chat()).status).toBe(200);
+    ads = "fill";
+    expect(await sendTurn()).toEqual([true, null]);
+  });
+
+  it("an account with neither GitHub nor a card stops at 50 cents a day on DAEX's own key; DeepSeek and GLM go on, and GitHub opens the whole day", async () => {
+    setting("free_github_gate", "open");
+    harness.exec("update cloud_accounts set plan = 'free', unverified_admitted_at = ? where user_id = ?", NOW, OWNER);
+    // A usual Sol answer (8 cents) no longer fits.
+    spent(450_000);
+    const refused = await chat(SOL);
+    expect([refused.status, ((await refused.json()) as { error: Row }).error]).toEqual([403, {
+      type: "invalid_request_error", code: "free_models_connect_github",
+      message: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider.",
+    }]);
+    expect([(await chat()).status, (await chat({ model: "ade-free/glm-5.3-flash" })).status]).toEqual([200, 200]);
+    // Too many such accounts on one network in a day: the same models stop, whatever the account spent itself.
+    spent(0);
+    for (let other = 0; other < 20; other += 1) harness.exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, created_at from cloud_unverified_ip_accounts where user_id = ?", `other-${other}`, OWNER);
+    expect([await code(await chat(SOL)), (await chat()).status, ownKeyCalls]).toEqual(["free_models_connect_github", 200, 0]);
+    harness.insert("cloud_free_github_claims", { github_user_id: 501, user_id: OWNER, claimed_at: NOW });
+    expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([200, 1]);
+  });
+
+  it("the month's cost, and the free part the owner's cap reads, count what DAEX's own key spent, a deleted account's too", async () => {
+    const month = async () => {
+      await refreshCostEstimate(harness.env, [], NOW);
+      return harness.rows("select key, value from cloud_settings where key in ('cost_mtd_micros', 'free_cost_mtd_micros') order by key").map((row) => Number(row.value));
+    };
+    const before = await month();
+    spent(4_000_000);
+    harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 9_000_000, calls: 3 });
+    const after = await month();
+    // $4 of the $9 is a paid account's; the other $5 has no account left.
+    expect(after.map((micros, index) => micros - before[index]!)).toEqual([9_000_000, 5_000_000]);
+  });
+});

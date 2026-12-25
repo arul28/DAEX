@@ -1064,6 +1064,8 @@ export type CloudIdleCleanupEntry = {
   bigDiskGb?: number;
   /** The plan's days for a smaller disk, when this disk makes it go sooner. */
   usualDays?: number;
+  /** A timer (a scheduled message, an automation, a routine) woke it or will, and on the account's plan that isn't use: the notice says so. */
+  timersDontCount?: boolean;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -2998,11 +3000,14 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * controls it could not apply. `session_edits`: it does what a client did to
  * its chats while it rested. `chat_restore`: a queued message for a chat that
  * is not on it restores the chat's saved copy into its lane there, then sends.
+ * `person_use`: it tells the server while a person works on it (`POST
+ * /cloud/instances/:id/use`), so a timer's wakes can be left out of the idle
+ * cleanup's clock without missing the person (`timerIdle.ts`).
  * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -6255,12 +6260,16 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_consent`: the person hasn't agreed to the sheet.
  * - `free_models_country`: outside the countries Gravity serves.
  * - `free_models_not_watched`: nobody has the chat open in ADE (automations, a chat left running).
- * - `free_models_limit`: the person's daily bar is used up (a 403), or a minute's limit is (a 429).
+ * - `free_models_limit`: the person's daily bar, or every account's day on DAEX's own key, is used up (a 403), or a minute's limit is (a 429).
  * - `free_models_unknown_model`: not an ADE Free Model.
  * - `free_models_too_large`: past Gravity's request size.
  * - `free_models_unavailable`: Gravity refused or failed.
  * - `free_models_locked`: the GitHub rule holds them (`CloudFreeModelsLock`); a card unlocks them.
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
+ * - `free_models_no_ads`: Gravity had no ad for this account's last ten turns, so the models only DAEX's own key
+ *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
+ * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
+ *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"
@@ -6272,7 +6281,9 @@ export type CloudFreeModelsErrorCode =
   | "free_models_too_large"
   | "free_models_unavailable"
   | "free_models_locked"
-  | "free_models_no_cards";
+  | "free_models_no_cards"
+  | "free_models_no_ads"
+  | "free_models_connect_github";
 
 /** One message of the chat as an ad request sends it: the latest request and reply only. */
 export type CloudSponsoredMessage = { role: "user" | "assistant"; content: string };

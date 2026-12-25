@@ -170,7 +170,8 @@ func cloudIdleCleanupMessage(_ entry: CloudPhoneAccount.IdleCleanup, now: Double
     ? "Its work that isn't on GitHub is saved in \(Brand.cloudName), and the lane and its chats stay."
     : "Its work that isn't on GitHub is saved in \(Brand.cloudName) first."
   let ignored = cloudIgnoredFilesShort(entry.ignoredFiles)
-  return "\(subject) will be \(cloudIdleCleanupWhen(entry.deletesAt, now: now)), on \(cloudDate(entry.deletesAt)), because it isn't used. \(save)\(ignored) To keep it, send a message in the lane, or choose Keep it on its computer's page."
+  let schedules = entry.timersDontCount == true ? " On Free, schedules don't count as use." : ""
+  return "\(subject) will be \(cloudIdleCleanupWhen(entry.deletesAt, now: now)), on \(cloudDate(entry.deletesAt)), because it isn't used.\(schedules) \(save)\(ignored) To keep it, send a message in the lane, or choose Keep it on its computer's page."
 }
 
 /// The ignored files a delete loses, in one short sentence (with a leading space), or "" when none were found.

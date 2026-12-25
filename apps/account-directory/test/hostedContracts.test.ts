@@ -14,7 +14,10 @@ import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
 import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
-import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { noteFreeNetwork } from "../src/cloud/freeNetworks";
+import type { GravityEnv } from "../src/cloud/gravity";
+import { blockAccount } from "../src/cloud/safety";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
@@ -305,11 +308,38 @@ it("closes the gate across midnight, meters only unverified spend and groups an 
   ]);
   await evaluateUnverifiedSpendBackstop(env, now + 120_000);
   expect((await readCloudSettings(env)).free_github_gate).toBe("on");
-  expect(await tightenedBar(env, user, now + 120_000)).toBe(true);
+  expect(await tightUnverifiedCreates(env, user, now + 120_000)).toBe(true);
   exec("insert into cloud_free_github_claims values (123,?,?)", user, now);
   await env.DB.batch(spendStatements(env, user, "artifacts", 500, now + 120_000));
   expect((await unverifiedSummary(env, now + 120_000)).totalMicros).toBe(50_000_000);
-  expect(await tightenedBar(env, user, now + 120_000)).toBe(false);
+  expect(await tightUnverifiedCreates(env, user, now + 120_000)).toBe(false);
+});
+
+it("more than three Free accounts on one network in a week share the small bar, with GitHub too, and an owner's block covers that network; a paid or exempt account is never counted or held", async () => {
+  const { env, exec, rows } = await setup();
+  const now = Date.now();
+  const from = (ip: string) => new Request(site, { headers: { "cf-connecting-ip": ip } });
+  const seen = async (id: string, ip = "203.0.113.50") => {
+    const account = await loadAccount(env, id, now);
+    await noteFreeNetwork(env as GravityEnv, from(ip), account, now);
+  };
+  const tight = async (id: string) => (await freeAccountLimits(env, id, now)).tight;
+  await loadAccount(env, "paid_1", now);
+  exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = 'paid_1'");
+  await seen("paid_1");
+  for (let index = 1; index <= 3; index += 1) {
+    await seen(`free_${index}`);
+    exec("insert into cloud_free_github_claims values (?, ?, ?)", 900 + index, `free_${index}`, now);
+  }
+  expect([await tight("free_1"), await tight("paid_1")]).toEqual([false, false]);
+  await seen("free_4");
+  await seen("elsewhere", "198.51.100.77");
+  exec("update cloud_accounts set free_github_exempt = 1 where user_id = 'free_4'");
+  expect(await Promise.all(["free_1", "free_3", "free_4", "elsewhere", "paid_1"].map(tight))).toEqual([true, true, false, false, false]);
+  // New computers keep their usual rules for an account with GitHub.
+  expect(await tightUnverifiedCreates(env, "free_1", now)).toBe(false);
+  await blockAccount(env, null, "free_1", "test", now, undefined, { blockIp: true });
+  expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {

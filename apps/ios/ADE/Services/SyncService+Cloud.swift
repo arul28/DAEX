@@ -588,11 +588,13 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let laneName: String?
     let branch: String?
     let idleDays: Int?
+    /// A timer woke it or will, and on the plan that isn't use. An older server leaves it out.
+    let timersDontCount: Bool?
     let ignoredFiles: IgnoredFiles?
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, ignoredFiles, held
+      case instanceId, name, deletesAt, laneName, branch, idleDays, timersDontCount, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -603,6 +605,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       laneName = c.lenient(String.self, forKey: .laneName)
       branch = c.lenient(String.self, forKey: .branch)
       idleDays = c.lenient(Int.self, forKey: .idleDays)
+      timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
       held = c.lenient(Held.self, forKey: .held)
     }

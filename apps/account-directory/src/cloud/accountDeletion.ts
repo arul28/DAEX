@@ -10,6 +10,7 @@ import { deleteAccountRepoSnapshots } from "./repoSnapshots";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { deleteScoutTexts } from "./scoutTexts";
+import { ALL } from "./gravity";
 import {
   deleteComputer,
   isPendingId,
@@ -135,6 +136,8 @@ export async function deleteCloudAccount(
     // The GitHub account's claim stays too, for the same reason; the hashed sign-up address goes.
     env.DB.prepare("update cloud_free_github_claims set user_id = ? where user_id = ?").bind(gone, userId),
     env.DB.prepare("delete from cloud_signup_ips where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_free_ip_accounts where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_timer_idle where user_id = ?").bind(userId),
     // The addresses its computers joined from (`newDeviceEmail.ts`).
     env.DB.prepare("delete from cloud_quiet_sign_ins where user_id = ?").bind(userId),
     // Safety (`safety.ts`): a card's free unlock and a block stay, so a re-made account can't use the card or come back
@@ -175,7 +178,17 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from cloud_free_model_viewers where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_free_model_chats where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_free_model_meters where user_id = ?").bind(userId),
-    // The paid fallback's day rows of the account; every account's total stays.
+    // What DAEX's own key spent on it stays for the cost report, under the hash. Its running calls count as they are
+    // held, there and in every account's total: one that ends after this finds no hold and would count nowhere
+    // (`freeModelsBar.ts` `settleHold`).
+    env.DB.prepare(`insert into cloud_free_model_spend (day, user_id, micros, calls)
+      select day, ?1, sum(micros), sum(calls) from (
+        select day, micros, calls from cloud_free_model_spend where user_id = ?2
+        union all select day, micros, 1 from cloud_free_model_holds where user_id = ?2) group by day
+      on conflict (day, user_id) do update set micros = micros + excluded.micros, calls = calls + excluded.calls`).bind(gone, userId),
+    env.DB.prepare(`insert into cloud_free_model_spend (day, user_id, micros, calls)
+      select day, '${ALL}', sum(micros), count(*) from cloud_free_model_holds where user_id = ? group by day
+      on conflict (day, user_id) do update set micros = micros + excluded.micros, calls = calls + excluded.calls`).bind(userId),
     env.DB.prepare("delete from cloud_free_model_spend where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_free_model_holds where user_id = ?").bind(userId),
     // Pricing v3 (`adPrice.ts`): the proofs and what decides each computer's and phone's price.
