@@ -264,7 +264,8 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
         const attempts = job.attempts + 1;
         const giveUp = !done && attempts >= MAX_UNDO_ATTEMPTS;
         if (giveUp) reportCloudFailure("cloud.job_undo_gave_up", { jobId, job: job.kind });
-        const patch = giveUp ? await kind.undoGaveUp?.(env, job, ctx).catch((error: unknown) => {
+        // Read again: the try just now may have saved what it did (`ctx.save`), and `job` is from before it.
+        const patch = giveUp ? await readJob(env, jobId).then((latest) => kind.undoGaveUp?.(env, latest ?? job, ctx)).catch((error: unknown) => {
           reportCloudFailure("cloud.job_undo_failed", { jobId, job: job.kind, message: errorText(error) });
           return undefined;
         }) : undefined;

@@ -2944,8 +2944,8 @@ no answer starts no move.
   The new one's DAEX is stopped first, with any handoff still running or asked
   for there, so no home is written after the account was read. An undo that can't
   take them back keeps both computers and says so, also when the account doesn't
-  say which one has the scouts: both then stay the scout's computers. Until the
-  undo knows which computer has the scouts (`scoutsOn`), or while the old computer
+  say which one has the scouts, or the new one couldn't be stopped: both then stay
+  the scout's computers. Until the undo knows which computer has the scouts (`scoutsOn`), or while the old computer
   is gone and the new one isn't ready, their messages wait (`undoHolds`); an undo
   of a plain lane move holds none, as the old computer works on.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
