@@ -1,21 +1,19 @@
-import { openExternalUrl } from "../../lib/openExternal";
 import React from "react";
-import { ArrowSquareOut, MusicNotesSimple, Pause, Play, Queue, ListPlus } from "@phosphor-icons/react";
+import { MusicNotesSimple, Pause, Play, Queue, ListPlus, X } from "@phosphor-icons/react";
 
 import { musicArtworkUrl, type MusicArtwork, type MusicItem } from "../../../shared/types/music";
-import { currentMusicProvider, formatMusicTime } from "./musicStore";
-import spotifyLogoUrl from "./assets/spotify-full-logo-green.svg";
+import { ArtistName } from "./musicArtistLink";
+import { formatMusicTime, musicActions } from "./musicStore";
 import appleMusicBadgeUrl from "./assets/listen-on-apple-music-badge.svg";
 
 /**
- * `MusicArt` snaps its sizes to a few steps so the same picture is requested at
- * the same URL wherever `MusicArt` shows it; Chromium's HTTP cache then serves
- * repeat views (mzstatic sends long-lived cache headers). Cover grids size
- * their cells with `coverPixels` instead.
+ * Device pixels for a square of `cssPx`: no more than the screen shows. Rounded
+ * up to 32, so nearby sizes share a URL and Chromium's HTTP cache serves repeat
+ * views (mzstatic sends long-lived cache headers).
  */
-const ART_STEPS = [64, 128, 256, 400, 600];
-function snapArt(px: number): number {
-  return ART_STEPS.find((step) => step >= px) ?? ART_STEPS[ART_STEPS.length - 1]!;
+function coverPixels(cssPx: number): number {
+  const dpr = typeof window === "undefined" ? 2 : window.devicePixelRatio || 1;
+  return Math.min(640, Math.max(64, Math.ceil((cssPx * dpr) / 32) * 32));
 }
 
 export function MusicArt({
@@ -32,7 +30,7 @@ export function MusicArt({
   className?: string;
   eager?: boolean;
 }) {
-  const url = musicArtworkUrl(artwork, snapArt(size * 2));
+  const url = musicArtworkUrl(artwork, coverPixels(size));
   // Keyed to the URL rather than reset in an effect: a blocked image fails
   // before an effect runs, and the reset then showed a broken-image icon.
   const [failedUrl, setFailedUrl] = React.useState<string | null>(null);
@@ -58,22 +56,6 @@ export function MusicArt({
       ) : (
         <MusicNotesSimple size={Math.max(12, Math.round(size * 0.38))} weight="fill" />
       )}
-    </span>
-  );
-}
-
-/**
- * The Music tab's own mark: ADE's neutral glyph and the word "Music". It is
- * deliberately not an Apple Music icon look-alike; Apple's identity guidelines
- * allow only their official, unmodified artwork (see `AppleMusicBadge`).
- */
-export function AppleMusicMark({ compact = false }: { compact?: boolean }) {
-  return (
-    <span className={`ade-music-mark${compact ? " is-compact" : ""}`} title="Music from Apple Music">
-      <span className="ade-music-mark-glyph" aria-hidden>
-        <MusicNotesSimple size={compact ? 10 : 13} weight="bold" />
-      </span>
-      <span className="ade-music-mark-label">Apple Music</span>
     </span>
   );
 }
@@ -121,7 +103,7 @@ export function AppleMusicBadge({ height = 28, className }: { height?: number; c
   );
 }
 
-/** Three bars that bounce while the row's song plays (CSS steps, cheap). */
+/** Three bars that bounce while the row's song plays. */
 export function NowPlayingBars({ playing }: { playing: boolean }) {
   return (
     <span className={`ade-music-bars${playing ? " is-playing" : ""}`} aria-label={playing ? "Playing" : "Paused"}>
@@ -134,17 +116,6 @@ export function NowPlayingBars({ playing }: { playing: boolean }) {
 
 export const SONG_ROW_HEIGHT = 48;
 
-/** Official, unmodified Spotify asset from its developer design kit. */
-export function SpotifyBrand() {
-  return <img src={spotifyLogoUrl} alt="Spotify" width={70} height={21} draggable={false} />;
-}
-
-/** Links only to Spotify's public metadata pages, never an arbitrary API URL. */
-export function SpotifyItemLink({ url }: { url: string | null | undefined }) {
-  if (!url || !/^https:\/\/open\.spotify\.com\//.test(url)) return null;
-  return <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[10px] text-muted-fg hover:text-fg" onClick={(event) => { event.preventDefault(); event.stopPropagation(); openExternalUrl(url); }} onDoubleClick={(event) => event.stopPropagation()} aria-label="Open in Spotify" title="Open in Spotify"><SpotifyBrand /><ArrowSquareOut size={10} /></a>;
-}
-
 export function SongRow({
   item,
   index,
@@ -155,6 +126,8 @@ export function SongRow({
   onPlay,
   onPlayNext,
   onPlayLater,
+  onRemove,
+  drag,
   style,
 }: {
   item: MusicItem;
@@ -166,17 +139,52 @@ export function SongRow({
   onPlay?: () => void;
   onPlayNext?: () => void;
   onPlayLater?: () => void;
+  onRemove?: () => void;
+  /** A row that can be dragged to another place in its list. */
+  drag?: {
+    dragging: boolean;
+    /** Where the dragged song would land, seen from this row. */
+    line: "above" | "below" | null;
+    onStart: () => void;
+    onOver: (belowMiddle: boolean) => void;
+    onEnd: () => void;
+  };
   style?: React.CSSProperties;
 }) {
   return (
     <div
       role="row"
-      className={`ade-music-song${current ? " is-current" : ""}`}
+      className={`ade-music-song${current ? " is-current" : ""}${drag?.dragging ? " is-dragged" : ""}${drag?.line ? ` is-drop-${drag.line}` : ""}`}
       style={style}
-      onDoubleClick={onPlay}
+      draggable={drag ? true : undefined}
+      onDragStart={drag ? (event) => {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", item.title);
+        drag.onStart();
+      } : undefined}
+      onDragOver={drag ? (event) => {
+        const box = event.currentTarget.getBoundingClientRect();
+        drag.onOver(event.clientY > box.top + box.height / 2);
+      } : undefined}
+      onDragEnd={drag?.onEnd}
+      onDoubleClick={(event) => {
+        // Two quick clicks on a button in the row are that button's, not a play.
+        if (!(event.target as HTMLElement).closest("button, a")) onPlay?.();
+      }}
       data-testid="music-song-row"
     >
-      {onPlay ? <button type="button" className="ade-music-song-lead" onClick={onPlay} aria-label={`Play ${item.title}`}>
+      {onPlay ? <button
+        type="button"
+        className="ade-music-song-lead"
+        onClick={(event) => {
+          // The second click of a double click would start the song again.
+          if (event.detail > 1) return;
+          // The song that is loaded pauses and resumes; playing it again would restart it.
+          if (current) void musicActions.toggle();
+          else onPlay();
+        }}
+        aria-label={`${current && playing ? "Pause" : "Play"} ${item.title}`}
+      >
         <span className="ade-music-song-index kit-num">
           {current ? <NowPlayingBars playing={playing} /> : index + 1}
         </span>
@@ -187,8 +195,9 @@ export function SongRow({
         <span className="ade-music-song-title">
           {item.title}
           {item.explicit ? <span className="ade-music-explicit" title="Explicit">E</span> : null}
+          {item.video ? <span className="kit-tag" title="Music videos play in the Music app">Video</span> : null}
         </span>
-        <span className="ade-music-song-artist">{item.subtitle}</span>
+        <ArtistName item={item} name={item.subtitle} className="ade-music-song-artist" />
       </span>
       {showAlbum ? <span className="ade-music-song-album">{item.album ?? ""}</span> : null}
       <span className="ade-music-song-actions">
@@ -200,6 +209,11 @@ export function SongRow({
         {onPlayLater ? (
           <button type="button" className="kit-icon-btn" onClick={onPlayLater} title="Add to Up Next" aria-label="Add to Up Next">
             <ListPlus size={14} />
+          </button>
+        ) : null}
+        {onRemove ? (
+          <button type="button" className="kit-icon-btn" data-remove onClick={onRemove} title="Remove from Up Next" aria-label={`Remove ${item.title} from Up Next`}>
+            <X size={14} />
           </button>
         ) : null}
       </span>
@@ -262,7 +276,7 @@ function whenVisible(): Promise<void> {
  * tile left before its turn, `"failed"` when the read failed.
  */
 function loadCover(id: string, library: boolean, wanted: () => boolean): Promise<MusicArtwork[] | "unwanted" | "failed"> {
-  const key = `${currentMusicProvider()}:${library ? "l" : "c"}:${id}`;
+  const key = `${library ? "l" : "c"}:${id}`;
   const hit = coverCache.get(key);
   if (hit && Date.now() - hit.at < COVER_CACHE_MS) {
     rememberCover(key, hit);
@@ -305,12 +319,6 @@ export function coverArts(tracks: readonly MusicItem[]): MusicArtwork[] {
     }
   }
   return arts;
-}
-
-/** Device pixels for a square of `cssPx`, rounded up to 32 so nearby sizes share a URL. */
-function coverPixels(cssPx: number): number {
-  const dpr = typeof window === "undefined" ? 2 : window.devicePixelRatio || 1;
-  return Math.max(64, Math.ceil((cssPx * dpr) / 32) * 32);
 }
 
 function PlaylistCoverArt({ item }: { item: MusicItem }) {
@@ -379,15 +387,18 @@ export const MusicCoverArt = React.forwardRef<
   );
 });
 
-export function CollectionTile({
+/** Memoized: a song change or a pause redraws the page, and a big library has a thousand tiles. */
+export const CollectionTile = React.memo(function CollectionTile({
   item,
-  onOpen,
-  onPlay,
+  onOpen: open,
+  onPlay: play,
 }: {
   item: MusicItem;
-  onOpen: () => void;
-  onPlay?: () => void;
+  onOpen: (item: MusicItem) => void;
+  onPlay?: (item: MusicItem) => void;
 }) {
+  const onOpen = () => open(item);
+  const onPlay = play && (() => play(item));
   const round = item.kind === "artist";
   return (
     <div className={`ade-music-tile${round ? " is-artist" : ""}`} data-testid="music-tile">
@@ -397,7 +408,7 @@ export function CollectionTile({
         ) : (
           <MusicArt artwork={item.artwork} size={168} round={round} className="ade-music-tile-img" />
         )}
-        {onPlay && !item.id.startsWith("spotify:") ? (
+        {onPlay ? (
           <span
             role="button"
             tabIndex={-1}
@@ -419,10 +430,9 @@ export function CollectionTile({
           {item.releaseYear && item.kind === "album" ? ` · ${item.releaseYear}` : ""}
         </span>
       </button>
-      {onPlay && item.id.startsWith("spotify:") ? <div className="flex items-center justify-end gap-2"><button type="button" className="kit-icon-btn" onClick={onPlay} aria-label={`Play ${item.title}`}><Play size={14} weight="fill" /></button></div> : null}
     </div>
   );
-}
+});
 
 export function MusicEmpty({ icon, title, hint, children }: { icon: React.ReactNode; title: string; hint?: string; children?: React.ReactNode }) {
   return (

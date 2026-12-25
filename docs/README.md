@@ -151,7 +151,7 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
 - [Search](./features/search/README.md): the FTS5 index, ⌘K and `daex search`.
 - [Deeplinks](./features/deeplinks/README.md): `daex://` (and `ade://`) links
   and https open links.
-- [Music](./features/music/README.md): Apple Music and Spotify players.
+- [Music](./features/music/README.md): Apple Music, and control of the Spotify app.
 
 ### Devices, computer use and proof
 

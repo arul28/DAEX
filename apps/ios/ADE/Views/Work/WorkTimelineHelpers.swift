@@ -4222,11 +4222,20 @@ func workRepresentedEchoKeyCounts(from transcript: [WorkChatEnvelope]) -> [Strin
 
 func workLocalEchoDedupeKey(text: String, attachments: [AgentChatFileRef]?) -> String? {
   let normalized = normalizedWorkLocalEchoText(text)
-  guard !normalized.isEmpty else { return nil }
+  let keyBody: String
+  if !normalized.isEmpty {
+    keyBody = normalized
+  } else if let reviewSig = workSentThreadReviewSignature(text), !reviewSig.isEmpty {
+    // Comments-only sends carry no typed text; key on the review batch so the
+    // imprinted comment-card echo retires cleanly against the host's row.
+    keyBody = "review:\(reviewSig)"
+  } else {
+    return nil
+  }
   let attachmentKey = (attachments ?? [])
     .map { "\($0.type)|\($0.path)|\($0.url ?? "")" }
     .joined(separator: "\u{1f}")
-  return "\(normalized)\u{1e}\(attachmentKey)"
+  return "\(keyBody)\u{1e}\(attachmentKey)"
 }
 
 func buildWorkCommandCards(from transcript: [WorkChatEnvelope]) -> [WorkCommandCardModel] {

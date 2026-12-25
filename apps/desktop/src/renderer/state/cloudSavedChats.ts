@@ -78,6 +78,8 @@ export type SavedChatLocation = {
   chatId: string;
   /** Store machine id, to check whether the machine came back. */
   machineId: string;
+  /** Pin / catalog scope key (`projectBinding.key`) that owns this location's saved models. */
+  pinKey?: string;
   /** True when no connection target exists any more: nothing can be sent there. */
   computerGone: boolean;
   row: CloudSavedChatRow;
@@ -177,13 +179,15 @@ export function subscribeSavedChatLocations(listener: () => void): () => void {
 
 export function replaceSavedChatLocations(next: Array<{ pinKey: string; location: SavedChatLocation }>): void {
   locations.clear();
-  for (const { pinKey, location } of next) locations.set(locationKey(pinKey, location.chatId), location);
+  for (const { pinKey, location } of next) {
+    locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
+  }
   for (const listener of locationListeners) listener();
 }
 
 /** Register one saved-copy location on demand (e.g., paginated deeplink recovery beyond page 10 or on a connected machine). */
 export function registerSavedChatLocation(pinKey: string, location: SavedChatLocation): void {
-  locations.set(locationKey(pinKey, location.chatId), location);
+  locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
   for (const listener of locationListeners) listener();
 }
 
@@ -379,13 +383,13 @@ export function savedChatHistoryPage(page: CloudSavedChatPage, sessionId: string
 }
 
 /** What the launch that made a chat knows about it, as saved row fields. */
-function launchedChatFields(launch: ChatLaunchSnapshot | null | undefined): Partial<CloudSavedChatRow> {
+function launchedChatFields(launch: ChatLaunchSnapshot | null | undefined, scopeKey?: string): Partial<CloudSavedChatRow> {
   if (!launch?.modelId) return {};
   return {
     title: launch.title,
     laneId: launch.laneId,
     laneName: launch.laneName,
-    provider: chatProviderForModel(launch.modelId),
+    provider: chatProviderForModel(launch.modelId, scopeKey),
     model: launch.modelId,
     settings: cloudChatRowSettingsOf({ ...launch.chatSettings, modelId: launch.modelId }),
   };
@@ -414,7 +418,7 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
     laneId: row.laneId ?? "unknown",
     // A picked model of another agent moves the chat there (the computer
     // switches it before the message), so the chat reads as that agent.
-    provider: pickedChatProvider(row, picks) ?? "claude",
+    provider: pickedChatProvider(row, picks, location.pinKey) ?? "claude",
     model: picks.modelId ?? row.model ?? "",
     title: row.title,
     status: "idle",
@@ -450,14 +454,19 @@ function controlPicksOf(picks: Partial<Pick<AgentChatUpdateSessionArgs, ControlF
 }
 
 /** The agent a model runs on (`claude`, `codex`, ...), or null for a model this window doesn't know. */
-function chatProviderForModel(modelId: string): string | null {
-  const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId) ?? getModelById(modelId);
+function chatProviderForModel(modelId: string, scopeKey?: string): string | null {
+  const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, scopeKey, Boolean(scopeKey))
+    ?? getModelById(modelId);
   return descriptor ? resolveProviderGroupForModel(descriptor) : null;
 }
 
 /** The chat's agent once the picks apply: a picked model's own, else the saved row's. Null when neither is known. */
-export function pickedChatProvider(row: Pick<CloudSavedChatRow, "provider">, picks: { modelId?: string | null } | null): string | null {
-  return (picks?.modelId ? chatProviderForModel(picks.modelId) : null) ?? row.provider ?? null;
+export function pickedChatProvider(
+  row: Pick<CloudSavedChatRow, "provider">,
+  picks: { modelId?: string | null } | null,
+  scopeKey?: string,
+): string | null {
+  return (picks?.modelId ? chatProviderForModel(picks.modelId, scopeKey) : null) ?? row.provider ?? null;
 }
 
 /**
@@ -487,7 +496,7 @@ export function shownChatPicks(location: ChatPicksPlace): QueuedChatPicks {
 }
 
 /** A chat by id, with its saved row as far as this window has one. */
-type ChatPicksPlace = { chatId: string; row: Pick<CloudSavedChatRow, "provider"> & { settings?: CloudSavedChatRow["settings"]; updatedAt?: number } };
+type ChatPicksPlace = { chatId: string; pinKey?: string; row: Pick<CloudSavedChatRow, "provider"> & { settings?: CloudSavedChatRow["settings"]; updatedAt?: number } };
 
 /** The picks earlier queued sends carried that the chat's computer has not saved a newer row for yet, oldest first. */
 function unsavedSentPicks(location: ChatPicksPlace): QueuedChatPicks[] {
@@ -585,11 +594,12 @@ function updateCarriedByQueue(args: AgentChatUpdateSessionArgs): boolean {
 export function picksChangeAccessLevel(
   row: Pick<CloudSavedChatRow, "provider"> & { settings?: CloudSavedChatRow["settings"] },
   picks: QueuedChatPicks,
+  scopeKey?: string,
 ): boolean {
   const controls = controlPicksOf(picks);
   if (!ACCESS_CONTROL_FIELDS.some((key) => controls[key] !== undefined)) return false;
   const from = row.provider ?? null;
-  const to = picks.modelId ? chatProviderForModel(picks.modelId) : from;
+  const to = picks.modelId ? chatProviderForModel(picks.modelId, scopeKey) : from;
   if (!from || !to) return true;
   const switched: SessionPermissionFields = { ...(savedChatSettingsSummaryFields({ settings: row.settings ?? null }) as SessionPermissionFields), provider: to };
   if (to !== from) capPermissionsForProviderSwitch(switched, from);
@@ -627,14 +637,15 @@ export function queuedSendSettings(
   const { modelId, presetId, reasoningEffort, fastMode, fastTier } = picks;
   const controls = controlPicksOf(picks);
   const hasControls = Object.keys(controls).length > 0;
-  const accessUnsaved = unsavedSentPicks(location).some((sent) => picksChangeAccessLevel(location.row, sent));
+  const scopeKey = location.pinKey;
+  const accessUnsaved = unsavedSentPicks(location).some((sent) => picksChangeAccessLevel(location.row, sent, scopeKey));
   const settings: CloudChatMessageSettings = {
     ...(presetId !== undefined ? { presetId } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(fastMode !== undefined ? { fastMode } : {}),
     ...(fastTier !== undefined ? { fastTier } : {}),
     ...(hasControls ? { controls } : {}),
-    ...(hasControls && (accessUnsaved || picksChangeAccessLevel(location.row, picks)) ? { controlsRequired: true } : {}),
+    ...(hasControls && (accessUnsaved || picksChangeAccessLevel(location.row, picks, scopeKey)) ? { controlsRequired: true } : {}),
     ...(typeof compactFirst === "boolean" ? { compactFirst } : {}),
   };
   // The picks this send carries, as picks (`noteQueuedChatPicksSent` keeps them until the computer saves them).
@@ -743,7 +754,7 @@ export type SavedChatReach = {
  * machine key. A saved copy's location is one; so is a live chat on an ADE
  * Cloud connection, which the saved list leaves out while it reads live.
  */
-export type SavedChatQueueTarget = Pick<SavedChatLocation, "machineKey" | "chatId"> & {
+export type SavedChatQueueTarget = Pick<SavedChatLocation, "machineKey" | "chatId" | "pinKey"> & {
   /**
    * Its saved settings tell whether picked controls change the access level (`picksChangeAccessLevel`), and
    * when it was saved, which earlier sends' picks it has applied (`shownChatPicks`).
@@ -779,7 +790,7 @@ function cloudConnectionQueueTarget(pin: OpenProjectBinding | null | undefined, 
   if (saved?.computerGone) return null;
   const machineKey = chatQueueMachineKey(pin, saved);
   // With no saved copy here, the server reads the chat's agent and model from its own.
-  return machineKey ? { machineKey, chatId: sessionId, row: saved?.row ?? { provider: null, model: null } } : null;
+  return machineKey ? { machineKey, chatId: sessionId, pinKey: saved?.pinKey ?? pin?.key, row: saved?.row ?? { provider: null, model: null } } : null;
 }
 
 /** Files, context or thread comments ride this send: the account's queue takes text only. */
@@ -956,13 +967,14 @@ export function withSavedChatReads(
       projectId: pin.projectId,
       projectRoot: pin.rootPath,
       lastActivityAt: null,
-      ...launchedChatFields(launchOf?.(sessionId)),
+      ...launchedChatFields(launchOf?.(sessionId), pin.key),
     };
     return {
       machineKey,
       readMachineKey: machineKey,
       chatId: sessionId,
       machineId: pin.targetId,
+      pinKey: pin.key,
       computerGone: false,
       row,
     };
@@ -1020,7 +1032,7 @@ export function withSavedChatReads(
   const refreshChangedComments = (sessionId: string, pin: OpenProjectBinding): void => {
     // A concurrent sidebar refresh can already have replaced the cloud target list.
     if (pin?.kind !== "remote" || isAccountAnsweredPin(pin) || !api.threadComments) return;
-    void import("../components/chat/threadCommentsStore")
+    void import("../components/chat/threadCommentsSync")
       .then(({ reconcileThreadComments }) => reconcileThreadComments(sessionId, pin, api.threadComments))
       .catch((error: unknown) => {
         if (!isRemoteMachineAwayError(error)) {
@@ -1128,6 +1140,7 @@ export function withSavedChatReads(
     chatId: string,
     location: ChatPicksPlace | null,
     apply: (picks: QueuedChatPicks) => Promise<unknown>,
+    fallbackScopeKey?: string,
   ): Promise<void> => {
     const taken = takeQueuedChatPicks(chatId);
     const unsaved = location ? unsavedSentPicks(location) : [];
@@ -1138,8 +1151,9 @@ export function withSavedChatReads(
     } catch (error) {
       if (taken) queuedChatPicks.set(chatId, { ...taken, ...queuedChatPicks.get(chatId) });
       console.warn("[cloud] the picked chat settings were not applied", error instanceof Error ? error.message : String(error));
-      const accessUnsaved = unsaved.some((sent) => picksChangeAccessLevel(location?.row ?? { provider: null }, sent));
-      if (accessUnsaved || picksChangeAccessLevel(location?.row ?? { provider: null }, picks)) throw error;
+      const scopeKey = location?.pinKey ?? fallbackScopeKey;
+      const accessUnsaved = unsaved.some((sent) => picksChangeAccessLevel(location?.row ?? { provider: null }, sent, scopeKey));
+      if (accessUnsaved || picksChangeAccessLevel(location?.row ?? { provider: null }, picks, scopeKey)) throw error;
     }
   };
   const savedReads: Pick<AgentChatApi, "getSubagentTranscript" | "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "cancelSteer" | "editSteer" | "respondToInput" | "updateSession" | "delete" | "messageSubagent"> = {
@@ -1231,7 +1245,7 @@ export function withSavedChatReads(
       const location = locate(args.sessionId, pin);
       if (location?.computerGone) {
         const movedKey = resolveMovedKey({ laneId: location.row.laneId ?? null, fromInstanceId: location.row.instanceId, machineKey: location.machineKey });
-        if (movedKey && reach?.queueSend && await reach.queueSend({ machineKey: movedKey, chatId: location.chatId, row: location.row }, args) === "sent") {
+        if (movedKey && reach?.queueSend && await reach.queueSend({ machineKey: movedKey, chatId: location.chatId, pinKey: location.pinKey ?? pin?.key, row: location.row }, args) === "sent") {
           return;
         }
         throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
@@ -1243,7 +1257,7 @@ export function withSavedChatReads(
       // asleep computer does not answer.
       if (!location || !reach || !(isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId))) {
         // Picks made while the chat rested reach it before this send.
-        await applyDirectSendPicks(args.sessionId, location, (picks) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true));
+        await applyDirectSendPicks(args.sessionId, location, (picks) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true), pin?.key);
         const target = args.clientSendId && reach?.queueSend ? cloudConnectionQueueTarget(pin, args.sessionId) : null;
         if (!target || !reach?.queueSend) {
           try {
@@ -1254,7 +1268,7 @@ export function withSavedChatReads(
                 fromInstanceId: pin.hostname ?? null,
                 machineKey: cloudConnectionMachineKey(pin.targetId),
               });
-              if (movedKey && await reach.queueSend({ machineKey: movedKey, chatId: args.sessionId, row: { provider: null, model: null } }, args) === "sent") {
+              if (movedKey && await reach.queueSend({ machineKey: movedKey, chatId: args.sessionId, pinKey: pin.key, row: { provider: null, model: null } }, args) === "sent") {
                 return;
               }
             }

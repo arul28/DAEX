@@ -560,6 +560,43 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(frame?.snapshot.pendingInputQueue.resolved(hostPendingInputItemId: "old-q-1").map(\.itemId), ["old-q-1"])
   }
 
+  func testQuestionAnsweredByMessageStaysOpenAfterStoppedOrFailedTurn() async {
+    for (metadata, status, open) in [
+      (["responseMode": "message"], "interrupted", ["async-1"]),
+      (["responseMode": "message"], "failed", ["async-1"]),
+      // Codex steering waits on its turn, so it ends with it.
+      ([:], "interrupted", []),
+    ] as [([String: Any], String, [String])] {
+      let engine = makeEngine()
+      let question = event(1, [
+        "type": "approval_request",
+        "itemId": "async-1",
+        "kind": "tool_call",
+        "requestKind": "structured_question",
+        "description": "Which route?",
+        "turnId": "turn-1",
+        "detail": [
+          "request": [
+            "requestId": "async-1",
+            "itemId": "async-1",
+            "source": "codex",
+            "kind": "structured_question",
+            "blocking": false,
+            "turnId": "turn-1",
+            "providerMetadata": metadata,
+            "questions": [
+              ["id": "0", "question": "Which route?"],
+            ],
+          ],
+        ],
+      ])
+      await engine.ingest(snapshot([question, event(2, ["type": "done", "status": status, "turnId": "turn-1"])]))
+      let frame = await engine.flush()
+      XCTAssertEqual(frame?.pendingInputs.map(\.itemId), open)
+      XCTAssertEqual(frame?.snapshot.pendingInputQueue.resolved(hostPendingInputItemId: nil).map(\.itemId), open)
+    }
+  }
+
   func testMirroredSubagentCardSurvivesParentTurnStartAndAuthoritativeResumeReplacesStalePinned() async {
     let engine = makeEngine()
     let mirroredCard = event(1, [

@@ -107,6 +107,7 @@ export const REPLAY_OMITTED_TURNS_MARKER = "[some turns omitted here to fit]";
 
 /** Stands in for the middle of the newest turn, when that turn alone is over a byte limit. */
 export const REPLAY_OMITTED_TURN_MIDDLE_MARKER = "[part of this turn omitted here to fit]";
+const OMITTED_TURN_MIDDLE = `\n${REPLAY_OMITTED_TURN_MIDDLE_MARKER}\n`;
 
 /** Longest tool-call argument text a replay carries. */
 const REPLAY_TOOL_ARGS_MAX_CHARS = 500;
@@ -126,7 +127,7 @@ export const CODEX_APP_SERVER_INPUT_MAX_CHARS = 1_048_576;
  * limit pushes out the person's new message.
  */
 export const ANTIGRAVITY_PROMPT_MAX_BYTES = 192_000;
-/** Leaves 72,000 bytes for the new message, DAEX's lane guidance and continuity context. */
+/** Leaves 72,000 bytes for the new message, DAEX's lane guidance and continuity context; a send that needs more trims the replay again. */
 export const ANTIGRAVITY_REPLAY_MAX_BYTES = 120_000;
 
 /** A provider limit counted in UTF-8 bytes, where a plain number counts characters. */
@@ -233,6 +234,8 @@ export type TranscriptReplayFit = {
   keptTurnCount: number;
   truncatedTurnCount: number;
   truncated: boolean;
+  /** The newest turn alone was over the limit: only its start and its end are in `text`. */
+  newestTurnShortened?: true;
 };
 
 /**
@@ -634,7 +637,7 @@ export function replayBudgetChars(contextWindowTokens: number | null | undefined
  * The end of `text`, from the start of a line, in at most `maxChars`
  * characters and `maxUtf8Bytes` bytes. Empty when no whole line fits.
  */
-function newestLinesWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
+export function newestLinesWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
   let start = text.length;
   let chars = 0;
   let bytes = 0;
@@ -656,6 +659,28 @@ function startWithin(text: string, maxChars: number, maxUtf8Bytes: number): stri
   return Buffer.from(text.slice(0, maxChars), "utf8").subarray(0, maxUtf8Bytes).toString("utf8").replace(/\uFFFD+$/, "");
 }
 
+/** The most of the end of `text` that fits, cut between characters. */
+function endWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
+  if (maxChars <= 0 || maxUtf8Bytes <= 0) return "";
+  const bytes = Buffer.from(text.slice(-maxChars), "utf8");
+  let start = Math.max(0, bytes.length - maxUtf8Bytes);
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString("utf8").replace(/^\uFFFD+/, "");
+}
+
+/**
+ * A turn's start and its last lines, with {@link REPLAY_OMITTED_TURN_MIDDLE_MARKER}
+ * for what is between them. A last line too long to fit keeps its own end.
+ */
+function turnStartAndEnd(turn: string, start: string, maxChars: number, maxUtf8Bytes: number): string {
+  const rest = turn.slice(start.length);
+  const chars = maxChars - start.length;
+  const bytes = maxUtf8Bytes - Buffer.byteLength(start, "utf8");
+  const lines = newestLinesWithin(rest, chars, bytes);
+  const end = lines.trim() ? lines : endWithin(rest.trimEnd(), chars, bytes);
+  return `${start}${OMITTED_TURN_MIDDLE}${end.trimStart()}`.trimEnd();
+}
+
 /**
  * The newest turn cut to fit: its message, then its last lines. A message that
  * does not fit keeps its start, in half the room, so the end of the turn (often
@@ -670,19 +695,13 @@ function shortenedNewestTurn(
   const newest = document.turns[document.turns.length - 1];
   const message = document.newestUserEntry;
   if (!newest || !message || !newest.text.startsWith(message)) return null;
-  const marker = `\n${REPLAY_OMITTED_TURN_MIDDLE_MARKER}\n`;
-  const frame = `${document.header}\n\n${marker}`;
+  const frame = `${document.header}\n\n${OMITTED_TURN_MIDDLE}`;
   const chars = maxChars - frame.length;
   const bytes = maxUtf8Bytes - Buffer.byteLength(frame, "utf8");
   if (chars <= 0 || bytes <= 0) return null;
   const whole = message.length <= chars && Buffer.byteLength(message, "utf8") <= bytes;
   const start = whole ? message : startWithin(message, Math.floor(chars / 2), Math.floor(bytes / 2));
-  const end = newestLinesWithin(
-    newest.text.slice(start.length),
-    chars - start.length,
-    bytes - Buffer.byteLength(start, "utf8"),
-  );
-  return { text: `${start}${marker}${end.trimStart()}`.trimEnd() };
+  return { text: turnStartAndEnd(newest.text, start, chars, bytes) };
 }
 
 export function fitTranscriptReplayToBudget(
@@ -758,6 +777,7 @@ export function fitTranscriptReplayToBudget(
         // Something was left out even when this is the only turn.
         truncatedTurnCount: Math.max(1, document.turnCount - 1),
         truncated: true,
+        newestTurnShortened: true,
       };
     }
   }
@@ -859,12 +879,55 @@ export function fitTranscriptReplayTextToBudget(
   return `${headerPrefix}${suffix.length <= bodyBudget ? suffix : suffix.slice(-bodyBudget)}`;
 }
 
+/** The least room worth a cut newest turn. With less, the replay waits for a message that leaves more. */
+const SHORTENED_TURN_MIN_BYTES = 2_000;
+
+/**
+ * {@link fitTranscriptReplayTextToBudget} for a provider that counts UTF-8
+ * bytes: the header, then the newest whole turns. When not even the newest one
+ * fits, its start and its end, and `newestTurnShortened` so the person can be
+ * told. Empty text when there is no room for that either.
+ */
+export function fitTranscriptReplayTextToBytes(
+  text: string,
+  maxUtf8Bytes: number,
+): { text: string; newestTurnShortened: boolean } {
+  const bytesOf = (value: string): number => Buffer.byteLength(value, "utf8");
+  if (bytesOf(text) <= maxUtf8Bytes) return { text, newestTurnShortened: false };
+  const header = renderedReplayHeader(text);
+  const lead = header === null ? "" : `${header}\n\n`;
+  const body = text.slice(lead.length);
+  const room = maxUtf8Bytes - bytesOf(lead);
+
+  // Newest first, one whole turn at a time.
+  let keptFrom = body.length;
+  let newestFrom = 0;
+  let used = 0;
+  for (let end = body.length; end > 0;) {
+    const cut = end > 2 ? body.lastIndexOf("\n\n[user]\n", end - 3) : -1;
+    const start = cut < 0 ? 0 : cut + 2;
+    if (end === body.length) newestFrom = start;
+    used += bytesOf(body.slice(start, end));
+    if (used > room) break;
+    keptFrom = start;
+    end = start;
+  }
+  if (keptFrom < body.length) return { text: `${lead}${body.slice(keptFrom)}`, newestTurnShortened: false };
+
+  const turnRoom = room - bytesOf(OMITTED_TURN_MIDDLE);
+  if (!body || turnRoom < SHORTENED_TURN_MIN_BYTES) return { text: "", newestTurnShortened: true };
+  const newest = body.slice(newestFrom);
+  const start = startWithin(newest, newest.length, Math.floor(turnRoom / 2));
+  return { text: `${lead}${turnStartAndEnd(newest, start, newest.length, turnRoom)}`, newestTurnShortened: true };
+}
+
 export function toReplayForkDisclosure(fit: TranscriptReplayFit): AgentChatReplayForkDisclosure | undefined {
   if (!fit.truncated) return undefined;
   return {
     truncated: true,
     truncatedTurnCount: fit.truncatedTurnCount,
     keptTurnCount: fit.keptTurnCount,
+    ...(fit.newestTurnShortened ? { newestTurnShortened: true } : {}),
   };
 }
 

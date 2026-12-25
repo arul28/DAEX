@@ -357,8 +357,8 @@ export type UpdateInterruptedChat = {
    */
   projectRoot?: string | null;
   /**
-   * False for a chat ADE cannot queue to continue (a personal chat). Absent
-   * means it can.
+   * False for a chat ADE cannot queue to continue (a personal chat, a chat on
+   * an ADE Free Model). Absent means it can.
    */
   resumable?: boolean;
   /**
@@ -370,7 +370,7 @@ export type UpdateInterruptedChat = {
 };
 
 /** Mirrors `RestartResumeHold` in shared/chatAutoResume.ts. */
-export type UpdateChatContinueHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived";
+export type UpdateChatContinueHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived" | "free_model";
 
 /**
  * Applying an update is one transaction: the app is swapped, the background

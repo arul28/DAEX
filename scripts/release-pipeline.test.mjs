@@ -24,6 +24,7 @@ import {
   highestValidIosBuildFromAscPages,
   parseMobileMinimum,
 } from "./release-tools/check-ios-minimum.mjs";
+import { reasonToKeepAll, slimDevNodeModules } from "./slim-dev-node-modules.mjs";
 import { buildReleaseManifest } from "./release-tools/release-manifest.mjs";
 import { assertMachOArchitectures } from "../apps/desktop/scripts/validate-macho-arch.mjs";
 import {
@@ -1162,4 +1163,59 @@ test("darwin-x64 static staging publishes atomically only after full build and n
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("only a dev install on glibc Linux x64 drops agent CLI builds, and never through a link", (t) => {
+  const dev = { env: {}, platform: "linux", arch: "x64", glibc: "2.36", cpuInfo: "flags : sse avx2 bmi" };
+  assert.equal(reasonToKeepAll(dev), null);
+  for (const change of [
+    { platform: "win32" },
+    { platform: "darwin" },
+    { arch: "arm64" },
+    { glibc: null },
+    { cpuInfo: "flags : sse avx" },
+    { env: { CI: "true" } },
+    { env: { ADE_RELEASE_TAG: "v1.2.3" } },
+    { env: { ADE_PACKAGE_CHANNEL: "beta" } },
+    { env: { NPM_CONFIG_LIBC: "musl" } },
+    { env: { npm_config_dry_run: "true" } },
+    { env: { npm_config_package_lock_only: "true" } },
+  ]) assert.notEqual(reasonToKeepAll({ ...dev, ...change }), null, JSON.stringify(change));
+
+  const repoRoot = tempDir("ade-slim-");
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const desktop = path.join(repoRoot, "apps", "desktop", "node_modules");
+  const install = (name, binary) => {
+    const file = path.join(desktop, name, "bin", "opencode");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(path.join(desktop, name, "package.json"), JSON.stringify({ version: "1.0.0" }));
+    fs.writeFileSync(file, binary, { mode: 0o755 });
+  };
+  const unused = "@opencode/cli-linux-x64-musl";
+  install(unused, "musl");
+  // The CLI's modules are a link to this same tree, as a shared checkout's are.
+  fs.mkdirSync(path.join(repoRoot, "apps", "ade-cli"), { recursive: true });
+  fs.symlinkSync(desktop, path.join(repoRoot, "apps", "ade-cli", "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const run = () => slimDevNodeModules({ repoRoot, host: dev, log: () => {} }).removed;
+
+  assert.deepEqual(run(), [], "the build in use is not installed");
+  install("@opencode/cli-linux-x64", "");
+  assert.deepEqual(run(), [], "the build in use is empty");
+  if (process.platform === "win32") return;
+  install("@opencode/cli-linux-x64", "glibc");
+  assert.deepEqual(run(), [`apps/desktop: ${unused}`]);
+  assert.equal(fs.existsSync(path.join(desktop, "@opencode", "cli-linux-x64", "bin", "opencode")), true);
+
+  // With its own modules, the CLI shares a large binary only when it is the same.
+  const cli = path.join(repoRoot, "apps", "ade-cli", "node_modules");
+  fs.unlinkSync(cli);
+  install("@opencode/cli-linux-x64", Buffer.alloc(5 * 1024 * 1024, 1));
+  fs.cpSync(desktop, cli, { recursive: true });
+  const [ours, theirs] = [desktop, cli].map((root) => path.join(root, "@opencode", "cli-linux-x64", "bin", "opencode"));
+  const link = () => slimDevNodeModules({ repoRoot, host: dev, log: () => {} }).linked;
+  fs.writeFileSync(theirs, Buffer.alloc(5 * 1024 * 1024, 2));
+  assert.equal(link(), 0);
+  fs.copyFileSync(ours, theirs);
+  assert.equal(link(), 1);
+  assert.equal(fs.statSync(ours).ino, fs.statSync(theirs).ino);
 });

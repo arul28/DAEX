@@ -173,6 +173,9 @@ describe("createThreadCommentService", () => {
 
     expect(service.create({ ...args, clientId: "client-a" })).toEqual(first);
     expect(onChanged).not.toHaveBeenCalled();
+    // An idempotent update retry with identical body and includeInNextSend skips disk rewrite and broadcast.
+    expect(service.update({ sessionId: "s1", commentId: first.id, body: first.body, includeInNextSend: first.includeInNextSend })).toEqual(first);
+    expect(onChanged).not.toHaveBeenCalled();
     // A twin with the same text but its own client id is its own comment.
     const twin = service.create({ ...args, clientId: "client-b" });
     expect(twin.id).not.toBe(first.id);

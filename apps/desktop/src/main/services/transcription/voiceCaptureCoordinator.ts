@@ -404,12 +404,15 @@ export function registerVoiceCaptureIpc(args: {
   windows: () => BrowserWindow[];
   removeModel: () => Promise<void>;
   focusWindow: (win: BrowserWindow) => void;
+  /** The microphone opened for dictation, or closed again. */
+  onRecording?: (on: boolean) => void;
 }): {
   getState: () => VoiceCaptureState | null;
   dispose: () => void;
 } {
   const handle = createTrustedIpcHandle(args.logger);
   const broadcastState = (state: VoiceCaptureState | null): void => {
+    args.onRecording?.(state?.phase === "starting" || state?.phase === "recording");
     for (const win of args.windows()) {
       if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
       try {

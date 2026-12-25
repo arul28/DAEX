@@ -184,6 +184,7 @@ import {
   BACKGROUND_AUDIO_WEB_CONTENTS,
   MANAGED_BROWSER_WEB_CONTENTS,
   announceBuiltInBrowserWebContents,
+  muteBuiltInBrowserTab,
   registerBrowserMediaPreload,
 } from "./builtInBrowserMediaHooks";
 import { isRecord, normalizeRelative } from "../shared/utils";
@@ -6447,7 +6448,7 @@ function createBuiltInBrowserWindowService(args: {
     const wc = tab.webContents;
     if (wc.isDestroyed()) return;
     try {
-      wc.setAudioMuted(!active && !BACKGROUND_AUDIO_WEB_CONTENTS.has(wc));
+      muteBuiltInBrowserTab(wc, !active && !BACKGROUND_AUDIO_WEB_CONTENTS.has(wc));
     } catch {
       // ignore optional platform support differences
     }

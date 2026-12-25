@@ -11,40 +11,14 @@
  * holds for the provider there, from the page's one read of every computer
  * (`useComputerSignIns`): nothing here reads on its own.
  */
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { CaretDown, Check, Plus, X } from "@phosphor-icons/react";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
-import { moveMenuFocus } from "../../../ui/ContextMenu";
+import { useMenuKeys } from "../../../ui/useMenuKeys";
 import { ComputerTile } from "./AccountPlaces";
 import { accountsOn, computerLabel, computerRow, gapOf, UNKNOWN_ACCOUNT, type SignInComputer } from "./computerSignInsModel";
 import { useProviderComputers, type ProviderComputers } from "./providerComputers";
 import "../../machines/machinesPage.css";
-
-/**
- * The keyboard for a computer menu: it opens on the picked item (else the
- * first), the arrows and Home/End move between items (`moveMenuFocus`), and
- * closing it puts focus back on its button when the focus was in the menu.
- */
-function useMenuKeys(open: boolean, anchorRef: RefObject<HTMLButtonElement | null>) {
-  const id = useId();
-  const wasOpen = useRef(false);
-  useEffect(() => {
-    if (!open) {
-      const focusWasInMenu = document.activeElement == null || document.activeElement === document.body;
-      if (wasOpen.current && focusWasInMenu) anchorRef.current?.focus();
-      wasOpen.current = false;
-      return undefined;
-    }
-    wasOpen.current = true;
-    // The menu is portalled and placed after this render.
-    const frame = window.requestAnimationFrame(() => {
-      const items = [...(document.getElementById(id)?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? [])];
-      (items.find((item) => item.getAttribute("aria-checked") === "true") ?? items[0])?.focus();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [anchorRef, id, open]);
-  return { id, onKeyDown: moveMenuFocus };
-}
 
 /** `held`: the one account it is signed in with now. */
 export type ComputerLine = { text: string; tone: "account" | "muted" | "warn"; held?: string };

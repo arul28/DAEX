@@ -315,6 +315,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var remoteRosterMeta: WorkDestinationRemoteRosterMeta?
   var reportingParentTitle: String?
   var threadComments: [ChatThreadComment]
+  var threadCommentSaveStates: [String: ThreadCommentSaveState] = [:]
   var sideChatSessionId: String?
   var sideChatAnswering: Bool
   var sideChatTurnsBehind: Int
@@ -549,6 +550,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       remoteRosterMeta: remoteRosterMeta,
       reportingParentTitle: reportingParentTitle,
       threadComments: threadComments,
+      threadCommentSaveStates: supportsComments ? syncService.threadCommentSaveStates(sessionId: sessionId) : [:],
       sideChatSessionId: sideChatSessionId,
       sideChatAnswering: sideChatStatus.answering,
       sideChatTurnsBehind: sideChatStatus.turnsBehind,
@@ -1813,10 +1815,11 @@ struct WorkSessionDestinationContent: View {
     return syncService.threadComments(sessionId: sessionId)
   }
 
-  /// Re-lists comments when the chat opens and whenever it comes back online,
-  /// so changes made on the desktop while the phone was away show up.
+  /// Re-lists comments when the chat opens and on every reconnect (including
+  /// brief link flaps where `isLiveAndReachable` didn't toggle), flushing any
+  /// pending comment mutations and converging host changes.
   var threadCommentsRefreshKey: String {
-    "\(sessionId)|\(isLiveAndReachable)|\(syncService.supportsThreadComments(sessionId: sessionId))"
+    "\(sessionId)|\(isLiveAndReachable)|\(syncService.supportsThreadComments(sessionId: sessionId))|\(syncService.connectionGeneration)"
   }
 
   var canComposeChatMessages: Bool {
@@ -3693,6 +3696,7 @@ struct WorkSessionDestinationContent: View {
         guard column.wrappedValue.isLiveAndReachable,
               column.wrappedValue.syncService.supportsThreadComments(sessionId: column.wrappedValue.sessionId)
         else { return }
+        column.wrappedValue.syncService.flushPendingThreadCommentSync(sessionId: column.wrappedValue.sessionId)
         try? await column.wrappedValue.syncService.refreshThreadComments(sessionId: column.wrappedValue.sessionId)
       },
       onCursorCloudMirrorWatch: { await column.wrappedValue.watchCursorCloudMirror() },
@@ -4731,6 +4735,7 @@ struct WorkSessionDestinationContent: View {
       providerSignInIsAdeCloud: providerSignInIsAdeCloud,
       adeCloudSignInReadHosts: adeCloudSignInReadHosts,
       threadComments: threadCommentsForView,
+      threadCommentSaveStates: syncService.threadCommentSaveStates(sessionId: session.id),
       duoPane: duoPane,
       duoPaneOpen: duoPaneOpen,
       toolsRelay: toolsRelay

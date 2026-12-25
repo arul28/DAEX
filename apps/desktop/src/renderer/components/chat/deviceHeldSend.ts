@@ -7,7 +7,7 @@ import { attachmentMachine } from "./draftAttachmentSources";
 import { copyDraftAttachmentsToMachine } from "./draftAttachmentTransfer";
 import { hasHeldAttachments, isHeldAttachmentPath, stageHeldAttachments } from "./heldChatAttachments";
 import { threadCommentsHeldOnDevice } from "./threadCommentsHeldOnDevice";
-import { handOverHeldThreadComments } from "./threadCommentsStore";
+import { handOverHeldThreadComments } from "./threadCommentsSend";
 import { BRAND } from "../../../shared/brand";
 
 /**

@@ -700,11 +700,18 @@ print-only commands (`sed -n '1,50p' f`, `s///` with flags among `gpiImM`):
 Anything else is refused, so a wrong
 answer refuses a read rather than letting a write through. A read that names
 the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
-can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both
-`.daex` and `.ade` (or `.*`), any `grep -R` (it follows links), `rg --hidden`,
-`-.`, `-uu` or a glob that matches the folder (`-g '*'`), `git grep --no-index`,
-and a PowerShell listing piped into `Select-String`. Long options match by any
-prefix the program accepts (`--recur`). Claude applies it in
+can walk into it without naming it: `grep -r` unless `--exclude-dir` skips every
+name of the folder (`.*`, or `.daex*` and `.ade*`), any `grep -R` (it follows
+links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folder
+(`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` of two folders
+(`--no-index`, or two paths with one outside the folder), and a PowerShell listing
+piped into `Select-String`. A caller that knows the command's folder (the ACP
+agents) also gets a `..` path judged from there. A `jq` or `gh --jq` filter that
+reads the environment or another file is refused, and so are
+`/proc/<process>` and `gh auth status -t`. `find`, `rg`, `grep`, `uniq`, `sort`,
+`tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
+each word judged on its own; add a harmless option there when a read needs it.
+Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
@@ -801,8 +808,11 @@ of window), cap at 60%. Providers with their own input limit get less
 (`replayMaxCharsForProvider`): Codex 1,000,000 characters, Antigravity 120,000
 UTF-8 bytes, because agy keeps the first 192,000 bytes of a prompt and silently
 drops the end, where the new message is. A newest turn over that limit by
-itself keeps its message (or the start of one that is too long) and its last lines. Dropped turns produce a notice; the first user message
-always stays ahead of the newest turns. A streamed answer replays as one entry,
+itself keeps its message (or the start of one that is too long) and its last
+lines, with a warning in the chat. A send that needs more of the 192,000 bytes
+trims the replay again (see
+[Antigravity › Prompt size](antigravity-provider.md#prompt-size)). Dropped turns
+produce a notice; the first user message always stays ahead of the newest turns. A streamed answer replays as one entry,
 a command as its settled row, and tool calls (a call's last row before its
 result), file changes and attachments as one line each. Every replay DAEX
 stages now is compact: no tool output, a `#n` on each tool or command line

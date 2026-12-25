@@ -42,17 +42,20 @@ struct LaneShareGuestCommentsSheet: View {
                 }
               }
               .swipeActions {
-                Button(role: .destructive) {
-                  Task { await delete(comment) }
-                } label: {
-                  Label("Delete", systemImage: "trash")
-                }
-                Button {
-                  editing = comment
-                  note = comment.body
-                  noteFocused = true
-                } label: {
-                  Label("Edit", systemImage: "pencil")
+                // The host has no such comment until its create answers.
+                if !comment.isLocalPending {
+                  Button(role: .destructive) {
+                    Task { await delete(comment) }
+                  } label: {
+                    Label("Delete", systemImage: "trash")
+                  }
+                  Button {
+                    editing = comment
+                    note = comment.body
+                    noteFocused = true
+                  } label: {
+                    Label("Edit", systemImage: "pencil")
+                  }
                 }
               }
             }
@@ -100,6 +103,10 @@ struct LaneShareGuestCommentsSheet: View {
     let targetEditing = editing
     saving = true
     errorText = nil
+    // Optimistically clear input right away so commenting feels instant on slow links.
+    note = ""
+    editing = nil
+    ADEHaptics.success()
     defer { saving = false }
     do {
       if let targetEditing {
@@ -113,15 +120,15 @@ struct LaneShareGuestCommentsSheet: View {
           body: body
         )
       }
-      ADEHaptics.success()
-      if note == submittedNote {
-        note = ""
-        if editing?.id == targetEditing?.id {
-          editing = nil
-        }
-      }
     } catch {
       ADEHaptics.error()
+      if note.isEmpty {
+        note = submittedNote
+        editing = targetEditing
+      } else {
+        // Another note is being typed: the failed one goes ahead of it.
+        note = submittedNote + "\n\n" + note
+      }
       errorText = laneShareGuestProblemFromError(error).message
     }
   }

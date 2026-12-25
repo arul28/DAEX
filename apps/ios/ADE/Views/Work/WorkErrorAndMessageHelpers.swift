@@ -2230,6 +2230,27 @@ struct WorkPendingSteerModel: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
   let turnId: String?
   let timestamp: String
+
+  /// The words the person typed; `text` can lead with a sent comment block.
+  var typedText: String { workTextWithoutLeadingThreadReview(text) }
+
+  /// What a queued row shows: the typed words, else how many comments it carries.
+  var displayText: String {
+    let typed = typedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard typed.isEmpty, let review = workParseThreadReviewBlock(text) else { return typed.isEmpty ? text : typed }
+    return workThreadCommentCountLabel(review.comments.count)
+  }
+
+  /// All of it, for reading and copying: each comment's quote and note, then the typed words.
+  var fullText: String {
+    guard let review = workParseThreadReviewBlock(text) else { return text }
+    let comments = review.comments.map { comment in
+      [comment.quote.isEmpty ? "" : "“\(comment.quote)”", comment.note]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+    }
+    return (comments + [review.rest]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+  }
 }
 
 func workJSONObject(from text: String?) -> [String: Any]? {
@@ -3356,22 +3377,25 @@ func workApprovalOutlivesTurnStart(detail: String?, parsedQuestion: WorkPendingQ
   return false
 }
 
-/// True when an approval/question card is a non-blocking device-pick card
-/// (`blocking: false` with `applePlanChoice.where`), which outlives stopped
-/// or failed turns on the host.
-func workApprovalIsDevicePickCard(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+/// True when the host keeps a non-blocking card open after a stopped or failed
+/// turn: a device-pick card (`applePlanChoice.where`), or a question whose
+/// answer goes out as an ordinary message (`responseMode: "message"`, a Codex
+/// or ACP async question). The host never names the second kind as
+/// `pendingInputItemId`, so nothing brings it back once it is swept.
+/// Mirrors `pendingInputRequestOutlivesStoppedTurn` in `chatPendingInputRetention.ts`.
+func workApprovalOutlivesStoppedTurn(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
   if let parsedQuestion, !parsedQuestion.blocking, parsedQuestion.applePlanCard?.asksWhere != nil {
     return true
   }
   guard let detailObject = workJSONObject(from: detail),
         let request = detailObject["request"] as? [String: Any],
         workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false,
-        let meta = request["providerMetadata"] as? [String: Any],
-        let applePlan = meta["applePlanChoice"] as? [String: Any]
+        let meta = request["providerMetadata"] as? [String: Any]
   else {
     return false
   }
-  return applePlan["where"] is [String: Any]
+  if optionalString(meta["responseMode"]) == "message" { return true }
+  return (meta["applePlanChoice"] as? [String: Any])?["where"] is [String: Any]
 }
 
 /// True when a non-silent turn start (`status: started`) supersedes an earlier
@@ -3389,7 +3413,7 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
   var approvals: [String: String?] = [:]
   var questions: [String: String?] = [:]
   var outlivesTurnStartItemIds = Set<String>()
-  var devicePickItemIds = Set<String>()
+  var outlivesStoppedTurnItemIds = Set<String>()
   // Recorded, not applied. Cleared by a re-request under the same id (a fresh
   // ask is not a swept one) and by a receipt (which deletes outright).
   var swept = Set<String>()
@@ -3413,23 +3437,23 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
       } else {
         outlivesTurnStartItemIds.remove(itemId)
       }
-      if workApprovalIsDevicePickCard(detail: detail, parsedQuestion: parsedQuestion) {
-        devicePickItemIds.insert(itemId)
+      if workApprovalOutlivesStoppedTurn(detail: detail, parsedQuestion: parsedQuestion) {
+        outlivesStoppedTurnItemIds.insert(itemId)
       } else {
-        devicePickItemIds.remove(itemId)
+        outlivesStoppedTurnItemIds.remove(itemId)
       }
       swept.remove(itemId)
     case .structuredQuestion(_, _, let itemId, let turnId):
       questions.updateValue(turnId, forKey: itemId)
       outlivesTurnStartItemIds.remove(itemId)
-      devicePickItemIds.remove(itemId)
+      outlivesStoppedTurnItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolCall(let tool, let argsText, let itemId, _, let turnId):
       if isQuestionInputToolName(tool),
          pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId) != nil {
         questions.updateValue(turnId, forKey: itemId)
         outlivesTurnStartItemIds.remove(itemId)
-        devicePickItemIds.remove(itemId)
+        outlivesStoppedTurnItemIds.remove(itemId)
         swept.remove(itemId)
       }
     case .pendingInputResolved(let itemId, _, _):
@@ -3437,7 +3461,7 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
       approvals.removeValue(forKey: itemId)
       questions.removeValue(forKey: itemId)
       outlivesTurnStartItemIds.remove(itemId)
-      devicePickItemIds.remove(itemId)
+      outlivesStoppedTurnItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolResult(_, _, let itemId, _, _, _, _, _),
          .command(_, _, _, _, let itemId, _, _, _),
@@ -3481,8 +3505,8 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
           sweep(itemId)
         }
       } else {
-        for itemId in approvals.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
-        for itemId in questions.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
+        for itemId in approvals.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
+        for itemId in questions.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
       }
     default:
       continue

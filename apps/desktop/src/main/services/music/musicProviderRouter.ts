@@ -1,41 +1,37 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type {
-  MusicCommand,
-  MusicCommandResult,
-  MusicConfigureSpotifyResult,
-  MusicDevice,
-  MusicLibraryKind,
-  MusicProvider,
-  MusicSearchScope,
-  MusicState,
-} from "../../../shared/types/music";
-import { MUSIC_SPOTIFY_REDIRECT_URI } from "../../../shared/types/music";
+import type { MusicCommand, MusicProvider, MusicState } from "../../../shared/types/music";
 import { writeTextAtomic } from "../shared/utils";
+import { createMusicMakeWay } from "./musicMakeWay";
 import type { MusicService } from "./musicService";
 import { clampVolume, type MusicVolumeMemory } from "./musicVolume";
-import { normalizeSpotifyClientId } from "./spotifyAuth";
-import type { SpotifyService } from "./spotifyService";
+import type { SpotifyApp } from "./spotifyApp";
 import { BRAND } from "../../../shared/brand";
 
 /**
- * One `window.ade.music` for two providers. Every call goes to the selected
- * provider, and only its state reaches the renderer, decorated with what the
- * page and the Spotify setup need (`provider`, `spotify`).
+ * One player for the rest of DAEX, whichever service is selected: its state
+ * goes to the renderer, and Play, Pause and the like go to it. Everything that
+ * has to do with choosing songs (search, library, queue, ratings, sign-in) is
+ * Apple Music's and never comes here for Spotify, which is controlled in its
+ * own app.
  *
- * The choice and the Spotify Client ID are plain settings in
- * `<userData>/music-player/music-settings.json`: neither is a secret (a PKCE
- * client has no secret). The volume each player was left at lives there too,
- * so a launch starts where the slider was instead of at full volume. Switching
- * pauses the provider that is playing, so two never play at once.
+ * The choice is a plain setting in `<userData>/music-player/music-settings.json`,
+ * with the volume the Apple Music player was left at, so a launch starts where
+ * the slider was instead of at full volume. Switching pauses the one that
+ * plays, so two never play at once.
  */
 
 type Settings = {
   provider: MusicProvider;
-  spotifyClientId: string | null;
-  /** The volume each player was left at (0–1), or null before it was ever set. */
-  volume: Record<MusicProvider, number | null>;
+  /** The volume the Apple Music player was left at (0–1), or null before it was ever set. */
+  volume: { apple: number | null };
+  /** Music pauses for dictation, calls and other sound (`musicMakeWay`). */
+  makeWay: boolean;
+  /** macOS asked whether DAEX may control Spotify, and the answer was yes. */
+  spotifyAllowed: boolean;
+  /** Spotify was set up here the old way, through a sign-in in DAEX. */
+  spotifyMoved: boolean;
 };
 
 const SETTINGS_FILE = "music-settings.json";
@@ -50,23 +46,25 @@ const VOLUME_SAVE_RETRY_MS = 2_000;
 
 function createMusicSettings(dir: string, logger?: { warn: (event: string, data?: Record<string, unknown>) => void }) {
   const file = path.join(dir, SETTINGS_FILE);
-  let value: Settings = { provider: "apple", spotifyClientId: null, volume: { apple: null, spotify: null } };
+  let value: Settings = { provider: "apple", volume: { apple: null }, makeWay: true, spotifyAllowed: false, spotifyMoved: false };
+  let outdated = false;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<Settings>;
+    // `spotifyClientId` is from versions that signed in to Spotify themselves.
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<Settings> & { spotifyClientId?: string | null };
     value = {
       provider: parsed.provider === "spotify" ? "spotify" : "apple",
-      spotifyClientId: normalizeSpotifyClientId(parsed.spotifyClientId),
-      volume: {
-        apple: clampVolume(parsed.volume?.apple),
-        spotify: clampVolume(parsed.volume?.spotify),
-      },
+      volume: { apple: clampVolume(parsed.volume?.apple) },
+      makeWay: parsed.makeWay !== false,
+      spotifyAllowed: parsed.spotifyAllowed === true,
+      spotifyMoved: parsed.spotifyMoved === true || Boolean(parsed.spotifyClientId),
     };
+    outdated = "spotifyClientId" in parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       logger?.warn("music.settings_unreadable", { error: error instanceof Error ? error.message : String(error) });
     }
   }
-  /** The slider positions the file does not have yet (a pending write, or one that failed). */
+  /** The file does not have the slider's position yet (a pending write, or one that failed). */
   let volumeDirty = false;
   const writeCurrent = () => {
     writeTextAtomic(file, JSON.stringify(value, null, 2));
@@ -76,14 +74,19 @@ function createMusicSettings(dir: string, logger?: { warn: (event: string, data?
 
   const set = (next: Partial<Settings>) => {
     const merged = { ...value, ...next };
-    writeTextAtomic(file, JSON.stringify(merged, null, 2));
+    try {
+      writeTextAtomic(file, JSON.stringify(merged, null, 2));
+    } catch (error) {
+      logger?.warn("music.settings_save_failed", { error: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
     value = merged;
-    // The file has the slider positions too: whatever was pending is on disk.
+    // The file has the slider's position too: whatever was pending is on disk.
     volumeDirty = false;
   };
 
-  /** Write the slider positions as they stand, once; `again` retries a failure once. */
-  const saveVolumes = (delayMs: number, again: boolean) => {
+  /** Write the slider's position as it stands, once; `again` retries a failure once. */
+  const saveVolume = (delayMs: number, again: boolean) => {
     if (volumeTimer) clearTimeout(volumeTimer);
     volumeTimer = setTimeout(() => {
       volumeTimer = null;
@@ -91,28 +94,35 @@ function createMusicSettings(dir: string, logger?: { warn: (event: string, data?
         writeCurrent();
       } catch (error) {
         logger?.warn("music.volume_save_failed", { error: error instanceof Error ? error.message : String(error) });
-        if (again) saveVolumes(VOLUME_SAVE_RETRY_MS, false);
+        if (again) saveVolume(VOLUME_SAVE_RETRY_MS, false);
       }
     }, delayMs);
     volumeTimer.unref?.();
   };
 
+  if (outdated) {
+    try {
+      writeCurrent();
+    } catch (error) {
+      logger?.warn("music.settings_upgrade_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
   return {
     get: (): Settings => value,
     /** Persist, then remember: a write that fails leaves the old value in force. */
     set,
-    /** One provider's remembered volume, in the shape both music services take. */
-    volumeFor: (provider: MusicProvider): MusicVolumeMemory => ({
-      get: () => value.volume[provider],
-      // What arrives here is already clamped and deduped (`createVolumeMemory`).
+    /** The Apple Music player's remembered volume. */
+    volume: {
+      get: () => value.volume.apple,
       set: (volume) => {
         const clamped = clampVolume(volume);
-        if (clamped == null) return;
-        value = { ...value, volume: { ...value.volume, [provider]: clamped } };
+        if (clamped == null || clamped === value.volume.apple) return;
+        value = { ...value, volume: { apple: clamped } };
         volumeDirty = true;
-        saveVolumes(VOLUME_SAVE_MS, true);
+        saveVolume(VOLUME_SAVE_MS, true);
       },
-    }),
+    } satisfies MusicVolumeMemory,
     /** Write a slider position the file is still missing (ADE is quitting). */
     flush: (): void => {
       if (volumeTimer) {
@@ -136,78 +146,88 @@ export type MusicRouter = ReturnType<typeof createMusicRouter>;
 
 export function createMusicRouter(args: {
   apple: MusicService;
-  spotify: SpotifyService;
+  spotify: SpotifyApp;
   settings: MusicSettingsStore;
   broadcast: (state: MusicState) => void;
   logger?: { info: (event: string, data?: Record<string, unknown>) => void; warn: (event: string, data?: Record<string, unknown>) => void };
 }) {
-  const latest: Record<MusicProvider, MusicState | null> = { apple: null, spotify: null };
   /** The Music tab is open (it called `warm` and has not called `unload` since). */
   let tabOpen = false;
   let switching: Promise<void> | null = null;
 
   const selected = (): MusicProvider => args.settings.get().provider;
+  const player = () => (selected() === "spotify" ? args.spotify : args.apple);
 
-  const decorate = (provider: MusicProvider, state: MusicState): MusicState => {
-    const clientId = args.settings.get().spotifyClientId;
+  // Nothing is sent when it is what every window already has.
+  let sent = "";
+  const send = (state: MusicState) => {
+    const json = JSON.stringify(state);
+    if (json === sent) return;
+    sent = json;
+    args.broadcast(state);
+  };
+
+  const decorate = (state: MusicState): MusicState => {
+    const { makeWay, spotifyMoved } = args.settings.get();
     return {
       ...state,
-      provider,
-      spotify: {
-        configured: Boolean(clientId),
-        clientId,
-        redirectUri: MUSIC_SPOTIFY_REDIRECT_URI,
-        device: provider === "spotify" ? args.spotify.currentDevice() : null,
-      },
+      provider: selected(),
+      makeWay,
+      ...(state.app ? { app: { ...state.app, moved: spotifyMoved } } : {}),
     };
   };
 
-  const push = () => {
-    const provider = selected();
-    const state = latest[provider];
-    if (state) args.broadcast(decorate(provider, state));
-  };
-
   /** Each provider's own broadcasts land here; only the selected one's reach the renderer. */
-  const onProviderState = (provider: MusicProvider, state: MusicState) => {
-    latest[provider] = state;
-    if (provider === selected()) push();
+  const onState = (provider: MusicProvider) => (state: MusicState) => {
+    if (selected() !== provider) return;
+    send(decorate(state));
+    makeWay.playerChanged();
   };
 
-  /** What both services do alike; the calls that differ are routed by hand below. */
-  type SharedCalls = Pick<MusicService & SpotifyService, "warm" | "connect" | "disconnect" | "command" | "queue" | "library" | "recent" | "showSignIn" | "cancelSignIn">;
-  const current = (): SharedCalls => (selected() === "apple" ? args.apple : args.spotify);
+  const command = (input: MusicCommand) => player().command(input);
+  const isPlaying = (): boolean => player().isPlaying();
 
-  const getState = async (): Promise<MusicState> => {
-    const provider = selected();
-    const state = provider === "apple" ? await args.apple.getState() : await args.spotify.getState();
-    latest[provider] = state;
-    return decorate(provider, state);
+  const makeWay = createMusicMakeWay({
+    enabled: () => args.settings.get().makeWay,
+    isPlaying,
+    pause: () => command({ type: "pause" }),
+    play: () => command({ type: "play" }),
+  });
+
+  /** Spotify is followed from the first moment something shows it. A call can come before that. */
+  const known = async (): Promise<void> => {
+    if (selected() === "spotify" && args.settings.get().makeWay) await args.spotify.look();
+  };
+
+  const getState = async (): Promise<MusicState> => decorate(await player().getState());
+
+  const switchTo = async (provider: MusicProvider): Promise<void> => {
+    // Two players never play at once. Unloading always stops the Apple Music player.
+    if (provider === "spotify") {
+      // A sign-in still open must not finish unseen.
+      await args.apple.cancelSignIn().catch(() => {});
+      try {
+        await args.apple.unloadPlayer();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        args.logger?.warn("music.provider_pause_failed", { error: message });
+        throw new Error(`${BRAND.NAME} couldn't pause Apple Music, so it stayed on Apple Music: ${message}`);
+      }
+    } else {
+      // Spotify that will not pause is no reason to be kept away from Apple Music.
+      if (args.spotify.isPlaying()) await args.spotify.command({ type: "pause" });
+      args.spotify.leave();
+    }
+    args.settings.set({ provider });
+    args.logger?.info("music.provider_selected", { provider });
+    if (tabOpen && provider === "apple") await args.apple.warm();
   };
 
   const selectProvider = async (provider: MusicProvider): Promise<MusicState> => {
     if (switching) await switching;
+    makeWay.playerUsed();
     if (provider !== selected()) {
-      const previous = selected();
-      switching = (async () => {
-        // A sign-in still open for the old provider must not finish unseen.
-        await (previous === "apple" ? args.apple.cancelSignIn() : args.spotify.cancelSignIn()).catch(() => {});
-        // Two players never play at once: pause (and for Apple, unload) the old
-        // one. Apple's unload always stops its host; a Spotify pause that fails
-        // (other than "no device") keeps Spotify selected and says why.
-        try {
-          if (previous === "apple") await args.apple.unloadPlayer();
-          else await args.spotify.pauseForSwitch();
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          args.logger?.warn("music.provider_pause_failed", { provider: previous, error: message });
-          const name = previous === "apple" ? "Apple Music" : "Spotify";
-          throw new Error(`${BRAND.NAME} couldn't pause ${name}, so it stayed on ${name}: ${message}`);
-        }
-        args.settings.set({ provider });
-        args.logger?.info("music.provider_selected", { provider });
-        if (tabOpen) await (provider === "apple" ? args.apple.warm() : args.spotify.warm());
-      })();
+      switching = switchTo(provider);
       try {
         await switching;
       } finally {
@@ -215,75 +235,61 @@ export function createMusicRouter(args: {
       }
     }
     const state = await getState();
-    args.broadcast(state);
+    send(state);
     return state;
   };
 
-  const configureSpotify = async (input: { clientId: string | null }): Promise<MusicConfigureSpotifyResult> => {
-    const raw = input.clientId?.trim() ?? "";
-    const clientId = raw ? normalizeSpotifyClientId(raw) : null;
-    if (raw && !clientId) {
-      return { ok: false, error: "That isn't a Spotify Client ID. Copy the 32-character Client ID from your app's page on developer.spotify.com." };
-    }
-    if (clientId === args.settings.get().spotifyClientId) return { ok: true };
-    try {
-      args.settings.set({ spotifyClientId: clientId });
-    } catch (error) {
-      return { ok: false, error: `${BRAND.NAME} couldn't save the Client ID: ${error instanceof Error ? error.message : String(error)}` };
-    }
-    await args.spotify.clientIdChanged();
-    latest.spotify = await args.spotify.getState();
-    push();
-    return { ok: true };
-  };
-
-  const notSpotify = (): MusicCommandResult => ({ ok: false, error: "Choosing a device works with Spotify." });
-
   return {
-    onAppleState: (state: MusicState) => onProviderState("apple", state),
-    onSpotifyState: (state: MusicState) => onProviderState("spotify", state),
-    /** The selected provider. */
-    provider: selected,
+    onAppleState: onState("apple"),
+    onSpotifyState: onState("spotify"),
     getState,
     selectProvider,
-    configureSpotify,
     warm: async () => {
       tabOpen = true;
       if (switching) await switching;
-      return current().warm();
+      if (selected() === "apple") return args.apple.warm();
+      args.spotify.refresh(true);
     },
-    connect: () => current().connect(),
-    disconnect: () => current().disconnect(),
-    command: (command: MusicCommand) => current().command(command),
-    queue: () => current().queue(),
-    search: (input: { term: string; scope: MusicSearchScope; limit?: number }) => {
-      if (selected() === "apple") return args.apple.search(input);
-      // Spotify has no library search.
-      if (input.scope === "library") return Promise.resolve({ songs: [], albums: [], playlists: [], artists: [] });
-      return args.spotify.search(input);
+    command: async (input: MusicCommand) => {
+      if (input.type !== "volume") makeWay.playerUsed();
+      // Play for the player that is being closed would start it again.
+      await switching?.catch(() => {});
+      return command(input);
     },
-    library: (input: { kind: MusicLibraryKind; offset?: number; limit?: number }) => current().library(input),
-    recent: () => current().recent(),
-    tracks: (input: { kind: "album" | "playlist"; id: string; library: boolean; offset?: number; limit?: number }) =>
-      selected() === "apple" ? args.apple.tracks(input) : args.spotify.tracks(input),
-    rating: (input: { id: string; library: boolean }) =>
-      selected() === "apple" ? args.apple.rating(input) : args.spotify.rating(input),
-    setRating: (input: { id: string; library: boolean; liked: boolean | null }) =>
-      selected() === "apple" ? args.apple.setRating(input) : args.spotify.setRating(input),
-    charts: () =>
-      selected() === "apple" ? args.apple.charts() : Promise.resolve({ songs: [], albums: [], playlists: [] }),
-    account: () => (selected() === "apple" ? args.apple.account() : Promise.resolve({ storefront: null })),
+    /** Dictation or a voice call goes on (`on`) or ended: music pauses that long. */
+    hold: (who: string, on: boolean) => {
+      makeWay.hold(who, on);
+      if (on) void known();
+    },
+    /** Something else on this computer started to play. */
+    otherSound: () => void known().then(makeWay.otherSound),
+    setMakeWay: async (on: boolean) => {
+      args.settings.set({ makeWay: on });
+      send(await getState());
+      makeWay.playerChanged();
+    },
+    /** The Music tab closed. The Spotify app plays on: it is not DAEX's. */
     unload: async () => {
       tabOpen = false;
-      return selected() === "apple" ? args.apple.unloadPlayer() : args.spotify.unloadPlayer();
+      if (selected() === "spotify") return;
+      makeWay.playerUsed();
+      await args.apple.unloadPlayer();
     },
-    showSignIn: () => current().showSignIn(),
-    cancelSignIn: () => current().cancelSignIn(),
-    devices: (): Promise<MusicDevice[]> => (selected() === "spotify" ? args.spotify.devices() : Promise.resolve([])),
-    transfer: (input: { deviceId: string; play?: boolean }) =>
-      selected() === "spotify" ? args.spotify.transfer(input) : Promise.resolve(notSpotify()),
+    /** A restart of DAEX would stop the song. The Spotify app plays on by itself. */
+    restartWouldStopMusic: (): boolean => selected() === "apple" && isPlaying(),
+    /** The person came back to DAEX. */
+    windowFocused: () => {
+      if (selected() === "spotify") args.spotify.refresh();
+    },
+    /** The computer goes to sleep. */
+    fellAsleep: () => {
+      makeWay.playerUsed();
+      args.apple.fellAsleep();
+    },
+    /** The screen was locked. That ends a voice call too, and music must not start in an empty room. */
+    screenLocked: makeWay.playerUsed,
     dispose: async () => {
-      args.spotify.dispose();
+      args.spotify.leave();
       await args.apple.dispose();
     },
   };
