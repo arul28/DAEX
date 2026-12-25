@@ -252,7 +252,7 @@ struct CloudMachineSizeCard: View {
             memory: $memory,
             words: store.words,
             leftMilli: store.hoursLeftMilli,
-            ad: CloudAdPriceWords(AccountCloudStore.shared.account),
+            ad: CloudAdPriceWords(AccountCloudStore.shared.account, for: machine),
             onSelect: { pickedId = $0.id }
           )
           .disabled(busy)

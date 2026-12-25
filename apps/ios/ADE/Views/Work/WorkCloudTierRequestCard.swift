@@ -358,7 +358,7 @@ struct WorkCloudTierRequestCard: View {
     // Pricing v3: the computer's own price now, and both prices of the new size.
     // One borrowed by a chat that runs on a cloud computer itself has the full price: no ad pays for it.
     let pricing = cloudPricing()
-    let fullPrice = SyncService.shared?.cloudServerInstances.first { $0.id == facts.instanceId }?.borrowedByCloudChat == true
+    let fullPrice = computer(facts)?.borrowedByCloudChat == true
     func atPriceNow(_ tier: CloudPhoneTier) -> CloudPhoneTier { fullPrice ? tier : tier.atPriceNow(pricing) }
     let line = CloudAdPriceWords(accountCloud.account)?
       .forComputer(borrowedByCloudChat: fullPrice)

@@ -171,8 +171,8 @@ struct CloudSizeStepper: View {
   }
 
   private var facts: some View {
-    // Time left at the price paid now (the ad price while ads are on).
-    let now = selected.atPriceNow(cloudPricing())
+    // Time left at the price paid now: the ad price while ads are on, but never for a computer a cloud chat borrowed.
+    let now = ad?.adsCoverAnother == true ? selected : selected.atPriceNow(cloudPricing())
     let left = selected.isFreeOnlyWithAds(now: now) ? "Free in chats with ads" : now.hoursLine(leftMilli: leftMilli, words: words)
     let price = ad?.rate(selected.ratePair) ?? words.uses(selected)
     return VStack(alignment: .leading, spacing: 6) {
