@@ -150,6 +150,8 @@ export type LinearRefreshPlan = {
   undecided?: boolean;
   /** Should a renewed (or cleared) connection be published for other machines? */
   publish: boolean;
+  /** With `publish`: the refresh token that the account has now. It can be an older turn, when an earlier publish failed. */
+  inAccount?: string | null;
 };
 
 export function createLinearAccountSync(args: LinearAccountSyncArgs) {
@@ -317,6 +319,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   const readOwed = async (vault: AccountVaultBridge, owed: LinearOwedRemoval) => {
     const revisions = new Map<string, string | undefined>();
     let isReplaced = false;
+    let newestAt = 0;
     // The folder can have another repository now, and nobody disconnected that one.
     const current = keys(owed.userId)?.read ?? [];
     const isSameRepository = owed.scopes.length === 0 || current.some((address) => owed.scopes.includes(address));
@@ -330,10 +333,12 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
       );
       if (!read) return null;
       if (!read.item || read.item.deleted === true) continue;
-      if (Date.parse(read.item.updatedAt) > owed.askedAt) isReplaced = true;
+      const updatedAt = Date.parse(read.item.updatedAt);
+      newestAt = Math.max(newestAt, updatedAt);
+      if (updatedAt > owed.askedAt) isReplaced = true;
       else revisions.set(address, read.item.revision);
     }
-    return { revisions, isReplaced };
+    return { revisions, isReplaced, newestAt };
   };
 
   /**
@@ -442,7 +447,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     const now = await readOwed(vault, owed);
     // A sync that ran at the same time can have started it again, and a sign-in, also in another process, ends it.
     if (!now || !mayGoOn() || removalsPending > 0 || owedRemoval.read(userId)?.askedAt !== owed.askedAt) return false;
-    const { revisions, isReplaced } = now;
+    const { revisions, isReplaced, newestAt } = now;
     let local: LinearAccountCredential | null = null;
     try {
       local = args.readLocal();
@@ -451,8 +456,9 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     }
     // A disconnect after the sign-in, also in another process, was for that one too.
     if (unsharedSignInAt !== null && unsharedSignInAt < owed.askedAt) unsharedSignInAt = null;
-    if (!isReplaced && local && !localIsFromAccount() && unsharedSignInAt !== null) {
-      // The person signed in here again before the account could take the removal. The new connection replaces the old one.
+    if (local && !localIsFromAccount() && unsharedSignInAt !== null && newestAt <= unsharedSignInAt) {
+      // The person signed in here again before the account could take the removal. The new connection replaces
+      // the old one, also when another computer renewed that one between the disconnect and the sign-in.
       publishSignIn(local);
       return false;
     }
@@ -639,7 +645,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     if (verdict.renew) {
       // Without a sync identity, this machine is the only one that renews its own connection.
       const mustKnowOwner = fromAccount || (deviceId() !== null && isGivenToAccount());
-      return mustKnowOwner && !verdict.shared ? undecided : { renew: true, publish: true };
+      return mustKnowOwner && !verdict.shared ? undecided : { renew: true, publish: true, inAccount: remote.value.refreshToken };
     }
     // The vault may have moved while deciding; pick up the owner's turn. Its grant is the account's here, also before that turn.
     const after = await readRemote(vault, accountScope);
@@ -670,11 +676,12 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
 
   /**
    * One try to give the account a renewed turn, under every proved address
-   * (`publishScopes`). It replaces only the turn that Linear just spent
-   * (`spent`): a sign-in or a disconnect that reached the account during the
-   * exchange stays, and a copy of the account follows it here.
+   * (`publishScopes`). It replaces only the turns that the renewal began with
+   * (`earlier`: the one that Linear just spent, and the one in the account). A
+   * sign-in or a disconnect that reached the account during the exchange stays,
+   * and the shared connection follows it here.
    */
-  const writeRenewed = async (vault: AccountVaultBridge, record: LinearAccountCredential, target: LinearAccountTarget, spent: string): ReturnType<VaultWrite> => {
+  const writeRenewed = async (vault: AccountVaultBridge, record: LinearAccountCredential, target: LinearAccountTarget, earlier: readonly string[]): ReturnType<VaultWrite> => {
     const isCurrent = watchConnection();
     const ref = { kind: LINEAR_ACCOUNT_VAULT_KIND, key: LINEAR_ACCOUNT_VAULT_KEY };
     const remote = await readAccountVaultItemAcross(vault, target.scopes, ref, decodeLinearAccountCredential, logFailure);
@@ -682,10 +689,12 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     // The person disconnected it during the renewal, in another process.
     if (!isCurrent() || owedRemoval.read(target.userId)) return { ok: true };
     const inAccount = remote.value?.refreshToken ?? null;
-    if (remote.item && inAccount !== spent && inAccount !== record.refreshToken) {
-      if (localIsFromAccount()) {
-        if (remote.item.deleted === true) args.clearFromAccount();
-        else if (remote.value) args.writeFromAccount(remote.value, target.userId);
+    if (remote.item && (inAccount === null || ![...earlier, record.refreshToken].includes(inAccount))) {
+      if (remote.item.deleted === true) {
+        // As in hydrate: a connection made here stays here.
+        if (localIsFromAccount()) args.clearFromAccount();
+      } else if (remote.value && (localIsFromAccount() || args.sharedWith() === target.userId)) {
+        args.writeFromAccount(remote.value, target.userId);
       }
       return { ok: true };
     }
@@ -708,19 +717,19 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
    * process waiting on the refresh lock finds it. Falls back to the retried
    * fire-and-forget write.
    */
-  const publishNow = async (record: LinearAccountCredential, target: LinearAccountTarget, spent: string): Promise<void> => {
+  const publishNow = async (record: LinearAccountCredential, target: LinearAccountTarget, earlier: readonly string[]): Promise<void> => {
     const guarded = startPublish(target);
     const turn = publishTurn;
     const vault = resolveVault();
     if (vault) {
       try {
-        if ((await guarded(() => writeRenewed(vault, record, target, spent))).ok) return;
+        if ((await guarded(() => writeRenewed(vault, record, target, earlier))).ok) return;
       } catch (error) {
         logFailure("publish_renewed", error);
       }
       if (turn !== publishTurn) return;
     }
-    void fireAndForgetVaultWrite(vaultWriteOptions, "set", (again) => guarded(() => writeRenewed(again, record, target, spent)));
+    void fireAndForgetVaultWrite(vaultWriteOptions, "set", (again) => guarded(() => writeRenewed(again, record, target, earlier)));
   };
 
   const storage = (): IntegrationCredentialStorage => describeIntegrationCredentialStorage({

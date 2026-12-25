@@ -589,15 +589,25 @@ describe("headless Linear credential service", () => {
     });
 
     it.each([
-      { during: "another computer signs in", then: "access-2" },
-      { during: "another computer disconnects", then: null },
-      { during: "nothing happens", then: "access-9" },
-    ])("a renewed turn replaces only the one that it spent: $during", async ({ during, then }) => {
-      const { save, connection, saved, linear, service, cleanUp } = await setUp("this-device");
+      { during: "another computer signs in", madeHere: false, then: "access-2" },
+      { during: "another computer signs in", madeHere: true, then: "access-2" },
+      { during: "another computer disconnects", madeHere: false, then: null },
+      { during: "nothing happens", madeHere: false, then: "access-9" },
+      { during: "nothing happens, and the account missed the turn before", madeHere: false, then: "access-9" },
+    ])("a renewed turn replaces only the ones before it: $during (made here: $madeHere)", async ({ during, madeHere, then }) => {
+      const { save, connection, saved, linear, service, allTries, cleanUp } = await setUp("this-device");
       try {
+        if (madeHere) {
+          service.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: new Date(Date.now() - 60_000).toISOString() });
+          await allTries();
+        }
+        if (during.includes("missed")) {
+          const older = JSON.stringify({ v: 1, authMode: "oauth", token: "access-0", refreshToken: "refresh-0", expiresAt: new Date(Date.now() - 86_400_000).toISOString() });
+          for (const scope of [OLD, NEW]) save(scope, older, "this-device");
+        }
         vi.advanceTimersByTime(60_000);
         linear.mockImplementation(async () => {
-          if (during !== "nothing happens") for (const scope of [OLD, NEW]) save(scope, then && connection(2), "other-device");
+          if (during.startsWith("another")) for (const scope of [OLD, NEW]) save(scope, then && connection(2), "other-device");
           return new Response(JSON.stringify({ access_token: "access-9", refresh_token: "refresh-9", expires_in: 86_399 }));
         });
         await service.ensureFreshToken({ force: true });
@@ -609,14 +619,20 @@ describe("headless Linear credential service", () => {
       }
     });
 
-    it.each(["the brain finished the disconnect first", "the account did not take the sign-in at first"])("shares a new sign-in after a disconnect when %s", async (order) => {
-      const { root, account, saved, service, start, allTries, cleanUp } = await setUp();
+    it.each([
+      "the brain finished the disconnect first",
+      "the account did not take the sign-in at first",
+      "the account did not take it, and another computer renewed the old one",
+    ])("shares a new sign-in after a disconnect when %s", async (order) => {
+      const { root, account, save, connection, saved, service, start, allTries, cleanUp } = await setUp();
       try {
         const isBrainFirst = order.startsWith("the brain");
         account.takesRemovals = false;
         if (isBrainFirst) account.userId = null;
         else account.takesSignIns = false;
         service.clearToken();
+        vi.advanceTimersByTime(1_000);
+        if (order.includes("renewed")) for (const scope of [OLD, NEW]) save(scope, connection(2), "other-device");
         vi.advanceTimersByTime(1_000);
         service.setToken("lin_new");
         await allTries();

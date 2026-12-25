@@ -51,8 +51,8 @@ export function createLinearTokenRefresher(args: {
   const exchange = async (
     refreshToken: string,
     client: { clientId: string; clientSecret?: string | null },
-    /** `shared`: the account that shares this grant, when this machine renews it for the account. */
-    options: { shared: LinearAccountTarget | null; force: boolean; isCurrent: () => boolean },
+    /** `shared`: the account that shares this grant, when this machine renews it for the account. `inAccount`: the refresh token there before the exchange. */
+    options: { shared: LinearAccountTarget | null; inAccount: string | null; force: boolean; isCurrent: () => boolean },
   ): Promise<void> => {
     /** The answer for a connection that is gone must not bring it back, here or in the account. */
     const isReplaced = (): boolean => {
@@ -95,7 +95,7 @@ export function createLinearTokenRefresher(args: {
         // process here (or another machine) reads it instead of exchanging.
         // Also when the store refused it: the spent refresh token must not stay
         // the shared one, or the next process to send it ends the connection everywhere.
-        if (options.shared) await accountSync.publishNow(renewed, options.shared, refreshToken);
+        if (options.shared) await accountSync.publishNow(renewed, options.shared, options.inAccount ? [refreshToken, options.inAccount] : [refreshToken]);
       }
       args.logger?.info("linear_sync.oauth_token_refreshed", { expiresAt: result.expiresAt });
       return;
@@ -140,7 +140,7 @@ export function createLinearTokenRefresher(args: {
       args.logger?.info(plan.undecided ? "linear_sync.oauth_refresh_skipped_account_unreadable" : "linear_sync.oauth_refresh_skipped_other_owner", {});
       return;
     }
-    const options = { shared: plan.publish ? target : null, force, isCurrent };
+    const options = { shared: plan.publish ? target : null, inAccount: plan.inAccount ?? null, force, isCurrent };
     if (!store.lockDir) {
       await exchange(current.refreshToken, client, options);
       return;
