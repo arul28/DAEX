@@ -470,7 +470,14 @@ function BotPageBody({
     turnActive: live.turnActive,
     signedOut: Boolean(signedOutId),
   });
-  const textWake = useScoutTextWake({ botId, home, signedOut: Boolean(signedOutId), turnActive: live.turnActive });
+  const textWake = useScoutTextWake({
+    botId,
+    home,
+    chat: home.live ? liveSummary : null,
+    chatFailed: error !== null,
+    signedOut: Boolean(signedOutId),
+    turnActive: live.turnActive,
+  });
   const textWaking = textWake !== null && !home.live;
   useJoinBusyCloudHome(home, { busy: queued || working || textWaking, waiting: needsYou, statusAt: bot.status?.updatedAt ?? null });
   // A home this window is not connected to can still be on: the account's list says so.

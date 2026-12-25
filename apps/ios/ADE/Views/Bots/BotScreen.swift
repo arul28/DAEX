@@ -286,10 +286,12 @@ struct BotScreen: View {
       }
       .activeSceneTask(id: textWakeKey(view)) {
         guard fixture == nil, view.kind == .cloud, let fleetKey = view.fleetKey else { return }
-        if view.live {
-          syncService.scoutTextWakeIsLive(fleetKey: fleetKey)
-        } else {
+        guard view.live else {
           await syncService.watchScoutTextWake(botId: bot.id, fleetKey: fleetKey)
+          return
+        }
+        if state.openedHome == fleetKey, case .chat(let summary) = phase {
+          syncService.scoutTextWakeOpened(fleetKey: fleetKey, chat: summary)
         }
       }
       .task(id: bot.status?.lastReplySeq ?? -1) {
@@ -304,6 +306,7 @@ struct BotScreen: View {
         if state.header != next { state.header = next }
       }
       .onChange(of: live.turnActive) { wasActive, active in
+        if active, view.live, let fleetKey = view.fleetKey { syncService.endScoutTextWake(fleetKey: fleetKey) }
         // The header plays `done` or `failed` once when a turn ends.
         guard wasActive, !active else { return }
         headerClip = live.lastTurnFailed ? .failed : .done
@@ -312,7 +315,7 @@ struct BotScreen: View {
   }
 
   private func textWakeKey(_ view: BotHomeView) -> String {
-    "\(botId)|\(view.kind)|\(view.fleetKey ?? "")|\(view.live)"
+    "\(botId)|\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(state.openedHome ?? "")"
   }
 
   // MARK: Tools

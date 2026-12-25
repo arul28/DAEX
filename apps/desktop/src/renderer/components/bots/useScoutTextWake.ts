@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CloudScoutTexts } from "../../../../../account-directory/src/cloud/contract";
 import type { BotId } from "../../../shared/types/bots";
+import type { AgentChatSessionSummary } from "../../../shared/types/chat";
 import { runAccountCall } from "../../lib/adeCloudAccountRead";
 import { useProjectPageShown } from "../../lib/projectPageShown";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -15,8 +16,8 @@ const IDLE_READ_MS = 60_000;
 const FRESH_TEXT_MS = 60_000;
 /** A wake that takes longer was refused or failed: the line ends without a word. */
 const WAKE_MAX_MS = 90_000;
-/** From connected to the scout's turn, which says the rest itself. */
-const LIVE_GRACE_MS = 3_000;
+/** From its open chat to the scout's turn, which says the rest itself. */
+const OPEN_GRACE_MS = 5_000;
 
 type TextWake = { botId: BotId; sinceMs: number };
 
@@ -33,9 +34,12 @@ function newTextAt(before: CloudScoutTexts | null, next: CloudScoutTexts, botId:
  * resting scout reads when it was last texted. Answers the chat's line meanwhile,
  * or null when no text is on its way in.
  */
-export function useScoutTextWake({ botId, home, signedOut, turnActive }: {
+export function useScoutTextWake({ botId, home, chat, chatFailed, signedOut, turnActive }: {
   botId: BotId;
   home: BotHomeView;
+  /** Its chat as its live home opened it, or null until then. */
+  chat: AgentChatSessionSummary | null;
+  chatFailed: boolean;
   /** Its computer lost its sign-in: no text wakes it. */
   signedOut: boolean;
   /** A turn runs in the scout's live chat: its own line takes over. */
@@ -71,13 +75,17 @@ export function useScoutTextWake({ botId, home, signedOut, turnActive }: {
     };
   }, [botId, reads]);
 
+  // It can have answered before its chat opened here.
+  const answered = wake !== null && chat !== null && chat.status !== "active" && Date.parse(chat.lastActivityAt) > wake.sinceMs;
+  const over = turnActive || answered;
+  const opened = chat !== null || chatFailed;
   useEffect(() => {
     if (!wake) return undefined;
-    const timer = window.setTimeout(() => setWake(null), turnActive ? 0 : home.live ? LIVE_GRACE_MS : WAKE_MAX_MS);
+    const timer = window.setTimeout(() => setWake(null), over ? 0 : opened ? OPEN_GRACE_MS : WAKE_MAX_MS);
     return () => window.clearTimeout(timer);
-  }, [home.live, turnActive, wake]);
+  }, [opened, over, wake]);
 
-  const sinceMs = wake?.botId === botId && !turnActive ? wake.sinceMs : null;
+  const sinceMs = wake?.botId === botId && !over ? wake.sinceMs : null;
   return useMemo(() => (sinceMs === null ? null : {
     waiting: { label: home.live ? "Reading your text…" : "Got your text, waking up…", sinceMs },
     failure: null,

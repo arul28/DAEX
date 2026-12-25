@@ -129,8 +129,8 @@ extension SyncService {
   private static let freshText: TimeInterval = 60
   /// A wake that takes longer was refused or failed: the line ends without a word.
   private static let textWakeLimit: Duration = .seconds(90)
-  /// From connected to the scout's turn, which says the rest itself.
-  private static let textWakeLiveGrace: Duration = .seconds(3)
+  /// From its open chat to the scout's turn, which says the rest itself.
+  private static let textWakeOpenGrace: Duration = .seconds(5)
 
   /// The account server wakes a DAEX Cloud scout for a text, and no app is
   /// told: the open page of a resting scout reads when it was last texted,
@@ -167,10 +167,12 @@ extension SyncService {
     endScoutTextWake(fleetKey: fleetKey, after: Self.textWakeLimit)
   }
 
-  /// Its computer is up and connected: the scout's own turn says the rest.
-  func scoutTextWakeIsLive(fleetKey: String) {
-    guard scoutTextWakes[fleetKey] != nil else { return }
-    endScoutTextWake(fleetKey: fleetKey, after: Self.textWakeLiveGrace)
+  /// Its computer opened the chat: the scout's own turn says the rest. It can
+  /// have answered already.
+  func scoutTextWakeOpened(fleetKey: String, chat: AgentChatSessionSummary) {
+    guard let textedAt = scoutTextWakes[fleetKey] else { return }
+    let answered = chat.status != "active" && (workParsedDate(chat.lastActivityAt) ?? .distantPast) > textedAt
+    endScoutTextWake(fleetKey: fleetKey, after: answered ? nil : Self.textWakeOpenGrace)
   }
 
   func endScoutTextWake(fleetKey: String, after wait: Duration? = nil) {
