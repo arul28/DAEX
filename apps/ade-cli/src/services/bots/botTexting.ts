@@ -245,7 +245,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
   const runId = deps.runId ?? PROCESS_RUN;
-  let releasing = false;
+  let releasing: Promise<void> | null = null;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
   let sendFailed: string | null = null;
@@ -545,9 +545,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
 
   /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
-  const releaseHeld = async (botId: BotId): Promise<void> => {
-    if (releasing || !state.held.length) return;
-    releasing = true;
+  const sendHeld = async (botId: BotId): Promise<void> => {
     try {
       const host = await deps.host(botId);
       while (state.held.length && !openRequest(host)) {
@@ -565,9 +563,14 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
     } catch (error) {
       logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
-    } finally {
-      releasing = false;
     }
+  };
+
+  /** One at a time. A caller waits for the one under way, so a new text never goes ahead of an older one. */
+  const releaseHeld = async (botId: BotId): Promise<void> => {
+    if (!releasing && !state.held.length) return;
+    releasing ??= sendHeld(botId).finally(() => { releasing = null; });
+    await releasing;
   };
 
   const handle = async (botId: BotId, event: CloudScoutTextEvent): Promise<void> => {

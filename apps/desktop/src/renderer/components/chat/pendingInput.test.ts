@@ -1128,6 +1128,15 @@ describe("resolvePendingInputs", () => {
     });
     const interrupted = envelope({ type: "done", turnId: "turn-1", status: "interrupted" });
     expect(resolved([installCard, other, interrupted], summaryAwaiting)).toEqual(["install-1"]);
+    // A question answered by an ordinary message stays open on the host, which never claims it.
+    const question = { requestId: "async-1", source: "codex", kind: "structured_question", questions: [{ id: "0", question: "Which route?" }], blocking: false, turnId: "turn-1" };
+    const asked = (providerMetadata: Record<string, unknown>) => envelope({ type: "approval_request", itemId: "async-1", kind: "tool_call", description: "Which route?", turnId: "turn-1", detail: { request: { ...question, providerMetadata } } });
+    for (const status of ["interrupted", "failed"] as const) {
+      const ended = envelope({ type: "done", turnId: "turn-1", status });
+      expect(resolved([asked({ responseMode: "message" }), ended], null)).toEqual(["async-1"]);
+      // Codex steering waits on its turn, so it ends with it.
+      expect(resolved([asked({}), ended], null)).toEqual([]);
+    }
   });
 
   it("cannot resurrect a card an explicit receipt already resolved", () => {
