@@ -48,6 +48,7 @@ const isLocalWindowsTestBuild =
 // assertions keep this file's "[validate-win-artifacts]" prefix.
 const {
   assertAsarEmbedsNoRuntimeFetchedToolPayload,
+  assertAsarHasNoDevHarnessCode,
   assertBundledAgentSkills,
   assertNoRuntimeFetchedToolPackages,
   assertPackagedTreeSizeBudget,
@@ -542,6 +543,7 @@ async function validatePackageHygiene(resourcesPath) {
     labelSuffix: " package",
   });
   await assertAsarEmbedsNoRuntimeFetchedToolPayload(appAsarPath);
+  await assertAsarHasNoDevHarnessCode([appAsarPath]);
   await assertPathMissing(path.join(unpackedPath, "vendor", "crsqlite", "darwin-arm64"), "macOS arm64 cr-sqlite payload in Windows package");
   await assertPathMissing(path.join(unpackedPath, "vendor", "crsqlite", "darwin-x64"), "macOS x64 cr-sqlite payload in Windows package");
   await assertPathMissing(path.join(unpackedPath, "vendor", "crsqlite", "linux-arm64"), "Linux arm64 cr-sqlite payload in Windows package");

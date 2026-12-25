@@ -800,6 +800,72 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
     XCTAssertFalse(detail.contains("Ana"))
     XCTAssertFalse(detail.contains("192.168"))
   }
+
+  func testAppHangFingerprintSiteSeparatesEarlyLaunchHangsWithoutAppFrame() {
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: 0
+      ),
+      "launch_no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: CrashReporting.launchHangWindowSeconds
+      ),
+      "launch_no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: CrashReporting.launchHangWindowSeconds + 1
+      ),
+      "no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: nil
+      ),
+      "no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: "work",
+        isMetricKitHang: false,
+        secondsSinceLaunch: 2
+      ),
+      "screen:work"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: "AccountService.resetMemory",
+        shownScreen: "work",
+        isMetricKitHang: false,
+        secondsSinceLaunch: 2
+      ),
+      "AccountService.resetMemory"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: "work",
+        isMetricKitHang: true,
+        secondsSinceLaunch: 2
+      ),
+      "no_app_frame"
+    )
+  }
 }
 
 private final class ProductAnalyticsTestSink: ProductAnalyticsSink {

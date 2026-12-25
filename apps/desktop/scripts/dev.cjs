@@ -231,7 +231,8 @@ async function main() {
     process.env.ADE_APP_CONTROL_CDP_PORT
     || process.env.ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT
     || process.env.ADE_ELECTRON_REMOTE_DEBUGGING_PORT
-    || "9222";
+    // A harness runs beside other dev apps, so it takes the next free port.
+    || (process.env.ADE_DEV_HARNESS === "1" ? String(await choosePort(9222, 64)) : "9222");
   if (!/^\d+$/.test(String(remoteDebugPortRaw).trim())) {
     throw new Error(`Invalid Electron remote debugging port: ${remoteDebugPortRaw}`);
   }

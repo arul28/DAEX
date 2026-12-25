@@ -26,6 +26,8 @@ extension WorkChatSessionView {
     olderHistoryAutomaticContinuationPending = false
     olderRevealRequested = nil
     olderHistoryEmptyPageChain = 0
+    olderHistoryEmptyPageChainLimitReached = false
+    olderHistoryAwaitingHostSnapshot = false
   }
 
   /// True while this timeline row belongs to the turn that is streaming right
@@ -103,6 +105,8 @@ extension WorkChatSessionView {
     guard !olderHistoryLoadInFlight else { return }
     olderHistoryAutomaticContinuationPending = false
     olderHistoryLoadError = nil
+    olderHistoryEmptyPageChainLimitReached = false
+    olderHistoryAwaitingHostSnapshot = false
     let revealedBufferedEntries = hiddenTimelineCount > 0
     if hiddenTimelineCount > 0 {
       // The paging window is an engine overlay: the next frame carries the
@@ -143,20 +147,36 @@ extension WorkChatSessionView {
         // The request that disarmed the trigger is done: arm it again, so the
         // reader still at the top can keep scrolling back.
         olderHistoryTriggerArmed = true
+        if result.requestDeferred {
+          olderHistoryTriggerArmed = false
+          if frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = true
+          } else {
+            olderHistoryAwaitingHostSnapshot = true
+          }
+          return
+        }
         // A page that added no rows (its events all joined the oldest turn's
         // existing row) leaves the reader parked at the top with nothing new
         // to scroll to: the round-4 "ceiling". Fetch the next page at once,
         // but only then. After a page that DID add rows the geometry is read
         // before layout (it says 0 from the top), so chaining there loaded
         // every page in a burst and threw the reader to the very top.
-        if !result.addedTimelineEntries, !revealedBufferedEntries, result.hasMoreHistory,
-           olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
-          olderHistoryEmptyPageChain += 1
+        if !result.addedTimelineEntries, !revealedBufferedEntries, result.hasMoreHistory {
+          if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
+            olderHistoryEmptyPageChain += 1
+            olderHistoryTriggerArmed = false
+            requestEarlierTimelineEntries(automatically: true)
+            return
+          }
           olderHistoryTriggerArmed = false
-          requestEarlierTimelineEntries(automatically: true)
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = true
           return
         }
         olderHistoryEmptyPageChain = 0
+        olderHistoryEmptyPageChainLimitReached = false
         guard automatically,
               hiddenTimelineCount > 0 || result.hasMoreHistory
         else { return }

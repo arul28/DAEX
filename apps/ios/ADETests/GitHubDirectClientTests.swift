@@ -69,4 +69,21 @@ final class GitHubDirectClientTests: XCTestCase {
     XCTAssertTrue(truncated.issues.isEmpty)
     XCTAssertTrue(truncated.incomplete)
   }
+
+  @MainActor
+  func testIfInitializedCleanupHelpersDoNotInstantiateSharedClient() {
+    GitHubDirectClient.resetSharedForTesting()
+    defer { GitHubDirectClient.resetSharedForTesting() }
+
+    XCTAssertNil(GitHubDirectClient.existingShared)
+    GitHubDirectClient.clearIfInitialized()
+    GitHubDirectClient.invalidateDiagnosesIfInitialized()
+    GitHubDirectClient.forgetInstallationsIfInitialized()
+    XCTAssertNil(GitHubDirectClient.existingShared)
+
+    let created = GitHubDirectClient.shared
+    XCTAssertTrue(GitHubDirectClient.existingShared === created)
+    GitHubDirectClient.clearIfInitialized()
+    XCTAssertTrue(GitHubDirectClient.existingShared === created)
+  }
 }

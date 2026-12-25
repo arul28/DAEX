@@ -458,7 +458,10 @@ final class ChatThreadRegistry {
     }
     guard let request = await engine.beginOlderHostRequest() else {
       let frame = await engine.flush()
-      return .loaded(hasMoreHistory: frame?.hasOlderHistory ?? false, addedTimelineEntries: false)
+      let hasMore = frame?.hasOlderHistory ?? false
+      return hasMore
+        ? .deferred(hasMoreHistory: true)
+        : .loaded(hasMoreHistory: false, addedTimelineEntries: false)
     }
     await fetchOlderPage(key: key, engine: engine, request: request)
     guard let frame = await engine.flush() else { return .failed }
