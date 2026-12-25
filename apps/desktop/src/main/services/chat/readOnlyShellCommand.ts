@@ -360,7 +360,7 @@ const ADE_LANE_WORKTREE = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN
  * database). A path inside a lane's checkout (`/repo/.ade/worktrees/x/src`)
  * does not; one that climbs back out of it with `..` is refused.
  */
-function namesAdeData(word: string): boolean {
+export function namesAdeData(word: string): boolean {
   if (!ADE_DIR_ARGUMENT.test(word)) return false;
   if (/(^|[\\/=])\.\.([\\/]|$)/.test(word)) return true;
   return ADE_DIR_ARGUMENT.test(word.replace(ADE_LANE_WORKTREE, "$1lane$2"));

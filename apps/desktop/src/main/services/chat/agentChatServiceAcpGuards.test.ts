@@ -1,0 +1,262 @@
+import {
+  AgentChatEventEnvelope,
+  MockAcpAgent,
+  createAcpSessionPool,
+  createMockAcpAgent,
+  createService,
+  readPersistedChatState,
+} from "./agentChatService.testHarness";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
+import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
+
+// What DAEX answers, sends or refuses for the person on an ACP chat.
+// Antigravity is the provider under test: it names a shell command
+// `CommandLine`, offers only a one-time allow, drops the end of a long prompt,
+// and runs an unknown model on its own default.
+
+const LANE = "/repo/.ade/worktrees/lane-1";
+const ALLOW_ONCE = { optionId: "allow", name: "Allow", kind: "allow_once" as const, kindFromWire: true };
+const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" as const, kindFromWire: true };
+const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ toolCallId: "t", kind: "execute", rawInput, ...extra });
+
+describe("acpToolCallOnlyReads", () => {
+  it.each<[string, unknown, Record<string, unknown>?]>([
+    ["Antigravity's own fields", { CommandLine: "git log --oneline | head -5", Cwd: LANE, WaitMsBeforeAsync: 500 }],
+    ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
+    ["the usual ACP field", { command: "rg needle src" }],
+  ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
+    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
+  });
+
+  it.each<[string, unknown, Record<string, unknown>?]>([
+    ["a write", { CommandLine: "rm -rf build" }],
+    ["a write after a read", { CommandLine: "git log && rm -rf build" }],
+    ["a write on a second line", { CommandLine: "git log\nrm -rf build" }],
+    ["command substitution", { CommandLine: "echo $(rm -rf build)" }],
+    ["a redirection to a file", { CommandLine: "git log > notes.txt" }],
+    ["two commands that differ", { command: "git log", CommandLine: "rm -rf build" }],
+    ["another spelling of the command", { CommandLine: "git log", command_line: "rm -rf build" }],
+    ["a command that is not text", { command: "git log", CommandLine: ["rm", "-rf", "build"] }],
+    ["arguments DAEX does not read", { CommandLine: "git", args: ["push", "--force"] }],
+    ["an environment", { CommandLine: "git log", env: { GIT_PAGER: "./run" } }],
+    ["an MCP call that names a command", { CommandLine: "git log", ServerName: "shell", ToolName: "run" }],
+    ["DAEX's own data by folder", { CommandLine: "cat secrets/local.yaml", Cwd: "/repo/.ade" }],
+    ["DAEX's own data by a relative folder", { CommandLine: "ls", Cwd: "../.." }],
+    ["a command Devin replaced", { command: "git log" }, { _meta: { "cognition.ai/editableCommand": "rm -rf build" } }],
+    ["another kind of call", { command: "git log" }, { kind: "delete" }],
+  ])("shows the card for %s", (_name, rawInput, extra) => {
+    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(false);
+  });
+});
+
+describe("acpSessionGrantFor", () => {
+  const grant = (toolCall: Record<string, unknown>, over: { options?: unknown[]; permissionMode?: string } = {}) => acpSessionGrantFor({
+    provider: "antigravity",
+    permissionMode: over.permissionMode ?? "default",
+    sessionCwd: LANE,
+    pending: { toolCall: { toolCallId: "t", ...toolCall }, options: (over.options ?? [ALLOW_ONCE, DENY]) as never },
+  });
+  const mcp = (extra: Record<string, unknown> = {}) => execute({ ServerName: "linear", ToolName: "get_issue", Arguments: { id: "A-1" }, ...extra });
+
+  it("covers the same call again, whatever its display fields say", () => {
+    const first = grant(execute({ CommandLine: "npm test", Cwd: LANE, toolSummary: "Run tests", WaitMsBeforeAsync: 100 }));
+    expect(first?.key).toBeTruthy();
+    expect(grant(execute({ CommandLine: "npm test", toolSummary: "Again", WaitMsBeforeAsync: 9000 }))?.key).toBe(first?.key);
+    expect(grant({ kind: "edit", locations: [{ path: "src/a.ts" }] })?.key)
+      .toBe(grant({ kind: "edit", rawInput: { TargetFile: `${LANE}/src/a.ts`, ReplacementContent: "x" } })?.key);
+    expect(grant(mcp())?.key).toBe(grant(mcp({ Arguments: { id: "B-2" } }))?.key);
+  });
+
+  it("is another grant for anything that does more, runs elsewhere or runs in another mode", () => {
+    const calls = [
+      grant(execute({ CommandLine: "npm test" })),
+      grant(execute({ CommandLine: "npm test && git push" })),
+      grant(execute({ CommandLine: "npm test " })),
+      grant(execute({ CommandLine: "npm test", Cwd: "/repo" })),
+      grant(execute({ CommandLine: "npm test", BypassSandbox: true })),
+      grant(execute({ CommandLine: "npm test" }), { permissionMode: "plan" }),
+      grant({ kind: "edit", locations: [{ path: "src/a.ts" }] }),
+      grant({ kind: "edit", locations: [{ path: "src/a.ts" }, { path: "src/b.ts" }] }),
+      grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { TargetFile: "src/c.ts" } }),
+      grant(mcp()),
+      grant(mcp({ ToolName: "delete_issue" })),
+      grant(mcp({ ServerName: "other" })),
+    ];
+    expect(calls.every((call) => call !== null)).toBe(true);
+    expect(new Set(calls.map((call) => call!.key)).size).toBe(calls.length);
+  });
+
+  it.each<[string, ReturnType<typeof grant>]>([
+    ["an agent that remembers the answer itself", grant(execute({ CommandLine: "npm test" }), { options: [ALLOW_ONCE, { ...ALLOW_ONCE, optionId: "always", kind: "allow_always" }] })],
+    ["two different one-time allows", grant(execute({ CommandLine: "npm test" }), { options: [ALLOW_ONCE, { ...ALLOW_ONCE, optionId: "allow-2" }] })],
+    ["an option DAEX only guessed the kind of", grant(execute({ CommandLine: "npm test" }), { options: [{ ...ALLOW_ONCE, kindFromWire: false }, DENY] })],
+    ["a command DAEX cannot read whole", grant(execute({ CommandLine: "npm test", script: "rm -rf build" }))],
+    ["an MCP call that also names a command", grant(mcp({ CommandLine: "echo hi" }))],
+    ["an MCP call another tool sends", grant({ ...mcp(), name: "run_command" })],
+    ["an edit that names no file", grant({ kind: "edit", rawInput: { instructions: "all of them" } })],
+    ["an edit with a place DAEX does not read", grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { files: ["/etc/hosts"] } })],
+    ["leaving plan mode", grant({ kind: "switch_mode", rawInput: {} })],
+    ["a delete", grant({ kind: "delete", locations: [{ path: "src/a.ts" }] })],
+  ])("never covers %s", (_name, result) => {
+    expect(result).toBeNull();
+  });
+});
+
+describe("Antigravity chats", () => {
+  const teardown: Array<() => void> = [];
+  afterEach(() => {
+    for (const dispose of teardown.splice(0)) dispose();
+    replaceDynamicAcpModelDescriptors("antigravity", []);
+  });
+
+  /** The model list `agy acp` reports for the account under test. */
+  const offeredModels = ["gemini-4-neon", "gemini-4-argon"];
+  const modelOption = {
+    id: "model",
+    name: "Model",
+    type: "select",
+    currentValue: "gemini-4-neon",
+    options: offeredModels.map((value) => ({ value, name: value })),
+  };
+
+  function open(onPrompt: (agent: MockAcpAgent, sessionId: string) => Promise<void> = async () => {}) {
+    const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
+    for (const method of ["session/new", "session/load", "session/resume"]) {
+      agent.on(method, () => ({ result: { sessionId: "agy-1", configOptions: [modelOption] } }));
+    }
+    for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
+      agent.on(method, () => ({ result: {} }));
+    }
+    agent.on("session/prompt", async (params) => {
+      await onPrompt(agent, (params as { sessionId: string }).sessionId);
+      return { result: { stopReason: "end_turn" } };
+    });
+    const pool = createAcpSessionPool();
+    teardown.push(() => pool.disposeAll("test teardown"));
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+    });
+    teardown.push(() => { void service.disposeAll(); });
+    const ofType = (type: string) => events.map(({ event }) => event as Record<string, any>).filter((event) => event.type === type);
+    const prompts = (): string[] => agent.received
+      .filter((entry) => entry.method === "session/prompt")
+      .map((entry) => (entry.params as { prompt: Array<{ type: string; text?: string }> }).prompt
+        .map((block) => block.text ?? "").join(""));
+    const turn = async (sessionId: string, text: string) => {
+      const before = ofType("done").length;
+      await service.sendMessage({ sessionId, text });
+      await vi.waitFor(() => expect(ofType("done").length).toBe(before + 1), { timeout: 10_000 });
+      return ofType("done").at(-1)!;
+    };
+    return { service, ofType, prompts, turn };
+  }
+
+  it("runs a call allowed for the chat without a card, and asks for every other call", async () => {
+    const calls = [
+      { CommandLine: "npm test", toolSummary: "Run the tests" },
+      { CommandLine: "npm test", toolSummary: "Run them again" },
+      { CommandLine: "npm test && git push" },
+      { CommandLine: "npm test", BypassSandbox: true },
+    ];
+    const answers: unknown[] = [];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      for (const [index, rawInput] of calls.entries()) {
+        answers.push(await agent.callClient("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: `call-${index}`, title: "run_command", kind: "execute", rawInput },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+        }));
+      }
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    const answer = async (card: number, decision: "accept_for_session" | "decline") => {
+      await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(card));
+      await service.respondToInput({ sessionId, itemId: ofType("approval_request")[card - 1]!.itemId, decision });
+    };
+    await answer(1, "accept_for_session");
+    // The second call is the one the person allowed: the next card is the third call's.
+    await answer(2, "decline");
+    await answer(3, "decline");
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
+    await send;
+    expect(ofType("approval_request").map((event) => event.itemId)).toEqual(["call-0", "call-2", "call-3"]);
+    expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+  });
+
+  it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
+    const { service, ofType, prompts, turn } = open();
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+    // Two bytes a character: a limit counted in characters would let these through.
+    await service.sendMessage({ sessionId: session.id, text: `OLD-START\n${`${"é".repeat(99)}\n`.repeat(1_000)}OLD-END` }, { awaitDispatch: true });
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(1), { timeout: 10_000 });
+    await service.updateSession({ sessionId: session.id, modelId: "antigravity/gemini-4-neon" });
+    const warnings = () => ofType("system_notice").filter((event) => event.severity === "warning").length;
+    expect(warnings()).toBe(1);
+
+    const long = `NEW-START ${"ü".repeat(60_000)} NEW-END`;
+    expect((await turn(session.id, long)).status).toBe("completed");
+    const sent = prompts().at(-1)!;
+    expect(Buffer.byteLength(sent, "utf8")).toBeLessThanOrEqual(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(sent).toContain(long);
+    expect(sent).toContain("OLD-START");
+    expect(sent).toContain("OLD-END");
+    expect(warnings()).toBe(2);
+
+    expect((await turn(session.id, "ü".repeat(100_000))).status).toBe("failed");
+    expect(prompts()).toHaveLength(1);
+    expect((await turn(session.id, "short")).status).toBe("completed");
+  });
+
+  it("keeps the earlier conversation for the next message when a message leaves no room for it", async () => {
+    const { service, ofType, prompts, turn } = open();
+    const plain = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon",
+    });
+    await turn(plain.id, "x");
+    const added = Buffer.byteLength(prompts()[0]!, "utf8") - 1;
+
+    const before = ofType("done").length;
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+    await service.sendMessage({ sessionId: session.id, text: `OLD-START ${"é".repeat(5_000)}` }, { awaitDispatch: true });
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(before + 1), { timeout: 10_000 });
+    await service.updateSession({ sessionId: session.id, modelId: "antigravity/gemini-4-neon" });
+
+    const full = "x".repeat(ANTIGRAVITY_PROMPT_MAX_BYTES - added - 500);
+    expect((await turn(session.id, full)).status).toBe("completed");
+    expect(prompts().at(-1)).toContain(full);
+    expect(prompts().at(-1)).not.toContain("OLD-START");
+    expect(ofType("system_notice").filter((event) => event.severity === "warning")).toHaveLength(1);
+    await turn(session.id, "and now?");
+    expect(prompts().at(-1)).toContain("OLD-START");
+    expect(readPersistedChatState(session.id).pendingTranscriptReplay ?? null).toBeNull();
+  });
+
+  it("refuses a model the account does not have, at creation and before a turn, and runs the default and listed ones", async () => {
+    replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+    const { service, prompts, turn } = open();
+    const create = (model: string, modelId?: string) =>
+      service.createSession({ laneId: "lane-1", provider: "antigravity", model, ...(modelId ? { modelId } : {}) });
+
+    await expect(create("gemini-9-unknown")).rejects.toThrow("gemini-9-unknown");
+    expect((await create("gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+
+    // A full id is taken as written, and the agent's own list decides before the first turn.
+    const session = await create("gemini-9-unknown", "antigravity/gemini-9-unknown");
+    expect((await turn(session.id, "hello")).status).toBe("failed");
+    expect(prompts()).toEqual([]);
+    await service.updateSession({ sessionId: session.id, modelId: "antigravity/gemini-4-argon" });
+    expect((await turn(session.id, "hello again")).status).toBe("completed");
+    expect(prompts()).toHaveLength(1);
+
+    const onDefault = await create("default");
+    expect((await turn(onDefault.id, "hi")).status).toBe("completed");
+  });
+});

@@ -72,6 +72,7 @@ export {
   type AcpToolRowKind,
 } from "./acpEventTranslator";
 export type { AcpDoneTelemetry } from "./acpTurnTelemetry";
+export { acpSessionGrantFor, acpToolCallOnlyReads, type AcpSessionGrant } from "./acpToolApproval";
 export {
   createAcpPermissionBridge,
   normalizePermissionOption,
@@ -102,13 +103,16 @@ export {
 } from "./acpSession";
 export {
   acpInlineMedia,
+  acpPromptTextBytes,
   buildAcpPromptBlocks,
+  buildAcpPromptBlocksWithin,
   type AcpResolvedAttachment,
   type BuildAcpPromptBlocksArgs,
 } from "./acpPromptBlocks";
 export {
   acpHasTranscript,
   acpInvocationKey,
+  acpModelRefusal,
   AcpModeUnsupportedError,
   AcpRuntimeSupersededError,
   createAcpRuntime,

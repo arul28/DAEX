@@ -22,7 +22,7 @@ import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
-import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
+import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import type { CtoAccountCopyRoutine } from "../../../shared/ctoAccountCopy";
 import {
   normalizeRemoteWorkUses,
@@ -485,7 +485,9 @@ import {
   CROSS_PROVIDER_REPLAY_USER_DIVIDER,
   envelopesAfterSequence,
   fitTranscriptReplayTextToBudget,
+  fitTranscriptReplayTextToBytes,
   fitTranscriptReplayToBudget,
+  newestLinesWithin,
   replayBudgetChars,
   MISSED_TURNS_REPLAY_HEADER,
   type TranscriptReplayMessage,
@@ -494,6 +496,7 @@ import {
   replayMaxCharsForProvider,
   sliceTranscriptThroughTurn,
   toReplayForkDisclosure,
+  type ReplayByteLimit,
   type TranscriptReplayFit,
 } from "./crossProviderReplayFork";
 import {
@@ -2041,7 +2044,11 @@ import {
   AcpModeUnsupportedError,
   AcpRuntimeSupersededError,
   acpInlineMedia,
+  acpModelRefusal,
+  acpSessionGrantFor,
+  acpToolCallOnlyReads,
   buildAcpPromptBlocks,
+  buildAcpPromptBlocksWithin,
   type BuildAcpPromptBlocksArgs,
   acpSessionPool,
   createAcpRuntime,
@@ -10525,13 +10532,6 @@ function isPlanningApprovalGuarded(
 
 /** The programs a Codex plan may leave its sandbox for: they need ADE's pipe or the network. */
 const CODEX_PLAN_ESCALATION_PROGRAMS: ReadonlySet<string> = new Set(["ade", "gh", "cd"]);
-
-/** An ACP `execute` call's command, when it is one string that only reads. */
-function acpToolCallCommandIsReadOnly(rawInput: unknown): boolean {
-  const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput as Record<string, unknown> : null;
-  const command = input?.command ?? input?.cmd;
-  return typeof command === "string" && shellInvocationIsReadOnly(command);
-}
 
 function buildPlanningApprovalViolation(toolName: string): string {
   return `PLANNER CONTRACT VIOLATION: '${toolName}' requested a provider-native approval flow during a planning step. Planning workers must stay inspect-only and return the plan via report_result instead.`;
@@ -23823,6 +23823,26 @@ export function createAgentChatService(args: {
     ...(missedTurns ? { missedTurns: true } : {}),
   });
 
+  /**
+   * The newest turn is what the person carries on from, so a cut one is a
+   * warning, not the plain note that says how many older turns were left out.
+   */
+  const emitShortenedNewestTurnWarning = (
+    managed: ManagedChatSession,
+    fit: TranscriptReplayFit,
+    fullTextIn: "this chat" | "the original chat",
+  ): void => {
+    const older = fit.turnCount - 1;
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "warning",
+      severity: "warning",
+      message: `The newest turn of the earlier conversation is too long for ${handoffProviderLabel(managed.session.provider)}. It gets only the start and the end of that turn${
+        older > 0 ? `, and not the ${older} older turn${older === 1 ? "" : "s"}` : ""
+      }. The full text is in ${fullTextIn}.`,
+    });
+  };
+
   const stageTranscriptReplayOnSession = (
     managed: ManagedChatSession,
     sourceEnvelopes: readonly AgentChatEventEnvelope[],
@@ -23852,7 +23872,9 @@ export function createAgentChatService(args: {
     // it lands on gets everything either way.
     managed.parkedThreadResume = null;
     persistChatState(managed);
-    if (fit.truncated) {
+    if (fit.newestTurnShortened) {
+      emitShortenedNewestTurnWarning(managed, fit, "this chat");
+    } else if (fit.truncated) {
       emitChatEvent(managed, {
         type: "system_notice",
         noticeKind: "info",
@@ -24239,6 +24261,7 @@ export function createAgentChatService(args: {
       liveThreadKnown: live !== UNOPENED_PROVIDER_THREAD_REF,
       replayTurns: fit.keptTurnCount,
     });
+    if (fit.newestTurnShortened) emitShortenedNewestTurnWarning(managed, fit, "this chat");
   };
 
   /**
@@ -24253,6 +24276,10 @@ export function createAgentChatService(args: {
     contextWindowTokens: number | null | undefined,
   ): void => {
     if (!fit.truncated) return;
+    if (fit.newestTurnShortened) {
+      emitShortenedNewestTurnWarning(target, fit, "the original chat");
+      return;
+    }
     const share = replayContextSharePercent(fit.text, contextWindowTokens);
     emitChatEvent(target, {
       type: "system_notice",
@@ -24449,7 +24476,8 @@ export function createAgentChatService(args: {
   const consumePendingTurnContextPrefix = (
     managed: ManagedChatSession,
     skip: boolean,
-    maxComposedChars?: number,
+    /** The room for the prefix: a number counts characters. */
+    room?: number | ReplayByteLimit,
   ): ConsumedTurnContextPrefix | null => {
     if (skip) return null;
     const waitingTimers = scheduledWorkScheduler?.takeUntoldWaiting(managed.session.id)
@@ -24462,22 +24490,31 @@ export function createAgentChatService(args: {
     confirmParkedThreadResume(managed);
     let replay = managed.pendingTranscriptReplay?.trim() ?? "";
     let reconstruction = managed.pendingReconstructionContext?.trim() ?? "";
-    const restartNote = managed.pendingRestartNote?.trim() ?? "";
+    let restartNote = managed.pendingRestartNote?.trim() ?? "";
+    const byteLimit = typeof room === "object" ? room.maxUtf8Bytes : null;
+    const maxComposed = typeof room === "object" ? room.maxUtf8Bytes : room;
+    const sizeOf = (text: string): number => (byteLimit === null ? text.length : Buffer.byteLength(text, "utf8"));
+    // Past a byte limit the provider drops text with no error, so a note with
+    // no room stays staged for the next message.
+    if (byteLimit !== null && restartNote && sizeOf(restartNote) + 64 > byteLimit) restartNote = "";
     if (!replay && !reconstruction && !restartNote) return null;
+    const stagedReplay = replay;
     const hadReplay = replay.length > 0;
     const hadReconstruction = reconstruction.length > 0;
 
     // The restart note is a few short lines and is never cut; the replay and
     // continuity sections share whatever room is left.
     let budget = 0;
-    if (maxComposedChars !== undefined) {
-      const restartNoteChars = restartNote ? restartNote.length + 64 : 0;
-      const dividerChars = hadReplay ? CROSS_PROVIDER_REPLAY_USER_DIVIDER.length + 2 : 0;
-      budget = Number.isFinite(maxComposedChars)
-        ? Math.max(0, Math.floor(maxComposedChars) - restartNoteChars - dividerChars)
+    let newestTurnShortened = false;
+    if (maxComposed !== undefined) {
+      const restartNoteSize = restartNote ? sizeOf(restartNote) + 64 : 0;
+      const dividerSize = hadReplay ? CROSS_PROVIDER_REPLAY_USER_DIVIDER.length + 2 : 0;
+      budget = Number.isFinite(maxComposed)
+        ? Math.max(0, Math.floor(maxComposed) - restartNoteSize - dividerSize)
         : 0;
       const staged = replay.length;
-      replay = fitTranscriptReplayTextToBudget(replay, budget);
+      if (byteLimit === null) replay = fitTranscriptReplayTextToBudget(replay, budget);
+      else ({ text: replay, newestTurnShortened } = fitTranscriptReplayTextToBytes(replay, budget));
       // The oldest turns gave way to a long message. The header keeps its
       // `daex chat read` hint, so the model can still read what was cut.
       if (replay.length < staged) {
@@ -24490,6 +24527,9 @@ export function createAgentChatService(args: {
         });
       }
     }
+    // Only a byte limit asks for this: the replay had no room at all, so it
+    // stays staged and goes with the next message.
+    const replayWaits = newestTurnShortened && !replay;
 
     // A replay carries the whole conversation, so the tail (always the last
     // section) on top of it hands the model the same turns twice. A switch
@@ -24502,14 +24542,16 @@ export function createAgentChatService(args: {
     if (tailSpan) reconstruction = reconstruction.slice(0, tailSpan.start).trim();
     const fullReconstructionChars = reconstruction.length;
 
-    if (maxComposedChars !== undefined) {
+    if (maxComposed !== undefined) {
       const reconstructionPrefix = "System context (DAEX continuity, do not echo verbatim):\n";
       const separatorLength = replay && reconstruction ? 2 : 0;
       const reconstructionBudget = Math.max(
         0,
-        budget - replay.length - separatorLength - reconstructionPrefix.length,
+        budget - sizeOf(replay) - separatorLength - reconstructionPrefix.length,
       );
-      reconstruction = truncateTailToLineBoundary(reconstruction, reconstructionBudget);
+      reconstruction = byteLimit === null
+        ? truncateTailToLineBoundary(reconstruction, reconstructionBudget)
+        : newestLinesWithin(reconstruction, Infinity, reconstructionBudget);
     }
 
     // Only a section that survived the budget counts as delivered. If
@@ -24532,7 +24574,7 @@ export function createAgentChatService(args: {
     }
     // The replay said those turns, so the tail stands down with it.
     if (tailSpan) delivered.add("tail");
-    if (hadReplay) managed.pendingTranscriptReplay = null;
+    if (hadReplay && !replayWaits) managed.pendingTranscriptReplay = null;
     if (restartNote) managed.pendingRestartNote = null;
     if (hadReconstruction) {
       managed.pendingReconstructionContext = null;
@@ -24559,6 +24601,17 @@ export function createAgentChatService(args: {
     // reconstruct, so clearing it in memory alone would replay the whole
     // transcript a second time after a restart.
     persistChatState(managed);
+    if (newestTurnShortened) {
+      const label = handoffProviderLabel(managed.session.provider);
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: replayWaits
+          ? `Your message leaves no room for the earlier conversation, so ${label} answers without it. DAEX sends the earlier conversation with your next message.`
+          : `Your message leaves little room for the earlier conversation. ${label} gets only the start and the end of its newest turn.`,
+      });
+    }
     const parts: string[] = [];
     if (restartNote) parts.push(`System notice from DAEX (not from the user):\n${restartNote}`);
     if (replay) parts.push(replay);
@@ -24570,7 +24623,8 @@ export function createAgentChatService(args: {
     if (replay) parts.push(CROSS_PROVIDER_REPLAY_USER_DIVIDER);
     return {
       composed: parts.join("\n\n"),
-      replay,
+      // Whole: a refused send restages it, and the next one has its own room.
+      replay: stagedReplay,
       reconstruction,
       restartNote,
       toldReactions,
@@ -48010,23 +48064,6 @@ export function createAgentChatService(args: {
       return;
     }
 
-    // ── Read-only commands in plan or a side chat ──
-    // Both postures still read. A command the agent asks about that only reads
-    // (`git log`, `ade linear issue ADE-296`) runs once without a card; any
-    // other still reaches the user.
-    if (
-      (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
-      && pending.toolCall.kind === "execute"
-      && acpToolCallCommandIsReadOnly(pending.toolCall.rawInput)
-      && !permissionPolicyDeniesByFallback(managed.session)
-    ) {
-      const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
-      if (allowOnce) {
-        pending.select(allowOnce.id);
-        return;
-      }
-    }
-
     // DAEX's own `daex-cto` operator tools (replyNow, react, remember, etc.)
     // and `daex-apps` bridge (which raises its own approval cards) never block
     // behind a generic ACP approval card across any dialect (Antigravity
@@ -48113,6 +48150,23 @@ export function createAgentChatService(args: {
         hostPolicyRequiresAsk = true;
       }
     }
+
+    // ── Read-only commands in plan or a side chat ──
+    // Both postures still read. A command the agent asks about that only reads
+    // (`git log`, `ade linear issue ADE-296`) runs once without a card; any
+    // other still reaches the user. After the policy, so its refusal wins.
+    if (
+      (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
+      && !permissionPolicyDeniesByFallback(managed.session)
+      && acpToolCallOnlyReads(pending.toolCall, runtime.sessionCwd)
+    ) {
+      const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
+      if (allowOnce) {
+        pending.select(allowOnce.id);
+        return;
+      }
+    }
+
     // Full access (whatever the dialect could be told server-side). Answer the
     // agent immediately and write no card: a card per call filled an Antigravity
     // turn with dozens of bare "Accepted" rows (ADE-303). Transcripts saved
@@ -48142,10 +48196,36 @@ export function createAgentChatService(args: {
       }
     }
 
+    // ── "Allow for this chat", for an agent that cannot remember it ──
+    // The person already allowed this exact call for the chat. As for Codex
+    // and OpenCode, a policy that denies by fallback outranks the grant.
+    const sessionGrant = acpSessionGrantFor({
+      provider: runtime.provider,
+      permissionMode: runtime.permissionMode,
+      sessionCwd: runtime.sessionCwd,
+      pending,
+    });
+    if (
+      sessionGrant
+      && managed.sessionApprovalGrants?.has(sessionGrant.key)
+      && resolveAcpPermissionMode(managed.session) === runtime.permissionMode
+      && !permissionPolicyDeniesByFallback(managed.session)
+    ) {
+      const allowOnce = chooseProviderOption(acpProviderOptions(pending), "accept");
+      if (allowOnce) {
+        pending.select(allowOnce.id);
+        return;
+      }
+    }
+    if (sessionGrant) request.providerMetadata = { ...request.providerMetadata, sessionGrant: sessionGrant.scope };
+    const canRememberForChat = sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always");
+
     runtime.openPermissionIds.add(cardItemId);
     let answered = false;
     managed.localPendingInputs.set(cardItemId, {
       request,
+      // Neither DAEX nor the agent would remember it: the receipt says it was allowed once.
+      decide: (decision) => (decision === "accept_for_session" && !canRememberForChat ? "accept" : decision),
       resolve: (response) => {
         // The agent holds one JSON-RPC request open against this card, so it
         // must be answered exactly once whichever drain site got here first.
@@ -48160,6 +48240,9 @@ export function createAgentChatService(args: {
           response.decision ?? "decline",
           pickedOptionCandidates(response),
         );
+        if (sessionGrant && response.decision === "accept_for_session" && option?.kind === "allow_once") {
+          (managed.sessionApprovalGrants ??= new Set()).add(sessionGrant.key);
+        }
         if (option) pending.select(option.id);
         else pending.cancel();
       },
@@ -49268,10 +49351,18 @@ export function createAgentChatService(args: {
     let refusedBehindActiveTurn = false;
     try {
       runtime = await ensureAcpSessionRuntime(managed);
+      // A preset or a saved key names its model in the agent's own config, so
+      // the agent's list does not decide there.
+      const hasCustomRoute = Boolean(managed.session.presetId?.trim() || managed.session.credentialId?.trim());
+      const modelRefusal = runtime.refusedModel && !runtime.busy && !hasCustomRoute
+        ? await acpModelRefusal(runtime, { sessionId: managed.session.id, logger })
+        : null;
       // Stopped during the start: the Stop ended the turn, so nothing is sent.
       if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
       const validation = validateSessionReadyForTurn(managed);
-      if (!validation.ready) {
+      if (validation.ready) {
+        if (modelRefusal) throw modelRefusal;
+      } else {
         // Another send started a turn while this one waited for the runtime.
         // ACP takes no mid-turn message, so this one runs next, from the
         // queue the running turn drains when it ends. Failed here, it was lost,
@@ -49308,8 +49399,12 @@ export function createAgentChatService(args: {
       // onProcessExit, so the pool's rethrow is the only carrier of stderr.
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);
       // Settings shows this as the provider's blocker: the agent's sentence, not the RPC lead-in.
-      // A turn refused behind another one is no fault of the provider.
-      if (!refusedBehindActiveTurn && !(error instanceof AcpConnectionClosedError && error.intentional)) {
+      // A turn refused behind another one, or for the model the person picked, is no fault of the provider.
+      if (
+        !refusedBehindActiveTurn
+        && expectedErrorKind(error) !== "user"
+        && !(error instanceof AcpConnectionClosedError && error.intentional)
+      ) {
         reportChatProviderFailure(managed, provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
       }
       emitAcpTurnFailure(managed, turnId, message, stderrTail);
@@ -49360,19 +49455,15 @@ export function createAgentChatService(args: {
     let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
     try {
       const slashRoute = await resolveAcpSlashRoute(managed, runtime, args);
-      let prompt = slashRoute.body;
-      consumedTurnContext = consumePendingTurnContextPrefix(managed, slashRoute.agentCommand);
-      const pendingContext = consumedTurnContext?.composed;
-      if (pendingContext) prompt = `${pendingContext}\n\n${prompt}`;
+      let devinCloudPin: string | null = null;
       if (devinCloudTurn) {
         // ADE's lane guidance describes this machine (paths, the `ade` CLI);
         // none of it exists on a Devin VM. The branch pin is what the VM needs.
-        const pin = buildDevinCloudBranchPin({
+        devinCloudPin = buildDevinCloudBranchPin({
           repo: devinCloudTurn.repo,
           branch: devinCloudTurn.branch,
           firstTurn: devinCloudFirstTurn,
         });
-        if (pin) prompt = `${pin}\n\n${prompt}`;
       } else if (!slashRoute.agentCommand && !isPersonalSession(managed.session)) {
         // The one place an ACP agent hears ADE's guidance, normal sends and
         // queued steers alike: once per ACP session (see laneGuidanceKey).
@@ -49381,15 +49472,39 @@ export function createAgentChatService(args: {
           runtime.session.sessionId,
           acpLaneGuidanceText(managed),
         );
-        // The person's text goes first and the guidance after a `---` rule, as
-        // on a CLI's first message (`workTabCliPrompt`): an agent names its
-        // session from the start of the first prompt, and Devin's sessions
-        // were all titled with DAEX's guidance. ACP has no title to set.
-        if (acpLaneGuidance) prompt = `${prompt}\n\n---\n\n${acpLaneGuidance}`;
       }
+      // The person's text goes first and the guidance after a `---` rule, as
+      // on a CLI's first message (`workTabCliPrompt`): an agent names its
+      // session from the start of the first prompt, and Devin's sessions
+      // were all titled with DAEX's guidance. ACP has no title to set.
+      const promptWith = (earlierContext: string | null | undefined): string => {
+        const message = [devinCloudPin, earlierContext, slashRoute.body].filter(Boolean).join("\n\n");
+        return acpLaneGuidance ? `${message}\n\n---\n\n${acpLaneGuidance}` : message;
+      };
 
-      const promptBlockArgs = acpPromptBlockArgsFor(runtime, prompt, resolvedAttachments);
-      const blocks = await buildAcpPromptBlocks(promptBlockArgs);
+      // Antigravity drops what is past its limit with no error, and the
+      // person's message comes after the earlier conversation. So the message
+      // is measured first, and the conversation gets the room that is left.
+      const maxTextBytes = runtime.dialect.promptTextMaxBytes;
+      const own = await buildAcpPromptBlocksWithin(
+        acpPromptBlockArgsFor(runtime, promptWith(null), resolvedAttachments),
+        maxTextBytes,
+      );
+      if (maxTextBytes !== undefined && own.textBytes > maxTextBytes) {
+        throw new AdeExpectedError(
+          `${runtime.dialect.displayName} reads at most ${maxTextBytes.toLocaleString("en-US")} bytes of text in one message. `
+            + `This message has ${own.textBytes.toLocaleString("en-US")} bytes with the instructions DAEX adds, so it was not sent. `
+            + "Shorten it, or attach the long text as a file, then send it again.",
+          "user",
+        );
+      }
+      consumedTurnContext = consumePendingTurnContextPrefix(
+        managed,
+        slashRoute.agentCommand,
+        maxTextBytes === undefined ? undefined : { maxUtf8Bytes: maxTextBytes - own.textBytes - 2 },
+      );
+      const promptBlockArgs = { ...own.args, promptText: promptWith(consumedTurnContext?.composed) };
+      const blocks = [textPromptBlock(promptBlockArgs.promptText), ...own.blocks.slice(1)];
       runtime.backgroundTurnId = turnId;
       runtime.backgroundWork?.turnStarting();
       backgroundTurnStarted = true;
@@ -49500,7 +49615,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel });
       } else {
-        if (!(error instanceof AcpConnectionClosedError && error.intentional)) {
+        if (expectedErrorKind(error) !== "user" && !(error instanceof AcpConnectionClosedError && error.intentional)) {
           reportChatProviderFailure(managed, provider, acpAgentErrorText(message));
         }
         emitAcpTurnFailure(managed, turnId, message);
@@ -68453,6 +68568,29 @@ export function createAgentChatService(args: {
     if (launchingProvider === "pi" && !resolvedModelId && !presetSuppliesModel) {
       throw new AdeExpectedError(`Pi has no model '${normalizedInputModel}' (its list may need a refresh in Settings › Providers). ${unknownModelHint("pi")}`, "user");
     }
+    // An ACP agent answers an unknown model on its own default with no error.
+    // `default` asks for that; a preset or a saved key brings its own model.
+    const namedModel = normalizedInputModel.trim();
+    if (
+      isAcpChatProvider(launchingProvider)
+      && !trimmedPresetId
+      && !requestedCredentialId?.trim()
+      && namedModel.toLowerCase() !== "default"
+    ) {
+      // The agent's own row first: other providers register some of the same names.
+      const ownRow = rawModelId ? undefined : resolveAcpModelDescriptor(launchingProvider, namedModel);
+      if (ownRow) {
+        resolvedModelId = ownRow.id;
+      } else if (!resolvedModelId && !acpDialectFor(launchingProvider).modelChoicesIncomplete) {
+        resolvedModelId = (await resolveAcpModelByName(launchingProvider, namedModel))?.id;
+        if (!resolvedModelId) {
+          throw new AdeExpectedError(
+            `${handoffProviderLabel(launchingProvider)} has no model '${namedModel}' for this account. ${unknownModelHint(launchingProvider)}`,
+            "user",
+          );
+        }
+      }
+    }
 
     const resolvedDescriptor = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
     if (resolvedModelId && !resolvedDescriptor) {
@@ -74587,17 +74725,26 @@ export function createAgentChatService(args: {
     return findProviderModelByRecordedName(provider, trimmed) ?? null;
   };
 
-  /**
-   * The model a continued session ran on. The provider recorded the name, so
-   * a list that misses it can be old: read the list again before giving up on
-   * the model. With no list at all, the recorded name is still what to run.
-   */
+  /** The model a continued session ran on, by the name its provider recorded. */
   const resolveContinuedSessionModel = async (
     provider: AgentChatImportProvider,
     sourceModel: string | null | undefined,
   ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
     const recorded = sourceModel?.trim();
-    if (!recorded || !isAcpChatProvider(provider)) return resolveImportFamilyModel(provider, recorded);
+    return recorded && isAcpChatProvider(provider)
+      ? resolveAcpModelByName(provider, recorded)
+      : resolveImportFamilyModel(provider, recorded);
+  };
+
+  /**
+   * An ACP provider's model by the name the provider gives it. A list that
+   * misses it can be old: read the list again before giving up on the model.
+   * With no list at all, the name is still what to run.
+   */
+  const resolveAcpModelByName = async (
+    provider: AcpChatProvider,
+    recorded: string,
+  ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
     const plainId = acpDialectFor(provider).modelIdFromAgent;
     const listed = () => resolveImportFamilyModel(provider, recorded)
       // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
@@ -74606,6 +74753,8 @@ export function createAgentChatService(args: {
     const row = listed();
     if (row) return row;
     await refreshAcpModelCatalog(provider, { logger, force: true });
+    // A model the person added in Qwen's own settings is not in Qwen's list.
+    if (provider === "qwen") await mergeQwenSettingsModels().catch(() => []);
     return listed()
       ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
@@ -79623,9 +79772,15 @@ export function createAgentChatService(args: {
     persistChatState(managed);
     // A steer refused for its media (-32602) goes back on DAEX's queue, and
     // the next turn's send has the path-only fallback.
-    const blocks = midTurn?.style === "prompt" || midTurn?.style === "drain"
-      ? await buildAcpPromptBlocks(acpPromptBlockArgsFor(runtime, prepared.promptText, prepared.resolvedAttachments))
-      : [];
+    const maxTextBytes = runtime.dialect.promptTextMaxBytes;
+    const { blocks, textBytes } = midTurn?.style === "prompt" || midTurn?.style === "drain"
+      ? await buildAcpPromptBlocksWithin(
+          acpPromptBlockArgsFor(runtime, prepared.promptText, prepared.resolvedAttachments),
+          maxTextBytes,
+        )
+      : { blocks: [], textBytes: Buffer.byteLength(prepared.promptText, "utf8") };
+    // Over the agent's limit: the queue takes it, and its own turn says why it cannot go.
+    if (maxTextBytes !== undefined && textBytes > maxTextBytes) return "refused";
     // A clearing Stop, user cancel, runtime teardown, or turn end may have
     // landed while reading attachments. Refuse before sending so a cancelled
     // message never reaches the agent.

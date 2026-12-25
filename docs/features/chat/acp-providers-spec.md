@@ -589,11 +589,19 @@ effort.
 - **Model** is always the `model` config option (no dialect uses
   `session/set_model`). `resolveAcpConfigValue`: exact choice wins, else the
   dialect's `modelIdFromAgent` mapping (current value wins ties, so Qwen never
-  changes auth type). Already-current values are not resent. A model not offered
-  is not sent (`agent_chat.acp_model_not_offered`); the turn runs on the
-  session's model and the served-model notice explains. No advertised choices →
-  sent as is. Failures log `agent_chat.acp_set_model_failed` and never fail the
-  turn. An accepted model is recorded with `AcpSession.noteCurrentModel`.
+  changes auth type). Already-current values are not resent. No advertised
+  choices → sent as is. An accepted model is recorded with
+  `AcpSession.noteCurrentModel`.
+- **A model the agent does not have** never runs on the agent's own model.
+  `createSession` refuses a bare name that neither the registry nor a fresh
+  read of the provider's list has. A full id is taken as written, and the
+  session decides: a model it does not offer
+  (`agent_chat.acp_model_not_offered`) or refuses with invalid params is kept in
+  `AcpRuntimeState.refusedModel`, and the next turn fails before it is sent, with
+  the ids the agent offers (`acpModelRefusal`). Not refused: `default`, a preset
+  or saved-key chat (its model is in the agent's own config), and Devin
+  (`modelChoicesIncomplete`: its list names families, `--model` takes variants).
+  Other failures log `agent_chat.acp_set_model_failed` and the turn runs.
 - **Effort** (`reasoningEffortOption`): Qwen and Grok use `reasoning_effort`,
   Kimi `thinking`, Antigravity `thought_level`. `null` / `default` = no effort:
   Qwen sends `resetValue` `default`; Grok and Kimi restore the session's initial

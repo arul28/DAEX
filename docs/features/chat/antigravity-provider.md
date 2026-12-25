@@ -270,9 +270,18 @@ before each prompt and reads only the newest new step after it
 
 ### Tool calls
 
-- Permission options are only `allow_once` and `reject_once`. Since 1.5.25,
-  `auto` and `accept-edits` escalations carry `_meta.antigravity.autoReview`
-  metadata; `acpPermissionBridge.ts` extracts its escalation reason into the
+- Permission options are only `allow_once` and `reject_once`, so agy cannot
+  remember "Allow for this chat". DAEX does (`acpSessionGrantFor` in
+  `acpToolApproval.ts`): the exact command with its folder and every field that
+  is not display text (`BypassSandbox` counts), the exact set of files of an
+  edit, or one tool of one MCP server, each only in the permission mode it was
+  given in. A call DAEX cannot read whole gets no such button and always asks.
+- In plan mode and side chats a command that only reads runs without a card
+  (`acpToolCallOnlyReads`). It reads the command from `command`, `cmd` or
+  `CommandLine`. If they differ, or the call has arguments, an environment or
+  another spelling of these fields, the card is shown.
+- Since 1.5.25, `auto` and `accept-edits` escalations carry
+  `_meta.antigravity.autoReview` metadata; `acpPermissionBridge.ts` extracts its escalation reason into the
   permission card's `decisionReason` and description.
 - Edit paths like `/C:/Users/…` lose the leading slash. Multi-hunk `edit_file`
   updates (1.5.22+, one `diff` item per hunk) are coalesced per path in
@@ -299,6 +308,20 @@ before each prompt and reads only the newest new step after it
   card and is answered in the turn (`answerAcpElicitation`); `qN_other` folds
   into `qN` as its free-text answer. A cancelled form tells agy the question
   was skipped.
+
+### Prompt size
+
+agy keeps the first 192,000 UTF-8 bytes of a prompt's text and drops the rest
+with no error (`ANTIGRAVITY_PROMPT_MAX_BYTES`, `dialect.promptTextMaxBytes`).
+`runAcpTurn` measures the message with DAEX's guidance and its attachments first,
+and the earlier conversation gets the room that is left:
+
+1. Text files go as paths when they do not fit.
+2. A message still over the limit is refused before anything is sent.
+3. The replay drops its oldest turns, then the middle of its newest turn, with a
+   warning in the chat. With no room at all it waits for the next message.
+
+A steer over the limit goes to the queue.
 
 ### Skills, steering and goals
 

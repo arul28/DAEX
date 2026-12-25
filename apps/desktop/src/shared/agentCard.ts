@@ -19,7 +19,7 @@
 import { BRAND } from "./brand";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { readNativeInputCard } from "./nativeInputCards";
-import { sessionAllowButtonLabel } from "./sessionAllowLabel";
+import { readAcpSessionGrantScope, sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
 import { chooseProviderOption, decisionForOptionKind, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
@@ -423,10 +423,13 @@ function commandOf(meta: Record<string, unknown> | undefined): string | null {
   const commandArray = Array.isArray(meta?.command) ? (meta!.command as unknown[]).filter((part): part is string => typeof part === "string") : [];
   if (commandArray.length) return commandArray.join(" ");
   const input = readRecord(meta?.input);
-  return readText(input?.command);
+  // `CommandLine` is Antigravity's `run_command`.
+  return readText(input?.command) ?? readText(input?.cmd) ?? readText(input?.CommandLine);
 }
 
 function pathsOf(meta: Record<string, unknown> | undefined): string[] {
+  const grant = readAcpSessionGrantScope(meta);
+  if (grant?.kind === "files") return grant.files;
   const paths = Array.isArray(meta?.paths) ? (meta!.paths as unknown[]).filter((entry): entry is string => typeof entry === "string") : [];
   const input = readRecord(meta?.input);
   const single = readText(input?.file_path) ?? readText(input?.path) ?? readText(meta?.blockedPath);
@@ -594,8 +597,8 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
       // Parity with the controls every client drew before the descriptor:
       // Claude offers the chat-wide answer only when its ask does; Copilot
       // only when it can remember the answer (its `approve-for-session`
-      // option); OpenCode and MCP only when the provider honours a scope; the
-      // rest always.
+      // option); OpenCode and MCP only when the provider honours a scope; an
+      // ACP agent only when it or DAEX remembers the answer; the rest always.
       const copilotSessionOption = request.source === "copilot"
         ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
         : null;
@@ -603,7 +606,10 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
         ? meta?.persistenceSupported === true
         : request.source === "copilot"
           ? copilotSessionOption !== null
-          : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
+          : request.source === "acp"
+            ? readAcpSessionGrantScope(meta) !== null
+              || requestProviderOptions(request).options.some((option) => option.kind === "allow_always")
+            : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
       return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null });
     }
     default:

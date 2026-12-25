@@ -29668,8 +29668,10 @@ function AgentChatPaneContent({
               id: "chat-replay-fork",
               tone: "warning",
               icon: <GitFork size={13} weight="bold" />,
-              title: `Forked chat replayed ${replayForkDisclosure.keptTurnCount} ${replayForkDisclosure.keptTurnCount === 1 ? "turn" : "turns"}. `
-                + `The ${replayForkDisclosure.truncatedTurnCount} oldest ${replayForkDisclosure.truncatedTurnCount === 1 ? "turn" : "turns"} didn't fit the new model's context window or provider input limit.`,
+              title: replayForkDisclosure.newestTurnShortened
+                ? "Forked chat replayed only the start and the end of the newest turn. The rest didn't fit the provider's input limit."
+                : `Forked chat replayed ${replayForkDisclosure.keptTurnCount} ${replayForkDisclosure.keptTurnCount === 1 ? "turn" : "turns"}. `
+                  + `The ${replayForkDisclosure.truncatedTurnCount} oldest ${replayForkDisclosure.truncatedTurnCount === 1 ? "turn" : "turns"} didn't fit the new model's context window or provider input limit.`,
               dismiss: { onDismiss: () => setReplayForkDisclosure(null), label: "Dismiss" },
             }}
           />

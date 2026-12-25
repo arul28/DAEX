@@ -1,0 +1,175 @@
+/**
+ * What an ACP agent asks to run, read strictly from its permission request.
+ *
+ * DAEX gives two answers without a card: to a command that only reads in plan
+ * mode, and to a call the person already allowed for this chat. Both answer
+ * for the person. So a call that this module cannot read whole is "not known",
+ * and the card is shown.
+ */
+
+import path from "node:path";
+import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
+import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
+import { namesAdeData, shellInvocationIsReadOnly } from "../readOnlyShellCommand";
+import type { AcpPendingPermission } from "./acpPermissionBridge";
+
+type ToolCall = AcpPendingPermission["toolCall"];
+
+/** The names agents give a command's text: `CommandLine` is Antigravity's `run_command`. */
+const COMMAND_KEYS: readonly string[] = ["command", "cmd", "CommandLine"];
+const CWD_KEYS: readonly string[] = ["cwd", "Cwd"];
+const FILE_KEYS: readonly string[] = ["file_path", "filePath", "path", "Path", "AbsolutePath", "TargetFile"];
+/** Folded names of fields that change what runs. DAEX reads only the exact names above, so any other spelling means "not known". */
+const COMMAND_LIKE_KEYS: ReadonlySet<string> = new Set([
+  "command", "cmd", "commandline", "commands", "script", "args", "argv", "arguments", "env", "environment", "shell",
+]);
+const CWD_LIKE_KEYS: ReadonlySet<string> = new Set(["cwd", "workdir", "workingdirectory", "directory", "dir"]);
+/** Antigravity's `call_mcp_tool` wrapper, which also arrives as `kind: "execute"`. */
+const MCP_WRAPPER_KEYS: ReadonlySet<string> = new Set(["servername", "toolname"]);
+/** Fields that say how a call is shown or waited for, not what it does. Two calls for one command differ in them. */
+const DISPLAY_KEYS: ReadonlySet<string> = new Set([
+  "toolaction", "toolsummary", "description", "explanation", "title", "waitmsbeforeasync", "timeout", "timeoutms",
+]);
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** A field's name without its case or separators, so no other spelling of it is missed. */
+function foldedKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function isEmpty(value: unknown): boolean {
+  return value === undefined || value === null || value === ""
+    || (typeof value === "object" && Object.keys(value).length === 0);
+}
+
+/** The one string these fields agree on; null when none is set; undefined when they differ or one is not a string. */
+function agreedText(input: Record<string, unknown>, keys: readonly string[]): string | null | undefined {
+  let agreed: string | null = null;
+  for (const key of keys) {
+    const value = input[key];
+    if (isEmpty(value)) continue;
+    if (typeof value !== "string" || (agreed !== null && agreed !== value)) return undefined;
+    agreed = value;
+  }
+  return agreed;
+}
+
+type ShellCall = {
+  command: string;
+  /** Absolute, with no `..` left in it. */
+  cwd: string;
+  otherInput: [string, unknown][];
+};
+
+/** The one shell command an `execute` call runs, or null when the call does not name exactly one. */
+function shellCallOf(toolCall: ToolCall, sessionCwd: string): ShellCall | null {
+  const input = record(toolCall.rawInput);
+  if (toolCall.kind !== "execute" || !input) return null;
+  const otherInput: [string, unknown][] = [];
+  for (const [key, value] of Object.entries(input)) {
+    if (isEmpty(value) || COMMAND_KEYS.includes(key) || CWD_KEYS.includes(key)) continue;
+    const folded = foldedKey(key);
+    if (COMMAND_LIKE_KEYS.has(folded) || CWD_LIKE_KEYS.has(folded) || MCP_WRAPPER_KEYS.has(folded)) return null;
+    otherInput.push([key, value]);
+  }
+  const command = agreedText(input, COMMAND_KEYS);
+  const cwd = agreedText(input, CWD_KEYS);
+  if (!command?.trim() || cwd === undefined) return null;
+  // Devin names the command here too, and the card shows that one first.
+  const edited = record(toolCall._meta)?.["cognition.ai/editableCommand"];
+  if (!isEmpty(edited) && edited !== command) return null;
+  return { command, cwd: path.resolve(sessionCwd, cwd ?? ""), otherInput };
+}
+
+/** Whether an `execute` call is one command that only reads, in a folder outside DAEX's own data. */
+export function acpToolCallOnlyReads(toolCall: ToolCall, sessionCwd: string): boolean {
+  const call = shellCallOf(toolCall, sessionCwd);
+  return call !== null && !namesAdeData(call.cwd) && shellInvocationIsReadOnly(call.command);
+}
+
+/** Every file an `edit` call changes, absolute and sorted, or null when the call may change one it does not name. */
+function editedFilesOf(toolCall: ToolCall, sessionCwd: string): string[] | null {
+  if (toolCall.kind !== "edit") return null;
+  const files = new Set<string>();
+  const add = (value: unknown): boolean => {
+    if (typeof value !== "string" || !value.trim()) return false;
+    files.add(path.resolve(sessionCwd, value));
+    return true;
+  };
+  if (!(toolCall.locations ?? []).every((location) => add(location?.path))) return null;
+  for (const part of toolCall.content ?? []) {
+    if (part.type === "diff" && !add(part.path)) return null;
+  }
+  for (const [key, value] of Object.entries(record(toolCall.rawInput) ?? {})) {
+    if (isEmpty(value)) continue;
+    if (FILE_KEYS.includes(key)) {
+      if (!add(value)) return null;
+      continue;
+    }
+    const folded = foldedKey(key);
+    const namesPlace = /path|file|folder|dir|uri|dest/.test(folded) && typeof value !== "boolean";
+    if (namesPlace || COMMAND_LIKE_KEYS.has(folded) || MCP_WRAPPER_KEYS.has(folded)) return null;
+  }
+  return files.size ? [...files].sort() : null;
+}
+
+/** Antigravity's lazy MCP call: one tool of one server. Null for a call that is anything else as well. */
+function mcpToolOf(toolCall: ToolCall): { server: string; tool: string } | null {
+  const input = record(toolCall.rawInput);
+  const server = input?.ServerName;
+  const tool = input?.ToolName;
+  const isName = (value: unknown): value is string => typeof value === "string" && /^[^\p{C}]{1,128}$/u.test(value) && Boolean(value.trim());
+  if (toolCall.kind !== "execute" || !input || !isName(server) || !isName(tool)) return null;
+  if ((toolCall.name && toolCall.name !== "call_mcp_tool") || toolCall.locations?.length) return null;
+  const known = new Set(["ServerName", "ToolName", "Arguments"]);
+  if (Object.entries(input).some(([key, value]) => !known.has(key) && !isEmpty(value) && !DISPLAY_KEYS.has(foldedKey(key)))) return null;
+  return { server, tool };
+}
+
+export type AcpSessionGrant = {
+  /** Exact: another command, folder, file set, tool or permission mode is another key. */
+  key: string;
+  /** What the grant covers, for the button on the card. */
+  scope: AcpSessionGrantScope;
+};
+
+/**
+ * What "Allow for this chat" covers on this request, when the agent cannot
+ * remember the answer itself. Antigravity offers only a one-time allow, so it
+ * asked again for a call that the person had allowed for the chat.
+ *
+ * Null when the agent offers an "always" allow of its own, when the request is
+ * not a plain allow-or-refuse, and when DAEX cannot name the call exactly.
+ * DAEX then neither offers nor keeps a grant.
+ */
+export function acpSessionGrantFor(args: {
+  provider: string;
+  permissionMode: string;
+  /** The folder the agent's session opened in: where a call that names no folder runs. */
+  sessionCwd: string;
+  pending: Pick<AcpPendingPermission, "toolCall" | "options">;
+}): AcpSessionGrant | null {
+  const { toolCall, options } = args.pending;
+  const allows = options.filter((option) => isAllowOptionKind(option.kind));
+  if (allows.length !== 1 || allows[0]!.kind !== "allow_once" || !allows[0]!.kindFromWire) return null;
+  // The mode is in the key: what the person allowed in one mode never runs without a card in a stricter one.
+  const keyFor = (...parts: unknown[]): string => `acp:${JSON.stringify([args.provider, args.permissionMode, ...parts])}`;
+
+  const shell = shellCallOf(toolCall, args.sessionCwd);
+  if (shell) {
+    // A field that DAEX does not know (Antigravity's `BypassSandbox`) can give the command more access.
+    const rest = shell.otherInput
+      .filter(([key]) => !DISPLAY_KEYS.has(foldedKey(key)))
+      .sort(([a], [b]) => (a < b ? -1 : 1));
+    return { key: keyFor("command", shell.command, shell.cwd, rest), scope: { kind: "command" } };
+  }
+  const files = editedFilesOf(toolCall, args.sessionCwd);
+  if (files) return { key: keyFor("edit", files), scope: { kind: "files", files } };
+  const mcp = mcpToolOf(toolCall);
+  // Like the grants of Claude, Cursor and Pi for a tool that is not a shell: the tool, with any arguments.
+  if (mcp) return { key: keyFor("mcp", mcp.server, mcp.tool), scope: { kind: "tool", tool: `${mcp.tool} (${mcp.server})` } };
+  return null;
+}
