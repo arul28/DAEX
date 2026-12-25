@@ -7915,6 +7915,9 @@ describe("ADE Cloud iPhone", () => {
     // 23 minutes unread: a phone someone may be using is not cut.
     await check(15);
     expect(phone().state).toBe("live");
+    // Nor told as off: it may still run, so a command that only uses a running phone is asked to try again.
+    expect(await (await harness.send(OWNER, "GET", "/cloud/phone")).json()).toMatchObject({ phone: null, unreadable: true });
+    expect(await (await harness.send(OWNER, "POST", "/cloud/phone", { attach: true })).json()).toMatchObject({ error: { code: "phone_unavailable" } });
     // 63 minutes: a stop is asked (refused), and it ends at its last known time.
     await check(40);
     expect(phone()).toEqual({ state: "ended", ended_at: lastKnown, end_reason: "unreadable" });

@@ -95,6 +95,7 @@ import {
   BUILD_JOB_ID,
   CloudPhoneError,
   CloudPhoneGoneError,
+  STOREKIT_RESERVED_PATTERN,
   STOREKIT_UUID_PATTERN,
   isStorekitReservedOrUuid,
   joinAnswers,
@@ -424,6 +425,8 @@ export type CloudPhoneStartApprovalSlot = {
 export type CloudPhoneStartGate = (args: {
   device?: CloudPhoneDevice | null;
   slot?: string | null;
+  /** The command only uses a phone already up: nobody is asked to approve a start. */
+  attach?: boolean;
 }) => Promise<CloudPhoneStartApprovalSlot | null>;
 
 /** Minimum interval between automatic session extension attempts for a single phone. */
@@ -1339,6 +1342,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       : undefined;
     const able = (phone: Held): Held => assertPhoneMatchesNeeds(phone, needs, requestedApp);
     const heldNow = heldFor(slot);
+    const runAtStart = liveRunFor(slot);
     if (heldNow && !builds.length && heldNow.renewBy - Date.now() > TOKEN_REFRESH_MARGIN_MS && (!device || heldNow.device === device)) {
       if (Date.now() - heldNow.checkedAt < READY_TRUST_MS) return able(heldNow);
       // A held phone may have stopped on its own (idle, its time limit): read it.
@@ -1359,36 +1363,50 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const run = liveRunFor(slot);
       if (read?.state === "ended" && run?.phoneId === phone.phoneId) announceEnd(run, read.end);
     }
-    /** Waits until this caller can use the slot's start under way, or none is. */
-    const waitOutOthers = async (): Promise<void> => {
-      for (let other = startingBySlot.get(slot); other; other = startingBySlot.get(slot)) {
-        // Another account's start is not this caller's phone. One that names build tools asks the server itself (it may
-        // swap the phone). And an attach fails when the phone just ended, where this caller may start one.
-        if (other.account === account && !builds.length && (onlyRunning || !other.attach)) return;
-        await other.phone.catch(() => undefined);
-      }
+    /**
+     * The slot's start under way when this caller can't use it, to wait for in a loop. Another account's start is not
+     * its phone. One that names build tools asks the server itself (it may swap the phone). And an attach fails when
+     * the phone just ended, where this caller may start one. Checked with no `await` before the caller's own start is
+     * set, so two callers never pass each other.
+     */
+    const othersStart = (): Promise<unknown> | null => {
+      const other = startingBySlot.get(slot);
+      if (!other || (other.account === account && !builds.length && (onlyRunning || !other.attach))) return null;
+      return other.phone.catch(() => undefined);
     };
-    await waitOutOthers();
-    const isOff = (): CloudPhoneError => new CloudPhoneError(phoneIsOff(slot, needs), "phone_not_running");
+    for (let other = othersStart(); other; other = othersStart()) await other;
+    /** No phone runs here, says the server: the one this brain took has ended, so its chat hears it now. */
+    const isOff = async (known?: CloudPhoneRunEnd): Promise<CloudPhoneError> => {
+      const run = liveRunFor(slot);
+      if (run && run === runAtStart && run.account === account) await settleEnd(run, false, known);
+      return new CloudPhoneError(phoneIsOff(slot, needs), "phone_not_running");
+    };
     // Read first, so that nobody is asked to approve a start that never comes. The server knows a phone that another machine started.
     if (onlyRunning && !startingBySlot.get(slot)) {
-      const live = (await (await provider()).phoneState!(slotOpt(slot))).phone;
+      const state = await (await provider()).phoneState!(slotOpt(slot));
+      const live = state.phone;
       const heldSince = heldFor(slot);
-      if ((!live || live.state === "ended") && !startingBySlot.get(slot)
-        && !(heldSince && Date.now() - heldSince.checkedAt < READY_TRUST_MS)) throw isOff();
+      // Unreadable: it may still run, so the server answers the attach itself. Held since this read began: it runs.
+      if ((live ? live.state === "ended" : !state.unreadable) && !startingBySlot.get(slot)
+        && !(heldSince && heldSince !== heldNow && heldSince.account === account)) {
+        throw await isOff(live && live.id === runAtStart?.phoneId ? { why: live.endReason, at: null } : undefined);
+      }
     }
     if (!startingBySlot.get(slot)) {
       const gate = startApprovalContext.getStore() ?? null;
       let approvalSlot: CloudPhoneStartApprovalSlot | null = null;
       if (gate) {
-        approvalSlot = await gate({ device: device ?? null, slot });
+        approvalSlot = await gate({ device: device ?? null, slot, ...(onlyRunning ? { attach: true } : {}) }).catch((error: unknown) => {
+          if (error instanceof Error) refusedByGate.add(error);
+          throw error;
+        });
       }
       try {
-        await waitOutOthers();
+        for (let other = othersStart(); other; other = othersStart()) await other;
         // Another caller (or a sibling we waited on inside `gate`) may now hold
         // a ready phone for this account, or have started one already.
         const freshHeld = heldFor(slot);
-        if (freshHeld && !builds.length && freshHeld.renewBy - Date.now() > TOKEN_REFRESH_MARGIN_MS && (!device || freshHeld.device === device) && Date.now() - freshHeld.checkedAt < READY_TRUST_MS) {
+        if (freshHeld?.account === account && !builds.length && freshHeld.renewBy - Date.now() > TOKEN_REFRESH_MARGIN_MS && (!device || freshHeld.device === device) && Date.now() - freshHeld.checkedAt < READY_TRUST_MS) {
           return able(freshHeld);
         }
         if (!startingBySlot.get(slot)) {
@@ -1486,12 +1504,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       }
     }
     const starting = startingBySlot.get(slot)!;
-    const phone = await starting.phone.catch((error: unknown) => {
+    const phone = await starting.phone.catch(async (error: unknown) => {
       const code = error instanceof CloudProviderError || error instanceof CloudPhoneError ? error.code : null;
-      throw starting.attach && (code === "phone_not_running" || code === "phone_ended") ? isOff() : error;
+      throw starting.attach && (code === "phone_not_running" || code === "phone_ended") ? await isOff() : error;
     });
     // Signed out or switched while it started: never hand this phone to another account.
-    if (phone.account !== (await currentAccount())) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone started. Try again.`, "no_account");
+    if (phone.account !== account || phone.account !== (await currentAccount())) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone started. Try again.`, "no_account");
     if (began !== undefined && phone.account !== began) throw switched();
     if (device && phone.device !== device) {
       throw new CloudPhoneError(
@@ -1974,6 +1992,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     (spent ? { ...built.answer, text: `${built.answer.text}\n\n${spent}` } : built.answer);
 
   const workUnderWay = new Map<string, Promise<CloudPhoneToolAnswer>>();
+  /** Failures of the approval gate itself: a No on an agent's card, or its limits. */
+  const refusedByGate = new WeakSet<Error>();
 
   /**
    * One build or test run on the phone. The same one asked for again by the
@@ -1989,8 +2009,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const underWay = workUnderWay.get(key) as Promise<T> | undefined;
     if (underWay) {
       deps.logger?.info?.("cloud_phone.same_work_joined", { slot });
-      const answer = await underWay;
-      return { ...answer, text: `${JOINED_WORK}\n\n${answer.text}` };
+      const answer = await underWay.catch((error: unknown) => {
+        // A No to an agent is no answer to a person's own command, which asks nobody.
+        if (error instanceof Error && refusedByGate.has(error) && !startApprovalContext.getStore()) return null;
+        throw error;
+      });
+      return answer ? { ...answer, text: `${JOINED_WORK}\n\n${answer.text}` } : await joinSameWork(slot, chatSessionId, what, run);
     }
     const work = run().finally(() => workUnderWay.delete(key));
     workUnderWay.set(key, work);
@@ -3090,9 +3114,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           if (changesExpoGo && current?.phoneId === phone.phoneId && current.account === phone.account) expoInstalledBySlot.delete(slot);
         }
         // A fold with no phone up starts a Duo; on a phone of another model the start says to stop it first.
-        // An app that comes with iOS (`com.apple.…`) opens on a new phone too.
+        // An app that comes with iOS (`com.apple.…`) opens on a new phone too. A new phone has no StoreKit file to read or clear.
       }, need, action === "fold" ? { device: "iphone-duo", slot }
-        : { slot, onlyRunning: RUNNING_PHONE_CONTROLS.has(action) && !(action === "launch" && app?.startsWith("com.apple.")) });
+        : { slot, onlyRunning: action === "storekit" ? !value?.trim() || STOREKIT_RESERVED_PATTERN.test(value.trim())
+          : RUNNING_PHONE_CONTROLS.has(action) && !(action === "launch" && app?.startsWith("com.apple.")) });
     },
 
     async logs(args: { app?: unknown; since?: unknown; grep?: unknown; waitFor?: unknown; crashes?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
