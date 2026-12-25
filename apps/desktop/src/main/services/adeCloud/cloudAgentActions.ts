@@ -88,7 +88,7 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
-import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
+import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
@@ -350,27 +350,23 @@ function readCloudLaunchCreateWorkGroup(
 ): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
-  explicitWorkGroup: SessionWorkGroup | null;
-  explicitlyUngrouped: boolean;
+  /** The caller's choice: a group, `null` for ungrouped, `undefined` to inherit. */
+  requestedWorkGroup: SessionWorkGroup | null | undefined;
 } {
   const {
     noParent: rawNoParent,
     workGroup: rawWorkGroup,
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
-  const explicitWorkGroup = normalizeSessionWorkGroup(rawWorkGroup);
-  if (rawWorkGroup !== undefined && rawWorkGroup !== null && !explicitWorkGroup) {
-    throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
-  }
+  const requestedWorkGroup = readRequestedWorkGroup(rawWorkGroup);
   const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
   return {
     create: {
       ...baseCreate,
-      ...(explicitWorkGroup ? { workGroup: explicitWorkGroup } : {}),
+      ...(requestedWorkGroup ? { workGroup: requestedWorkGroup } : {}),
     },
     noParent: rawNoParent === true,
-    explicitWorkGroup,
-    explicitlyUngrouped: rawWorkGroup === null,
+    requestedWorkGroup,
   };
 }
 
@@ -1356,8 +1352,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           && !approval.automation
           && !approval.viaAdeMcp
           && !createWorkGroup?.noParent
-          && !createWorkGroup?.explicitWorkGroup
-          && !createWorkGroup?.explicitlyUngrouped
+          && createWorkGroup?.requestedWorkGroup === undefined
           && typeof deps.approvals?.planWorkGroup === "function";
         const runStart = async () => {
           let launchForStart = launch;

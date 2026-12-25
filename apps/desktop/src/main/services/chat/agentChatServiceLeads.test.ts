@@ -124,6 +124,40 @@ describe("DAEX Leads runtime contracts", () => {
     expect(demoted?.lead).toBeNull();
   });
 
+  it("groups a cross-lane child with its parent, unless the caller asks for no group or the parent is a personal chat", async () => {
+    const { service, sessionService } = createService();
+    const groups = new Map<string, unknown>();
+    Object.assign(sessionService, {
+      setWorkGroup: (id: string, group: unknown) => {
+        groups.set(id, group);
+        sessionService.get(id)!.workGroup = group as never;
+      },
+    });
+    const claude = { provider: "claude" as const, model: "sonnet" };
+    const parent = await service.createSession({ laneId: "lane-1", ...claude, title: "Billing" });
+    const child = (workGroup?: unknown) => service.createSession({
+      laneId: "lane-2", ...claude, orchestrationParentSessionId: parent.id, spawnKind: "peer",
+      ...(workGroup === undefined ? {} : { workGroup: workGroup as never }),
+    });
+
+    // `null` leaves the child ungrouped and makes no group on the parent.
+    await child(null);
+    await expect(child("invalid")).rejects.toThrow(/Invalid workGroup/);
+    expect(groups.size).toBe(0);
+
+    const inherits = await child();
+    expect(groups.get(parent.id)).toMatchObject({ name: "Billing" });
+    expect(groups.get(inherits.id)).toEqual(groups.get(parent.id));
+
+    // Also when the parent has a group already.
+    const alone = await child(null);
+    expect(groups.has(alone.id)).toBe(false);
+
+    const personal = await service.createSession({ laneId: "lane-1", ...claude, surface: "personal" });
+    expect(service.planWorkGroupForRemoteChild(personal.id)).toBeNull();
+    expect(service.planWorkGroupForRemoteChild(parent.id)).toMatchObject({ createdForParent: false });
+  });
+
   it("auto-quiets intermediate child turns for a Lead in on_milestone mode and wakes on --alert-parent", async () => {
     const events: AgentChatEventEnvelope[] = [];
     mockClaudeReplies([
