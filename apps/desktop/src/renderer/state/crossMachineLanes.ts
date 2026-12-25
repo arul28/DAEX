@@ -56,6 +56,7 @@ import { sameSessionWorkGroupValue, setSessionWorkGroups, withSessionWorkGroups 
 import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isHiddenFromWork } from "../../shared/types/sessions";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 import {
   buildOptimisticChatSessionSummary,
   isChatToolType,
@@ -4722,6 +4723,7 @@ function savedChatsContext(): SavedChatsContext {
   const projectKey = projectKeyOf();
   const machineKey = projectKey ? null : machineKeyOf();
   const projectId = projectKey ? null : projectIdOf();
+  const account = accountReadStamp();
   return {
     get connections() {
       return runtime.connections;
@@ -4731,6 +4733,7 @@ function savedChatsContext(): SavedChatsContext {
     projectId,
     isActive: () => runtime.refCount > 0
       && isDocumentVisible()
+      && isAccountReadCurrent(account)
       && projectKeyOf() === projectKey
       && (projectKey != null || (machineKeyOf() === machineKey && projectIdOf() === projectId)),
   };

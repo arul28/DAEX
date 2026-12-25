@@ -536,7 +536,9 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     { name: "and the account never calls it asleep", dropped: "disconnected", unlisted: true, TARGET: "target-unlisted", startsAt: "2027-01-01T16:00:00Z" },
     { name: "and it is deleted before its connection drops", dropped: "disconnected", gone: "deleted", TARGET: "target-deleted", startsAt: "2027-01-01T18:00:00Z" },
     { name: "and it is not paired here any more", dropped: null, gone: "removed", TARGET: "target-removed", startsAt: "2027-01-01T20:00:00Z" },
-  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, gone, TARGET, startsAt }) => {
+    { name: "and the first read of them fails", dropped: null, gone: "removed", readFails: true, TARGET: "target-read-fails", startsAt: "2027-01-01T22:00:00Z" },
+    { name: "but not to the account that signs in during the read", dropped: null, gone: "removed", accountChanges: true, TARGET: "target-account", startsAt: "2027-01-02T00:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, gone, readFails, accountChanges, TARGET, startsAt }) => {
     vi.useFakeTimers({ now: new Date(startsAt) });
     const connection = (state: string, connectedAt: string) => ({
       connections: [{
@@ -548,6 +550,13 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
       connectedCount: 1,
     });
     let boxState = "running";
+    /** Runs before the next saved chats answer; `false` makes that read fail. */
+    let beforeAnswer: (() => Promise<boolean>) | null = null;
+    const signIn = (userId: string | null) => publishAccountStatus({ signedIn: userId != null, userId, email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
+    if (accountChanges) {
+      accountScope();
+      signIn("user-a");
+    }
     let emit!: (next: unknown) => void;
     const pin = { kind: "remote", key: `${TARGET}:proj`, targetId: TARGET, runtimeName: "Cloud", transport: "paired", projectId: "proj", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding;
     // A comment wakes a computer, so it must stay here before the saved chats arrive.
@@ -558,7 +567,7 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
         onStatusChanged: () => () => undefined,
         listMachines: async () => ({ state: "ok", machines: boxState === "deleted" ? [] : [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
         savedChats: {
-          list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), {
+          list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), (await beforeAnswer?.()) === false ? null : {
             nextCursor: null,
             chats: [{
               machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
@@ -608,9 +617,29 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
         await vi.advanceTimersByTimeAsync(1_000);
         expect(savedCopies()).toBeUndefined();
       }
+      let answer: (() => void) | null = null;
+      if (readFails) beforeAnswer = async () => false;
+      if (accountChanges) beforeAnswer = () => new Promise((resolve) => { answer = () => resolve(true); });
       emit(dropped ? connection(dropped, "first") : { connections: [], connectedCount: 0 });
       await vi.advanceTimersByTimeAsync(2_000);
       expect(machineOnline(TARGET)).toBe(false);
+      if (readFails) {
+        expect(savedCopies()).toBeUndefined();
+        beforeAnswer = null;
+        // Nothing else happens in the window: the next try comes by itself.
+        await vi.advanceTimersByTimeAsync(5_000);
+      }
+      if (accountChanges) {
+        expect(answer).not.toBeNull();
+        signIn("user-b");
+        answer!();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(savedCopies()).toBeUndefined();
+        signIn(null);
+        stop();
+        view.unmount();
+        return;
+      }
       expect(savedCopies()).toEqual(["chat-1"]);
       stop();
       view.unmount();

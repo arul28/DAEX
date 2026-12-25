@@ -146,7 +146,7 @@ export type SavedChatsContext = {
   machineKey?: string | null;
   /** The folder's project id on that computer when `projectKey` is null, to exclude chats from other projects. */
   projectId?: string | null;
-  /** False once the window hid, or moved to another project: an answer for this read is then dropped. */
+  /** False once the window hid, or moved to another project or account: an answer for this read is then dropped. */
   isActive: () => boolean;
 };
 
@@ -280,7 +280,6 @@ export function scheduleCloudSavedChatsRefresh(context: () => SavedChatsContext,
   if (timer) clearTimeout(timer);
   // A plain request that replaces a forced one inside the debounce keeps it forced.
   forcePending ||= options?.force === true;
-  if (options?.force) failedReads = 0;
   timer = setTimeout(() => {
     timer = null;
     const force = forcePending;
@@ -289,6 +288,7 @@ export function scheduleCloudSavedChatsRefresh(context: () => SavedChatsContext,
     if (!adeCloudEnabled()) return;
     const next = context();
     if (!force && savedChatsScopeKey(next) === lastReadProjectKey && Date.now() - lastReadAtMs < MIN_REFRESH_INTERVAL_MS) return;
+    if (force) failedReads = 0;
     void refreshCloudSavedChats(next);
   }, REFRESH_DEBOUNCE_MS);
 }
@@ -513,10 +513,14 @@ function stillWanted(context: SavedChatsContext): boolean {
   return false;
 }
 
-function readSucceeded(): void {
-  failedReads = 0;
+function cancelRetry(): void {
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
+}
+
+function readSucceeded(): void {
+  failedReads = 0;
+  cancelRetry();
 }
 
 /**
@@ -529,8 +533,8 @@ function readFailed(context: SavedChatsContext): void {
   if (!stillWanted(context)) return;
   lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
   failedReads += 1;
+  cancelRetry();
   if (failedReads > MAX_FAILED_READ_RETRIES) return;
-  if (retryTimer) clearTimeout(retryTimer);
   retryTimer = setTimeout(() => {
     retryTimer = null;
     // A newer request is on its way already.
