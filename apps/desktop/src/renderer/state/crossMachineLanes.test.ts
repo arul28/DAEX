@@ -501,7 +501,9 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     { name: "and its connection drops", dropped: "connecting", TARGET: "target-drops", startsAt: "2027-01-01T12:00:00Z" },
     { name: "and the window hides before the read", dropped: "connecting", hides: true, TARGET: "target-hides", startsAt: "2027-01-01T14:00:00Z" },
     { name: "and the account never calls it asleep", dropped: "disconnected", unlisted: true, TARGET: "target-unlisted", startsAt: "2027-01-01T16:00:00Z" },
-  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, TARGET, startsAt }) => {
+    { name: "and it is deleted before its connection drops", dropped: "disconnected", gone: "deleted", TARGET: "target-deleted", startsAt: "2027-01-01T18:00:00Z" },
+    { name: "and it is not paired here any more", dropped: null, gone: "removed", TARGET: "target-removed", startsAt: "2027-01-01T20:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, gone, TARGET, startsAt }) => {
     vi.useFakeTimers({ now: new Date(startsAt) });
     const connection = (state: string, connectedAt: string) => ({
       connections: [{
@@ -521,14 +523,14 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
       cloudAccess: { read: async () => ({ enabled: true, state: "on" }), onChanged: () => () => undefined },
       cloud: {
         onStatusChanged: () => () => undefined,
-        listMachines: async () => ({ state: "ok", machines: [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
+        listMachines: async () => ({ state: "ok", machines: boxState === "deleted" ? [] : [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
         savedChats: {
           list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), {
             nextCursor: null,
             chats: [{
               machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
               laneId: "lane-1", laneName: "Lane One", status: "active", toolType: "claude-chat", provider: null, model: null,
-              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: "exists" },
+              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: boxState === "deleted" ? "deleted" : "exists" },
             }],
           }),
         },
@@ -550,7 +552,8 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
       boundTargetId: TARGET,
       boundProjectId: "proj",
     });
-    const savedCopies = () => useAppStore.getState().crossMachineLanesByMachineId[TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
+    // One that is not paired here any more has no connection to show them under.
+    const savedCopies = () => useAppStore.getState().crossMachineLanesByMachineId[gone === "removed" ? "cloud-saved:key-cloud" : TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(machineOnline(TARGET)).toBe(true);
     expect(savedCopies()).toBeUndefined();
@@ -562,6 +565,24 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     window.dispatchEvent(new Event("focus"));
     await vi.advanceTimersByTimeAsync(1_000);
     expect(savedCopies()).toBeUndefined();
+
+    if (gone) {
+      // The last read leaves the chats to the connection that still stands, and the next one is due in 30 seconds.
+      if (gone === "deleted") {
+        boxState = "deleted";
+        await vi.advanceTimersByTimeAsync(31_000);
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(savedCopies()).toBeUndefined();
+      }
+      emit(dropped ? connection(dropped, "first") : { connections: [], connectedCount: 0 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(machineOnline(TARGET)).toBe(false);
+      expect(savedCopies()).toEqual(["chat-1"]);
+      stop();
+      view.unmount();
+      return;
+    }
 
     boxState = unlisted ? "deleting" : "asleep";
     if (dropped) emit(connection(dropped, "first"));

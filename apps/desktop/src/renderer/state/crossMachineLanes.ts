@@ -146,7 +146,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -3833,6 +3833,10 @@ function applyReachability(): void {
   let readBoundSavedChats = false;
   if (boundTargetId) {
     const bound = connectivity.get(boundTargetId);
+    // Not connected, or a snapshot does not list it any more.
+    const boundLost = bound ? bound.state !== "connected" : connectionSnapshotSeen;
+    // Its relay can outlast it, and a read made meanwhile leaves its chats to that connection.
+    const deleted = isDeletedCloudTarget(boundTargetId);
     if (bound?.state === "connected" && bound.reconnectingSinceMs != null && !restingCloud.machineIds.has(boundTargetId)) {
       const known = runtime.dropsByMachineId.get(boundTargetId);
       const drop = known && known.droppedAtMs >= bound.reconnectingSinceMs
@@ -3843,7 +3847,7 @@ function applyReachability(): void {
       runtime.dropsByMachineId.delete(boundTargetId);
       restingCloud.machineIds.delete(boundTargetId);
     } else if (
-      bound && bound.state !== "connected"
+      boundLost
       && !store.crossMachineLanesByMachineId[boundTargetId]
       && !runtime.dropsByMachineId.has(boundTargetId)
     ) {
@@ -3856,11 +3860,12 @@ function applyReachability(): void {
     const drop = runtime.dropsByMachineId.get(boundTargetId);
     if (
       drop && !drop.savedChatsRead
-      && bound && bound.state !== "connected"
+      && boundLost
       && !store.crossMachineLanesByMachineId[boundTargetId]
-      && isCloudConnectionTarget(boundTargetId)
+      && (deleted || isCloudConnectionTarget(boundTargetId))
     ) {
-      const readAtMs = bound.userDisconnected ? nowMs : drop.droppedAtMs + UNREACHABLE_FLOOR_MS;
+      // No blip to wait out: the person disconnected it, it is not paired here any more, or it was deleted.
+      const readAtMs = !bound || bound.userDisconnected || deleted ? nowMs : drop.droppedAtMs + UNREACHABLE_FLOOR_MS;
       if (nowMs < readAtMs) noteDeadline(readAtMs);
       else {
         drop.savedChatsRead = true;

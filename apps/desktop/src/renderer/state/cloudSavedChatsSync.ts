@@ -70,6 +70,9 @@ const goneMachineKeys = new Set<string>();
 let connectionOnlineByTargetId: ReadonlyMap<string, boolean> = new Map();
 /** A snapshot named every target: one that is not in the map is not paired here any more. */
 let connectionTargetsKnown = false;
+/** Targets whose computer the account named deleted at the last read, whether their relay still reads connected or dropped. */
+let deletedCloudTargetIds: ReadonlySet<string> = new Set();
+export const isDeletedCloudTarget = (targetId: string): boolean => deletedCloudTargetIds.has(targetId);
 /** Cloud targets the account named asleep, whether their relay still reads connected or dropped. */
 let asleepCloudTargetIds: ReadonlySet<string> = new Set();
 const connectionOnlineListeners = new Set<() => void>();
@@ -103,7 +106,7 @@ export function noteCloudConnectionStates(
     const targetId = connection.target.id;
     next.set(targetId, connection.state === "connected" && !asleepCloudTargetIds.has(targetId));
   }
-  replaceCloudConnectionOnline(next, connections != null && (fromSnapshot || connectionTargetsKnown));
+  replaceCloudConnectionOnline(next, connections != null && fromSnapshot);
 }
 
 function notifyCloudConnectionOnline(): void {
@@ -118,6 +121,7 @@ export function subscribeCloudConnectionOnline(listener: () => void): () => void
 
 registerAccountOwnedCache("cloud: saved chats sync state", () => {
   goneMachineKeys.clear();
+  deletedCloudTargetIds = new Set();
   asleepCloudTargetIds = new Set();
   replaceCloudConnectionOnline(new Map(), false);
   deletedSince.clear();
@@ -623,9 +627,13 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       machineFacts.set(machineKey, { connection, gone, resting, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });
     }
     const cloudTargets = new Map<string, string>();
+    const deletedTargetIds = new Set<string>();
     for (const [machineKey, facts] of machineFacts) {
-      if (facts.connection && !facts.gone) cloudTargets.set(facts.connection.target.id, machineKey);
+      if (!facts.connection) continue;
+      if (facts.gone) deletedTargetIds.add(facts.connection.target.id);
+      else cloudTargets.set(facts.connection.target.id, machineKey);
     }
+    deletedCloudTargetIds = deletedTargetIds;
     // A cloud computer with no saved chat of this project yet (its first chat
     // runs now) is a cloud connection too: its sleep shows, and a send wakes it.
     const knownCloudComputers: Array<{ machineKey: string | null; instanceId: string | null }> = [
