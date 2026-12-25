@@ -137,6 +137,27 @@ describe("a group's name", () => {
   });
 });
 
+describe("a browser command and the person's Browser panel", () => {
+  const commands: string[][] = [["open", "https://example.test"], ["new-tab", "https://example.test"], ["switch", "tab-1"]];
+
+  it.each(commands)("%s: an app outside DAEX takes the front only when it asks with --panel", (...command) => {
+    vi.stubEnv("ADE_REMOTE_MCP_CONNECTION_ID", "conn-1");
+    const plain = firstCall("browser", ...command);
+    expect(plain.openPanel).toBe(false);
+    if (command[0] !== "switch") expect(plain.activate).toBe(false);
+    const asked = firstCall("browser", ...command, "--panel");
+    expect(asked.openPanel).toBe(true);
+    expect(asked.activate).toBeUndefined();
+  });
+
+  it.each(commands)("%s: a person's own terminal still shows it", (...command) => {
+    vi.stubEnv("ADE_REMOTE_MCP_CONNECTION_ID", "");
+    const call = firstCall("browser", ...command);
+    expect(call.openPanel).toBe(true);
+    expect(call.activate).toBeUndefined();
+  });
+});
+
 describe("--provider gemini alias and secrets exec raw warnings", () => {
   it("resolves gemini to antigravity across chat providers, launch profiles, and new chat plans", () => {
     expect(requireChatProvider("gemini")).toBe("antigravity");
@@ -149,6 +170,42 @@ describe("--provider gemini alias and secrets exec raw warnings", () => {
     );
     if (built.kind !== "static") throw new Error(`expected static preview plan, got ${built.kind}`);
     expect((built.value as { launch?: { provider?: string } }).launch?.provider).toBe("antigravity");
+  });
+
+  it.each([
+    [["chat", "create", "--personal", "--provider", "gemini", "--model", "antigravity/gemini-4-neon"]],
+    [["chat", "create", "--personal", "--arg", "provider=Gemini", "--model", "antigravity/gemini-4-neon"]],
+    [["chat", "models", "--provider", "gemini"]],
+    [["chat", "models", "--personal", "--provider", "gemini"]],
+    [["chat", "update", "session-1", "--provider", "gemini"]],
+    [["drafts", "create", "--provider", "gemini", "--prompt", "Look"]],
+    [["drafts", "create", "--new-chat", "--lane", "lane-1", "--in", "30m", "--prompt", "Look", "--provider", "gemini", "--model", "antigravity/gemini-4-neon"]],
+    [["router", "routes", "--provider", "gemini"]],
+    [["router", "pick", "Look", "--provider", "gemini", "--model", "antigravity/gemini-4-neon"]],
+    [["usage", "limits", "--provider", "gemini"]],
+    [["usage", "turns", "--provider", "gemini"]],
+    [["providers", "accounts", "list", "--provider", "gemini"]],
+  ])("sends antigravity for %j", (argv) => {
+    const call = firstCall(...argv);
+    expect(call.schedule ?? call).toMatchObject({ provider: "antigravity" });
+  });
+
+  it("reads the alias where the provider only filters or names a route", () => {
+    const status = plan("providers", "status", "--provider", "gemini");
+    if (status.kind !== "execute") throw new Error(`expected a call, got ${status.kind}`);
+    const shown = status.shapeResult!({ result: { availableModelIds: [] } } as never) as { providers: Array<{ provider: string }> };
+    expect(shown.providers.map((row) => row.provider)).toEqual(["antigravity"]);
+    expect(() => plan("harness", "routes", "--provider", "gemini")).toThrow("antigravity runs directly without --via");
+    // Gemini CLI use is kept in the history under its own name.
+    expect(firstCall("usage", "stats", "--model", "gemini-3-pro", "--provider", "gemini")).toMatchObject({ provider: "gemini" });
+  });
+
+  it.each([
+    [["chat", "create", "--personal", "--provider", "nope", "--model", "m"]],
+    [["drafts", "create", "--provider", "nope", "--prompt", "Look"]],
+    [["drafts", "create", "--new-chat", "--lane", "lane-1", "--in", "30m", "--prompt", "Look", "--provider", "nope", "--model", "m"]],
+  ])("refuses an unknown provider before anything is made: %j", (argv) => {
+    expect(() => plan(...argv)).toThrow("provider must be one of");
   });
 
   it("emits clear stderr warnings in raw mode when secrets exec output is truncated or timed out", () => {

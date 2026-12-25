@@ -695,7 +695,7 @@ function machineCallScopeFor(
     return cloneUrl ? { kind: "repo", originUrl: cloneUrl } : { kind: "project", selector };
   }
   if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)
-    || remoteWorkCopyDeleteRequest(method, params ?? {})) {
+    || isTerminalByIdCall(method, params) || remoteWorkCopyDeleteRequest(method, params ?? {})) {
     // A scratch command needs no code, so any project there can run it.
     // Code named by its id is deleted in whichever project there holds it.
     // The machine's quota is the same from every project there, so a machine
@@ -803,6 +803,18 @@ function isScratchShellFollow(method: string, params: JsonObject | undefined, op
   if (options.machineWorkCopy?.scratch !== true) return false;
   const call = actionCallParts(method, params);
   return call?.name === "run_ade_action" && call.domain === "terminal";
+}
+
+/**
+ * A call on a terminal named by its id (`shell close`, `terminal read`). A
+ * `--no-code` shell runs in any project there, so a machine without this
+ * repository can hold it; that machine still decides whose terminal it is.
+ */
+function isTerminalByIdCall(method: string, params: JsonObject | undefined): boolean {
+  const call = actionCallParts(method, params);
+  if (call?.name !== "run_ade_action" || call.action === "create") return false;
+  return (call.domain === "pty" || call.domain === "terminal")
+    && Boolean(asString(call.args?.ptyId) || asString(call.args?.terminalId));
 }
 
 function isMachineWideAction(method: string, params: JsonObject | undefined): boolean {

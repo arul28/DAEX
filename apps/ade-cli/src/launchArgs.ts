@@ -65,6 +65,17 @@ const CHAT_PROVIDER_ALIASES = new Map<string, ChatProviderId>([
 ]);
 
 /**
+ * A provider as a person types it, as the id the brain compares: trimmed,
+ * lower-cased, aliases resolved. Null when blank. A word that is no provider
+ * comes back as typed, for a caller with its own list or its own message; one
+ * that starts a chat uses `requireChatProvider`, which refuses it.
+ */
+export function canonicalizeChatProvider(raw: string | null | undefined): string | null {
+  const value = raw?.trim().toLowerCase();
+  return value ? CHAT_PROVIDER_ALIASES.get(value) ?? value : null;
+}
+
+/**
  * Parent chat-session lineage for spawned chat and agent-provider CLI
  * sessions. Defaults to the spawning agent's own session — ADE injects
  * ADE_CHAT_SESSION_ID into every tracked agent shell (chat runtimes and
@@ -272,11 +283,10 @@ export function requireLaunchProfile(
   const { allowShell } = opts;
   if (raw == null) return null;
   if (typeof raw !== "string") throw launchProfileUsageError(allowShell);
-  const value = raw.trim().toLowerCase();
-  if (!value) return null;
-  const resolved = CHAT_PROVIDER_ALIASES.get(value) ?? value;
+  const resolved = canonicalizeChatProvider(raw);
+  if (!resolved) return null;
   if (!isLaunchProfile(resolved) || (!allowShell && resolved === "shell")) {
-    throw launchProfileUsageError(allowShell, value);
+    throw launchProfileUsageError(allowShell, resolved);
   }
   return resolved;
 }
@@ -581,10 +591,9 @@ export function normalizeLaunchArgs(
 export function requireChatProvider(raw: unknown): ChatProviderId | null {
   if (raw == null) return null;
   if (typeof raw !== "string") throw chatProviderUsageError();
-  const value = raw.trim().toLowerCase();
-  if (!value) return null;
-  const resolved = CHAT_PROVIDER_ALIASES.get(value) ?? value;
-  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(resolved)) throw chatProviderUsageError(value);
+  const resolved = canonicalizeChatProvider(raw);
+  if (!resolved) return null;
+  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(resolved)) throw chatProviderUsageError(resolved);
   return resolved as ChatProviderId;
 }
 

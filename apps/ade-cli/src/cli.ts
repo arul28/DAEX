@@ -692,6 +692,7 @@ import {
   providerInstanceLaunchEnv,
 } from "../../desktop/src/shared/cliLaunch";
 import {
+  canonicalizeChatProvider,
   collectLaunchArgs,
   normalizeLaunchArgs,
   readAgentSpawnLineage,
@@ -10463,8 +10464,8 @@ function readLaunchIdentitySelectors(
   consumed: { provider?: string | null; model?: string | null } = {},
 ): { instanceId: string | null; presetId: string | null; credentialId: string | null; provider: string | null } {
   if (findFlagName(args, ["--preset", "--preset-id"])) throw new CliUsageError(PRESET_FLAG_GONE_MESSAGE);
-  // Lower-cased like every launch reads it, so `--provider Claude` matches.
-  const providerFlag = (consumed.provider ?? peekValue(args, ["--provider"]))?.trim().toLowerCase() || null;
+  // Read as every launch reads it, so `--provider Claude` and `gemini` match.
+  const providerFlag = canonicalizeChatProvider(consumed.provider ?? peekValue(args, ["--provider"]));
   const instanceId = readValue(args, ["--instance", "--instance-id"])?.trim() || null;
   const via = readValue(args, ["--via"])?.trim() || null;
   const credentialId = readValue(args, ["--credential", "--credential-id"])?.trim() || null;
@@ -10476,7 +10477,7 @@ function readLaunchIdentitySelectors(
   }
   if (via) {
     // The route is built for `--provider` (or `--harness`); the launch runs that same harness.
-    const harness = providerFlag ?? peekValue(args, ["--harness"])?.trim().toLowerCase() ?? null;
+    const harness = providerFlag ?? canonicalizeChatProvider(peekValue(args, ["--harness"]));
     return { instanceId, presetId: routePresetIdFromFlags(args, via, consumed), credentialId, provider: harness };
   }
   if (customRef === null) return { instanceId, presetId: null, credentialId, provider: providerFlag };
@@ -10565,7 +10566,7 @@ function routePresetIdFromFlags(
   // Peek, never consume: the launch command still reads --provider and
   // --model itself (the model rides the chat as its display id).
   // `--harness` is the spelling `ade harness routes|test` print; accept it here too.
-  const harness = (consumed.provider ?? peekValue(args, ["--provider", "--harness"]))?.trim();
+  const harness = canonicalizeChatProvider(consumed.provider ?? peekValue(args, ["--provider", "--harness"]));
   const model = (consumed.model ?? peekValue(args, ["--model"]))?.trim();
   if (!harness || !isHarnessPresetBody(harness)) {
     throw new CliUsageError(`--via needs --provider <name> (${ROUTABLE_HARNESSES.join(", ")}).`);
@@ -10657,7 +10658,7 @@ function buildHarnessPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "routes" || sub === "list" || sub === "models") {
-    const harness = readValue(rest, ["--harness", "--provider"])?.trim().toLowerCase() || null;
+    const harness = canonicalizeChatProvider(readValue(rest, ["--harness", "--provider"]));
     if (harness && !ROUTABLE_HARNESSES.some((id) => id === harness)) {
       if (CHAT_PROVIDER_IDS.some((id) => id === harness)) {
         throw new CliUsageError(`${harness} runs directly without --via. Use --provider ${harness} --model <model> and see daex models --provider ${harness}.`);
@@ -10685,7 +10686,7 @@ function buildHarnessPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "test") {
-    const harness = readValue(rest, ["--harness", "--provider"])?.trim();
+    const harness = canonicalizeChatProvider(readValue(rest, ["--harness", "--provider"]));
     const via = readValue(rest, ["--via"])?.trim();
     const model = readValue(rest, ["--model", "--model-id"])?.trim();
     if (!harness || !via || !model) {
@@ -10749,12 +10750,12 @@ function readChatUpdateFields(args: string[]): JsonObject {
   // Claude-only session tag mirrored to the SDK. Pass `--tag ""` to clear it.
   // Rejected at runtime for non-Claude sessions or before a Claude turn exists.
   const tag = readValue(args, ["--tag"]);
-  const provider = readValue(args, ["--provider"]);
+  const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
   const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
   // Devin's own names need the provider; a chat's own provider is known only to the brain.
   const devinPermissions = readDevinPermissionWord(
     readValue(args, ["--permission-mode", "--permissions"]),
-    provider?.trim().toLowerCase(),
+    provider ?? undefined,
     "chat",
   );
   const permissionMode = devinPermissions.permissionMode;
@@ -16808,7 +16809,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     };
   }
   if (sub === "models") {
-    const provider = readValue(args, ["--provider"]);
+    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
     return {
       kind: "execute",
       label: "chat models",
@@ -17129,7 +17130,9 @@ function buildDraftScheduleInput(args: string[], existing: JsonObject | null): J
     throw new CliUsageError("--new-chat needs --lane <lane> for the chat it should start.");
   }
 
-  const provider = readValue(args, ["--provider"]) ?? asString(existing?.provider);
+  const provider = requireChatProvider(readValue(args, ["--provider"]))
+    // A send armed before the alias was resolved here still holds the word it was given.
+    ?? canonicalizeChatProvider(asString(existing?.provider));
   const modelId = readValue(args, ["--model-id"]) ?? asString(existing?.modelId);
   const model = readValue(args, ["--model"]) ?? asString(existing?.model);
   const permissionMode = readValue(args, ["--permission", "--permission-mode"])
@@ -17389,7 +17392,7 @@ function buildDraftsCreatePlan(args: string[]): CliPlan {
     // A plain draft takes its captured config straight from the flags, and only
     // here: `readValue` consumes what it reads, so reading them before the
     // schedule builder would leave that path with none of them.
-    const provider = readValue(args, ["--provider"]);
+    const provider = requireChatProvider(readValue(args, ["--provider"]));
     const modelId = readValue(args, ["--model-id"]);
     const model = readValue(args, ["--model"]);
     return {
@@ -17940,7 +17943,8 @@ function buildPersonalChatPlan(sub: string, args: string[], literalWords: readon
       ...(selected.presetId ? { presetId: selected.presetId } : {}),
       ...(selected.credentialId ? { credentialId: selected.credentialId } : {}),
     });
-    requireValue(asString(createArgs.provider), "provider");
+    // Checked once merged, so `--arg provider=` and `--input-json` are read like the flag.
+    createArgs.provider = requireValue(requireChatProvider(createArgs.provider), "provider");
     requireValue(asString(createArgs.model), "model");
     return {
       ...base,
@@ -17950,7 +17954,7 @@ function buildPersonalChatPlan(sub: string, args: string[], literalWords: readon
   }
 
   if (sub === "models") {
-    const provider = readValue(args, ["--provider"]);
+    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
     return {
       ...base,
       label: "personal chat models",
@@ -23561,6 +23565,15 @@ function browserSiteHost(value: string): string | null {
  * them stops at `--`, so a fenced `--url` / `--key` / `--value` was eaten as a
  * flag (or its own name demanded a value) long before the fallback was reached.
  */
+/**
+ * Whether an agent runs this browser command: a chat's or a lane's shell, or an
+ * app outside DAEX connected over MCP, which has neither. Its call leaves the
+ * person's Browser panel and front tab alone unless it asks with `--panel`.
+ */
+function browserCallIsAgents(claim: JsonObject): boolean {
+  return Boolean(claim.laneId || claim.chatSessionId || process.env.ADE_REMOTE_MCP_CONNECTION_ID?.trim());
+}
+
 function buildBrowserPlan(args: string[]): CliPlan {
   // The tail first: a `--here` after `--` is text to type, not this flag.
   const literalTail = takeArgsAfterTerminator(args, BROWSER_VALUE_CARRIER_FLAGS) ?? [];
@@ -23904,7 +23917,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (!file && !url.trim()) throw new CliUsageError("browser open requires a URL or --file <path>.");
     const autoReuseOwnedTab =
       !newTab && !activeTab && !tabId && Boolean(claimArgs.laneId || claimArgs.chatSessionId);
-    const agentOwnedCall = Boolean(claimArgs.laneId || claimArgs.chatSessionId);
+    const agentOwnedCall = browserCallIsAgents(claimArgs);
     // One payload, built once. `--device` only appends an emulation step; the
     // navigate itself is identical, and writing it twice meant every change to
     // `activate` / `openPanel` / `reuseOwnedTab` had to be made in both copies.
@@ -23976,6 +23989,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     // a blank tab. Same collector as `open`.
     const positionalUrl = browserPositionals(args).join(" ");
     const url = explicitUrl ?? genericUrl ?? (positionalUrl || undefined);
+    const agentOwnedCall = browserCallIsAgents(claimArgs);
     return {
       kind: "execute",
       label: "browser new tab",
@@ -23983,8 +23997,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         actionStep("result", "built_in_browser", "createTab", {
           url,
           ...(background ? { background: true } : {}),
-          activate: background || (Boolean(claimArgs.laneId || claimArgs.chatSessionId) && !showPanel) ? false : undefined,
-          openPanel: background ? false : showPanel || (!noPanel && !claimArgs.laneId && !claimArgs.chatSessionId),
+          activate: background || (agentOwnedCall && !showPanel) ? false : undefined,
+          openPanel: background ? false : showPanel || (!noPanel && !agentOwnedCall),
           ...isolation,
           ...claimArgs,
           ...genericArgs,
@@ -24002,8 +24016,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     };
     // The claim stays explicit here, but the caller is an agent by its shell
     // too: like `open`, its switch leaves the person's Browser panel closed.
-    const caller = { ...readToolClaimArgs([]), ...claimArgs };
-    const agentCall = Boolean(caller.laneId || caller.chatSessionId);
+    const agentCall = browserCallIsAgents({ ...readToolClaimArgs([]), ...claimArgs });
     const genericArgs = collectGenericObjectArgs(args);
     const genericTabId =
       typeof genericArgs.tabId === "string" ? genericArgs.tabId : null;
@@ -25449,7 +25462,7 @@ const ROUTER_TASK_KINDS = ["read_only", "review", "test_run", "light_edit", "hea
 function buildRouterPlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "routes";
   if (sub === "routes" || sub === "list") {
-    const provider = readValue(args, ["--provider"]);
+    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
     const limit = readValue(args, ["--limit"]);
     if (limit != null && !(Number(limit) >= 1)) throw new CliUsageError("router routes --limit must be a positive number.");
     return {
@@ -25462,7 +25475,7 @@ function buildRouterPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "pick" || sub === "preview") {
-    const provider = readValue(args, ["--provider"]);
+    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
     const model = readValue(args, ["--model"]);
     const effort = readValue(args, ["--effort", "--reasoning-effort"]);
     const agentType = readValue(args, ["--agent-type"]);
@@ -25554,7 +25567,7 @@ function buildUsagePlan(args: string[]): CliPlan {
   // What an agent plans with: per account, how much of each window is left,
   // when it resets, its pace, and the id `chat create --instance` takes.
   if (sub === "limits" || sub === "limit" || sub === "left") {
-    const provider = readValue(args, ["--provider"])?.trim().toLowerCase() || null;
+    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
     if (provider && !(LIVE_QUOTA_PROVIDERS as readonly string[]).includes(provider)) {
       throw new CliUsageError(
         `usage limits --provider must be one of ${LIVE_QUOTA_PROVIDERS.join(", ")}; other providers report no limits.`,
@@ -25675,6 +25688,7 @@ function buildUsagePlan(args: string[]): CliPlan {
     // `--model <name>` prints one model's detail: trend, cache hit rate, price.
     const model = readValue(args, ["--model"]);
     if (model != null) {
+      // Never through the alias: this history holds Gemini CLI use under its own name, `gemini`.
       const provider = readValue(args, ["--provider"]);
       if (!provider) throw new CliUsageError("usage stats --model needs --provider (claude, codex, ...).");
       return {
@@ -25724,7 +25738,7 @@ function buildUsagePlan(args: string[]): CliPlan {
     if (recent != null && !(Number(recent) >= 0 && Number(recent) <= ADE_TURN_USAGE_MAX_RECENT)) {
       throw new CliUsageError(`usage turns --recent must be a number from 0 to ${ADE_TURN_USAGE_MAX_RECENT}.`);
     }
-    const provider = readValue(args, ["--provider"])?.trim() || null;
+    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
     const accountId = readValue(args, ["--account"])?.trim() || null;
     const limit = readValue(args, ["--limit"]);
     if (limit != null && !(Number.isInteger(Number(limit)) && Number(limit) >= 1 && Number(limit) <= ADE_TURN_USAGE_MAX_LIMIT)) {
@@ -25839,7 +25853,7 @@ function buildUsagePlan(args: string[]): CliPlan {
           actionStep("result", "budget", "checkBudget", collectGenericObjectArgs(args, {
             scope: readValue(args, ["--scope"]) ?? "global",
             scopeId: readValue(args, ["--scope-id"]),
-            provider: readValue(args, ["--provider"]) ?? "any",
+            provider: canonicalizeChatProvider(readValue(args, ["--provider"])) ?? "any",
           })),
         ],
       };
@@ -25852,7 +25866,7 @@ function buildUsagePlan(args: string[]): CliPlan {
           actionStep("result", "budget", "getCumulativeUsage", collectGenericObjectArgs(args, {
             scope: readValue(args, ["--scope"]) ?? "global",
             scopeId: readValue(args, ["--scope-id"]),
-            provider: readValue(args, ["--provider"]),
+            provider: canonicalizeChatProvider(readValue(args, ["--provider"])),
           })),
         ],
       };
@@ -27100,7 +27114,7 @@ function buildRemoteSignInPlan(group: "sign-in" | "sign-in-code" | "sign-in-stat
     if (!readFlag(args, ["--remote"])) {
       throw new CliUsageError("daex providers sign-in <provider> --remote: a sign-in finished on another screen. To sign in here, use Settings › Providers.");
     }
-    const provider = requireValue(firstPositional(args), "signInProvider").trim().toLowerCase();
+    const provider = requireValue(canonicalizeChatProvider(firstPositional(args)), "signInProvider");
     return {
       kind: "execute",
       label: "providers sign-in",
@@ -27136,7 +27150,7 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
   if (group === "status") {
     // Read-only: the status Settings shows (`ai.getStatus`), which reads saved
     // logins and starts no provider process. With --machine, that machine's.
-    const only = readValue(args, ["--provider"])?.trim().toLowerCase() ?? null;
+    const only = canonicalizeChatProvider(readValue(args, ["--provider"]));
     if (only && !(CHAT_PROVIDER_IDS as readonly string[]).includes(only)) {
       throw new CliUsageError(`Unknown provider ${only}. Providers: ${CHAT_PROVIDER_IDS.join(", ")}.${providerHint(only)}`);
     }
@@ -27168,7 +27182,7 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
     );
   }
   const sub = firstPositional(args) ?? "list";
-  const provider = readValue(args, ["--provider"])?.trim().toLowerCase() ?? null;
+  const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
   // The sign-ins the account keeps for ADE Cloud (provider_logins), on the same verbs.
   if (readFlag(args, ["--synced"])) {
     if (sub === "list" || sub === "ls") {
@@ -31199,6 +31213,9 @@ function connectSocket(
   });
 }
 
+/** The endpoint took the request and did not answer in time. */
+class RpcRequestTimeoutError extends Error {}
+
 class SocketJsonRpcClient {
   private buffer: Buffer = Buffer.alloc(0);
   private nextId = 1;
@@ -31294,7 +31311,7 @@ class SocketJsonRpcClient {
       };
       const onAbort = (): void => giveUp(signal?.reason ?? new Error(`Stopped waiting for ${method}.`));
       const timer = setTimeout(
-        () => giveUp(new Error(`Timed out waiting for ${method}.`)),
+        () => giveUp(new RpcRequestTimeoutError(`Timed out waiting for ${method}.`)),
         requestOptions?.timeoutMs ?? this.timeoutMs,
       );
       this.pending.set(pendingKey, {
@@ -33703,6 +33720,21 @@ async function resolveExpectedMachineRuntimeBuildHash(): Promise<string | null> 
   return prepareMachineRuntimeDaemonCommand(resolveAdeServeCommand()).buildHash;
 }
 
+/** The longest a relay's own handshake, or a request to stop a brain, waits for its answer. */
+const RUNTIME_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+/** How a relay bounds its own handshake: `--timeout-ms` there is for the calls it carries, which run for hours. */
+type RuntimeHandshakeLimits = { timeoutMs: number; signal: AbortSignal };
+
+/**
+ * The relay stopped waiting for a brain that is there: its caller left, or the
+ * brain took the connection and is slow to answer. Never a reason to repair or
+ * replace that brain, which can hold live chats.
+ */
+function handshakeWasGivenUp(error: unknown, handshake: RuntimeHandshakeLimits | null | undefined): boolean {
+  return handshake != null && (handshake.signal.aborted || error instanceof RpcRequestTimeoutError);
+}
+
 /**
  * `initializeMachineRuntimeDaemon` on a client this connector just opened: a
  * failed initialize closes it, so a caller that turns the error into "no
@@ -33711,9 +33743,10 @@ async function resolveExpectedMachineRuntimeBuildHash(): Promise<string | null> 
 async function initializeOpenedMachineRuntimeDaemon(
   client: SocketJsonRpcClient,
   options: GlobalOptions,
+  handshake?: RuntimeHandshakeLimits | null,
 ): Promise<MachineRuntimeInfo> {
   try {
-    return await initializeMachineRuntimeDaemon(client, options);
+    return await initializeMachineRuntimeDaemon(client, options, handshake);
   } catch (error) {
     client.close();
     throw error;
@@ -33723,19 +33756,23 @@ async function initializeOpenedMachineRuntimeDaemon(
 async function initializeMachineRuntimeDaemon(
   client: SocketJsonRpcClient,
   options: GlobalOptions,
+  handshake?: RuntimeHandshakeLimits | null,
 ): Promise<MachineRuntimeInfo> {
   const result = await client.request(
     "ade/initialize",
     buildInitializeParams(options, "ade-rpc-stdio-proxy"),
+    handshake ?? undefined,
   );
   return readMachineRuntimeInfo(result);
 }
 
 async function shutdownMachineRuntimeDaemon(
   client: SocketJsonRpcClient,
+  options: GlobalOptions,
 ): Promise<void> {
   try {
-    await client.request("shutdown");
+    // A brain answers this at once, before it stops.
+    await client.request("shutdown", undefined, { timeoutMs: Math.min(options.timeoutMs, RUNTIME_HANDSHAKE_TIMEOUT_MS) });
   } catch (error) {
     if (!isRuntimeShutdownCloseError(error)) throw error;
   } finally {
@@ -33961,6 +33998,7 @@ async function repairMachineRuntimeServiceConnection(args: {
   expectedBuildHash: string | null;
   enforceBuildCompatibility: boolean;
   describeLoss: DescribeBrainConnectionLoss | null;
+  handshake: RuntimeHandshakeLimits | null;
 }): Promise<SocketJsonRpcClient | null> {
   let client: SocketJsonRpcClient | null = null;
   try {
@@ -33997,6 +34035,7 @@ async function repairMachineRuntimeServiceConnection(args: {
     const runtimeInfo = await initializeMachineRuntimeDaemon(
       client,
       args.options,
+      args.handshake,
     );
     const mismatch = machineRuntimeMismatchReason(
       runtimeInfo,
@@ -34037,6 +34076,7 @@ async function repairMachineRuntimeServiceConnection(args: {
       || error instanceof RuntimeServiceStillStartingError
       || error instanceof RuntimeVersionSkewError
       || error instanceof UnmanagedRuntimeMismatchError
+      || handshakeWasGivenUp(error, args.handshake)
     ) throw error;
     return null;
   } finally {
@@ -34150,10 +34190,13 @@ async function connectMachineRuntimeDaemon(
     allowSpawn?: boolean;
     /** A relay's explanation for calls in flight when the brain's socket goes (`lib/brainConnectionLoss.ts`). */
     describeLoss?: DescribeBrainConnectionLoss;
+    /** Set by a relay; any other command waits for `--timeout-ms`. */
+    handshake?: RuntimeHandshakeLimits;
   } = {},
 ): Promise<SocketJsonRpcClient> {
   const socketPath = await resolveMachineRuntimeSocketPath(socketPathOverride);
   const describeLoss = connectOptions.describeLoss ?? null;
+  const handshake = connectOptions.handshake ?? null;
   const label = `${BRAND.NAME} runtime endpoint`;
   const allowSpawn = connectOptions.allowSpawn ?? !options.requireSocket;
   const isTcpSocket = socketPath.startsWith("tcp://");
@@ -34176,6 +34219,7 @@ async function connectMachineRuntimeDaemon(
       expectedBuildHash,
       enforceBuildCompatibility,
       describeLoss,
+      handshake,
     });
   };
   try {
@@ -34188,6 +34232,7 @@ async function connectMachineRuntimeDaemon(
     const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
       client,
       options,
+      handshake,
     );
     const mismatch = machineRuntimeMismatchReason(
       runtimeInfo,
@@ -34243,7 +34288,7 @@ async function connectMachineRuntimeDaemon(
         client.close();
         throw manualMachineRuntimeSpawnBlockedError(socketPath);
       }
-      await shutdownMachineRuntimeDaemon(client);
+      await shutdownMachineRuntimeDaemon(client, options);
       // We just shut a brain down on purpose. If it was one we spawned, its
       // record would otherwise suppress the very replacement this path exists
       // to start, because the pid can outlive the shutdown by a moment.
@@ -34266,6 +34311,7 @@ async function connectMachineRuntimeDaemon(
       const restartedInfo = await initializeOpenedMachineRuntimeDaemon(
         restarted,
         options,
+        handshake,
       );
       const restartedMismatch = machineRuntimeMismatchReason(
         restartedInfo,
@@ -34293,7 +34339,7 @@ async function connectMachineRuntimeDaemon(
           restarted.close();
           throw selfShutdownBlock;
         }
-        await shutdownMachineRuntimeDaemon(restarted);
+        await shutdownMachineRuntimeDaemon(restarted, options);
         throw new Error(
           `${BRAND.NAME} runtime ${restartedMismatch}.`,
         );
@@ -34305,9 +34351,11 @@ async function connectMachineRuntimeDaemon(
     if (firstError instanceof RuntimeSelfShutdownBlockedError) throw firstError;
     if (firstError instanceof UnmanagedRuntimeMismatchError) throw firstError;
     if (firstError instanceof RuntimeVersionSkewError) throw firstError;
-    if (!allowSpawn) throw firstError;
+    if (!allowSpawn || handshakeWasGivenUp(firstError, handshake)) throw firstError;
     const repaired = await repairServiceConnection();
     if (repaired) return repaired;
+    // The caller left while the service was looked at: start nothing for it.
+    if (handshake?.signal.aborted) throw firstError;
     if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
       throw manualMachineRuntimeSpawnBlockedError(socketPath);
     }
@@ -34323,6 +34371,7 @@ async function connectMachineRuntimeDaemon(
       const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
         client,
         options,
+        handshake,
       );
       const mismatch = machineRuntimeMismatchReason(
         runtimeInfo,
@@ -34350,7 +34399,7 @@ async function connectMachineRuntimeDaemon(
           client.close();
           throw selfShutdownBlock;
         }
-        await shutdownMachineRuntimeDaemon(client);
+        await shutdownMachineRuntimeDaemon(client, options);
         throw new Error(
           `${BRAND.NAME} runtime ${mismatch}.`,
         );
@@ -34514,7 +34563,7 @@ async function runRuntimeCommand(
           socketPath,
           pid: runtimeInfo?.pid ?? null,
         });
-        await shutdownMachineRuntimeDaemon(client);
+        await shutdownMachineRuntimeDaemon(client, options);
       } finally {
         client.close();
       }
@@ -35354,22 +35403,57 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   };
 }
 
+/**
+ * Whether the relay's caller is still there while the brain is being reached,
+ * when nothing reads the input yet. An ended SSH session closes these pipes;
+ * unwatched, the relay stayed behind for as long as the brain took to answer.
+ *
+ * Input that ends after a request is a half-close (`echo … | daex rpc
+ * --stdio`): that caller still reads the answer, so it does not count as gone.
+ */
+function watchRelayCaller(): { signal: AbortSignal; stop: () => void } {
+  const controller = new AbortController();
+  const gone = () => controller.abort(new Error("The caller closed the connection."));
+  // Requests that arrive early stay in the stream for the server. Only with
+  // none waiting is it read, which is what makes an ended stream say so.
+  const onReadable = () => {
+    if (process.stdin.readableLength === 0) process.stdin.read();
+  };
+  process.stdin.on("readable", onReadable);
+  for (const event of ["end", "close", "error"]) process.stdin.on(event, gone);
+  for (const event of ["close", "error"]) process.stdout.on(event, gone);
+  return {
+    signal: controller.signal,
+    stop: () => {
+      process.stdin.off("readable", onReadable);
+      for (const event of ["end", "close", "error"]) process.stdin.off(event, gone);
+      for (const event of ["close", "error"]) process.stdout.off(event, gone);
+    },
+  };
+}
+
 async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
+  const caller = watchRelayCaller();
   const previousRole = process.env.ADE_DEFAULT_ROLE;
   process.env.ADE_DEFAULT_ROLE = options.role;
-  const [{ createStdioTransport }] = await Promise.all([
-    import("./transports/stdioTransport"),
-  ]);
   let client: SocketJsonRpcClient | null = null;
   let stop: ReturnType<typeof startJsonRpcServer> | null = null;
   let unsubscribeNotifications: (() => void) | null = null;
   try {
+    const { createStdioTransport } = await import("./transports/stdioTransport");
     // The brain pid the desktop's own `ade/initialize` reports, so a lost
     // connection can say whether that process is still alive.
     let brainPid: number | null = null;
     client = await connectMachineRuntimeDaemon(options, undefined, {
       describeLoss: () => describeBrainConnectionLoss(brainPid),
+      handshake: {
+        timeoutMs: Math.min(options.timeoutMs, RUNTIME_HANDSHAKE_TIMEOUT_MS),
+        signal: caller.signal,
+      },
     });
+    if (caller.signal.aborted) return;
+    // From here the server reads the input, and the listeners below end it.
+    caller.stop();
     const handler: JsonRpcHandler = async (request) => {
       const method = typeof request.method === "string" ? request.method : "";
       if (!method) return null;
@@ -35425,7 +35509,11 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
       process.stdout.once("error", finish);
       process.stdout.once("close", finish);
     });
+  } catch (error) {
+    // Nobody is left to read why the brain was not reached.
+    if (!caller.signal.aborted) throw error;
   } finally {
+    caller.stop();
     unsubscribeNotifications?.();
     try {
       stop?.();
@@ -50891,6 +50979,8 @@ function chatOnMainCheckoutNotes(session: JsonObject, laneRows: unknown): string
 const FOLLOW_SHELL_POLL_MS = 1_000;
 /** The most output `shell start --wait --json` keeps (the end of it). */
 const FOLLOW_SHELL_MAX_OUTPUT_CHARS = 1024 * 1024;
+/** Reads in a row before the status is looked at again. A whole kept transcript (16 MB) is about 80. */
+const FOLLOW_SHELL_MAX_READS_IN_A_ROW = 1_000;
 /**
  * No new output for this long while the command runs: one line on stderr
  * says that it may wait for input there. The command runs in a terminal that
@@ -50981,7 +51071,9 @@ async function followShellToExit(
       }
     }
   };
-  let since: number | undefined;
+  // From the first character: a read that names no start answers with only the
+  // end of the output, so the head of a quick, long one was never seen.
+  let since = 0;
   let output = "";
   // When the shell last printed something (the start counts).
   let lastOutputAt = Date.now();
@@ -51008,23 +51100,26 @@ async function followShellToExit(
     }
     if (text) await writeProcessOutput(process.stdout, stripAnsiWithOptions(text, { preserveCarriageReturns: true }));
   };
-  const readMore = async (last = false): Promise<JsonObject | null> => {
-    const read = await call("terminal", "read", { terminalId, ...(since !== undefined ? { since } : {}) });
-    if (!isRecord(read)) {
-      if (last) await writeText("", true);
-      return null;
+  // One read answers with a page of the output, not all of it: read on until
+  // the shell has no more to give, and answer with the last page's status.
+  const readMore = async (): Promise<JsonObject | null> => {
+    for (let reads = 1; ; reads += 1) {
+      const read = await call("terminal", "read", { terminalId, since });
+      if (!isRecord(read)) return null;
+      const data = typeof read.data === "string" ? read.data : "";
+      // To a pipe (an agent reading it), without the screen codes a terminal
+      // adds (Windows' console sends a title, clear screen and mode switches
+      // around the first line of output).
+      if (data) {
+        await writeText(data, false);
+        output = `${output}${data}`.slice(-FOLLOW_SHELL_MAX_OUTPUT_CHARS);
+        lastOutputAt = Date.now();
+      }
+      const from = since;
+      if (typeof read.nextSince === "number") since = read.nextSince;
+      const more = read.truncated === true && data.length > 0 && since > from;
+      if (!more || pipeClosed || process.stdout.destroyed || reads >= FOLLOW_SHELL_MAX_READS_IN_A_ROW) return read;
     }
-    const data = typeof read.data === "string" ? read.data : "";
-    // To a pipe (an agent reading it), without the screen codes a terminal
-    // adds (Windows' console sends a title, clear screen and mode switches
-    // around the first line of output).
-    if (data || last) await writeText(data, last);
-    if (data) {
-      output = `${output}${data}`.slice(-FOLLOW_SHELL_MAX_OUTPUT_CHARS);
-      lastOutputAt = Date.now();
-    }
-    if (typeof read.nextSince === "number") since = read.nextSince;
-    return read;
   };
   process.stdout.on("error", onOutputError);
   try {
@@ -51039,8 +51134,9 @@ async function followShellToExit(
           ? listed.find((entry) => isRecord(entry) && entry.terminalId === terminalId)
           : null));
       if (!isRecord(state) || state.status !== "running") {
-        // One last read: output written just before the end.
-        await readMore(true);
+        // Once more: output written just before the end.
+        await readMore();
+        await writeText("", true);
         if (pipeClosed || process.stdout.destroyed) return { terminalId, detached: true, exitCode: 0 };
         const exitCode = isRecord(state) && typeof state.exitCode === "number" ? state.exitCode : null;
         return {

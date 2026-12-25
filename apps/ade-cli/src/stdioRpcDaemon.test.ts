@@ -227,8 +227,9 @@ class StdioRpcProcess {
     cliPath: string;
     cwd: string;
     env: NodeJS.ProcessEnv;
+    flags?: string[];
   }): StdioRpcProcess {
-    return new StdioRpcProcess(spawn(process.execPath, [args.cliPath, "rpc", "--stdio"], {
+    return new StdioRpcProcess(spawn(process.execPath, [args.cliPath, ...(args.flags ?? []), "rpc", "--stdio"], {
       cwd: args.cwd,
       env: args.env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -275,6 +276,10 @@ class StdioRpcProcess {
     });
   }
 
+  errorOutput(): string {
+    return this.stderr;
+  }
+
   kill(): void {
     try {
       this.child.kill();
@@ -311,7 +316,108 @@ class StdioRpcProcess {
   }
 }
 
+/**
+ * A brain that takes connections and answers a request only when the test does,
+ * with the desktop's own flags for the relay to it.
+ */
+async function startHeldBrain() {
+  const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-held-"));
+  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(adeHome)}` : path.join(adeHome, "held.sock");
+  type Held = { method: string; answer: (result: unknown) => void };
+  const held: Held[] = [];
+  const waiters: Array<(request: Held) => void> = [];
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => undefined);
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+        const message = JSON.parse(buffer.slice(0, index)) as { id?: number; method: string };
+        buffer = buffer.slice(index + 1);
+        if (message.id === undefined) continue;
+        const request: Held = {
+          method: message.method,
+          answer: (result) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`),
+        };
+        const waiter = waiters.shift();
+        if (waiter) waiter(request);
+        else held.push(request);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  return {
+    relay: () => StdioRpcProcess.start({
+      cliPath: path.join(packageRoot, "src", "cli.ts"),
+      cwd: packageRoot,
+      env: { ...environmentWithoutAde(), ADE_HOME: adeHome, ADE_RUNTIME_SOCKET_PATH: socketPath, NODE_OPTIONS: withTsxNodeOptions(process.env.NODE_OPTIONS) },
+      flags: ["--socket", socketPath, "--timeout-ms", "7500000"],
+    }),
+    /** The next request `relay` sends; fails at once when it exits instead. */
+    nextRequest: (relay: StdioRpcProcess): Promise<Held> => {
+      const request = held.shift();
+      if (request) return Promise.resolve(request);
+      return Promise.race([
+        new Promise<Held>((resolve) => waiters.push(resolve)),
+        relay.waitForExit().then(({ code }) => {
+          throw new Error(`The relay exited (${code}) before it asked the brain: ${relay.errorOutput()}`);
+        }),
+      ]);
+    },
+    close: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    },
+  };
+}
+
 describe("ade rpc --stdio daemon bridge", () => {
+  it.concurrent("leaves with its caller, and does not wait hours for a brain that never answers its handshake", () => withDaemonSlot(async () => {
+    const brain = await startHeldBrain();
+    const left = brain.relay();
+    let waiting: StdioRpcProcess | null = null;
+    try {
+      expect((await brain.nextRequest(left)).method).toBe("ade/initialize");
+      left.closeInput();
+      await expect(left.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
+
+      waiting = brain.relay();
+      expect((await brain.nextRequest(waiting)).method).toBe("ade/initialize");
+      await expect(waiting.waitForExit()).resolves.toMatchObject({ code: 1, signal: null });
+      expect(waiting.errorOutput()).toContain("Timed out waiting for ade/initialize");
+    } finally {
+      left.kill();
+      waiting?.kill();
+      brain.close();
+    }
+  }), DAEMON_TEST_TIMEOUT_MS);
+
+  it.concurrent("answers a request piped in with the input already ended while the brain is still being reached", () => withDaemonSlot(async () => {
+    const brain = await startHeldBrain();
+    const relay = brain.relay();
+    try {
+      const answered = relay.request("projects.list");
+      answered.catch(() => undefined);
+      relay.closeInput();
+      const handshake = await brain.nextRequest(relay);
+      expect(handshake.method).toBe("ade/initialize");
+      handshake.answer({ serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } });
+      const forwarded = await brain.nextRequest(relay);
+      expect(forwarded.method).toBe("projects.list");
+      forwarded.answer(["project-1"]);
+      await expect(answered).resolves.toEqual(["project-1"]);
+      await expect(relay.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
+    } finally {
+      relay.kill();
+      brain.close();
+    }
+  }), DAEMON_TEST_TIMEOUT_MS);
+
+
   // Skipped on Windows: the second client intermittently could not reach the
   // named pipe (ENOENT) or timed out on initialize, failing on unrelated
   // branches and on main. The Linux job runs this contract, and the daemon

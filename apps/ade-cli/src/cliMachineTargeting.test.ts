@@ -335,6 +335,65 @@ it("preserves refused PR and raw action payloads and returns failure to scripts"
   expect(JSON.parse(install.output)).toEqual({ domain: "ios_simulator", action: "installApp", result: { ok: false } });
 });
 
+describe("shell start --wait", () => {
+  const PAGE = 220_000;
+  const follow = async (read: (since: number | undefined) => Record<string, unknown>) => {
+    const reads: Array<number | undefined> = [];
+    const socketPath = await serveBrain(async (method, params) => {
+      if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+      const call = params.request?.params?.arguments ?? {};
+      const there = (result: unknown) => ({ machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result } } });
+      if (call.action === "create") return there({ sessionId: "term-1", ptyId: "pty-1" });
+      if (call.action !== "read") return there({});
+      reads.push(call.args.since);
+      return there({ terminalId: "term-1", ...read(call.args.since) });
+    });
+    const answer = await runCli(["--socket", socketPath, "--project-root", dir, "shell", "start", "--machine", "Box", "--no-code", "--wait", "--json", "--", "build"]);
+    return { reads, exitCode: answer.exitCode, output: JSON.parse(answer.output).output as string };
+  };
+
+  it("gives the whole output of a command that ended with several pages unread", async () => {
+    // As the terminal service answers: no start gives the end, a start gives the next page from there.
+    const printed = Array.from({ length: 90_000 }, (_, line) => `line ${line}\n`).join("");
+    expect(printed.length).toBeGreaterThan(4 * PAGE);
+    const { output, exitCode } = await follow((since) => {
+      const from = since ?? printed.length - PAGE;
+      const data = printed.slice(from, from + PAGE);
+      const nextSince = from + data.length;
+      return { data, nextSince, truncated: nextSince < printed.length || since === undefined, status: "exited", exitCode: 3 };
+    });
+    expect(output === printed).toBe(true);
+    expect(exitCode).toBe(3);
+  });
+
+  it("ends even when the reads never move on", async () => {
+    const { reads, exitCode } = await follow(() => ({ data: "x", nextSince: 1, truncated: true, status: "exited", exitCode: 0 }));
+    expect(exitCode).toBe(0);
+    expect(reads).toEqual([0, 1, 1]);
+  });
+});
+
+it("reaches a terminal by its id on a machine without this repository, where a --no-code shell runs", async () => {
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const scopes: Record<string, unknown> = {};
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    const call = params.request?.params?.arguments ?? {};
+    if (method === "machines.call") scopes[`${call.domain}.${call.action}`] = params.scope;
+    return { machine: { name: "Box" }, result: { structuredContent: { result: { disposed: true, data: "", sessions: [] } } } };
+  });
+  const there = ["--socket", socketPath, "--project-root", dir];
+  await runCli([...there, "shell", "close", "pty-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "read", "--terminal", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "list", "--machine", "Box", "--json"]);
+  const repo = { kind: "repo", originUrl: "https://github.com/example/repo.git" };
+  expect(scopes["pty.dispose"]).toEqual({ ...repo, orAnyProject: true });
+  expect(scopes["terminal.read"]).toEqual({ ...repo, orAnyProject: true });
+  // A list is this repository's, so it still says when that machine has no copy.
+  expect(scopes["terminal.list"]).toEqual(repo);
+});
+
 describe("a chat created on another machine", () => {
   it.each([
     ["invalid_api_key", /AI Providers.*Codex.*Box/],
