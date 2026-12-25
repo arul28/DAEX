@@ -2821,8 +2821,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     [workPinnedLaneIds],
   );
 
-  // The stall and wake rules depend on time passing, not on new data. Foreign
-  // rows count too: a missed wake on another machine must unfold its lane here.
+  // Status deadlines (stall, wake, stale) depend on time passing, not on new
+  // data. Foreign rows count too: a missed wake or stale run on another
+  // machine must unfold its lane here.
   const stallNowMs = useTurnStallClock(clockSessions);
 
   /**

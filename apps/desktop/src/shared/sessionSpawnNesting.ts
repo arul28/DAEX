@@ -1,6 +1,5 @@
 import {
-  backgroundWorkFromSummary,
-  canonicalSessionState,
+  canonicalStateFromSummary,
   isSessionFiledAsSnoozed,
   type CanonicalSessionPhase,
 } from "./sessionCanonicalState";
@@ -142,24 +141,7 @@ export function chatToolProvider(toolType: string | null | undefined): string | 
 
 /** A session's canonical phase, as the nesting rules read it. */
 export function spawnNestingPhase(session: SpawnNestingSession, nowMs: number = Date.now()): CanonicalSessionPhase {
-  return canonicalSessionState({
-    status: session.status,
-    runtimeState: session.runtimeState ?? null,
-    toolType: session.toolType ?? null,
-    pendingInputItemId: session.pendingInputItemId ?? null,
-    attentionSource: session.attentionSource ?? null,
-    lastOutputPreview: session.lastOutputPreview,
-    lastActivityAt: session.lastActivityAt ?? null,
-    exitCode: session.exitCode ?? null,
-    settledAt: session.settledAt ?? null,
-    settleOverride: session.settleOverride ?? null,
-    attentionRequestedAt: session.attentionRequestedAt ?? null,
-    lastTurnFailedAt: session.lastTurnFailedAt ?? null,
-    backgroundWork: backgroundWorkFromSummary(session),
-    prWatchActive: Boolean(session.activePrWatch),
-    nowMs,
-    isChatTool: isChatToolType,
-  }).phase;
+  return canonicalStateFromSummary(session, nowMs).phase;
 }
 
 function isQuietParent(session: SpawnNestingSession, nowMs: number): boolean {

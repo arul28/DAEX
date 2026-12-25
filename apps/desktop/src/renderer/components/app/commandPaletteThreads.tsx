@@ -433,7 +433,7 @@ export function useThreadIndex(
   } | null = null,
 ): ThreadIndexEntry[] {
   // Each entry carries a time-dependent busy-subagent flag, so the index is
-  // rebuilt when a stall or wake deadline passes, not only when rows change.
+  // rebuilt at status deadlines (stall, wake, stale), not only when rows change.
   const clockSessions = useMemo(
     () => [
       ...sessions,
