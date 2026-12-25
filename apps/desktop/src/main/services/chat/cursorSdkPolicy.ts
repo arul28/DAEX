@@ -522,10 +522,11 @@ function writtenShellLine({ command, text: marks }: ShellText): ShellLine {
 
 /** The words as the programs get them: `"out"side` and `\outside` are `outside`. */
 function readShellLine({ command, text: marks, words }: ShellText): ShellLine {
+  // A word that only looks like an operator (`';'`) is none. On Windows a backslash would make it a path.
+  const escape = process.platform === "win32" ? "^" : "\\";
   return {
     command,
-    // A word that only looks like an operator (`';'`) is none.
-    words: words.map(({ text, isOperator }) => !isOperator && stopsNotePromptScan(text) ? `\\${text}` : text),
+    words: words.map(({ text, isOperator }) => !isOperator && stopsNotePromptScan(text) ? `${escape}${text}` : text),
     begins: words.map(({ begin }) => begin),
     ends: words.map(({ end }) => end),
     marks,
