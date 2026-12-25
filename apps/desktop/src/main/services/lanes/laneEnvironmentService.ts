@@ -97,6 +97,7 @@ import {
   signalChildProcessTree,
 } from "../shared/utils";
 import {
+  quoteWindowsCmdArg,
   resolveCliSpawnInvocation,
   resolveWindowsCmdLineInvocation,
   type SpawnInvocation,
@@ -108,7 +109,17 @@ import { runWithConcurrency } from "../../../shared/concurrency";
 import { BRAND } from "../../../shared/brand";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
-import type { LaneHotSparePool } from "./hotSparePool";
+import { normalizeDepRootRelPath } from "./depTreeManifest";
+import {
+  classifyPureLockfileNodeInstallCommand,
+  hasInstallLifecycleScripts,
+  installedDepRoot,
+  installMayFillOtherFolders,
+  mayInstallNodePackages,
+  npmInstallMatchesLockfile,
+  npmSettingsChangeInstall,
+} from "./hotSpareFs";
+import { configuredDepRootsFromProjectConfig, type LaneHotSparePool } from "./hotSparePool";
 import {
   resolveSetupScriptConfig,
   unsupportedWindowsScriptPathError,
@@ -235,6 +246,19 @@ function buildDockerProjectName(laneId: string, projectPrefix = "ade"): string {
 function resolveShellInvocation(commandLine: string, env: NodeJS.ProcessEnv): SpawnInvocation {
   if (process.platform === "win32") return resolveWindowsCmdLineInvocation(commandLine, env);
   return { command: "/bin/sh", args: ["-c", commandLine], windowsVerbatimArguments: false };
+}
+
+/** A plain command name that is not one of cmd.exe's own commands. */
+const NAME_IN_PATH_RE = /^(?!(?:assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|echo|endlocal|erase|exit|for|ftype|goto|if|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|rem|ren|rename|rmdir|set|setlocal|shift|start|time|title|type|ver|verify|vol)$)[\w-]+(\.cmd|\.bat)?$/i;
+
+/**
+ * `npm.cmd` looks for npm beside itself. When cmd.exe finds it in PATH by a quoted
+ * name, it takes the current folder for its own, and npm doesn't start. So no quotes,
+ * except where cmd.exe would then run its own command, such as its `mkdir`.
+ */
+export function resolveSetupCommandInvocation(cmd: string, args: string[], env: NodeJS.ProcessEnv, platform = process.platform): SpawnInvocation {
+  if (platform !== "win32" || !NAME_IN_PATH_RE.test(cmd)) return resolveCliSpawnInvocation(cmd, args, env, platform);
+  return resolveWindowsCmdLineInvocation([cmd, ...args.map(quoteWindowsCmdArg)].join(" "), env);
 }
 
 /**
@@ -558,6 +582,7 @@ export function createLaneEnvironmentService({
     label: string,
     run: (onLine: (line: string) => void) => Promise<SpawnResult>,
   ): Promise<SpawnResult> {
+    hotSparePool?.endFreshHandoff(progress.laneId);
     const startedAt = Date.now();
     const timing: LaneEnvInitCommandTiming = { label: commandLabel(label), status: "running", startedAt: new Date(startedAt).toISOString() };
     step.commands = [...(step.commands ?? []), timing];
@@ -702,7 +727,7 @@ export function createLaneEnvironmentService({
     if (options.laneId && processes.isCleanupRequested(options.laneId)) {
       return { exitCode: 1, stdout: "", stderr: CANCELLED_FOR_CLEANUP_MESSAGE, tail: CANCELLED_FOR_CLEANUP_MESSAGE };
     }
-    return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
+    return runSpawn(resolveSetupCommandInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
   /** Returns the sources the project folder doesn't have: skipped, never a reason to stop the setup. */
@@ -771,122 +796,8 @@ export function createLaneEnvironmentService({
       args.push(...docker.services);
     }
 
+    hotSparePool?.endFreshHandoff(laneId);
     return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
-  }
-
-  // Any command runs here, like the setup script beside it. Both come only
-  // from this machine's `local.yaml` (a lane template or the project's
-  // lane config), never from the repo, so an allowlist guarded nothing and
-  // only stopped tools it did not list (uv, pod, mise, make, …).
-  function classifyPureLockfileNodeInstallCommand(
-    command: string[],
-  ): { isPure: boolean; ignoreScripts: boolean } {
-    if (command.length === 0) return { isPure: false, ignoreScripts: false };
-    const bin = path.basename(command[0]!).toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
-    const rawArgs = command.slice(1);
-    const ignoreScripts = rawArgs.includes("--ignore-scripts");
-    const args = rawArgs.filter((a) => a !== "--ignore-scripts");
-    if (bin === "npm" && args.length === 1 && (args[0] === "ci" || args[0] === "install")) {
-      return { isPure: true, ignoreScripts };
-    }
-    if (
-      (bin === "pnpm" || bin === "yarn" || bin === "bun") &&
-      args.length === 2 &&
-      args[0] === "install" &&
-      args[1] === "--frozen-lockfile"
-    ) {
-      return { isPure: true, ignoreScripts };
-    }
-    return { isPure: false, ignoreScripts: false };
-  }
-
-  const INSTALL_LIFECYCLE_SCRIPT_KEYS = ["preinstall", "install", "postinstall", "prepare"] as const;
-
-  function packageJsonHasInstallLifecycleScripts(pkgJsonPath: string): boolean {
-    let parsed: { scripts?: Record<string, unknown>; workspaces?: unknown };
-    try {
-      parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
-        scripts?: Record<string, unknown>;
-        workspaces?: unknown;
-      };
-    } catch {
-      // Fail closed: if package.json is missing or unreadable, keep install running.
-      return true;
-    }
-    const scripts = parsed?.scripts;
-    if (scripts && typeof scripts === "object") {
-      for (const key of INSTALL_LIFECYCLE_SCRIPT_KEYS) {
-        const val = scripts[key];
-        if (typeof val === "string" && val.trim().length > 0) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * True if `pkgDir/package.json` (or any workspace package it declares) has
-   * `preinstall` / `install` / `postinstall` / `prepare` lifecycle scripts that
-   * may generate files outside `node_modules`. Fails closed on unreadable JSON
-   * or complex workspace globs so required install-script outputs are never skipped.
-   */
-  function hasInstallLifecycleScripts(pkgDir: string): boolean {
-    const rootPkgPath = path.join(pkgDir, "package.json");
-    if (packageJsonHasInstallLifecycleScripts(rootPkgPath)) return true;
-
-    // pnpm workspaces are declared in pnpm-workspace.yaml rather than
-    // package.json; fail closed so workspace postinstall scripts still run.
-    if (
-      fs.existsSync(path.join(pkgDir, "pnpm-workspace.yaml")) ||
-      fs.existsSync(path.join(pkgDir, "pnpm-workspace.yml"))
-    ) {
-      return true;
-    }
-
-    let parsed: { workspaces?: unknown };
-    try {
-      parsed = JSON.parse(fs.readFileSync(rootPkgPath, "utf8")) as { workspaces?: unknown };
-    } catch {
-      return true;
-    }
-    const rawWorkspaces = Array.isArray(parsed.workspaces)
-      ? parsed.workspaces
-      : parsed.workspaces &&
-          typeof parsed.workspaces === "object" &&
-          Array.isArray((parsed.workspaces as { packages?: unknown }).packages)
-        ? (parsed.workspaces as { packages: unknown[] }).packages
-        : null;
-    if (!rawWorkspaces || rawWorkspaces.length === 0) return false;
-
-    for (const pattern of rawWorkspaces) {
-      if (typeof pattern !== "string") return true;
-      const trimmed = pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-      if (!trimmed || trimmed.startsWith("!")) continue;
-      if (trimmed.includes("**") || trimmed.includes("?") || trimmed.includes("[")) {
-        return true;
-      }
-      if (trimmed.endsWith("/*")) {
-        const parentRel = trimmed.slice(0, -2);
-        if (parentRel.includes("*")) return true;
-        const parentDir = path.join(pkgDir, ...parentRel.split("/"));
-        let entries: fs.Dirent[];
-        try {
-          entries = fs.readdirSync(parentDir, { withFileTypes: true });
-        } catch {
-          return true;
-        }
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const wsPkg = path.join(parentDir, entry.name, "package.json");
-          if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
-        }
-      } else if (trimmed.includes("*")) {
-        return true;
-      } else {
-        const wsPkg = path.join(pkgDir, ...trimmed.split("/"), "package.json");
-        if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
-      }
-    }
-    return false;
   }
 
   function seedSnapshotWorktree(worktreePath: string): boolean {
@@ -894,6 +805,10 @@ export function createLaneEnvironmentService({
     return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
   }
 
+  // Any command runs here, like the setup script beside it. Both come only
+  // from this machine's `local.yaml` (a lane template or the project's
+  // lane config), never from the repo, so an allowlist guarded nothing and
+  // only stopped tools it did not list (uv, pod, mise, make, …).
   async function installDependencies(
     worktreePath: string,
     deps: LaneDependencyInstallConfig[],
@@ -935,20 +850,36 @@ export function createLaneEnvironmentService({
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
       const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
-      if (
-        hotSparePool &&
-        installClass.isPure &&
-        (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd))
-      ) {
-        const relCwd = path.relative(worktreePath, cwd).split(path.sep).join("/");
-        const nodeModulesRel = relCwd && relCwd !== "." ? `${relCwd}/node_modules` : "node_modules";
-        if (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, "install")) {
+      if (hotSparePool && mayInstallNodePackages(dep.command)) {
+        const nodeModulesRel = installedDepRoot(dep.cwd);
+        const npmInstall = { ignoreScripts: installClass.ignoreScripts };
+        if (
+          nodeModulesRel &&
+          installClass.isPure &&
+          // Only npm leaves a record that shows what it installed.
+          installClass.manager === "npm" &&
+          (npmInstall.ignoreScripts || !hasInstallLifecycleScripts(cwd)) &&
+          !npmSettingsChangeInstall(cwd, worktreePath, await laneSetupProcessEnv()) &&
+          npmInstallMatchesLockfile(cwd, npmInstall) &&
+          (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, { npmInstall }))
+        ) {
           logger.info("lane_env_init.dependency_reused_from_spare", {
             laneId,
             command: commandLabel(dep.command.join(" ")),
             depRoot: nodeModulesRel,
           });
           continue;
+        }
+        // Whatever its flags: an install never starts on a copy it can't be skipped for.
+        const onlyHere = nodeModulesRel && !installMayFillOtherFolders(dep.command, cwd, worktreePath) ? nodeModulesRel : undefined;
+        try {
+          await hotSparePool.dropUnusedInstallCopies(laneId, worktreePath, onlyHere);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.warn("lane_env_init.dependency_not_started", { laneId, command: commandLabel(dep.command.join(" ")), error: reason });
+          failures.push(`${commandLabel(dep.command.join(" "))}: not started. ${reason}`);
+          // Nor is any command after it: it would run with those packages.
+          break;
         }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
@@ -1018,10 +949,15 @@ export function createLaneEnvironmentService({
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
 
-      if (hotSparePool && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest, "copy-paths"))) {
+      // The spare holds a folder from the same place in the project folder.
+      const fromSamePlace = normalizeDepRootRelPath(cp.source) === normalizeDepRootRelPath(dest);
+      if (hotSparePool && fromSamePlace && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest, "copy-paths"))) {
         logger.info("lane_env_init.copy_path_reused_from_spare", { laneId, source: cp.source, dest });
         continue;
       }
+      // Nor is a copy put on top of one that it can't be skipped for.
+      const depRoot = normalizeDepRootRelPath(dest);
+      if (hotSparePool && depRoot) await hotSparePool.dropUnusedInstallCopies(laneId, worktreePath, depRoot);
 
       if (!fs.existsSync(sourcePath)) {
         logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
@@ -1336,6 +1272,12 @@ export function createLaneEnvironmentService({
       const laneVars = buildLaneVars(lane, overrides);
       // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
       seedSnapshotWorktree(lane.worktreePath);
+      let copiesStuck: string | null = null;
+      try {
+        await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
+      } catch (error) {
+        copiesStuck = error instanceof Error ? error.message : String(error);
+      }
 
       /**
        * The steps to announce and the work each one does, planned together so
@@ -1349,6 +1291,12 @@ export function createLaneEnvironmentService({
       const planned: PlannedInitStep[] = [];
       const plan = (entry: Omit<PlannedInitStep, "phase"> & { phase?: LaneSetupStepPhase }) =>
         planned.push({ ...entry, phase: entry.phase ?? "blocking" });
+
+      if (copiesStuck) {
+        // First, and it fails: no other step may start on top of those packages.
+        const reason = copiesStuck;
+        plan({ id: "spare-packages", kind: "dependencies", label: "Clear unused packages", run: async () => reason });
+      }
 
       const unreadable = [...(options?.unreadableParts ?? [])];
       // An entry that can't be copied broke the setup only where its source exists: there it is left out and named.
