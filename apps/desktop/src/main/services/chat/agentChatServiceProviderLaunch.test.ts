@@ -391,6 +391,52 @@ describe("Cursor runs what the user picked", () => {
     }
   });
 
+  it("keeps a newer effort and a newer preset when a switch to a saved preset waits", async () => {
+    const preset = (model: string) => encodeRoutePresetId({ harness: "claude", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model });
+    const { service } = createService();
+    let waitEnds = (): void => {};
+    const prepare = vi.spyOn(harnessLaunchPrepare, "prepareHarnessLaunch").mockResolvedValue(false);
+    const waitingSwitch = async (extra: Record<string, unknown> = {}) => {
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+      prepare.mockClear().mockImplementationOnce(() => new Promise<boolean>((resolve) => { waitEnds = () => resolve(false); }));
+      const change = service.updateSession({ sessionId, presetId: preset("gpt-5.5"), ...extra });
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+      return { sessionId, change };
+    };
+    try {
+      for (const extra of [{}, { reasoningEffort: "low" }]) {
+        const { sessionId, change } = await waitingSwitch(extra);
+        await service.updateSession({ sessionId, reasoningEffort: "high" });
+        waitEnds();
+        await change;
+        expect(await service.getSessionSummary(sessionId)).toMatchObject({ provider: "claude", presetId: preset("gpt-5.5"), reasoningEffort: "high" });
+      }
+      const { sessionId, change } = await waitingSwitch();
+      await service.updateSession({ sessionId, presetId: preset("gpt-5.4") });
+      waitEnds();
+      await expect(change).rejects.toThrow("settings changed");
+      expect((await service.getSessionSummary(sessionId))?.presetId).toBe(preset("gpt-5.4"));
+    } finally {
+      prepare.mockRestore();
+      service.forceDisposeAll();
+    }
+  });
+
+  it("keeps a switch to another provider that comes while a Cursor turn waits for its list", async () => {
+    let listArrives = (): void => {};
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5" });
+    clearCursorCliModelsCache();
+    cursorModelsListMock.mockClear().mockImplementation(() => new Promise((resolve) => { listArrives = () => resolve([composer2, composer25]); }));
+    void service.sendMessage({ sessionId, text: "Go on." }).catch(() => undefined);
+    await vi.waitFor(() => expect(cursorModelsListMock).toHaveBeenCalled());
+    await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
+    listArrives();
+    expect((await waitForEvent(events, doneFor(sessionId))).event.status).toBe("interrupted");
+    expect(await service.getSessionSummary(sessionId)).toMatchObject({ provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+  });
+
   it("switches between two Cursor models while a turn that started in the wait goes on", async () => {
     let listArrives = (): void => {};
     const events: AgentChatEventEnvelope[] = [];

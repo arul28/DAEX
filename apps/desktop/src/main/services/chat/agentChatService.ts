@@ -80476,10 +80476,9 @@ export function createAgentChatService(args: {
       descriptor: resolveSessionModelDescriptor(managed.session),
     });
     const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
-    // Both wait for Cursor's list. A switch that came in that time stays: open on its model.
-    if (managed.session.provider === "cursor" && resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) {
-      return ensureCursorSdkRuntime(managed);
-    }
+    // Both wait for Cursor's list. A switch that came in that time stays: open on its model, or not at all.
+    if (managed.session.provider !== "cursor") throw new Error(CURSOR_START_STOPPED);
+    if (resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return ensureCursorSdkRuntime(managed);
     const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
     const shouldSyncSessionModel = managed.session.model !== launchModelSdkId || !managed.session.modelId;
     if (shouldSyncSessionModel) {
@@ -105919,7 +105918,8 @@ export function createAgentChatService(args: {
    */
   const applySessionUpdate = async (
     update: AgentChatUpdateSessionArgs,
-    policy: SessionUpdatePolicy & { clearCredential?: boolean },
+    /** `updateNumber`: the number that this update already has, when it runs again. */
+    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number },
   ): Promise<AgentChatUpdateSessionResult> => {
     const {
       sessionId,
@@ -105968,7 +105968,7 @@ export function createAgentChatService(args: {
       ? foldedCursorFast.configValues ?? null
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
-    const updateNumber = ++sessionUpdates;
+    const updateNumber = policy.updateNumber ?? ++sessionUpdates;
     const newest = newestUpdateOf.get(managed) ?? { model: 0, access: { update: 0, to: "" }, fields: new Map() };
     newestUpdateOf.set(managed, newest);
     const assertExpectedFallbackChain = (): void => {
@@ -106141,7 +106141,7 @@ export function createAgentChatService(args: {
       const replaced = (Object.keys(update) as UpdateField[])
         .filter((field) => update[field] !== undefined && (newest.fields.get(field) ?? 0) > updateNumber);
       if (replaced.length) {
-        return applySessionUpdate({ ...update, ...Object.fromEntries(replaced.map((field) => [field, undefined])) }, policy);
+        return applySessionUpdate({ ...update, ...Object.fromEntries(replaced.map((field) => [field, undefined])) }, { ...policy, updateNumber });
       }
     }
     // Read after that wait: another update can have changed these.
@@ -106233,8 +106233,6 @@ export function createAgentChatService(args: {
     // The chain's own move commits nothing once a newer save or a model
     // change overtook it (the checks above can wait on the Cursor SDK).
     assertExpectedFallbackChain();
-    if (touchesPermissions) newest.access = { update: updateNumber, to: accessSetBy(update) };
-    for (const field of plainFieldsSetBy(update)) newest.fields.set(field, updateNumber);
 
     // Use the same route decision for the consent check and the eventual
     // runtime teardown. A saved key or preset can stay on the current route.
@@ -106294,6 +106292,9 @@ export function createAgentChatService(args: {
         }
       }
     }
+    // Only now: a person can keep the old model on Copilot's card, and then this update sets nothing.
+    if (touchesPermissions && updateNumber > newest.access.update) newest.access = { update: updateNumber, to: accessSetBy(update) };
+    for (const field of plainFieldsSetBy(update)) newest.fields.set(field, Math.max(newest.fields.get(field) ?? 0, updateNumber));
 
     // Before the model switch below, so the reports the switch recomputes
     // describe the servers it is switching WITH. Mid-turn the replacement
@@ -106369,7 +106370,7 @@ export function createAgentChatService(args: {
       const credentialChanged = leavesCredential || joinsCredential;
       const modelChanged = providerChanged || leavesPreset || joinsPreset || credentialChanged || !sameModel;
       modelSwitched = modelChanged;
-      if (modelChanged) newest.model = updateNumber;
+      if (modelChanged) newest.model = Math.max(newest.model, updateNumber);
       leavesFreeModel = modelChanged && isAdeFreeModelId(previousModelId);
       // A model picked by a person or an agent ends the chat's fallback chain:
       // the chain was built for the model it moved away from. Its own moves
@@ -106602,7 +106603,7 @@ export function createAgentChatService(args: {
       // Apply reasoningEffort BEFORE pre-warming so the query is created
       // with the correct thinking configuration. A preset carries its own
       // level and its source model's tiers, which a chat moving onto it takes
-      // unless the update names a level of its own.
+      // unless the update names a level of its own, or a newer update set one.
       const joinsTargetPreset = joinsPreset && Boolean(nextPresetId);
       const currentPreset: PresetReasoningSettings = !joinsTargetPreset && managed.session.presetId?.trim()
         ? presetReasoningSettings(managed.session.presetId.trim())
@@ -106614,7 +106615,8 @@ export function createAgentChatService(args: {
           : {};
       const switchEffort = reasoningEffort !== undefined
         ? reasoningEffort
-        : joinsTargetPreset ? nextPreset.effort : undefined;
+        : !joinsTargetPreset ? undefined
+          : (newest.fields.get("reasoningEffort") ?? 0) > updateNumber ? managed.session.reasoningEffort ?? null : nextPreset.effort;
       // Joining a preset adopts its saved level (or clears to the runtime
       // default when it has none); an explicit update still wins over it.
       if (switchEffort !== undefined || joinsTargetPreset) {

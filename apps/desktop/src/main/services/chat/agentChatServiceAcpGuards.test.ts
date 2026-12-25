@@ -537,16 +537,16 @@ describe("Antigravity chats", () => {
     /** The list holds Neon only, and Argon too once `listArrives` runs. */
     const slowList = () => {
       const list = (...ids: string[]) => replaceDynamicAcpModelDescriptors("antigravity", ids.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
-      let listArrives = (): void => {};
+      const waiting: Array<(read: boolean) => void> = [];
       const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation((_provider, options) => options?.force
-        ? new Promise<boolean>((resolve) => { listArrives = () => { list("gemini-4-neon", "gemini-4-argon"); resolve(true); }; })
+        ? new Promise<boolean>((resolve) => { waiting.push(resolve); })
         : Promise.resolve(true));
       teardown.push(() => readList.mockRestore());
       return {
         lacksArgon: () => list("gemini-4-neon"),
         hasArgon: () => list("gemini-4-neon", "gemini-4-argon"),
         switchWaits: () => vi.waitFor(() => expect(readList.mock.calls.some(([, options]) => options?.force)).toBe(true), { timeout: 10_000 }),
-        listArrives: () => listArrives(),
+        listArrives: () => { list("gemini-4-neon", "gemini-4-argon"); for (const resolve of waiting.splice(0)) resolve(true); },
       };
     };
 
@@ -621,6 +621,21 @@ describe("Antigravity chats", () => {
       const summary = await service.getSessionSummary(sessionId);
       if (left) expect({ ...readPersistedChatState(sessionId), title: summary?.title }).toMatchObject(left);
       else expect(summary).toBeNull();
+    });
+
+    it("lets the newest access win when an older switch gives up its title to a newer one", async () => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const { service } = open();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+      const older = service.updateSession({ sessionId, modelId: argon, title: "Old name", ...yolo });
+      const newer = service.updateSession({ sessionId, modelId: argon, ...plan });
+      await switchWaits();
+      await service.updateSession({ sessionId, title: "New name" });
+      listArrives();
+      await Promise.allSettled([older, newer]);
+      expect(readPersistedChatState(sessionId)).toMatchObject({ modelId: argon, ...plan });
+      expect((await service.getSessionSummary(sessionId))?.title).toBe("New name");
     });
 
     it("keeps an agent below its own chat's access when a person lowers that in this time", async () => {

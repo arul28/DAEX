@@ -420,6 +420,17 @@ describe("Cursor SDK policy", () => {
         answer("delete", { path: outside }), answer("shell", { command: `rm ${outside}` }), answer("shell", { command: `mv src ${outside}` }),
         answer("read", { path: secret }), answer("delete", { path: secret }),
       ]).toEqual(["deny", "deny", "deny", "deny", "deny"]);
+      // A call can run in the folder that such a link names.
+      const app = path.join(root, "app");
+      fs.symlinkSync(laneRoot, app, "junction");
+      expect([
+        answer("shell", { command: `cd ${app} && npm test` }), answer("shell", { command: `cd src; git -C ${app} commit -m x` }),
+        answer("shell", { command: "npm test", workingDirectory: app }),
+      ]).toEqual(["ask", "ask", "ask"]);
+      expect([
+        answer("shell", { command: `cd ${app} && rm ${app}` }), answer("shell", { command: `cd $(rm ${app})` }), answer("shell", { command: `rm cd ${app}` }),
+        answer("shell", { command: `git -C ${app} mv src ${outside}` }), answer("shell", { command: `cd ${secret}` }), answer("shell", { command: `cd ${root}` }),
+      ]).toEqual(["deny", "deny", "deny", "deny", "deny", "deny"]);
     });
   });
 
