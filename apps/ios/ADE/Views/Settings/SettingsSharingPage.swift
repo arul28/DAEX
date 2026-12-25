@@ -174,7 +174,7 @@ struct SettingsSharingPage: View {
             disabled: running != nil,
             offlineMachineName: offlineName,
             differentProjectName: differentProjectName,
-            isPrimaryLane: syncService.laneShareLaneIsPrimary(laneId: request.laneId, laneName: request.laneLabel, loaded: nil),
+            isPrimaryLane: syncService.laneShareLaneIsPrimary(laneId: request.laneId, laneName: request.laneLabel, on: copy),
             onApprove: { role in
               guard let machine else { return }
               Task { await approve(request, role: role, on: machine) }
@@ -319,7 +319,7 @@ struct SettingsSharingPage: View {
       laneId: group.laneId,
       navigationLaneId: machine.navigationLaneId(group.laneId),
       laneName: group.laneLabel,
-      isPrimary: syncService.laneShareLaneIsPrimary(laneId: group.laneId, laneName: group.laneLabel, loaded: nil)
+      isPrimary: syncService.laneShareLaneIsPrimary(laneId: group.laneId, laneName: group.laneLabel, on: .one(machine))
     )
   }
 

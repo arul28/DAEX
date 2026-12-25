@@ -130,12 +130,7 @@ final class LanesRootModel: ObservableObject {
   /// project is open on it, its lanes go by their own ids; those of its other
   /// checkouts keep naming it.
   private func ownIds(_ kept: LanesTabRoute) -> LanesTabRoute {
-    guard sync.activeProjectId != nil, let computer = sync.focusedMachineKey else { return kept }
-    func own(_ laneId: String) -> String {
-      guard let remote = workParseRemoteLaneId(laneId), remote.machineKey == computer,
-            !sync.isLaneOfOtherCheckout(laneId) else { return laneId }
-      return remote.laneId
-    }
+    func own(_ laneId: String) -> String { sync.ownLaneId(laneId) ?? laneId }
     var next = kept
     next.laneId = kept.laneId.map(own)
     next.diff = kept.diff.map { diff in
@@ -149,6 +144,23 @@ final class LanesRootModel: ObservableObject {
       )
     }
     return next
+  }
+
+  /// The computer has told which copies it has (`SyncService.ownLaneId`): the
+  /// open lane goes by its own id from now on.
+  func takeOwnIds() {
+    let own = ownIds(route)
+    guard own != route else { return }
+    // A typed diff is kept by its lane's id.
+    if own.diff != route.diff { dropDiffDraft() }
+    adeWithoutAnimation { route = own }
+    forgetRestoredLaneIfGone()
+  }
+
+  /// A restored lane names the focused computer, which has not told yet whether
+  /// it is the open project's or another copy's.
+  private func isWaitingForCheckouts(of laneId: String) -> Bool {
+    workParseRemoteLaneId(laneId)?.machineKey == sync.focusedMachineKey && !sync.focusedCheckoutsAreKnown
   }
 
   /// The tab is about to be drawn and has no rows: the phone's saved ones, in
@@ -279,6 +291,7 @@ final class LanesRootModel: ObservableObject {
     guard let remote = workParseRemoteLaneId(laneId) else {
       return !hasRead || sync.laneComputerLink(nil) != .down
     }
+    if isWaitingForCheckouts(of: laneId) { return sync.laneComputerLink(laneId) != .down }
     guard remoteLanes.hasRead else { return true }
     switch sync.laneComputerLink(laneId) {
     case .coming: return true
@@ -288,6 +301,7 @@ final class LanesRootModel: ObservableObject {
   }
 
   private func computerHasSentLanes(with laneId: String) -> Bool {
+    if isWaitingForCheckouts(of: laneId) { return false }
     if workParseRemoteLaneId(laneId) != nil { return remoteLanes.hasAnswered(without: laneId, sync: sync) }
     // A lane made since the rows were sent is in the computer's roster first.
     let roster = sync.activeProject.flatMap { sync.rosterProject(for: $0) }
