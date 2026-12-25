@@ -29,6 +29,7 @@ import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expect
 import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
 import { BACKGROUND_JOB_PARAM, backgroundJobFingerprint, createBackgroundActionJobs } from "./backgroundActionJobs";
+import { runClientRequest } from "../../desktop/src/main/services/runtime/callerScope";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -6828,7 +6829,9 @@ export function createMultiProjectRpcRequestHandler(
         key: `${projectId}\u0000${jobId}`,
         fingerprint: backgroundJobFingerprint(actionDomain, actionName, actionArgs),
         waitMs: Number((jobParam as { waitMs?: unknown }).waitMs) || 0,
-        start: () => jobEntry.handler({ ...request, params: jobless as typeof forwardedParams }),
+        // No signal: the caller follows the job by its id, so a link that
+        // drops in the first call must not stop it.
+        start: () => runClientRequest(null, () => jobEntry.handler({ ...request, params: jobless as typeof forwardedParams })),
       });
       if (outcome.state === "running") {
         return { ok: true, domain: actionDomain, action: actionName, result: null, backgroundJob: { id: jobId, state: "running" } };

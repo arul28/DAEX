@@ -1009,7 +1009,7 @@ export function createAndroidStreamHub() {
       const device = devices.get(serial);
       if (!device) return false;
       await waitForTouchVideo(device);
-      return devices.get(serial) === device && geometry(device) !== null;
+      return devices.get(serial) === device && geometry(device) !== null && Boolean(device.session?.control.isOpen());
     },
 
     /**

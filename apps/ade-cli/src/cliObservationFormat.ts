@@ -533,7 +533,7 @@ export function formatAppleAction(value: unknown, action: string): string {
   const lines = formatActionAnswerLines(result, {
     action: asString(result.action) ?? action,
     resolved,
-    ...(result.ok === false && !resolved ? { noElement: "no element matched; nothing was sent" } : {}),
+    ...(result.ok === false && !resolved ? { noElement: "no element matched" } : {}),
     fallbackEffect: { status: "not_checked", reason: IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON },
   });
   return [

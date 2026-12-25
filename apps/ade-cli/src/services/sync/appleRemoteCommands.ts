@@ -1,5 +1,5 @@
 import type { SyncRemoteCommandAction, SyncRemoteCommandPolicy } from "../../../../desktop/src/shared/types/sync";
-import { expoPreviewId, isAppleLaneDeviceOrigin, newestExpoServer, type AppleLaneDeviceOrigin } from "../../../../desktop/src/shared/types/iosSimulator";
+import { expoPreviewId, isAppleLaneDeviceOrigin, newestExpoServer, type AppleLaneDeviceOrigin, type IosSimulatorElementQuery } from "../../../../desktop/src/shared/types/iosSimulator";
 import { isAllowedAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import { markFeatureFound } from "../../../../desktop/src/main/services/onboarding/featureFound";
@@ -119,8 +119,7 @@ export type AppleDeviceRemoteService = {
     laneId?: string | null;
     deviceUdid?: string | null;
     chatSessionId?: string | null;
-    ref?: string;
-    label?: string;
+    query: IosSimulatorElementQuery;
     noRecord?: boolean | null;
   }): Promise<{ ok: boolean; message?: string | null }>;
   openUrl(args: {
@@ -819,14 +818,22 @@ export function createAppleRemoteCommandHandlers(deps: {
             });
             return { ok: true };
           case "tap-element": {
+            // The web client sends the query as the desktop app builds it.
+            const named = isRecord(payload.query) ? payload.query : payload;
             const tapped = await service.tapElement({
               laneId,
               deviceUdid,
               chatSessionId,
               // The element tap takes no source: a person's tap never starts a recording.
               noRecord: true,
-              ...(asString(payload.ref) ? { ref: asString(payload.ref)! } : {}),
-              ...(asString(payload.label) ? { label: asString(payload.label)! } : {}),
+              query: {
+                ref: asString(named.ref),
+                identifier: asString(named.identifier),
+                label: asString(named.label),
+                text: asString(named.text),
+                role: asString(named.role),
+                index: asNumber(named.index),
+              },
             });
             // A miss or a covered element is an answer, not an error: nothing was tapped.
             return tapped.ok ? { ok: true } : { ok: false, message: tapped.message ?? "The element was not tapped." };

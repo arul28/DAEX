@@ -222,6 +222,16 @@ final class InputPacingAndEffectTests: XCTestCase {
             XCTAssertTrue(long.joined().allSatisfy { (24...676).contains($0.x) && (96...436).contains($0.y) })
         }
         XCTAssertEqual(ScrollDrag.plan(deltaX: 0, deltaY: 0, anchor: nil, metrics: duo).count, 0)
+
+        // The finger lands on the anchor, on the sheet and not on the map
+        // behind it, and a scroll the panel is too short for takes more strokes.
+        for deltaY in [-300.0, -1_200] {
+            let sheet = ScrollDrag.plan(deltaX: 0, deltaY: deltaY, anchor: DevicePoint(x: 350, y: 300), metrics: duo)
+            XCTAssertTrue(sheet.allSatisfy { $0[0] == DevicePoint(x: 350, y: 300) })
+            XCTAssertEqual(travel(sheet).y, -deltaY / 3, accuracy: 0.01)
+        }
+        // A short scroll still moves further than a tap may.
+        XCTAssertGreaterThan(-travel(ScrollDrag.plan(deltaX: 0, deltaY: 24, anchor: nil, metrics: duo)).y, 10)
     }
 
     func testAdvanceIndexDropsStaleIntermediateMovesButNeverFinalPoint() {

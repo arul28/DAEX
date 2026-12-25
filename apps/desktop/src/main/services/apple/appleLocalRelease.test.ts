@@ -438,9 +438,11 @@ describe("apple release --dry-run preflight", () => {
     const login = "/Users/me/Library/Keychains/login.keychain-db";
     const [ci, plain] = ["ci-signing.keychain-db", "notes.keychain-db"].map((name) => path.join(root, name));
     for (const file of [ci!, plain!]) fs.writeFileSync(file, "");
+    // On a drive that is not mounted now.
+    const away = path.join(root, "my $keys.keychain-db");
     const run: AppleLocalReleaseDeps["run"] = async (command, args) => {
       if (command === "security") {
-        if (args[0] === "list-keychains") return { stdout: [ci, login, plain].map((file) => `    "${file}"\n`).join(""), stderr: "" };
+        if (args[0] === "list-keychains") return { stdout: [ci, away, login, plain].map((file) => `    "${file}"\n`).join(""), stderr: "" };
         return { stdout: args.includes(ci!) ? `  1) ${"A".repeat(40)} "Apple Distribution: Demo (TEAM123456)"\n     1 valid identities found\n` : "     0 valid identities found\n", stderr: "" };
       }
       if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
@@ -451,7 +453,7 @@ describe("apple release --dry-run preflight", () => {
       return { stdout: "Xcode 27.0\n", stderr: "" };
     };
     // The list is replaced whole: the command keeps every keychain but the CI one.
-    const advice = `security list-keychains -d user -s "${login}" "${plain}"`;
+    const advice = `security list-keychains -d user -s "${root}/my \\$keys.keychain-db" "${login}" "${plain}"`;
     const dry = await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { run }));
     const line = dry.checks?.find((entry) => entry.id === "signingKeychain");
     expect(line?.status).toBe("warn");

@@ -404,9 +404,11 @@ windows of one app sends that record first (`makeKeyWindow(_:replacing:)`).
 value, the page shows the text but gets no `input` event, so a sign-in form
 submits an empty password. `typeInPage` gives the field the keyboard, posts keys,
 and reads the field back. A click on a web field does the same, because
-`AXPress` clicks there but gives no caret. A web page reports its scroll area,
-the page and the field as focused at one time; `keyboardFocus` takes the
-innermost one. `cua:smoke --start-screen` signs in to a page on the
+`AXPress` clicks there but gives no caret. A field that has the caret gets no
+second focus: WebKit would send it a blur first, and a name field that saves on
+blur would close before the text comes (`focus(_:in:)`). A web page reports its
+scroll area, the page and the field as focused at one time; `keyboardFocus` takes
+the innermost one, in the app that is first in the walk. `cua:smoke --start-screen` signs in to a page on the
 screen and asks its server what arrived.
 
 ### A new window is not drivable at once

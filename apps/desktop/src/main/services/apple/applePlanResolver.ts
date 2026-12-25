@@ -2023,7 +2023,7 @@ export function resolveMobilePlan(input: {
   const caveats = [...capsCaveats, "Confirm the app, signing team and TestFlight upload before running release."];
   if (blocked) caveats.unshift("Not while any readiness line is open: nothing uploads until every line is ok.");
   if (releaseBuild.length) {
-    caveats.push(`The readiness lines read the project's default app target. Run the release command with --dry-run in place of --upload first: it checks ${releaseBuild.join(" ")} itself.`);
+    caveats.push(`The readiness lines read the project's default app target. Run the release command with --dry-run in place of --upload first. On a Mac it checks ${releaseBuild.join(" ")} itself; a cloud release checks that only in its build.`);
   } else {
     caveats.push("This builds the default scheme with the Release configuration. If the app ships from another one, plan again with --scheme <name> --configuration <name>.");
   }

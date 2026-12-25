@@ -1,5 +1,5 @@
 import type { IosScreenElement } from "../../../shared/types/iosSimulator";
-import { isUnplacedElement } from "./iosSemanticActions";
+import { isEditableField, isUnplacedElement } from "./iosSemanticActions";
 
 /** Controls that answer a tap themselves, wherever on them it falls. */
 const PRESS_ROLE_RE = /button|link|tabitem|menuitem|switch|toggle|checkbox|radio|segment|popup/iu;
@@ -14,6 +14,9 @@ const FRAME_SLACK = 2;
 
 const hasRole = (element: IosScreenElement, pattern: RegExp): boolean =>
   [element.role, element.elementType].some((value) => Boolean(value && pattern.test(value.trim())));
+
+/** Whether an element answers a tap itself. */
+export const isPressControl = (element: IosScreenElement): boolean => hasRole(element, PRESS_ROLE_RE);
 
 const labelOf = (element: IosScreenElement): string =>
   (element.label ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -65,7 +68,8 @@ const sameBranch = (a: IosScreenElement, b: IosScreenElement): boolean =>
  * words are the target's own. When one frame holds the other, the two can be
  * a row and its own button, so that counts only between two controls that each
  * answer a tap themselves. A bar that holds the target can be the target's own
- * unless the snapshot shows the target outside it; a key never holds a target.
+ * unless the snapshot shows the target outside it, and so can a button that
+ * holds a field; a key never holds a target.
  */
 export function coveringElement(
   target: IosScreenElement,
@@ -100,5 +104,6 @@ export function coveringElement(
     && frameHolds(hit.frame, element.frame));
   if (inTree && sameBranch(inTree, target)) return null;
   if (isKey || !nested(hit, target)) return hit;
-  return (isBar ? inTree : targetPresses) ? hit : null;
+  if (isBar) return inTree ? hit : null;
+  return targetPresses || (inTree && isEditableField(target) && frameHolds(hit.frame, target.frame)) ? hit : null;
 }

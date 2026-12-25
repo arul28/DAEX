@@ -2173,7 +2173,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // No phone runs: why the newest one ended (`recent` is newest first).
       const lastEndReason = state.phone?.state === "ended" ? state.phone.endReason
         : !state.phone && slot === CLOUD_PHONE_DEFAULT_SLOT ? state.recent?.[0]?.ended ?? null : null;
-      const lastStoppedWhy = lastEndReason ? cloudPhoneEndWords(lastEndReason, cloudPhoneIdleMinutesOf(state.phone)) : null;
+      const lastStoppedWhy = lastEndReason ? cloudPhoneEndWords(lastEndReason, state.phone ? cloudPhoneIdleMinutesOf(state.phone) : null) : null;
       const latestHeld = heldFor(slot);
       // A Duo's posture as this brain last folded it (it boots closed); null for any other model.
       const fold = state.phone && state.phone.state !== "ended" && state.phone.device === "iphone-duo"

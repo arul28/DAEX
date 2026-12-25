@@ -658,6 +658,7 @@ Behavior worth knowing:
 - A foldable takes no wheel events, so its scroll is a finger drag
   (`ScrollDrag`): one stroke or more inside the safe area, each slowed to a
   stop. The list moves by about the distance asked for and does not glide on.
+  With an anchor, each stroke starts there, so the view under it scrolls.
 - A build or a release stops as stuck only after 15 minutes with no output and
   no CPU use. A large link step prints nothing for a long time, but it works.
 - `test` passes `-collect-test-diagnostics never`: Xcode otherwise collects a
@@ -856,7 +857,9 @@ for the next.
   `tap-element` refuses them with the point to tap.
 - A miss sends nothing, also with the keyboard open: the message says that the
   keyboard can hide the element. When the element is there, DAEX closes the
-  keyboard first, only at a point that no control claims, and `effect` says so.
+  keyboard first, only at a point that no control claims. `effect` says so when
+  the action then stops before its own touch, and `message` says when the
+  keyboard stayed open, because the app can use the touch to close it.
 - The helper's walk stops at 500 elements, depth 80, 600 grid probes
   (`truncated: true`).
 - A miss names the closest match's field and the flag that queries it.

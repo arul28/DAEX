@@ -23,7 +23,7 @@ Run before starting a simulator, picking a Mac, spending Cloud iPhone credits, o
 - **Cost/setup questions:** omit `--ask` and reply in 2–3 plain sentences (what it does, cost, time). Use plain words ("virtual iPhone", "install link", "Apple's TestFlight app", "your Apple developer account"); never expose lanes, paths, or device IDs.
 - For preview and test, use `--target here` or `--target "<Mac>"` when the person named a machine. The person's own pick wins over it.
 - **Shipping checklist:** `ship` lists missing TestFlight requirements (Apple account, bundle ID, ASC app, export compliance, icon). A "Fix it for me" click approves that one change only — run its steps, then re-run `apple plan ship --ask`.
-- **Another scheme or configuration:** `apple plan ship --scheme "<name>" --configuration <name> --ask`. Without them the release archives the default scheme with `Release`. Run the printed release command with `--dry-run` in place of `--upload` first: it checks that scheme.
+- **Another scheme or configuration:** `apple plan ship --scheme "<name>" --configuration <name> --ask`. Without them the release archives the default scheme with `Release`. Run the printed release command with `--dry-run` in place of `--upload` first: on a Mac it checks that scheme (a cloud release checks it only in its build).
 - **Executing steps:** replace `argv[0]` (`daex`) with `"$DAEX_CLI_PATH"` and preserve workspace, device, machine, and slot flags. A one-time destination needs no `devices use`. A sleeping Cloud Mac bills once awake — check `daex cloud status --text`.
 
 ## 2. App roots, scaffolding & standalone folders

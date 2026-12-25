@@ -38,7 +38,8 @@ export class StalledCommandError extends Error {
   /** Why it was stopped, for a caller that writes its own message. */
   readonly reason: string;
 
-  constructor(command: string, quietMs: number, busy: boolean) {
+  /** `busy`: it still used the processor, so it did not wait for an answer. */
+  constructor(command: string, quietMs: number, readonly busy: boolean) {
     const reason = `printed nothing for ${Math.round(quietMs / 60_000)} minutes${busy ? "" : " and used no processor time"}`;
     super(`Command failed: ${command}\nIt ${reason}, so ${BRAND.NAME} stopped it as stuck.`);
     this.reason = reason;

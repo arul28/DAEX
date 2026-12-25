@@ -385,6 +385,7 @@ async function releaseStageFailure(
   logPath: string,
   deps: Pick<AppleLocalReleaseDeps, "logger" | "run">,
   teamId: string | null,
+  signal: AbortSignal,
 ): Promise<AppleLocalReleaseError> {
   const failure = error as { stdout?: unknown; stderr?: unknown };
   const output = [error instanceof Error ? error.message : String(error), failure?.stderr, failure?.stdout]
@@ -406,11 +407,13 @@ async function releaseStageFailure(
   }
   const text = `${output}\n${diagnostic}`;
   const message = error instanceof StalledCommandError
-    // codesign waits with no output while macOS asks for the keychain password.
-    ? `The ${stage} ${error.reason}, so ${BRAND.NAME} stopped it. Look at that Mac's screen: a keychain question that waits for an answer stops a release like this. Answer it with "Always Allow", then release again.`
+    ? `The ${stage} ${error.reason}, so ${BRAND.NAME} stopped it. ${error.busy
+      ? "The end of the log shows the step that did not finish."
+      // codesign waits with no output while macOS asks for the keychain password.
+      : `Look at that Mac's screen: a keychain question that waits for an answer stops a release like this. Answer it with "Always Allow", then release again.`}`
     : SIGNING_KEY_UNUSABLE.test(text)
       // Read now: the failure is the moment to see which keychains Xcode could take.
-      ? signingKeyFailure(await readSigningKeychains({ run: deps.run, teamId }))
+      ? signingKeyFailure(await readSigningKeychains({ run: deps.run, teamId, signal }).catch(() => null))
       : diagnoseAppleReleaseError(text, stage);
   return new AppleLocalReleaseError(
     [message, diagnostic && !message.includes(diagnostic) ? diagnostic : "", `Full log: ${logPath}`].filter(Boolean).join("\n"),
@@ -1636,7 +1639,7 @@ async function runAppleLocalReleaseSerialized(
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        throw await releaseStageFailure(error, "archive", archiveLogPath, deps, teamId);
+        throw await releaseStageFailure(error, "archive", archiveLogPath, deps, teamId, runSignal);
       } finally {
         if (releaseArchiveGate) {
           const release = releaseArchiveGate;
@@ -1687,7 +1690,7 @@ async function runAppleLocalReleaseSerialized(
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        throw await releaseStageFailure(error, "export", exportLogPath, deps, teamId);
+        throw await releaseStageFailure(error, "export", exportLogPath, deps, teamId, runSignal);
       } finally {
         if (releaseExportGate) {
           const release = releaseExportGate;

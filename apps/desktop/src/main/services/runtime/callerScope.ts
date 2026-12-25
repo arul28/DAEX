@@ -108,7 +108,9 @@ export function callerSignal(): AbortSignal | null {
 /**
  * Aborts when the client that sent the request is gone or stopped waiting, also
  * inside a write, where `callerSignal` is null. Only for work whose one use is
- * its answer: stopping it must leave nothing half done.
+ * its answer: stopping it must leave nothing half done. Null for a phone's or
+ * web tab's write: that client can lose its socket, come back and ask for the
+ * same command's outcome (`handleCommandEnvelope`), so it is never "gone".
  */
 export function requestSignal(): AbortSignal | null {
   return currentCallerScope()?.request ?? null;

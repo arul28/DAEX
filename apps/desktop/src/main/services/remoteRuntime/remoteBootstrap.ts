@@ -40,6 +40,7 @@ import { markExpected } from "../../../shared/expectedError";
 import { captureError } from "../../../shared/sentry/capture";
 import { RUNTIME_SERVICE_START_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { connectSshWithRoute, execSsh, execSshWithInput, openSshRuntimeTransport, type ConnectedSshRoute, type OpenSshResolvedConfig } from "./sshTransport";
+import { IOS_SIMULATOR_RUN_TESTS_TIMEOUT_MS } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { routeKey } from "./routeUtils";
 import { ACCOUNT_PROJECT_ID_PATTERN } from "../../../shared/accountProject";
 import { syncEndpointForHost } from "./pairedRuntimeRoutes";
@@ -1966,10 +1967,17 @@ function runtimeAttemptDetail(args: {
   return `${args.layout.homeDirName} [${args.phase}]: ${runtimeErrorMessage(args.error)}`;
 }
 
+/**
+ * The relay on the other computer waits as long as this side's longest call
+ * (`xcodebuild test`). On its 10-minute default it gave up first, and the
+ * cancel it sends then stopped the test run.
+ */
+const RELAY_REQUEST_TIMEOUT_MS = IOS_SIMULATOR_RUN_TESTS_TIMEOUT_MS;
+
 function remoteRuntimeRpcCommand(layout: RemoteRuntimeLayout, runtimeEnvPrefix: string, binaryExpr: string): string {
   // Use the channel's explicit socket so a freshly uploaded helper CLI does not
   // treat the desktop-owned brain as a build-hash mismatch and recycle it.
-  return `${runtimeEnvPrefix}${binaryExpr} --socket ${layout.socketExpr} rpc --stdio`;
+  return `${runtimeEnvPrefix}${binaryExpr} --socket ${layout.socketExpr} --timeout-ms ${RELAY_REQUEST_TIMEOUT_MS} rpc --stdio`;
 }
 
 function platformDeviceName(): string {
@@ -2496,7 +2504,7 @@ export function windowsRuntimeRpcCommand(args: {
 }): string {
   const commandArgs = args.pairDevice
     ? "'--json', 'sync', 'pair-device', '--json-stdin'"
-    : "'rpc', '--stdio'";
+    : `'--timeout-ms', '${RELAY_REQUEST_TIMEOUT_MS}', 'rpc', '--stdio'`;
   return windowsPowerShellCommand(String.raw`
 $ErrorActionPreference = 'Stop'
 ${windowsRuntimeEnvironmentScript(args)}

@@ -16,8 +16,9 @@ the same as `failures: [{test, file, line, message}]`. An XCTest name there
 `Target/Class` and `Target` for wider filters. The first part is the test
 target, not a suite name.
 
-Stop the command to stop the run: DAEX ends `xcodebuild` with it. A run is
-stopped as stuck only after a long time with no output and no CPU use.
+Stop the command to stop the run: DAEX ends `xcodebuild` with it. A run stops
+by itself after 30 minutes. For a longer suite, pass `--timeout-ms` (2 hours at
+most).
 
 A test that crashes, exits the process or hits its time allowance counts as
 failed: `12 run, 6 failed (4 crashed)`. `--json` has the number as

@@ -145,7 +145,10 @@ extension DriverRuntime {
                 return ["resolvedIndex": .int(record.index)]
             }
             do {
-                try accessibility.click(element, record: record, makeKeyWindow: { [self] in makeKeyWindow(of: record) })
+                try accessibility.click(
+                    element, record: record,
+                    makeKeyWindow: isAppActive(record.pid) ? nil : { [self] in makeKeyWindow(of: record) }
+                )
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
                 // No press action at all, as on a custom-drawn view or a web
                 // group: click where it is drawn instead. Its answer, or its
@@ -186,8 +189,8 @@ extension DriverRuntime {
             return ["resolvedIndex": .int(record.index)]
         case "setValue":
             let (element, record) = try resolve(laneId: laneId, payload: payload)
-            if ObservedElement.typedRoles.contains(record.role), AccessibilityDriver.isInWebKitPage(element) {
-                // A page never hears of a value set this way; see `isInWebKitPage`.
+            if ObservedElement.typedRoles.contains(record.role), AccessibilityDriver.webKitPage(of: element) != nil {
+                // A page never hears of a value set this way; see `webKitPage`.
                 try accessibility.type(
                     element, record: record, text: payload["value"]?.stringValue ?? "", clear: true,
                     makeKeyWindow: { [self] in makeKeyWindow(of: record) }

@@ -30,7 +30,7 @@ extension DriverRuntime {
         guard let windowId = record.windowId, !isAppActive(record.pid) else { return }
         backgroundInput.makeKeyWindow(
             BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame),
-            replacing: accessibility.focusedWindow(pid: record.pid).flatMap(AXWindowBridge.windowId(of:))
+            replacing: accessibility.keyWindowId(pid: record.pid)
         )
     }
 

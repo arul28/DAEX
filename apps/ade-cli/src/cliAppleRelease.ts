@@ -306,6 +306,7 @@ export function cloudReleaseDryRunResult(input: {
   bundleIdFlag: string | null;
   teamIdFlag: string | null;
   buildNumberFlag?: string | null;
+  schemeFlag?: string | null;
   configurationFlag?: string | null;
   xcodeFlag?: string | null;
   /** Apple's read-only answer for the bundle ID (`lookupAscAppRecord`); null when it wasn't asked. */
@@ -338,6 +339,9 @@ export function cloudReleaseDryRunResult(input: {
         : isPlaceholderBundleId(bundleId)
           ? { label: "Bundle ID", status: "fail", detail: `${bundleId} is a starter placeholder. Pick your own bundle ID before releasing.` }
           : { label: "Bundle ID", status: "pass", detail: bundleId });
+  if (input.schemeFlag) {
+    checks.push({ label: "Scheme", status: "skip", detail: `${input.schemeFlag}: not checked here. The cloud build stops when the app has no scheme of this name.` });
+  }
   if (input.configurationFlag && !CLOUD_BUILD_CONFIGURATION.test(input.configurationFlag)) {
     checks.push({ label: "Configuration", status: "fail", detail: `${input.configurationFlag}: a build configuration's name (Debug, Release, or the project's own): letters, digits, _ or -.` });
   }

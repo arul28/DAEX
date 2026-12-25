@@ -210,6 +210,7 @@ const CLOUD_PHONE_END_REASONS: Readonly<Record<string, string>> = {
   credit: `${BRAND.CLOUD_NAME} could not keep it running.`,
   crashed: "It crashed.",
   no_capacity: "No cloud iPhone was free.",
+  phone_server_exited: "The phone's own server stopped working. Start it again.",
 };
 
 /** Why an ended phone ended, as one sentence (the pane's strip, the phone's sheet). */

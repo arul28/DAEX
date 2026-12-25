@@ -1193,6 +1193,10 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
       const field = makeElement({ id: "accessibility:0.4", role: "TextField", label: "Email", value: "", frame: at(410, 60) });
       expect(await run(field, pinned, false, { act: "fill" })).toMatchObject({ ok: false, tapped: [], typed: [] });
       expect(await run(field, pinned, true, { act: "fill" })).toMatchObject({ scrolled: 1, typed: ["ada@example.com"] });
+      // A button over the whole field, in its place or larger, that the tree keeps apart from it.
+      for (const frame of [at(412, 56), at(380, 120)]) {
+        expect(await run(field, { ...pinned, frame }, false, { act: "fill" })).toMatchObject({ ok: false, tapped: [], typed: [] });
+      }
       const cleared = await run(row, pinned, true);
       expect(cleared).toMatchObject({ ok: true, scrolled: 1 });
       expect(cleared.tapped).toHaveLength(1);
@@ -1251,6 +1255,11 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     expect(await hub.tapElement({ query: { label: "Save" } }))
       .toMatchObject({ ok: false, effect: { reason: "the keyboard was closed, and nothing else was sent" } });
     expect(interactions).toEqual([{ kind: "tap", detail: "120,115" }]);
+
+    // No free point to close it at: the app can use the tap itself for that.
+    const row = makeElement({ role: "Button", label: "Row 2", frame: { x: 0, y: 0, width: 390, height: 400 } });
+    queueSnapshots([makeSnapshot([row, keyboard])]);
+    expect(await hub.tapElement({ query: { label: "Row 2" } })).toMatchObject({ ok: true, message: expect.stringMatching(/keyboard was open/i) });
   });
 
   // Shapes captured from SwiftUI on iOS 27: a Toggle is one CheckBox the width

@@ -59,9 +59,12 @@ final class AccessibilityDriverTests: XCTestCase {
     /// Text with no target went to the scroll area of a clicked page, which
     /// took the caret away, or to the other window of the same app.
     func testKeysGoToTheInnermostFocusOfTheKeyWindow() {
-        func element(_ index: Int, _ role: String, in parent: Int?, window: CGWindowID, focused: Bool) -> ObservedElement {
+        func element(
+            _ index: Int, _ role: String, in parent: Int?, window: CGWindowID, focused: Bool, pid: pid_t = 0
+        ) -> ObservedElement {
             var element = observedElement(role: role)
             (element.index, element.parentIndex, element.windowId, element.focused) = (index, parent, window, focused)
+            element.pid = pid
             return element
         }
         let records = [
@@ -73,11 +76,23 @@ final class AccessibilityDriverTests: XCTestCase {
             element(5, kAXGroupRole, in: 4, window: 2, focused: false),
             element(6, kAXTextFieldRole, in: 5, window: 2, focused: true),
         ]
-        XCTAssertEqual(ObservedElement.keyboardFocus(in: records, keyWindows: [0: 2]), 6)
-        XCTAssertEqual(ObservedElement.keyboardFocus(in: records, keyWindows: [0: 1]), 1)
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: records) { _ in 2 }, 6)
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: records) { _ in 1 }, 1)
         // A key window that the lane does not see changes nothing.
-        XCTAssertEqual(ObservedElement.keyboardFocus(in: records, keyWindows: [0: 9]), 1)
-        XCTAssertNil(ObservedElement.keyboardFocus(in: records, pid: 7))
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: records) { _ in 9 }, 1)
+        XCTAssertNil(ObservedElement.keyboardFocus(in: records, pid: 7) { _ in 2 })
+
+        // The app in front of the walk keeps the text, and so does its sheet:
+        // a secret must not go to another app or to the window behind.
+        let otherApp = [element(0, kAXTextFieldRole, in: nil, window: 5, focused: true, pid: 3)]
+            + records.map { element($0.index + 1, $0.role, in: $0.parentIndex.map { $0 + 1 }, window: $0.windowId!, focused: $0.focused) }
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: otherApp) { $0 == 0 ? 2 : nil }, 0)
+        let sheet = [
+            element(0, kAXSheetRole, in: nil, window: 3, focused: false),
+            element(1, kAXTextFieldRole, in: 0, window: 3, focused: true),
+            element(2, kAXTextAreaRole, in: nil, window: 1, focused: true),
+        ]
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: sheet) { _ in 1 }, 1)
     }
 
     func testMenuTypeRolesKeepAXShowMenu() {

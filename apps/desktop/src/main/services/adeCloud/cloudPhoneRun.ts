@@ -50,10 +50,11 @@ export function cloudPhoneCallerChat(args: unknown): string | null {
   return typeof id === "string" && id.trim() ? id.trim() : null;
 }
 
-/** Why a phone ended, as a chat or `daex apple status` reads it. */
-export function cloudPhoneEndWords(reason: string | null, idleMinutes: number): string {
-  if (reason === "idle") return `nothing used it for ${idleMinutes} minutes`;
-  if (reason === "on_its_own") return `nothing used it for ${idleMinutes} minutes, or it reached its session time limit`;
+/** Why a phone ended, as a chat or `daex apple status` reads it. `idleMinutes` is null when the phone's own limit is not known. */
+export function cloudPhoneEndWords(reason: string | null, idleMinutes: number | null): string {
+  const idle = `nothing used it for ${idleMinutes === null ? "its idle time" : `${idleMinutes} minutes`}`;
+  if (reason === "idle") return idle;
+  if (reason === "on_its_own") return `${idle}, or it reached its session time limit`;
   if (reason === "time_limit") return "it reached its session time limit";
   if (reason === "spend_cap" || reason === "minutes_used" || reason === "stop_at") return "this period's credits ran out";
   if (reason === "stopped") return "it was stopped";

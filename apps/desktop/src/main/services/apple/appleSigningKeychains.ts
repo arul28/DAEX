@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { quoteShellArg } from "../../../shared/shell";
 import type { AppleReleasePreflightCheck } from "../../../shared/types/iosSimulator";
 import type { AppleReleaseRunCommand } from "./appleLocalRelease";
 
@@ -20,7 +21,7 @@ const IOS_IDENTITY = /^(?:Apple|iPhone) (?:Development|Developer|Distribution)\b
 const OWN_KEYCHAIN = /\/Library\/Keychains\/(?:login|System)\.keychain(?:-db)?$/;
 
 type SigningKeychains = {
-  /** Every keychain on the list that is no problem: the login keychain, and any without such an identity. */
+  /** The list without `others`, in its order: the login keychain, any without such an identity, and `absent`. */
   kept: string[];
   /** Any other keychain with an identity that this release could take. */
   others: Array<{ path: string; identities: string[] }>;
@@ -28,14 +29,22 @@ type SigningKeychains = {
   absent: string[];
 };
 
-/** Null when this computer did not answer. It reads names only, and never asks for a password. */
+/**
+ * Null when this computer did not answer. It reads names only, and never asks
+ * for a password. Rejects when `signal` aborts: a keychain that was not read
+ * is not a good one.
+ */
 export async function readSigningKeychains(input: {
   run: AppleReleaseRunCommand;
   teamId: string | null;
   signal?: AbortSignal;
 }): Promise<SigningKeychains | null> {
-  const security = (args: string[]) =>
-    input.run("security", args, { timeoutMs: READ_TIMEOUT_MS, signal: input.signal }).then(({ stdout }) => stdout, () => null);
+  const security = async (args: string[]): Promise<string | null> => {
+    const stdout = await input.run("security", args, { timeoutMs: READ_TIMEOUT_MS, signal: input.signal })
+      .then((answer) => answer.stdout, () => null);
+    input.signal?.throwIfAborted();
+    return stdout;
+  };
   const list = await security(["list-keychains", "-d", "user"]);
   const listed = [...(list ?? "").matchAll(/^\s*"(.+)"\s*$/gm)].map((match) => match[1]!);
   if (listed.length === 0) return null;
@@ -45,6 +54,7 @@ export async function readSigningKeychains(input: {
       result.kept.push(keychain);
     } else if (!fs.existsSync(keychain)) {
       result.absent.push(keychain);
+      result.kept.push(keychain);
     } else {
       const found = await security(["find-identity", "-v", "-p", "codesigning", keychain]);
       const identities = [...(found ?? "").matchAll(/^\s*\d+\) [0-9A-F]+ "(.+)"/gm)]
@@ -62,8 +72,8 @@ export async function readSigningKeychains(input: {
 function removeOthersAdvice(keychains: SigningKeychains): string {
   const wait = "If a CI job on that Mac made it, wait for that job to end, then release again.";
   // The command replaces the whole list, and with nothing to keep it would empty it.
-  if (keychains.kept.length === 0) return wait;
-  const command = ["security list-keychains -d user -s", ...keychains.kept.map((keychain) => `"${keychain}"`)].join(" ");
+  if (keychains.kept.length === keychains.absent.length) return wait;
+  const command = ["security list-keychains -d user -s", ...keychains.kept.map((keychain) => quoteShellArg(keychain, { platform: "darwin" }))].join(" ");
   return `${wait} If no job needs it, take it off the search list: \`${command}\`.`;
 }
 

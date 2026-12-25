@@ -6274,10 +6274,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     callerChatSessionId: string | null = chatSessionId,
     options: { takeOver?: boolean; laneId?: string | null } = {},
   ): IosSimulatorSession | null => {
-    const runtime = resolveRuntime({
-      laneId: options.laneId,
-      chatSessionId: callerChatSessionId ?? chatSessionId,
-    });
+    const scope = { laneId: options.laneId, chatSessionId: callerChatSessionId ?? chatSessionId };
+    // The desktop's attach names no lane, and a chat that holds nothing yet
+    // names none either: it means the one running session. The owner guard
+    // below still refuses another chat's.
+    const runtime = resolveRuntime({ ...scope, laneId: (identifyRuntime(scope) ?? oneBusyRuntime())?.laneId });
     if (!runtime.activeSession) return null;
     // The caller's own chat id arrives as callerChatSessionId: for attach calls
     // it is the same as the new chatSessionId, for detach calls (chatSessionId
@@ -6487,7 +6488,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-        await shutdownInternal({ force: true }, { preserveLaunchId: launchId }).catch((error) => {
+        await shutdownInternal({ laneId: runtime.laneId, force: true }, { preserveLaunchId: launchId }).catch((error) => {
           args.logger.warn("ios_simulator.shutdown_during_force_launch_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -7889,9 +7890,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     shutdownArgs: IosSimulatorShutdownArgs = {},
     options: { preserveLaunchId?: string } = {},
   ): Promise<AppleShutdownResult> => {
-    // A chat that names no lane means the one busy lane here, unlike for a tap:
-    // the owner guard below refuses it, which says who holds the simulator.
-    const runtime = identifyRuntime(shutdownArgs) ?? oneBusyRuntime() ?? runtimeForKey("");
+    // A chat or folder that names no lane reaches the one busy lane only when
+    // another chat holds it: the owner guard below then refuses, and says who
+    // does. A simulator nobody holds is still another lane's, so without
+    // `force` or `ignoreOwnership` it is left alone.
+    const busy = oneBusyRuntime();
+    const mayReachBusy = busy?.activeSession?.chatSessionId || shutdownArgs.force || shutdownArgs.ignoreOwnership;
+    const runtime = identifyRuntime(shutdownArgs) ?? (busy && mayReachBusy ? busy : resolveRuntimeUntracked(shutdownArgs));
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
     // Without it, `daex apple shutdown` — a step in every chat's own
