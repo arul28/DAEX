@@ -86,19 +86,11 @@ extension WorkRootListScreen {
     }
   }
 
-  /// Whether a Lead lives on another machine or in a foreign project (outside
-  /// the active project's local SQLite replica) and needs a remote refresh.
-  private func leadNeedsRemoteRefresh(_ sessionId: String) -> Bool {
-    syncService.isRemoteMachineChat(sessionId: sessionId)
-      || syncService.remoteMachineChat(sessionId: sessionId) != nil
-      || syncService.localSession(id: sessionId) == nil
-  }
-
   /// Turns a regular Work chat into a DAEX Lead.
   @MainActor
   func promoteSessionToLead(_ session: TerminalSessionSummary) {
-    guard session.toolType != "t3-chat" else { return }
-    changeLead(refreshRemote: leadNeedsRemoteRefresh(session.id)) {
+    guard workCanBeLead(toolType: session.toolType) else { return }
+    changeLead {
       try await syncService.promoteToLead(sessionId: session.id, title: session.title)
     }
   }
@@ -106,7 +98,7 @@ extension WorkRootListScreen {
   /// Turns a Lead back into a regular Work chat.
   @MainActor
   func demoteSessionFromLead(_ session: TerminalSessionSummary) {
-    changeLead(refreshRemote: leadNeedsRemoteRefresh(session.id)) {
+    changeLead {
       try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
     }
   }
@@ -165,8 +157,8 @@ extension WorkRootListScreen {
       savingAsScout: $scoutLeadTarget,
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
-      onChanged: { sessionId in
-        await reloadAfterLeadChange(refreshRemote: leadNeedsRemoteRefresh(sessionId))
+      onChanged: { _ in
+        await reloadAfterLeadChange()
       },
       onDelete: deleteLead,
       onMadeScout: { Task { await reloadAfterLeadChange(refreshRemote: true) } }

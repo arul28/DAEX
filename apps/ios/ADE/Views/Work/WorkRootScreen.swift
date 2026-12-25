@@ -4604,8 +4604,8 @@ struct WorkRootListScreen: View, Equatable {
     // free of conditional closure expressions.
     let live = rest == nil
     let leadActionsAvailable = live
-      && session.toolType != "t3-chat"
-      && syncService.supportsLeadActions(sessionId: session.id)
+      && workCanBeLead(toolType: session.toolType)
+      && syncService.supportsLeadActions(sessionId: session.id, knownToolType: session.toolType)
     let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
       ? WorkSessionLeadMenuActions(
         onPromote: promoteSessionToLead,

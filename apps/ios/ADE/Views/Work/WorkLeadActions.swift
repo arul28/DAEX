@@ -1,4 +1,11 @@
 import SwiftUI
+import UIKit
+
+/// Whether a chat with `toolType` can be promoted to or managed as a Lead.
+/// T3 Chat sessions are hosted externally and cannot run DAEX Leads.
+func workCanBeLead(toolType: String?) -> Bool {
+  toolType != "t3-chat"
+}
 
 // What a Lead can be asked to do, once for every place that asks: the Work
 // list, its Leads shelf, the open chat and the chat's settings.
@@ -81,13 +88,13 @@ extension SyncService {
         ?? focusedMachineKey
       return isCloudFleetKey(key) ? key : nil
     }
-    let deletedThreadIds = Set(threads.compactMap { cloudSessionRest($0.id) == .deleted ? $0.id : nil })
+    let deletedThreadIds = Set(threads.compactMap { cloudSessionRest(for: $0) == .deleted ? $0.id : nil })
     return WorkLeadDeletePlan(
       lead: lead,
       threads: threads,
       threadCount: count,
       cloudCount: Set(cloudKeys).count,
-      leadComputerGone: cloudSessionRest(lead.id) == .deleted,
+      leadComputerGone: cloudSessionRest(for: lead) == .deleted,
       deletedThreadIds: deletedThreadIds
     )
   }
@@ -100,6 +107,15 @@ extension SyncService {
         NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
       ])
     }
+    let addedTemporaryLeadRoute = registerTemporaryLeadThreadRouteIfNeeded(plan.lead)
+    defer {
+      if addedTemporaryLeadRoute {
+        clearCrossProjectChatScope(sessionId: plan.lead.id)
+      }
+    }
+    if keepsThreads && cloudSessionRest(for: plan.lead) == .asleep {
+      try await wakeCloudComputerForChat(sessionId: plan.lead.id)
+    }
     for thread in plan.threads {
       let isChat = isChatSession(thread)
       let addedTemporaryRoute = registerTemporaryLeadThreadRouteIfNeeded(thread)
@@ -111,17 +127,17 @@ extension SyncService {
       do {
         if keepsThreads {
           // CLI threads don't take `updateChatSession`; `keepSubagents: true`
-          // on `chat.delete` keeps them from cascading with the Lead. Resting
-          // Cloud computers (asleep or deleted) keep their threads as they are
-          // without waking them and burning credits (matches desktop
+          // on `chat.delete` keeps them from cascading with the Lead. Threads
+          // on OTHER resting Cloud computers (asleep or deleted) stay as they
+          // are without waking them and burning credits (matches desktop
           // `DeleteLeadDialog.tsx`).
-          guard isChat, cloudSessionRest(thread.id) == nil else { continue }
+          guard isChat, cloudSessionRest(for: thread) == nil else { continue }
           _ = try await updateChatSession(sessionId: thread.id, spawnKind: AgentChatSpawnKind.peer.wireValue)
         } else {
-          // Only pass `permanent: true` for saved copies whose deleted Cloud
+          // Only pass `permanent: true` for saved copies whose own deleted Cloud
           // computer was called out in the warning dialog — never for live or
-          // sleeping computers.
-          let isPermanent = plan.leadComputerGone || plan.deletedThreadIds.contains(thread.id)
+          // sleeping computers, even when the Lead's own computer is gone.
+          let isPermanent = plan.permanentlyDeletesThread(thread.id)
           if isChat {
             try await deleteChatSession(sessionId: thread.id, permanent: isPermanent)
           } else {
@@ -188,10 +204,11 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
 
   var deletedThreadCount: Int { deletedThreadIds.count }
 
-  /// Whether deleting this Lead and its threads permanently destroys at least
-  /// one saved copy from a deleted DAEX Cloud computer.
-  var warnsPermanentSavedCopyLoss: Bool {
-    leadComputerGone || deletedThreadCount > 0
+  /// Whether deleting `threadId` permanently destroys a saved copy from a
+  /// deleted DAEX Cloud computer. Strictly per-thread so a deleted Lead
+  /// computer never passes `permanent: true` to threads on other Cloud computers.
+  func permanentlyDeletesThread(_ threadId: String) -> Bool {
+    deletedThreadIds.contains(threadId)
   }
 
   var id: String { lead.id }
@@ -231,6 +248,7 @@ struct WorkLeadPresentations: ViewModifier {
   private func runDelete(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) {
     guard !deletingLead else { return }
     deletingLead = true
+    UIAccessibility.post(notification: .announcement, argument: "Deleting Lead")
     Task { @MainActor in
       await onDelete(plan, keepsThreads)
       deletingLead = false
@@ -239,6 +257,7 @@ struct WorkLeadPresentations: ViewModifier {
 
   func body(content: Content) -> some View {
     content
+      .accessibilityHidden(deletingLead)
       .overlay {
         if deletingLead {
           ZStack {
@@ -260,6 +279,7 @@ struct WorkLeadPresentations: ViewModifier {
           .accessibilityLabel("Deleting Lead")
         }
       }
+      .animation(.default, value: deletingLead)
       .sheet(item: $customizing) { lead in
         WorkLeadCustomizeSheet(session: lead) {
           await onChanged(lead.id)
@@ -351,7 +371,7 @@ struct WorkLeadPromotionCard: View {
                 promoting = false
               }
             } label: {
-              buttonLabel(promoting ? "Promoting…" : "Promote to Lead")
+              buttonLabel(promoting ? "Making Lead…" : "Make Lead")
             }
             .buttonStyle(.borderedProminent)
             .disabled(!enabled || promoting)

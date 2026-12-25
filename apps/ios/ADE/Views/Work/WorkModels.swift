@@ -2065,14 +2065,16 @@ func workEntryIdsAfterLatestTurnEnd(
       if let turnId = normalizedWorkTurnId(entry.turnId), endedTurnIds.contains(turnId) {
         return ids
       }
-      if case .message(let message) = entry.payload {
-        if let turnId = normalizedWorkTurnId(message.turnId), endedTurnIds.contains(turnId) {
-          return ids
-        }
-        if message.leadUserUpdate {
-          continue
-        }
+      if case .message(let message) = entry.payload,
+         let turnId = normalizedWorkTurnId(message.turnId),
+         endedTurnIds.contains(turnId) {
+        return ids
       }
+    }
+    // `leadUserUpdate` is always a finished user-facing status update, never a
+    // live streaming turn body — even when `endedTurnIds` is empty.
+    if case .message(let message) = entry.payload, message.leadUserUpdate {
+      continue
     }
     ids.insert(entry.id)
   }

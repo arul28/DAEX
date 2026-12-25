@@ -1698,24 +1698,36 @@ final class MachineConnection {
 
   /// Updates one chat's Lead configuration in this connection's cached roster
   /// immediately after a Lead mutation succeeds, before the host's next roster
-  /// delta lands. Returns true when any row changed.
+  /// delta lands. When `ifStill` is supplied, only updates rows whose current
+  /// `lead` still matches that expected value so a failed write's rollback never
+  /// clobbers a fresher avatar or roster delta. Returns true when any row changed.
   @discardableResult
-  func applyLocalSessionLeadUpdate(sessionId: String, lead: SessionLeadConfig?) -> Bool {
+  func applyLocalSessionLeadUpdate(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    ifStill expectedLead: SessionLeadConfig?? = nil
+  ) -> Bool {
     var changed = false
     for pIndex in rosterProjects.indices {
-      if let cIndex = rosterProjects[pIndex].chats.firstIndex(where: { $0.id == sessionId }),
-         rosterProjects[pIndex].chats[cIndex].lead != lead {
-        rosterProjects[pIndex].chats[cIndex].lead = lead
-        changed = true
+      if let cIndex = rosterProjects[pIndex].chats.firstIndex(where: { $0.id == sessionId }) {
+        let current = rosterProjects[pIndex].chats[cIndex].lead
+        if let expectedLead, current != expectedLead { continue }
+        if current != lead {
+          rosterProjects[pIndex].chats[cIndex].lead = lead
+          changed = true
+        }
       }
     }
     for projectId in rosterOlderChats.keys {
       if var state = rosterOlderChats[projectId],
-         let cIndex = state.chats.firstIndex(where: { $0.id == sessionId }),
-         state.chats[cIndex].lead != lead {
-        state.chats[cIndex].lead = lead
-        rosterOlderChats[projectId] = state
-        changed = true
+         let cIndex = state.chats.firstIndex(where: { $0.id == sessionId }) {
+        let current = state.chats[cIndex].lead
+        if let expectedLead, current != expectedLead { continue }
+        if current != lead {
+          state.chats[cIndex].lead = lead
+          rosterOlderChats[projectId] = state
+          changed = true
+        }
       }
     }
     guard changed else { return false }

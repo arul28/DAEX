@@ -1985,7 +1985,9 @@ extension WorkSessionDestinationContent {
 
   /// The header's Lead avatar opens its editor, where the computer takes changes.
   var customizeLeadAction: (() -> Void)? {
-    guard chatLead != nil, syncService.supportsLeadActions(sessionId: sessionId) else { return nil }
+    guard chatLead != nil else { return nil }
+    let toolType = (session ?? initialSession)?.toolType
+    guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
     return { customizeLeadTarget = leadRow }
   }
 
@@ -2001,7 +2003,7 @@ extension WorkSessionDestinationContent {
       savingAsScout: $scoutLeadTarget,
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
-      onChanged: { _ in await refreshChatStateAfterAction(forceRemote: isRemoteOnlyChat) },
+      onChanged: { _ in await refreshChatStateAfterAction(forceRemote: false) },
       onDelete: { plan, keepsThreads in await deleteCurrentLead(plan, keepsThreads: keepsThreads) },
       // The Lead's chat is gone: leave it.
       onMadeScout: leaveDeletedChat
@@ -2011,15 +2013,16 @@ extension WorkSessionDestinationContent {
   /// What the promotion card offers; nil when there is nothing to offer.
   var leadPromotion: WorkLeadPromotionOffer? {
     let count = effectiveChatChildRoster.managed.count
-    guard count >= WorkLeadPromotionCard.threadThreshold, chatLead == nil, !personalChat,
-          (session ?? initialSession)?.toolType != "t3-chat",
-          syncService.supportsLeadActions(sessionId: sessionId) else { return nil }
+    guard count >= WorkLeadPromotionCard.threadThreshold, chatLead == nil, !personalChat else { return nil }
+    let toolType = (session ?? initialSession)?.toolType
+    guard workCanBeLead(toolType: toolType),
+          syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
     return WorkLeadPromotionOffer(title: composerChatSummary?.title ?? session?.title, threadCount: count)
   }
 
   @MainActor
   func makeLead() async {
-    guard (session ?? initialSession)?.toolType != "t3-chat" else { return }
+    guard workCanBeLead(toolType: leadRow?.toolType) else { return }
     do {
       try await syncService.promoteToLead(sessionId: sessionId, title: leadRow?.title)
       ADEHaptics.success()
@@ -2027,7 +2030,7 @@ extension WorkSessionDestinationContent {
       ADEHaptics.error()
       leadErrorMessage = error.localizedDescription
     }
-    await refreshChatStateAfterAction(forceRemote: isRemoteOnlyChat)
+    await refreshChatStateAfterAction(forceRemote: false)
   }
 
   /// A thread's lane as every list names it: the main checkout never reads "Primary".

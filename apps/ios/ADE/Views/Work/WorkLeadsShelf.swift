@@ -1,33 +1,5 @@
+import Combine
 import SwiftUI
-
-/// Urgency of a Lead and its crew, matching desktop `summarizeLeadCrew`
-/// precedence (`needsYou > running > failed`): an active crew or actionable
-/// prompt outranks an older failed child.
-enum WorkLeadUrgency: Equatable {
-  case none
-  case failed
-  case needsYou
-}
-
-func workLeadUrgency(
-  session: TerminalSessionSummary,
-  summary: AgentChatSessionSummary?,
-  crew: WorkNestedSubagentMark?,
-  now: Date = Date()
-) -> WorkLeadUrgency {
-  let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
-  let phase = canonical.phase
-  let isLeadRunning = (phase == .running || phase == .starting) && !canonical.restingOnPrWatch
-  let activeCrewCount = crew?.runningCount ?? 0
-  let atWork = isLeadRunning || activeCrewCount > 0
-  if phase == .needsYou || crew?.status == .needsYou {
-    return .needsYou
-  }
-  if (phase == .failed || crew?.status == .failed) && !atWork {
-    return .failed
-  }
-  return .none
-}
 
 /// Grok-style horizontal shelf of active Leads at the top of the Work list
 /// (both iPhone list and Duo split/board).
@@ -46,34 +18,39 @@ struct WorkLeadsShelf: View {
 
   @State private var visibleLeadIds: Set<String> = []
 
-  /// Leads currently outside the horizontal viewport that need attention
-  /// (`needsYou` or `failed`), so urgent Leads off the right (or left) edge are
-  /// never silently missed.
-  private var offscreenUrgentLeads: [(lead: TerminalSessionSummary, urgency: WorkLeadUrgency)] {
-    let defaultVisibleCount = duoCompact ? 2 : 3
-    let visible = visibleLeadIds.isEmpty
-      ? Set(leads.prefix(defaultVisibleCount).map(\.id))
-      : visibleLeadIds
-    return leads.compactMap { lead in
-      guard !visible.contains(lead.id) else { return nil }
-      let urgency = workLeadUrgency(
-        session: lead,
-        summary: chatSummaries[lead.id],
-        crew: subagentMarkByParentId[lead.id]
-      )
-      return urgency == .none ? nil : (lead, urgency)
-    }
-  }
-
   var body: some View {
     if !leads.isEmpty {
-      let offscreenUrgent = offscreenUrgentLeads
+      // Single clock & status pass shared by the off-screen pill, every tile
+      // avatar/badge, and VoiceOver labels.
+      let now = Date()
+      let statusByLeadId = Dictionary(leads.map { lead in
+        (
+          lead.id,
+          workLeadStatus(
+            session: lead,
+            summary: chatSummaries[lead.id],
+            crew: subagentMarkByParentId[lead.id],
+            now: now
+          )
+        )
+      }, uniquingKeysWith: { first, _ in first })
+      // Wait for real scroll visibility before showing an off-screen urgent
+      // pill so the first frame never flashes a guessed pill.
+      let firstVisibleIndex = leads.firstIndex(where: { visibleLeadIds.contains($0.id) })
+      let offscreenUrgent: [(index: Int, lead: TerminalSessionSummary, urgency: WorkLeadUrgency)] =
+        firstVisibleIndex == nil
+          ? []
+          : leads.enumerated().compactMap { index, lead in
+            guard !visibleLeadIds.contains(lead.id) else { return nil }
+            let urgency = statusByLeadId[lead.id]?.urgency ?? .none
+            return urgency == .none ? nil : (index, lead, urgency)
+          }
       let offscreenNeedsYou = offscreenUrgent.filter { $0.urgency == .needsYou }
       let offscreenFailed = offscreenUrgent.filter { $0.urgency == .failed }
-      let jumpTarget = offscreenNeedsYou.first?.lead ?? offscreenFailed.first?.lead
+      let jumpEntry = offscreenNeedsYou.first ?? offscreenFailed.first
 
       ScrollViewReader { scrollProxy in
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
           HStack(spacing: 6) {
             Text("Leads")
               .font(.caption.weight(.semibold))
@@ -84,35 +61,45 @@ struct WorkLeadsShelf: View {
               .font(.caption2.monospacedDigit().weight(.semibold))
               .foregroundStyle(ADEColor.textMuted)
             Spacer(minLength: 0)
-            if let jumpTarget {
+            if let jumpEntry, let firstVisibleIndex {
               let showsNeedsYou = !offscreenNeedsYou.isEmpty
+              let tint = showsNeedsYou ? ADEColor.warning : ADEColor.danger
               let count = showsNeedsYou ? offscreenNeedsYou.count : offscreenFailed.count
               let label = showsNeedsYou
                 ? "\(count) \(count == 1 ? "needs you" : "need you")"
                 : "\(count) failed"
+              let pointsLeft = jumpEntry.index < firstVisibleIndex
               Button {
                 ADEHaptics.light()
                 withAnimation(.snappy) {
-                  scrollProxy.scrollTo(jumpTarget.id, anchor: .center)
+                  scrollProxy.scrollTo(jumpEntry.lead.id, anchor: .center)
                 }
               } label: {
                 HStack(spacing: 5) {
+                  if pointsLeft {
+                    Image(systemName: "chevron.left")
+                      .font(.system(size: 9, weight: .semibold))
+                      .foregroundStyle(tint.opacity(0.8))
+                  }
                   Circle()
-                    .fill(showsNeedsYou ? ADEColor.warning : ADEColor.danger)
+                    .fill(tint)
                     .frame(width: 6, height: 6)
                   Text(label)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(showsNeedsYou ? ADEColor.warning : ADEColor.danger)
-                  Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle((showsNeedsYou ? ADEColor.warning : ADEColor.danger).opacity(0.8))
+                    .foregroundStyle(tint)
+                  if !pointsLeft {
+                    Image(systemName: "chevron.right")
+                      .font(.system(size: 9, weight: .semibold))
+                      .foregroundStyle(tint.opacity(0.8))
+                  }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
-                  (showsNeedsYou ? ADEColor.warning : ADEColor.danger).opacity(0.12),
+                  tint.opacity(0.12),
                   in: Capsule(style: .continuous)
                 )
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 .contentShape(Rectangle())
               }
               .buttonStyle(.plain)
@@ -120,6 +107,7 @@ struct WorkLeadsShelf: View {
               .accessibilityIdentifier("Work.LeadsShelf.OffscreenUrgent")
             }
           }
+          .frame(minHeight: 44)
           .padding(.horizontal, duoCompact ? 12 : 16)
 
           ScrollView(.horizontal, showsIndicators: false) {
@@ -129,6 +117,7 @@ struct WorkLeadsShelf: View {
                   session: lead,
                   chatSummary: chatSummaries[lead.id],
                   subagentMark: subagentMarkByParentId[lead.id],
+                  leadStatus: statusByLeadId[lead.id] ?? .resting,
                   isSelected: selectedSessionId == lead.id,
                   onOpen: { onOpen(lead) },
                   menuRow: { menuRow(lead) }
@@ -145,7 +134,6 @@ struct WorkLeadsShelf: View {
           }
         }
       }
-      .padding(.top, 6)
       .padding(.bottom, 8)
       .accessibilityIdentifier("Work.LeadsShelf")
     }
@@ -156,6 +144,7 @@ private struct WorkLeadShelfTile: View {
   let session: TerminalSessionSummary
   let chatSummary: AgentChatSessionSummary?
   let subagentMark: WorkNestedSubagentMark?
+  let leadStatus: WorkLeadStatus
   let isSelected: Bool
   let onOpen: () -> Void
   let menuRow: () -> WorkSessionListRow
@@ -165,22 +154,13 @@ private struct WorkLeadShelfTile: View {
     return raw.isEmpty ? "Untitled Lead" : raw
   }
 
-  private var appearance: LeadAvatarAppearance {
-    leadAvatarAppearance(session: session, summary: chatSummary, crew: subagentMark)
-  }
-
-  private var urgency: WorkLeadUrgency {
-    workLeadUrgency(session: session, summary: chatSummary, crew: subagentMark)
-  }
-
   private var workingCrewCount: Int {
     subagentMark?.runningCount ?? 0
   }
 
   var body: some View {
-    // One clock per pass, so the face, the badge and the label agree.
-    let appearance = appearance
-    let urgency = urgency
+    let appearance = leadStatus.appearance
+    let urgency = leadStatus.urgency
     return Button {
       ADEHaptics.light()
       onOpen()
@@ -245,8 +225,8 @@ private struct WorkLeadShelfTile: View {
   }
 
   private var accessibilityLabel: String {
-    let appearance = appearance
-    let urgency = urgency
+    let appearance = leadStatus.appearance
+    let urgency = leadStatus.urgency
     let status: String
     switch appearance.state {
     case .blocked: status = urgency == .failed ? "Failed" : "Needs you"
@@ -268,6 +248,7 @@ private struct WorkLeadShelfTile: View {
 struct LeadAvatarDraft: Equatable {
   private(set) var spec: LeadAvatarSpec
   private(set) var colorHex: String
+  private(set) var eyeColorHex: String?
   private(set) var material: LeadAvatarMaterial
   var prompt: String
 
@@ -283,6 +264,7 @@ struct LeadAvatarDraft: Equatable {
     self.seed = seed
     spec = resolveLeadAvatarSpec(base, seed: seed)
     colorHex = base.avatar.color
+    eyeColorHex = base.avatar.eyeColor
     material = base.avatar.material
     prompt = base.avatar.prompt ?? ""
   }
@@ -300,8 +282,9 @@ struct LeadAvatarDraft: Equatable {
     pickedSpec = true
   }
 
-  mutating func pick(colorHex: String) {
-    self.colorHex = normalizeLeadHexColor(colorHex)
+  mutating func pick(color: LeadColorPreset) {
+    self.colorHex = normalizeLeadHexColor(color.hex)
+    self.eyeColorHex = color.eyeColor.map { normalizeLeadHexColor($0, fallback: defaultLeadAvatarEyeColor) }
     pickedColor = true
   }
 
@@ -318,10 +301,7 @@ struct LeadAvatarDraft: Equatable {
     lead.avatar = LeadAvatarConfig(
       definition: pickedSpec ? spec : avatar.definition,
       color: pickedColor ? colorHex : avatar.color,
-      eyeColor: pickedColor
-        ? (leadAvatarColorPalette.first(where: { $0.hex == colorHex })?.eyeColor
-           ?? (colorHex == avatar.color ? avatar.eyeColor : nil))
-        : avatar.eyeColor,
+      eyeColor: pickedColor ? eyeColorHex : avatar.eyeColor,
       material: pickedMaterial ? material : avatar.material,
       prompt: trimmedPrompt == (base.avatar.prompt ?? "") ? avatar.prompt : trimmedPrompt,
       // The machine owns this flag; a stale `true` from here would never clear.
@@ -349,15 +329,14 @@ struct LeadAvatarDraft: Equatable {
     base = lead
     spec = resolveLeadAvatarSpec(lead, seed: seed)
     pickedSpec = false
-    if colorHex == request.colorHex {
+    if colorHex == request.colorHex && eyeColorHex == request.eyeColorHex {
       colorHex = lead.avatar.color
+      eyeColorHex = lead.avatar.eyeColor
       pickedColor = false
     }
-    if material == request.material {
+    if material == request.material || !pickedMaterial {
       material = lead.avatar.material
       pickedMaterial = false
-    } else if !pickedMaterial {
-      material = lead.avatar.material
     }
     prompt = lead.avatar.prompt ?? ""
   }
@@ -371,7 +350,10 @@ struct LeadAvatarDraft: Equatable {
     let typing = trimmedPrompt != (base.avatar.prompt ?? "")
     base = lead
     if !pickedSpec { spec = resolveLeadAvatarSpec(lead, seed: seed) }
-    if !pickedColor { colorHex = lead.avatar.color }
+    if !pickedColor {
+      colorHex = lead.avatar.color
+      eyeColorHex = lead.avatar.eyeColor
+    }
     if !pickedMaterial { material = lead.avatar.material }
     if !typing { prompt = lead.avatar.prompt ?? "" }
   }
@@ -379,21 +361,22 @@ struct LeadAvatarDraft: Equatable {
   /// `edits`, this draft as it was then, is saved as `saved`. Advances the
   /// authoritative baseline so subsequent picks never clobber prior edits or
   /// generated avatars, while preserving any newer picks tapped during the save.
-  mutating func markSaved(_ edits: LeadAvatarDraft, saved: SessionLeadConfig? = nil) {
-    if let saved { base = saved }
+  mutating func markSaved(_ edits: LeadAvatarDraft, saved: SessionLeadConfig) {
+    base = saved
     if spec == edits.spec {
       pickedSpec = false
-      if let saved { spec = resolveLeadAvatarSpec(saved, seed: seed) }
+      spec = resolveLeadAvatarSpec(saved, seed: seed)
     }
-    if colorHex == edits.colorHex {
+    if colorHex == edits.colorHex && eyeColorHex == edits.eyeColorHex {
       pickedColor = false
-      if let saved { colorHex = saved.avatar.color }
+      colorHex = saved.avatar.color
+      eyeColorHex = saved.avatar.eyeColor
     }
     if material == edits.material {
       pickedMaterial = false
-      if let saved { material = saved.avatar.material }
+      material = saved.avatar.material
     }
-    if trimmedPrompt == edits.trimmedPrompt, let saved {
+    if trimmedPrompt == edits.trimmedPrompt {
       prompt = saved.avatar.prompt ?? ""
     }
   }
@@ -424,9 +407,10 @@ struct WorkLeadEditorFields: View {
 
   @State private var category: LeadAvatarCategory?
   @State private var search = ""
-  /// Preserves an AI-drawn hex not in `leadAvatarColorPalette` for the lifetime
-  /// of the customize sheet so tapping another swatch does not permanently lose it.
-  @State private var customColorHex: String?
+  /// Preserves an AI-drawn custom swatch (body hex + eyeColor) not in
+  /// `leadAvatarColorPalette` for the lifetime of the customize sheet so
+  /// tapping another swatch does not lose it or its matching eye color.
+  @State private var customColorPreset: LeadColorPreset?
 
   init(
     seed: String,
@@ -442,7 +426,16 @@ struct WorkLeadEditorFields: View {
     self.onRegenerate = onRegenerate
     let initialHex = normalizeLeadHexColor(draft.wrappedValue.colorHex)
     let isPreset = leadAvatarColorPalette.contains(where: { $0.hex == initialHex })
-    _customColorHex = State(initialValue: isPreset ? nil : initialHex)
+    _customColorPreset = State(
+      initialValue: isPreset
+        ? nil
+        : LeadColorPreset(
+          id: "custom",
+          label: "Custom",
+          hex: initialHex,
+          eyeColor: draft.wrappedValue.eyeColorHex
+        )
+    )
   }
 
   private var hasPrompt: Bool {
@@ -454,8 +447,8 @@ struct WorkLeadEditorFields: View {
   }
 
   private var displayedColorSwatches: [LeadColorPreset] {
-    guard let customColorHex else { return leadAvatarColorPalette }
-    return [LeadColorPreset(id: "current", label: "Current", hex: customColorHex)] + leadAvatarColorPalette
+    guard let customColorPreset else { return leadAvatarColorPalette }
+    return [customColorPreset] + leadAvatarColorPalette
   }
 
   var body: some View {
@@ -470,20 +463,12 @@ struct WorkLeadEditorFields: View {
       .padding(.vertical, 4)
 
       VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 6) {
-          Text("Color")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-          if let customColorHex {
-            Text(draft.colorHex == customColorHex ? "Current (custom)" : "Current kept")
-              .font(.caption2.weight(.medium))
-              .foregroundStyle(ADEColor.textMuted)
-          }
-          Spacer(minLength: 0)
-        }
+        Text("Color")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 5), spacing: 4) {
           ForEach(displayedColorSwatches) { swatch in
-            colorButton(swatch, isCustomCurrent: swatch.id == "current")
+            colorButton(swatch, isCustom: swatch.id == "custom")
           }
         }
       }
@@ -547,7 +532,24 @@ struct WorkLeadEditorFields: View {
     .onChange(of: draft.colorHex) { _, newHex in
       let normalized = normalizeLeadHexColor(newHex)
       if !leadAvatarColorPalette.contains(where: { $0.hex == normalized }) {
-        customColorHex = normalized
+        customColorPreset = LeadColorPreset(
+          id: "custom",
+          label: "Custom",
+          hex: normalized,
+          eyeColor: draft.eyeColorHex
+        )
+      }
+    }
+    .onChange(of: draft.eyeColorHex) { _, newEyeColor in
+      let normalized = normalizeLeadHexColor(draft.colorHex)
+      if !leadAvatarColorPalette.contains(where: { $0.hex == normalized }),
+         customColorPreset?.hex == normalized {
+        customColorPreset = LeadColorPreset(
+          id: "custom",
+          label: "Custom",
+          hex: normalized,
+          eyeColor: newEyeColor
+        )
       }
     }
   }
@@ -655,7 +657,12 @@ struct WorkLeadEditorFields: View {
         LeadAvatarView(
           lead: SessionLeadConfig(
             promotedAt: "",
-            avatar: LeadAvatarConfig(definition: spec, color: draft.colorHex, material: draft.material)
+            avatar: LeadAvatarConfig(
+              definition: spec,
+              color: draft.colorHex,
+              eyeColor: draft.eyeColorHex,
+              material: draft.material
+            )
           ),
           size: 36,
           animated: false
@@ -679,18 +686,18 @@ struct WorkLeadEditorFields: View {
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 
-  private func colorButton(_ swatch: LeadColorPreset, isCustomCurrent: Bool = false) -> some View {
+  private func colorButton(_ swatch: LeadColorPreset, isCustom: Bool = false) -> some View {
     let isPicked = draft.colorHex == swatch.hex
     return Button {
       ADEHaptics.light()
-      draft.pick(colorHex: swatch.hex)
+      draft.pick(color: swatch)
       onPick()
     } label: {
       Circle()
         .fill(leadSwiftUIColor(hex: swatch.hex))
         .frame(width: 30, height: 30)
         .overlay {
-          if isCustomCurrent {
+          if isCustom {
             Image(systemName: "sparkles")
               .font(.system(size: 11, weight: .bold))
               .foregroundStyle(Color.white.opacity(0.92))
@@ -726,6 +733,10 @@ struct WorkLeadCustomizeSheet: View {
   let session: TerminalSessionSummary
   /// Something about the Lead changed: the caller's list reads it again.
   let onChanged: @MainActor () async -> Void
+  /// Observes remote fleet roster updates for this Lead directly so background
+  /// avatar drawings on non-focused machines clear `isGenerating` live while
+  /// skipping saved-copy Cloud projects (which omit `lead`).
+  private let fleetLeadPublisher: AnyPublisher<SessionLeadConfig?, Never>
 
   @State private var draft: LeadAvatarDraft
   /// Last authoritative config observed from the host (save/generate reply or
@@ -739,9 +750,29 @@ struct WorkLeadCustomizeSheet: View {
   init(session: TerminalSessionSummary, onChanged: @escaping @MainActor () async -> Void) {
     self.session = session
     self.onChanged = onChanged
-    let initial = SyncService.shared?.currentLead(sessionId: session.id) ?? session.lead
+    let service = SyncService.shared
+    let initial = service?.currentLead(sessionId: session.id) ?? session.lead
     _draft = State(initialValue: LeadAvatarDraft(lead: initial, seed: leadAvatarSeed(title: session.title, sessionId: session.id)))
     _lastSyncedLead = State(initialValue: initial)
+    if let service, let fleet = service.machineFleet {
+      let sessionId = session.id
+      self.fleetLeadPublisher = fleet.$machines
+        .map { [weak service] machines -> SessionLeadConfig? in
+          let focusedKey = service?.focusedMachineKey
+          for machine in machines where machine.machineKey != focusedKey && !machine.usesSavedProjects {
+            for project in machine.projects {
+              if let chat = project.chats.first(where: { $0.id == sessionId }) {
+                return chat.lead
+              }
+            }
+          }
+          return nil
+        }
+        .removeDuplicates()
+        .eraseToAnyPublisher()
+    } else {
+      self.fleetLeadPublisher = Empty(completeImmediately: true).eraseToAnyPublisher()
+    }
   }
 
   /// The Lead as it is now in SyncService's local DB or live fleet/hub roster.
@@ -789,10 +820,9 @@ struct WorkLeadCustomizeSheet: View {
     // Not tied to the view: closing the sheet leaves the machine drawing.
     Task {
       do {
-        if let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest) {
-          lastSyncedLead = made
-          draft.adoptGenerated(made, for: requested)
-        }
+        let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
+        lastSyncedLead = made
+        draft.adoptGenerated(made, for: requested)
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
@@ -901,6 +931,11 @@ struct WorkLeadCustomizeSheet: View {
         }
       }
       .onChange(of: live) { _, now in
+        guard let now, now != lastSyncedLead, !saving, !requesting else { return }
+        lastSyncedLead = now
+        draft.follow(now)
+      }
+      .onReceive(fleetLeadPublisher) { now in
         guard let now, now != lastSyncedLead, !saving, !requesting else { return }
         lastSyncedLead = now
         draft.follow(now)

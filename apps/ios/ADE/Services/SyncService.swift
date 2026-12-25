@@ -18054,8 +18054,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Whether the host holding `sessionId` can accept Lead promote/customize/demote commands.
   /// `work.setLead` is the only command that takes them; an older host ignores the
   /// field anywhere else, so its Lead actions stay hidden.
-  func supportsLeadActions(sessionId: String) -> Bool {
-    supportsChatRemoteAction("work.setLead", sessionId: sessionId)
+  /// Pass `knownToolType` when the caller already has the row so hot list/body
+  /// paths never hit SQLite just to re-check `toolType`.
+  func supportsLeadActions(sessionId: String, knownToolType: String? = nil) -> Bool {
+    let toolType = knownToolType
+      ?? localSession(id: sessionId)?.toolType
+      ?? remoteMachineRosterChat(sessionId: sessionId)?.toolType
+    guard workCanBeLead(toolType: toolType) else { return false }
+    return supportsChatRemoteAction("work.setLead", sessionId: sessionId)
   }
 
   /// Whether a new chat on that machine (nil: the focused one) can start as a Lead.
@@ -18097,7 +18103,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
     let baselineLocal = database.fetchSession(id: trimmedId)?.lead
-    let baselineRoster = remoteMachineRosterChat(sessionId: trimmedId)?.lead
+    let baselineRosterRow = remoteMachineRosterChat(sessionId: trimmedId)
+    let hadBaselineRosterRow = baselineRosterRow != nil
+    let baselineRoster = baselineRosterRow?.lead
     try database.updateSessionMeta(
       sessionId: trimmedId,
       lead: effectiveLead,
@@ -18132,35 +18140,57 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       )
       let authoritative: SessionLeadConfig? = effectiveClear
         ? nil
-        : (decodeSessionLead(fromCommandResult: raw) ?? effectiveLead)
+        : (decodeSessionLead(fromCommandResult: raw, action: "work.setLead") ?? effectiveLead)
       if authoritative != effectiveLead {
-        try? database.updateSessionMeta(
-          sessionId: trimmedId,
-          lead: authoritative,
-          clearLead: effectiveClear
-        )
+        do {
+          try database.updateSessionMeta(
+            sessionId: trimmedId,
+            lead: authoritative,
+            clearLead: effectiveClear
+          )
+        } catch {
+          syncChatLog.error("lead_persist_authoritative_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+          CrashReporting.capture(error, context: ["area": "lead.persist_authoritative"])
+        }
         applyLocalSessionLeadToRosters(sessionId: trimmedId, lead: authoritative)
         scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
       }
       return authoritative
     } catch {
-      try? database.restoreSessionLead(sessionId: trimmedId, to: baselineLocal, ifStill: effectiveLead)
-      applyLocalSessionLeadToRosters(sessionId: trimmedId, lead: baselineRoster)
+      do {
+        try database.restoreSessionLead(sessionId: trimmedId, to: baselineLocal, ifStill: effectiveLead)
+      } catch let restoreError {
+        syncChatLog.error("lead_restore_local_failed session=\(trimmedId, privacy: .public) error=\(restoreError.localizedDescription, privacy: .public)")
+        CrashReporting.capture(restoreError, context: ["area": "lead.rollback"])
+      }
+      if hadBaselineRosterRow {
+        applyLocalSessionLeadToRosters(
+          sessionId: trimmedId,
+          lead: baselineRoster,
+          ifStill: .some(effectiveLead)
+        )
+      }
       scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
       throw error
     }
   }
 
   /// Asks the host to make a new avatar for a Lead, persists it locally and in
-  /// in-memory rosters, and returns the updated Lead config.
+  /// in-memory rosters, and returns the updated Lead config. Throws if the host
+  /// reply carries no decodable `lead` payload so callers never signal success
+  /// on a malformed response.
   @discardableResult
   func generateLeadAvatar(
     sessionId: String,
     request: LeadAvatarGenerationRequest,
     projectKey: String? = nil
-  ) async throws -> SessionLeadConfig? {
+  ) async throws -> SessionLeadConfig {
     let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedId.isEmpty else { return nil }
+    guard !trimmedId.isEmpty else {
+      throw NSError(domain: "ADE", code: 50, userInfo: [
+        NSLocalizedDescriptionKey: "Missing chat session id for Lead avatar generation.",
+      ])
+    }
     guard supportsChatRemoteAction("work.generateLeadAvatar", sessionId: trimmedId)
       || supportsRemoteAction("work.generateLeadAvatar") else {
       throw sessionLifecycleUnsupportedError("Lead avatar generation")
@@ -18181,43 +18211,77 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       targetProjectId: targetProjectId,
       targetProjectRootPath: scope.rootPath
     )
-    guard let decoded = decodeSessionLead(fromCommandResult: raw) else { return nil }
-    try? database.updateSessionMeta(sessionId: trimmedId, lead: decoded, clearLead: false)
+    guard let decoded = decodeSessionLead(fromCommandResult: raw, action: "work.generateLeadAvatar") else {
+      syncChatLog.error("lead_generate_missing_payload session=\(trimmedId, privacy: .public)")
+      throw NSError(domain: "ADE", code: 50, userInfo: [
+        NSLocalizedDescriptionKey: "Couldn’t read the generated Lead avatar from the host. Try again.",
+      ])
+    }
+    do {
+      try database.updateSessionMeta(sessionId: trimmedId, lead: decoded, clearLead: false)
+    } catch {
+      syncChatLog.error("lead_persist_generated_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+      CrashReporting.capture(error, context: ["area": "lead.persist_generated"])
+    }
     applyLocalSessionLeadToRosters(sessionId: trimmedId, lead: decoded)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     return decoded
   }
 
-  private func decodeSessionLead(fromCommandResult raw: Any) -> SessionLeadConfig? {
-    guard let lead = (raw as? [String: Any])?["lead"] as? [String: Any],
-          let data = try? JSONSerialization.data(withJSONObject: lead)
-    else { return nil }
-    return try? JSONDecoder().decode(SessionLeadConfig.self, from: data)
+  private func decodeSessionLead(fromCommandResult raw: Any, action: String) -> SessionLeadConfig? {
+    guard let lead = (raw as? [String: Any])?["lead"] as? [String: Any] else {
+      if let dict = raw as? [String: Any], dict["lead"] != nil, !(dict["lead"] is NSNull) {
+        syncChatLog.error("lead_decode_unexpected_shape action=\(action, privacy: .public)")
+      }
+      return nil
+    }
+    do {
+      let data = try JSONSerialization.data(withJSONObject: lead)
+      return try JSONDecoder().decode(SessionLeadConfig.self, from: data)
+    } catch {
+      syncChatLog.error("lead_decode_failed action=\(action, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+      CrashReporting.capture(error, context: ["area": "lead.decode", "action": action])
+      return nil
+    }
   }
 
-  private func applyLocalSessionLeadToRosters(sessionId: String, lead: SessionLeadConfig?) {
-    applyLocalSessionLeadToFocusedRoster(sessionId: sessionId, lead: lead)
-    machineFleet?.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead)
+  private func applyLocalSessionLeadToRosters(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    ifStill expectedLead: SessionLeadConfig?? = nil
+  ) {
+    applyLocalSessionLeadToFocusedRoster(sessionId: sessionId, lead: lead, ifStill: expectedLead)
+    machineFleet?.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead, ifStill: expectedLead)
   }
 
-  private func applyLocalSessionLeadToFocusedRoster(sessionId: String, lead: SessionLeadConfig?) {
+  func applyLocalSessionLeadToFocusedRoster(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    ifStill expectedLead: SessionLeadConfig?? = nil
+  ) {
     var next = rosterProjects
     var changedProjectIds = Set<String>()
     for pIndex in next.indices {
-      if let cIndex = next[pIndex].chats.firstIndex(where: { $0.id == sessionId }),
-         next[pIndex].chats[cIndex].lead != lead {
-        next[pIndex].chats[cIndex].lead = lead
-        changedProjectIds.insert(next[pIndex].projectId)
+      if let cIndex = next[pIndex].chats.firstIndex(where: { $0.id == sessionId }) {
+        let current = next[pIndex].chats[cIndex].lead
+        if let expectedLead, current != expectedLead { continue }
+        if current != lead {
+          next[pIndex].chats[cIndex].lead = lead
+          changedProjectIds.insert(next[pIndex].projectId)
+        }
       }
     }
     var changedOlder = Set<String>()
     for projectId in rosterOlderChats.keys {
       if var state = rosterOlderChats[projectId],
-         let cIndex = state.chats.firstIndex(where: { $0.id == sessionId }),
-         state.chats[cIndex].lead != lead {
-        state.chats[cIndex].lead = lead
-        rosterOlderChats[projectId] = state
-        changedOlder.insert(projectId)
+         let cIndex = state.chats.firstIndex(where: { $0.id == sessionId }) {
+        let current = state.chats[cIndex].lead
+        if let expectedLead, current != expectedLead { continue }
+        if current != lead {
+          state.chats[cIndex].lead = lead
+          rosterOlderChats[projectId] = state
+          changedOlder.insert(projectId)
+        }
       }
     }
     guard !changedProjectIds.isEmpty || !changedOlder.isEmpty else { return }
@@ -38498,10 +38562,10 @@ extension SyncService {
   }
 
   /// The roster row of a chat that lives on another connected machine or in a
-  /// foreign project on the focused machine: the machine its routing names
-  /// first, else any connected/resting machine listing it, else the focused
-  /// machine's hub roster.
-  func remoteMachineRosterChat(sessionId: String) -> RemoteRosterChat? {
+  /// foreign project on the focused machine, paired with whether that row came
+  /// from a resting DAEX Cloud computer's saved-copy projects (whose rows omit
+  /// `lead` and must never be mistaken for an explicit demote).
+  func remoteMachineRosterChatLookup(sessionId: String) -> (chat: RemoteRosterChat, usesSavedProjects: Bool)? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
     func find(in projects: [RemoteRosterProject]) -> RemoteRosterChat? {
@@ -38513,23 +38577,37 @@ extension SyncService {
     if let entry = remoteMachineChatsBySession[trimmed] {
       // The focused computer's other checkout: its rows are in the focused roster.
       if entry.machineKey == focusedMachineKey {
-        return rosterProjectsIncludingOlderChats.first { $0.projectId == entry.projectId }?
-          .chats.first { $0.id == trimmed }
+        if let chat = rosterProjectsIncludingOlderChats.first(where: { $0.projectId == entry.projectId })?
+          .chats.first(where: { $0.id == trimmed }) {
+          return (chat, false)
+        }
+        return nil
       }
       if let machine = machineFleet?.machine(for: entry.machineKey),
          let chat = find(in: machine.projects) {
-        return chat
+        return (chat, machine.usesSavedProjects)
       }
     }
     if let fleet = machineFleet {
       for machine in fleet.machines where machine.machineKey != focusedMachineKey {
-        if let chat = find(in: machine.projects) { return chat }
+        if let chat = find(in: machine.projects) { return (chat, machine.usesSavedProjects) }
       }
       for machine in fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
-        if let chat = find(in: machine.projects) { return chat }
+        if let chat = find(in: machine.projects) { return (chat, true) }
       }
     }
-    return find(in: rosterProjectsIncludingOlderChats)
+    if let chat = find(in: rosterProjectsIncludingOlderChats) {
+      return (chat, false)
+    }
+    return nil
+  }
+
+  /// The roster row of a chat that lives on another connected machine or in a
+  /// foreign project on the focused machine: the machine its routing names
+  /// first, else any connected/resting machine listing it, else the focused
+  /// machine's hub roster.
+  func remoteMachineRosterChat(sessionId: String) -> RemoteRosterChat? {
+    remoteMachineRosterChatLookup(sessionId: sessionId)?.chat
   }
 
   func isRemoteMachineChat(sessionId: String) -> Bool {
