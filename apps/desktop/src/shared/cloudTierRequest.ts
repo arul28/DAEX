@@ -61,6 +61,8 @@ export type CloudTierRequest = {
   /** The agent's reason, in its words. */
   reason: string;
   chatSessionId: string;
+  /** It is the computer the chat itself runs on, so the change restarts that one. */
+  ownComputer?: boolean;
 };
 
 /** Row keys the card carries its request in, so a client reads it back without parsing text. */
@@ -70,6 +72,7 @@ const ROW = {
   toLabel: "tier_request_to_label",
   reason: "tier_request_reason",
   from: "tier_request_from",
+  own: "tier_request_own",
 } as const;
 
 const TIER_REQUEST_CARD_PREFIX = "cloud-tier-request:";
@@ -107,6 +110,7 @@ export function buildCloudTierRequestCard(
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
     { key: ROW.reason, icon: "info", text: request.reason, detail: labels.askedAt ?? null },
+    ...(request.ownComputer ? [{ key: ROW.own, icon: "info" as const, text: "This chat runs on it", detail: "1" }] : []),
   ];
   return {
     cardId: cloudTierRequestCardId(request.requestId),
@@ -146,6 +150,7 @@ export function cloudTierRequestOfCard(card: AdeCardPayload, chatSessionId: stri
     toLabel: row(ROW.toLabel)?.text.trim() || legacyToLabel(size.text) || size.detail,
     reason: row(ROW.reason)?.text ?? "",
     chatSessionId,
+    ...(row(ROW.own) ? { ownComputer: true } : {}),
   };
 }
 
@@ -192,18 +197,26 @@ export function cloudTierRequestOutcomeOfJob(job: Pick<CloudLaneJobSnapshot, "ph
   return job.phase === "online" || job.phase === "failed" || job.phase === "cancelled" ? job.phase : null;
 }
 
+/** What a job has to tell the chat that asked: the yes, while it waits for the agent to be idle, then how it ended. */
+export type CloudTierRequestReport = CloudTierRequestOutcome | "waiting";
+
+/** Null while the change runs: its computer may be restarting, and the end says it all. */
+export function cloudTierRequestReportOfJob(job: Pick<CloudLaneJobSnapshot, "phase">): CloudTierRequestReport | null {
+  return cloudTierRequestOutcomeOfJob(job) ?? (job.phase === "waiting" ? "waiting" : null);
+}
+
 /**
- * What tells the asking chat how its job ended (`cloud.tier_request_answer`):
- * the one call this app's main process and ADE Web's tab make, once the job
- * ended. Throws while it waits or runs, so a try then fails and nothing is
- * marked told.
+ * What tells the asking chat of its job (`cloud.tier_request_answer`): the
+ * one call this app's main process and ADE Web's tab make. A job that waits
+ * tells the yes, so no other screen still asks; one that ended tells how.
+ * Throws while it runs, so a try then fails and nothing is marked told.
  */
-export function cloudTierRequestEndArgs(
+export function cloudTierRequestReportArgs(
   job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error" | "keptTarget">,
   request: { requestId: string; chatSessionId: string },
 ): CloudTierRequestAnswerArgs {
   const outcome = cloudTierRequestOutcomeOfJob(job);
-  if (!outcome) throw new Error("This change hasn't ended, so there is nothing to tell the chat yet.");
+  if (!cloudTierRequestReportOfJob(job)) throw new Error("This change runs, so there is nothing to tell the chat yet.");
   return {
     chatSessionId: request.chatSessionId,
     requestId: request.requestId,
@@ -273,7 +286,7 @@ export function cloudTierRequestProjectRef(
 
 /** One telling's calls. The newest `note` of a key gives them; each try reads them again. */
 export type CloudTierRequestTell<End extends string = string> = {
-  /** The end to tell now, or null while the change waits or runs (a Retry). */
+  /** The end (or the wait) to tell now, or null while the change runs (a Retry too). */
   read: () => End | null;
   /** Tells the chat that end; throws when its machine can't take it now. */
   tell: (end: End) => Promise<void>;

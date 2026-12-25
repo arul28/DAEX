@@ -239,15 +239,13 @@ function useTierRequestAnswer(input: {
     rememberDismissed(request.requestId);
     setError(null);
   };
-  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. False when it could not. */
-  const started = async (job: CloudLaneJobSnapshot): Promise<boolean> => {
-    if (!cloudTierRequestAnswersAvailable()) return false;
+  /** The change started: the card says so for every surface at once. What runs it tells a wait and the end, again when this fails. */
+  const started = async (job: CloudLaneJobSnapshot): Promise<void> => {
+    if (!cloudTierRequestAnswersAvailable()) return;
     try {
       await send(job.timing);
-      return true;
     } catch (startError) {
       console.warn("[cloud] marking the size request answered failed", ipcErrorMessage(startError));
-      return false;
     }
   };
   /** What the change card needs so the chat hears how the change ended. */
@@ -415,7 +413,7 @@ function PinnedTierRequest({
 }) {
   const [folded, setFolded] = useState(false);
   const [starting, setStarting] = useState(false);
-  /** The change started: no second answer until the jobs or the answered card close this one. */
+  /** The change started: no second answer; the jobs or the answered card close this one. */
   const [started, setStarted] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const { account, computer, computerSize } = useRequestFacts(request, !folded);
@@ -471,10 +469,7 @@ function PinnedTierRequest({
             request={answer.changeRequest}
             onStarted={(job) => {
               setStarted(true);
-              // Not marked: this window's jobs close the card. If they don't have it, it takes an answer again.
-              void answer.started(job).then((marked) => {
-                if (!marked) setStarted(false);
-              });
+              void answer.started(job);
             }}
             onStartingChange={setStarting}
             notNowLabel="Keep the size"

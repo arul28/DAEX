@@ -175,7 +175,10 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         }
         const requestId = same?.request.requestId ?? randomUUID();
         await postCard(chatSessionId, buildCloudTierRequestCard(
-          { requestId, instanceId: box.instanceId, computerName, fromSizeId: from?.id ?? null, toSizeId: to.id, toLabel: to.label, reason: clipReason(reason), chatSessionId },
+          {
+            requestId, instanceId: box.instanceId, computerName, fromSizeId: from?.id ?? null, toSizeId: to.id, toLabel: to.label, reason: clipReason(reason), chatSessionId,
+            ownComputer: box.instanceId === process.env.ADE_CLOUD_INSTANCE_ID?.trim(),
+          },
           { from: from?.label ?? null, rate: cloudTierRequestRateText(from, to, cloudUnitWords(all.account)), lessMemory, askedAt: new Date().toISOString() },
         ));
         await closeRequests(chatSessionId, open.filter((entry) => entry !== same));
@@ -196,7 +199,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
      * every surface (`cardId` merges), and the agent is told in ADE's words
      * (`cloudTierRequestAgentMessage`): a wake when the person keeps the size
      * and when the change ends, a note for its next turn at the yes. The card
-     * keeps what the agent was told, so a second report of it tells nothing.
+     * keeps what the agent was told, once it was, so a second report of it
+     * tells nothing and one that never reached the agent is told again.
      * The answer to an open card closes the chat's other open cards about the
      * computer; one that comes late, for a closed card, leaves the current one.
      */
@@ -232,6 +236,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           if (!outcome && answer !== "dismiss" && answeredBefore?.outcome) return null;
           // Nor does a "keep the size" from a screen that still shows the card after a yes: that change is on its way.
           if (answer === "dismiss" && answeredBefore && answeredBefore.answer !== "dismiss") return null;
+          // Nor does a change that stopped when they kept the size since: it has its size, and the agent knows the no.
+          if (answeredBefore?.answer === "dismiss" && (outcome === "failed" || outcome === "cancelled")) return null;
           const told = cloudTierRequestToldKey(answer, outcome);
           const toldBefore = cloudTierRequestToldOfCard(card);
           if (toldBefore === told) return null;
@@ -242,34 +248,28 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
             if (answeredBefore) return;
             await closeRequests(chatSessionId, requestsForComputer(cards, chatSessionId, request.instanceId).filter((entry) => entry.card !== card && isOpen(entry)));
           };
-          // If a post-resize "online" wake arrives after the person already resumed the chat
-          // (an active/accepted turn or a human message sent after the card/reboot on this host),
-          // mark the card answered and record a quiet notice instead of queueing a stale "Sends next" steer.
-          if (outcome === "online" && message.via === "wake" && deps.approvals?.chatResumedSince) {
-            const alreadyResumed = await deps.approvals.chatResumedSince(chatSessionId, requestId, card.createdAt ?? null).catch(() => false);
-            if (alreadyResumed) {
-              await mark(told);
-              await closeOthers();
-              deps.approvals?.notice?.(chatSessionId, `${request.computerName} now runs at ${request.toLabel}.`);
-              // The notice is for the person alone. The agent reads this with their next message, whatever that asks and whenever it comes.
-              deps.approvals?.noteForNextTurn?.(chatSessionId, `The person said yes to your request, and ${request.computerName} was changed to ${request.toLabel}. Your files and this chat stayed.`);
-              logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "already_resumed" });
-              return null;
-            }
-          }
-          const deliver = (message.via === "wake" ? deps.approvals?.tellAgent : deps.approvals?.noteForNextTurn) ?? null;
-          // Shown at once, and marked told before the send: a report of the same end meanwhile is a no-op.
-          await mark(deliver ? told : toldBefore);
+          // The change restarted this chat's own computer and the person already wrote here since: no stale
+          // "Sends next" wake then, a quiet notice for them instead.
+          const alreadyResumed = outcome === "online" && request.ownComputer === true
+            && await deps.approvals?.chatResumedSince?.(chatSessionId, card.createdAt ?? null).catch(() => false) === true;
+          const deliver = (message.via === "wake" && !alreadyResumed ? deps.approvals?.tellAgent : deps.approvals?.noteForNextTurn) ?? null;
+          // Shown at once. "Told" is written after the send, or a crash between the two would leave the agent waiting for good.
+          await mark(toldBefore);
           await closeOthers();
+          const markTold = () => oneAtATime(chatSessionId, async () => {
+            // A new emit of the card starts "the person wrote since" over (`standingAnswer`): what they wrote meanwhile stays the newest.
+            if (!outcome && (await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT)).some((entry) => entry.card.cardId === card.cardId && entry.personWroteSince)) return;
+            await mark(told);
+          }).catch((markError: unknown) => {
+            // It may then hear it twice; that is better than never.
+            logger.warn?.("cloud.tier_request_mark_told_failed", { answer, outcome, error: getErrorMessage(markError) });
+          });
           // Not told: a first "keep the size" asks again, so the person can retry it; a yes stays, untold.
           const firstNo = answer === "dismiss" && !answeredBefore;
           /** True: the agent read this no meanwhile, as the answer to the same request made again, so the card stays answered. */
-          const unmark = () => oneAtATime(chatSessionId, async () => {
+          const reopen = () => oneAtATime(chatSessionId, async () => {
             if (dismissalsOnTheWay.get(requestKey)?.heard) return true;
-            if (!firstNo) {
-              await mark(toldBefore);
-              return false;
-            }
+            if (!firstNo) return false;
             // The agent can have asked for another size while this was on its way: that request took this one's place.
             const now = requestsForComputer(await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT), chatSessionId, request.instanceId);
             const at = now.findIndex((entry) => entry.request.requestId === requestId);
@@ -278,28 +278,36 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
             return false;
           });
           if (deliver && firstNo) dismissalsOnTheWay.set(requestKey, { heard: false });
-          return deliver ? { deliver, message, unmark } : null;
+          // The notice is for the person alone. The agent reads the note with their next message, whatever that asks and whenever it comes.
+          const words = alreadyResumed
+            ? `The person said yes to your request, and ${request.computerName} was changed to ${request.toLabel}. Your files and this chat stayed.`
+            : message.text;
+          const notice = alreadyResumed ? `${request.computerName} now runs at ${request.toLabel}.` : null;
+          return deliver ? { deliver, words, notice, via: alreadyResumed ? "already_resumed" : message.via, markTold, reopen } : null;
         });
         if (!telling) return { answered: true, toldAgent: false };
-        const { deliver, message, unmark } = telling;
+        const { deliver, words, notice, via, markTold, reopen } = telling;
         try {
-          await deliver(chatSessionId, message.text);
+          await deliver(chatSessionId, words);
         } catch (tellError) {
-          // Not told: the mark goes, so the next report (or the person's try again) tells it.
-          const heard = await unmark().catch((postError: unknown) => {
-            logger.warn?.("cloud.tier_request_unmark_failed", { error: getErrorMessage(postError) });
+          // Not told, and the card doesn't say so: the next report (or the person's try again) tells it.
+          const heard = await reopen().catch((postError: unknown) => {
+            logger.warn?.("cloud.tier_request_reopen_failed", { error: getErrorMessage(postError) });
             return false;
           });
           if (heard) {
+            await markTold();
             logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "asked_again" });
             return { answered: true, toldAgent: true };
           }
-          logger.warn?.("cloud.tier_request_tell_failed", { answer, outcome, via: message.via, error: getErrorMessage(tellError) });
+          logger.warn?.("cloud.tier_request_tell_failed", { answer, outcome, via, error: getErrorMessage(tellError) });
           throw tellError;
         } finally {
           dismissalsOnTheWay.delete(requestKey);
         }
-        logger.info?.("cloud.tier_request_answered", { answer, outcome, via: message.via });
+        await markTold();
+        if (notice) deps.approvals?.notice?.(chatSessionId, notice);
+        logger.info?.("cloud.tier_request_answered", { answer, outcome, via });
         return { answered: true, toldAgent: true };
       });
     },

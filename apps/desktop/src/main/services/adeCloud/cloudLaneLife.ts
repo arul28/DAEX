@@ -21,12 +21,12 @@ import {
 } from "../../../shared/cloudLaneLife";
 import {
   cloudTierRequestChatMachineKey,
-  cloudTierRequestEndArgs,
+  cloudTierRequestReportArgs,
   cloudTierRequestIdsOf,
-  cloudTierRequestOutcomeOfJob,
+  cloudTierRequestReportOfJob,
   cloudTierRequestProjectRef,
   createTierRequestTelling,
-  type CloudTierRequestOutcome,
+  type CloudTierRequestReport,
 } from "../../../shared/cloudTierRequest";
 import { cloudAllSizes, cloudSizeIdOf, cloudTier, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
@@ -155,15 +155,16 @@ type JobRecord = {
   serverMoveId?: string;
   /**
    * The agent's size request the person confirmed: its chat is told how the
-   * job ended, on the chat's own machine (`pin`). `told` is the outcome it
-   * was told, so a restart doesn't tell it again; a Retry clears it.
+   * job ended, on the chat's own machine (`pin`), and that it waits when it
+   * does. `told` is what it was told last, so a restart doesn't tell it
+   * again; a Retry clears it.
    */
   request?: {
     requestId: string;
     chatSessionId: string;
     pin: OpenProjectBinding;
     requestedFromLaneComputer?: boolean;
-    told?: CloudTierRequestOutcome | null;
+    told?: CloudTierRequestReport | null;
     /** Set when `TELL_CHAT_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
     tellFailed?: boolean;
   };
@@ -293,14 +294,16 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   };
 
   /** Jobs whose chat is being told now, one telling at a time per job (`createTierRequestTelling`). */
-  const telling = createTierRequestTelling<CloudTierRequestOutcome>({
+  const telling = createTierRequestTelling<CloudTierRequestReport>({
     retryMs: TELL_CHAT_RETRY_MS,
     onFailed: (error, { key, end, attempt, final }) => {
       logger.warn?.("cloud.lane_job_chat_tell_failed", { jobId: key, outcome: end, attempt, final, error: getErrorMessage(error) });
       if (final) {
         const record = jobs.get(key);
         if (record) {
-          if (record.request) record.request.tellFailed = true;
+          // A wait that couldn't be told is let go; the end is still told.
+          if (record.request && end === "waiting") record.request.told = end;
+          else if (record.request) record.request.tellFailed = true;
           if (record.job.requestResumePending) record.job.requestResumePending = false;
           persist(record);
           deps.emit(structuredClone(record.job));
@@ -339,8 +342,9 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   };
 
   /**
-   * The job ended: the chat whose size request started it is told how, on
-   * that chat's own machine, whatever window shows it (none may). A machine
+   * The job ended (or waits for the agent to be idle, so every screen's card
+   * says the yes): the chat whose size request started it is told, on that
+   * chat's own machine, whatever window shows it (none may). A machine
    * that can't take it now (asleep, restarting, a move's new computer still
    * pairing) is tried again a few times; a quit tries again at the next start.
    * Each try reads the job again: a Retry that runs is told when it ends, and
@@ -353,10 +357,10 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     const calls = deps.chatCalls;
     if (!request || !calls || isDismissed(job) || request.tellFailed) return;
     telling.note(job.jobId, {
-      read: () => (disposed ? null : cloudTierRequestOutcomeOfJob(job)),
+      read: () => (disposed ? null : cloudTierRequestReportOfJob(job)),
       tell: async (outcome) => {
-        // `read` just gave this end, so the job has ended; if not, the try fails and nothing is marked told.
-        const args = cloudTierRequestEndArgs(job, request);
+        // `read` just gave this end; if the job runs now, the try fails and nothing is marked told.
+        const args = cloudTierRequestReportArgs(job, request);
         await calls.callAction(await chatPinNow(record, request.pin, calls), { domain: "cloud", action: "tier_request_answer", args });
         logger.info?.("cloud.lane_job_chat_told", { jobId: job.jobId, outcome });
       },

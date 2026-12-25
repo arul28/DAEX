@@ -23,7 +23,8 @@ import {
 } from "../../../shared/cloudLaneLife";
 import {
   cloudTierRequestChatMachineKey,
-  cloudTierRequestEndArgs,
+  cloudTierRequestReportArgs,
+  cloudTierRequestReportOfJob,
   cloudTierRequestIdsOf,
   cloudTierRequestOutcomeOfJob,
   cloudTierRequestProjectRef,
@@ -533,10 +534,10 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach, told: Web
     return await reach.pinOnMachine(machineKey, cloudTierRequestProjectRef(pin, entry.job));
   };
 
-  /** The job's end, by job: a Retry's new job ends anew. */
+  /** The job's end (or that it waits), by job: a Retry's new job ends anew. */
   const endOf = (entry: Entry): string | null => {
-    const outcome = cloudTierRequestOutcomeOfJob(entry.job);
-    return outcome ? `${entry.job.jobId}:${outcome}` : null;
+    const report = cloudTierRequestReportOfJob(entry.job);
+    return report ? `${entry.job.jobId}:${report}` : null;
   };
 
   return {
@@ -551,8 +552,8 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach, told: Web
       telling.note(request.requestId, {
         read: () => endOf(entry),
         tell: async () => {
-          // `read` just gave an end, so the job has ended; if not, the try fails and nothing is marked told.
-          await reach.answer(await pinNow(entry), cloudTierRequestEndArgs(entry.job, entry.request));
+          // `read` just gave an end; if the job runs now, the try fails and nothing is marked told.
+          await reach.answer(await pinNow(entry), cloudTierRequestReportArgs(entry.job, entry.request));
         },
         isTold: (end) => told.has(end),
         markTold: (end) => told.add(end),
