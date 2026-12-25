@@ -1225,10 +1225,14 @@ describe("a move of a computer a Scout lives on", () => {
     ["never got all of its files", INSTANCE, "cut"],
     // DAEX says that it doesn't know, and calls neither one the Scout's alone.
     ["may have the Scout, as the account doesn't say", INSTANCE, "unread"],
+    ["may take the Scout yet, as it couldn't be stopped", INSTANCE, "stuck"],
   ])("both computers stay when an undo gives up: the new one %s", async (_label, keeper, how) => {
     seedHome();
     await copied();
     const over = how === "over";
+    const unsure = how === "unread" || how === "stuck";
+    const exec = harness.net.hooks.exec!;
+    if (how === "stuck") harness.net.hooks.exec = (id, command) => (id === TARGET && command.includes("adopt[-]scouts") ? exec(id, command) && { exit_code: 0, stdout: "brain_running\n" } : exec(id, command));
     // What can't be undone: the Scout doesn't come back, or the provider never says if the old computer is there.
     const unsaid = () => { for (let n = 0; n < 9; n += 1) harness.net.once.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 503) }); };
     const known = homes;
@@ -1254,8 +1258,8 @@ describe("a move of a computer a Scout lives on", () => {
     expect([harness.net.instances.has(INSTANCE), harness.net.instances.has(TARGET)]).toEqual([true, true]);
     // Its computer, its messages, what its chats borrowed and what a client changed meanwhile all follow the Scout.
     homes = known;
-    expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], how === "unread" ? [INSTANCE, TARGET].sort() : [keeper]]);
-    expect((await record()).message?.includes("couldn't check which computer")).toBe(how === "unread");
+    expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], unsure ? [INSTANCE, TARGET].sort() : [keeper]]);
+    expect((await record()).message?.includes("couldn't check which computer")).toBe(unsure);
     expect(harness.rows("select target_instance_id from cloud_computer_moves")).toHaveLength(over ? 1 : 0);
     expect(harness.rows("select machine_key from cloud_session_edits")).toEqual([{ machine_key: over ? newKey : oldKey }]);
     // The copy, or the undo, held its DAEX down; it stays, so that runs again, and only once what it was asked is ended:
@@ -1296,7 +1300,8 @@ describe("a move of a computer a Scout lives on", () => {
     expect([await say("m-3"), await given(keeper)]).toEqual(["awake", ["m-1", "m-2", "m-3"]]);
   });
 
-  it("takes the Scout back when the old computer, gone by the provider's word, is there after all", async () => {
+  // On the last try nobody asks again: what that try saved still counts, and the Scout stays where it went.
+  it.each([["takes the Scout back", false], ["leaves the Scout on the new one after the last try", true]])("%s when the old computer, gone by the provider's word, is there after all", async (_label, last) => {
     seedHome();
     await copied();
     shell.copy = "2";
@@ -1305,15 +1310,25 @@ describe("a move of a computer a Scout lives on", () => {
     // Asked to keep the only copy, the new computer takes the Scout over, and its answer is lost.
     adopt = (id, from) => { goOver(id, from); harness.net.instances.set(INSTANCE, old); return "running"; };
     harness.net.instances.delete(INSTANCE);
+    // While its delete is on its way the first try only waits, so the last one is the first to ask.
+    if (last) harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, INSTANCE);
     await drive("undo");
+    if (last) {
+      expect(live()).toEqual([INSTANCE]);
+      harness.exec("update cloud_computers set idle_deleting_at = null");
+      harness.exec("update cloud_jobs set attempts = 29");
+      clock += 2 * MINUTE;
+      await step();
+    }
     expect([harness.net.instances.has(INSTANCE), live()]).toEqual([true, [TARGET]]);
 
     adopt = adopted;
     clock += 2 * MINUTE;
     await drive("end");
 
-    undone();
-    expect([live(), queuedFor()]).toEqual([[INSTANCE], [{ instance_id: INSTANCE, state: "queued" }]]);
+    if (!last) undone();
+    const keeper = last ? TARGET : INSTANCE;
+    expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], [keeper]]);
   });
 
   it("keeps both computers when the account never says that the Scout left the old one", async () => {
@@ -1453,6 +1468,11 @@ describe("a move of a computer a Scout lives on", () => {
     if (!takes) {
       harness.exec("update cloud_chat_copies set last_activity_at = ?", clock + MINUTE);
       expect([await say("m-4"), at(INSTANCE)]).toEqual(["awake", ["m-2", "m-3", "m-4"]]);
+      // One read that fails doesn't make it gone: whoever asks would start another computer for it.
+      const relay = (harness.env as unknown as { ACTIVITY_RELAY: { fetch: () => Promise<Response> } }).ACTIVITY_RELAY;
+      const read = relay.fetch;
+      relay.fetch = async () => { relay.fetch = read; return Response.json({ ok: false }, { status: 503 }); };
+      expect(await say("m-5", agentAsk(GUEST), "scout-chat")).toBe("unavailable");
     }
 
     const ended = await record();

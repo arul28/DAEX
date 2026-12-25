@@ -625,14 +625,15 @@ const botComputerGone = (isBotAsk: boolean): Response => fail(
  * for, or as another whose home names it (one a person made on that computer
  * or moved onto it). `unknown` when the account's scouts can't be read, or a
  * move holds the computer and may have written the home for the new one
- * already. The asker reads "gone" as a reason to clear the scout's home and
+ * already (`maybeElsewhere`, also when the other computer couldn't be asked
+ * about). The asker reads "gone" as a reason to clear the scout's home and
  * start another computer, so that is only said when it is known.
  */
-async function scoutLivesOn(env: CloudEnv, userId: string, computer: ComputerRow, botId: string, held: boolean): Promise<boolean | "unknown"> {
+async function scoutLivesOn(env: CloudEnv, userId: string, computer: ComputerRow, botId: string, maybeElsewhere: boolean): Promise<boolean | "unknown"> {
   if (computer.bot_id === botId) return true;
   try {
     const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key });
-    return homed?.includes(botId) || (held ? "unknown" : false);
+    return homed?.includes(botId) || (maybeElsewhere ? "unknown" : false);
   } catch {
     return "unknown";
   }
@@ -650,7 +651,8 @@ const MOVE_HOPS = 4;
  *
  * A Scout that came to the old computer during the move, and couldn't come
  * along, stays there with it. An agent's ask names its Scout (`botId`), whose
- * home decides. A person's message names only the chat: one with no saved
+ * home decides (`unread` when the account didn't say whether it is that one).
+ * A person's message names only the chat: one with no saved
  * copy, or with work in it since the move ended, is the old computer's own,
  * as the move saved each chat that it took along.
  */
@@ -659,7 +661,8 @@ async function queueComputerOf(
   userId: string,
   chat: QueueTarget,
   botId: string | null = null,
-): Promise<{ computer: ComputerRow | null; held: boolean; landsOn: CloudSize | null }> {
+): Promise<{ computer: ComputerRow | null; held: boolean; landsOn: CloudSize | null; unread?: boolean }> {
+  let unread = false;
   let computer = await liveComputerOf(env, userId, chat);
   let from: { instanceId: string | null; machineKey: string | null } = {
     instanceId: computer?.instance_id ?? chat.instance_id,
@@ -670,9 +673,10 @@ async function queueComputerOf(
     if (route?.kind === "held") return { computer, held: true, landsOn: route.size };
     if (route?.kind !== "moved") break;
     if (computer && route.source && botId) {
-      const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key }).catch(() => null);
+      const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key }).catch(() => "unread" as const);
+      if (homed === "unread") unread = true;
       // While the move goes on, the new computer may still take it over.
-      if (homed?.includes(botId)) return route.source.ended ? { computer, held: false, landsOn: null } : { computer: null, held: true, landsOn: null };
+      else if (homed?.includes(botId)) return route.source.ended ? { computer, held: false, landsOn: null } : { computer: null, held: true, landsOn: null };
     }
     const stayedAt = route.source?.scoutsStayedAt;
     if (!botId && stayedAt != null && (chat.bare || (chat.last_activity_at ?? 0) > stayedAt)) break;
@@ -681,7 +685,7 @@ async function queueComputerOf(
     computer = target;
     from = { instanceId: target.instance_id, machineKey: target.machine_key };
   }
-  return { computer, held: false, landsOn: null };
+  return { computer, held: false, landsOn: null, unread };
 }
 
 /**
@@ -1054,7 +1058,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // Never "gone" while a move holds it: the asker would clear its home and start another computer.
     if (target.held && !target.computer) return fail("computer_busy", `This ${BRAND.BOT_NOUN}'s computer is moving to a new one. Ask again in a minute.`, 409);
     await withBotLink(env, target.computer);
-    const lives = target.computer ? await scoutLivesOn(env, userId, target.computer, botAsk.botId, target.held) : false;
+    const lives = target.computer ? await scoutLivesOn(env, userId, target.computer, botAsk.botId, target.held || target.unread === true) : false;
     if (lives === "unknown") return fail("unavailable", `DAEX couldn't check where this ${BRAND.BOT_NOUN} lives right now. Ask again in a minute.`, 503);
     if (!target.computer || !lives) return botComputerGone(true);
     // A person's message waits for "Sign in again", which they see on the chat. An agent sees nothing there, so it is told now.
