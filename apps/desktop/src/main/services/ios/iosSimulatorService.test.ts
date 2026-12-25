@@ -122,6 +122,12 @@ function writeMinimalXcodeProject(
   return projectPath;
 }
 
+/** A Mac whose only answer is its list of simulators. */
+const deviceListRun = (devicesJson: string) => vi.fn(async (command: string, commandArgs: string[]) => ({
+  stdout: command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json" ? devicesJson : "",
+  stderr: "",
+}));
+
 /**
  * A fake vendored helper.
  *
@@ -553,12 +559,7 @@ describe("iosSimulatorService Simulator.app launch visibility", () => {
     // returns into a durable agent transcript. The shape is useful there; the
     // token is the stream's only authorization and must not be.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: simulatorDevicesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
+    const runMock = deviceListRun(simulatorDevicesJson);
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
     const helper = fakeSimHelper();
     const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
@@ -599,13 +600,8 @@ describe("iosSimulatorService Simulator.app launch visibility", () => {
     // Sessions and streams are per-lane now. A project-wide stream meant
     // `stream-stop` on one lane killed the other lane's picture.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: simulatorDevicesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
-    const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
+    const { run } = simulatorRunMock();
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
     const helper = fakeSimHelper();
     const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
     const service = createIosSimulatorService({
@@ -626,6 +622,12 @@ describe("iosSimulatorService Simulator.app launch visibility", () => {
       expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
       // The other lane is untouched — the whole point of keying by lane.
       expect(service.getStreamStatus({ laneId: "lane-b" }).running).toBe(true);
+
+      // Nor does a chat in no lane stop lane-b's view, or look for an element on lane-b's phone.
+      expect((await service.shutdown({ chatSessionId: "chat-c" })).released).toBe(false);
+      expect(service.getStreamStatus({ laneId: "lane-b" }).running).toBe(true);
+      await service.findElement({ chatSessionId: "chat-c", query: { text: "Save" } });
+      expect(new Set(helper.sent.filter(({ type }) => type === "ax-describe").map(({ udid }) => udid))).toEqual(new Set(["device-1"]));
     } finally {
       service.dispose();
       restoreHelper();
@@ -1214,12 +1216,7 @@ describe("iosSimulatorService device tool targeting", () => {
     // every appearance, location and log call fell through to "the first booted
     // iPhone", which is another simulator as soon as two are up.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: twoBootedIphonesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
+    const runMock = deviceListRun(twoBootedIphonesJson);
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
     const service = createIosSimulatorService({ projectRoot: os.tmpdir(), logger: noopLogger });
 
@@ -1250,12 +1247,7 @@ describe("iosSimulatorService device tool targeting", () => {
     // workspace as projectRoot and no lane id. The service read that path only as
     // the BUILD root, so lane-b's screenshot was filed against the busy lane-a.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: twoBootedIphonesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
+    const runMock = deviceListRun(twoBootedIphonesJson);
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
     const laneRoots: Record<string, string> = {
       "lane-a": path.join(os.tmpdir(), "ade-lane-a"),
