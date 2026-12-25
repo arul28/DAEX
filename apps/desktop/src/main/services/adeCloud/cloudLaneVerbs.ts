@@ -493,12 +493,17 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     return null;
   };
 
-  /** Whether the cloud computer that saved this copy is gone, so the copy is all that is left of its session. False when that can't be read. */
-  const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey">): Promise<boolean> => {
+  /**
+   * Whether no cloud computer runs this copy's chat or session any more: the one that saved it is gone, and its lane
+   * didn't move to another (a size change). The copy is then all that is left. False when that can't be read.
+   */
+  const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey" | "laneId">): Promise<boolean> => {
     if (!row.instanceId) return false;
     try {
       const { machines } = await deps.readMachines();
-      return !machines.some((box) => (box.instanceId === row.instanceId || sameMachineKey(box.machineKey, row.machineKey)) && box.status !== "deleted" && box.state !== "deleting");
+      return !(machines as CloudLaneMachine[]).some((box) =>
+        (box.instanceId === row.instanceId || sameMachineKey(box.machineKey, row.machineKey) || (row.laneId != null && box.lane?.laneId === row.laneId))
+        && box.status !== "deleted" && box.state !== "deleting");
     } catch (error) {
       logger.warn?.("cloud.session_computer_read_failed", { error: getErrorMessage(error) });
       return false;
@@ -806,7 +811,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!chatId) throw new AdeExpectedError("Pass the chat id (ade cloud chats).", "user");
       const chat = await findChat(chatId, text(args, "machineKey"));
       const onComputer = chat.computer?.state === "exists";
-      // Its computer is gone, so the chat ends with this copy. Any other copy (of a chat that moved to the person's own machine) is only a copy.
+      // Its computer is gone: the chat ends with this copy, unless it goes on elsewhere, which the account server checks
+      // before it gives anything back. Any other copy (of a chat on the person's own machine) is only a copy.
       const ended = chat.computer?.state === "deleted";
       const approval = readApproval(args);
       const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
@@ -814,7 +820,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         action: "delete",
         title: `Delete ${what}`,
         body: async () => withBorrowedLead(
-          onComputer || ended
+          onComputer || (ended && await isComputerGone(chat))
             ? await borrowedLead("chat", {
               chats: async () => onComputer ? [chat, ...(await readChats()).chats] : [chat],
               goes: (row) => row.sessionId === chat.chatId,

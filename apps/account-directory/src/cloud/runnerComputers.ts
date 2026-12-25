@@ -186,8 +186,10 @@ export const LAUNCHED_CHATS_SQL = `(
 
 /**
  * Subset of `chatIds` that live on one of the account's live cloud computers
- * other than `exceptInstanceId`: a copy it saved, or a launch still standing
- * for a chat not saved yet. A borrowed computer never saves its chat.
+ * other than `exceptInstanceId`: a copy it saved, a copy of its lane (a size
+ * change moved the lane there, and it saves a chat again only after new work),
+ * or a launch still standing for a chat not saved yet. A borrowed computer
+ * never saves its chat and has no lane.
  */
 async function chatsOnLiveComputers(
   env: CloudDb,
@@ -202,7 +204,11 @@ async function chatsOnLiveComputers(
      and o.deleted_at is null
      and o.mac_delete_after_save_at is null
      and o.instance_id <> ?1
-     and (o.instance_id = k.instance_id or (o.machine_key is not null and lower(o.machine_key) = lower(k.machine_key)))
+     and (
+       o.instance_id = k.instance_id
+       or (o.machine_key is not null and lower(o.machine_key) = lower(k.machine_key))
+       or (k.instance_id is not null and o.lane_id = k.lane_id)
+     )
     where k.user_id = ?2 and k.chat_id in (select value from json_each(?3))
     union
     select l.chat_id from ${LAUNCHED_CHATS_SQL} l
