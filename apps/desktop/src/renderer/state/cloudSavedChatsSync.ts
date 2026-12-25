@@ -531,15 +531,15 @@ function readSucceeded(): void {
 /**
  * A read that failed, or a part of it, does not use up the 30 s wait. A
  * computer that went away asks only once, and the person may only look at the
- * window: a few tries follow by themselves, and after them the next focus or
- * connection change reads again.
+ * window: a few tries follow by themselves. After them the wait counts again,
+ * so a part that always fails is not read at every focus.
  */
 function readFailed(context: SavedChatsContext): void {
   if (!stillWanted(context)) return;
-  lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
   failedReads += 1;
   cancelRetry();
   if (failedReads > MAX_FAILED_READ_RETRIES) return;
+  lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
   retryTimer = setTimeout(() => {
     retryTimer = null;
     // A newer request is on its way already.
