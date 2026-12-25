@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handCopyJoinCommand } from "../src/cloud/computerCommands";
+import { recordActivity } from "../src/cloud/computerStatus";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import type { CloudProvider } from "../src/cloud/provider";
 import { linuxTimedWakeCheck, prWakeComputer } from "../src/cloud/routes";
@@ -205,17 +206,21 @@ describe("a wake update whose computer went to rest", () => {
   });
 
   // A real computer on 2026-12-24: 61 hours awake on an old version, for a five-minute timer that could do nothing.
+  // The reports are [hours ago, agents at work]: an open agent CLI sends the same one again every ten minutes.
   it.each([
-    ["only a timer keeps awake takes its update", { reasons: ["schedule"] }, 7, ["ade@70"]],
-    ["runs a command keeps its version", { reasons: ["schedule", "terminal"] }, 7, []],
-    ["has a question open to its person keeps its version", { reasons: ["schedule"], waitingOnPerson: true }, 7, []],
-    ["had an agent at work in the last hours isn't asked", null, 5, []],
-  ])("a computer that never rests and %s", async (_label, says, hoursSinceReport, expected) => {
+    ["only a timer keeps awake takes its update", { reasons: ["schedule"] }, [[7, 0]], ["ade@70"]],
+    ["only a timer keeps awake with an agent CLI open takes its update", { reasons: ["schedule"] }, [[7, 0], [0, 0]], ["ade@70"]],
+    ["runs a command keeps its version", { reasons: ["schedule", "terminal"] }, [[7, 0]], []],
+    ["has a question open to its person keeps its version", { reasons: ["schedule"], waitingOnPerson: true }, [[7, 0]], []],
+    ["had an agent at work in the last hours isn't asked", null, [[7, 0], [6, 1], [5, 0], [0, 0]], []],
+  ])("a computer that never rests and %s", async (_label, says, reports, expected) => {
     const HOUR = 60 * MINUTE;
     await setStatus("running", NOW - 30 * HOUR, "seen_by_tick");
     await run("insert into machines (user_id, machine_key, name, last_seen_at) select user_id, 'machine-1', 'Lane', ? from cloud_computers", NOW);
     await run("update cloud_computers set machine_key = 'machine-1'");
-    await run("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at) values (?, 1, 0, ?)", ID, NOW - hoursSinceReport * HOUR);
+    for (const [hoursAgo, runningAgents] of reports) {
+      await recordActivity(env, { instance_id: ID, provider: "agent37" }, { busy: true, idleSince: null, sleepsAt: null, runningAgents, reportedAt: NOW - hoursAgo * HOUR }, NOW);
+    }
     let asked = 0;
     await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
       now: NOW,

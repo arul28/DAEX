@@ -86,10 +86,7 @@ const NO_CHECK_IN_MS = 10 * 60_000;
 const ASK_SIGN_IN_UNTIL_MS = 5 * 60_000;
 /** Most of them asked in one tick: when the account server itself was away, every computer looks silent. */
 const ASK_SIGN_IN_PER_TICK = 8;
-/**
- * A computer says so each time its work changes: one that has said "busy, no
- * agent" for this long had no agent at work in all that time.
- */
+/** An awake computer whose reports name no agent at work for this long is asked what keeps it awake (`updateKeptAwakeByTimer`). */
 const NO_AGENT_WORK_MS = 6 * 60 * 60_000;
 const ASK_WHY_AWAKE_TIMEOUT_MS = 15_000;
 /** Most of them asked in one run of the ten-minute checks: each may start an update. */
@@ -618,11 +615,15 @@ async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computer
     return !foundSignedOut(computer) && ms > ASK_SIGN_IN_AFTER_MS && ms <= ASK_SIGN_IN_UNTIL_MS;
   });
   const due = await withoutJoiningOrInJob(env, silent, now);
-  // Others each minute: the ones that give no answer stay in the list, and must not take every question.
-  const first = due.length > 0 ? (Math.floor(now / 60_000) * ASK_SIGN_IN_PER_TICK) % due.length : 0;
-  await runWithConcurrency([...due.slice(first), ...due.slice(0, first)].slice(0, ASK_SIGN_IN_PER_TICK), 4, async (computer) => {
+  await runWithConcurrency(nextInTurn(due, ASK_SIGN_IN_PER_TICK, 60_000, now), 4, async (computer) => {
     await recordIfSignedOut(env, provider, computer, now);
   });
+}
+
+/** Others at each run: the ones that give no useful answer stay in the list, and must not take every question. */
+function nextInTurn<T>(due: T[], perRun: number, runEveryMs: number, now: number): T[] {
+  const first = due.length > 0 ? (Math.floor(now / runEveryMs) * perRun) % due.length : 0;
+  return [...due.slice(first), ...due.slice(0, first)].slice(0, perRun);
 }
 
 /** How long an awake computer has said nothing; 0 for one at rest. */
@@ -633,8 +634,12 @@ function silentMs(computer: TickComputer, now: number): number {
   return now - Math.max(computer.last_seen_at ?? 0, computer.status_changed_at ?? computer.awake_since, computer.update_started_at ?? 0);
 }
 
-/** The computers without those a step here must leave alone: one that joins its account, or one in a server job. */
-async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], now: number): Promise<TickComputer[]> {
+/**
+ * The computers without those a step here must leave alone: one that joins its
+ * account, or one in a server job. When either can't be read, a step on silent
+ * computers goes on with those that checked in before; `unread: "none"` waits.
+ */
+async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], now: number, unread: "checked_in" | "none" = "checked_in"): Promise<TickComputer[]> {
   if (computers.length === 0) return [];
   // Unread, any computer that never checked in may be a launch's still joining: those wait for a tick that reads.
   const joining = await computersJoiningLaunches(env, now).catch((error: unknown) => {
@@ -646,6 +651,7 @@ async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], n
     reportCloudFailure("cloud.jobs_read_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;
   });
+  if (unread === "none" && (!joining || !inJobs)) return [];
   return computers.filter((computer) => (inJobs ? !inJobs.has(computer.instance_id) : computer.last_seen_at != null)
     && (joining ? !joining.has(computer.instance_id) : computer.last_seen_at != null));
 }
@@ -660,29 +666,31 @@ async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], n
  * update an idle computer takes. The timer goes on after it.
  */
 async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
+  // Its brain checks in, so the note it wrote is what it sees now (versions before 1.2.153 write it on a change only).
   const awake = computers.filter((computer) => !isMacRow(computer) && computer.status === "running" && computer.idle_claimed_at == null
-    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS);
+    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS && silentMs(computer, now) <= NO_CHECK_IN_MS);
   if (awake.length === 0) return;
   const rows = (await env.DB.prepare(`
     select instance_id from cloud_computer_activity
-    where instance_id in (select value from json_each(?)) and busy = 1 and running_agents = 0 and reported_at <= ?
+    where instance_id in (select value from json_each(?)) and busy = 1 and running_agents = 0 and coalesce(agents_quiet_since, reported_at) <= ?
   `).bind(JSON.stringify(awake.map((computer) => computer.instance_id)), now - NO_AGENT_WORK_MS).all<{ instance_id: string }>()).results ?? [];
   const quiet = new Set(rows.map((row) => row.instance_id));
   const targets = await readUpdateTargets(env);
   const behind: Array<{ computer: TickComputer; target: string }> = [];
-  for (const computer of await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now)) {
+  for (const computer of await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none")) {
     await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) behind.push({ computer, target });
   }
-  await runWithConcurrency(behind.slice(0, ASK_WHY_AWAKE_PER_RUN), 4, async ({ computer, target }) => {
+  await runWithConcurrency(nextInTurn(behind, ASK_WHY_AWAKE_PER_RUN, OWNER_CHECK_INTERVAL_MS, now), 4, async ({ computer, target }) => {
     try {
       // A command wakes a computer at rest, and the row can be a little behind.
       if ((await provider.getInstance(computer.instance_id)).status !== "running") return;
       const state = await provider.exec(computer.instance_id, KEEP_AWAKE_STATE_COMMAND, ASK_WHY_AWAKE_TIMEOUT_MS);
       const onlyTimer = state.exitCode === 0 && onlyTimerKeepsAwake(state.stdout);
       logCloud("cloud.long_awake_asked", { instanceId: computer.instance_id, awakeMs: now - computer.status_changed_at!, onlyTimer, target });
-      if (!onlyTimer) return;
+      // The answer can take a while: a sign-in asked for meanwhile goes first.
+      if (!onlyTimer || (await computersSigningIn(env, now)).includes(computer.instance_id)) return;
       await startCloudUpdate(env, provider, computer, {
         reason: "idle",
         target,
