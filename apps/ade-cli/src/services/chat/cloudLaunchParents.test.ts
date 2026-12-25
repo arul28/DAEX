@@ -614,6 +614,31 @@ it("normalizes launchId in pendingLinks, drops discarded links immediately, and 
   expect(here.service.remoteChild(awaitOrphanId.toLowerCase())).toBeNull();
 });
 
+it("a Lead made a scout before its Cloud launch is recorded hands that launch to the scout", async () => {
+  const { here, parents } = machines();
+  const LATE = "3c4d5e6f-7a8b-4c9d-8e0f-2a3b4c5d6e7f";
+  const cancelled: unknown[] = [];
+  const watched = createCloudLaunchParents({
+    chats: here.service,
+    cancelCloudLaunch: async (input) => { cancelled.push(input); return {}; },
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  const ask = { parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() };
+  const link = await parents.link({ launchId: LAUNCH, ...ask });
+  await watched.link({ launchId: LATE, ...ask });
+  expect(here.service.rebindRemoteChildrenParent(PARENT, "scout-1", { kind: "bots" })).toBe(0);
+
+  parents.launchChanged({ launchId: LAUNCH, laneName: "Fix", phase: "running", startedAt: 1 } as never, false);
+  expect(here.service.remoteChild(LAUNCH)).toMatchObject({ parentChatSessionId: "scout-1", parentScope: { kind: "bots" }, formerParents: [PARENT], wakeToken: link!.grant.wakeToken });
+  expect(here.service.countActiveRemoteChildren("scout-1")).toBe(1);
+
+  // Deleting the scout stops the one still pending, asked as the chat that started it.
+  expect(watched.discardPendingForParents(["scout-1"])).toEqual([LATE]);
+  watched.launchChanged({ launchId: LATE, laneName: "Late", phase: "running", startedAt: 1 } as never, false);
+  expect(cancelled).toEqual([{ launchId: LATE, parentChatSessionId: PARENT }]);
+  expect(here.service.remoteChild(LATE)).toBeNull();
+});
+
 it("cancels an orphaned launch again until DAEX Cloud takes the cancel", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {

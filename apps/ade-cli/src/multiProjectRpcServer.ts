@@ -5668,6 +5668,7 @@ export function createMultiProjectRpcRequestHandler(
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
       const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
+      const requestedAt = Date.now();
       // Propagate the parent's Workstream Group (or auto-plan one for a
       // cross-machine spawn) so parent and remote child share the exact same
       // group id instead of splitting into duplicate groups.
@@ -5817,6 +5818,7 @@ export function createMultiProjectRpcRequestHandler(
             machineName: answer.machine.name,
             ...(spawned.spawnKind === "peer" ? { peer: true as const } : {}),
             wakeToken,
+            requestedAt,
           });
           // Emit `subagent_started` into the parent immediately so desktop and
           // iOS show the remote child card while it runs.

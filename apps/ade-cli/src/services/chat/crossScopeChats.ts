@@ -731,6 +731,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     to: string;
     toScope: ExternalChatScope | null;
     movedChildIds: Set<string>;
+    at: number;
   };
   const reboundParents = new Map<string, ReboundParentRecord>();
   const recordReboundParent = (
@@ -742,7 +743,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const existing = reboundParents.get(from);
     const movedChildIds = existing ? new Set([...existing.movedChildIds, ...movedIds]) : new Set(movedIds);
     reboundParents.delete(from);
-    reboundParents.set(from, { to, toScope, movedChildIds });
+    reboundParents.set(from, { to, toScope, movedChildIds, at: now() });
     while (reboundParents.size > MAX_REBOUND_PARENTS) {
       const oldest = reboundParents.keys().next().value;
       if (oldest === undefined) break;
@@ -753,13 +754,14 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     from: string,
     childSessionId: string,
     isLocalTarget: boolean,
+    since = 0,
   ): { to: string; toScope: ExternalChatScope | null } | null => {
     let current = from;
     let scope: ExternalChatScope | null = null;
     const visited = new Set<string>([from]);
     for (let hops = 0; hops < 8; hops += 1) {
       const mapped = reboundParents.get(current);
-      if (!mapped) break;
+      if (!mapped || mapped.at < since) break;
       if (!isLocalTarget && !mapped.movedChildIds.has(childSessionId)) break;
       if (visited.has(mapped.to)) break;
       visited.add(mapped.to);
@@ -768,6 +770,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     return current === from ? null : { to: current, toScope: scope };
   };
+  /** The chat that took `parentSessionId`'s place at or after `since` (a Lead made a scout), or null. */
+  const parentReboundSince = (parentSessionId: string, since: number): { to: string; toScope: ExternalChatScope | null } | null =>
+    resolveReboundParent(parentSessionId, "", true, since);
   const cardSender = deps.deliverRemoteCard
     ? createRemoteCardSender({
         send: deps.deliverRemoteCard,
@@ -956,8 +961,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return { scope: located.scope, permissionLevel };
   };
 
-  const recordRemoteChild = (record: Omit<RemoteChildRecord, "recordedAt" | "usedAt" | "working" | "formerParents">): void => {
+  /**
+   * `requestedAt`: when the child was asked for. A parent that became another
+   * chat since then (`rebindRemoteChildrenParent` could not move a child not
+   * recorded yet) gives it to that chat, as the ones it moved.
+   */
+  const recordRemoteChild = ({ requestedAt, ...asked }: Omit<RemoteChildRecord, "recordedAt" | "usedAt" | "working" | "formerParents"> & { requestedAt?: number }): void => {
     const at = now();
+    const rebound = requestedAt === undefined ? null : parentReboundSince(asked.parentChatSessionId, requestedAt);
+    const record = rebound
+      ? { ...asked, parentChatSessionId: rebound.to, parentScope: rebound.toScope, formerParents: [asked.parentChatSessionId] }
+      : asked;
     remoteChildren = remoteChildren.filter((entry) =>
       entry.childSessionId !== record.childSessionId && at - entry.usedAt < REMOTE_CHILD_UNUSED_MS);
     remoteChildren.push({ ...record, working: true, recordedAt: at, usedAt: at });
@@ -2475,6 +2489,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     bindRemoteChild,
     countActiveRemoteChildren,
     rebindRemoteChildrenParent,
+    parentReboundSince,
     reportForRemoteChild,
     recordMovedParentGrant,
     acceptRemoteWake,
