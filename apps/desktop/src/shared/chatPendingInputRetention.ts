@@ -1,4 +1,4 @@
-import { APPLE_PLAN_CARD_METADATA_KEY } from "./applePlan";
+import { APPLE_PLAN_CARD_METADATA_KEY, readApplePlanCard } from "./applePlan";
 import { PURCHASE_CARD_METADATA_KEY } from "./purchaseGuard";
 import { messageMovesPastOpenQuestions } from "./chatMessageAuthorship";
 import type { AgentChatEventEnvelope, PendingInputRequest } from "./types";
@@ -31,6 +31,19 @@ export function pendingInputRequestOutlivesTurnStart(
   const metaRecord = meta as Record<string, unknown>;
   return Boolean(metaRecord[APPLE_PLAN_CARD_METADATA_KEY] && typeof metaRecord[APPLE_PLAN_CARD_METADATA_KEY] === "object")
     || metaRecord[PURCHASE_CARD_METADATA_KEY] === true;
+}
+
+/**
+ * True when the host keeps a card open after a stopped or failed turn: "Where
+ * should iPhone work run?" (`keepsOpen`), and a question whose answer goes out
+ * as an ordinary message (`responseMode: "message"`, a Codex or ACP async
+ * question): no turn waits on it, so no turn's end closes it. The host never
+ * names the second kind as `pendingInputItemId`, so a client that hides it here
+ * has nothing to bring it back.
+ */
+export function pendingInputRequestOutlivesStoppedTurn(request: PendingInputRequest): boolean {
+  if (request.blocking !== false) return false;
+  return request.providerMetadata?.responseMode === "message" || readApplePlanCard(request)?.where != null;
 }
 
 /**

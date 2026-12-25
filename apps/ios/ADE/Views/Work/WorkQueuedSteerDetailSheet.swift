@@ -72,7 +72,7 @@ struct WorkQueuedSteerDetailSheet: View {
   /// Selectable so a long prompt can be copied back out, and scrollable through
   /// the sheet's own ScrollView rather than a nested clipped box.
   private var messageBody: some View {
-    Text(steer.text)
+    Text(steer.fullText)
       .font(.system(size: 15))
       .foregroundStyle(ADEColor.textPrimary)
       .textSelection(.enabled)

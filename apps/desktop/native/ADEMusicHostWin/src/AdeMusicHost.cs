@@ -38,6 +38,7 @@ static class Program {
   static Form mainForm;
   static CoreWebView2Environment environment;
   static int popupCount;
+  static int exitCode;
   static string virtualHost = "music.ade.local";
   static string pageDir;
   static readonly List<Form> authForms = new List<Form>();
@@ -240,6 +241,14 @@ static class Program {
         core.ProcessFailed += (o, ev) => {
           Log("process failed " + ev.ProcessFailedKind);
           Emit("{\"event\":\"hostError\",\"code\":\"process_failed\",\"error\":" + Quote(ev.ProcessFailedKind.ToString()) + "}");
+          // The player page died with its process: leave, like the macOS host,
+          // so ADE starts a fresh one on the next play instead of waiting on a
+          // dead page. WebView2 restarts its GPU, audio and other helpers itself.
+          if (ev.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited
+              || ev.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) {
+            exitCode = 5;
+            mainForm.BeginInvoke((Action)(() => mainForm.Close()));
+          }
         };
         core.NewWindowRequested += OnNewWindowRequested;
         core.SetVirtualHostNameToFolderMapping(vhost, page, CoreWebView2HostResourceAccessKind.Allow);
@@ -259,7 +268,7 @@ static class Program {
     mainForm.FormClosed += (s, e) => Emit("{\"event\":\"hostClosing\"}");
     Application.Run(mainForm);
     Log("exit");
-    return 0;
+    return exitCode;
   }
 
   // MusicKit's authorize() opens Apple's sign-in in a popup and waits for it to

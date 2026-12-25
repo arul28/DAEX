@@ -157,6 +157,10 @@ After apply, sync change events tell renderers to re-query; iOS posts
 - Senders advance their outbound cursor only after an `ok` `changeset_ack`; a
   NACK or 10 s timeout resends the same batch. `changesetAckWindowV1` allows up
   to eight batches in flight; an ack covers its batch and all before it.
+- The host's cursor also crosses steps that hold nothing for a peer, with no
+  batch. The next batch still starts at the peer's own last position
+  (`changesetBatchStart`): after a failed batch, a phone refuses every batch
+  that starts after its position.
 - After six failed sends, host and desktop peers re-export from the same cursor
   with halved targets down to 16 rows / 16 KB (250 ms–4 s backoff). iOS persists
   its cursor and pending batch and shrinks to one row / 4 KB (1–30 s backoff).

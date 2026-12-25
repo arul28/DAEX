@@ -37,8 +37,7 @@ import { ContextMenu, type ContextMenuEntry } from "../ui/ContextMenu";
 import { Dialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
 import { personErrorText } from "../../lib/format";
-import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
-import { editSavedCloudSessions, editSavedWorkGroup } from "../../state/cloudSavedSessionEdits";
+import { editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
 
 /** Drag-and-drop payload when moving a session card into/out of a Workstream Group. */
 export const WORK_GROUP_SESSION_DND_MIME = "application/x-ade-work-group-session";
@@ -249,8 +248,8 @@ export async function assignSessionWorkGroup(
 ): Promise<boolean> {
   try {
     // A chat whose DAEX Cloud computer rests: the account keeps the change, and the computer makes it at its next wake.
-    const restingKey = cloudMachineKeyAtRest(binding);
-    if (restingKey) return (await editSavedCloudSessions(restingKey, [sessionId], { workGroup: group }, binding)).includes(sessionId);
+    const resting = await editRestingWorkGroup(binding, [sessionId], group);
+    if (resting !== null) return resting;
     const api = window.ade?.sessions;
     if (!api?.setWorkGroup) return false;
     return await api.setWorkGroup(sessionId, group, binding ?? null);
@@ -262,71 +261,6 @@ export async function assignSessionWorkGroup(
     });
     return false;
   }
-}
-
-async function runAcrossUniqueBindings(
-  bindings: ReadonlyArray<OpenProjectBinding | null>,
-  actionLabel: string,
-  run: (pin: OpenProjectBinding | null) => Promise<number>,
-): Promise<number> {
-  const seen = new Set<string>();
-  let total = 0;
-  let firstError: unknown = null;
-  let failed = 0;
-  for (const pin of bindings) {
-    const key = pin?.key ?? "__local__";
-    if (seen.has(key)) continue;
-    seen.add(key);
-    try {
-      total += await run(pin ?? null);
-    } catch (error) {
-      failed += 1;
-      if (!firstError) firstError = error;
-      console.warn(`[WorkGroupUi] ${actionLabel} failed on target ${key}:`, error);
-    }
-  }
-  if (failed > 0 && firstError) {
-    showToast({
-      tone: "error",
-      title: `Could not ${actionLabel}`,
-      message: personErrorText(firstError),
-    });
-  }
-  return total;
-}
-
-export async function updateWorkGroupAcrossTargets(
-  groupId: string,
-  patch: { name?: string | null; icon?: string | null; color?: string | null },
-  bindings: ReadonlyArray<OpenProjectBinding | null>,
-): Promise<number> {
-  const api = window.ade?.sessions;
-  if (!api?.updateWorkGroup) return 0;
-  return runAcrossUniqueBindings(bindings, "update workstream group", async (pin) => {
-    const restingKey = cloudMachineKeyAtRest(pin);
-    if (restingKey) {
-      return await editSavedWorkGroup(restingKey, groupId, (group) => ({
-        id: group.id,
-        name: patch.name ?? group.name,
-        icon: patch.icon !== undefined ? patch.icon : group.icon,
-        color: patch.color !== undefined ? patch.color : group.color,
-      }), pin);
-    }
-    const res = await api.updateWorkGroup(groupId, patch, pin);
-    return res?.updated ?? 0;
-  });
-}
-
-export async function dissolveWorkGroupAcrossTargets(
-  groupId: string,
-  bindings: ReadonlyArray<OpenProjectBinding | null>,
-): Promise<number> {
-  const api = window.ade?.sessions;
-  if (!api?.dissolveWorkGroup) return 0;
-  return runAcrossUniqueBindings(bindings, "ungroup threads", async (pin) => {
-    const restingKey = cloudMachineKeyAtRest(pin);
-    return restingKey ? await editSavedWorkGroup(restingKey, groupId, null, pin) : await api.dissolveWorkGroup(groupId, pin);
-  });
 }
 
 export function WorkGroupEditDialog({

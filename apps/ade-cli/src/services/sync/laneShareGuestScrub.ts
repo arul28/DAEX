@@ -239,6 +239,13 @@ export function filterLaneShareHistory(value: unknown, cutoffMs: number | null):
       }
     }
   }
+  if (Array.isArray(record.threadComments)) {
+    const keptComments = createdSince(record.threadComments, cutoffMs);
+    if (keptComments.length !== record.threadComments.length) {
+      changed = true;
+      out.threadComments = keptComments;
+    }
+  }
   if (!changed) return value;
   if (dropped) {
     if ("hasOlderHistory" in out) out.hasOlderHistory = false;

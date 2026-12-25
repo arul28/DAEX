@@ -253,7 +253,7 @@ async function assertBundledAdeMedia(resourcesPath, description) {
 }
 
 /**
- * The music player host and its pages (Apple Music's and Spotify's). Missing, the Music tab says the
+ * The Apple Music player host and its page. Missing, the Music tab says the
  * install is broken; one arch short, Music fails on half the Macs.
  */
 async function assertBundledMusicHost(resourcesPath, description) {
@@ -265,8 +265,6 @@ async function assertBundledMusicHost(resourcesPath, description) {
   // which only WebView2 (Windows) serves; the macOS host never loads it.
   for (const pageFile of ["index.html", "player.js"]) {
     await assertPathExists(path.join(hostDir, "page", pageFile), `Apple Music player page ${pageFile} for ${description}`);
-    // Spotify plays inside ADE from its own page in the same host.
-    await assertPathExists(path.join(hostDir, "page-spotify", pageFile), `Spotify player page ${pageFile} for ${description}`);
   }
   await assertUniversalBinary(helperPath, "Apple Music player host", description);
 }
@@ -428,6 +426,12 @@ async function validateProvisionedWebAuthnEntitlement(appPath, description) {
     throw new Error(
       `[release:mac] Signed ${description} is missing keychain access group ${EXPECTED_KEYCHAIN_ACCESS_GROUP}`,
     );
+  }
+
+  // Without it macOS refuses an Apple event that this hardened app sends itself, and never asks the person.
+  // (`osascript`, which DAEX uses today, brings its own permission to ask.)
+  if (!/<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\s*\/>/.test(signedEntitlements)) {
+    throw new Error(`[release:mac] Signed ${description} is missing com.apple.security.automation.apple-events`);
   }
 
   console.log(`[release:mac] Provisioned WebAuthn entitlement passed for ${description}`);

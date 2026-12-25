@@ -384,6 +384,13 @@ prompt, file, project, computer, model, URL, layout or widget setting. A
 per-value 24-hour dedupe holds it to at most 19 events a day per installation,
 under the existing `ade_feature_used` budget.
 
+The desktop main process adds two facts about the Music tab
+(`main/services/music/registerMusicIpc.ts`): `music_connected`, how connecting
+Apple Music ended (`completed`, `cancelled`, `failed`), and
+`music_player_chosen`, which player the person switched to (`player_apple`,
+`player_spotify`). Never a song, a search, a playlist or an account. A one-hour
+dedupe per value bounds both.
+
 **New-chat page.** The Work tab's per-project new-chat page records two
 renderer facts as `ade_feature_used` with `feature: "work"`
 (`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the
@@ -594,7 +601,7 @@ existing `ade_feature_used` budget.
 (`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
 records why a ready automatic update waited: closed `defer_*` outcomes only
 (`defer_os_active`, `defer_runtime_busy`, `defer_unsaved_editors`,
-`defer_voice_dictation`, `defer_recording`, `defer_remote_interaction`,
+`defer_voice_dictation`, `defer_recording`, `defer_music`, `defer_remote_interaction`,
 `defer_scheduled_work`, `defer_power_event`, `defer_safety_check`,
 `defer_agents_running`, `defer_work_unknown`). Never file paths, project names,
 versions, or error strings. A four-hour dedupe key per action and outcome bounds
@@ -1078,8 +1085,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `apps/worker-common/src/posthogLogs.ts` for the
-  Workers.
+  `src/cloud/analytics.ts`, `src/cloud/adoptedActionAnalytics.ts`;
+  `apps/worker-common/src/posthogLogs.ts` for the Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

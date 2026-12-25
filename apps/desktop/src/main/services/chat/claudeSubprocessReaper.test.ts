@@ -26,6 +26,13 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+/** What the Windows process list (`ade-port-scan.exe processes`) prints. */
+const windowsProcesses = vi.hoisted(() => ({ rows: [] as Array<{ pid: number; ppid: number; started: number }> }));
+vi.mock("../devServers/windowsPortScan", () => ({
+  runWindowsPortScan: async () => windowsProcesses.rows,
+  windowsNativePortScanAvailable: () => true,
+}));
+
 function createLogger() {
   return {
     debug: vi.fn(),
@@ -854,5 +861,60 @@ describe("createClaudeSubprocessReaper", () => {
 
     expect(processKill).toHaveBeenCalledWith(3456, "SIGKILL");
     expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toEqual([]);
+  });
+
+  it.each([
+    ["after a brain crash, only what the dead Claude itself started", 999_001, [["/PID", "4001", "/T", "/F"]]],
+    ["nothing when that brain did not crash (an update may run there)", null, []],
+  ])("on Windows stops %s", async (_label, crashedPid, killed) => {
+    const startedAt = Date.parse("2026-12-24T10:00:00.000Z");
+    const lastAliveMs = startedAt + 60_000;
+    const registryPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-")), "registry.json");
+    fs.writeFileSync(registryPath, JSON.stringify([{
+      pid: 3456, ownerPid: 999_001, sessionId: "chat-orphan", laneId: "lane-1", cwd: "C:\\lane",
+      command: "claude.exe", args: [], createdAt: new Date(startedAt).toISOString(),
+    }]));
+    windowsProcesses.rows = [
+      { pid: 4001, ppid: 3456, started: startedAt + 5_000 },
+      { pid: 4002, ppid: 4001, started: startedAt + 6_000 },
+      // Another process held the pid before or after Claude did.
+      { pid: 4003, ppid: 3456, started: startedAt - 1 },
+      { pid: 4004, ppid: 3456, started: lastAliveMs + 1 },
+      // This brain runs below a process Claude started.
+      { pid: 4005, ppid: 3456, started: startedAt + 7_000 },
+      { pid: process.pid, ppid: 4005, started: startedAt + 8_000 },
+    ];
+    taskkill.capture = [];
+    vi.useFakeTimers();
+    try {
+      const openProject = () => createClaudeSubprocessReaper({
+        logger: createLogger(),
+        platform: "win32",
+        registryPath,
+        processKill: () => { throw new Error("missing"); },
+        crashedOwner: () => (crashedPid ? { pid: crashedPid, lastAliveMs } : null),
+      });
+      const projects = [openProject()];
+      // An installer that ended the brain by force replaces this one first.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(taskkill.capture).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(taskkill.capture.map((call) => call.args)).toEqual(killed);
+
+      // The chat's wakes wait for the end of it: its agent must not find a command that then stops.
+      // Its project can also open while another one's reaper does the cleanup.
+      projects.push(openProject());
+      const waits = () => projects.map((reaper) => reaper.stopsLeftoversOf("chat-orphan"));
+      expect(waits()).toEqual([crashedPid != null, crashedPid != null]);
+      for (const { done } of taskkill.capture) done(null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(waits()).toEqual([false, false]);
+
+      // Kept for the brain that knows how its owner ended: another channel can start first.
+      expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toHaveLength(crashedPid ? 0 : 1);
+    } finally {
+      vi.useRealTimers();
+      taskkill.capture = null;
+    }
   });
 });

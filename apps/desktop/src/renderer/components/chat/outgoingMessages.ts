@@ -23,9 +23,20 @@ import { flushSync } from "react-dom";
 import { APP_WILL_QUIT_EVENT } from "../../../shared/appWillQuit";
 import { isSettledSteerDeliveryState, steerReachedModel } from "../../../shared/chatTranscript";
 import { OUTGOING_MESSAGE_METADATA_KEY } from "../../../shared/chatUserMessageStatus";
+import { prependThreadReview } from "../../../shared/threadComments";
 import { userMessageVisibleText } from "./chatRuntimeState";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
+
+/** The comments a message carries, as the block its chat gets, and the words typed beside them. */
+export type OutgoingReview = { block: string; typed: string };
+
+/** A bubble's words as its chat writes them: the comments ahead of what was typed (`takeThreadReviewForSend`). */
+export function outgoingBubbleText(text: string, review: OutgoingReview | null | undefined): { text: string; displayText?: string } {
+  if (!review) return { text };
+  const typed = review.typed.trim();
+  return { text: prependThreadReview(typed, review.block), ...(typed ? { displayText: typed } : {}) };
+}
 
 export type OutgoingMessage = {
   clientSendId: string;
@@ -38,8 +49,10 @@ export type OutgoingMessage = {
    * turn's end). It shows there from the start, so it does not jump.
    */
   place: "conversation" | "queue";
-  /** The words the person sees on it. */
+  /** The words the person sees on it (used for matching & queued-strip previews). */
   text: string;
+  /** Set when it carries thread comments. */
+  review?: OutgoingReview | null;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
   /** The turn that ran at Enter. */
@@ -288,7 +301,7 @@ export function outgoingMessageEnvelope(message: OutgoingMessage): AgentChatEven
     timestamp: message.timestamp,
     event: {
       type: "user_message",
-      text: message.text,
+      ...outgoingBubbleText(message.text, message.review),
       ...(message.attachments.length ? { attachments: message.attachments } : {}),
       ...(message.contextAttachments.length ? { contextAttachments: message.contextAttachments } : {}),
       ...(message.turnId ? { turnId: message.turnId } : {}),

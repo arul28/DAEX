@@ -37,12 +37,18 @@ export type MusicHost = {
   stop: (graceMs?: number) => Promise<void>;
 };
 
+/** How long a host may take to say it is ready; one that hangs before that would hold every play, close and switch. */
+const READY_TIMEOUT_MS = 20_000;
+
 export class MusicHostError extends Error {
   readonly code: string;
-  constructor(message: string, code: string) {
+  /** The songs of the pick that failed are in the player, instead of the ones before. */
+  readonly newQueue: boolean;
+  constructor(message: string, code: string, newQueue = false) {
     super(message);
     this.name = "MusicHostError";
     this.code = code;
+    this.newQueue = newQueue;
   }
 }
 
@@ -51,15 +57,13 @@ export function startMusicHost(args: {
   userDataDir: string;
   logger?: { info: (event: string, data?: Record<string, unknown>) => void; warn: (event: string, data?: Record<string, unknown>) => void };
   show?: boolean;
-  /** The page folder beside the executable: `page` (Apple Music) or `page-spotify`. */
-  page?: "page" | "page-spotify";
 }): MusicHost {
   fs.mkdirSync(args.userDataDir, { recursive: true });
   const child: ChildProcessWithoutNullStreams = spawn(
     args.executable,
     [
       "--udf", args.userDataDir,
-      "--page", path.join(path.dirname(args.executable), args.page ?? "page"),
+      "--page", path.join(path.dirname(args.executable), "page"),
       "--parent-pid", String(process.pid),
       ...(args.show ? ["--show"] : []),
       // The host runs without a GPU process (half the memory). Escape hatch if
@@ -87,6 +91,18 @@ export function startMusicHost(args: {
     readyReject = reject;
   });
   ready.catch(() => {});
+  const readyTimer = setTimeout(() => {
+    readyReject(new MusicHostError("The music player didn't start in time.", "start_timeout"));
+  }, READY_TIMEOUT_MS);
+  ready.finally(() => clearTimeout(readyTimer)).catch(() => {});
+
+  // ADE's quit ends at `app.exit()`, which stops nothing. The host leaves when
+  // its stdin closes, but one whose main thread hangs would stay and could still
+  // be heard. (The Windows host has a watch of its own that does not wait.)
+  const killOnExit = () => {
+    if (process.platform !== "win32") child.kill("SIGKILL");
+  };
+  process.once("exit", killOnExit);
 
   child.stdin.on("error", () => {
     // EPIPE after the host exits; the exit handler reports it.
@@ -105,7 +121,7 @@ export function startMusicHost(args: {
       pending.delete(rid);
       clearTimeout(entry.timer);
       if (message.ok) entry.resolve(message.result);
-      else entry.reject(new MusicHostError(String(message.error ?? "failed"), String(message.error ?? "failed")));
+      else entry.reject(new MusicHostError(String(message.error ?? "failed"), String(message.error ?? "failed"), message.newQueue === true));
       return;
     }
     if (typeof message.event !== "string") return;
@@ -130,6 +146,7 @@ export function startMusicHost(args: {
   const onGone = (code: number | null, signal: string | null) => {
     if (exited) return;
     exited = true;
+    process.off("exit", killOnExit);
     exitPromiseResolve();
     readyReject(new MusicHostError("The music player exited before it was ready.", "exited"));
     for (const [, entry] of pending) {

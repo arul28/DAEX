@@ -388,13 +388,17 @@ export const RESTART_RESUME_PROMPT =
 
 export const RESTART_RESUME_REASON = `Resume after ${BRAND.NAME} restarted`;
 
+/** DAEX does not know which of it still runs: a command can outlive the CLI that started it. */
+const CLI_BACKGROUND_WORK_CUT_OFF =
+  "any background agents or tasks you started were cut off before they reported back. A command from them can still be running, so check first.";
+
 /**
- * The continue a reopened agent CLI gets. The restart stopped the CLI process,
- * and every background agent or task it started stopped with it, so a CLI
- * that was only waiting on them must hear that their reports will never come.
+ * The continue a reopened agent CLI gets. The restart ended the CLI process,
+ * so what it waited on can no longer report to it: a CLI that was only waiting
+ * must hear that.
  */
 export const CLI_RESTART_RESUME_PROMPT =
-  `${BRAND.NAME} restarted while you were working, so your last turn ended early and any background agents or tasks you started were stopped before they reported back. Continue the task from where it stopped: re-run the stopped work you still need, and do not redo work that already completed.`;
+  `${BRAND.NAME} restarted while you were working, so your last turn ended early and ${CLI_BACKGROUND_WORK_CUT_OFF} Continue the task from where it stopped: re-run the stopped work you still need, and do not redo work that already completed.`;
 
 /**
  * What a reopened agent CLI that waited on the person, or whose turn was only
@@ -402,7 +406,7 @@ export const CLI_RESTART_RESUME_PROMPT =
  * covers one that was idle after all: it answers in one short line and stops.
  */
 const CLI_REOPENED_IDLE_INSTRUCTION =
-  "If you were in the middle of work or waiting on background agents or tasks, they were stopped: tell the user in one line what happened and continue. If you were not doing anything, reply in one short line and stop; do not start new work.";
+  "If you were in the middle of work or waiting on background agents or tasks, they were cut off: tell the user in one line what happened and continue. If you were not doing anything, reply in one short line and stop; do not start new work.";
 
 /** The end of every `cliRestartResumePrompt` with a cause (`isCliRestartMessage`). */
 const CLI_RESTART_RESUME_TAIL =
@@ -525,7 +529,7 @@ export function cliRestartResumePrompt(cause: RestartCause | null | undefined): 
   const lead = restartCauseLead(cause);
   if (!lead) return CLI_RESTART_RESUME_PROMPT;
   const memory = memoryWords(cause);
-  return `${lead} while you were working${memory.clause}, so your last turn ended early and any background agents or tasks you started were stopped before they reported back.${memory.note} ${CLI_RESTART_RESUME_TAIL}`;
+  return `${lead} while you were working${memory.clause}, so your last turn ended early and ${CLI_BACKGROUND_WORK_CUT_OFF}${memory.note} ${CLI_RESTART_RESUME_TAIL}`;
 }
 
 /**
@@ -649,7 +653,7 @@ export const RESTART_RESUME_MAX_AGE_MS = 6 * 60 * 60_000;
  * Why a chat a restart cut short does not continue by itself, or null when it
  * does. One owner for the rule, so the notice and the resume always agree.
  */
-export type RestartResumeHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived";
+export type RestartResumeHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived" | "free_model";
 
 export function restartResumeHold(args: {
   continueEnabled: boolean;
@@ -661,11 +665,14 @@ export function restartResumeHold(args: {
    * so a settled chat resumes like any other (and the resumed turn unsettles it).
    */
   archived: boolean;
+  /** The chat runs a DAEX Free Model, which runs only for a message from the person. */
+  freeModel?: boolean;
 }): RestartResumeHold | null {
   if (args.archived) return "archived";
   // Before the setting and the age: a chat never resumes past an open card;
   // the person's answer continues it.
   if (args.awaitingUser) return "awaiting_user";
+  if (args.freeModel) return "free_model";
   if (!args.continueEnabled) return "disabled";
   if (!args.recent) return "stale";
   if (args.capped) return "capped";
@@ -884,7 +891,7 @@ export function isAwaitedCancelledWork(work: RestartCancelledWork): boolean {
  * provider puts ahead of this prompt.
  */
 export const BACKGROUND_WORK_LOST_RESUME_PROMPT =
-  `Background work you were waiting on was stopped before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
+  `Background work you were waiting on was cut off before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
 
 /** Starts a turn for a card the person answered after its agent moved on; the answer is the note before it. */
 export const CARD_ANSWER_WAKE_PROMPT =
@@ -1000,7 +1007,9 @@ const LOSS_NOTICE_NAMES = 3;
 const LOSS_NOTICE_NAME_CHARS = 60;
 
 /**
- * The chat notice for background work lost with the agent process.
+ * The chat notice for background work lost with the agent process. After a
+ * brain restart it says only that the work was cut off: no row names a process
+ * id, and a command can outlive the agent process that started it.
  * `restartCause`, when this brain knows why the previous one ended, names it
  * for a `brain_restart` loss ("DAEX restarted for an update to 1.2.3").
  */
@@ -1025,7 +1034,10 @@ export function formatBackgroundLossNotice(args: {
   const why = args.cause === "brain_restart" && args.restartCause
     ? restartCauseShort(args.restartCause)
     : BACKGROUND_LOSS_CAUSE_COPY[args.cause];
-  return `${count} ended with the agent process (${why}): ${names}${more}. ${BACKGROUND_LOSS_WAKE_COPY[args.wake]}`;
+  const what = args.cause === "brain_restart"
+    ? `${lost.length === 1 ? "was" : "were"} cut off`
+    : "ended with the agent process";
+  return `${count} ${what} (${why}): ${names}${more}. ${BACKGROUND_LOSS_WAKE_COPY[args.wake]}`;
 }
 
 /** Append a note to a pending one; a note already pending is not repeated. */
@@ -1077,6 +1089,8 @@ export function buildRestartNote(args: {
   interruptedTurn: boolean;
   cancelled: readonly RestartCancelledWork[];
   cause?: RestartCause | null;
+  /** DAEX stops what the crash left of this chat's work (`stopsLeftoversOf`). */
+  leftoversStop?: boolean;
 }): string | null {
   if (!args.interruptedTurn && args.cancelled.length === 0) return null;
   const restarted = args.cause ? restartCauseShort(args.cause) : `${BRAND.NAME} restarted`;
@@ -1086,14 +1100,16 @@ export function buildRestartNote(args: {
       : `${restarted} since your previous turn.`,
   ];
   if (args.cancelled.length > 0) {
-    lines.push("This background work was cancelled by the restart and is no longer running:");
+    lines.push("The restart cut off this background work, so it will not report back to you. A command from it can still be running on its own:");
     for (const work of args.cancelled.slice(0, RESTART_CANCELLED_WORK_LIMIT)) {
       lines.push(`- ${work.kind}: ${work.label}`);
     }
     if (args.cancelled.length > RESTART_CANCELLED_WORK_LIMIT) {
       lines.push(`- and ${args.cancelled.length - RESTART_CANCELLED_WORK_LIMIT} more`);
     }
-    lines.push("Start again whatever of it you still need.");
+    lines.push(args.leftoversStop
+      ? `${BRAND.NAME} stops what it finds of it within a minute of the restart. Wait for that, then start again whatever of it you still need.`
+      : "Check what still runs, then start again whatever of it you still need.");
   }
   return lines.join("\n");
 }

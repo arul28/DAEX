@@ -1,0 +1,1 @@
+function e(e){return new Worker(`/demo/assets/csvParse.worker-Cwwh81RE.js`,{name:e?.name})}export{e as default};

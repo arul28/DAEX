@@ -367,7 +367,7 @@ test("the shell bundles parse no app, cloud, renderer or layer-only module", asy
   assert.deepEqual(leaks, [], "a shell entry imports past the shell boundary; import the small module directly");
 
   const shellFiles = listShellNativeFiles(repoRoot);
-  for (const devOnly of ["bundled-agent-skills.mjs", "bench-webclient.mjs", "demo/cdp.mjs", "lint-ratchet.mjs"]) {
+  for (const devOnly of ["bundled-agent-skills.mjs", "bench-webclient.mjs", "demo/cdp.mjs", "lint-ratchet.mjs", "phosphor-types.mjs"]) {
     assert.ok(
       !shellFiles.includes(`apps/desktop/scripts/${devOnly}`),
       `${devOnly} never ships in the shell and must not bump shellNativeHash`,

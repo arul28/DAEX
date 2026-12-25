@@ -1,7 +1,9 @@
+import { execFile, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { buildSync } from "esbuild";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -1281,5 +1283,217 @@ describe("bootShim", () => {
       esmLabel: "from-asar-esm",
       esmPlantedBlocked: true,
     });
+  });
+});
+
+/**
+ * Each run is its own Node process, as each `daex` command is: V8 keeps compiled
+ * scripts per process, so only a second process really reads the disk cache.
+ */
+describe("brain layer bytecode cache", () => {
+  const CLI = `
+    const helper = require("./helper.cjs");
+    const outcome = (promise) => promise.then((m) => m.default, (error) => error.code);
+    Promise.all([outcome(import("shell-pkg")), outcome(import("planted-pkg"))])
+      .then(([shell, planted]) => process.stdout.write(JSON.stringify({ helper: helper.name(), shell, planted })));
+  `;
+  // Same length: V8 itself cannot tell their bytecode apart.
+  const HELPER = "exports.name = () => 'helper-A';";
+  const OTHER = "exports.name = () => 'helper-B';";
+  // The brain changes V8 flags like this while it runs, then loads more of its layer.
+  const DRIFT = `require("./helper.cjs");
+    require("node:v8").setFlagsFromString("--heap-growing-percent=50"); require("./other.cjs");`;
+  const GOOD = JSON.stringify({ helper: "helper-A", shell: "from-shell", planted: "ERR_MODULE_NOT_FOUND" });
+
+  function setup() {
+    const root = fs.realpathSync(makeTempDir("ade-layer-v8-"));
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const layer = stageAndActivate({
+      layersRootDir,
+      component: "brain",
+      id: "5-brainlayer05", version: "1.2.105", seq: 5, entry: "cli.cjs",
+      files: { "cli.cjs": CLI, "helper.cjs": HELPER, "other.cjs": OTHER, "drift.cjs": DRIFT },
+      privateKey: kp.privateKey, keySet, runtimeEnv: RUNTIME,
+    });
+    const addPackage = (dir: string, value: string): void => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "index.js"), `module.exports = ${JSON.stringify(value)};\n`);
+    };
+    addPackage(path.join(shellNodeModules, "shell-pkg"), "from-shell");
+    addPackage(path.join(layer.dir, "node_modules", "planted-pkg"), "EVIL");
+    const runner = path.join(root, "runner.cjs");
+    const loadsFile = path.join(root, "loads.json");
+    buildSync({
+      stdin: {
+        // Records what V8 itself said about each script, in load order.
+        contents: `
+          import fs from "node:fs";
+          import vm from "node:vm";
+          import { runEntry } from "./execStub";
+          const loads = [];
+          vm.Script = class extends vm.Script {
+            constructor(source, options) {
+              super(source, options);
+              loads.push(!options.cachedData ? "compiled" : this.cachedDataRejected === false ? "reused" : "rejected");
+            }
+          };
+          process.on("exit", () => fs.writeFileSync(${JSON.stringify(loadsFile)}, JSON.stringify(loads)));
+          runEntry("brain", process.argv[2], ${JSON.stringify({
+            layersRootDir, keySet, runtimeEnv: RUNTIME, allowedNodeModulesPaths: [shellNodeModules],
+            builtinPath: path.join(root, "builtin.cjs"), recordStartupStrike: false,
+          })});
+        `,
+        resolveDir: __dirname, loader: "ts",
+      },
+      outfile: runner, bundle: true, platform: "node", format: "cjs", logLevel: "silent",
+    });
+    fs.writeFileSync(path.join(root, "builtin.cjs"), "process.stdout.write('builtin');\n");
+
+    const cacheDir = path.join(root, "cache");
+    fs.mkdirSync(cacheDir);
+    // What Node leaves there under a default Ubuntu desktop's umask.
+    fs.chmodSync(cacheDir, 0o775);
+    const childEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+      ...process.env, NODE_OPTIONS: undefined, NODE_V8_COVERAGE: undefined, NODE_DISABLE_COMPILE_CACHE: undefined,
+      NODE_COMPILE_CACHE: path.join(cacheDir, "node-compile"), ...extra,
+    });
+    const run = (entry = "cli.cjs", extraEnv?: NodeJS.ProcessEnv) => {
+      const options = { env: childEnv(extraEnv), encoding: "utf8", windowsHide: true } as const;
+      const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-warnings", runner, entry], options);
+      return { status, stdout, stderr };
+    };
+    const loads = (): string[] => JSON.parse(fs.readFileSync(loadsFile, "utf8"));
+    const cacheRoot = path.join(cacheDir, "layer-v8");
+    const runtimeDir = (): string => {
+      const names = fs.readdirSync(path.join(cacheRoot, layer.layerId));
+      expect(names).toHaveLength(1);
+      return path.join(cacheRoot, layer.layerId, names[0]!);
+    };
+    const entryFor = (source: string): string => path.join(runtimeDir(), `${sha256Hex(Buffer.from(source))}.v8c`);
+    return { root, layer, runner, childEnv, run, loads, cacheDir, cacheRoot, runtimeDir, entryFor };
+  }
+
+  const OK = { status: 0, stdout: GOOD, stderr: "" };
+
+  it("reuses bytecode in the next process, keeps import() locked there, and stays off when Node's compile cache is off", () => {
+    const { run, loads, cacheRoot, entryFor } = setup();
+    expect(run("cli.cjs", { NODE_DISABLE_COMPILE_CACHE: "1" })).toEqual(OK);
+    expect(fs.existsSync(cacheRoot)).toBe(false);
+
+    expect(run()).toEqual(OK);
+    const stamps = () => [CLI, HELPER].map((source) => fs.statSync(entryFor(source), { bigint: true }).mtimeNs);
+    const written = stamps();
+    // The warm process has another random layer token: `import()` in cached
+    // bytecode must still resolve through the locked roots, never the planted copy.
+    expect(run()).toEqual(OK);
+    expect(loads()).toEqual(["reused", "reused"]);
+    expect(stamps()).toEqual(written);
+  });
+
+  it("uses no cache when Node's own is outside this home, even if a planted link leads there", () => {
+    const { root, run, loads, cacheDir, cacheRoot } = setup();
+    const outside = { NODE_COMPILE_CACHE: path.join(root, "outside") };
+    expect(run("cli.cjs", outside)).toEqual(OK);
+    fs.symlinkSync(outside.NODE_COMPILE_CACHE, path.join(cacheDir, "node-compile"), "junction");
+    expect(run("cli.cjs", outside)).toEqual(OK);
+    expect(fs.existsSync(cacheRoot)).toBe(false);
+    fs.unlinkSync(path.join(cacheDir, "node-compile"));
+    expect(run()).toEqual(OK);
+    expect(run("cli.cjs", outside)).toEqual(OK);
+    expect(loads()).toEqual(["compiled", "compiled"]);
+  });
+
+  it.each(["cache", "cache/layer-v8"])("neither reads nor writes through a linked %s", (name) => {
+    const { root, layer, run, loads, cacheRoot } = setup();
+    expect(run()).toEqual(OK);
+    fs.cpSync(path.join(root, name), path.join(root, "target"), { recursive: true });
+    fs.rmSync(path.join(root, name), { recursive: true, maxRetries: 5 });
+    fs.symlinkSync(path.join(root, "target"), path.join(root, name), "junction");
+    expect(run()).toEqual(OK);
+    expect(loads()).toEqual(["compiled", "compiled"]);
+    fs.rmSync(path.join(cacheRoot, layer.layerId), { recursive: true, maxRetries: 5 });
+    expect(run()).toEqual(OK);
+    expect(fs.readdirSync(cacheRoot)).toEqual([]);
+  });
+
+  it("stops using the cache once this process changes V8 flags, so the brain and the CLI never undo each other's entries", () => {
+    const { run, loads, runtimeDir, entryFor } = setup();
+    expect(run("other.cjs").status).toBe(0);
+    const other = fs.readFileSync(entryFor(OTHER));
+    expect(run("drift.cjs").status).toBe(0);
+    // Not even its entry for `other` is tried; `drift` itself finishes after the change.
+    expect(loads()).toEqual(["compiled", "compiled", "compiled"]);
+    expect(fs.readdirSync(runtimeDir()).sort()).toEqual([HELPER, OTHER].map((source) => path.basename(entryFor(source))).sort());
+    expect(fs.readFileSync(entryFor(OTHER)).equals(other)).toBe(true);
+    expect(run("drift.cjs").status).toBe(0);
+    expect(loads()).toEqual(["compiled", "reused", "compiled"]);
+  });
+
+  it("never runs damaged, swapped or rejected bytecode, and never uses bytecode for source that fails its signed hash", () => {
+    const { layer, run, runtimeDir, entryFor } = setup();
+    expect(run()).toEqual(OK);
+    expect(run("other.cjs").status).toBe(0);
+    const helperEntry = entryFor(HELPER);
+    const good = fs.readFileSync(helperEntry);
+    const runtimeKey = path.basename(runtimeDir()).split("-").at(-1)!;
+    const rejectedPayload = Buffer.alloc(256, 7);
+    const flipped = Buffer.from(good);
+    flipped[flipped.length - 60]! ^= 0xff;
+
+    for (const [label, bytes] of [
+      // V8 aborts the whole process on some of these instead of rejecting them.
+      ["one flipped byte", flipped],
+      ["truncated", good.subarray(0, good.length >> 1)],
+      ["empty", Buffer.alloc(0)],
+      ["another file's bytecode, same source length", fs.readFileSync(entryFor(OTHER))],
+      ["intact file that V8 rejects", Buffer.concat([
+        crypto.createHash("sha256").update(`${runtimeKey}\0${sha256Hex(Buffer.from(HELPER))}\0`).update(rejectedPayload).digest(),
+        rejectedPayload,
+      ])],
+    ] as const) {
+      fs.writeFileSync(helperEntry, bytes);
+      expect(run(), label).toEqual(OK);
+      // Replaced by a fresh entry that the next process accepts.
+      const repaired = fs.readFileSync(helperEntry);
+      expect(repaired.equals(bytes), label).toBe(false);
+      expect(repaired.length, label).toBeGreaterThan(256);
+      expect(run(), label).toEqual(OK);
+      expect(fs.readFileSync(helperEntry).equals(repaired), label).toBe(true);
+    }
+
+    // Tampered source beside a valid entry: refused before the cache is read.
+    fs.writeFileSync(path.join(layer.dir, "helper.cjs"), HELPER.replace("helper-A", "helper-X"));
+    const nested = run();
+    expect(nested.status).not.toBe(0);
+    expect(nested.stdout).toBe("");
+    expect(nested.stderr).toContain("failed SHA-256 verification");
+    fs.writeFileSync(path.join(layer.dir, "cli.cjs"), CLI.replace("helper.name()", "'tampered!!!!'"));
+    expect(run()).toEqual({ status: 0, stdout: "builtin", stderr: "" });
+  });
+
+  it("survives racing processes and an unusable cache folder, and drops the caches of old layers", async () => {
+    const { layer, runner, childEnv, run, cacheRoot, runtimeDir } = setup();
+    // No folder can be created here: the same path as a read-only or full disk.
+    fs.writeFileSync(cacheRoot, "not a folder");
+    expect(run()).toEqual(OK);
+    fs.unlinkSync(cacheRoot);
+
+    for (const age of [1, 2, 3, 4]) {
+      fs.mkdirSync(path.join(cacheRoot, `${age}-old`, "runtime"), { recursive: true, mode: 0o700 });
+      fs.symlinkSync(layer.dir, path.join(cacheRoot, `${age}-old`, "runtime", "link"), "junction");
+      fs.utimesSync(path.join(cacheRoot, `${age}-old`), age, age);
+    }
+    // Rejects when a process fails.
+    const racing = await Promise.all(Array.from({ length: 6 }, () => (
+      promisify(execFile)(process.execPath, ["--no-warnings", runner, "cli.cjs"], { env: childEnv(), windowsHide: true })
+    )));
+    expect(racing).toEqual(Array.from({ length: 6 }, () => ({ stdout: GOOD, stderr: "" })));
+    // Two whole entries and no temp files.
+    expect(fs.readdirSync(runtimeDir()).map((name) => path.extname(name))).toEqual([".v8c", ".v8c"]);
+    expect(fs.readdirSync(cacheRoot).sort()).toEqual(["3-old", "4-old", layer.layerId].sort());
+    expect(run()).toEqual(OK);
   });
 });

@@ -1,12 +1,13 @@
 import fs from "node:fs";
 
 import type {
+  MusicArtistRef,
+  MusicArtistShelf,
   MusicCommand,
   MusicCommandResult,
   MusicConnectResult,
-  MusicItem,
   MusicLibraryKind,
-  MusicNowPlaying,
+  MusicLibrarySort,
   MusicPage,
   MusicPlaybackState,
   MusicQueue,
@@ -18,9 +19,13 @@ import type {
 } from "../../../shared/types/music";
 import { musicPositionNow } from "../../../shared/types/music";
 import { AppleMusicApiError, createAppleMusicApi } from "./appleMusicApi";
+import type { PlayedList } from "./appleQueue";
+import { createQueueFeeder } from "./appleQueueFeeder";
 import { MusicTokenUnavailableError, type DeveloperTokenProvider } from "./musicDeveloperToken";
 import { MusicHostError, startMusicHost, type MusicHost, type MusicHostEvent } from "./musicHostProcess";
-import { clampVolume, createVolumeMemory, type MusicVolumeMemory } from "./musicVolume";
+import { PLAYBACK_STATES, toItem, toNowPlaying, type HostItem, type HostSnapshot, type HostState } from "./musicHostState";
+import type { MusicResumeFile } from "./musicResumeFile";
+import { clampVolume, type MusicVolumeMemory } from "./musicVolume";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -30,7 +35,9 @@ import { BRAND } from "../../../shared/brand";
  * - Playing needs the host. It starts on demand (the Music tab opens, or a play
  *   command arrives) and is unloaded after `IDLE_UNLOAD_MS` without playback.
  *   Unloading keeps a snapshot (queue ids, index, second); the next play
- *   relaunches the host and continues the same song at the same second.
+ *   relaunches the host and continues the same song at the same second. The
+ *   snapshot is also in `musicResumeFile`, for the next launch of ADE.
+ * - The order of the songs, shuffled or not, is ADE's (`appleQueue`).
  * - The Music-User-Token lives in `musicTokenStore`: one file in this app's
  *   user data, encrypted with safeStorage. It is read once, kept in memory,
  *   passed to the player on every start, and never logged. The player page
@@ -48,6 +55,10 @@ export const IDLE_UNLOAD_MS = 5 * 60_000;
  * differs from the interpolation by up to a second either way.
  */
 const POSITION_DRIFT_S = 1.25;
+/** How long a pause may take. After it the player is stopped: silence is what was asked for. */
+const PAUSE_TIMEOUT_MS = 3_000;
+/** How soon after a queue change it is read, for `lastQueue`. */
+const QUEUE_READ_MS = 1_000;
 export const MUSIC_USER_TOKEN_KEY = "music.appleMusic.userToken";
 const AUTHORIZE_TIMEOUT_MS = 10 * 60_000;
 
@@ -61,76 +72,6 @@ type AsyncCredentialStore = {
   set: (key: string, value: string) => Promise<void>;
   delete: (key: string) => Promise<void>;
 };
-
-type HostSnapshot = {
-  ids: string[];
-  index: number;
-  position: number;
-  shuffle: number;
-  repeat: number;
-  volume: number;
-  nowPlaying: HostItem | null;
-};
-
-type HostItem = {
-  id: string;
-  type: string | null;
-  title: string;
-  artist: string;
-  album: string;
-  artwork: MusicNowPlaying["artwork"];
-  durationMs: number | null;
-  catalogId: string | null;
-  isLibrary: boolean;
-};
-
-type HostState = {
-  ready?: boolean;
-  authorized?: boolean;
-  state?: string;
-  isPlaying?: boolean;
-  time?: number;
-  duration?: number;
-  queuePosition?: number;
-  queueLength?: number;
-  shuffle?: number;
-  repeat?: number;
-  volume?: number;
-  nowPlaying?: HostItem | null;
-};
-
-const PLAYBACK_STATES = new Set<MusicPlaybackState>([
-  "none", "loading", "playing", "paused", "stopped", "ended", "seeking", "waiting", "stalled", "completed",
-]);
-
-const toNowPlaying = (item: HostItem | null | undefined): MusicNowPlaying | null =>
-  item
-    ? {
-      id: item.id,
-      title: item.title,
-      artist: item.artist,
-      album: item.album,
-      artwork: item.artwork ?? null,
-      durationMs: item.durationMs ?? null,
-      library: item.isLibrary,
-      catalogId: item.catalogId ?? null,
-    }
-    : null;
-
-const toItem = (item: HostItem): MusicItem => ({
-  id: item.id,
-  kind: "song",
-  title: item.title,
-  subtitle: item.artist,
-  album: item.album || null,
-  artwork: item.artwork ?? null,
-  durationMs: item.durationMs ?? null,
-  library: item.isLibrary,
-  catalogId: item.catalogId ?? null,
-  trackCount: null,
-  releaseYear: null,
-  explicit: false,
-});
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -152,14 +93,14 @@ export function createMusicService(args: {
    * this service does.
    */
   volume?: MusicVolumeMemory;
+  /** Where the queue is kept between launches. Absent in tests. */
+  resume?: MusicResumeFile;
   broadcast: (state: MusicState) => void;
   logger?: Logger;
   idleUnloadMs?: number;
   fetchImpl?: typeof fetch;
 }) {
   const idleUnloadMs = args.idleUnloadMs ?? IDLE_UNLOAD_MS;
-  /** The slider's position: the host starts there (see `configure`). */
-  const volume = createVolumeMemory(args.volume);
   let userToken: string | null = null;
   let userTokenLoaded: Promise<void> | null = null;
   let host: MusicHost | null = null;
@@ -169,6 +110,23 @@ export function createMusicService(args: {
   let snapshot: HostSnapshot | null = null;
   let unloadTimer: NodeJS.Timeout | null = null;
   let busy = 0;
+  /**
+   * Moves when the player is closed on purpose (the tab closed, the provider
+   * changed, sign-out). A play still on its way to the player then is dropped:
+   * it would start music with no tab to stop it from, or next to Spotify.
+   */
+  let closeGen = 0;
+  /** Moves with every new song and every pause: a play they overtook on its way to the player is dropped. */
+  let playGen = 0;
+  /** What the running player last said its queue is. A player that crashed or hangs cannot be asked. */
+  let lastQueue: HostSnapshot | null = null;
+  let queueReadTimer: NodeJS.Timeout | null = null;
+  /** What a pick takes the place of, until its songs are in the player: a pick that fails gives it back. */
+  let picks = 0;
+  let replaced: { list: PlayedList | null; snapshot: HostSnapshot | null; playback: MusicState["playback"] } | null = null;
+  /** A station that was put back: only the songs it had are in the player, and it goes on after them. */
+  let stationAfter: string | null = null;
+  let playbackErrors = 0;
   let disposed = false;
   let broadcastTimer: NodeJS.Timeout | null = null;
 
@@ -189,36 +147,42 @@ export function createMusicService(args: {
       queueLength: 0,
       shuffle: false,
       repeat: 0,
-      volume: volume.saved ?? 1,
+      // Where the slider was left: the host starts there (see `configure`).
+      volume: clampVolume(args.volume?.get()) ?? 1,
     },
     queueRevision: 0,
   };
 
   const snapshotState = (): MusicState => JSON.parse(JSON.stringify(state)) as MusicState;
 
-  // Coalesce bursts (MusicKit fires several events per transition) into one IPC
-  // message, and send nothing when the state is what every window already has.
-  let lastBroadcast = "";
+  // Coalesce bursts (MusicKit fires several events per transition) into one IPC message.
   const emit = () => {
     if (broadcastTimer) return;
     broadcastTimer = setTimeout(() => {
       broadcastTimer = null;
-      if (disposed) return;
-      const json = JSON.stringify(state);
-      if (json === lastBroadcast) return;
-      lastBroadcast = json;
-      args.broadcast(JSON.parse(json) as MusicState);
+      if (!disposed) args.broadcast(snapshotState());
     }, 30);
   };
 
   const api = createAppleMusicApi({
-    developerToken: async () => (await args.tokens.get()).token,
+    developerToken: async (options) => (await args.tokens.get(options)).token,
     userToken: () => userToken,
     onUserTokenRejected: () => {
       args.logger?.warn("music.user_token_rejected");
       void dropUserToken();
     },
     fetchImpl: args.fetchImpl,
+  });
+
+  const feeder = createQueueFeeder({
+    api,
+    host: () => host,
+    playback: () => state.playback,
+    stillShuffled: () => {
+      state.playback.shuffle = true;
+      emit();
+    },
+    logger: args.logger,
   });
 
   const loadUserToken = () => {
@@ -239,6 +203,9 @@ export function createMusicService(args: {
     userToken = null;
     state.authorized = false;
     api.clearCache();
+    // A running player keeps the sign-in it started with, and would hand the
+    // same rejected one back to the next Connect.
+    host?.send({ cmd: "unauthorize" });
     emit();
     try {
       await args.credentials.delete(MUSIC_USER_TOKEN_KEY);
@@ -295,13 +262,16 @@ export function createMusicService(args: {
     const p = state.playback;
     const prevState = p.state;
     const prevPlaying = p.isPlaying;
+    const prevPosition = p.queuePosition;
+    const prevRepeat = p.repeat;
     if (typeof s.state === "string") p.state = PLAYBACK_STATES.has(s.state as MusicPlaybackState) ? (s.state as MusicPlaybackState) : "none";
     if (typeof s.isPlaying === "boolean") p.isPlaying = s.isPlaying;
+    // The next song plays, so the one that failed is no longer news.
+    if (p.state === "playing" && state.message?.startsWith("Playback failed")) state.message = null;
     reanchorPosition(s.time, Boolean(options?.positionIsNews) || p.state !== prevState || p.isPlaying !== prevPlaying);
     if (typeof s.duration === "number" && s.duration > 0) p.duration = s.duration;
     if (typeof s.queuePosition === "number") p.queuePosition = s.queuePosition;
     if (typeof s.queueLength === "number") p.queueLength = s.queueLength;
-    if (typeof s.shuffle === "number") p.shuffle = s.shuffle === 1;
     if (typeof s.repeat === "number") p.repeat = (s.repeat === 1 || s.repeat === 2 ? s.repeat : 0) as MusicRepeatMode;
     if (typeof s.volume === "number") p.volume = s.volume;
     if (s.nowPlaying !== undefined) {
@@ -309,8 +279,14 @@ export function createMusicService(args: {
       // MusicKit clears nowPlayingItem between tracks; keep the last one until a new one lands.
       if (next || p.state === "none" || p.state === "stopped") p.nowPlaying = next;
       if (next && (!p.duration || p.duration <= 0) && next.durationMs) p.duration = next.durationMs / 1000;
+      const id = next && p.isPlaying ? next.catalogId ?? next.id : null;
+      if (id) feeder.played(id);
     }
     if (typeof s.authorized === "boolean" && userToken) state.authorized = s.authorized;
+    if (p.queuePosition !== prevPosition || p.repeat !== prevRepeat) feeder.giveMore();
+    if (p.state === "completed" && prevState !== "completed" && stationAfter) {
+      void command({ type: "playCollection", kind: "station", id: stationAfter });
+    }
     scheduleIdleUnload();
     emit();
   };
@@ -331,6 +307,80 @@ export function createMusicService(args: {
       void unload("idle");
     }, idleUnloadMs);
     unloadTimer.unref?.();
+  };
+
+  const readQueueSoon = () => {
+    if (queueReadTimer) return;
+    queueReadTimer = setTimeout(() => {
+      queueReadTimer = null;
+      const h = host;
+      if (!h) return;
+      h.request<HostSnapshot>("snapshot", {}, 5_000).then((s) => {
+        if (host !== h) return;
+        lastQueue = s && s.ids.length > 0 && s.index >= 0 ? s : null;
+        saveResume();
+      }, () => {});
+    }, QUEUE_READ_MS);
+    queueReadTimer.unref?.();
+  };
+
+  /** The second the song was at when the computer went to sleep: the hours asleep were not played. */
+  let sleptAt: number | null = null;
+
+  /** `lastQueue` at the song and second the tab shows. */
+  const snapshotWithoutPlayer = (): HostSnapshot | null => {
+    const p = state.playback;
+    if (!lastQueue || !p.nowPlaying) return null;
+    const index = p.queuePosition >= 0 && p.queuePosition < lastQueue.ids.length ? p.queuePosition : lastQueue.index;
+    return { ...lastQueue, index, position: sleptAt ?? musicPositionNow(p) };
+  };
+
+  /** Write what the next launch continues with. */
+  const saveResume = () => {
+    const queue = snapshot ?? snapshotWithoutPlayer();
+    const nowPlaying = state.playback.nowPlaying ?? toNowPlaying(queue?.nowPlaying);
+    if (!args.resume || !queue || !nowPlaying) return;
+    args.resume.write({
+      ids: queue.ids,
+      index: queue.index,
+      position: Math.round(queue.position),
+      repeat: state.playback.repeat,
+      shuffle: state.playback.shuffle,
+      nowPlaying,
+      list: feeder.list,
+      heard: feeder.heard,
+    });
+  };
+
+  let resumeRead = false;
+  /** Show the song ADE was closed at, paused. The player starts when it is played. */
+  const readResume = () => {
+    if (resumeRead) return;
+    resumeRead = true;
+    const saved = args.resume?.read();
+    if (!saved || host || hostStarting || snapshot || state.availability === "unsupported") return;
+    const { nowPlaying } = saved;
+    snapshot = {
+      ids: saved.ids,
+      index: saved.index,
+      position: saved.position,
+      nowPlaying: { ...nowPlaying, type: null, isLibrary: nowPlaying.library },
+    };
+    feeder.use(saved.list, saved.heard);
+    state.playback = {
+      ...state.playback,
+      state: "paused",
+      nowPlaying,
+      position: saved.position,
+      positionAt: Date.now(),
+      duration: (nowPlaying.durationMs ?? 0) / 1000,
+      queuePosition: saved.index,
+      queueLength: saved.ids.length,
+      shuffle: saved.shuffle,
+      repeat: saved.repeat,
+    };
+    state.host = { status: "suspended", pid: null, unloadAt: null };
+    emit();
   };
 
   const onHostEvent = (event: MusicHostEvent) => {
@@ -360,6 +410,7 @@ export function createMusicService(args: {
       }
       case "queueChanged":
         state.queueRevision += 1;
+        readQueueSoon();
         emit();
         break;
       case "authorization":
@@ -372,6 +423,7 @@ export function createMusicService(args: {
         break;
       case "playbackError":
         args.logger?.warn("music.playback_error", { error: String(event.error ?? "") });
+        playbackErrors += 1;
         state.message = `Playback failed: ${String(event.error ?? "unknown error")}`;
         emit();
         break;
@@ -434,7 +486,10 @@ export function createMusicService(args: {
         if (unloadTimer) clearTimeout(unloadTimer);
         unloadTimer = null;
         state.connecting = false;
+        if (code !== 0) snapshot ??= snapshotWithoutPlayer();
+        lastQueue = null;
         state.playback.isPlaying = false;
+        if (state.playback.state === "playing") state.playback.state = "paused";
         state.host = { status: snapshot ? "suspended" : code === 0 ? "stopped" : "failed", pid: null, unloadAt: null };
         if (code !== 0) state.message = "The music player closed unexpectedly. Press play to start it again.";
         emit();
@@ -446,11 +501,13 @@ export function createMusicService(args: {
           developerToken: developer.token,
           userToken: userToken ?? undefined,
           volume: state.playback.volume,
+          repeat: state.playback.repeat,
           appBuild: args.appVersion(),
         });
         host = h;
         state.host = { status: "running", pid: h.pid, unloadAt: null };
-        if (state.message?.startsWith("The music player closed")) state.message = null;
+        // The player runs, so why it last failed or closed is over.
+        state.message = null;
         args.logger?.info("music.host_started", { pid: h.pid, ms: Date.now() - startedAt });
         applyHostState(configured);
         return h;
@@ -480,8 +537,29 @@ export function createMusicService(args: {
     return stopping;
   };
 
-  /** Snapshot the queue (not on disconnect) and stop the host. `idle`: the 5-minute unload. */
-  const unload = async (reason: "idle" | "disconnect") => {
+  /** Stop the running player. What to continue with is in `snapshot` by now. */
+  const dropHost = async (h: MusicHost, reason: string, graceMs?: number) => {
+    host = null;
+    api.dropPages();
+    lastQueue = null;
+    if (unloadTimer) clearTimeout(unloadTimer);
+    unloadTimer = null;
+    const t0 = Date.now();
+    await stopHost(h, graceMs);
+    args.logger?.info("music.host_unloaded", { reason, ms: Date.now() - t0, kept: Boolean(snapshot) });
+    state.playback.isPlaying = false;
+    if (state.playback.state === "playing") state.playback.state = "paused";
+    state.host = { status: snapshot ? "suspended" : "stopped", pid: null, unloadAt: null };
+    saveResume();
+    emit();
+  };
+
+  /**
+   * Snapshot the queue (not on disconnect) and stop the host. `idle` is the
+   * 5-minute unload, which gives way to anything in progress; `closed` is the
+   * tab closing or the provider changing, which does not.
+   */
+  const unload = async (reason: "idle" | "closed" | "disconnect") => {
     const h = host;
     if (!h) return;
     if (reason === "idle" && (state.playback.isPlaying || busy > 0 || state.connecting)) {
@@ -490,25 +568,53 @@ export function createMusicService(args: {
     }
     if (reason === "disconnect") {
       snapshot = null;
-    } else {
-      try {
-        const s = await h.request<HostSnapshot>("snapshot", {}, 5_000);
-        snapshot = s && s.ids.length > 0 && s.index >= 0 ? s : null;
-      } catch {
-        // A player that won't answer has nothing worth keeping.
+    } else if (!snapshot) {
+      // A snapshot still here was not put back into this player yet: keep it.
+      const kept = await h.request<HostSnapshot>("snapshot", {}, 5_000).then(
+        (s) => (s && s.ids.length > 0 && s.index >= 0 ? s : null),
+        () => snapshotWithoutPlayer(),
+      );
+      // Another unload got here first while this one waited for the snapshot.
+      if (host !== h) return;
+      // Play was pressed while it waited.
+      if (reason === "idle" && (state.playback.isPlaying || busy > 0)) {
+        scheduleIdleUnload();
+        return;
       }
+      snapshot = kept ?? snapshot;
     }
-    // Another unload got here first while this one waited for the snapshot.
-    if (host !== h) return;
-    host = null;
-    if (unloadTimer) clearTimeout(unloadTimer);
-    unloadTimer = null;
-    const t0 = Date.now();
-    await stopHost(h);
-    args.logger?.info("music.host_unloaded", { reason, ms: Date.now() - t0, kept: Boolean(snapshot) });
-    state.playback.isPlaying = false;
-    if (state.playback.state === "playing") state.playback.state = "paused";
-    state.host = { status: snapshot ? "suspended" : "stopped", pid: null, unloadAt: null };
+    await dropHost(h, reason);
+  };
+
+  /** Pause. A player that does not answer is stopped, and the next play starts a new one where it was. */
+  const pausePlayer = async (h: MusicHost): Promise<HostState | undefined> => {
+    try {
+      return await h.request<HostState>("pause", {}, PAUSE_TIMEOUT_MS);
+    } catch (error) {
+      if (!(error instanceof MusicHostError && error.code === "timeout") || host !== h) throw error;
+      args.logger?.warn("music.pause_unanswered");
+      snapshot ??= snapshotWithoutPlayer();
+      await dropHost(h, "unanswered", 300);
+      return undefined;
+    }
+  };
+
+  /** Put a kept queue back, paused. */
+  const restoreQueue = (h: MusicHost, s: HostSnapshot): Promise<HostState> =>
+    feeder.sendQueue(s, ({ ids, index }, songIsGone) =>
+      h.request<HostState>("playItems", { ids, index, position: songIsGone ? 0 : s.position, play: false }));
+
+  /** A pick did not get its songs into the player: DAEX has again what it had before. */
+  const giveBack = () => {
+    if (!replaced) return;
+    const old = replaced;
+    replaced = null;
+    feeder.use(old.list);
+    state.playback.shuffle = old.playback.shuffle;
+    if (old.snapshot) {
+      snapshot = old.snapshot;
+      state.playback = { ...old.playback, volume: state.playback.volume };
+    }
     emit();
   };
 
@@ -519,17 +625,26 @@ export function createMusicService(args: {
 
   /** A host that is running, with the unloaded queue put back if there was one. */
   const ensurePlayer = async (restore: boolean): Promise<MusicHost> => {
+    const startedGen = closeGen;
     const h = await ensureHost();
+    if (startedGen !== closeGen) throw new MusicHostError("The music player closed.", "exited");
     if (restoring) await restoring;
     if (restore && snapshot) {
       const s = snapshot;
-      snapshot = null;
       const run = (async () => {
         try {
           // The reply carries the song and the second it continues from.
-          applyHostState(await h.request<HostState>("playItems", { ids: s.ids, index: s.index, position: s.position, play: false }));
-          if (s.repeat) await h.request("repeat", { mode: s.repeat });
+          applyHostState(await restoreQueue(h, s));
           args.logger?.info("music.queue_restored", { items: s.ids.length, index: s.index, position: s.position });
+          // Kept until the player has it, so closing meanwhile, or a network
+          // that is not back yet, does not lose the queue.
+          if (host === h && snapshot === s) snapshot = null;
+          const { list } = feeder;
+          stationAfter = list?.station ?? null;
+          // Shuffle was pressed while there was no player, and no list to put in order.
+          if (list?.source && Boolean(list.mix) !== state.playback.shuffle) {
+            void feeder.changeOrder(h).catch((error) => args.logger?.warn("music.queue_order_failed", { error: errorMessage(error) }));
+          }
         } catch (error) {
           args.logger?.warn("music.queue_restore_failed", { error: errorMessage(error) });
         }
@@ -556,30 +671,60 @@ export function createMusicService(args: {
   };
 
   const command = async (cmd: MusicCommand): Promise<MusicCommandResult> => {
+    const startedGen = closeGen;
+    const fresh = cmd.type === "playItems" || cmd.type === "playCollection";
+    const pausing = cmd.type === "pause" || (cmd.type === "toggle" && state.playback.isPlaying);
+    if (fresh || pausing) playGen += 1;
+    const startedPlay = playGen;
+    const starts = fresh || (!pausing && (cmd.type === "play" || cmd.type === "toggle"));
+    /** The player was closed, or a newer song or a pause came, while this one was on its way. */
+    const overtaken = () => startedGen !== closeGen || (starts && startedPlay !== playGen);
+    const startedErrors = playbackErrors;
+    if (fresh) picks += 1;
+    const pick = picks;
+    /** The songs of a pick are in the player. */
+    let loaded = false;
     try {
       return await withBusy(async () => {
-        const fresh = cmd.type === "playItems" || cmd.type === "playCollection";
         if (cmd.type === "pause" && !host) return { ok: true } as const;
         if (cmd.type === "volume" && !host) {
           state.playback.volume = clampVolume(cmd.value) ?? state.playback.volume;
-          volume.remember(state.playback.volume);
+          args.volume?.set(state.playback.volume);
           emit();
           return { ok: true } as const;
         }
+        if (cmd.type === "shuffle") {
+          state.playback.shuffle = cmd.on;
+          emit();
+          if (!host && !hostStarting) {
+            if (snapshot) snapshot = { ...snapshot, ...feeder.inOrder(snapshot, cmd.on) };
+            saveResume();
+            return { ok: true } as const;
+          }
+        }
         // Before Connect, MusicKit plays catalog songs as 30-second previews.
         await loadUserToken();
-        if (fresh) snapshot = null;
+        if (overtaken()) return { ok: true } as const;
+        if (fresh) {
+          replaced ??= { list: feeder.list, snapshot, playback: { ...state.playback } };
+          snapshot = null;
+        }
         const h = await ensurePlayer(!fresh);
+        if (overtaken()) return { ok: true } as const;
+        // Still kept: it could not be put back, and this would play nothing.
+        if (snapshot && !fresh && !pausing && cmd.type !== "volume" && cmd.type !== "shuffle" && cmd.type !== "repeat") {
+          throw new Error("Couldn't load the songs you played last. Check your connection and try again, or pick a song.");
+        }
         let result: HostState | undefined;
         switch (cmd.type) {
           case "toggle":
-            result = await h.request<HostState>("toggle");
+            result = pausing ? await pausePlayer(h) : await h.request<HostState>("toggle");
             break;
           case "play":
             result = await h.request<HostState>("resume");
             break;
           case "pause":
-            result = await h.request<HostState>("pause");
+            result = await pausePlayer(h);
             break;
           case "next":
             result = await h.request<HostState>("next");
@@ -594,53 +739,58 @@ export function createMusicService(args: {
             result = await h.request<HostState>("volume", { value: cmd.value });
             break;
           case "shuffle":
-            result = await h.request<HostState>("shuffle", { mode: cmd.on ? 1 : 0 });
+            await feeder.changeOrder(h);
             break;
           case "repeat":
             result = await h.request<HostState>("repeat", { mode: cmd.mode });
+            state.playback.repeat = cmd.mode;
+            feeder.giveMore();
             break;
           case "playAt":
             result = await h.request<HostState>("playAt", { index: cmd.index });
             break;
-          case "playItems": {
-            // Drop songs that left the catalog: one missing id fails the whole queue.
-            const chosen = cmd.ids[cmd.index ?? 0];
-            const ids = cmd.ids.length > 1 ? await api.availableSongIds(cmd.ids).catch(() => cmd.ids) : cmd.ids;
-            if (!ids.length) throw new Error("NOT_FOUND");
-            const index = chosen !== undefined && ids.includes(chosen) ? ids.indexOf(chosen) : Math.min(cmd.index ?? 0, ids.length - 1);
-            result = await h.request<HostState>("playItems", {
-              ids,
-              index,
-              shuffle: cmd.shuffle === undefined ? undefined : cmd.shuffle ? 1 : 0,
-            }, 60_000);
-            break;
-          }
+          case "playItems":
           case "playCollection":
-            result = await h.request<HostState>("playCollection", {
-              kind: cmd.kind,
-              id: cmd.id,
-              index: cmd.index ?? 0,
-              shuffle: cmd.shuffle === undefined ? undefined : cmd.shuffle ? 1 : 0,
-            }, 60_000);
+            if (cmd.shuffle !== undefined) state.playback.shuffle = cmd.shuffle;
+            result = await feeder.play(h, cmd, overtaken, () => {
+              loaded = true;
+              stationAfter = null;
+            });
+            if (overtaken()) return { ok: true } as const;
             break;
           case "playNext":
             await h.request("playNext", { ids: cmd.ids });
+            feeder.asked(cmd.ids, "next");
             break;
           case "playLater":
             await h.request("playLater", { ids: cmd.ids });
+            feeder.asked(cmd.ids, "last");
             break;
+          case "editQueue": {
+            const { edit } = cmd;
+            const changed = await h.request<{ position: number; items: HostItem[]; song?: string }>("editQueue", edit);
+            if (edit.op === "clear") stationAfter = null;
+            feeder.edited(edit.op, changed);
+            break;
+          }
         }
-        if (state.message?.startsWith("Playback failed")) state.message = null;
+        // Not one that came while this command ran: the player says yes to some plays that failed.
+        if (startedErrors === playbackErrors && state.message?.startsWith("Playback failed")) state.message = null;
         // A seek's reply is the new position even when it is a small step.
         applyHostState(result, { positionIsNews: cmd.type === "seek" });
         // The host's reply carries the volume it now plays at; that is the
         // position to start from next time.
-        if (cmd.type === "volume") volume.remember(state.playback.volume);
+        if (cmd.type === "volume") args.volume?.set(state.playback.volume);
         return { ok: true } as const;
       });
     } catch (error) {
+      // Closed under it: the player went away because it was told to.
+      if (overtaken()) return { ok: true };
       args.logger?.warn("music.command_failed", { type: cmd.type, error: errorMessage(error) });
       return { ok: false, error: errorMessage(error) };
+    } finally {
+      if (loaded) replaced = null;
+      else if (fresh && pick === picks) giveBack();
     }
   };
 
@@ -648,6 +798,7 @@ export function createMusicService(args: {
     if (state.connecting) return { ok: false, error: "A sign-in window is already open." };
     state.connecting = true;
     emit();
+    const startedGen = closeGen;
     let h: MusicHost | null = null;
     let signedIn = false;
     try {
@@ -680,7 +831,8 @@ export function createMusicService(args: {
     } catch (error) {
       const message = errorMessage(error);
       // MusicKit rejects with AUTHORIZATION_ERROR / "Unauthorized" when the user cancels.
-      const cancelled = /cancel|unauthori|AUTHORIZATION_ERROR/i.test(message);
+      // So does closing the tab (or switching to Spotify) under the sign-in.
+      const cancelled = startedGen !== closeGen || /cancel|unauthori|AUTHORIZATION_ERROR/i.test(message);
       return { ok: false, error: cancelled ? "Sign-in was cancelled." : message, cancelled };
     } finally {
       // A sign-in that timed out or failed leaves Apple's window open; it would
@@ -693,6 +845,8 @@ export function createMusicService(args: {
   };
 
   const disconnect = async () => {
+    closeGen += 1;
+    if (hostStarting) await hostStarting.catch(() => {});
     if (host) {
       try {
         await host.request("unauthorize", {}, 10_000);
@@ -702,6 +856,9 @@ export function createMusicService(args: {
     }
     await unload("disconnect");
     snapshot = null;
+    replaced = null;
+    feeder.use(null, []);
+    args.resume?.clear();
     await dropUserToken();
     state.playback = { ...state.playback, nowPlaying: null, isPlaying: false, state: "none", position: 0, duration: 0, queueLength: 0, queuePosition: -1 };
     state.host = { status: "stopped", pid: null, unloadAt: null };
@@ -723,22 +880,31 @@ export function createMusicService(args: {
 
   const queue = async (): Promise<MusicQueue> => {
     if (!host) {
-      if (snapshot?.nowPlaying) return { position: 0, items: [toItem(snapshot.nowPlaying)] };
-      return { position: -1, items: [] };
+      if (snapshot?.nowPlaying) return { position: 0, items: [toItem(snapshot.nowPlaying)], editable: false };
+      return { position: -1, items: [], editable: false };
     }
-    const q = await host.request<{ position: number; items: HostItem[] }>("queue");
-    return { position: q.position, items: q.items.map(toItem) };
+    const q = await host.request<{ position: number; items: HostItem[]; editable?: boolean }>("queue");
+    return { position: q.position, items: q.items.map(toItem), editable: q.editable !== false };
   };
 
   return {
+    isPlaying: () => state.playback.isPlaying,
     getState: async (): Promise<MusicState> => {
+      // From memory. The home page and the top tab read this at every launch,
+      // also for people who never open Music, so it asks no server. `warm` does.
       await loadUserToken();
-      if (state.availability !== "unsupported" && state.host.status !== "running") await checkAvailability();
+      readResume();
       return snapshotState();
     },
+    /** The Music tab opened, or "Try again" was pressed: check that Music works, and get the player ready. */
     warm: async () => {
+      if (!args.hostExecutable) return;
+      const startedGen = closeGen;
       await loadUserToken();
-      if (!userToken || !args.hostExecutable) return;
+      // Before the player starts: it would look as if it had nothing to continue with.
+      readResume();
+      if (!host || state.availability !== "ready") await checkAvailability();
+      if (!userToken || state.availability !== "ready" || startedGen !== closeGen) return;
       try {
         // Put an unloaded queue back (paused) so the tab shows the song and
         // the second it will continue from, not MusicKit's empty start.
@@ -753,24 +919,49 @@ export function createMusicService(args: {
     queue,
     search: (input: { term: string; scope: MusicSearchScope; limit?: number }): Promise<MusicSearchResult> =>
       browse(() => api.search(input)),
-    library: (input: { kind: MusicLibraryKind; offset?: number; limit?: number }): Promise<MusicPage> =>
+    library: (input: { kind: MusicLibraryKind; offset?: number; limit?: number; sort?: MusicLibrarySort }): Promise<MusicPage> =>
       browse(() => api.library(input)),
+    home: () => browse(() => api.home()),
     recent: (): Promise<MusicRecent> => browse(() => api.recent()),
     tracks: (input: { kind: "album" | "playlist"; id: string; library: boolean; offset?: number; limit?: number }): Promise<MusicPage> =>
       browse(() => api.tracks(input)),
+    artist: (ref: MusicArtistRef) => browse(() => api.artist(ref)),
+    artistShelf: (input: { id: string; shelf: MusicArtistShelf; offset: number }) => browse(() => api.artistShelf(input)),
     rating: (input: { id: string; library: boolean }) => browse(() => api.rating(input)),
     charts: () => browse(() => api.charts()),
     account: () => browse(() => api.account()),
+    /** The computer goes to sleep: pause, so it does not wake up playing into a dead audio output. */
+    fellAsleep: () => {
+      if (!host || !state.playback.isPlaying) return;
+      sleptAt = musicPositionNow(state.playback);
+      void command({ type: "pause" });
+    },
+    /** The computer woke: the player's audio output may be gone, so the next play starts a fresh one. */
+    wokeUp: async () => {
+      if (host && state.playback.isPlaying) await command({ type: "pause" });
+      sleptAt = null;
+      await unload("idle");
+    },
+    /** The OS credential store answered: a sign-in read before that came back empty. */
+    secureStorageAnswered: () => {
+      if (userToken || !userTokenLoaded) return;
+      userTokenLoaded = null;
+      void loadUserToken();
+    },
     /** The Music tab closed: pause and unload now; the snapshot resumes it later. */
     unloadPlayer: async () => {
+      closeGen += 1;
+      // A player still starting would come up after this and stay.
+      if (hostStarting) await hostStarting.catch(() => {});
       if (!host) return;
       try {
-        if (state.playback.isPlaying) await host.request("pause", {}, 5_000);
+        // Asked for even when nothing plays yet: a play may be on its way.
+        await host.request("pause", {}, 2_000);
       } catch {
         // Unloading stops it regardless.
       }
       state.playback.isPlaying = false;
-      await unload("idle");
+      await unload("closed");
     },
     /** Bring Apple's sign-in window to the front (it can open behind ADE). */
     showSignIn: async () => {
@@ -781,10 +972,13 @@ export function createMusicService(args: {
       if (state.connecting) host?.send({ cmd: "closeAuth" });
     },
     setRating: (input: { id: string; library: boolean; liked: boolean | null }) => browse(() => api.setRating(input)),
+    /** ADE closes: keep the second the song is at. */
+    saveResume,
     dispose: async () => {
       disposed = true;
       if (broadcastTimer) clearTimeout(broadcastTimer);
       if (unloadTimer) clearTimeout(unloadTimer);
+      if (queueReadTimer) clearTimeout(queueReadTimer);
       const h = host;
       host = null;
       if (h) await stopHost(h, 2_000);

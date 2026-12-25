@@ -6,7 +6,6 @@ import type { MusicAccount } from "../../../shared/types/music";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SEPARATOR_CLASS, MENU_SURFACE_CLASS } from "../ui/paneMenuTokens";
-import { useMusicProvider, useMusicProviderName } from "./musicProvider";
 import { musicActions } from "./musicStore";
 
 type Account = MusicAccount;
@@ -46,8 +45,6 @@ function useAccount(): Account | null {
  * subscription is active, so the menu doesn't claim it.
  */
 export function MusicAccountArea() {
-  const provider = useMusicProvider();
-  const providerName = useMusicProviderName();
   const account = useAccount();
   const [open, setOpen] = React.useState(false);
   const anchorRef = React.useRef<HTMLButtonElement>(null);
@@ -67,14 +64,14 @@ export function MusicAccountArea() {
           <CheckCircle size={16} weight="fill" />
         </span>
         <span className="ade-music-account-text">
-          <span className="ade-music-account-title">{providerName}</span>
+          <span className="ade-music-account-title">Apple Music</span>
           <span className="ade-music-account-sub">{region ? `Connected · ${region}` : "Connected"}</span>
         </span>
         <CaretUpDown size={13} className="ade-music-account-caret" />
       </button>
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="top-start" matchAnchorWidth>
         <div className={cn(MENU_SURFACE_CLASS, "py-1")} role="menu">
-          <div className={MENU_LABEL_CLASS}>{providerName} account</div>
+          <div className={MENU_LABEL_CLASS}>Apple Music account</div>
           {region ? (
             <div className={cn(MENU_ITEM_CLASS, "pointer-events-none")}>
               <GlobeHemisphereWest size={14} />
@@ -87,11 +84,11 @@ export function MusicAccountArea() {
             className={cn(MENU_ITEM_CLASS, "w-full hover:bg-fg/[0.07] hover:text-fg")}
             onClick={() => {
               setOpen(false);
-              openExternalUrl(provider === "spotify" ? "https://www.spotify.com/account/" : "https://music.apple.com/account/settings");
+              openExternalUrl("https://music.apple.com/account/settings");
             }}
           >
             <ArrowSquareOut size={14} />
-            <span className="min-w-0 flex-1 truncate text-left">{provider === "spotify" ? "Spotify account" : "Manage subscription"}</span>
+            <span className="min-w-0 flex-1 truncate text-left">Manage subscription</span>
           </button>
           <div className={MENU_SEPARATOR_CLASS} />
           <button
@@ -104,7 +101,7 @@ export function MusicAccountArea() {
             }}
           >
             <SignOut size={14} />
-            <span className="min-w-0 flex-1 truncate text-left">Disconnect {providerName}</span>
+            <span className="min-w-0 flex-1 truncate text-left">Disconnect Apple Music</span>
           </button>
         </div>
       </AnchoredMenu>

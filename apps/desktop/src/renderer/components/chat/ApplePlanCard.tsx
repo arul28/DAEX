@@ -53,7 +53,7 @@ import { showToast } from "../app/toast/toastStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { moveMenuFocus } from "../ui/ContextMenu";
 import { Z_LAYERS } from "../ui/zLayers";
-import { CardError, CardReceipt } from "./composerCardParts";
+import { CardError, CardReceipt, cardEscapeHandler } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { BrandMark } from "../terminals/workToolBrandMarks";
@@ -160,7 +160,13 @@ export function InfoTip({ steps, label, up = false }: { steps: string[]; label: 
           event.preventDefault(); event.stopPropagation();
           if (open) close(); else { fit(); setOpen(true); setDismissed(false); }
         }}
-        onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && !dismissed) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}>
         <Question size={12} weight="bold" aria-hidden />
       </button>
       <span role="tooltip" id={tipId} ref={popRef} className="ade-apple-plan-tip-pop">
@@ -344,6 +350,12 @@ function PickMenuButton<T extends string = string>({ label, value, choices, onPi
         aria-label={ariaLabel} data-testid={testid}
         aria-haspopup="menu" aria-expanded={shown} onClick={() => setOpen((was) => !was)}
         onKeyDown={(event) => {
+          if (event.key === "Escape" && shown) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+            return;
+          }
           // Arrow keys on the button open the menu instead of scrolling the chat.
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           event.preventDefault();
@@ -526,7 +538,7 @@ export function ApplePlanComposer({
   error: string | null;
   onAnswer: (answers: Record<string, string>) => void;
   onDecline: () => void | Promise<boolean>;
-  /** Closes it with no answer, which is not a No. Absent: the X is the same as "Not now". */
+  /** Closes it with no answer, which is not a No. Absent: non-`where` cards fall back to "Not now", while `where` cards hide the X button rather than declining. */
   onClose?: () => void | Promise<boolean>;
   chatProvider?: string | null;
 }) {
@@ -611,6 +623,19 @@ export function ApplePlanComposer({
     </button>
   ) : null;
 
+  // On a `where` (device-pick) card, X and Escape must never fall back to
+  // `onDecline`, which persists a "No" hold instead of closing without
+  // answering (matches iOS `WorkApplePlanCard.swift`).
+  const closeAction = onClose ?? (where ? undefined : onDecline);
+  const handleClose = closeAction ? () => { void closeAction(); } : undefined;
+  const escapeClose = handleClose ? cardEscapeHandler({ responding, onDecline: handleClose }) : undefined;
+  const handleCardKeyDown = escapeClose
+    ? (event: KeyboardEvent<HTMLDivElement>) => {
+        if (event.defaultPrevented) return;
+        escapeClose(event);
+      }
+    : undefined;
+
   return (
     <PromptCard
       testId="apple-plan-card"
@@ -635,10 +660,11 @@ export function ApplePlanComposer({
           ) : null}
         </span>
       )}
-      onClose={() => void (onClose ?? onDecline)()}
+      onClose={handleClose}
       closeLabel={where ? "Close without answering" : "Not now"}
       closeDisabled={responding}
       closeTestId="apple-plan-close"
+      onKeyDown={handleCardKeyDown}
     >
       {explainer ? <PromptCardFact>{explainer}</PromptCardFact> : null}
       {where?.notice ? <PromptCardFact tone="warn">{where.notice}</PromptCardFact> : null}

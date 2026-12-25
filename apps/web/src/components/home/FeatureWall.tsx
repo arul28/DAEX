@@ -434,15 +434,10 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
               glow="rgba(56,189,248,0.16)"
             />
             <Tile span="3x2" className="flex items-center gap-6 p-6 sm:p-8">
-              <div className="flex shrink-0 items-center gap-3">
-                <AppleMusicIcon className="h-16 w-16" />
-                <span className="grid h-16 w-16 place-items-center rounded-[15px] bg-black">
-                  <img src="/images/home/marks/spotify.svg" alt="" aria-hidden className="h-11 w-11" />
-                </span>
-              </div>
+              <AppleMusicIcon className="h-16 w-16 shrink-0" />
               <div>
                 <div className="text-[24px] font-semibold leading-tight text-white">Music</div>
-                <div className="mt-1 text-[14px] leading-snug text-white/60">Apple Music and Spotify while you work.</div>
+                <div className="mt-1 text-[14px] leading-snug text-white/60">Play Apple Music, or control your Spotify app, while you work.</div>
               </div>
             </Tile>
           </div>

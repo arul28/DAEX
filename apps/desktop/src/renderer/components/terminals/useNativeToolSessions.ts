@@ -8,6 +8,7 @@ import type {
   IosSimulatorSession,
   OpenProjectBinding,
 } from "../../../shared/types";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { workToolAvailability, type WorkToolContext } from "./workTools";
 
 /**
@@ -200,8 +201,9 @@ export function useNativeToolSessions(args: {
   }, [browserViewRoot, canBrowser, enabled, offline, runtimePinKey]);
 
   useEffect(() => {
-    if (!enabled || offline) {
+    if (!enabled || offline || isBotsScopePin(runtimePinRef.current)) {
       setIosSession(null);
+      if (isBotsScopePin(runtimePinRef.current)) iosSupportedRef.current?.(false);
       return undefined;
     }
     const iosSimulator = window.ade?.iosSimulator;
@@ -240,7 +242,7 @@ export function useNativeToolSessions(args: {
 
   useEffect(() => {
     // No lane, no session: App Control refuses a call that names no lane.
-    if (!enabled || offline || !canAppControl || !laneId) {
+    if (!enabled || offline || !canAppControl || !laneId || isBotsScopePin(runtimePinRef.current)) {
       setAppControlSession(null);
       return undefined;
     }

@@ -6,7 +6,7 @@ import { WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../shared/wokenMachine";
 import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark } from "./cloudSavedChatsSync";
-import { PartialSavedChatsSettleError, settleSavedCloudChats } from "./cloudSavedSessionEdits";
+import { PartialSavedChatsSettleError, editRestingWorkGroup, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
 import { replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
 import { SAVED_TERMINAL_PREFIX, savedTerminalSession } from "./cloudSavedTerminals";
@@ -478,6 +478,15 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(sessionOf("chat-asleep")?.settledAt).toBeNull();
     expect(sessionOf("chat-asleep")?.settleOverride ?? null).toBeNull();
 
+    // Ungrouping goes to the account by row, also once the row already shows no group; a connected computer does its own.
+    const edit = vi.fn(async ({ sessionIds }: { sessionIds: string[] }) => ({ ok: true, sessionIds }));
+    window.ade = { cloud: { savedChats: { settle, edit } } } as unknown as typeof window.ade;
+    expect(sessionOf("chat-asleep")?.workGroup ?? null).toBeNull();
+    expect(await editRestingWorkGroup(ASLEEP, ["chat-asleep"], null)).toBe(true);
+    expect(edit).toHaveBeenCalledWith({ machineKey: "key-asleep", sessionIds: ["chat-asleep"], edit: { workGroup: null } });
+    expect(await editRestingWorkGroup(CONNECTED, ["chat-asleep"], null)).toBeNull();
+    expect(edit).toHaveBeenCalledTimes(1);
+
     // A chat whose lane moved is listed under the new computer but its copy
     // stays at the old key until the move saves: the settle must name that copy.
     replaceSavedChatLocations([{
@@ -603,5 +612,55 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(nesting.excludedTopLevelIds.has(attachedShell.id)).toBe(true);
     expect(nesting.excludedTopLevelIds.has(parentChat.id)).toBe(false);
     expect(nesting.subagentsByParentId.get(parentChat.id)?.map((s) => s.id)).toEqual([cliSubagent.id]);
+  });
+
+  it("indexes transcript-named sleeping peer CLI copies under both raw and prefixed ids in buildChatChildRoster", async () => {
+    const { buildChatChildRoster } = await import("../components/chat/chatSubagentRoster");
+    const peerCli = savedTerminalSession({
+      machineKey: "key-asleep",
+      sessionId: "cli-peer-1",
+      instanceId: "inst-1",
+      kind: "cli",
+      title: "peer-cli",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      toolType: "codex",
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      parentChatId: "chat-parent-1",
+      spawnKind: "peer",
+      chatSessionId: null,
+      status: "exited",
+      lastActivityAt: "2026-12-24T10:01:00.000Z",
+      lineCount: 10,
+      bytes: 200,
+      updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
+    });
+
+    const roster = buildChatChildRoster([peerCli], "chat-parent-1", ["cli-peer-1"], "lane-1");
+    expect(roster.byId.get("cli-peer-1")?.session.id).toBe(peerCli.id);
+    expect(roster.byId.get(peerCli.id)?.session.spawnKind).toBe("peer");
+
+    const interruptedCli = savedTerminalSession({
+      machineKey: "key-asleep",
+      sessionId: "cli-running-1",
+      instanceId: "inst-1",
+      kind: "cli",
+      title: "still-running",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      toolType: "codex",
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      parentChatId: "chat-parent-1",
+      spawnKind: "subagent",
+      chatSessionId: null,
+      status: "running",
+      lastActivityAt: "2026-12-24T10:01:00.000Z",
+      lineCount: 10,
+      bytes: 200,
+      updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
+    });
+    expect(interruptedCli.status).toBe("disposed");
   });
 });

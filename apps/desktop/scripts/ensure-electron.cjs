@@ -11,7 +11,7 @@ const distDir = path.join(electronDir, "dist");
 const pathFile = path.join(electronDir, "path.txt");
 const cacheDir = path.join(projectRoot, ".cache", "electron");
 const appleEventsUsageDescription =
-  "DAEX launches agent terminals that can use local app automation through Codex Computer Use.";
+  "DAEX controls the apps you connect, such as Spotify, Music and Messages, and lets your agents use Mac apps when you ask them to.";
 
 function hasInstalledBinary() {
   if (!fs.existsSync(distDir)) return false;

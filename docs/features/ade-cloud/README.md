@@ -124,7 +124,8 @@ private Cloudflare Artifacts Git hosting and serverless publish; `surveys/`
 Desktop and Web surveys.
 
 Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
-`plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `provider.ts`
+`plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `cronReconcile.ts`,
+`adoptedActionAnalytics.ts`, `provider.ts`
 (the only code that knows Agent 37's API), `contract.ts`, `chats.ts`,
 `chatMessages.ts`, `sessionCopies.ts`, `gitSummaries.ts`, `mentionSnapshots.ts`,
 `forkCapsules.ts`, `prProof.ts`,
@@ -3079,6 +3080,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   save chats and backups, freeze new work), then sleeps. A chat that waits on an
   open card keeps it (`keepWaitingOnPerson`); the backups of that sleep then
   never count as complete, so a move wakes the computer first.
+  Under the freeze the message queue claims nothing, so a message stays the
+  server's (`deliverInOrder`). A message sent after the person pressed Sleep
+  wakes the computer again once the sleep is done, once a message, as after an
+  idle sleep; an older one waits for the next wake. After the prepare the brain
+  watches its clocks as it does for its idle sleep (`watchPersonSleep`), so it
+  notices every wake within seconds, however short the sleep: the freeze ends
+  and its queue, timers and pings go on.
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key
@@ -3204,12 +3212,16 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **Native typechecking** in desktop and CLI uses TypeScript 7 via
   `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
   swap within container limits. Set `GOMEMLIMIT` to override the target.
-  Peak memory can exceed it.
+  Peak memory can exceed it. The desktop's `tsconfig.json` `paths` skip about
+  4,800 package declaration files: `@phosphor-icons/react` reads one generated
+  file, and `@lobehub/ui` reads the module Vite aliases it to.
+  `npm run typecheck` first fails if either does not match the installed
+  packages. After an icon update, run `npm run types:phosphor` in
+  `apps/desktop`.
 - **Node heap sizing** for desktop lint (`lint`, `lint:ci`) and the CLI's
   tsup build comes from `scripts/run-node-sized.mjs`. On macOS and Linux,
   the tool replaces the launcher process.
-  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
-  and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
+  `lint:ci` (`apps/desktop/scripts/lint-ratchet.mjs`) runs oxlint and keeps an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`
   outside CI (`--no-cache` disables it).
 - **A Mac's drive** is a fixed 20 GB and never grows. Its refusal says how to
@@ -3518,3 +3530,10 @@ migration `0106_cloud_repo_snapshots.sql`):
   `DELETE /cloud/snapshots/:id`). Snapshots are capped at 10 per account (LRU
   evicted), pruned after 14 days idle, deleted on account deletion, and never billed
   against user credits.
+- **Timeout/replay adoption parity:** Launches adopted outside the synchronous
+  create response (after a Cloudflare 524 origin timeout, replay, list read, or
+  minute tick) still populate `cloud_launches.snapshot_info_json` (queueing warm
+  builds on completion), touch `last_used_at` on `ready`/`saving` warm snapshots
+  without bumping `updated_at`, and emit `ade_cloud_action` once via the winning
+  D1 adoption (`adoptedActionAnalytics.ts`). `ade_repo_snapshot` is server-only
+  create metadata and stripped from client writes.

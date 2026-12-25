@@ -88,16 +88,37 @@ the snapshot of step 3 (its `sessions`). Without a snapshot, the built-in fallba
 data has `mock-session-claude-1` and `mock-session-codex-1`. An id the data does
 not have opens the plain Work tab.
 
-### 5. Open in the DAEX browser (optional)
+### 5. Open in the DAEX browser and capture proof
 
-Load the page out of sight, wait until it is ready, then show the tab. A tab
-shown first is a blank page for as long as Vite compiles:
+Load the page, switch to the tab and show the panel BEFORE verifying content or
+capturing proof — a hidden `--background --no-panel` tab can stay stuck on the
+`"Starting DAEX..."` splash until focused and rendered:
 
 ```bash
 daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --text   # prints the tab id
 daex browser wait --tab <tab-id> --load-state network-idle --text
 daex browser switch --tab <tab-id> --text
 daex browser panel --text
+daex browser wait --tab <tab-id> --text-match "Work" --text                                                 # confirm hydrated UI, not "Starting DAEX"
+```
+
+Verify the rendered UI with `daex browser text --tab <tab-id> --text` (or
+`snapshot`). To file a screenshot for the user, use **`daex browser proof`**
+(not `browser screenshot`, which is scratch-only, and never `daex browser eval`
+or raw Playwright/Puppeteer):
+
+```bash
+daex browser proof --tab <tab-id> --caption "Work UI rendered" --text   # prints cite: line to paste in reply
+```
+
+On Windows PowerShell 5.1, start Vite detached from the worktree root with hidden window + redirected logs and write a BOM-free PID file:
+
+```powershell
+$WORKTREE_ROOT = (Get-Location).Path
+$port = (Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.port").Trim()
+$p = Start-Process node -WorkingDirectory "$WORKTREE_ROOT/apps/desktop" -ArgumentList 'node_modules/vite/bin/vite.js','--port',$port,'--strictPort' -WindowStyle Hidden -RedirectStandardOutput "$WORKTREE_ROOT/.ade/cache/ade-web-vite.log" -RedirectStandardError "$WORKTREE_ROOT/.ade/cache/ade-web-vite.err.log" -PassThru
+[IO.File]::WriteAllText("$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid", "$($p.Id)")
+# Stop later: Stop-Process -Id ([int](Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"))
 ```
 
 ## Important constraints

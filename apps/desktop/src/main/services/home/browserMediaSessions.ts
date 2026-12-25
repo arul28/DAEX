@@ -46,6 +46,8 @@ type Entry = {
   artworkUrl: string | null;
   artworkData: string | null;
   lastPlayingAt: number;
+  /** It plays and people can hear it (agents' tabs and hidden ones are muted). */
+  heard: boolean;
 };
 
 const READ_SCRIPT = `(() => {
@@ -252,6 +254,13 @@ function framesOf(wc: WebContents): WebFrameMain[] {
   }
 }
 
+/** The page has something to show in Now Playing. A muted autoplay preview or a short clip with no media session is not. */
+function hasMedia({ title, artist, media }: PageRead): boolean {
+  return Boolean(title || artist || (media && !media.muted && (media.duration === -1 || media.duration >= MIN_PLAIN_MEDIA_SECONDS)));
+}
+
+const isPlaying = (read: PageRead): boolean => (read.media ? !read.media.paused : read.playbackState === "playing");
+
 function sameSession(a: HomeNowPlayingSession, b: HomeNowPlayingSession): boolean {
   return a.title === b.title && a.artist === b.artist && a.album === b.album && a.status === b.status
     && a.durationMs === b.durationMs && a.canPlay === b.canPlay && a.canPause === b.canPause
@@ -269,6 +278,8 @@ export function createBrowserMediaSessions(args: {
   /** Let a hidden tab keep its sound (a person pressed play on it). */
   allowBackgroundAudio: (wc: WebContents) => void;
   onChange: () => void;
+  /** A tab started to play sound. */
+  onHeard?: () => void;
   logger?: Logger;
 }) {
   const entries = new Map<number, Entry>();
@@ -333,13 +344,10 @@ export function createBrowserMediaSessions(args: {
   const toSession = async (entry: Entry, read: PageRead): Promise<HomeNowPlayingSession | null> => {
     const { wc } = entry;
     const media = read.media;
-    const hasMetadata = Boolean(read.title || read.artist);
-    // A muted autoplay preview or a short clip with no media session is not "now playing".
-    const plainMedia = media && !media.muted && (media.duration === -1 || media.duration >= MIN_PLAIN_MEDIA_SECONDS);
-    if (!hasMetadata && !plainMedia) return null;
+    if (!hasMedia(read)) return null;
     const pageUrl = wc.getURL();
     const site = siteSourceName(pageUrl);
-    const playing = media ? !media.paused : read.playbackState === "playing";
+    const playing = isPlaying(read);
     const has = (action: string) => read.actions.includes(action);
 
     const artworkUrl = pickArtwork(read.artwork);
@@ -384,6 +392,9 @@ export function createBrowserMediaSessions(args: {
         if (entry.wc.isDestroyed()) return;
         const read = await readPage(entry.wc);
         if (entry.wc.isDestroyed() || entries.get(entry.wc.id) !== entry) return;
+        const heard = read !== null && hasMedia(read) && isPlaying(read) && !read.media?.muted && !entry.wc.isAudioMuted();
+        if (heard && !entry.heard) args.onHeard?.();
+        entry.heard = heard;
         const next = read ? await toSession(entry, read) : null;
         const previous = entry.session;
         if (!next) {
@@ -407,7 +418,7 @@ export function createBrowserMediaSessions(args: {
     if (wc.isDestroyed()) return;
     let entry = entries.get(wc.id);
     if (!entry) {
-      entry = { wc, session: null, timer: null, reading: false, again: false, artworkUrl: null, artworkData: null, lastPlayingAt: 0 };
+      entry = { wc, session: null, timer: null, reading: false, again: false, artworkUrl: null, artworkData: null, lastPlayingAt: 0, heard: false };
       entries.set(wc.id, entry);
     }
     if (entry.timer) clearTimeout(entry.timer);
@@ -453,6 +464,10 @@ export function createBrowserMediaSessions(args: {
       // A new document: whatever played is gone.
       wc.on("did-navigate", () => drop(id));
       wc.once("destroyed", () => drop(id));
+    },
+    /** ADE muted the tab when it was hidden, or gave it its sound back. */
+    muteChanged(wc: WebContents) {
+      if (entries.has(wc.id)) schedule(wc, 150);
     },
     /** Every tab with something loaded, freshest first. */
     sessions(): Array<HomeNowPlayingSession & { lastPlayingAt: number }> {

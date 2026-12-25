@@ -1734,11 +1734,14 @@ describe("cloud idle sleep freeze", () => {
     // The Linux provider pauses the VM with both clocks counting (measured: 33.964 s wall = 33.964 s monotonic).
     ["a wake 34 s after a pause that both clocks counted", 34_000, "both"],
     ["a wake half an hour after a pause that both clocks counted", 30 * minute, "both"],
-  ] as const)("lifts the freeze at %s within seconds of the wake, once the server reads it running, and counts the wake once", async (_name, asleepMs, clocks) => {
+    ["a wake 5 s after the person's own Sleep", 5_000, "wall", "person"],
+    ["a wake half an hour after the person's own Sleep", 30 * minute, "wall", "person"],
+  ] as Array<[string, number, "wall" | "both", "person"?]>)("lifts the freeze at %s within seconds of the wake, once the server reads it running, and counts the wake once", async (_name, asleepMs, clocks, person) => {
     let state: "running" | "sleeping" = "sleeping";
     const computer = idleComputer({ readSleepState: async () => state });
     try {
-      await computer.reachIdleStep();
+      if (person) computer.keepAwake.watchPersonSleep();
+      else await computer.reachIdleStep();
       await computer.passAwake(4_000);
       // Asleep: the timers stop; the wall clock moves on, and on the Linux provider the monotonic one too. Woken, they run.
       if (clocks === "both") computer.pauseFor(asleepMs);
@@ -1747,7 +1750,7 @@ describe("cloud idle sleep freeze", () => {
       // At most 10 s awake since the yes (a short sleep); a long one is asked about at once.
       await computer.passAwake(asleepMs > 2 * minute ? 2_000 : 8_000);
       expect(computer.holds()).toBe(false);
-      expect(computer.steps().slice(-2)).toEqual(["relay resume woke", "woke frozen=false"]);
+      expect(computer.steps().slice(-2)).toEqual([person ? "server read" : "relay resume woke", "woke frozen=false"]);
       await computer.keepAwake.tick();
       expect(computer.steps().filter((step) => step.startsWith("woke"))).toHaveLength(1);
     } finally {

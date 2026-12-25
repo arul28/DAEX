@@ -14,7 +14,7 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
 import { cloudConnectionMachineKey, savedChatLocation } from "./cloudSavedChats";
-import { forgetCloudSavedChatsDeleted, goneCloudMachineKey, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, forgetCloudSavedChatsDeleted, goneCloudMachineKey, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
 import { savedTerminalAddress } from "./cloudSavedTerminals";
 
 /** `/settle` and `/edits` under `/cloud/chats/:m` take at most 200 ids; a group of rows can be larger. */
@@ -184,30 +184,19 @@ export async function editSavedCloudSessions(
 }
 
 /**
- * Renames, restyles or (with `next` null) dissolves a Workstream Group on the
- * rows of a cloud computer that is not awake, as the computer itself would.
- * Answers how many rows changed.
+ * Puts Work rows of a cloud computer at rest in a Workstream Group, or takes
+ * them out (null). The rows are named, not looked up by their group: the
+ * caller already shows the change. Answers whether any changed, or null when
+ * the computer behind `pin` takes the change itself.
  */
-export async function editSavedWorkGroup(
-  machineKey: string,
-  groupId: string,
-  next: ((group: SessionWorkGroup) => SessionWorkGroup) | null,
-  pin?: OpenProjectBinding | null,
-): Promise<number> {
-  const rowIdsByEdit = new Map<string, { workGroup: SessionWorkGroup | null; rowIds: Set<string> }>();
-  for (const session of slicesOfCloudMachine(machineKey).flatMap((entry) => entry.sessions)) {
-    if (session.workGroup?.id !== groupId) continue;
-    const workGroup = next ? next(session.workGroup) : null;
-    const key = JSON.stringify(workGroup);
-    const same = rowIdsByEdit.get(key) ?? { workGroup, rowIds: new Set<string>() };
-    same.rowIds.add(session.id);
-    rowIdsByEdit.set(key, same);
-  }
-  let changed = 0;
-  for (const { workGroup, rowIds } of rowIdsByEdit.values()) {
-    changed += (await editSavedCloudSessions(machineKey, [...rowIds], { workGroup }, pin)).length;
-  }
-  return changed;
+export async function editRestingWorkGroup(
+  pin: OpenProjectBinding | null | undefined,
+  rowIds: readonly string[],
+  workGroup: SessionWorkGroup | null,
+): Promise<boolean | null> {
+  const machineKey = cloudMachineKeyAtRest(pin);
+  if (!machineKey) return null;
+  return rowIds.length > 0 && (await editSavedCloudSessions(machineKey, rowIds, { workGroup }, pin)).length > 0;
 }
 
 /** Takes deleted rows out of this window with the subagents that go with each, and keeps a late list from bringing any back. */

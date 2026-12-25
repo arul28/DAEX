@@ -20,6 +20,7 @@ import type {
 } from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
+import { isBotsScopePin } from "../shared/botScreen";
 import { doesChatEventMutateSummaryCache } from "../shared/chatEventFilter";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
@@ -3491,14 +3492,17 @@ async function listDevServersForPin(
   pin: OpenProjectBinding | null | undefined,
 ): Promise<DevServersResult> {
   const remote = await resolveRemoteBindingForPin(pin);
+  const botsScope = isBotsScopePin(pin);
   const [runtimeServers, localServers] = await Promise.all([
-    callPinnedOrBoundRuntimeActionOr<DevServersResult>(
-      pin,
-      "work_tools",
-      "listDevServers",
-      { args },
-      async () => ({ servers: [] }),
-    ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
+    botsScope
+      ? Promise.resolve([] as DevServerRecord[])
+      : callPinnedOrBoundRuntimeActionOr<DevServersResult>(
+        pin,
+        "work_tools",
+        "listDevServers",
+        { args },
+        async () => ({ servers: [] }),
+      ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
     remote
       ? Promise.resolve([] as DevServerRecord[])
       : (ipcRenderer.invoke(IPC.localhostGetDevServers, args) as Promise<DevServersResult>)
@@ -11698,26 +11702,38 @@ const adeBridge = {
     getStatus: async (
       pin?: OpenProjectBinding | null,
       args: Pick<IosSimulatorStatusArgs, "known"> = {},
-    ): Promise<IosSimulatorStatus> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorStatus> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          platform: process.platform,
+          supported: false,
+          tools: [],
+          activeDevice: null,
+          activeSession: null,
+        };
+      }
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
             { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args }));
+    },
     listDevices: async (
       pin?: OpenProjectBinding | null,
-    ): Promise<IosSimulatorDevice[]> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorDevice[]> => {
+      if (isBotsScopePin(pin)) return [];
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorDevice[]>(
             pin,
             "ios_simulator",
             "listDevices",
             {},
           )
-        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices")),
+        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices"));
+    },
     listLaunchTargets: async (
       args: IosSimulatorListLaunchTargetsArgs = {},
       pin?: OpenProjectBinding | null,
@@ -11937,10 +11953,19 @@ const adeBridge = {
     deviceList: async (
       args: AppleDeviceListArgs = {},
       pin?: OpenProjectBinding | null,
-    ): Promise<AppleDeviceListResult> =>
-      callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
+    ): Promise<AppleDeviceListResult> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          installed: [],
+          lane: null,
+          owners: [],
+          laneId: args.laneId ?? null,
+        };
+      }
+      return callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
         ipcRenderer.invoke(IPC.iosSimulatorDeviceList, args),
-      ),
+      );
+    },
     deviceDelete: (
       args: AppleDeviceDeleteArgs = {},
       pin?: OpenProjectBinding | null,
@@ -13358,6 +13383,7 @@ const adeBridge = {
      */
     probePort: async (port: number, pin?: OpenProjectBinding | null): Promise<boolean> => {
       if (await resolveRemoteBindingForPin(pin)) {
+        if (isBotsScopePin(pin)) return false;
         try {
           return Boolean(await callPinnedOrBoundRuntimeActionOr<boolean>(
             pin,
@@ -17179,8 +17205,11 @@ const adeBridge = {
     queue: () => ipcRenderer.invoke(MUSIC_IPC.queue),
     search: (args) => ipcRenderer.invoke(MUSIC_IPC.search, args),
     library: (args) => ipcRenderer.invoke(MUSIC_IPC.library, args),
+    home: () => ipcRenderer.invoke(MUSIC_IPC.home),
     recent: () => ipcRenderer.invoke(MUSIC_IPC.recent),
     tracks: (args) => ipcRenderer.invoke(MUSIC_IPC.tracks, args),
+    artist: (ref) => ipcRenderer.invoke(MUSIC_IPC.artist, ref),
+    artistShelf: (args) => ipcRenderer.invoke(MUSIC_IPC.artistShelf, args),
     rating: (args) => ipcRenderer.invoke(MUSIC_IPC.rating, args),
     setRating: (args) => ipcRenderer.invoke(MUSIC_IPC.setRating, args),
     charts: () => ipcRenderer.invoke(MUSIC_IPC.charts),
@@ -17189,9 +17218,11 @@ const adeBridge = {
     showSignIn: () => ipcRenderer.invoke(MUSIC_IPC.showSignIn),
     cancelSignIn: () => ipcRenderer.invoke(MUSIC_IPC.cancelSignIn),
     selectProvider: (provider) => ipcRenderer.invoke(MUSIC_IPC.selectProvider, provider),
-    configureSpotify: (args) => ipcRenderer.invoke(MUSIC_IPC.configureSpotify, args),
-    devices: () => ipcRenderer.invoke(MUSIC_IPC.devices),
-    transfer: (args) => ipcRenderer.invoke(MUSIC_IPC.transfer, args),
+    openSpotify: () => ipcRenderer.invoke(MUSIC_IPC.openSpotify),
+    allowSpotify: () => ipcRenderer.invoke(MUSIC_IPC.allowSpotify),
+    spotifyIcon: () => ipcRenderer.invoke(MUSIC_IPC.spotifyIcon),
+    hold: (on) => ipcRenderer.invoke(MUSIC_IPC.hold, on),
+    setMakeWay: (on) => ipcRenderer.invoke(MUSIC_IPC.setMakeWay, on),
     onState: bindEvent<MusicState>(MUSIC_IPC.stateEvent),
   } satisfies MusicBridge,
   perf: {

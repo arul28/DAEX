@@ -149,6 +149,7 @@ import { isAdeUsageRangePreset, isAdeUsageScope, isCtoNotesFile } from "../../..
 import { isProviderLoginAction, type ProviderLoginStatus as AccountSignInsStatus } from "../../../shared/types/providerLogins";
 import type { MachineInventoryDetail } from "../../../shared/types/machineInventory";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
 import { detectCliAuthStatuses } from "../ai/authDetector";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
@@ -1676,10 +1677,6 @@ const AI_USAGE_FEATURE_KEYS: AiFeatureKey[] = [
   "terminal_summaries",
   "initial_context"
 ];
-
-function isDatabaseClosedError(error: unknown): boolean {
-  return error instanceof Error && /database closed/i.test(error.message);
-}
 
 function getUnavailableAiStatus(): AiSettingsStatus {
   return {

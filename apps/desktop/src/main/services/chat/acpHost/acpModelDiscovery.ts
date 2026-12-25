@@ -446,7 +446,7 @@ async function discoverProviderModels(provider: AcpModelProviderGroup, env: Node
 
 const inFlight = new Set<AcpModelProviderGroup>();
 /** The discovery spawn running now, per provider. A warm and a refresh share it. */
-const runningDiscovery = new Map<AcpModelProviderGroup, { generation: number; promise: Promise<void> }>();
+const runningDiscovery = new Map<AcpModelProviderGroup, { generation: number; promise: Promise<boolean> }>();
 /** Moves when a provider's sign-in changes (`markAcpModelCatalogStale`). */
 const signInGeneration = new Map<AcpModelProviderGroup, number>();
 function currentSignInGeneration(provider: AcpModelProviderGroup): number {
@@ -487,9 +487,9 @@ function providerOnDisk(provider: AcpModelProviderGroup, options?: DiscoveryOpti
 /**
  * Ask the provider for its list once and record the answer. Joins a run that
  * is already going, so a warm and a refresh never start the CLI twice.
- * Never throws.
+ * True when the provider named its models. Never throws.
  */
-function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOptions): Promise<void> {
+function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOptions): Promise<boolean> {
   // Requests under one sign-in share one run; a run from before a sign-in
   // change is not joined, so a Refresh after the change asks again.
   const generation = currentSignInGeneration(provider);
@@ -503,7 +503,7 @@ function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOption
         // previous account's, so it neither replaces the list nor clears the
         // old marker the change set.
         options?.logger?.info?.("ai.acp_model_discovery.superseded", { provider });
-        return;
+        return false;
       }
       if (!models.length) {
         // No list (an Auto-only plan with no model option, a signed-out CLI):
@@ -511,20 +511,22 @@ function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOption
         // the CLI and open a session each time for the same empty answer.
         lastEmptyAt.set(provider, Date.now());
         options?.logger?.warn?.("ai.acp_model_discovery.empty", { provider });
-        return;
+        return false;
       }
       recordProbedCatalog(provider, models);
       providerFailureBackoff(provider).reset();
       options?.logger?.info?.("ai.acp_model_discovery.ready", { provider, count: models.length });
+      return true;
     } catch (error) {
       // A run from before a sign-in change does not back the new sign-in off.
-      if (generation !== currentSignInGeneration(provider)) return;
+      if (generation !== currentSignInGeneration(provider)) return false;
       const retryInMs = providerFailureBackoff(provider).recordFailure();
       options?.logger?.warn?.("ai.acp_model_discovery.failed", {
         provider,
         retryInMs,
         error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
       });
+      return false;
     }
   })().finally(() => {
     if (runningDiscovery.get(provider)?.promise === run) runningDiscovery.delete(provider);
@@ -543,34 +545,37 @@ function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOption
  * (a sign-in marks it old) and no failure or empty answer is backing it off.
  * With `force` (Refresh) it asks even then: the backoff keeps unattended
  * reads from starting the CLI over and over, not a person who asked.
- * Like a warm, it never downloads the provider. Never throws.
+ * Like a warm, it never downloads the provider. Never throws. True only when
+ * the provider named its models now, so a caller knows a missing model is one
+ * the account does not have, not one an old list misses.
  */
 export async function refreshAcpModelCatalog(
   provider: AcpModelProviderGroup,
   options?: DiscoveryOptions & { waitMs?: number; force?: boolean },
-): Promise<void> {
+): Promise<boolean> {
   await applyPersistedAcpModelCatalogsAsync();
   if (options?.force) {
     failureBackoff.delete(provider);
     lastEmptyAt.delete(provider);
   } else if (!hasCurrentRun(provider)) {
     const saved = (await readFileAsync()).providers[provider];
-    if (saved && Date.now() - saved.savedAt < CATALOG_TTL_MS) return;
-    if (!providerFailureBackoff(provider).canAttempt()) return;
-    if (Date.now() - (lastEmptyAt.get(provider) ?? 0) < CATALOG_TTL_MS) return;
+    if (saved && Date.now() - saved.savedAt < CATALOG_TTL_MS) return false;
+    if (!providerFailureBackoff(provider).canAttempt()) return false;
+    if (Date.now() - (lastEmptyAt.get(provider) ?? 0) < CATALOG_TTL_MS) return false;
   }
-  if (!providerOnDisk(provider, options)) return;
+  if (!providerOnDisk(provider, options)) return false;
   const run = runDiscovery(provider, options);
   const waitMs = options?.waitMs ?? PROBE_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  await Promise.race([
+  const listed = await Promise.race([
     run,
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, waitMs);
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), waitMs);
       timer.unref?.();
     }),
   ]);
   if (timer) clearTimeout(timer);
+  return listed;
 }
 
 /**

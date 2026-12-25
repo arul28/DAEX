@@ -5,10 +5,10 @@ import type {
   PendingInputRequest,
 } from "../../../shared/types";
 import { isAskQuestionRequest } from "../../../shared/pendingInputAnswers";
-import { readApplePlanCard } from "../../../shared/applePlan";
 import { readRecord } from "./chatTranscriptRows";
 import { readPendingInputOption, readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import {
+  pendingInputRequestOutlivesStoppedTurn,
   pendingInputRequestSupersededByTurnStart,
   turnStartOpenPendingInputItemIds,
 } from "../../../shared/chatPendingInputRetention";
@@ -175,8 +175,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
     if (event.type === "done") {
       if (event.status !== "completed") {
         for (const [itemId, entry] of pending) {
-          // Device pick cards outlive stopped or failed turns on the host (`keepsOpen`).
-          if (entry.request.blocking === false && readApplePlanCard(entry.request)?.where != null) continue;
+          if (pendingInputRequestOutlivesStoppedTurn(entry.request)) continue;
           sweep(itemId);
         }
         continue;

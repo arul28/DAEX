@@ -32,7 +32,8 @@
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 14%, transparent);
   color: var(--color-fg);
 }
-.ade-music-search-field input {
+.ade-music-search-field input,
+.ade-music-filter input {
   height: 100%;
   min-width: 0;
   flex: 1;
@@ -46,7 +47,9 @@
   font-size: 14px;
   outline: none !important;
 }
-.ade-music-search-field input::placeholder { color: var(--kit-text-3); }
+.ade-music-filter input { font-size: 12px; }
+.ade-music-search-field input::placeholder,
+.ade-music-filter input::placeholder { color: var(--kit-text-3); }
 
 .ade-music-ideas-label {
   margin: 18px 0 8px;

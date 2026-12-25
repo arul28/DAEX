@@ -508,6 +508,8 @@ const sharedDeviceRecordings = new Map<string, Map<string, SharedRecordingOwner>
  * `onTurnEnded` no-ops for a session it does not own.
  */
 const turnEndTargets = new Set<SimRecordingService>();
+/** Starts with no answer to remember, over all devices. */
+const MAX_LOST_STARTS = 20;
 
 /** Called by `createSimRecordingService`; exported for tests. */
 export function setActiveSimRecordingService(service: SimRecordingService | null): void {
@@ -585,11 +587,17 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
   const active = new Map<string, ActiveRecording>();
   const pendingStarts = new Set<PendingRecordingStart>();
   /**
+   * By recording id, the last starts whose answer never came. The helper can be
+   * recording it all the same, and its sidecar was never written, so this says
+   * whose video it is once the recording is taken back (`orphanRecord`).
+   */
+  const lostStarts = new Map<string, Pick<SimRecording, "chatSessionId" | "label" | "mode">>();
+  /**
    * Stops still running, by lane. A stop leaves `active` at once, but making
    * the demo takes seconds; a second `record-stop` in that time waits for
    * this one instead of finding nothing and answering null.
    */
-  const stoppingLanes = new Map<string, Promise<SimRecording | null>>();
+  const stoppingLanes = new Map<string, { id: string; run: Promise<SimRecording | null> }>();
   /** A recording that ended on its own (cap, turn-end, idle, disk, helper-exited) and no `stop` has collected yet. */
   const uncollected = createUncollectedRecordingSlot<string, SimRecording, string>();
   let disposed = false;
@@ -942,7 +950,11 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       return record;
     } finally {
       pendingStarts.delete(pendingEntry);
-      if (!scopeTokenTransferred) releaseScopeOwner(scopeToken);
+      if (!scopeTokenTransferred) {
+        releaseScopeOwner(scopeToken);
+        lostStarts.set(id, { chatSessionId: args.chatSessionId, label: args.label ?? null, mode: args.mode });
+        if (lostStarts.size > MAX_LOST_STARTS) lostStarts.delete(lostStarts.keys().next().value!);
+      }
       pendingOp?.release();
       resolveSettled();
     }
@@ -960,7 +972,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     options: { reason: SimRecordingStopReason; discard?: boolean; fileProof?: boolean },
   ): Promise<SimRecording | null> => {
     const entry = active.get(laneId);
-    if (!entry) return stoppingLanes.get(laneId) ?? null;
+    if (!entry) return stoppingLanes.get(laneId)?.run ?? null;
     if (entry.stopping) return entry.stopping;
 
     const run = (async (): Promise<SimRecording | null> => {
@@ -1078,9 +1090,9 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     );
 
     entry.stopping = run;
-    stoppingLanes.set(laneId, run);
+    stoppingLanes.set(laneId, { id: entry.record.id, run });
     void run.finally(() => {
-      if (stoppingLanes.get(laneId) === run) stoppingLanes.delete(laneId);
+      if (stoppingLanes.get(laneId)?.run === run) stoppingLanes.delete(laneId);
     }).catch(() => undefined);
     return run;
   };
@@ -1235,19 +1247,20 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     const endedAt = new Date().toISOString();
     const known = readSidecar(laneId, id);
     if (known) return { ...known, endedAt, ...lengths, bytes: size };
+    const start = lostStarts.get(id);
     return {
       id,
       laneId,
       udid,
-      chatSessionId: null,
+      chatSessionId: start?.chatSessionId ?? null,
       path: moviePathFromHelper,
       startedAt: new Date(Date.now() - (lengths.wallDurationMs ?? 0)).toISOString(),
       endedAt,
       ...lengths,
       bytes: size,
-      mode: "auto",
+      mode: start?.mode ?? "auto",
       proof: false,
-      label: null,
+      label: start?.label ?? null,
       overlays: overlaysEnabled(),
     };
   };
@@ -1502,17 +1515,23 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         // The helper can be recording before its answer comes, so the video is
         // kept or discarded as for any stop, once the start has settled.
         await Promise.all(ownPending.map((pending) => pending.settled));
-        if (active.has(args.laneId) || stoppingLanes.has(args.laneId)) return service.stop(args);
-        // The start's answer never came. Only its own recording is meant, never
-        // an earlier one that nobody collected yet.
         const { id, udid } = ownPending[0]!;
+        // It can also have started and stopped again by itself (the device went off).
+        const started = active.get(args.laneId)?.record.id === id
+          || stoppingLanes.get(args.laneId)?.id === id
+          || uncollected.peek(args.laneId)?.id === id;
+        if (started) return service.stop(args);
+        // The start's answer never came. Only its own recording is meant, never
+        // an earlier one that is still being finished or that nobody collected yet.
         return stopLostRecording(udid, { discard, fileProof: args.proof !== false, id });
       }
       const inFlight = entry ? null : stoppingLanes.get(args.laneId);
       if (inFlight) {
-        const ended = await inFlight;
-        if (ended) uncollected.clearIfValue(args.laneId, ended);
-        return ended;
+        const ended = await inFlight.run;
+        // One that ended by itself waits in `uncollected`: it is collected, or discarded, below.
+        // Gone from there, another stop took it; its files are gone too if that one discarded it. One with an
+        // error goes back as it is: its drive may have stopped answering, and a look at the file would freeze here.
+        if (!ended || uncollected.peek(args.laneId) !== ended) return ended && (ended.lastError || fs.existsSync(ended.path)) ? ended : null;
       }
       if (!entry) {
         const ended = uncollected.peek(args.laneId);

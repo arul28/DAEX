@@ -684,7 +684,9 @@ once those are taken.
   Claude can end a turn with a text unread and answer it in the next one; it says so
   when it starts on it (`command_lifecycle`), and that turn's last message goes out too.
   A text still in Claude's queue when the home restarts is lost with it, so the scout
-  texts "I missed your last text. Can you send it again?".
+  texts "I missed your last text. Can you send it again?". A text Claude never reads is
+  owed no answer: one lost that way, one taken back in DAEX, and one in the queue of a
+  turn that failed ("I ran into a problem" already covers it).
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX.

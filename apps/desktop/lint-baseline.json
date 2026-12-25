@@ -841,14 +841,8 @@
     "apps/desktop/src/renderer/components/prs/state/prsReader.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/settings/AiFeaturesSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
-    },
     "apps/desktop/src/renderer/components/settings/LinearAgentSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4
-    },
-    "apps/desktop/src/renderer/components/settings/NewLaneSettingsSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/settings/PiProvidersPanel.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
@@ -858,9 +852,6 @@
     },
     "apps/desktop/src/renderer/components/settings/cloudDashboard/CloudFreeUpSpace.tsx": {
       "ade-ui/no-raw-lane-name": 1
-    },
-    "apps/desktop/src/renderer/components/settings/health/HealthSpace.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
     },
     "apps/desktop/src/renderer/components/settings/health/ProjectIgnore.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
@@ -888,9 +879,6 @@
     },
     "apps/desktop/src/renderer/components/settings/storage/StorageCleanupDialog.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
-    },
-    "apps/desktop/src/renderer/components/settings/useChatConfigToggle.ts": {
-      "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/terminals/SessionSnoozeControl.tsx": {
       "ade-ui/no-fixed-overlay": 2,
