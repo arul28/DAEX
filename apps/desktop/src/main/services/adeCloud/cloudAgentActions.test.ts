@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shared/adeCloud";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, type CloudLaneApprovalCardMetadata } from "../../../shared/cloudLaneApprovalCard";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
 import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
@@ -58,6 +59,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     signedOut?: true;
     /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
     withExternalApprovals?: boolean;
+    /** Optional hooks invoked before resolving `permissionLevel` / `requestChatInput` (e.g. to advance fake clocks). */
+    onPermissionLevel?: () => void;
+    onRequestChatInput?: () => void;
   } = {}) {
     const ran: string[] = [];
     const cards: string[] = [];
@@ -66,7 +70,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     const notices: string[] = [];
     /** Lane work checks: each may wake an asleep computer, which uses hours. */
     const checks: string[] = [];
-    const starts: Array<{ args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } } }> = [];
+    const starts: Array<{ args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } }; requestedAt?: number }> = [];
     const parentWorkGroupsSet: Array<{ chatSessionId: string; group: SessionWorkGroup }> = [];
     const workGroupPlanCalls: Array<{ chatSessionId: string; originUrl: string | null }> = [];
     let rules: CloudAgentAlwaysAllowRule[] = [...(options.alwaysAllow ?? [])];
@@ -122,7 +126,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         status: async (launchId: string) => (options.launchPhase
           ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
           : null),
-        start: async (input: { args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } } }) => {
+        start: async (input: { args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } }; requestedAt?: number }) => {
           starts.push(input);
           ran.push("lane_launch");
           return {
@@ -158,6 +162,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       },
       approvals: {
         requestChatInput: async (card: { title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
+          options.onRequestChatInput?.();
           cards.push(card.title);
           cardBodies.push(card.body);
           cardRequests.push(card);
@@ -167,7 +172,10 @@ describe("ADE Cloud agent actions: approvals", () => {
             ...(options.byPerson === false ? {} : { byPerson: true }),
           };
         },
-        permissionLevel: () => options.level ?? null,
+        permissionLevel: () => {
+          options.onPermissionLevel?.();
+          return options.level ?? null;
+        },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
         planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
@@ -307,6 +315,65 @@ describe("ADE Cloud agent actions: approvals", () => {
 
       const { create } = (starts[0]!.args as unknown as { chat: { create: Record<string, unknown> } }).chat;
       expect({ permissionMode: create.permissionMode, claudePermissionMode: create.claudePermissionMode }).toEqual(expected);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("strips chat.create.lead for non-person callers, preserves it for person callers, and captures requestedAt before pre-start awaits", async () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "cloud-lead-authz" });
+    const makeLaunch = () => ({
+      ...laneLaunchArgs,
+      launch: {
+        ...laneLaunchArgs.launch,
+        kind: "chat",
+        prompt: "Coordinate release",
+        chat: {
+          create: { provider: "claude", model: "claude-opus-5-5", lead: leadConfig },
+          message: { text: "Coordinate release" },
+        },
+      },
+    });
+
+    // Person caller preserves `lead`.
+    const personEnv = setup();
+    await personEnv.actions.lane_launch!({ ...makeLaunch(), approval: person } as never);
+    expect(personEnv.starts[0]!.args.chat?.create?.lead).toEqual(leadConfig);
+
+    // Agent, automation, and CLI callers strip `lead` even after approval.
+    for (const nonPerson of [
+      agent,
+      rule,
+      { by: "agent", chatSessionId: null, viaCli: true } as CloudApproval,
+    ]) {
+      const env = setup({ level: "full-auto", answer: "yes", withExternalApprovals: true });
+      const call = env.actions.lane_launch!({ ...makeLaunch(), approval: nonPerson } as never);
+      if (nonPerson.by === "agent" && nonPerson.viaCli) {
+        const pending = await vi.waitFor(() => {
+          const list = env.externalApprovals!.listPending();
+          expect(list).toHaveLength(1);
+          return list[0]!;
+        });
+        env.externalApprovals!.respond(pending.id, { decision: "accept" });
+      }
+      await call;
+      expect(env.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
+    }
+
+    // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      const env = setup({
+        level: "full-auto",
+        answer: "yes",
+        onPermissionLevel: () => { vi.advanceTimersByTime(5_000); },
+        onRequestChatInput: () => { vi.advanceTimersByTime(10_000); },
+      });
+      await env.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
+      expect(env.starts).toHaveLength(1);
+      expect(Date.now()).toBeGreaterThanOrEqual(1_700_000_015_000);
+      expect(env.starts[0]!.requestedAt).toBe(1_700_000_000_000);
     } finally {
       vi.useRealTimers();
     }

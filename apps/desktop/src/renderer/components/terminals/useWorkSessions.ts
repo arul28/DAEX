@@ -19,7 +19,7 @@ import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
-import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
+import { nextScheduledWakeDeadlineMs, nextTurnStallDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -53,7 +53,6 @@ import {
   listSessionsCached,
   patchSessionListCacheRow,
   removeSessionListCacheRow,
-  sameSessionWorkGroupValue,
   setSessionWorkGroups,
   withSessionWorkGroups,
   WORK_SESSION_LIST_QUERY,
@@ -154,17 +153,19 @@ import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
 import {
   chatLaunchAwaitingHostRowOn,
   chatLaunchBindingKey,
-  clearChatLaunchPendingWorkGroup,
+  claimChatLaunchWorkGroupFlush,
   getChatLaunchEntry,
   getChatLaunchPendingWorkGroup,
   noteChatLaunchSourceRead,
   retireChatLaunchBridges,
   setChatLaunchPendingWorkGroup,
+  settleChatLaunchWorkGroupFlush,
   useChatLaunchRowSources,
 } from "../../state/chatLaunchStore";
 import {
   mergeChatLaunchRows,
   selectKnownLaunchSessionIds,
+  selectProjectChatLaunches,
   selectRosterChatLaunches,
 } from "../chat/launch/chatLaunchSynthetic";
 import { matchesChatLaunchProjectScope, subscribeChatLaunchClosed } from "../chat/launch/chatLaunchDraftRestore";
@@ -2311,24 +2312,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
   // Flush any Workstream Group edit queued while a launch was booting as soon
   // as its real chat row appears in the local roster, a cross-machine slice, or
-  // an off-page lookup.
-  const flushingLaunchWorkGroupsRef = useRef<Map<string, string>>(new Map());
+  // an off-page lookup. Every open project tab runs this, so each sends only its
+  // own project's launches, and one tab at a time sends an edit.
   useEffect(() => {
-    for (const source of chatLaunchRowSources) {
+    for (const source of selectProjectChatLaunches(chatLaunchRowSources, activeChatLaunchBindingKey, crossMachineBindingKeys)) {
       const { launchId, sessionId } = source.snapshot;
-      if (!source.pendingWorkGroup) {
-        flushingLaunchWorkGroupsRef.current.delete(launchId);
-        continue;
-      }
-      if (!sessionId) continue;
-      let realRow: TerminalSessionSummary | null = null;
+      if (!source.pendingWorkGroup || !sessionId) continue;
+      let realRow = hostSessions.find((row) => row.id === sessionId) ?? null;
       let targetBinding: OpenProjectBinding | null = null;
-      let fromLookup = false;
-      const localRow = hostSessions.find((row) => row.id === sessionId) ?? null;
-      if (localRow) {
-        realRow = localRow;
-        targetBinding = null;
-      } else {
+      if (!realRow) {
         for (const machine of retainedCrossMachineSlices) {
           const laneIds = new Set(machine.lanes.map((lane) => lane.id));
           const found = machine.sessions.find((row) => row.id === sessionId && laneIds.has(row.laneId)) ?? null;
@@ -2338,51 +2330,28 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             break;
           }
         }
-        if (!realRow && source.hostRow) {
-          realRow = source.hostRow;
-          targetBinding = source.binding;
-          fromLookup = true;
-        }
+      }
+      if (!realRow && source.hostRow) {
+        realRow = source.hostRow;
+        targetBinding = source.binding;
       }
       if (!realRow) continue;
-      const desired = source.pendingWorkGroup.workGroup;
-      const priorFlush = flushingLaunchWorkGroupsRef.current.get(launchId);
-      if (sameSessionWorkGroupValue(realRow.workGroup ?? null, desired) && !(fromLookup && priorFlush)) {
-        clearChatLaunchPendingWorkGroup(launchId);
-        flushingLaunchWorkGroupsRef.current.delete(launchId);
-        continue;
-      }
-      const desiredJson = JSON.stringify(desired ?? null);
-      const flushKey = `${fromLookup ? "lookup" : "listed"}:${desiredJson}`;
-      if (priorFlush === flushKey) continue;
-      flushingLaunchWorkGroupsRef.current.set(launchId, flushKey);
-      void writeWorkGroupAssignments(
-        [{ sessionId, binding: targetBinding, currentGroup: realRow.workGroup ?? null }],
-        desired,
-      ).then((landed) => {
-        // After a confirmed write on a single off-page lookup (`hostRow`), keep
-        // the pending overlay and lookup dedupe key until the real row is listed
-        // so the stale `hostRow` does not briefly jump back to the old group.
-        // If the write failed, clear the pending overlay so the UI reverts.
-        if (fromLookup && landed) return;
-        const currentPending = getChatLaunchPendingWorkGroup(launchId);
-        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
-          clearChatLaunchPendingWorkGroup(launchId);
-        }
-        if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) {
-          flushingLaunchWorkGroupsRef.current.delete(launchId);
-        }
-      }, () => {
-        const currentPending = getChatLaunchPendingWorkGroup(launchId);
-        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
-          clearChatLaunchPendingWorkGroup(launchId);
-        }
-        if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) {
-          flushingLaunchWorkGroupsRef.current.delete(launchId);
-        }
-      });
+      const currentGroup = realRow.workGroup ?? null;
+      const flush = claimChatLaunchWorkGroupFlush(launchId, currentGroup);
+      if (!flush) continue;
+      void writeWorkGroupAssignments([{ sessionId, binding: targetBinding, currentGroup }], flush.workGroup).then(
+        (landed) => settleChatLaunchWorkGroupFlush(flush, landed),
+        () => settleChatLaunchWorkGroupFlush(flush, false),
+      );
     }
-  }, [chatLaunchRowSources, hostSessions, retainedCrossMachineSlices, writeWorkGroupAssignments]);
+  }, [
+    activeChatLaunchBindingKey,
+    chatLaunchRowSources,
+    crossMachineBindingKeys,
+    hostSessions,
+    retainedCrossMachineSlices,
+    writeWorkGroupAssignments,
+  ]);
   const togglePinnedSession = useCallback(
     (sessionId: string) => {
       const session = sessionsById.get(sessionId);
@@ -3995,25 +3964,31 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     ],
   );
 
-  // Exactly one timer, armed only while something is snoozed or parked on a
-  // scheduled wake, firing at the soonest deadline (clamped so a 100-year
-  // "until I'm asked" snooze can't overflow setTimeout). A wake's deadline is
-  // when it turns overdue, which moves its card out of Waiting. No polling and
-  // no document-level listener.
+  // Exactly one timer, armed only while something is snoozed, parked on a
+  // scheduled wake, or mid-turn with a turn-stall deadline, firing at the
+  // soonest deadline (clamped so a 100-year "until I'm asked" snooze can't
+  // overflow setTimeout). A wake's deadline is when it turns overdue and a
+  // subagent's turn-stall deadline is when it stops keeping a resting parent
+  // in Waiting; both move the affected card out of Waiting. No polling and no
+  // document-level listener.
   //
   // Reads the complete Work roster, NOT a filtered view, on purpose: a snoozed
-  // row hidden by search, lane, status chips, or a foreign-machine slice must
-  // still schedule its own wake so its filing bucket is fresh when visible.
+  // row or stalled subagent hidden by search, lane, status chips, or a
+  // foreign-machine slice must still schedule its own wake so its filing
+  // bucket and Board Waiting column stay fresh when visible.
   useEffect(() => {
     if (!isWorkRoute) return undefined;
-    const deadlines = [nextSnoozeDeadlineMs(allKnownSessions), nextScheduledWakeDeadlineMs(allKnownSessions)]
-      .filter((value): value is number => value != null);
+    const deadlines = [
+      nextSnoozeDeadlineMs(allKnownSessions, filingNowMs),
+      nextScheduledWakeDeadlineMs(allKnownSessions, filingNowMs),
+      nextTurnStallDeadlineMs(allKnownSessions, filingNowMs),
+    ].filter((value): value is number => value != null);
     if (deadlines.length === 0) return undefined;
     const deadlineMs = Math.min(...deadlines);
-    const delay = Math.min(Math.max(deadlineMs - Date.now(), 250), SNOOZE_TICK_MAX_DELAY_MS);
+    const delay = Math.min(Math.max(deadlineMs - Date.now() + 50, 250), SNOOZE_TICK_MAX_DELAY_MS);
     const timer = window.setTimeout(() => setSnoozeEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, filingNowMs, isWorkRoute, snoozeEpoch]);
 
   const sessionsGroupedByLane = useMemo(() => {
     if (sessionListOrganization !== "by-lane") return null;

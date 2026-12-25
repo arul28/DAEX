@@ -5,9 +5,31 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli";
-import { runCliFastPath } from "./cliFastPath";
+import { isRegisteredProjectRoot, runCliFastPath } from "./cliFastPath";
 
 const WINDOWS = process.platform === "win32";
+
+it("takes a lane folder for its project only when the project's Git data names the folder back", () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-fp-lane-")));
+  try {
+    const project = path.join(home, "app");
+    const lane = path.join(project, ".ade", "worktrees", "lane");
+    const admin = path.join(project, ".git", "worktrees", "lane");
+    fs.mkdirSync(lane, { recursive: true });
+    fs.mkdirSync(admin, { recursive: true });
+    fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ projects: [{ projectId: "p-1", rootPath: project }] }));
+    fs.writeFileSync(path.join(lane, ".git"), `gitdir: ${admin}\n`);
+    const isRoot = () => isRegisteredProjectRoot(lane, { ADE_HOME: home });
+    // Any folder can hold such a pointer: an empty or left-over Git record proves nothing.
+    expect(isRoot()).toBe(false);
+    fs.writeFileSync(path.join(admin, "gitdir"), `${path.join(home, "elsewhere", ".git")}\n`);
+    expect(isRoot()).toBe(false);
+    fs.writeFileSync(path.join(admin, "gitdir"), `${path.join(lane, ".git")}\n`);
+    expect(isRoot()).toBe(true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 describe("runtime status fast path", () => {
   let home: string;

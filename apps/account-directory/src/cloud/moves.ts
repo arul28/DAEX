@@ -1044,7 +1044,12 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   await chargeTarget(env, job, ctx.now);
   await moveEndedStatement(env, target.instance_id).run();
   if (!source) return {};
-  await env.DB.batch(handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: target.instance_id, toInstanceId: source.instance_id, now: ctx.now }));
+  await env.DB.batch([
+    ...handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: target.instance_id, toInstanceId: source.instance_id, now: ctx.now }),
+    // The new one took nobody's place: the old one's chats don't live on it (`chatsOnLiveComputers`).
+    env.DB.prepare("delete from cloud_computer_moves where source_instance_id = ? and target_instance_id = ? and user_id = ?")
+      .bind(source.instance_id, target.instance_id, job.user_id),
+  ]);
   await sendHeldOnSource(env, job, ctx);
   const both = `${sourceNameOf(job)} is as it was, but DAEX couldn't delete the new computer, so both are still there. Delete the new one from its card.`;
   const message = job.state === "cancelled" ? `The move was cancelled. ${both}` : (job.error ?? "").replace(asWasSentence(job), both);

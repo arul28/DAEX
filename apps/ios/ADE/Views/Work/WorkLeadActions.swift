@@ -92,12 +92,14 @@ extension SyncService {
     let borrowedByLead = cloudBorrowedInstances(deletingChats: [lead.id], keepsSubagents: true)
     let ownIds = Set(borrowedByLead.map(\.id))
     let borrowedByAll = cloudBorrowedInstances(deletingChats: Set(threads.map(\.id) + [lead.id]))
+    let leadRest = cloudSessionRest(for: lead)
     return WorkLeadDeletePlan(
       lead: lead,
       threads: threads,
       threadCount: count,
       cloudCount: Set(cloudKeys).count,
-      leadComputerGone: cloudSessionRest(for: lead) == .deleted,
+      leadComputerGone: leadRest == .deleted,
+      leadComputerAsleep: leadRest == .asleep,
       deletedThreadIds: deletedThreadIds,
       borrowedByLead: borrowedByLead,
       borrowedByThreads: borrowedByAll.filter { !ownIds.contains($0.id) }
@@ -203,6 +205,9 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
   /// True when the Lead's own DAEX Cloud computer is gone (saved copies only):
   /// server deletion cascades to all saved threads and cannot be undone.
   var leadComputerGone: Bool = false
+  /// True when the Lead's own DAEX Cloud computer is asleep: choosing "Delete
+  /// Lead, keep threads" wakes that computer so its threads can be preserved.
+  var leadComputerAsleep: Bool = false
   /// Managed threads whose own DAEX Cloud computer is already deleted (saved
   /// copies only): deleting threads permanently destroys these copies.
   var deletedThreadIds: Set<String> = []
@@ -244,7 +249,10 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
     case (true, false): stayComputers = "their own computers"
     case (true, true): stayComputers = "their own live computers"
     }
-    let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way."].compactMap { $0 }
+    let asleepNote: String? = leadComputerAsleep
+      ? "Keeping threads will wake this Lead’s sleeping \(Brand.cloudName) computer."
+      : nil
+    let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way.", asleepNote].compactMap { $0 }
     return parts.joined(separator: " ")
   }
 }

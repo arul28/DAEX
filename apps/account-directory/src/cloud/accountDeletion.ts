@@ -254,6 +254,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     ...voiceAccountDeletionStatements(env.DB, userId),
     env.DB.prepare("delete from cloud_power_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_delete_log where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_computer_moves where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_idle_cleanup_log where user_id = ?").bind(userId),
     env.DB.prepare(`update cloud_computer_days set user_id = ? where user_id = ? and instance_id not in (${liveComputers})`).bind(gone, userId, userId),
     // Keyed by account and day: a day the hash already has (written by a late computer after an
