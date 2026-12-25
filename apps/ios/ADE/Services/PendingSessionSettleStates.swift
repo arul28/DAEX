@@ -362,10 +362,10 @@ struct AccountSessionEdits: Codable, Equatable {
   private var edits: [String: [Field: Edit]] = [:]
   /// What the account's list said of each chat when this phone last had a live
   /// link to its computer, so when the phone's own copy was up to date. A field
-  /// that changed since then, and came back to what the copy says, holds `changedSince`.
+  /// that changed at rest since then, to what the copy says too, holds `changedSince`.
   private var heard: [String: [Field: String]] = [:]
-  /// No list says this, so such a field is compared with the copy each time:
-  /// the same change can come again, and a late write can still move the copy.
+  /// No list says this, so each later list is compared with the copy: the
+  /// change can be taken back, and the copy can come later than the list.
   private static let changedSince = "\u{0}"
 
   var isEmpty: Bool { edits.isEmpty }
@@ -427,22 +427,18 @@ struct AccountSessionEdits: Codable, Equatable {
         return before[field] != says[field]
       }
       guard !changed.isEmpty else { continue }
-      let copied = copy(row.chatId)
-      let copiedSays = copied.map {
+      let copied = copy(row.chatId).map {
         Self.values(
           title: $0.title, pinned: $0.pinned, snoozedUntil: $0.snoozedUntil, settledAt: $0.settledAt,
           group: Self.groupValue($0.workGroup), lead: Self.leadValue($0.lead)
         )
       }
       for field in changed {
-        // A copy can be settled, or kept active, by its override alone: `says` knows.
-        let differs = copied.map { copiedSays?[field] != says[field] || !Self.says(says[field], field, $0) }
-          ?? (says[field]?.isEmpty == false)
-        if !ofOpenComputer || differs {
+        if !ofOpenComputer || (copied.map { $0[field] != says[field] } ?? (says[field]?.isEmpty == false)) {
           edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
         } else {
           drop(field, for: row.chatId)
-          if before != nil { heard[row.chatId]?[field] = Self.changedSince }
+          if resting, let before, before[field] != says[field] { heard[row.chatId]?[field] = Self.changedSince }
         }
       }
     }
