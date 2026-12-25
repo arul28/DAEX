@@ -28,6 +28,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToInput: vi.fn(async (_args: Record<string, unknown>) => ({})),
     requestChatInput: vi.fn(async (_args: Record<string, any>): Promise<unknown> => ({ decision: "cancel" })),
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
+    isCtoThreadBusy: vi.fn(async () => false),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
   /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `opened`: how often a chat was asked for. */
@@ -119,6 +120,11 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     },
     off() {
       row = null;
+      texting.refresh();
+    },
+    /** Signed in again: the same setup. */
+    back() {
+      row = { botId: SCOUT, at: String(at) };
       texting.refresh();
     },
     setUpAgain() {
@@ -393,6 +399,12 @@ describe("texting a scout from its home computer", () => {
     scout.emit(app("a2", "delivered"), starts, text("App answer.", "m6"), done("turn-18"));
     await quiet();
     expect(scout.words().slice(4)).toEqual([]);
+    // Codex starts the turn of a message that waited in its queue before it names the message.
+    await scout.arrive({ id: "t13", text: "once more" });
+    scout.emit(read("t13"), done("turn-22", "failed"), starts, app("a4", "queued"), done("turn-23"));
+    scout.emit(starts, app("a4", "delivered"), text("App answer.", "m8"), done("turn-24"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual([]);
     // One that joins a retry doesn't take the text's answer away.
     await scout.arrive({ id: "t11", text: "once more" });
     scout.emit(read("t11"), done("turn-19", "failed"), starts, app("a3", "inline"), claudeStarts("a3"), text("Both done.", "m7"), done("turn-20"));
@@ -415,6 +427,46 @@ describe("texting a scout from its home computer", () => {
     scout.setUpAgain();
     await quiet();
     expect(scout.words().slice(6)).toEqual([]);
+  });
+
+  it("keeps an answer while signed out, and starts clean once texting is set up again", async () => {
+    const scout = setup();
+    const { inApp, joins, quiet } = claude(scout);
+    await scout.arrive({ id: "t1", text: "what shipped?" });
+    scout.emit(read("t1"));
+    scout.off();
+    scout.emit(text("Two fixes.", "m1"), done("turn-1"));
+    await quiet();
+    expect(scout.words()).toEqual([]);
+    scout.back();
+    await quiet();
+    scout.emit(inApp, text("App answer.", "m2"), done("turn-2"));
+    await quiet();
+    expect(scout.words()).toEqual(["Two fixes."]);
+
+    // Off and set up again, maybe with another phone: what the last one was owed, or never got, is not for it.
+    await scout.arrive({ id: "t2", text: "and tests?" });
+    await scout.arrive({ id: "t3", text: "and docs?" });
+    scout.line.failSend = true;
+    scout.emit(read("t2"), text("Tests pass.", "m3"), done("turn-3"), read("t3"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    scout.off();
+    scout.line.failSend = false;
+    scout.setUpAgain();
+    scout.emit(text("Docs too.", "m4"), done("turn-4"), inApp, text("App answer.", "m5"), done("turn-5"));
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(scout.words().slice(1)).toEqual([]);
+
+    // The new one starts in the middle of a turn: a text that waits for its end is not lost.
+    scout.chat.isCtoThreadBusy.mockResolvedValue(true);
+    await scout.arrive({ id: "t4", text: "all good?" });
+    scout.emit(...joins("t4", "s4"));
+    await quiet();
+    await quiet();
+    scout.chat.isCtoThreadBusy.mockResolvedValue(false);
+    scout.emit(done("turn-6"), { type: "command_lifecycle", commandUuid: "u-s4", steerId: "s4", status: "started" }, starts, text("All good.", "m6"), done("turn-7"));
+    await quiet();
+    expect(scout.words().slice(1)).toEqual(["All good."]);
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {

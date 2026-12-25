@@ -704,6 +704,9 @@ once those are taken.
   (`HOST_RETRY_MS`; a cloud computer stays up or wakes for it, and a restart keeps the
   count); then the person hears it. A text belongs to the scout it was sent to: when
   texting moves to another scout while one is on its way, no other scout gets it.
+  Setting texting up again starts clean too, since it can be another phone: no answer,
+  question or failure from before goes out. Signed out, an answer waits for the sign-in,
+  up to 6 hours.
 - **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
   with no text a warning email goes out, and on day 15 the number is given back.
   Deleting the texted scout gives it back too, from any of the person's computers.

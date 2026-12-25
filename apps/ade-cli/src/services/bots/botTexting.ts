@@ -54,7 +54,7 @@ import { attachmentMimeTypeForPath } from "../fileAttachment";
 import { textBubbles } from "./botTextFormat";
 
 type TextEvent = Extract<CloudScoutTextEvent, { type: "text" }>;
-type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "isPendingInputLeftByRestart" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
+type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "isPendingInputLeftByRestart" | "respondToInput" | "requestChatInput" | "respondToDaexCard" | "isCtoThreadBusy">;
 /** The texted scout's chat, on this computer. */
 export type BotTextingHost = { chat: Chat; sessionId: string; attachmentsDir: string };
 
@@ -342,6 +342,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
 
   const sendKept = async (botId: BotId, { key, text }: Outgoing): Promise<Sent> => {
+    // Signed out, turned off or on another computer: it waits for the line (`connect`), and a new setup drops it.
+    if (!currentKey) return "failed";
     const sent = await send({ botId, kind: "text", text, key });
     if (disposed || state.botId !== botId) return sent;
     if (sent === "failed") {
@@ -378,7 +380,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
   /** Tries again what never went out, oldest first. */
   function flushOutgoing(botId: BotId): void {
-    if (disposed || state.botId !== botId) return;
+    if (disposed || !currentKey || state.botId !== botId) return;
     state.outgoing = state.outgoing.filter((entry) => now() - entry.at < OUTGOING_KEEP_MS);
     if (!state.outgoing.length) nextOutgoingRetryAt = null;
     save();
@@ -396,6 +398,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
   /** Typing dots, kept up while the scout works. The first one also tells the server this computer has the text. */
   const startTyping = (botId: BotId): void => {
+    if (!currentKey) return;
     void send({ botId, kind: "typing" });
     if (typing) {
       typing.until = now() + TYPING_MAX_MS;
@@ -604,7 +607,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   const sendHeld = async (botId: BotId): Promise<void> => {
     // Another scout is texted now: its texts and their timer are not this one's.
     const own = state;
-    if (own.botId !== botId) return;
+    if (!currentKey || own.botId !== botId) return;
     stopHeldTimer();
     let host: BotTextingHost;
     try {
@@ -852,8 +855,15 @@ export function createBotTexting(deps: BotTextingDeps) {
     const waiting = (): Handed[] => state.handed.filter((handed) => handed.waiting);
     stopQuietWait();
     if (disposed || state.turnIn === runId || (!state.snag && !waiting().length)) return;
-    quietTimer = setTimeout(() => {
+    quietTimer = setTimeout(async () => {
       quietTimer = null;
+      if (!state.snag) {
+        // Texting can start in the middle of a turn, which nothing here told of: Claude still has them then.
+        const own = state;
+        const busy = await deps.host(botId).then(({ chat }) => chat.isCtoThreadBusy(botId)).catch(() => false);
+        if (disposed || state !== own || quietTimer) return;
+        if (busy || state.turnIn === runId) return waitForQuiet(botId);
+      }
       const lost = waiting();
       const { snag } = state;
       stopWaiting(lost);
@@ -896,8 +906,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata)) {
       state.lastFrom = "app";
       if (event.steerId) state.typedInApp = [...state.typedInApp, event.steerId].slice(-HANDED_MAX);
-      // It starts a turn. They go on in DAEX, where they see that the last one failed: the answer stays there.
-      if (!event.steerId || state.turnIn !== runId) state.snag = null;
+      // It has a turn of its own, which Codex can report before it. They go on in DAEX, where they see that the last one failed: the answer stays there.
+      if (!event.steerId || event.deliveryState === "delivered" || state.turnIn !== runId) state.snag = null;
       save();
     }
   };
@@ -970,10 +980,10 @@ export function createBotTexting(deps: BotTextingDeps) {
     waitForQuiet(botId);
   };
 
-  /** Every event of the chat services here; returns at once for any chat but the texted scout's. */
+  /** Every event of the chat services here; returns at once for any chat but the texted scout's. Heard without a line too: a turn that ends then must not leave its answer owed to the next one. */
   const noteEvent = (envelope: AgentChatEventEnvelope): void => {
     const botId = state.botId;
-    if (!currentKey || !botId || envelope.sessionId !== state.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return;
+    if (!botId || envelope.sessionId !== state.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return;
     const { event } = envelope;
     switch (event.type) {
       case "user_message":
@@ -1086,8 +1096,6 @@ export function createBotTexting(deps: BotTextingDeps) {
     hookId = null;
     drain.stop();
     stopTyping();
-    // Starts over with the line (`connect`).
-    stopQuietWait();
   }
 
   const connectLater = (key: string, botId: BotId, attempt: number, wait: number): void => {
@@ -1166,17 +1174,19 @@ export function createBotTexting(deps: BotTextingDeps) {
     currentKey = key;
     stopLine();
     if (!here) return;
-    if (state.botId !== here.botId) {
-      state = freshState(here.botId);
-      save();
-      // What the scout before it was writing is not this one's answer.
+    const sameScout = state.botId === here.botId;
+    if (!sameScout || (state.at !== null && state.at !== here.at)) {
+      // Another scout, or set up again since, maybe with another phone: nothing from before is for this one.
+      // (What was taken from the relay stays known: it can give a text again.)
+      state = { ...freshState(here.botId), seen: sameScout ? state.seen : [] };
       message = NOTHING_WRITTEN;
       reaction = null;
       turnReports = false;
       startedWork.clear();
       tries.clear();
+      // Each would keep this one's from being set.
       stopHeldTimer();
-      // Each is for the scout before it, and would keep this one's from being set.
+      stopQuietWait();
       if (askTimer) clearTimeout(askTimer);
       askTimer = null;
       if (outgoingTimer) clearTimeout(outgoingTimer);
@@ -1184,8 +1194,6 @@ export function createBotTexting(deps: BotTextingDeps) {
       nextOutgoingRetryAt = null;
     }
     if (state.at !== here.at) {
-      // Set up again since: a turn that failed before that is old news, maybe on another phone.
-      if (state.at) state.snag = null;
       state.at = here.at;
       save();
     }
