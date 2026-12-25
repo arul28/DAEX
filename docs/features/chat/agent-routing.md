@@ -443,7 +443,7 @@ Built-ins: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls` (and
 
 | Mode | `tools` | Behind an approval card | MCP | `readOnly` |
 |---|---|---|---|:-:|
-| `plan` | `read`, `grep`, `find`, `ls` | — | off | yes |
+| `plan`, side chats | `read`, `grep`, `find`, `ls`, `bash` for commands that only read | — | off | yes |
 | `edit` | + `edit`, `write` | MCP tools | ask | no |
 | `full-auto` | + `bash`, `edit`, `write` | — | allow | no |
 | `default` (also `auto`, `config-toml`) | + `bash`, `edit`, `write` | `bash`, `edit`, `write`, MCP | ask | no |
@@ -701,10 +701,24 @@ command only reads (`claudeToolCallAllowedInPlanMode`). An approved `ExitPlanMod
 `{ behavior: "allow", updatedInput }` and DAEX also calls `setPermissionMode`.
 The stale-session auto-approve branch must not be widened.
 
+The CLI runs a call that a user's allow rule covers without `canUseTool`, in plan
+mode too. So every Claude query, SDK and lightweight chats included, also has the
+fence in its `PreToolUse` and `PreSkillShellCommand` hooks
+(`buildClaudeFenceHooks`, `claudePlanModeFence`), with `onFailure: "block"`. It is
+read on every call, holds when either the session or the CLI's own
+`permission_mode` says plan, and never reads the allow rules. It leaves one kind
+of call to the CLI: the main agent's file edit while the CLI itself is in plan
+mode, which writes the plan file and sends any other edit to `canUseTool`. It
+also refuses `ExitPlanMode` and `AskUserQuestion` while the CLI is still in
+bypass (it would answer them itself), a subagent started with a `mode` that makes
+changes, and `EnterPlanMode` from a pinned identity. A side chat's stricter hooks
+come first.
+
 **Plan still reads, on every provider.** One check, `shellCommandIsReadOnly`
 (`readOnlyShellCommand.ts`), decides whether a shell command only reads: known
 readers, git and `gh` reads, and DAEX's own reads (`daex linear issue`, `daex prs
-show`, `daex help`, any `--help`; the `ade` alias too), joined by pipes or `&&`,
+show`, `daex help`, any `--help`; the `ade` alias too), plus a chat's own status
+(`daex chat note`, `ask`, `no-reply`; not in a side chat), joined by pipes or `&&`,
 with output only to the null device. `sed` reads only with a script of
 print-only commands (`sed -n '1,50p' f`, `s///` with flags among `gpiImM`):
 `-i`, `-f`, `w`, `W`, `r`, `R`, `e` and the `w`/`e` flags of `s` are refused.

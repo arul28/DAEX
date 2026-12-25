@@ -155,11 +155,12 @@ export function copilotSessionApprovalLabel(approval: SessionApproval): string {
  * The runtime's mark covers only what still needs approval, so a command whose
  * writing part was allowed for the session can carry it. Plan mode must not
  * write at all, and asks before every command, so there only DAEX's reader decides.
+ * A side chat's own status (`daex chat note`) is no read (`refuseOwnStatus`).
  */
-export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean, chatFolder: string): boolean {
+export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean, chatFolder: string, refuseOwnStatus = false): boolean {
   if (request.kind !== "shell" || request.hasWriteFileRedirection === true) return false;
   if (!planMode && (request.readOnly === true || record(request.promptRequest)?.readOnly === true)) return true;
-  const folder = copilotShellFolder(request, chatFolder);
+  const folder = { ...copilotShellFolder(request, chatFolder), refuseOwnStatus };
   if (request.shellType === "powershell") return shellCommandIsReadOnly(request.fullCommandText, "powershell", folder);
   return planMode && shellCommandIsReadOnlyOnPlatform(request.fullCommandText, process.platform, folder);
 }
@@ -238,6 +239,8 @@ export function evaluateCopilotPermissionPolicy(
     platform?: PermissionPolicyPlatform;
     /** The chat's folder. Without it, no shell command counts as a read. */
     chatFolder?: string;
+    /** A side chat: its own status commands do not count as reads either. */
+    refuseOwnStatus?: boolean;
     /** Real-filesystem path resolver (symlink-aware). Returns canonical path inside `sandboxRoot` or null on escape. */
     resolvePath?: (sandboxRoot: string, candidate: string) => string | null;
   } = {},
@@ -299,7 +302,7 @@ export function evaluateCopilotPermissionPolicy(
     return "ask";
   }
   if (decision === "allow" && options.planMode) {
-    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true, options.chatFolder ?? "");
+    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true, options.chatFolder ?? "", options.refuseOwnStatus);
     if (!readOnly) return "ask";
   }
 

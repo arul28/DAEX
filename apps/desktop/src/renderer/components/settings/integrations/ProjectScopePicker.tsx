@@ -6,11 +6,13 @@
  * - Optional "Personal chats & Scouts" checkbox (hidden on vendor MCP pages
  *   where personal chats do not load registry servers)
  * - Refuses empty "Only" when personal chats are also off
+ * - A null `value` is a choice still to make: nothing is ticked or pressed
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChatCircle, Check, FolderSimple } from "@phosphor-icons/react";
 import {
+  DEFAULT_PROJECTS_SCOPE,
   findProjectOption,
   formatProjectsLabel,
   normalizeProjectsScope,
@@ -37,7 +39,7 @@ export function ProjectScopePicker({
   hidePersonalChats = false,
   onChange,
 }: {
-  value: ProjectsScope;
+  value: ProjectsScope | null;
   projects: readonly ProjectScopeOption[];
   loading?: boolean;
   error?: string | null;
@@ -46,7 +48,7 @@ export function ProjectScopePicker({
   hidePersonalChats?: boolean;
   onChange: (next: ProjectsScope) => void;
 }) {
-  const normalized = useMemo(() => normalizeProjectsScope(value), [value]);
+  const normalized = useMemo(() => normalizeProjectsScope(value ?? DEFAULT_PROJECTS_SCOPE), [value]);
   const [open, setOpen] = useState(false);
   const [draftMode, setDraftMode] = useState<ProjectsScopeMode>(normalized.mode);
   const [draftProjects, setDraftProjects] = useState<string[]>(normalized.projects);
@@ -55,10 +57,12 @@ export function ProjectScopePicker({
   const effectivePersonal = hidePersonalChats ? false : draftPersonal;
   const label = loading && projects.length === 0
     ? "Loading…"
-    : formatProjectsLabel(
-        hidePersonalChats ? { ...normalized, personalChats: normalized.mode !== "only" } : normalized,
-        projects,
-      );
+    : value === null
+      ? "Choose projects"
+      : formatProjectsLabel(
+          hidePersonalChats ? { ...normalized, personalChats: normalized.mode !== "only" } : normalized,
+          projects,
+        );
 
   useEffect(() => {
     if (!open) {
@@ -90,17 +94,25 @@ export function ProjectScopePicker({
   };
 
   const isTicked = (proj: ProjectScopeOption): boolean => {
-    if (draftMode === "all") return true;
+    if (draftMode === "all") return value !== null;
     const hit = projectMatches(proj, draftProjects);
     return draftMode === "only" ? hit : !hit;
   };
 
   const switchMode = (nextMode: ProjectsScopeMode) => {
-    if (nextMode === draftMode) return;
+    if (nextMode === draftMode && value !== null) return;
     if (nextMode === "all") {
       setDraftMode("all");
       setDraftProjects([]);
       commit("all", [], draftPersonal);
+      return;
+    }
+    if (nextMode === "only" && value === null) {
+      // The choice is still to make, so nothing is ticked for the person and
+      // nothing is saved until they tick something.
+      setDraftMode("only");
+      setDraftProjects([]);
+      setDraftPersonal(false);
       return;
     }
     if (nextMode === "only") {
@@ -114,7 +126,7 @@ export function ProjectScopePicker({
       if (next.length > 0 || effectivePersonal) commit("only", next, draftPersonal);
       return;
     }
-    const unticked = projects.filter((p) => !isTicked(p)).map((p) => p.key.toLowerCase());
+    const unticked = value === null ? [] : projects.filter((p) => !isTicked(p)).map((p) => p.key.toLowerCase());
     setDraftMode("except");
     setDraftProjects(unticked);
     if (unticked.length > 0) commit("except", unticked, draftPersonal);
@@ -125,9 +137,10 @@ export function ProjectScopePicker({
     const aliasSet = new Set([key, ...(proj.aliases ?? []).map((a) => a.toLowerCase())]);
     if (draftMode === "all") {
       const next = [key];
-      setDraftMode("except");
+      const nextMode = value === null ? "only" : "except";
+      setDraftMode(nextMode);
       setDraftProjects(next);
-      commit("except", next, draftPersonal);
+      commit(nextMode, next, draftPersonal);
       return;
     }
     const alreadyListed = draftProjects.some((k) => aliasSet.has(k));
@@ -180,7 +193,7 @@ export function ProjectScopePicker({
       menuAriaLabel="Projects that can use this connection"
       segmentAriaLabel="Project scope mode"
       modes={PROJECT_MODES}
-      activeMode={draftMode}
+      activeMode={value === null && draftMode === "all" ? null : draftMode}
       onSelectMode={switchMode}
       inDialog={inDialog}
       removedKeys={removedKeys}

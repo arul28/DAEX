@@ -99,4 +99,18 @@ describe("the MCP registry's transport repair", () => {
       expect.objectContaining({ name: "Added" }),
     ]);
   });
+
+  it("imports a server with personal chats still switched off", async () => {
+    const service = createMcpRegistryService({
+      adeHome,
+      vault: emptyVault(),
+      settings: accountSettings([]).store,
+      accountUserId: () => "user_test",
+      scan: () => ({ servers: [{ name: "docs", transport: "http", url: "https://docs.example/mcp", env: {}, headers: {}, providers: ["claude"] }], skipped: [] }),
+      logger: null,
+    });
+    const projects = { mode: "all" as const, projects: [], personalChats: false };
+    const imported = await service.importServer("docs", null, { projects });
+    expect(imported).toMatchObject({ ok: true, value: { name: "docs", projects } });
+  });
 });

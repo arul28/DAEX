@@ -35,7 +35,8 @@ const START_RETRY_MS = 60_000;
 
 export type ImageWorkerRequest =
   | { id: number; op: "fit"; bytes: Uint8Array; isPng: boolean }
-  | { id: number; op: "display"; bytes: Uint8Array; isPng: boolean; maxEdgePx: number; quality: number };
+  | { id: number; op: "display"; bytes: Uint8Array; isPng: boolean; maxEdgePx: number; quality: number }
+  | { id: number; op: "jpeg"; bytes: Uint8Array; quality: number };
 
 export type ImageWorkerError = { name: string; message: string; stack?: string };
 
@@ -44,7 +45,7 @@ type OverPort<Result> = Result extends { data: Buffer } ? Omit<Result, "data"> &
 
 export type ImageWorkerResponse =
   | { id: number; ok: true; op: "fit"; result: OverPort<CodecFitResult> }
-  | { id: number; ok: true; op: "display"; result: OverPort<CodecDisplayResult> }
+  | { id: number; ok: true; op: "display" | "jpeg"; result: OverPort<CodecDisplayResult> }
   | { id: number; ok: false; error: ImageWorkerError };
 
 /** What a worker answered; a codec failure arrives as `ok: false` with the codec's error. */
@@ -141,10 +142,18 @@ export async function encodeDisplayCopyOffThread(
   maxEdgePx: number,
   quality: number,
 ): Promise<ImageWorkerOutcome<CodecDisplayResult> | null> {
-  const response = await run((id, copy) => ({ id, op: "display", bytes: copy, isPng, maxEdgePx, quality }), bytes);
+  return copyOutcome("display", await run((id, copy) => ({ id, op: "display", bytes: copy, isPng, maxEdgePx, quality }), bytes));
+}
+
+/** A PNG as a JPEG at its own pixel size, made on a worker. Null when no worker can take it. */
+export async function encodeFullSizeJpegOffThread(bytes: Buffer, quality: number): Promise<ImageWorkerOutcome<CodecDisplayResult> | null> {
+  return copyOutcome("jpeg", await run((id, copy) => ({ id, op: "jpeg", bytes: copy, quality }), bytes));
+}
+
+function copyOutcome(op: "display" | "jpeg", response: ImageWorkerResponse | null): ImageWorkerOutcome<CodecDisplayResult> | null {
   if (!response) return null;
   if (!response.ok) return { ok: false, error: toError(response.error) };
-  if (response.op !== "display") return { ok: false, error: new Error("image worker answered the wrong request") };
+  if (response.op !== op) return { ok: false, error: new Error("image worker answered the wrong request") };
   const { result } = response;
   return { ok: true, result: result ? { ...result, data: asBuffer(result.data) } : null };
 }

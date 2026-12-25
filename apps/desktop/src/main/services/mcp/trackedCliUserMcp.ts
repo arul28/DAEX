@@ -43,6 +43,7 @@ import {
   registryBridgeLaunch,
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
+  resolveNativeMcpBlock,
 } from "../chat/mcpRegistryLaunch";
 import { mainCheckoutOf } from "../projects/recentProjectSummary";
 import { createChatUserMcp } from "./chatUserMcp";
@@ -270,6 +271,9 @@ export async function resolveTrackedCliUserMcp(args: {
       return {};
     }
   };
+  // The machine login's servers that are off here are not handed over either.
+  // A terminal's CLI still reads its own config as the user left it.
+  const switchedOff = () => resolveNativeMcpBlock({ adeHome: resolveMachineAdeLayout().adeDir, projectRoot: projectRoot ?? cwd });
   try {
     if (args.provider === "copilot") {
       const registry = launchRegistry();
@@ -312,7 +316,7 @@ export async function resolveTrackedCliUserMcp(args: {
     if (args.provider === "codex") {
       const cliCommand = resolveDaexCliCommand(env.ADE_CLI_PATH);
       const effectiveProjectRoot = projectRoot ?? cwd;
-      const overlay = await resolveCodexUserServers(launcher, { env, cwd, skipNames: new Set(["computer_use"]) });
+      const overlay = await resolveCodexUserServers(launcher, { env, cwd, skipNames: new Set(["computer_use"]), blocked: switchedOff() });
       const registry = Object.fromEntries(Object.entries(launchRegistry())
         .filter(([name]) => name !== "computer_use")
         .map(([name, server]) => {
@@ -336,6 +340,7 @@ export async function resolveTrackedCliUserMcp(args: {
       projectRoots: projectRoot ? [projectRoot] : [],
       settingSources: ["user", "local"],
       launchServers: registry,
+      blocked: switchedOff(),
     });
     const servers = mergeClaudeLaunchServers(registry, user);
     return Object.keys(servers).length ? { claudeConfigPath: writeClaudeMcpConfigFile(servers) } : null;

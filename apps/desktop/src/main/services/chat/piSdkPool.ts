@@ -170,6 +170,8 @@ export type AcquirePiSdkConnectionArgs = PiSdkPackageLocation & {
   approvalTools?: string[];
   /** Tools that cannot change the workspace only; see `PiSdkWorkerInit.readOnly`. */
   readOnly?: boolean;
+  /** For a side chat; see `PiSdkWorkerInit.refuseOwnStatus`. */
+  refuseOwnStatus?: boolean;
   /** Pi's MCP support for this session; see `PiSdkWorkerInit.mcp`. Carries registry secrets: IPC only. */
   mcp?: PiSdkWorkerInit["mcp"];
   /** Usually process.env; never put auth.json or API keys in this payload. */
@@ -435,6 +437,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
     ...(args.askUserTool ? { askUserTool: true } : {}),
     ...(args.approvalTools?.length ? { approvalTools: args.approvalTools } : {}),
     ...(args.readOnly ? { readOnly: true } : {}),
+    ...(args.refuseOwnStatus ? { refuseOwnStatus: true } : {}),
     ...(args.mcp ? { mcp: args.mcp } : {}),
   };
   const initMessage: PiSdkWorkerRequest = { protocolVersion: PI_SDK_PROTOCOL_VERSION, type: "init", requestId: randomUUID(), payload: initPayload };
