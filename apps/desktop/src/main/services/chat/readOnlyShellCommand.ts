@@ -19,17 +19,11 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import {
-  ADE_ALPHA_HOME_NAME,
-  ADE_DIR_NAME,
-  ADE_DIR_NAME_PATTERN,
-  LEGACY_ADE_ALPHA_HOME_NAME,
-  LEGACY_ADE_DIR_NAME,
-} from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME_PATTERN } from "../../../shared/adeDirNames";
 import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
-import { ShellFolders, TooManyPlacesError } from "./shellFolders";
+import { DATA_FOLDER_NAMES, ShellFolders, TooManyPlacesError } from "./shellFolders";
 import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, posixShellRunsCli, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
@@ -194,10 +188,10 @@ const READING_OPTIONS = {
   // `-o` writes a file, also inside a cluster, and `-R` writes one in every folder.
   tree: { short: /^-[ACDFJNQSUXacdfghilnpqrstuvxHILPT]+\d*$/, long: ["noreport", "dirsfirst", "filesfirst", "prune", "gitignore", "ignore-case", "matchdirs", "du", "si", "sort", "charset", "filelimit", "inodes", "device", "timefmt"] },
   date: { short: /^-[jnRu]*(I[a-z]*|[dr].*|v.+)?$/, long: ["date", "utc", "universal", "reference", "iso-8601", "rfc-3339", "rfc-email", "rfc-2822"] },
-  // `--no-index` and `--no-exclude-standard` search files git does not track, ignored ones too.
+  // Not here: `--no-index` and `--untracked` search files that git does not track.
   "git grep": {
     short: /^-[acEFGhHiIlLnpPqrvwWz]*([ABCefm].*|\d+)?$/,
-    long: ["cached", "untracked", "exclude-standard", "recurse-submodules", "name-only", "files-with-matches", "files-without-match", "count", "line-number", "column", "ignore-case", "invert-match", "word-regexp", "extended-regexp", "basic-regexp", "perl-regexp", "fixed-strings", "heading", "break", "show-function", "function-context", "context", "after-context", "before-context", "max-count", "max-depth", "and", "or", "not", "all-match", "quiet", "color", "no-color", "text", "null", "full-name", "threads"],
+    long: ["cached", "recurse-submodules", "name-only", "files-with-matches", "files-without-match", "count", "line-number", "column", "ignore-case", "invert-match", "word-regexp", "extended-regexp", "basic-regexp", "perl-regexp", "fixed-strings", "heading", "break", "show-function", "function-context", "context", "after-context", "before-context", "max-count", "max-depth", "and", "or", "not", "all-match", "quiet", "color", "no-color", "text", "null", "full-name", "threads"],
   },
   // Tests, and actions that only print. A number is a value (`-mtime -1`, `-size -10k`).
   find: {
@@ -239,7 +233,6 @@ const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
  * grep` over tracked files. Listings (`ls -R`, `find`, `tree`) show names only,
  * not contents.
  */
-const DATA_FOLDER_NAMES = [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, ADE_ALPHA_HOME_NAME, LEGACY_ADE_ALPHA_HOME_NAME] as const;
 const GREP_PROGRAMS: ReadonlySet<string> = new Set(["grep", "egrep", "fgrep"]);
 const GREP_EXCLUDE_DIR = "--exclude-dir=";
 /** grep options that may take the next word as their value, an `--exclude-dir=` included. */
@@ -475,7 +468,8 @@ function adeCommandIsReadOnly(args: string[], mayVanish: boolean): boolean {
   }
   const [group, second, third] = positionals;
   if (!group) return false;
-  if (ADE_READ_ANY_ARGS.has(group)) return true;
+  // `ade search x --rebuild` writes the search index again.
+  if (ADE_READ_ANY_ARGS.has(group)) return !args.some((word) => word.startsWith("--rebuild"));
   if (ADE_READ_BARE.has(group)) return !second;
   // `mcp servers add` and `mcp servers remove` ask the person for a change.
   if (group === "mcp" && third && third !== "list") return false;
@@ -744,12 +738,15 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
     const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
     if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    if (tops.some((top) => disk.hasIndexHook(top))) return true;
     if (gitSubcommand(args).rest[0] === "blame") {
       const opensData = (file: string): boolean => leadsIntoData(file, "") && !disk.isFolder(file, ".");
       if (tops.some((top) => disk.revisionFilesOf(top)?.some(opensData) ?? true)) return true;
     }
     if (program === "rg") {
       const searched = new Set(folders.flatMap((folder) => ["", ...places].flatMap((place) => disk.realPlaces(folder, place))));
+      const known = [realRoot, ...disk.realPlaces(start, "")];
+      if ([...searched].some((folder) => disk.ignoreFilesShowData(folder, known))) return true;
       if ([...searched].some((folder) => disk.linkedIgnoreFiles(folder)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
     }
     if (!movesShell) continue;
@@ -819,7 +816,29 @@ function gitCommandIsReadOnly(args: string[]): boolean {
   return rest.slice(1).every((word) => allowed.has(word));
 }
 
+/** GitHub's own addresses, and a repository as `gh` takes it (`OWNER/REPO`). Any other can name another computer. */
+const GITHUB_URL = /^https:\/\/(api\.)?github\.com\//i;
+const GITHUB_REPOSITORY = /^(github\.com\/)?[\w.-]+\/[\w.-]+$/i;
+
+/** Whether `gh` may send the request, and with it what the line holds, to a computer that is not GitHub's. */
+function ghMayAskOtherHost(args: string[]): boolean {
+  // The words of a search only go to GitHub.
+  if (args[0] === "search") return false;
+  return args.some((word, index) => {
+    const before = args[index - 1] ?? "";
+    const value = word.replace(/^--[a-z-]+=/, "");
+    if ((before === "--hostname" || word.startsWith("--hostname=")) && value.toLowerCase() !== "github.com") return true;
+    if (GITHUB_URL.test(value)) return false;
+    if (value.includes("://") || /^[^\s/]*@[^\s/]*:/.test(value)) return true;
+    const attached = /^-[^-]*?R=?(.+)$/.exec(word)?.[1];
+    const isRepository = /^(--repo|-[^-]*R)$/.test(before) || word.startsWith("--repo=") || attached !== undefined
+      || (args[0] === "repo" && index > 1 && value.includes("/"));
+    return isRepository && !GITHUB_REPOSITORY.test(attached ?? value) && !GITHUB_URL.test(attached ?? value);
+  });
+}
+
 function ghCommandIsReadOnly(args: string[]): boolean {
+  if (ghMayAskOtherHost(args)) return false;
   // The filter can follow its letter with no space (`-qenv`).
   if (args.some((word) => GH_JQ_OPTIONS.test(word)) && args.some((word) => JQ_READING_WORDS.test(word.replace(/^-[^-]*?q/, " ")))) return false;
   const [group, verb] = args;
@@ -837,6 +856,8 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (options.programs && !options.programs.has(program)) return false;
   const isVariable = words[0]!.text.startsWith("$");
   if (dialect === "bash" && isVariable && !posixShellRunsCli(words[0]!)) return false;
+  // `HEAD` is a program of its own on Linux: it asks a web server. Only a cmdlet has capital letters.
+  if (!isVariable && /^[^-]*[A-Z][^-]*$/.test(words[0]!.text)) return false;
   // An argument the shell would rewrite cannot be judged from its text.
   if (words.slice(1).some((word) => word.unsafe)) return false;
   const args = words.slice(1).map((word) => word.text);

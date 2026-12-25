@@ -744,10 +744,16 @@ no pattern, so `rg` is refused when such a file is a link into the data folder: 
 the searched folder, or tracked by git in the checkout. An untracked link below the searched
 folder is not seen, for example one from a separate clone in the project or from an unpacked
 archive. To find it, the check must read each folder, and the brain does not answer in that
-time. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
+time. A `!` pattern in an ignore file shows a hidden folder to `rg`, so `rg` is also refused
+when one can match the data folder itself (`ignorePatterns.ts`): `!.ade`, but also `*` with
+`!*/`. The check reads the ignore files in and above the folder that has the data folder, and
+the ones of git (`info/exclude`, `core.excludesFile`). It looks for a data folder in the searched
+folder, and from there down to the chat's folder, but not in other folders below the searched
+one. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
 refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
-from git's index file, and `gitBlameSettings.ts` reads the setting from the config files of
-the checkout and the person (not from the system's file). The check starts no program: that
+from git's index file, and `gitPathSettings.ts` reads the settings from the config files of
+the checkout and the person (not from the system's file). When `core.hooksPath` names a folder of
+the checkout with a `post-index-change` hook, git is refused, because `git status` runs that hook. The check starts no program: that
 would hold up the brain, and Windows would start a `git.exe` of the project.
 The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
 a link themselves, because they do not start in the shell's folder. For a link, the
@@ -762,7 +768,9 @@ whose name ends in a dot or a space are refused.
 
 A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are
-`/proc/<process>` and `gh auth status -t`. `find`, `rg`, `grep`, `uniq`, `sort`,
+`/proc/<process>` and `gh auth status -t`. `gh` passes only when each address and each
+repository in the line is on github.com (`ghMayAskOtherHost`), because the request takes the
+text of the line with it. A chat for GitHub Enterprise gets a card for these. `find`, `rg`, `grep`, `uniq`, `sort`,
 `tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
 each word judged on its own; add a harmless option there when a read needs it.
 Claude applies it in
@@ -795,7 +803,8 @@ it is refused there, also in a read such as `rg "a|b" src`. `argumentsFromCmd` r
 names that a program can get, and the disk is looked at for all of them. Codex starts the
 shell itself and only shows its arguments, so its call can have an operator in `'…'`
 (`joinedArguments`). In a POSIX shell the CLI's
-variable counts only by its exact name and when the shell expands it (`posixShellRunsCli`):
+variable counts only by its exact name, with no quote or `\` in the name, and when the shell
+expands it (`posixShellRunsCli`):
 `$daex_cli_path` disappears there, and the next word is the program. That also happens to
 `$DAEX_CLI_PATH` without quotes when it is not set, so then `--help` after a command and
 `git` are refused. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is

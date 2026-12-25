@@ -6,11 +6,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readIgnoredRevisionFiles } from "../git/gitBlameSettings";
+import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME } from "../../../shared/adeDirNames";
+import { readGitPathSettings, type GitPathSettings } from "../git/gitPathSettings";
 import { readGitIndexLinks } from "../git/gitIndexLinks";
+import { isPathInside } from "../shared/pathCompare";
+import { ignorePatternMayMatch, readShownPatterns } from "./ignorePatterns";
 
 /** Far more than a person's or an agent's read needs, and little enough that a look at each one takes no time. */
 const MAX_LOOKS = 2_000;
+
+/** The names of DAEX's data folder. */
+export const DATA_FOLDER_NAMES = [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, ADE_ALPHA_HOME_NAME, LEGACY_ADE_ALPHA_HOME_NAME] as const;
 
 /** The files that `rg` reads for its rules without a word about them in the command. */
 const IGNORE_FILES = [".ignore", ".rgignore", ".gitignore"];
@@ -47,7 +53,8 @@ export class ShellFolders {
   private readonly repositories = new Map<string, Repository>();
   private readonly ignoreLinks = new Map<string, string[]>();
   private readonly trackedLinks = new Map<string, string[] | null>();
-  private readonly revisionFiles = new Map<string, string[] | null>();
+  private readonly gitSettings = new Map<string, GitPathSettings>();
+  private readonly shownPatterns = new Map<string, string[] | null>();
 
   private look<T>(find: () => T): T {
     this.looks += 1;
@@ -183,12 +190,49 @@ export class ShellFolders {
    * cannot be read.
    */
   revisionFilesOf(top: string): string[] | null {
-    const known = this.revisionFiles.get(top);
-    if (known !== undefined) return known;
     const tracked = this.linksTrackedIn(top);
-    const files = tracked && [path.join(top, ".git-blame-ignore-revs"), ...this.look(() => readIgnoredRevisionFiles(top)), ...tracked];
-    this.revisionFiles.set(top, files);
-    return files;
+    return tracked && [path.join(top, ".git-blame-ignore-revs"), ...this.settingsOf(top).ignoredRevisions, ...tracked];
+  }
+
+  /**
+   * Whether git runs a file of the checkout when a read such as `git status`
+   * writes the index: `core.hooksPath` can name a folder of the project.
+   */
+  hasIndexHook(top: string): boolean {
+    return this.settingsOf(top).hooks.some((folder) => isPathInside(folder, top) && this.hasName(folder, "post-index-change"));
+  }
+
+  private settingsOf(top: string): GitPathSettings {
+    let settings = this.gitSettings.get(top);
+    if (!settings) this.gitSettings.set(top, settings = this.look(() => readGitPathSettings(top)));
+    return settings;
+  }
+
+  /**
+   * Whether an ignore file makes `rg` enter a data folder in a search from this
+   * folder. `known` are the chat's folders, for a search that starts above them.
+   * A data folder in another folder below the searched one is not seen.
+   */
+  ignoreFilesShowData(searched: string, known: string[]): boolean {
+    const holders = new Set([searched]);
+    for (const folder of known) {
+      for (let place = folder; place !== searched && isPathInside(place, searched); place = path.dirname(place)) holders.add(place);
+    }
+    const shows = (file: string, place: string): boolean => {
+      let patterns = this.shownPatterns.get(file);
+      if (patterns === undefined) this.shownPatterns.set(file, patterns = this.look(() => readShownPatterns(file)));
+      return patterns?.some((pattern) => ignorePatternMayMatch(pattern, place)) ?? true;
+    };
+    return [...holders].some((holder) => DATA_FOLDER_NAMES.some((name) => {
+      if (this.realPlaces(holder, name).length === 0) return false;
+      const { top } = this.repository(holder);
+      const excludes = top ? this.settingsOf(top).excludes : [];
+      for (let folder = holder; ; folder = path.dirname(folder)) {
+        const place = path.relative(folder, path.join(holder, name)).replace(/\\/g, "/");
+        if ([...IGNORE_FILES.map((file) => path.join(folder, file)), ...excludes].some((file) => shows(file, place))) return true;
+        if (folder === path.dirname(folder)) return false;
+      }
+    }));
   }
 
   /** Every link that git tracks in a checkout and in its submodules, or null when an index cannot be read. */

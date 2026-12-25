@@ -27,19 +27,33 @@ function decodeValue(raw: string): string {
 }
 
 /**
- * The files that `blame.ignoreRevsFile` names for a checkout. Read from git's
- * config files, because a check that cannot wait must start no program: the
+ * The files of `blame.ignoreRevsFile`, the folders of `core.hooksPath`, and the
+ * files with ignore patterns that are not in the checkout: `info/exclude`, git's
+ * usual one for the person, and `core.excludesFile`.
+ */
+export type GitPathSettings = { ignoredRevisions: string[]; hooks: string[]; excludes: string[] };
+
+/**
+ * The places that settings of git name for a checkout. Read from git's config
+ * files, because a check that cannot wait must start no program: the
  * checkout's own files, the person's, and each file that they include. The
  * condition of an `includeIf` is not judged. The system's file is not read.
  */
-export function readIgnoredRevisionFiles(top: string): string[] {
+export function readGitPathSettings(top: string): GitPathSettings {
   const gitDir = resolveGitMetadataDirectory(top);
+  const commonDir = gitDir && resolveGitConfigDirectory(gitDir);
+  const personal = globalGitConfigFiles();
   const own = [
-    ...(gitDir ? [path.join(resolveGitConfigDirectory(gitDir), "config"), path.join(gitDir, "config.worktree")] : []),
-    ...globalGitConfigFiles(),
+    ...(commonDir ? [path.join(commonDir, "config"), path.join(gitDir, "config.worktree")] : []),
+    ...personal,
   ];
   const configs = new Set(own);
-  const found: string[] = [];
+  const found: GitPathSettings = {
+    ignoredRevisions: [],
+    hooks: [],
+    excludes: [...(commonDir ? [path.join(commonDir, "info", "exclude")] : []), path.join(path.dirname(personal.at(-1)!), "ignore")],
+  };
+  const settings = new Map([["ignorerevsfile", found.ignoredRevisions], ["hookspath", found.hooks], ["excludesfile", found.excludes]]);
   // The set grows while the loop runs.
   for (const config of configs) {
     let text: string;
@@ -52,10 +66,11 @@ export function readIgnoredRevisionFiles(top: string): string[] {
       continue;
     }
     const includes = /\[\s*include/i.test(text);
-    for (const [, name, raw] of text.matchAll(/(?:^|[\]\s])(path|ignoreRevsFile)[ \t]*=([^\n]*)/gim)) {
+    for (const [, name, raw] of text.matchAll(/(?:^|[\]\s])(path|ignoreRevsFile|hooksPath|excludesFile)[ \t]*=([^\n]*)/gim)) {
       const value = decodeValue(raw!).replace(/^:\(optional\)/, "").replace(/^~(?=[\\/])/, () => os.homedir());
       if (!value) continue;
-      if (name!.toLowerCase() !== "path") found.push(path.resolve(top, value));
+      const values = settings.get(name!.toLowerCase());
+      if (values) values.push(path.resolve(top, value));
       else if (includes && configs.size < MAX_CONFIG_FILES) configs.add(path.resolve(path.dirname(config), value));
     }
   }

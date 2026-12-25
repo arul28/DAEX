@@ -32,8 +32,10 @@ export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location
  * text that such a name starts with, for a look at the disk.
  *
  * `quoted`: a quote is in it, so it stays a word when its variable is empty.
+ * `cut`: how many letters come before its first quote or `\` that is not at the
+ * start. The name of a variable ends there (`"$DAEX_CLI_BIN"_DIR`).
  */
-export type Word = { text: string; unsafe: boolean; globStart?: string; quoted?: boolean };
+export type Word = { text: string; unsafe: boolean; globStart?: string; quoted?: boolean; cut?: number };
 /** One command; `piped` when a `|` feeds it, `joined` when the one before it decides whether it runs, `called` when PowerShell's `&` runs it. */
 export type Segment = Word[] & { piped?: boolean; joined?: "&&" | "||"; called?: boolean };
 /** Longer than any read a person or an agent writes, and short enough for every pattern in this file and in `readOnlyShellCommand.ts`. */
@@ -77,6 +79,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   let wordUnsafe = false;
   let wordQuoted = false;
   let wordStays = false;
+  let wordCut: number | undefined;
   let wordGlobStart: string | undefined;
   // Where zsh's `x~y` (x, but not y) can start; it is a glob only next to a `^` or `#`.
   let wordTilde = Infinity;
@@ -85,6 +88,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   // A redirection's target is the next word; it must name the null device.
   let pendingRedirect = false;
 
+  const cutWord = (): void => {
+    if (word) wordCut ??= word.length;
+  };
   const endWord = (): boolean => {
     if (!wordStarted) return true;
     if (pendingRedirect) {
@@ -96,13 +102,14 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
       // `cd '~/x'` looks for a folder named `~`.
       if (dialect === "bash" && wordQuoted && word.startsWith("~") && FOLDER_PROGRAMS.has(words[0]?.text ?? "")) return false;
-      words.push({ text: word, unsafe: wordUnsafe, quoted: wordStays, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
+      words.push({ text: word, unsafe: wordUnsafe, quoted: wordStays, cut: wordCut, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
     }
     word = "";
     wordStarted = false;
     wordUnsafe = false;
     wordQuoted = false;
     wordStays = false;
+    wordCut = undefined;
     wordGlobStart = undefined;
     wordTilde = Infinity;
     wordList = false;
@@ -143,10 +150,12 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
           // zsh with `RC_QUOTES` reads `''` here as one quote character of the text.
           return null;
         }
+        cutWord();
         quote = null;
       }
       // Inside bash double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline (which it removes).
       else if (char === "\\" && quote === '"' && dialect === "bash" && /[$`"\\\n]/.test(command[i + 1] ?? "")) {
+        cutWord();
         i += 1;
         if (command[i] !== "\n") word += command[i];
       }
@@ -161,6 +170,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       // `.'x'` is PowerShell's dot operator and a string.
       if (dialect === "powershell" && word.endsWith(".")) return null;
       if (wordList && listIsCut()) return null;
+      cutWord();
       quote = char;
       wordStarted = true;
       wordQuoted = true;
@@ -170,6 +180,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
     if (char === "\\" && dialect === "bash") {
       if (i + 1 >= command.length) return null;
       const next = command[++i]!;
+      cutWord();
       if (next === "\n") {
         // zsh reads `1\<newline>>x` as an argument and a redirection.
         if (wordStarted) wordQuoted = true;
@@ -350,7 +361,7 @@ export function argumentsFromCmd(command: string): Segment[][] {
 const CLI_PATH_VARIABLE = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH(\})?$`, "i");
 /** The CLI under its bin-dir variable: `$DAEX_CLI_BIN_DIR/daex.cmd` (either variable name, either command name). */
 const CLI_BIN_DIR_COMMAND = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_BIN_DIR(\})?[\\/]${ADE_CLI_NAME_SOURCE}(\.cmd|\.exe|\.ps1)?$`, "i");
-const POSIX_CLI_VARIABLE = new RegExp(String.raw`^\$(${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)|\{${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)\})([\\/]|$)`);
+const POSIX_CLI_VARIABLE = new RegExp(String.raw`^\$(${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)|\{${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)\})(?=[\\/]|$)`);
 
 /**
  * Whether a POSIX shell puts a path in the place of a first word that
@@ -359,7 +370,8 @@ const POSIX_CLI_VARIABLE = new RegExp(String.raw`^\$(${ENV_NAME_PREFIX_SOURCE}_C
  * quoted or escaped is a letter in the name of a file.
  */
 export function posixShellRunsCli(first: Word): boolean {
-  return first.unsafe && POSIX_CLI_VARIABLE.test(first.text);
+  const variable = POSIX_CLI_VARIABLE.exec(first.text)?.[0];
+  return first.unsafe && variable !== undefined && (first.cut ?? Infinity) >= variable.length;
 }
 
 /**
