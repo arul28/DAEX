@@ -249,7 +249,7 @@ import { isProjectNotRegisteredError } from "./services/projects/projectRegistra
 import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { formatBrainStatus } from "./cliObservationFormat";
-import { formatCuaChanges, parseCuaGoal } from "./lib/cliCua";
+import { appleTapTextIsOutput, formatCuaChanges, parseCuaGoal, readAppleTapTokens } from "./lib/cliCua";
 export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
@@ -276,7 +276,10 @@ import {
   registerSentryDiagnosticContext,
 } from "../../desktop/src/shared/sentry/diagnostics";
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
-import { CliToolError, unwrapToolResult, unwrapActionEnvelope, waitThroughBrowserApproval } from "./lib/cliActionResult";
+import {
+  CliToolError, COMMAND_FAILED_NEXT_ACTION, commandFailedMessage, formatTextErrorRecoveryLines, unwrapToolResult, unwrapActionEnvelope,
+  waitThroughBrowserApproval,
+} from "./lib/cliActionResult";
 export { CliToolError, unwrapToolResult, unwrapActionEnvelope };
 import { readMachineRuntimeInfo, runningRuntimeStatus, type MachineRuntimeInfo } from "./lib/runtimeStatus";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
@@ -302,6 +305,8 @@ import {
 import { temporaryFolderWarning } from "../../desktop/src/shared/temporaryFolder";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { formatProviderSignIns, providerSignInRows } from "./cliProviderSignIns";
+import { agentHasElementTarget } from "../../desktop/src/shared/agentObservationNormalizers";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../desktop/src/shared/types/appControl";
 import { laneIsOnBaseBranch } from "../../desktop/src/shared/laneBaseResolution";
 import {
   DEFAULT_LANE_START,
@@ -378,7 +383,8 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { assertWordNamesFolder } from "./cliStrayWords";
-import { applePlanProjectFor, holdsNestedProjectState, isRegisteredProjectRoot } from "./cliFastPath";
+import { applePlanProjectFor, isRegisteredProjectRoot } from "./cliFastPath";
+import { findProjectRoots, resolveRoots } from "./lib/cliRoots";
 import { nearestFlag, parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
@@ -616,13 +622,10 @@ import {
 import type { ProjectRecord } from "./services/projects/projectRegistry";
 import {
   linkedWorktreeParentRoot,
-  findAdeManagedWorktreeRoot,
-  findLinkedLaneWorktreeRoot,
   isAdeInstallHome,
   normalizeProjectRootPath,
   realpathIfExists,
 } from "./services/projects/projectRoots";
-import { gitOwnershipMessage, parseGitOwnershipError } from "./services/projects/gitOwnership";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
 import { createAccountProjectMetadata } from "../../desktop/src/main/services/projects/accountProjectMetadata";
 import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
@@ -3392,6 +3395,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs cleanup-branch <pr> --delete-remote-branch
                                                     Delete a merged/closed PR's branch (local too, unless --keep-local)
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
+                                                    checks, comments, view, reply and resolve-thread: without <pr>,
+                                                    the PR of your lane (or --lane <lane>), when it is on the
+                                                    lane's current branch
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
     $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
     $ daex prs comment <pr> --body-file <temp>/reply.md
@@ -3424,7 +3430,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs unwatch [<pr>] [--chat <id>]  Stop watching. <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL; without it, all of the chat's watches stop
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a ${BRAND.NAME} PR id (from 'daex prs list'), not a GitHub number or URL
-    $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
+    $ daex prs resolve-thread [<pr>] --thread <id>  Resolve a review thread
     $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
     $ daex prs labels remove <pr> bug,ui           Remove only these labels (alias rm)
     $ daex prs labels set <pr> ready-to-merge       Replace every label
@@ -5159,6 +5165,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex app-control clear --selector "#name"
     $ daex app-control type "hello" --text         Type into the focused element
     $ daex app-control press --key Enter           Alias: key
+    $ daex app-control scroll --down 600           Scroll the middle of the window (--up/--left/--right <px>)
+    $ daex app-control scroll --selector ".sidebar" --down 400  Scroll the panel around an element
     $ daex app-control scroll --x 120 --y 420 --delta-y 600
     $ daex app-control wait --text-match "Saved" --timeout-ms 8000
     $ daex app-control wait --load-state network-idle
@@ -5324,6 +5332,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser open localhost:3000/login --isolated --text
     $ daex browser open localhost:3000/login --profile viewer --text
     $ daex browser open https://example.com --no-panel
+    $ daex browser open localhost:5173 --background --keep-rendering --text  Keep drawing while hidden
     $ daex browser new-tab --url https://example.com
     $ daex browser switch --tab <tab-id>
     $ daex browser close --tab <tab-id>
@@ -7602,6 +7611,26 @@ function readBrowserClickTargetArgs(args: string[]): JsonObject {
   };
 }
 
+/**
+ * A web scroll's distance. `--down 800` / `--up 800` / `--right` / `--left`
+ * are what agents reach for first; they are the same deltas with the sign
+ * spelled out. Two opposite ones name no direction, so neither wins.
+ */
+function readScrollDeltas(args: string[]): { deltaX: number; deltaY: number } {
+  const down = readNumberOption(args, ["--down"]);
+  const up = readNumberOption(args, ["--up"]);
+  const right = readNumberOption(args, ["--right"]);
+  const left = readNumberOption(args, ["--left"]);
+  if (down != null && up != null) throw new CliUsageError("A scroll goes --down or --up, not both.");
+  if (right != null && left != null) throw new CliUsageError("A scroll goes --right or --left, not both.");
+  return {
+    deltaX: readNumberOption(args, ["--dx", "--delta-x"])
+      ?? (right != null ? Math.abs(right) : left != null ? -Math.abs(left) : 0),
+    deltaY: readNumberOption(args, ["--dy", "--delta-y"])
+      ?? (down != null ? Math.abs(down) : up != null ? -Math.abs(up) : 0),
+  };
+}
+
 function readBrowserDialogResponse(args: string[]): JsonObject | undefined {
   const dialogAccept = readFlag(args, ["--dialog-accept"]);
   const dialogDismiss = readFlag(args, ["--dialog-dismiss"]);
@@ -8033,7 +8062,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 /** Commands with no `--text <value>` of their own, by the name CLI_COMMAND_ALIASES gives them: the word after `--text` stays a word. */
-const OUTPUT_ONLY_TEXT_COMMANDS: ReadonlySet<string> = new Set(["expo", "group", "groups", "update"]);
+const OUTPUT_ONLY_TEXT_COMMANDS: ReadonlySet<string> = new Set(["expo", "group", "groups", "prs", "update"]);
 /**
  * Apple and Expo verbs that never take a `--text <value>`: there `--text` is
  * the output switch, and a word after it is a stray argument the verb refuses
@@ -8063,6 +8092,13 @@ function isCommandTextValue(
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
   const next = argv[index + 1];
+  if (["apple", "ios", "ios-sim", "simulator"].includes(command[0]!.toLowerCase())) {
+    const verbAt = command.findIndex((word, at) => at > 0 && !word.startsWith("-"));
+    if (command[verbAt]?.toLowerCase() === "tap") {
+      const typed = command.slice(verbAt + 1);
+      return !appleTapTextIsOutput([...typed, ...argv.slice(index)], typed.length);
+    }
+  }
   // `chat --text group New`: the verb is the word after the flag.
   if (outputOnlyTextCommand(next ? [...command, next] : command)) return false;
   return Boolean(next && next !== "--" && !next.startsWith("-"));
@@ -12560,6 +12596,132 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
   return trimmed;
 }
 
+/** The PR a command names, or the lane whose own PR it runs on. */
+type PrTarget =
+  | { prId: string; input: JsonObject; threadId: string | null }
+  | { prId: null; lane: { ref: string } | { worktree: string }; input: JsonObject; threadId: string | null };
+
+/**
+ * Which PR a read or review-thread command runs on: `<pr>` or `--pr`, else
+ * the PR of a lane (`--lane`, $ADE_LANE_ID, or the worktree the shell stands
+ * in). A command that merges, closes, comments on or rewrites a PR does not
+ * use this: it always names the PR.
+ *
+ * Call it after the command's own flags are read. Value flags come off before
+ * the words, so `--thread PRRT_x` never leaves `PRRT_x` behind as the PR.
+ */
+function readPrTarget(
+  args: string[],
+  command: string,
+  prFlag: string | null,
+  options: { base?: JsonObject; thread?: boolean; explicitProjectRoot?: string | null; remote?: boolean } = {},
+): PrTarget {
+  const threadFlag = options.thread ? readValue(args, ["--thread", "--thread-id"]) : null;
+  const laneFlag = readLaneId(args);
+  const input = collectGenericObjectArgs(args, options.base);
+  const form = `daex prs ${command} <pr>${options.thread ? " --thread <id>" : ""}`;
+  // Before the words: an unknown flag's value would be read as the PR, and without one the flag may be a mistyped PR selector.
+  const unknown = args.find((arg) => arg !== "--" && arg.startsWith("-") && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
+  if (unknown) throw new CliUsageError(`prs ${command}: unknown option ${unknown}. Name the PR: ${form}.`);
+
+  const words = args.filter((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg)).map((arg) => arg.trim());
+  const given = (...values: unknown[]): string[] => values.filter((value) => value != null).map((value) => String(value).trim());
+  const isThreadId = (word: string): boolean => Boolean(options.thread) && /^PRRT_/i.test(word);
+  const threads = [...new Set([...given(threadFlag, options.thread ? input.threadId : null), ...words.filter(isThreadId)])];
+  if (threads.length > 1) throw new CliUsageError(`prs ${command} takes one review thread, not ${threads.join(" and ")}.`);
+  const threadId = assertPrReviewThreadId(threads[0]) || null;
+
+  if (prFlag?.startsWith("-")) throw new CliUsageError("--pr requires a value.");
+  const prs = [...new Map([...given(prFlag, input.prId), ...words.filter((word) => !isThreadId(word))].map((pr) => [pr.replace(/^#/, ""), pr])).values()];
+  if (prs.length > 1) throw new CliUsageError(`${prs.join(" and ")} name more than one PR. Pass one: ${form}.`);
+  const named = prs[0] ?? null;
+  if (named !== null) {
+    if (laneFlag !== null) {
+      throw new CliUsageError(`prs ${command} takes a PR or --lane (that lane's PR), not both.`);
+    }
+    return { prId: requireValue(named, "prId"), input, threadId };
+  }
+  // This shell's lane and folder are no lane of another machine.
+  const ref = laneFlag !== null ? requireValue(laneFlag, "--lane") : options.remote ? null : envLaneIdForLaneCommand();
+  if (ref) return { prId: null, lane: { ref }, input, threadId };
+  if (options.remote) {
+    throw new CliUsageError(`prs ${command} needs a PR with --machine: ${form}, or --lane <lane> for the PR of a lane there.`);
+  }
+  const worktree = callerLaneWorktreeRoot(options.explicitProjectRoot);
+  if (!worktree) {
+    throw new CliUsageError(`prs ${command} needs a PR: ${form}. Only inside a lane's worktree, or with --lane <lane>, does it default to that lane's PR.`);
+  }
+  return { prId: null, lane: { worktree }, input, threadId };
+}
+
+/** The `list_lanes` row a lane id or name means, or the one whose worktree this is. */
+function prTargetLane(lanesResult: unknown, lane: { ref: string } | { worktree: string }): JsonObject {
+  const value = unwrapActionEnvelope(lanesResult);
+  const lanes = firstArray(isRecord(value) ? value : {}, ["lanes"]);
+  const id = "ref" in lane ? lane.ref : laneIdForWorktree(lanesResult, lane.worktree);
+  const byId = lanes.find((entry) => entry.id === id);
+  const named = byId ? [byId] : lanes.filter((entry) => asString(entry.name) === id);
+  if (named.length !== 1) {
+    throw new CliUsageError(`No single ${BRAND.NAME} lane is ${id}. Name the PR, or pass --lane <id or name> (\`daex lanes list --text\`).`);
+  }
+  return named[0]!;
+}
+
+/**
+ * The PR of `lane`, from `pr.getForLane`. That call answers the lane's last
+ * PR when its current branch has none, so a PR from another branch is refused:
+ * the caller would act on work this lane has moved on from.
+ */
+function prOfLane(command: string, lane: JsonObject, laneResult: unknown): JsonObject {
+  const pr = unwrapActionEnvelope(laneResult);
+  // GitHub's head is a literal name, so only `refs/heads/` comes off the lane's: a branch can be called
+  // `origin/topic`, or end in a no-break space (`asString` and `trim` would take that off).
+  const branch = typeof lane.branchRef === "string" ? lane.branchRef.replace(/^refs\/heads\//, "") : "";
+  const name = asString(lane.name) ?? asString(lane.id);
+  const form = `Name the PR: daex prs ${command} <pr> (\`daex prs list-open --text\` lists them).`;
+  if (!isRecord(pr) || !asString(pr.id)) {
+    throw new CliUsageError(`Lane ${name} (branch ${branch || "unknown"}) has no linked PR. ${form}`);
+  }
+  const head = typeof pr.headBranch === "string" ? pr.headBranch : "";
+  if (!branch || head !== branch) {
+    throw new CliUsageError(
+      `Lane ${name} is on branch ${branch || "unknown"}, and its last PR (#${String(pr.githubPrNumber ?? pr.id)}) is from ${head || "another branch"}, so nothing ran. ${form}`,
+    );
+  }
+  return pr;
+}
+
+/** `step` on the target's PR; for a lane's PR, looked up first and named on stderr. */
+function prTargetSteps(command: string, target: PrTarget, step: (prId: string) => InvocationStep): InvocationStep[] {
+  if (target.prId !== null) return [step(target.prId)];
+  const { lane } = target;
+  // The call without its PR, for `calls`: it is known before the lane answers.
+  const template = step("");
+  const { name, arguments: call } = template.params as { name: string; arguments: JsonObject };
+  const pr = (values: JsonObject) => prOfLane(command, prTargetLane(values.lanes, lane), values.lanePr);
+  return [
+    actionCallStep("lanes", "list_lanes", { includeArchived: false }),
+    {
+      ...actionArgsListStep("lanePr", "pr", "getForLane", []),
+      calls: { name: "run_ade_action", domain: "pr", action: "getForLane" },
+      params: (values) => ({
+        name: "run_ade_action",
+        arguments: { domain: "pr", action: "getForLane", argsList: [prTargetLane(values.lanes, lane).id] },
+      }),
+    },
+    {
+      ...template,
+      calls: { name, ...(name === "run_ade_action" ? { domain: String(call.domain), action: String(call.action) } : {}) },
+      prepare: async (values) => {
+        const found = pr(values);
+        const where = asString(prTargetLane(values.lanes, lane).name) ?? "this lane";
+        process.stderr.write(`daex: using PR #${String(found.githubPrNumber ?? found.id)} of lane ${where}${asString(found.githubUrl) ? ` (${found.githubUrl})` : ""}\n`);
+      },
+      params: (values) => step(String(pr(values).id)).params as JsonObject,
+    },
+  ];
+}
+
 const WAIT_VALUE_FLAGS = new Set([
   "--base",
   "--run-id",
@@ -12675,7 +12837,7 @@ function unwatchAllChatPrsPlan(sessionId: string): CliPlan {
   };
 }
 
-function buildPrPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
+function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, remote = false): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions")
     return {
@@ -12711,11 +12873,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "show" || sub === "detail" || sub === "view") {
-    const id = requireValue(prId ?? firstPositional(args), "prId");
+    const target = readPrTarget(args, sub, prId, { explicitProjectRoot, remote });
     return {
       kind: "execute",
       label: "PR detail",
-      steps: [actionArgsListStep("result", "pr", "getDetail", [id])],
+      steps: prTargetSteps(sub, target, (id) => actionArgsListStep("result", "pr", "getDetail", [id])),
     };
   }
   if (sub === "refresh")
@@ -12808,31 +12970,22 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
         ),
       ],
     };
-  if (sub === "checks")
+  if (sub === "checks") {
+    const target = readPrTarget(args, sub, prId, { explicitProjectRoot, remote });
     return {
       kind: "execute",
       label: "PR checks",
-      steps: [
-        actionCallStep(
-          "result",
-          "pr_get_checks",
-          withPr({ prId: requireValue(prId ?? firstPositional(args), "prId") }),
-        ),
-      ],
+      steps: prTargetSteps(sub, target, (id) => actionCallStep("result", "pr_get_checks", { ...target.input, prId: id })),
     };
+  }
   if (sub === "comments" || sub === "review-comments") {
     const full = readFlag(args, ["--full"]);
+    const target = readPrTarget(args, sub, prId, { explicitProjectRoot, remote });
     return {
       kind: "execute",
       label: "PR comments",
       formatter: full ? "pr-comments-full" : "pr-comments",
-      steps: [
-        actionCallStep(
-          "result",
-          "pr_get_review_comments",
-          withPr({ prId: requireValue(prId ?? firstPositional(args), "prId") }),
-        ),
-      ],
+      steps: prTargetSteps(sub, target, (id) => actionCallStep("result", "pr_get_review_comments", { ...target.input, prId: id })),
     };
   }
   if (sub === "rerun" || sub === "rerun-failed-checks")
@@ -12863,37 +13016,23 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
   }
   if (sub === "reply") {
     const body = readPrText(args);
-    const threadId = assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"]));
+    const target = readPrTarget(args, sub, prId, { base: { body }, thread: true, explicitProjectRoot, remote });
+    const input = { ...withPrText("reply", target.input), threadId: requireValue(target.threadId, "threadId") };
     return {
       kind: "execute",
       label: "PR thread reply",
-      steps: [
-        actionCallStep(
-          "result",
-          "pr_reply_to_review_thread",
-          withPrText("reply", withPr({ prId: prId ?? firstStandalonePositional(args), threadId, body })),
-        ),
-      ],
+      steps: prTargetSteps(sub, target, (id) => actionCallStep("result", "pr_reply_to_review_thread", { ...input, prId: id })),
     };
   }
-  if (sub === "resolve-thread")
+  if (sub === "resolve-thread") {
+    const target = readPrTarget(args, sub, prId, { thread: true, explicitProjectRoot, remote });
+    const input = { ...target.input, threadId: requireValue(target.threadId, "threadId") };
     return {
       kind: "execute",
       label: "PR resolve thread",
-      steps: [
-        actionCallStep(
-          "result",
-          "pr_resolve_review_thread",
-          withPr({
-            prId: requireValue(prId ?? firstPositional(args), "prId"),
-            threadId: assertPrReviewThreadId(requireValue(
-              readValue(args, ["--thread", "--thread-id"]),
-              "threadId",
-            )),
-          }),
-        ),
-      ],
+      steps: prTargetSteps(sub, target, (id) => actionCallStep("result", "pr_resolve_review_thread", { ...input, prId: id })),
     };
+  }
   if (sub === "title" || sub === "update-title") {
     const flagTitle = readValue(args, ["--title"]);
     const target = prId ?? firstStandalonePositional(args);
@@ -13352,25 +13491,18 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "thread") {
-    const mode = firstPositional(args) ?? "set-resolved";
+    // The verb is the first word that is no flag's value (`thread --thread PRRT_x set-resolved`).
+    const mode = firstStandalonePositional(args) ?? "set-resolved";
     if (mode !== "set-resolved")
       throw new CliUsageError("prs thread supports set-resolved.");
-    const id = requireValue(prId ?? firstPositional(args), "prId");
+    const resolved = !readFlag(args, ["--unresolved"]);
+    const command = "thread set-resolved";
+    const target = readPrTarget(args, command, prId, { base: { resolved }, thread: true, explicitProjectRoot, remote });
+    const input = { ...target.input, threadId: requireValue(target.threadId, "threadId") };
     return {
       kind: "execute",
       label: "PR thread set resolved",
-      steps: [
-        actionStep(
-          "result",
-          "pr",
-          "setReviewThreadResolved",
-          collectGenericObjectArgs(args, {
-            prId: id,
-            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
-            resolved: !readFlag(args, ["--unresolved"]),
-          }),
-        ),
-      ],
+      steps: prTargetSteps(command, target, (id) => actionStep("result", "pr", "setReviewThreadResolved", { ...input, prId: id })),
     };
   }
   if (sub === "mobile-snapshot")
@@ -20074,11 +20206,45 @@ function readIosSimulatorEnum<T extends string>(
   return match;
 }
 
+/** The flags an Apple element query is read from, every spelling of each (`--text <value>` too, below). */
+const APPLE_ELEMENT_QUERY_FLAGS = {
+  ref: ["--ref", "--element-ref"],
+  identifier: ["--identifier", "--accessibility-id", "--id"],
+  label: ["--label"],
+  text: ["--text-match", "--contains"],
+  role: ["--role"],
+  index: ["--index", "--nth"],
+} as const;
+/** `tap-element`'s own hold flags, every spelling. */
+const APPLE_ELEMENT_HOLD_FLAGS = ["--hold-ms", "--hold", "--long-press-ms"];
+
 /**
- * The element query shared by find-element, tap-element, fill-element,
+ * Whether `daex apple tap` or `tap-element` names an element rather than a
+ * point. One that names both, or has a word it would drop, is refused. `args`
+ * come from `readAppleTapTokens`, so every flag in them holds its own value.
+ */
+function appleTapNamesElement(verb: string, args: readonly string[]): boolean {
+  const words = args.filter((arg) => !arg.startsWith("--"));
+  const pointFlag = findFlagName(args, ["--x", "--y"]);
+  const element = findFlagName(args, [...Object.values(APPLE_ELEMENT_QUERY_FLAGS).flat(), "--text"]);
+  const extra = [...(pointFlag ? [pointFlag] : []), ...words].join(" ");
+  if (element === null && verb === "tap") {
+    if (words.length > (pointFlag ? 0 : 2)) throw new CliUsageError(`apple tap takes one point, <x> <y> or --x and --y, not ${extra} too.`);
+    return false;
+  }
+  if (pointFlag || (element && words.length)) {
+    throw new CliUsageError(
+      `apple ${verb} takes an element (--label, --identifier, --text, --role, --ref) or a point (daex apple tap <x> <y>), not both: ${extra} is left over. Quote text with spaces (--label "Sign in").`,
+    );
+  }
+  return true;
+}
+
+/**
+ * The element query shared by tap, find-element, tap-element, fill-element,
  * wait-for-element and assert-visible.
  *
- * Five subcommands read the same six flags. One reader keeps them identical; a
+ * Six subcommands read the same six flags. One reader keeps them identical; a
  * copy in each branch is how the spellings drift apart.
  *
  * `--text` is the awkward one. A bare `--text` is ADE's output mode, so the
@@ -20087,17 +20253,14 @@ function readIosSimulatorEnum<T extends string>(
  * no ambiguity.
  */
 function readIosSimulatorElementQuery(args: string[]): JsonObject {
-  const ref = readValue(args, ["--ref", "--element-ref"]);
-  const identifier = readValue(args, [
-    "--identifier",
-    "--accessibility-id",
-  ]);
-  const label = readValue(args, ["--label"]);
+  const ref = readValue(args, APPLE_ELEMENT_QUERY_FLAGS.ref);
+  const identifier = readValue(args, APPLE_ELEMENT_QUERY_FLAGS.identifier);
+  const label = readValue(args, APPLE_ELEMENT_QUERY_FLAGS.label);
   const text =
-    readValue(args, ["--text-match", "--contains"]) ??
+    readValue(args, APPLE_ELEMENT_QUERY_FLAGS.text) ??
     readCommandTextValue(args, ["--text"]);
-  const role = readValue(args, ["--role"]);
-  const index = readNumberOption(args, ["--index", "--nth"]);
+  const role = readValue(args, APPLE_ELEMENT_QUERY_FLAGS.role);
+  const index = readNumberOption(args, [...APPLE_ELEMENT_QUERY_FLAGS.index]);
   const query: JsonObject = {};
   maybePut(query, "ref", ref);
   maybePut(query, "identifier", identifier);
@@ -20275,6 +20438,11 @@ function buildIosSimulatorPlan(
   const sub = firstPositional(args) ?? "status";
   if (sub === "help")
     return { kind: "help", text: buildIosSimulatorHelp(args) };
+  if (sub === "tap" || sub === "tap-element") {
+    // `--simulator` is `--device` here, as `device-attach` takes it.
+    const own = readAppleTapTokens(sub, args, (message) => new CliUsageError(message)).map((token) => token.replace(/^--simulator=/, "--device="));
+    args.splice(0, args.length, ...own);
+  }
   // `apple launch|relaunch … -- <app args>`: everything after the fence is the
   // app's, split off before any flag reader can take a token from it.
   // `--launch-arg=<value>` adds one at a time (the `=` lets a value start with
@@ -21060,6 +21228,33 @@ function buildIosSimulatorPlan(
   if (sub === "stream-status") {
     return iosAction("iOS simulator live view status", "getStreamStatus");
   }
+  /**
+   * Device, root, and element query for the semantic-action subcommands.
+   * Reading the flags here once keeps `tap-element` and `assert-visible` from
+   * accepting different spellings of the same query.
+   */
+  const elementTargetArgs = (): JsonObject => {
+    const device = readIosSimulatorDevice(args);
+    const project = readValue(args, ["--project"]);
+    return {
+      deviceUdid: device,
+      ...(project ? { projectRoot: resolveCliPathArg(project) } : rootArgs()),
+      query: readIosSimulatorElementQuery(args),
+    };
+  };
+  if ((sub === "tap" || sub === "tap-element") && appleTapNamesElement(sub, args)) {
+    // `--hold-ms` holds the finger on the element: a long press; `--count 2` double-taps in one helper call.
+    const holdMs = readNumberOption(args, APPLE_ELEMENT_HOLD_FLAGS);
+    const count = readNumberOption(args, ["--count"]);
+    return {
+      ...iosAction("iOS simulator tap element", "tapElement", {
+        ...elementTargetArgs(),
+        ...(holdMs == null ? {} : { holdMs }),
+        ...(count == null ? {} : { count }),
+      }),
+      exitCodeFromResult: appleElementMissExitCode,
+    };
+  }
   if (sub === "tap") {
     // No build root here: tap/drag/type act on whatever is already on the
     // device, so the service takes no root and sending one only invents a
@@ -21223,20 +21418,6 @@ function buildIosSimulatorPlan(
   // ---------------------------------------------------------------------
   // Device hub: device sessions, device tools, semantic actions, event log.
   // ---------------------------------------------------------------------
-  /**
-   * Device, root, and element query for the six semantic-action subcommands.
-   * Reading the flags here once keeps `tap-element` and `assert-visible` from
-   * accepting different spellings of the same query.
-   */
-  const elementTargetArgs = (): JsonObject => {
-    const device = readIosSimulatorDevice(args);
-    const project = readValue(args, ["--project"]);
-    return {
-      deviceUdid: device,
-      ...(project ? { projectRoot: resolveCliPathArg(project) } : rootArgs()),
-      query: readIosSimulatorElementQuery(args),
-    };
-  };
   if (sub === "open-device" || sub === "open-sim" || sub === "boot") {
     const device = readIosSimulatorDevice(args);
     // A device session is not an app session: it boots a simulator and makes
@@ -21553,16 +21734,6 @@ function buildIosSimulatorPlan(
   }
   if (sub === "find-element" || sub === "find") {
     return iosAction("iOS simulator find element", "findElement", elementTargetArgs());
-  }
-  if (sub === "tap-element") {
-    // `--hold-ms` holds the finger on the element: a long press; `--count 2` double-taps in one helper call.
-    const holdMs = readNumberOption(args, ["--hold-ms", "--hold", "--long-press-ms"]);
-    const count = readNumberOption(args, ["--count"]);
-    return iosAction("iOS simulator tap element", "tapElement", {
-      ...elementTargetArgs(),
-      ...(holdMs == null ? {} : { holdMs }),
-      ...(count == null ? {} : { count }),
-    });
   }
   if (sub === "scroll-to" || sub === "scroll-to-element") {
     const maxSteps = readNumberOption(args, ["--max-scrolls", "--max-steps"]);
@@ -22481,6 +22652,14 @@ function buildAppControlPlan(args: string[], remote = false): CliPlan {
 function buildAppControlSubcommandPlan(args: string[], remote: boolean): CliPlan {
   const sub = firstPositional(args) ?? "status";
   if (sub === "help") return { kind: "help", text: buildAppControlHelp(args) };
+  // Arbitrary JavaScript in the app would go around every check the actions
+  // make (covered targets, a person's hold, the app's preload bridge). Refuse
+  // it by name instead of sending an action the runtime does not have.
+  if (sub === "eval" || sub === "evaluate" || sub === "exec" || sub === "js") {
+    throw new CliUsageError(
+      `${BRAND.NAME}'s App Control does not run JavaScript in the app for agents. Read the app with \`daex app-control observe --text\`, \`daex app-control snapshot --text\` or \`daex app-control logs --text\`, then act with click, fill, type, scroll, press or wait.`,
+    );
+  }
   // App Control keeps one session per lane, so every call names its lane
   // (--lane, else ADE_LANE_ID) and its chat (the owner of what it launches).
   // `launch`, `connect` and `claim` have always read --session as the chat;
@@ -23085,27 +23264,39 @@ function buildAppControlSubcommandPlan(args: string[], remote: boolean): CliPlan
   }
   if (sub === "scroll" || sub === "wheel") {
     const actionArgs = readAppControlAgentActionArgs(args);
-    const deltaX = readNumberOption(args, ["--delta-x", "--dx"]) ?? 0;
-    const deltaY = readNumberOption(args, ["--delta-y", "--dy"]) ?? 0;
+    const { deltaX, deltaY } = readScrollDeltas(args);
     if (deltaX === 0 && deltaY === 0) {
-      throw new CliUsageError("app-control scroll requires --delta-y or --delta-x.");
+      throw new CliUsageError("app-control scroll requires --delta-y or --delta-x (or --down/--up/--left/--right <px>).");
+    }
+    const targetArgs = readBrowserClickTargetArgs(args);
+    const x = readNumberOption(args, ["--x"]);
+    const y = readNumberOption(args, ["--y"]);
+    const scale = readNumberOption(args, ["--scale"]);
+    const coordinateSpace = readValue(args, ["--coordinate-space", "--coords"]);
+    const [positionalX, positionalY] = numericPositionals().map(Number);
+    const payload = collectGenericObjectArgs(args, {
+      ...actionArgs,
+      ...targetArgs,
+      x: x ?? positionalX,
+      y: y ?? positionalY,
+      deltaX,
+      deltaY,
+      scale,
+      coordinateSpace,
+    });
+    if ((payload.x == null) !== (payload.y == null)) {
+      throw new CliUsageError("app-control scroll takes both --x and --y, or neither to scroll the middle of the window.");
+    }
+    if (payload.x != null && agentHasElementTarget(payload)) {
+      throw new CliUsageError("app-control scroll takes a point (--x and --y) or an element (--selector, --text-match, --test-id, --element, --handle), not both.");
+    }
+    if (![payload.deltaX, payload.deltaY].every((px) => Math.abs(Number(px)) <= APP_CONTROL_SCROLL_MAX_PX)) {
+      throw new CliUsageError(`app-control scroll goes at most ${APP_CONTROL_SCROLL_MAX_PX} px at a time.`);
     }
     return {
       kind: "execute",
       label: "App Control scroll",
-      steps: [
-        appControlStep("result", "agentScroll",
-          collectGenericObjectArgs(args, {
-            ...actionArgs,
-            x: readCoordinate("--x", 0),
-            y: readCoordinate("--y", 1),
-            deltaX,
-            deltaY,
-            scale: readNumberOption(args, ["--scale"]),
-            coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
-          }),
-        ),
-      ],
+      steps: [appControlStep("result", "agentScroll", payload)],
     };
   }
   if (sub === "key" || sub === "press" || sub === "dispatch-key") {
@@ -24336,16 +24527,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     };
   }
   if (isBrowserSubcommand(sub, "scroll")) {
-    // `--down 800` / `--up 800` / `--right` / `--left` are what agents reach
-    // for first; they are the same deltas with the sign spelled out.
-    const down = readNumberOption(args, ["--down"]);
-    const up = readNumberOption(args, ["--up"]);
-    const right = readNumberOption(args, ["--right"]);
-    const left = readNumberOption(args, ["--left"]);
-    const deltaX = readNumberOption(args, ["--dx", "--delta-x"])
-      ?? (right != null ? Math.abs(right) : left != null ? -Math.abs(left) : 0);
-    const deltaY = readNumberOption(args, ["--dy", "--delta-y"])
-      ?? (down != null ? Math.abs(down) : up != null ? -Math.abs(up) : 0);
+    const { deltaX, deltaY } = readScrollDeltas(args);
     if (deltaX === 0 && deltaY === 0)
       throw new CliUsageError("browser scroll requires --dy or --dx (or --down/--up/--left/--right <px>).");
     return {
@@ -30208,7 +30390,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "diff" || primary === "diffs") return buildDiffPlan(args);
   if (primary === "files" || primary === "file") return buildFilesPlan(args, options.machine ?? null);
   if (primary === "search") return buildSearchPlan(args);
-  if (primary === "prs" || primary === "pr") return buildPrPlan(args, options.projectRoot ?? null);
+  if (primary === "prs" || primary === "pr") return buildPrPlan(args, options.projectRoot ?? null, Boolean(options.machine?.trim()));
   const shellRemote: ShellRemoteTarget | null = options.machine?.trim()
     ? {
       machine: options.machine.trim(),
@@ -30452,106 +30634,6 @@ function buildCursorPlan(args: string[]): CliPlan {
     return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
   }
   return { kind: "cursor-cloud", rest: args };
-}
-
-/** The OS temp folder itself (`os.tmpdir()`, and `/tmp` on macOS and Linux), by real path. */
-function isTempFolderRoot(dir: string): boolean {
-  const temps = [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"])];
-  return temps.some((temp) => pathsEqual(realpathIfExists(temp), realpathIfExists(dir)));
-}
-
-function findProjectRoots(startDir: string): {
-  projectRoot: string;
-  workspaceRoot: string;
-} {
-  const canonicalStart = realpathIfExists(startDir);
-  const managedWorktree = findAdeManagedWorktreeRoot(canonicalStart);
-  if (managedWorktree) return managedWorktree;
-  // Checked before the walk up for `.ade`: a lane outside `.ade/worktrees/` has
-  // its own `.ade` folder whenever the repository commits `.ade/ade.yaml`.
-  const linkedLane = findLinkedLaneWorktreeRoot(canonicalStart);
-  if (linkedLane) return linkedLane;
-
-  let cursor = canonicalStart;
-  // A `.ade` folder that holds no project (a tool's notes committed in an app
-  // subfolder, as `apps/ios/.ade/`) is passed over for the project above it,
-  // as the fast path's registry walk does, but never past a repository of its
-  // own: an app inside a nested repository is that repository's.
-  let stray: string | null = null;
-  while (true) {
-    // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
-    // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
-    // Nor the temp folder itself: a stray `.ade` there (a throwaway run) made all of it the project of an app in it.
-    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor) && !isTempFolderRoot(cursor)) {
-      if (!holdsNestedProjectState(cursor) && !fs.existsSync(path.join(cursor, ".git"))) {
-        stray ??= cursor;
-      } else {
-        return { projectRoot: cursor, workspaceRoot: cursor };
-      }
-    } else if (stray && fs.existsSync(path.join(cursor, ".git"))) {
-      break;
-    }
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-
-  const git = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-    cwd: startDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const gitRoot = git.status === 0 ? git.stdout.trim() : "";
-  if (git.status !== 0) {
-    // Git refuses folders that belong to another account; say so instead of
-    // silently treating the cwd as the project. Trusting is the user's call.
-    const ownership = parseGitOwnershipError(String(git.stderr ?? ""));
-    if (ownership) process.stderr.write(`daex: ${gitOwnershipMessage(ownership)}\n`);
-  }
-  // The stray folder stands for its project only when no repository holds it.
-  const realGitRoot = gitRoot ? realpathIfExists(path.resolve(gitRoot)) : null;
-  if (stray && !(realGitRoot && isPathInside(stray, realGitRoot) && !pathsEqual(stray, realGitRoot))) {
-    return { projectRoot: stray, workspaceRoot: stray };
-  }
-  const fallback = gitRoot ? path.resolve(gitRoot) : path.resolve(startDir);
-  return { projectRoot: fallback, workspaceRoot: fallback };
-}
-
-function resolveRoots(options: Pick<GlobalOptions, "projectRoot"> & Partial<Pick<GlobalOptions, "workspaceRoot">>): {
-  projectRoot: string;
-  workspaceRoot: string;
-} {
-  // Both named: the shell's folder decides nothing, and it can be on a disk that never answers.
-  if (options.projectRoot != null && options.workspaceRoot != null) {
-    return { projectRoot: options.projectRoot, workspaceRoot: options.workspaceRoot };
-  }
-  const discovered = findProjectRoots(process.cwd());
-  const projectFromEnv = process.env.ADE_PROJECT_ROOT?.trim()
-    ? path.resolve(process.env.ADE_PROJECT_ROOT.trim())
-    : null;
-  const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim()
-    ? path.resolve(process.env.ADE_WORKSPACE_ROOT.trim())
-    : null;
-
-  const projectRoot =
-    options.projectRoot ?? projectFromEnv ?? discovered.projectRoot;
-  const projectExplicitlyOverridden =
-    options.projectRoot != null || projectFromEnv != null;
-  // A lane terminal carries ADE_PROJECT_ROOT (the main checkout) but no
-  // ADE_WORKSPACE_ROOT, while its cwd is the lane worktree. When the cwd is a
-  // checkout of that same project, the cwd is the workspace: otherwise
-  // `ade shell --machine` read the main checkout's commit and changes. A cwd
-  // in another project never overrides the named one.
-  const cwdIsSameProject = projectExplicitlyOverridden
-    && pathsEqual(realpathIfExists(discovered.projectRoot), realpathIfExists(projectRoot));
-
-  const workspaceRoot =
-    options.workspaceRoot ??
-    workspaceFromEnv ??
-    (projectExplicitlyOverridden && !cwdIsSameProject ? projectRoot : discovered.workspaceRoot);
-
-  return { projectRoot, workspaceRoot };
 }
 
 function commandExists(command: string): boolean {
@@ -51920,7 +52002,7 @@ async function executePlan(
     )
       throw error;
     const cause = error instanceof Error ? error.message : String(error);
-    throw new CliExecutionError(`Failed while running ${plan.label}.`, {
+    throw new CliExecutionError(commandFailedMessage(plan.label), {
       cause,
       mode: connection.mode,
       projectRoot: connection.projectRoot,
@@ -51932,7 +52014,7 @@ async function executePlan(
           ? "Clone into another folder: add --name <dir> (a new folder name) or --path <folder> (where it goes)."
           : connection.mode === "desktop-socket"
           ? `Check ${BRAND.NAME} desktop logs or retry with --headless if the workflow does not need UI-owned state.`
-          : `Run daex doctor --json to inspect local project readiness, or start ${BRAND.NAME} desktop and retry with --socket.`,
+          : COMMAND_FAILED_NEXT_ACTION,
     });
   } finally {
     await connection.close();
@@ -53588,52 +53670,6 @@ function wantsTextErrorOutput(argv: readonly string[]): boolean {
   } catch {
     return false;
   }
-}
-
-/** Formats safe human-readable recovery fields from error `details` for `--text` mode without internal `frames`. */
-function formatTextErrorRecoveryLines(errorMessage: string, details: unknown): string[] {
-  if (!isRecord(details)) return [];
-  const lines: string[] = [];
-  const seen = new Set<string>([errorMessage.trim()]);
-  const pushLine = (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    if (errorMessage.includes(trimmed)) return;
-    seen.add(trimmed);
-    lines.push(trimmed);
-  };
-  if (typeof details.cause === "string" && details.cause.trim()) {
-    pushLine(details.cause);
-  }
-  if (typeof details.hint === "string" && details.hint.trim()) {
-    pushLine(details.hint);
-  }
-  if (typeof details.nextAction === "string" && details.nextAction.trim()) {
-    pushLine(details.nextAction);
-  }
-  const sessionId = typeof details.sessionId === "string" ? details.sessionId.trim()
-    : typeof details.chatSessionId === "string" ? details.chatSessionId.trim() : "";
-  if (sessionId && !lines.some((line) => line.includes(sessionId))) {
-    pushLine(`Session ID: ${sessionId}`);
-  }
-  if (Array.isArray(details.availableLanes) && details.availableLanes.length > 0) {
-    const laneNames = details.availableLanes
-      .map((item) => {
-        if (typeof item === "string") return item.trim();
-        if (isRecord(item)) {
-          const id = typeof item.id === "string" ? item.id.trim() : "";
-          const name = typeof item.name === "string" ? item.name.trim() : "";
-          if (name && id && name !== id) return `${name} (${id})`;
-          return name || id;
-        }
-        return "";
-      })
-      .filter(Boolean);
-    if (laneNames.length > 0) {
-      pushLine(`Available lanes: ${laneNames.join(", ")}`);
-    }
-  }
-  return lines;
 }
 
 /**

@@ -542,6 +542,9 @@ Pull requests
     $ daex prs cleanup-branch <pr> --delete-remote-branch
                                                     Delete a merged/closed PR's branch (local too, unless --keep-local)
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
+                                                    checks, comments, view, reply and resolve-thread: without <pr>,
+                                                    the PR of your lane (or --lane <lane>), when it is on the
+                                                    lane's current branch
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
     $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
     $ daex prs comment <pr> --body-file <temp>/reply.md
@@ -574,7 +577,7 @@ Pull requests
     $ daex prs unwatch [<pr>] [--chat <id>]  Stop watching. <pr> is a DAEX PR id, a PR number, or a PR URL; without it, all of the chat's watches stop
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a DAEX PR id (from 'daex prs list'), not a GitHub number or URL
-    $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
+    $ daex prs resolve-thread [<pr>] --thread <id>  Resolve a review thread
     $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
     $ daex prs labels remove <pr> bug,ui           Remove only these labels (alias rm)
     $ daex prs labels set <pr> ready-to-merge       Replace every label
@@ -2341,6 +2344,8 @@ App Control
     $ daex app-control clear --selector "#name"
     $ daex app-control type "hello" --text         Type into the focused element
     $ daex app-control press --key Enter           Alias: key
+    $ daex app-control scroll --down 600           Scroll the middle of the window (--up/--left/--right <px>)
+    $ daex app-control scroll --selector ".sidebar" --down 400  Scroll the panel around an element
     $ daex app-control scroll --x 120 --y 420 --delta-y 600
     $ daex app-control wait --text-match "Saved" --timeout-ms 8000
     $ daex app-control wait --load-state network-idle
@@ -2547,6 +2552,7 @@ DAEX browser
     $ daex browser open localhost:3000/login --isolated --text
     $ daex browser open localhost:3000/login --profile viewer --text
     $ daex browser open https://example.com --no-panel
+    $ daex browser open localhost:5173 --background --keep-rendering --text  Keep drawing while hidden
     $ daex browser new-tab --url https://example.com
     $ daex browser switch --tab <tab-id>
     $ daex browser close --tab <tab-id>

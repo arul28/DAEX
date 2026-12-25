@@ -21,6 +21,8 @@ daex proof review <id> --text
 daex proof rm <stale-id> --text
 ```
 
+`PROOF_DUPLICATE` on a file **you freshly captured and already filed in this chat or lane**: run `daex proof attach <file> --caption "..." --reuse --text` to get its `cite:` line again. Never use `--reuse` for stale proof; another chat's proof stays refused.
+
 ```proof-compare
 before: <artifact-id> Previous state
 after: <artifact-id> Current state
