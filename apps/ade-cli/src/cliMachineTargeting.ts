@@ -848,6 +848,9 @@ export function wakeProgressLine(progress: unknown): string | null {
   return null;
 }
 
+/** A cloud runner that isn't ready this soon is started or woken: the command says what it waits for. */
+const CLOUD_RUNNER_SAY_WAIT_AFTER_MS = 2_000;
+
 /** How often a long call to another machine says it is still waiting. */
 const REMOTE_WAIT_PROGRESS_EVERY_MS = 30_000;
 
@@ -904,7 +907,7 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
     try {
       return machineCallStartsComputer(step.method, step.params({}));
     } catch {
-      return false;
+      return true;
     }
   });
 }
@@ -2569,6 +2572,12 @@ export async function ensureCloudRunnerTarget(
       };
     }
 
+    // A runner that is awake answers at once. A start or a wake can ask the person first, on a card in the chat.
+    const slow = setTimeout(() => {
+      process.stderr.write(
+        `· Getting this chat's ${BRAND.CLOUD_NAME} runner ready. If a card in the chat asks for approval, this command waits for the answer (up to 5 minutes).\n`,
+      );
+    }, CLOUD_RUNNER_SAY_WAIT_AFTER_MS);
     const answer = await client.request("cloud.call", {
       action: "runner_ensure",
       args: {
@@ -2578,7 +2587,7 @@ export async function ensureCloudRunnerTarget(
         // Whose pick covers the start: "Where should iPhone work run?" and its siblings.
         ...(deviceKind === "ios" || deviceKind === "android" ? { deviceKind } : os === "mac" && deviceKind ? { deviceKind: "mac" } : {}),
       },
-    });
+    }).finally(() => clearTimeout(slow));
     const payload = isRecord(answer) && isRecord(answer.result) ? answer.result : answer;
     const runner = isRecord(payload) ? payload : null;
     const machineKey = runner ? asString(runner.machineKey) : null;

@@ -970,7 +970,7 @@ import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyD
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
-import { createSyncRemoteUse } from "./services/power/syncRemoteUse";
+import { createSyncRemoteUse, rpcUseName } from "./services/power/syncRemoteUse";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
@@ -11918,6 +11918,7 @@ function buildGitPlan(args: string[]): CliPlan {
           {
             key: "result",
             method: "ade/actions/call",
+            calls: { name: toolName },
             params: (values) => {
               const selection = resolveStashSelectionForCli(values.stashes, stashRef, stashOid);
               return {
@@ -14882,6 +14883,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         key: "result",
         method: "ade/actions/call",
         unwrapToolResult: true,
+        calls: { name: "run_ade_action", domain: "chat", action: "respondToInput" },
         params: (values) => {
           const { itemId, decision, answers, responseText } = resolve(values);
           return {
@@ -37186,7 +37188,7 @@ async function runServe(
               ? (ranOk ? options.noteUse(outcome!) : false)
               : options.noteUse;
           if (shouldNoteUse) {
-            void cloudKeepAwake.noteUse().catch((error: unknown) => {
+            void cloudKeepAwake.noteUse(reason).catch((error: unknown) => {
               headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
             });
           }
@@ -40099,7 +40101,7 @@ async function runServe(
       // Noted before the door below: during the idle sleep's last look, before its ask, the use
       // ends the freeze at once (`cloudKeepAwake.ts`), so this work goes ahead and the computer
       // stays awake. A chat's own cleanup at its turn's end is not use.
-      if (useKind === "work" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) void keepAwake.noteUse();
+      if (useKind === "work" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) void keepAwake.noteUse(rpcUseName(request.method, request.params));
       if (remoteWork || toolWrite || personalWrite) {
         // The server deletes this computer next, or it goes to sleep and asked for it already
         // (`cloudDeleteFreeze.ts`): work that came now would be lost with it, or land after the

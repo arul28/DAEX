@@ -111,6 +111,27 @@ export function readSharedProcChildren(): ProcChildren {
   return sharedTable.children;
 }
 
+type PtyForeground = { atPrompt: boolean; name: string | null; args: string[] | null };
+
+const PROMPT_SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+
+/**
+ * Whether a terminal's own process is one command (`bash -c "npm test"`, `node build.js`: a run on a borrowed
+ * computer) and not a shell to type at. Such a command holds the terminal's foreground from its start to its
+ * end, exactly as a shell at its prompt does, so the process groups can't tell them apart.
+ */
+function isOneCommand(args: readonly string[] | null | undefined): boolean {
+  if (!args?.length) return false;
+  if (!PROMPT_SHELLS.has(path.basename(args[0]!).replace(/^-/, ""))) return true;
+  return args.slice(1).some((arg) => /^-[A-Za-z]*c$/.test(arg));
+}
+
+/** The foreground of a terminal that runs one command: what its `bash -c` started, else its own process. */
+function oneCommandForeground(own: { name: string; args: string[] | null }, child: { name: string; args: string[] | null } | null): PtyForeground {
+  const running = PROMPT_SHELLS.has(own.name) && child ? child : own;
+  return { atPrompt: false, name: running.name || null, args: running.args };
+}
+
 /**
  * Resolves a macOS shell's foreground state from a parsed `ps` snapshot:
  * at prompt when its tty foreground pgrp matches its own pgrp (or it has no
@@ -119,9 +140,11 @@ export function readSharedProcChildren(): ProcChildren {
 export function readDarwinPtyForeground(
   pid: number,
   snapshot: { children: ProcChildren; byPid: Map<number, DarwinProcEntry> },
-): { atPrompt: boolean; name: string | null; args: string[] | null } | null {
+): PtyForeground | null {
   const self = snapshot.byPid.get(pid);
   if (!self) return null;
+  const running = (snapshot.children.get(pid) ?? []).filter((child) => !child.state.startsWith("Z"));
+  if (isOneCommand(self.args)) return oneCommandForeground(self, running[0] ? { name: running[0].name, args: running[0].args ?? null } : null);
   if (Number.isFinite(self.pgid) && Number.isFinite(self.tpgid) && self.tpgid > 0) {
     if (self.tpgid === self.pgid) return { atPrompt: true, name: null, args: null };
     let fg: DarwinProcEntry | null = null;
@@ -134,7 +157,6 @@ export function readDarwinPtyForeground(
     if (fg) return { atPrompt: false, name: fg.name || null, args: fg.args };
     return { atPrompt: false, name: null, args: null };
   }
-  const running = (snapshot.children.get(pid) ?? []).filter((child) => !child.state.startsWith("Z"));
   return running.length === 0
     ? { atPrompt: true, name: null, args: null }
     : { atPrompt: false, name: running[0]!.name || null, args: running[0]!.args ?? null };
@@ -148,7 +170,7 @@ export function readDarwinPtyForeground(
  * fields in `/proc`, so there the shell's own children answer. Null when the
  * OS cannot answer at all.
  */
-export function readPtyForeground(pid: number, children: () => ProcChildren): { atPrompt: boolean; name: string | null; args: string[] | null } | null {
+export function readPtyForeground(pid: number, children: () => ProcChildren): PtyForeground | null {
   if (process.platform === "darwin") {
     try {
       const table = children();
@@ -163,6 +185,11 @@ export function readPtyForeground(pid: number, children: () => ProcChildren): { 
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
     // "pid (comm) state ppid pgrp session tty_nr tpgid …"; comm may hold spaces.
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const own = { name: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")), args: readArgs(pid) };
+    if (isOneCommand(own.args)) {
+      const child = (children().get(pid) ?? []).find((entry) => entry.state !== "Z");
+      return oneCommandForeground(own, child ? { name: child.name, args: readArgs(child.pid) } : null);
+    }
     const pgrp = Number(fields[2]);
     const tpgid = Number(fields[5]);
     if (Number.isFinite(pgrp) && Number.isFinite(tpgid) && tpgid > 0) {

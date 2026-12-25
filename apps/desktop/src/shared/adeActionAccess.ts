@@ -1082,10 +1082,13 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "proxy.status",
   "proxy.stop",
   "proxy.setDisabled",
+  "lane.proxyStop",
   // PR passive refreshes / syncs
   "pr.refresh",
   "pr.syncLanePr",
   "pr.syncGithubStacks",
+  // GitHub's own events, passed on by a desktop
+  "pr.ingestGithubWebhook",
   // Chat attachments, metadata, cleanup, stops, and dismissals (drafts are explicit scheduled sends and stay waking)
   "chat.ensureCtoSession",
   "chat.releaseChatRuntime",
@@ -1109,6 +1112,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.stopTask",
   "chat.interrupt",
   "chat.interruptWithQueueMode",
+  "chat.cancelSteer",
+  "chat.cancelDispatchedSteer",
   "chat.killDroidWorker",
   "chat.terminateCodexBackgroundTerminal",
   "chat.stopCodexRealtime",
@@ -1159,8 +1164,10 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "computer_use_artifacts.ingestSceneSnapshot",
   "computer_use_artifacts.pruneBrokenArtifacts",
   "computer_use_artifacts.updateArtifactReview",
-  // Cloud iPhone stop / keepAlive must never wake a sleeping computer
+  // Cloud iPhone stops / keepAlive must never wake a sleeping computer
   "cloud_phone.stop",
+  "cloud_phone.tunnelStop",
+  "cloud_phone.expoStop",
   "cloud_phone.keepAlive",
   // Simulator / Desktop / Emulator / App Control / Browser passive UI, stops, releases
   "ios_simulator.deviceStop",
@@ -1173,7 +1180,11 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ios_simulator.renderAck",
   "ios_simulator.renderComplete",
   "ios_simulator.windowLayout",
+  "ios_simulator.expoPreviewStop",
+  "ios_simulator.expoTunnelStop",
   "mac_desktop.stop",
+  "mac_desktop.stopRecording",
+  "mac_desktop.unwatch",
   "mac_desktop.releaseWindow",
   "mac_desktop.returnControl",
   "mac_desktop.recheckPermissions",
@@ -1188,6 +1199,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "app_control.stop",
   "app_control.stopRecording",
   "app_control.minimizeWindow",
+  "copilot.stop",
+  "tests.stop",
   "built_in_browser.showPanel",
   "built_in_browser.setBounds",
   "built_in_browser.switchTab",

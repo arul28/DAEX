@@ -370,6 +370,9 @@ describe("ADE_ACTION_ACCESS", () => {
     ["attention", "reportPresence", null],
     ["work_tools", "noteWatching", null],
     ["cloud_phone", "stop", null],
+    ["tests", "stop", null],
+    // Asleep, a cancel that is not delivered leaves the timer to fire at the next wake.
+    ["chat", "cancelScheduledWork", "user_command"],
     ["built_in_browser", "switchTab", null],
     ["layout", "set", null],
     ["cloud", "sleep", null],

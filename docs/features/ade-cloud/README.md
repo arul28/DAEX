@@ -2963,7 +2963,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   or update waits for a watched terminal as for a running command. On macOS
   DAEX Cloud Macs, `procForeground.ts` parses `/bin/ps` (`tpgid`/`pgid` and
   child processes) so idle shells at their prompt report `atPrompt: true`
-  instead of staying busy for 60 minutes. Consecutive `readBusy()` errors are
+  instead of staying busy for 60 minutes. A terminal whose own process is one
+  command (`daex shell start --machine cloud -- npm test`) has no prompt and is
+  busy until it ends, or for 60 silent minutes (`isOneCommand`). Consecutive `readBusy()` errors are
   capped at 3 (`CLOUD_READ_BUSY_MAX_CONSECUTIVE_ERRORS`) and unreadable Cloud
   iPhone checks are capped at 5 minutes (`awakeUnreadableSince`) so broken
   readers cannot hold a computer billing indefinitely.
