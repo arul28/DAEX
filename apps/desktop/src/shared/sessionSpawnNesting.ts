@@ -11,7 +11,7 @@ import {
   sessionTurnStallMs,
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
-import { isHiddenFromWork, type TerminalSessionSummary } from "./types/sessions";
+import { isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
 import { isLeadSession } from "./lead";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
@@ -122,6 +122,11 @@ export function isChatToolType(toolType: string | null | undefined): boolean {
 /** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
 export function isLiveChatToolType(toolType: string | null | undefined): boolean {
   return isChatToolType(toolType) && toolType !== "t3-chat";
+}
+
+/** Agent chats and tracked agent CLIs; plain shells are not agents. */
+export function isWorkAgentSession(session: Pick<TerminalSessionSummary, "toolType">): boolean {
+  return isChatToolType(session.toolType) || isTrackedAgentCliToolType(session.toolType);
 }
 
 /** What a session is, in the words lane surfaces use: an agent chat, an agent CLI in a terminal, or a shell. */

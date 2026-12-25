@@ -1,3 +1,4 @@
+import { AdeExpectedError } from "./expectedError";
 import { compareTextNatural } from "./formatting";
 import { compareBySortMode, compareDescNullsLast, type WorkLaneSortMode } from "./workSort";
 import type { PrSummary } from "./types/prs";
@@ -202,6 +203,21 @@ export function normalizeSessionWorkGroup(raw: unknown): SessionWorkGroup | null
     ...(icon ? { icon } : {}),
     ...(color ? { color } : {}),
   };
+}
+
+/**
+ * The `workGroup` a caller sent with a new chat: a group, `null` to leave the
+ * chat ungrouped (its parent's group is not inherited), or `undefined` when the
+ * caller said nothing. A malformed value is refused, never dropped: a dropped
+ * one would put the chat in its parent's group.
+ */
+export function readRequestedWorkGroup(raw: unknown): SessionWorkGroup | null | undefined {
+  if (raw === undefined || raw === null) return raw;
+  const group = normalizeSessionWorkGroup(raw);
+  if (!group) {
+    throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
+  }
+  return group;
 }
 
 /** The group as it leaves this machine for the account: its name without secrets, like a chat's title. */

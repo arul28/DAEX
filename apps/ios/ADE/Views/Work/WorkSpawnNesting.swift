@@ -18,9 +18,12 @@ struct WorkSpawnNestingIndex: Equatable {
   )
 }
 
-/// Whether a child subagent still keeps its parent's work open: mid-turn,
-/// stale, or parked on a pending scheduled wake. Archived, snoozed, settled,
-/// finished, or failed children do not. Mirrors desktop `subagentKeepsParentBusy`.
+/// Whether a child subagent still keeps its parent's work open: mid-turn (not
+/// stalled) or parked on a pending scheduled wake. Archived, snoozed, settled,
+/// stale, turn-stalled (without a pending wake), finished, or failed children
+/// do not — a stale or dead child must not lift a resting cross-lane or
+/// cross-machine parent into Waiting and bury the parent/group in Working.
+/// Mirrors desktop `subagentKeepsParentBusy`.
 private func workSubagentKeepsParentBusy(
   _ child: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
@@ -37,12 +40,19 @@ private func workSubagentKeepsParentBusy(
     summary: summary,
     now: now
   ).phase
+  let effectiveNextWakeAt = workEffectiveNextWakeAt(session: child, summary: summary)
   switch phase {
-  case .starting, .running, .stale:
-    return true
+  case .starting, .running:
+    let stalled = workTurnIsStalled(
+      currentTurnStartedAt: summary?.currentTurnStartedAt ?? child.currentTurnStartedAt,
+      lastActivityAt: summary?.lastActivityAt ?? child.lastActivityAt,
+      turnOpenWorkCount: workEffectiveTurnOpenWorkCount(session: child, summary: summary),
+      now: now
+    )
+    return !stalled || workScheduledWakeIsPending(effectiveNextWakeAt, now: now)
   case .ready, .idle:
-    return workScheduledWakeIsPending(summary?.nextWakeAt, now: now)
-  case .needsYou, .failed, .stopped, .ended, .settled:
+    return workScheduledWakeIsPending(effectiveNextWakeAt, now: now)
+  case .stale, .needsYou, .failed, .stopped, .ended, .settled:
     return false
   }
 }
@@ -66,38 +76,6 @@ func workUnwrappedLauncherSessionId(
     }
   }
   return nil
-}
-
-/// Root parents whose same-lane nested subagents still keep them busy.
-/// Mirrors desktop `parentsWithBusySubagents`; the nesting index owns lineage
-/// validation and grandchild flattening, while this predicate owns liveness.
-func workBusySubagentParentIds(
-  sessions: [TerminalSessionSummary],
-  chatSummaries: [String: AgentChatSessionSummary],
-  archivedSessionIds: Set<String> = [],
-  nesting: WorkSpawnNestingIndex? = nil,
-  now: Date
-) -> Set<String> {
-  let resolvedNesting = nesting ?? workIndexNestedSubagents(
-    sessions: sessions,
-    chatSummaries: chatSummaries,
-    now: now,
-    visibleParentIds: Set(sessions.map(\.id))
-  )
-  var parents: Set<String> = []
-  for (rootParentId, children) in resolvedNesting.childrenByRootParentId {
-    for child in children {
-      if workSubagentKeepsParentBusy(
-        child,
-        summary: chatSummaries[child.id],
-        archivedSessionIds: archivedSessionIds,
-        now: now
-      ) {
-        parents.insert(rootParentId)
-      }
-    }
-  }
-  return parents
 }
 
 /// Chats kept busy by at least one live `spawnKind == .subagent` across
@@ -144,9 +122,10 @@ func workParentsWithAnyBusySubagents(
     }
     if let launcherId, launcherId != session.id,
        let launcher = byId[launcherId],
-       isWorkChatToolType(launcher.toolType),
-       !(chatSummaries[launcherId]?.awaitingOwnWorkAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
-      parents.insert(launcher.id)
+       isWorkChatToolType(launcher.toolType) {
+      if workEffectiveAwaitingOwnWork(session: launcher, summary: chatSummaries[launcherId]) {
+        parents.insert(launcher.id)
+      }
     }
   }
   return parents
@@ -560,6 +539,7 @@ func workNestedSubagentMarks(
   sessions: [TerminalSessionSummary] = [],
   chatSummaries: [String: AgentChatSessionSummary],
   onlyParentIds: Set<String>? = nil,
+  excludingChildIds: Set<String> = [],
   now: Date
 ) -> [String: WorkNestedSubagentMark] {
   if let onlyParentIds, onlyParentIds.isEmpty { return [:] }
@@ -577,7 +557,10 @@ func workNestedSubagentMarks(
   }
   var marks: [String: WorkNestedSubagentMark] = [:]
   for parentId in parentIds {
-    let children = index.childrenByRootParentId[parentId] ?? []
+    let rawChildren = index.childrenByRootParentId[parentId] ?? []
+    let children = excludingChildIds.isEmpty
+      ? rawChildren
+      : rawChildren.filter { !excludingChildIds.contains($0.id) }
     let hostSettled = hostSettledCountByParentId[parentId] ?? 0
     if children.isEmpty && hostSettled == 0 { continue }
     var inListSettled = 0

@@ -23,7 +23,7 @@ import {
   isUnsupportedAdeActionError,
   parseCodedErrorMessage,
 } from "../../../../shared/codedError";
-import { toQueuedMessage } from "../../../../shared/chatLaunch";
+import { isChatLaunchAlreadyStartedMessage, toQueuedMessage } from "../../../../shared/chatLaunch";
 import { remoteProjectBindingKey } from "../../../../shared/projectIdentity";
 import type { RemoteRuntimeTarget } from "../../../../shared/types/remoteRuntime";
 import type { CopyOpenTarget } from "../../projects/projectCopies";
@@ -417,7 +417,7 @@ function restoreRequestFor(
 
 /** The host refuses because the agent is already running. The launch stays. */
 function cancelWasRefused(error: unknown): boolean {
-  return /already started/i.test(extractError(error));
+  return isChatLaunchAlreadyStartedMessage(extractError(error));
 }
 
 /**

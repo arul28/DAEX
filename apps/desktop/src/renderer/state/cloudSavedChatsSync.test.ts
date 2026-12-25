@@ -584,6 +584,15 @@ describe("settling a saved cloud chat with no live computer", () => {
     // A computer removed from the connections does not read as online again.
     noteCloudConnectionStates([]);
     expect(machineOnline("target-active-cloud")).toBe(false);
+    // Nor does one that was removed before this window's first snapshot. Until that snapshot, nothing is known.
+    noteCloudConnectionStates(null);
+    noteCloudConnectionStates([], undefined, false);
+    expect(machineOnline("target-active-cloud")).toBe(true);
+    noteCloudConnectionStates([]);
+    expect(machineOnline("target-active-cloud")).toBe(false);
+    // A window that stopped listening knows no more what is paired.
+    noteCloudConnectionStates([], undefined, false);
+    expect(machineOnline("target-active-cloud")).toBe(true);
     noteCloudConnectionStates([activeConn as never]);
 
     // A synthetic `cloud-saved:` active tab and a deleted computer are always at rest.

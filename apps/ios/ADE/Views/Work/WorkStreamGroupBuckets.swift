@@ -45,6 +45,8 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   var needsYouCount: Int
   var workingCount: Int
   var failedCount: Int
+  var doneCount: Int = 0
+  var hasPinnedLane: Bool = false
   let shelf: WorkStreamGroupShelf
 
   /// Every member is snoozed, settled or archived, so the group sits inside the
@@ -58,7 +60,7 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   var displayCount: Int { liveMemberCount > 0 ? liveMemberCount : members.count }
 
   /// One line of context for a collapsed header: what is in there that wants a
-  /// person, without opening the group.
+  /// person, or how many finished chats sit alongside running work.
   var collapsedDetail: String? {
     var parts: [String] = []
     if needsYouCount > 0 {
@@ -69,6 +71,9 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
     }
     if workingCount > 0 {
       parts.append("\(workingCount) working")
+    }
+    if doneCount > 0 && (shelf == .working || workingCount > 0) {
+      parts.append("\(doneCount) done")
     }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
@@ -93,6 +98,8 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
     copy.needsYouCount = fresh.needsYouCount
     copy.workingCount = fresh.workingCount
     copy.failedCount = fresh.failedCount
+    copy.doneCount = fresh.doneCount
+    copy.hasPinnedLane = fresh.hasPinnedLane
     return copy
   }
 
@@ -119,6 +126,8 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
       && lhs.needsYouCount == rhs.needsYouCount
       && lhs.workingCount == rhs.workingCount
       && lhs.failedCount == rhs.failedCount
+      && lhs.doneCount == rhs.doneCount
+      && lhs.hasPinnedLane == rhs.hasPinnedLane
   }
 }
 
@@ -202,6 +211,20 @@ private func compareWorkStreamClusterSession(_ lhs: TerminalSessionSummary, _ rh
   return lhs.id < rhs.id
 }
 
+/// Workstream Group build output plus the unfiltered live/folded group keys
+/// needed to track return-float when a group leaves the Working shelf.
+struct WorkStreamGroupBuildResult {
+  let buckets: [WorkStreamGroupBucket]
+  let foldedGroupKeys: Set<String>
+  let presentLiveGroupKeys: Set<String>
+
+  static let empty = WorkStreamGroupBuildResult(
+    buckets: [],
+    foldedGroupKeys: [],
+    presentLiveGroupKeys: []
+  )
+}
+
 /// Collect Workstream Groups out of the visible Work roster.
 ///
 /// Mirrors desktop's `workGroupBuckets` across all four shelves (`active`,
@@ -229,10 +252,49 @@ func buildWorkStreamGroupBuckets(
   sortMode: WorkLaneSortMode = .created,
   now: Date = Date()
 ) -> [WorkStreamGroupBucket] {
+  buildWorkStreamGroupBucketsWithFocus(
+    sessions: sessions,
+    allSessions: allSessions,
+    chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
+    lanesById: lanesById,
+    showingArchived: showingArchived,
+    foldBusyLanes: foldBusyLanes,
+    busySubagentParentIds: busySubagentParentIds,
+    seenAtBySessionId: seenAtBySessionId,
+    pinnedLaneIds: pinnedLaneIds,
+    unfilteredNesting: unfilteredNesting,
+    unfilteredShells: unfilteredShells,
+    shelfLeadIds: shelfLeadIds,
+    sortMode: sortMode,
+    now: now
+  ).buckets
+}
+
+func buildWorkStreamGroupBucketsWithFocus(
+  sessions: [TerminalSessionSummary],
+  allSessions: [TerminalSessionSummary]? = nil,
+  chatSummaries: [String: AgentChatSessionSummary],
+  archivedSessionIds: Set<String>,
+  lanesById: [String: LaneSummary] = [:],
+  showingArchived: Bool = false,
+  foldBusyLanes: Bool = false,
+  busySubagentParentIds: Set<String>? = nil,
+  seenAtBySessionId: [String: Date] = [:],
+  pinnedLaneIds: Set<String> = [],
+  unfilteredNesting: WorkSpawnNestingIndex? = nil,
+  unfilteredShells: WorkAttachedShellFiling? = nil,
+  /// Leads on the top Leads shelf: still edited and dissolved with their group,
+  /// but never deciding its shelf or its place.
+  shelfLeadIds: Set<String> = [],
+  sortMode: WorkLaneSortMode = .created,
+  now: Date = Date()
+) -> WorkStreamGroupBuildResult {
   let unfiltered = allSessions ?? sessions
-  guard unfiltered.contains(where: { $0.workGroup != nil }) else { return [] }
+  guard unfiltered.contains(where: { $0.workGroup != nil }) else { return .empty }
 
   struct SessionFocusEval {
+    let focus: WorkRowFocus?
     let rowHoldsOut: Bool
     let isRunning: Bool
     var isWaiting: Bool
@@ -257,6 +319,7 @@ func buildWorkStreamGroupBuckets(
     var needsYouCount = 0
     var workingCount = 0
     var failedCount = 0
+    var doneCount = 0
     var createdAt: Date?
     var latestActivityAt: Date?
   }
@@ -312,7 +375,6 @@ func buildWorkStreamGroupBuckets(
       session: child,
       summary: chatSummaries[child.id],
       archived: isArchived(child),
-      laneWaiting: false,
       seen: true,
       now: now
     )?.holdsOut == true
@@ -347,15 +409,12 @@ func buildWorkStreamGroupBuckets(
       session: session,
       summary: summary,
       archived: false,
-      laneWaiting: false,
-      seen: true,
+      seen: workIsRowSeen(session: session, seenAt: seenAtBySessionId[session.id]),
       now: now
     ) {
-      // Groups match desktop's "Done is not a request": unseen failures hold out,
-      // while unseen clean finishes/stopped/ended rows do not block folding.
-      let unseenFailed = focus.failed
-        && !workIsRowSeen(session: session, seenAt: seenAtBySessionId[session.id])
-      let rowHoldsOut = focus.holdsOut || unseenFailed || anyNestedHoldsOut
+      // Uses the one shared `workRowFocus` rule ("Done is not a request"):
+      // unseen failures hold out, while clean finishes/stopped/ended rows do not.
+      let rowHoldsOut = focus.holdsOut || anyNestedHoldsOut
       let isRunning = !rowHoldsOut
         && isAgent
         && focus.status == .working
@@ -365,6 +424,7 @@ func buildWorkStreamGroupBuckets(
         && (focus.status == .waiting
           || (focus.resting && effectiveBusySubagentParentIds.contains(session.id)))
       eval = SessionFocusEval(
+        focus: focus,
         rowHoldsOut: rowHoldsOut,
         isRunning: isRunning,
         isWaiting: isWaiting,
@@ -375,6 +435,7 @@ func buildWorkStreamGroupBuckets(
       // A pinned `.settled` chat stays live (`keepsSettledInLane: session.pinned`),
       // keeping its group out of the Settled shelf without counting as busy.
       eval = SessionFocusEval(
+        focus: nil,
         rowHoldsOut: anyNestedHoldsOut,
         isRunning: false,
         isWaiting: false,
@@ -406,7 +467,7 @@ func buildWorkStreamGroupBuckets(
         guard var eval = evalBySessionId[session.id],
               !eval.rowHoldsOut, !eval.isRunning, !eval.isWaiting,
               eval.isAgent, eval.isResting,
-              !(chatSummaries[session.id]?.awaitingOwnWorkAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+              workEffectiveAwaitingOwnWork(session: session, summary: chatSummaries[session.id]),
               busyLauncherIds.contains(session.id)
         else { continue }
         eval.isWaiting = true
@@ -523,6 +584,8 @@ func buildWorkStreamGroupBuckets(
           summary: summary,
           now: now
         )
+        let isWorkingByPrWatch = summary?.activePrWatch != nil
+          && (canonical.phase == .ready || canonical.phase == .idle)
         switch canonical.phase {
         case .needsYou:
           builder.needsYouCount += 1
@@ -531,11 +594,20 @@ func buildWorkStreamGroupBuckets(
         case .running, .starting:
           builder.workingCount += 1
         default:
-          break
-        }
-        if summary?.activePrWatch != nil,
-           canonical.phase == .ready || canonical.phase == .idle {
-          builder.workingCount += 1
+          if isWorkingByPrWatch {
+            builder.workingCount += 1
+          } else if isWorkAgentToolType(session.toolType),
+                    let eval = evalBySessionId[session.id],
+                    !eval.isWaiting,
+                    !(workUnwrappedLauncherSessionId(session, summary: summary)
+                      .map { $0 != session.id && busySessionIds.contains($0) } ?? false),
+                    let focus = eval.focus,
+                    focus.status == .done,
+                    !focus.failed,
+                    !focus.missedWake,
+                    !(focus.resting && effectiveBusySubagentParentIds.contains(session.id)) {
+            builder.doneCount += 1
+          }
         }
       }
     }
@@ -553,7 +625,18 @@ func buildWorkStreamGroupBuckets(
     byKey[key] = builder
   }
 
-  return byKey.values
+  var foldedGroupKeys: Set<String> = []
+  var presentLiveGroupKeys: Set<String> = []
+  if !showingArchived {
+    for (key, rollup) in focusByKey where rollup.hasUnfilteredLive {
+      presentLiveGroupKeys.insert(key)
+      if foldBusyLanes && rollup.busyCount > 0 && !rollup.anyHoldsOut {
+        foldedGroupKeys.insert(key)
+      }
+    }
+  }
+
+  let buckets = byKey.values
     .map { builder -> BucketSortEntry in
       let key = workGroupKey(builder.group)
       let everyone = allIdsByKey[key]
@@ -571,25 +654,35 @@ func buildWorkStreamGroupBuckets(
       let createdAt = maxWorkStreamDate(unfilteredCreatedAtByKey[key], builder.createdAt)
       let latestActivityAt = maxWorkStreamDate(unfilteredLatestActivityByKey[key], builder.latestActivityAt)
       let focus = focusByKey[key] ?? GroupFocusRollup()
-      let hasLive = !builder.live.isEmpty || focus.hasUnfilteredLive
       let shelf: WorkStreamGroupShelf
       if showingArchived {
         shelf = .active
-      } else if hasLive {
+      } else if !builder.live.isEmpty {
         shelf = (foldBusyLanes && focus.busyCount > 0 && !focus.anyHoldsOut) ? .working : .active
-      } else if focus.unfilteredSettledCount > focus.unfilteredSnoozedCount {
-        shelf = .settled
-      } else if focus.unfilteredSnoozedCount + focus.unfilteredSettledCount > 0 {
-        shelf = .snoozed
-      } else if sortedSettled.count > sortedSnoozed.count {
-        shelf = .settled
-      } else if sortedSnoozed.count + sortedSettled.count > 0 {
-        shelf = .snoozed
+      } else if !sortedSettled.isEmpty || !sortedSnoozed.isEmpty {
+        // When a filter (such as Status = Done/Waiting or a search) matches
+        // only quiet members of a group that also has filtered-out live chats,
+        // file the match under Settled/Snoozed — never under collapsed Working.
+        // Mirrors desktop `SessionListPane.tsx` (PR #3898).
+        let settledDominates: Bool
+        if !sortedSettled.isEmpty && sortedSnoozed.isEmpty {
+          settledDominates = true
+        } else if !sortedSnoozed.isEmpty && sortedSettled.isEmpty {
+          settledDominates = false
+        } else if focus.unfilteredSnoozedCount + focus.unfilteredSettledCount > 0 {
+          settledDominates = focus.unfilteredSettledCount > focus.unfilteredSnoozedCount
+        } else {
+          settledDominates = sortedSettled.count > sortedSnoozed.count
+        }
+        shelf = settledDominates ? .settled : .snoozed
       } else {
         shelf = .active
       }
       let allMemberIds = everyone.map { $0.sessionIds.sorted() }
         ?? orderedMembers.map(\.id).sorted()
+      let hasPinnedLane = showingArchived
+        ? pinnedAnyGroupKeys.contains(key)
+        : (focus.hasUnfilteredLive ? pinnedLiveGroupKeys.contains(key) : pinnedAnyGroupKeys.contains(key))
       let bucket = WorkStreamGroupBucket(
         canonicalKey: key,
         group: builder.group,
@@ -602,11 +695,10 @@ func buildWorkStreamGroupBuckets(
         needsYouCount: builder.needsYouCount,
         workingCount: builder.workingCount,
         failedCount: builder.failedCount,
+        doneCount: builder.doneCount,
+        hasPinnedLane: hasPinnedLane,
         shelf: shelf
       )
-      let hasPinnedLane = showingArchived
-        ? pinnedAnyGroupKeys.contains(key)
-        : (focus.hasUnfilteredLive ? pinnedLiveGroupKeys.contains(key) : pinnedAnyGroupKeys.contains(key))
       return BucketSortEntry(
         bucket: bucket,
         hasPinnedLane: hasPinnedLane,
@@ -644,6 +736,11 @@ func buildWorkStreamGroupBuckets(
       return lhs.bucket.canonicalKey < rhs.bucket.canonicalKey
     }
     .map(\.bucket)
+  return WorkStreamGroupBuildResult(
+    buckets: buckets,
+    foldedGroupKeys: foldedGroupKeys,
+    presentLiveGroupKeys: presentLiveGroupKeys
+  )
 }
 
 /// Cluster a group's live members by lane in stable, deterministic order:

@@ -145,6 +145,11 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
   presents local/remote lane and DAEX Cloud computer cleanup controls; **Save as Scout**
   graduates a Lead via `adoptChatAsBot` while re-parenting live children.
+- **Person-only creation:** Only person-initiated starts may create a Lead; local paths
+  reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
+  in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,
+  `withCloudParentGrant`, `cloudBootLaunch.ts`) strip `lead` via `withoutLeadConfig` for agent,
+  CTO, automation, and CLI callers.
 
 ## Wait for an event
 

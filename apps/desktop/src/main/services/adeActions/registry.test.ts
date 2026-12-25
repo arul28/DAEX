@@ -1162,6 +1162,11 @@ describe("buildCloudChatApprovals Workstream Group planning", () => {
     expect(await diffRepo.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
       .toBeNull();
 
+    // A runtime with no repository of its own (personal chats, a plain folder) is refused too, also for its own chat.
+    const nonGitRuntime = makeApprovals(nonGitRoot, nonGitRoot);
+    expect(await nonGitRuntime.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toBeNull();
+
     // Non-git folder (e.g. personal chat state root located across scopes) is refused when launching a repo.
     const clearLocator = setCloudCardChatLocator(async (id) => (id === "chat_personal"
       ? {
