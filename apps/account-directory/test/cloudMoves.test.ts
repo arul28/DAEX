@@ -616,6 +616,19 @@ describe("one thing at a time on a computer", () => {
     expect(providerCalls(harness, /POST .*\/instances$/)).toEqual([]);
   });
 
+  it.each<[string, Response, number]>([
+    ["has a Scout the person moved onto it", Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: [{ botId: "scout-1", instanceId: null, machineKey: "MK_source" }] }] }), 409],
+    ["may have one, while the account can't say", Response.json({ ok: false }, { status: 503 }), 503],
+    ["has none", Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: [{ botId: "scout-1", instanceId: "elsewhere", machineKey: "mk_other" }] }] }), 201],
+  ])("an app's own move of a lane's computer to the other kind, which %s", async (_label, answer, status) => {
+    seedLarge(10);
+    harness.exec("update cloud_computers set disk_gb = 20");
+    Object.assign(harness.env, { PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "directory-secret", ACTIVITY_RELAY: { fetch: async () => answer } });
+
+    expect((await appMove()).status).toBe(status);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(status === 201 ? 1 : 0);
+  });
+
   it.each<[string, string, Row]>([
     ["freed", "free", { freeId: MOVE }],
     ["copied", "copy", { copyId: MOVE }],
@@ -962,6 +975,7 @@ describe("a move of a computer a Scout lives on", () => {
   it.each<[string, boolean]>([["once it took the Scout over", true], ["also when it never could", false]])("a new computer kept with the only copy gets the messages %s", async (_label, takes) => {
     seedHome();
     await copied();
+    harness.exec("update cloud_jobs set facts_json = json_set(facts_json, '$.projects', json(?))", '["/home/node/app"]');
     harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, INSTANCE);
     harness.net.instances.delete(INSTANCE);
     adopt = () => refused(true, "offline");
@@ -981,8 +995,12 @@ describe("a move of a computer a Scout lives on", () => {
     expect(harness.net.instances.get(TARGET)?.status).toBe("running");
     expect(queuedFor()).toEqual([{ instance_id: TARGET, state: "queued" }]);
     expect(asks(TARGET).at(-1)).toContain("--source-gone");
-    // Its DAEX goes on by itself with what the server stopped asking for: nothing else would move the home off a computer that is gone.
-    expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => command).filter((command) => command.includes(CLOUD_SCOUTS_TO_TAKE_FILE)).at(-1)).toMatch(/scouts-to-take\.json[^]*rm -f "\$ADE_HOME\/brain\.paused"/);
+    // Left there too, so its DAEX goes on by itself once the server stops asking: nothing else would move the home off a
+    // computer that is gone. After the projects, for the handoff takes their automations and wakes along.
+    const on = ran.filter(({ id }) => id === TARGET).map(({ command }) => command);
+    const left = on.find((command) => command.includes(CLOUD_SCOUTS_TO_TAKE_FILE))!;
+    expect(left).toMatch(/ade projects add '\/home\/node\/app'[^]*scouts-to-take\.json/);
+    expect(on.indexOf(left)).toBeLessThan(on.findIndex((command) => command.includes("--source-gone")));
   });
 
   it("deletes no computer that could still take the Scout over: its DAEX stops before the account is asked", async () => {
@@ -1043,6 +1061,23 @@ describe("a move of a computer a Scout lives on", () => {
     if (over) expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => /(touch|rm -f) "\$ADE_HOME\/brain\.paused"/.exec(command)?.[1]).filter(Boolean).at(-1)).toBe("rm -f");
   });
 
+  it("keeps both computers when the account never says that the Scout left the old one", async () => {
+    seedHome();
+    await copied();
+    const read = homes;
+    adopt = (id, from) => { goOver(id, from); homes = null; return `{"ok":true,"scouts":["${SCOUT}"],"warnings":[]}\nexit 0`; };
+    await drive("scouts_handoff");
+    await step();
+    expect([job().step, harness.net.instances.has(INSTANCE)]).toEqual(["scouts_handoff", true]);
+
+    clock += 16 * MINUTE;
+    await drive("end");
+
+    expect(await record()).toMatchObject({ state: "done", sourceDeleted: false });
+    expect([harness.net.instances.has(INSTANCE), harness.net.instances.has(TARGET), read!.map((home) => home.instanceId)]).toEqual([true, true, [TARGET]]);
+    expect(onSource('rm -f "$ADE_HOME/brain.paused"')).toBeGreaterThan(0);
+  });
+
   it("an old computer that couldn't be deleted is no longer the Scout's: its next start wakes the new one", async () => {
     seedHome();
     await copied();
@@ -1095,17 +1130,18 @@ describe("a move of a computer a Scout lives on", () => {
     expect(harness.net.instances.get(INSTANCE)?.status).toBe("running");
   });
 
-  it("stops nothing on the old computer when the new one's DAEX can't take a Scout", async () => {
+  // With as much room the old computer's save could start at once, beside the making of the new one: it stops the turns that run.
+  it.each([["less", 48], ["as much", 20]])("stops nothing on the old computer when the DAEX of a new one, with %s room, can't take a Scout", async (_label, diskGb) => {
     seedHome();
+    harness.exec("update cloud_computers set disk_gb = ? where instance_id = ?", diskGb, INSTANCE);
     await joined();
     updated(TARGET, "chat_queue");
     await drive("scouts_wake");
     clock += HOUR;
     await drive("end");
 
-    undone();
     expect((await record()).error).toContain("can't take a ");
-    expect(live()).toEqual([INSTANCE]);
+    expect([live(), harness.net.instances.get(INSTANCE)?.status, harness.net.instances.has(TARGET)]).toEqual([[INSTANCE], "running", false]);
     expect([onSource("ade cloud prepare-stop"), onSource('touch "$ADE_HOME/brain.paused"')]).toEqual([0, 0]);
   });
 });

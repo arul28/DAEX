@@ -2826,7 +2826,12 @@ scouts have their home there (`scoutFacts.ts`); no answer starts no move.
   feature (409 `computer_needs_update`; the new one's is read before anything on
   the old one stops). A start of the scout's computer and a move of it never run
   together: whichever comes second gets 409 `computer_busy`. An app that runs
-  the move itself (`moveFromInstanceId`) still gets 409 `bot_move_unsupported`.
+  the move itself (`moveFromInstanceId`) still gets 409 `bot_move_unsupported`,
+  also for a lane's computer that a scout was moved onto (503 while the account
+  can't say).
+- **The chats' save** never starts beside the making of the new computer, as it
+  does for other moves: it stops running turns, so the new DAEX must first have
+  said that it can take a scout.
 - **What goes** besides the home folder: `bots/` (the scouts' database with
   chats, routines and triggers, their memory, workspaces, `texting.json`,
   `bot-asks.json`) and each scout's browser profile without its caches. **What
@@ -2843,7 +2848,8 @@ scouts have their home there (`scoutFacts.ts`); no answer starts no move.
   scouts' homes in one upload the account confirms. A scout the person deleted or
   moved elsewhere meanwhile stays as they put it. Held messages are handed over
   after it, and `delete_source` runs only when the account names no live scout on
-  the old computer.
+  the old computer. When the account can't be read for 15 minutes, both computers
+  stay and the move says so.
 - **Undo.** Files that aren't whole, or a handoff that doesn't end, undo the
   move: homes never change before the check, and ones that did are taken back by
   the old computer, which still has every file, before the new one is deleted.
@@ -2852,7 +2858,7 @@ scouts have their home there (`scoutFacts.ts`); no answer starts no move.
   back keeps both computers and says so.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
   what arrived whole, and the rest from each scout's account copy
-  (`--source-gone`). The ask also stays on its disk
+  (`--source-gone`), its projects first. The ask also stays on its disk
   (`$ADE_HOME/cloud/scouts-to-take.json`): when the server stops asking after an
   hour, its DAEX goes on by itself, also after a restart, until the scouts live
   there. **It can't be deleted:** it is no longer the scout's
