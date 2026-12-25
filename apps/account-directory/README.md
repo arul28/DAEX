@@ -1910,11 +1910,16 @@ cost report. Its network rows (`cloud_free_ip_accounts`,
 `cloud_unverified_ip_accounts`) and its sign-up address (`cloud_signup_ips`)
 stay under that hash too, but only for the rest of their seven days
 (`pruneUnverifiedSpend`, hourly), so deleting an account doesn't empty its
-network's counts. The `cloud_accounts` row stays under the account ID, marked
-deleted, so the minute cron deletes a computer whose create was still running.
+network's counts. How much of each charge the spending backstop has counted
+(`cloud_unverified_meters`) stays there for up to three days, so a late bill
+adds only the rest to the hourly total, which names nobody. The
+`cloud_accounts` row stays under the account ID, marked deleted, so the minute
+cron deletes a computer whose create was still running.
 
 Tokens are checked offline, so a computer still signed in can write again
-until its token expires (about an hour for a device sign-in). The webhook
+until its token expires (about an hour for a device sign-in). Until then the
+account is refused a new computer, launch, iPhone or card page (404
+`not_found`), and its model calls keep the limits it had. The webhook
 records the account in `account_erasures` first, and the minute cron runs the
 whole deletion again at 15 min, 75 min, 3 h and 24 h; the row goes after the
 last run. While the row is there, a machine register call for the account
@@ -1922,7 +1927,9 @@ answers `403 machine_revoked`, re-pair included: the deletion also deleted the
 account's revocations, and the brain stops its heartbeat on that code. The webhook relay reads that list (`GET
 /cloud/internal/deleted-accounts`, secret `CLOUD_EVENT_WAKE_SECRET`) on each
 cron run after the deletion and after each repeat, and purges its own rows
-for each account. The privacy
+for each account. Nothing cleans up after the last repeat, so a Clerk
+`user.created` or `user.updated` more than a day old writes only once Clerk
+confirms the account (`signupAnalytics.ts` `accountIsGone`). The privacy
 policy's Retention section lists what stays; change it with this code.
 
 ## Sentry

@@ -42,7 +42,7 @@ describe("Clerk sign-up webhook", () => {
     vi.setSystemTime(NOW_SECONDS * 1000);
     captures = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
-      captures.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      if (init.body) captures.push(JSON.parse(String(init.body)) as Record<string, unknown>);
       return new Response("{}", { status: 200 });
     }));
   });
@@ -69,6 +69,42 @@ describe("Clerk sign-up webhook", () => {
 
     expect(data.rows("select user_id, code, state from cloud_promo_redemptions")).toEqual([{ user_id: "user_ad", code: "SHIPIOS", state: "pending" }]);
     expect(JSON.stringify(captures)).not.toContain("person@example.com");
+  });
+
+  it("writes nothing under the ID of an account that is deleted, also for a delivery that comes after the list of deletions forgot it", async () => {
+    const data = sqliteD1();
+    const now = NOW_SECONDS * 1000;
+    let clerk = 404;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (String(url).includes("api.clerk.com")) return Response.json({}, { status: clerk });
+      captures.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({});
+    });
+    const send = async (type: "user.created" | "user.updated", id: string, at: number) => (await handleSignupAnalyticsRequest(delivery({
+      type, timestamp: at, event_attributes: { http_request: { client_ip: "203.0.113.90" } },
+      data: { ...userCreated.data, id, created_at: at, first_name: "Ada", unsafe_metadata: { daex_signup_code: "SHIPIOS", daex_signup_campaign: "launch" } },
+    }), { ...ENV, CLERK_SECRET_KEY: "sk_test_clerk", CLOUD_CHAT_MASTER_KEY: "key", DB: data.DB } as SignupAnalyticsEnv)).status;
+    const tables = data.rows("select name from sqlite_master where type = 'table'").map((row) => String(row.name));
+    const naming = (id: string) => tables.filter((table) => JSON.stringify(data.rows(`select * from "${table}"`)).includes(id));
+    const late = now - 25 * 3_600_000;
+
+    // Deleted a moment ago; deleted days ago, so that only Clerk still knows; and one Clerk can't answer for, which is delivered again.
+    data.exec("insert into account_erasures (user_id, deleted_at) values ('user_just_gone', ?)", now);
+    for (const type of ["user.created", "user.updated"] as const) {
+      expect([await send(type, "user_just_gone", now), await send(type, "user_long_gone", late)]).toEqual([200, 200]);
+    }
+    expect([naming("user_just_gone"), naming("user_long_gone")]).toEqual([["account_erasures"], []]);
+    // Each still counts as a sign-up, on the id its deletion counts under.
+    expect(captures).toHaveLength(2);
+    expect(JSON.stringify(captures)).not.toMatch(/user_(just|long)_gone/);
+    clerk = 503;
+    for (const type of ["user.created", "user.updated"] as const) expect(await send(type, "user_unsure", late)).toBe(502);
+    expect(naming("user_unsure")).toEqual([]);
+
+    // As late, but the account is there: written as ever.
+    clerk = 200;
+    expect(await send("user.created", "user_here", late)).toBe(200);
+    expect(naming("user_here")).toEqual(expect.arrayContaining(["lane_share_clerk_cache", "welcome_emails", "cloud_promo_redemptions"]));
   });
 
   it("records one ade_signed_up per account, on the id ADE clients identify with, without the email", async () => {

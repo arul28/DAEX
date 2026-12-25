@@ -251,6 +251,8 @@ export async function deleteCloudAccount(
 export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, userId: string): Promise<void> {
   const gone = await deletedAccountKey(userId);
   const liveComputers = "select instance_id from cloud_computers where user_id = ? and deleted_at is null";
+  const settledMeters = `user_id = ? and source not in (select phone_id from cloud_phones where user_id = ?)
+    and source not in (select instance_id || ':' || awake_since from cloud_computers where user_id = ? and deleted_at is null and awake_since is not null)`;
   await env.DB.batch([
     env.DB.prepare("delete from machines where user_id = ?").bind(userId),
     env.DB.prepare("delete from revoked_machines where user_id = ?").bind(userId),
@@ -286,6 +288,14 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from cloud_bot_computers where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_chat_runners where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_computer_sign_ins where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
+    // How much of each charge the spending backstop has counted (`spendStatements`), so a late bill for a phone adds only
+    // the rest. A phone or a computer still under the account ID keeps its own there.
+    env.DB.prepare(`
+      insert into cloud_unverified_meters (user_id, kind, source, micros, updated_at)
+      select ?, kind, source, micros, updated_at from cloud_unverified_meters where ${settledMeters}
+      on conflict (user_id, kind, source) do update set micros = max(micros, excluded.micros), updated_at = max(updated_at, excluded.updated_at)
+    `).bind(gone, userId, userId, userId),
+    env.DB.prepare(`delete from cloud_unverified_meters where ${settledMeters}`).bind(userId, userId, userId),
     // Last: the day rows above tell the live computers by the account ID.
     env.DB.prepare(`
       update cloud_computers set user_id = ?, name = null, machine_key = null, request_id = null, moving_from = null,

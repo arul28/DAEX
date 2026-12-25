@@ -8,6 +8,9 @@ import { CLOUD_DELETED_ACCOUNT_PREFIX } from "./contract";
  * whole deletion.
  */
 
+/** The answer (a 404 `not_found`) to a deleted account's sign-in token that asks for something new. */
+export const ACCOUNT_DELETED_MESSAGE = "This DAEX account no longer exists.";
+
 /** Whether `userId` is a deleted account's key already, as an owner alert's block command may name it. */
 export const isDeletedAccountKey = (userId: string): boolean => userId.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX);
 

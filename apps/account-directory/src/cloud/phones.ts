@@ -86,7 +86,7 @@ import {
   type CloudPhoneView,
 } from "./contract";
 import { readBoundedBody } from "../sinkUtils";
-import { deletedAccountKey, isDeletedAccountKey } from "./deletedAccount";
+import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, isDeletedAccountKey } from "./deletedAccount";
 import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
@@ -324,9 +324,10 @@ async function savePhone(
   // `enforceMaxPhones`: also fence live commits against concurrent max_phones reductions without
   // exempting an already-inserted webhook row (#12).
   // The spend write checks the account in this transaction, including webhook
-  // and reconciliation updates which do not supply the start's free flag.
+  // and reconciliation updates which do not supply the start's free flag. A
+  // deleted account's row, under its hash, has only that flag to say its plan.
   const spend = spendStatements(env, userId, session.provider ?? "nomac", facts.costMicros, now, session.id,
-    { sql: "exists (select 1 from cloud_phones where user_id = ? and phone_id = ?)", binds: [userId, session.id] });
+    { sql: `exists (select 1 from cloud_phones where user_id = ? and phone_id = ?${isDeletedAccountKey(userId) ? " and free = 1" : ""})`, binds: [userId, session.id] });
   const [saved, charge] = await env.DB.batch([
     env.DB.prepare(`
       insert into cloud_phones (phone_id, user_id, device, state, created_at, ready_at, ended_at, billed_seconds, cost_micros, end_reason, free, stop_at, updated_at, provider, provider_ref, credits, rate_milli, slot, max_end_at, provider_seen_at)
@@ -2060,7 +2061,7 @@ async function startPhone(
     if ((claimed.meta?.changes ?? 0) !== 1) {
       const goneAccount = await env.DB.prepare("select deleted_at from cloud_accounts where user_id = ?").bind(userId).first<{ deleted_at: number | null }>();
       if (!goneAccount || goneAccount.deleted_at != null) {
-        return fail("not_found", "This DAEX account no longer exists.", 404);
+        return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       }
       return startingElsewhere();
     }
@@ -2083,7 +2084,7 @@ async function startPhone(
         env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')").bind(userId, startOfUtcDayMs, startOfUtcDayMs),
       ]);
       const held = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
-      if (!held) return fail("not_found", "This DAEX account no longer exists.", 404);
+      if (!held) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       const allReservations = (reservationsRes?.results ?? []) as StartReservationRow[];
       const activeReservations = allReservations.filter((r) => r.updated_at > now - UNSURE_START_MS);
       const slotReservation = activeReservations.find((r) => r.slot === slot) ?? null;
@@ -2151,7 +2152,7 @@ async function startPhone(
           env.DB.prepare("select 1 as ok from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
         ]);
         if (!liveCheck?.results?.[0]) {
-          return fail("not_found", "This DAEX account no longer exists.", 404);
+          return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
         }
       }
       begun = await startOnRoute(
@@ -2333,7 +2334,7 @@ async function startPhone(
           );
         }
         await env.DB.batch(cleanupStmts);
-        return fail("not_found", "This DAEX account no longer exists.", 404);
+        return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       }
     } finally {
       await env.DB.prepare("update cloud_accounts set phone_start_claim = null where user_id = ? and phone_start_claim = ?").bind(userId, now).run();

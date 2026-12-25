@@ -76,10 +76,13 @@ export async function unverifiedLimit(
   // counts use fixed UTC hours and include rejected attempts.
   const hour = Math.floor(now / HOUR);
   const gone = await deletedAccountKey(account.user_id);
-  const [, , counts, window] = await env.DB.batch<Record<string, number>>([
+  const [, , , counts, window] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare(`insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
       select ?3, case when ${ACCOUNT_DELETED_SQL} then ?2 else ?1 end, ?4 where true
       on conflict(ip_prefix_hash,user_id) do update set created_at = excluded.created_at`).bind(account.user_id, gone, hash, now),
+    // From the app's own delete to the tick that runs it (up to a minute) the row under its ID is still there: one account is one row.
+    env.DB.prepare(`delete from cloud_unverified_ip_accounts where ip_prefix_hash = ?3 and user_id = ?1 and ${ACCOUNT_DELETED_SQL}`)
+      .bind(account.user_id, gone, hash),
     env.DB.prepare(`insert into cloud_unverified_ip_windows values (?,?,?,1)
       on conflict(ip_prefix_hash,window_hour,kind) do update set count = count + 1`).bind(hash, hour, kind),
     env.DB.prepare(`select count(*) as week, sum(created_at >= ?) as day from cloud_unverified_ip_accounts
@@ -103,10 +106,11 @@ export async function unverifiedLimit(
  * - `tight`: its network had more than `CROWDED_NETWORK_ACCOUNTS` Free accounts in the last week, with GitHub or
  *   a card or without (`freeNetworks.ts`); or it is unverified, and the spending backstop tripped in the last day or
  *   that many unverified accounts used its network (`unverifiedLimit`, which also reads networks no device reported).
- * An account the owner exempted is neither, and a paid one never is. A deleted one is held the same while its sign-in token works.
+ * An account the owner exempted is neither, and a paid one never is. A deleted one is held the same while its sign-in token works,
+ * by the networks its deletion moved to its hash.
  */
 export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ unverified: boolean; tight: boolean }> {
-  const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id = ?1 and mine.${at} >= ?3
+  const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id in (?1, ?4) and mine.${at} >= ?3
     and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
   const row = await env.DB.prepare(`
     select unverified, crowded or (unverified and (tripped or crowded_unverified)) as tight from (
@@ -115,7 +119,7 @@ export async function freeAccountLimits(env: CloudDb, userId: string, now: numbe
         exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2) as tripped
       from cloud_accounts where user_id = ?1 and not ${PAID_RULES_SQL} and free_github_exempt = 0
     )
-  `).bind(userId, now - DAY, now - 7 * DAY).first<{ unverified: number; tight: number }>();
+  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId)).first<{ unverified: number; tight: number }>();
   return { unverified: row?.unverified === 1, tight: row?.tight === 1 };
 }
 

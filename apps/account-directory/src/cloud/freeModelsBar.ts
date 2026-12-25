@@ -2,10 +2,11 @@ import { evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements } f
 import { ALL, type GravityEnv } from "./gravity";
 import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudFreeModelsUsage } from "./contract";
+import { deletedAccountKey } from "./deletedAccount";
 import { meterOwnKeyStatement } from "./freeModelsMeter";
 import { utcDay } from "./plans";
 import type { CloudSettings } from "./settings";
-import { deletedSpendStatement, isCompAccount, planIdOf, reportCloudFailure, type AccountRow } from "./store";
+import { isCompAccount, planIdOf, reportCloudFailure, type AccountRow } from "./store";
 import { tokenCount } from "./freeModelsStream";
 
 /**
@@ -193,9 +194,9 @@ export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: st
     modelStatement(env, hold.day, hold.userId, alias, micros, hold.id),
     modelStatement(env, hold.day, ALL, alias, micros, hold.id),
     meterOwnKeyStatement(env, hold.userId, micros, hold.id),
-    ...spendStatements(env, hold.userId, "free_models", micros, now, undefined,
-      { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, hold.userId] }),
-    deletedSpendStatement(env, "free_models", micros, now, { sql: "select user_id from cloud_free_model_holds where id = ?", binds: [hold.id] }),
+    // Under the hash when the account was deleted while the call ran: the hold's row says which.
+    ...[hold.userId, await deletedAccountKey(hold.userId)].flatMap((id) => spendStatements(env, id, "free_models", micros, now, undefined,
+      { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, id] })),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),
   ]);
   if (mine?.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);

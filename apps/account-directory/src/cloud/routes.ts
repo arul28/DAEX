@@ -59,6 +59,7 @@ import {
   type CloudRunnerFacts,
 } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
+import { ACCOUNT_DELETED_MESSAGE, deletedKeyOf } from "./deletedAccount";
 import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
@@ -1107,6 +1108,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id <> ?)
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (${ENDED_LAUNCH_SQL})
+      and not exists (select 1 from cloud_accounts a where a.user_id = ? and (a.deleted_at is not null or exists (select 1 from account_erasures e where e.user_id = a.user_id)))
       ${sourceGuard.sql}
       ${botGuard.sql}
       ${runnerGuard.sql}
@@ -1122,6 +1124,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.requestId, account.user_id,
+    account.user_id,
     ...sourceGuard.binds,
     ...botGuard.binds,
     ...runnerGuard.binds,
@@ -1158,6 +1161,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (tagTaken) return { ok: false, response: badRequest("That request can't be used."), refusal: null };
   const ended = await env.DB.prepare(ENDED_LAUNCH_SQL).bind(args.requestId, account.user_id).first<{ error: string | null }>();
   if (ended) return { ok: false, response: fail("launch_closed", ended.error ?? "This launch isn't running.", 409), refusal: null };
+  // Deleted since this create was let in (`newWorkRefusal`).
+  if (await deletedKeyOf(env, account.user_id)) return { ok: false, response: fail("not_found", ACCOUNT_DELETED_MESSAGE, 404), refusal: null };
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
