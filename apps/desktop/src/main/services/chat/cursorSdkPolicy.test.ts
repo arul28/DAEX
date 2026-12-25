@@ -561,7 +561,7 @@ describe("Cursor SDK policy", () => {
         "echo x > $'\\xc3\\xa9link'", "bash -c $'cat\\t../notes'",
         // The lines of a script that the same command can run.
         "cat > run.sh <<'E'\necho x > \"out\"side\nE\nbash run.sh", "cat > run.sh <<'E'\ncat .daex/sec\"ret\"s/key\nE\nbash run.sh", "cat > run.sh <<'E'\ncat .\\\n./notes\nE\nbash run.sh",
-        "cat > run.sh <<'E' && bash run.sh\necho x > \"out\"side\nE", "cat > run.sh <<E\necho x > \\\\outside\nE\nbash run.sh", "bash -c \"cat > run.sh <<'E'\necho x > 'out'side\nE\"; bash run.sh",
+        "cat > run.sh <<'E'\nD=$(date)\necho x > $'out\\x73ide'\nE\nbash run.sh", "cat <<'E' | bash\necho x > $'out\\x73ide'\nE", "cat > run.sh <<'E' && bash run.sh\necho x > \"out\"side\nE", "cat > run.sh <<E\necho x > \\\\outside\nE\nbash run.sh", "bash -c \"cat > run.sh <<'E'\necho x > 'out'side\nE\"; bash run.sh",
         "rm \"$(cat <<'E'\n../notes\nE\n)\"", "bash -c \"$(cat <<'E'\necho x > \\outside\nE\n)\"", 'git commit -m "$(cat <<E\n$(cat ../notes)\nE\n)"',
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
@@ -612,12 +612,14 @@ describe("Cursor SDK policy", () => {
       const all = (commands: string[], answer: string) => commands.map((command) => [command, answer]);
       const leaves = [
         'echo "$(echo x > outside)"', 'echo "$(cat ..\\notes)"', 'echo "$(cat ../notes)"', 'echo "$(cat .daex\\secrets\\key)"', 'echo "$(Get-Content C:\\Windows\\win.ini)"', 'echo "`cat ../notes`"',
-        'echo "$(cat ".daex\\sec"rets\\key)"', 'echo "a $(echo "b $(cat ..\\notes)")"', 'echo "$(cat ..\\no`tes)"', "echo x > out$'\\0'side",
+        'echo "$(rm -r / 1)"', 'echo "$(cat ".daex\\sec"rets\\key)"', 'echo "a $(echo "b $(cat ..\\notes)")"', 'echo "$(cat ..\\no`tes)"', "echo x > out$'\\0'side",
         // An apostrophe in a comment or in a here-string opens no quote.
         '# it\'s\necho "$(cat ..\\notes)"', '<# it\'s #>\necho "$(cat ..\\notes)"', "@'\nit's\n'@; echo \"$(cat ..\\notes)\"",
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
       const stays = [
+        "git commit -m \"$(cat <<'EOF'\nfix: it's /api/users, see `0156` and ../a\nEOF\n)\"", 'git commit -m "fix: x`nSee /api/users"',
+        'echo "$(( $(date +%s) / 60 ))"', 'echo "size: $($s / 1MB) MB"', 'echo "$(ls | tr \'\\n\' \' \')"',
         'grep ">" outside', 'echo "a > outside"', 'echo "$(date) > outside"', 'git commit -m "docs: /api/users $(date)"', "git commit -m 'use $(cat /etc/passwd)'",
         'echo "$(git status 2>$null)"', 'cat "$(git rev-parse --show-toplevel)/package.json"', '$x = (Get-Content src\\a.ts); echo "$($x.Length + 1)"',
       ];

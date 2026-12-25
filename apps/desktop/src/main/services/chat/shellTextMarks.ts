@@ -26,17 +26,17 @@ export type ShellWord = { text: string; begin: number; end: number; isOperator: 
 /** `command` has the lines joined that its shell joins. The marks and the places of the words are in that text. */
 export type ShellText = ShellTextMarks & { command: string; words: ShellWord[] };
 
-/** The lines that `cat > run.sh <<E` writes, and the `script` that another shell gets if it runs that file. */
-export type WrittenScript = { begin: number; end: number; script: string };
+/** The lines of a here-document as another shell gets them. `isRun`: this command gives them to it, and not only to a file. */
+export type DocumentScript = { begin: number; end: number; script: string; isRun: boolean };
 
-/** `files`: these lines are no text here, but only another shell can run them. */
-export type ExecutableText = ShellText & { files: WrittenScript[] };
+/** `files`: the lines that `cat > run.sh <<E` writes. They are no text here, but only another shell can run them. */
+export type ExecutableText = ShellText & { files: Array<{ begin: number; end: number }>; scripts: DocumentScript[] };
 
 /** PowerShell has a backtick for its escapes, and it runs a `$(…)` in `"…"` as a POSIX shell does. */
 type ShellGrammar = "posix" | "powershell";
 
-/** `isWhole`: DAEX read it to the end, and nothing in it by guess. */
-type PosixText = ExecutableText & { isWhole: boolean };
+/** `isWhole`: DAEX read it to the end, and nothing in it by guess. `unclosedAt`: the place of a backtick that nothing closes. */
+type PosixText = ExecutableText & { isWhole: boolean; unclosedAt: number };
 
 /** Deeper nesting is not a command that a person or an agent writes, and it would take long to read. */
 const MAX_OPEN_GROUPS = 40;
@@ -55,8 +55,9 @@ const MAX_SCRIPT_DEPTH = 3;
  * A here-document that starts on this line. `lastLine` is null when its word is not plain. `isLiteral`: that word is in
  * quotes, so the shell expands nothing in the lines. `goesTo`: a command in the lines runs in a shell, runs not at all
  * in a file, and can be an argument for each other program (`xargs rm <<E`). `isPrinted`: `cat` prints only them.
+ * `isRun`: the line names a shell (`cat <<E | bash`). `isScript`: that, or it can write a file.
  */
-type HereDocument = { lastLine: string | null; dropsTabs: boolean; isLiteral: boolean; isPrinted: boolean; goesTo: "file" | "shell" | "program" };
+type HereDocument = { lastLine: string | null; dropsTabs: boolean; isLiteral: boolean; isPrinted: boolean; isRun: boolean; isScript: boolean; goesTo: "file" | "shell" | "program" };
 
 function readHereDocument(command: string, at: number): HereDocument {
   const word = /^<<(-?)[ \t]*(["']?)([\w.-]+)\2(?=[\s;&|<>()]|$)/u.exec(command.slice(at, at + 200));
@@ -69,7 +70,11 @@ function readHereDocument(command: string, at: number): HereDocument {
   // The words of `cat` itself: in `cat <<E; : > f` and `cat <<E 2> f` it prints the lines.
   const own = `${program?.[2] ?? ""} ${/^[^;&|]*/u.exec(after)?.[0] ?? ""}`;
   const writesFile = program?.[1] === "cat" && /(?<![\w&<>])1?>>?(?![>&|(])/u.test(own) && !own.includes("/dev/");
+  const line = withoutTextEscapes(`${before.slice(before.lastIndexOf("\n") + 1)} ${after}`);
+  const isRun = /(?<![\w.-])(?:ba|z|da|k)?sh(?![\w.-])/u.test(line);
   return {
+    isRun,
+    isScript: isRun || writesFile || /(?<![\w.-])tee(?![\w.-])/u.test(line),
     lastLine: word?.[3] ?? null,
     dropsTabs: word?.[1] === "-",
     isLiteral: Boolean(word?.[2]),
@@ -78,9 +83,13 @@ function readHereDocument(command: string, at: number): HereDocument {
   };
 }
 
+function withoutTextEscapes(command: string): string {
+  return command.replace(/["'\\\n]/gu, "");
+}
+
 /** `xargs`, also as `x\args` and `x"arg"s`. */
 function namesXargs(command: string): boolean {
-  return /\bxargs\b/u.test(command.replace(/["'\\\n]/gu, "")) || /\bxargs\b/u.test(command);
+  return /\bxargs\b/u.test(withoutTextEscapes(command)) || /\bxargs\b/u.test(command);
 }
 
 /** Whether a command line can take the lines of a file as a part of a command: `rm $(cat f)`, `xargs rm < f`. */
@@ -210,6 +219,7 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
   };
   const words: ShellWord[] = [];
   const files: ExecutableText["files"] = [];
+  const scripts: DocumentScript[] = [];
   const open: OpenGroup[] = [];
   /** The word at this place. `goesOn`: it began with a `<(…)`, so no comment starts here (`<(x)#y`). */
   const now: { word: ShellWord | null; goesOn: boolean } = { word: null, goesOn: false };
@@ -261,7 +271,8 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
     }
     marks.text.length = command.length + 1;
     marks.captured.length = command.length + 1;
-    return { command, words, files, isWhole, ...marks };
+    const unclosed = isWhole ? open.find(({ close }) => close === "`") : undefined;
+    return { command, words, files, scripts, isWhole, unclosedAt: unclosed?.at ?? Number.POSITIVE_INFINITY, ...marks };
   };
   const restIsUnknown = (at: number): PosixText => {
     marks.text.fill(true, at);
@@ -271,6 +282,13 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
     now.word = null;
     words.push(...looseShellWords(command, from, command.length, grammar));
     return finish(false);
+  };
+  /** On Windows, `$s / 1MB` is a number. In `$x = rm /` and in `rm $x /` it is a folder. */
+  const isDivision = (at: number): boolean => {
+    if (process.platform !== "win32" || quote !== "" || now.word || !/^\/\s/u.test(command.slice(at, at + 2))) return false;
+    const group = open.at(-1);
+    const from = group ? group.at + (command[group.at] === "$" ? 2 : 1) : 0;
+    return at - from <= 500 && /^\s*[$\d(][^={}]*$/u.test(command.slice(from, at).replace(/^[\s\S]*[;|&\n]/u, ""));
   };
   /** Whether the lines that `cat` prints go to a program as one word that it only reads: `git commit -m "$(cat <<E`. */
   const isOneArgument = (group: OpenGroup | undefined): group is OpenGroup => {
@@ -286,7 +304,7 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
   const readDocumentLines = (from: number): number => {
     const outer = { isText: open.at(-1)?.isText === true, isCaptured: open.at(-1)?.isCaptured === true };
     let at = from;
-    for (const { lastLine, dropsTabs, isLiteral, isPrinted, goesTo } of documents) {
+    for (const { lastLine, dropsTabs, isLiteral, isPrinted, isRun, isScript, goesTo } of documents) {
       const start = at + 1;
       let bodyEnd = start;
       let line: string | null = null;
@@ -306,10 +324,15 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
       marks.captured.fill(true, start, at);
       const lines = command.slice(start, bodyEnd);
       const isWhole = line === lastLine && !hasXargs && depth < MAX_SCRIPT_DEPTH;
+      if (isScript && !(isWhole && isLiteral && goesTo === "shell")) {
+        // Without its last line, a here-document goes to the end.
+        const script = line === lastLine ? lines : command.slice(start, at);
+        scripts.push({ begin: start, end: bodyEnd, script: isLiteral ? script : withoutDocumentEscapes(script), isRun });
+      }
       if (isWhole && goesTo === "file" && !outer.isCaptured && !isReadAsWords) {
         marks.text.fill(outer.isText, start, bodyEnd);
         marks.captured.fill(false, start, bodyEnd);
-        files.push({ begin: start, end: bodyEnd, script: isLiteral ? lines : withoutDocumentEscapes(lines) });
+        files.push({ begin: start, end: bodyEnd });
       } else if (isWhole && goesTo === "shell" && isLiteral) {
         const body = readPosixText(lines, joins, depth + 1);
         command = command.slice(0, start) + body.command + command.slice(bodyEnd);
@@ -323,7 +346,9 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
           marks.text[index] = outer.isText || (body.text[index - start] ?? true);
           marks.captured[index] = outer.isCaptured || (body.captured[index - start] ?? true);
         }
-        files.push(...body.files.map((file) => ({ ...file, begin: file.begin + start, end: file.end + start })));
+        files.push(...body.files.map(({ begin, end }) => ({ begin: begin + start, end: end + start })));
+        // The shell of these lines has other commands around the script.
+        scripts.push(...body.scripts.map((found) => ({ ...found, begin: found.begin + start, end: found.end + start, isRun: true })));
         words.push(...body.words.map((found) => ({ ...found, begin: found.begin + start, end: found.end + start })));
       } else {
         // The shell runs each `$(…)` in the lines, whatever gets them.
@@ -380,6 +405,14 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
     } else if (isPowerShell && quote === "" && (command.startsWith("--%", at) || (char === "#" && /["')}]/u.test(command[at - 1] ?? "")))) {
       // `--%` gives the rest of the line to the program as it is, and a `#` after a quote can start a comment.
       return restIsUnknown(at);
+    } else if (isPowerShell && !isText && char === "<" && next !== "#") {
+      // PowerShell has no `<` and no `<<`, and runs nothing of a command with one.
+      words.length = 0;
+      now.word = null;
+      marks.text.fill(true);
+      return finish();
+    } else if (isDivision(at)) {
+      endWord(at);
     } else if (isPowerShell && quote === "" && char === "<" && next === "#") {
       endWord(at);
       const end = command.indexOf("#>", at + 2);
@@ -531,7 +564,15 @@ export function readShellText(command: string): ShellText {
  */
 export function readShellTexts(command: string): ExecutableText[] {
   if (process.platform !== "win32") return [readPosixText(command, true)];
-  return [{ ...readShellText(command), files: [] }, readPosixText(command, true), readPosixText(command, false, 0, "", "powershell")];
+  const posix = readPosixText(command, true);
+  const others = [
+    // Git Bash runs nothing after a backtick that nothing closes. In PowerShell it is a "`n" in a message.
+    { ...posix, words: posix.words.filter(({ begin }) => begin < posix.unclosedAt) },
+    readPosixText(command, false, 0, "", "powershell"),
+  ];
+  // In `"$(tr '\n' ' ' < f)"` it is a line end and no file, unless something writes to it.
+  const isLineEnd = ({ text }: ShellWord, before: ShellWord | undefined) => /^\\[abfnrtv0]$/u.test(text) && !before?.isOperator;
+  return [{ ...readShellText(command), files: [], scripts: [] }, ...others.map((read) => ({ ...read, words: read.words.filter((word, index) => !isLineEnd(word, read.words[index - 1])) }))];
 }
 
 /**
@@ -547,5 +588,5 @@ export function readShellTextOfEachShell(command: string): ExecutableText[] {
   if ([...command.matchAll(/<</gu)].some(({ index }) => !text[index] && !posix.text[index])) return [posix];
   // The words without the quotes that a backtick or a `^` escapes: they open nothing.
   const plain = command.replace(/[`^\\]["']/gu, "  ");
-  return [posix, { command, text, captured: posix.captured, files: [], words: looseShellWords(plain, 0, plain.length, "cmd") }, readPosixText(command, false, 0, "", "powershell")];
+  return [posix, { command, text, captured: posix.captured, files: [], scripts: [], words: looseShellWords(plain, 0, plain.length, "cmd") }, readPosixText(command, false, 0, "", "powershell")];
 }

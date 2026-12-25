@@ -11,7 +11,7 @@ import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
-import { readShellText, readShellTextOfEachShell, readShellTexts, shellTextMarks, withJoinedShellLines, type ExecutableText, type ShellText, type ShellWord, type WrittenScript } from "./shellTextMarks";
+import { readShellText, readShellTextOfEachShell, readShellTexts, shellTextMarks, withJoinedShellLines, type DocumentScript, type ExecutableText, type ShellText, type ShellWord } from "./shellTextMarks";
 import type {
   CursorSdkAgentMode,
   CursorSdkApprovalPolicy,
@@ -810,9 +810,9 @@ function namesItsFolder(command: string): boolean {
 }
 
 /** `hash -p ./x git` (bash) and `hash git=./x` (zsh): `git` then runs `./x`. */
-const HASH_DEFINES_COMMAND = /(?<![\w-])hash\s+(?:-\w+\s+)*(?:-[a-z]*p|(?:--\s+)?[\w.-]+=)/iu;
-/** The tables of a shell with the meaning of each name: `aliases[git]=…`, `BASH_CMDS[git]=…`. */
-const COMMAND_TABLE = /(?<!\w)(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[[^\]\n]{0,200}\]\+?=)/iu;
+const HASH_DEFINES_COMMAND = /(?<![\w-])hash\s+(?:(?:-\w+|\d?>\S+)\s+)*(?:-[a-z]*p|(?:--\s+)?[\w.-]+=)/iu;
+/** The tables of a shell with the meaning of each name: `aliases[git]=…`, `BASH_CMDS[git]=…`, and `commands[git]=…` in zsh. */
+const COMMAND_TABLE = /(?<!\w)(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[["']?(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\b))/iu;
 /** `cd() { …; }`, `alias git=…`, `git config alias.x …`: a name that no longer runs its own program. For a text that a shell runs later. */
 const REDEFINES_COMMAND = new RegExp([
   /\bfunction[ \t]+[^\s(){}]/u,
@@ -827,7 +827,7 @@ const RUNS_TEXT = /^(?:eval|source|\.|trap|iex|invoke-expression)$/iu;
 const DEFINES_NAME = /^(?:function|alias|doskey|[sn]al|(?:set|new)-alias)$/iu;
 /** `alias.x=!rm`, as git gets it from `-c`, from `git config` or from a variable. */
 const GIT_ALIAS = /^(?:--?[\w-]+=|\w+=)?alias\.\w/iu;
-const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[[^\]]*\]\+?=|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
+const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\])|(?:(?:bash_)?aliases|functions|bash_cmds|commands)\+?=$|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
 /** Words that come before the command that a shell runs. */
 const NOT_THE_COMMAND = /^(?:builtin|command|exec|env|nohup|nice|time|noglob|nocorrect|coproc|then|do|else|elif|if|while|until)$/iu;
 /** The same definitions in the lines of a new file. Only one of a name that DAEX trusts with a folder counts. */
@@ -854,11 +854,11 @@ function definesFunction({ command, text, files }: ExecutableText): boolean {
   return false;
 }
 
-/** Whether the words after `hash` give a name another program: `-r -p ./x git`, `-rp./x git`, and `git=./x` in zsh. */
+/** Whether the words after `hash` can give a name another program: `-r -p ./x git`, `-rp./x git`, `$x`, and `git=./x` in zsh. */
 function hashDefinesCommand(words: ShellWord[], from: number): boolean {
   for (const { text, isOperator } of words.slice(from, from + 40)) {
-    if (isOperator) return false;
-    if (/^-[A-Za-z]*p/u.test(text) || (!text.startsWith("-") && text.includes("="))) return true;
+    if (isOperator && SHELL_OPERATOR.test(text)) return false;
+    if (/^-[A-Za-z]*p|^[^-]*[=${]/u.test(text)) return true;
   }
   return false;
 }
@@ -1117,7 +1117,7 @@ function isWrittenFile({ words, text }: ShellLine, index: number): boolean {
 }
 
 /** Whether a command line does more than `cat > notes.md <<E`, so that it can also run the file. */
-function canRunFile({ command }: ExecutableText, { begin, end }: WrittenScript): boolean {
+function canRunFile({ command }: ExecutableText, { begin, end }: DocumentScript): boolean {
   const afterLastLine = command.indexOf("\n", end);
   return /[;&|(){}\n]/u.test(command.slice(0, begin - 1)) || (afterLastLine >= 0 && command.slice(afterLastLine).trim() !== "");
 }
@@ -1137,7 +1137,7 @@ function collectShellCommandPaths(command: string, out: PathCandidate[], outer?:
   const texts = readShellTexts(command);
   for (const line of [writtenShellLine(read), ...texts.map(readShellLine)]) collectShellLinePaths(line, found, moves, seen);
   for (const text of texts) {
-    for (const file of text.files) if (outer || canRunFile(text, file)) collectShellCommandPaths(file.script, found, moves, seen);
+    for (const document of text.scripts) if (outer || document.isRun || canRunFile(text, document)) collectShellCommandPaths(document.script, found, moves, seen);
   }
   // Most paths are the same in both, and each one costs calls to the file system.
   out.push(...new Map(found.map((candidate) => [JSON.stringify([candidate.path, candidate.runsIn]), candidate])).values());
