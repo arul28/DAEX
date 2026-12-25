@@ -160,7 +160,7 @@ Image: `infra/ade-cloud/` (see its README).
 ## Gotchas / fragile areas
 
 - **Every provider call goes through `CloudProvider`.** A lint rule
-  (`apps/desktop/eslint.config.mjs`) stops main-process code other than
+  (`apps/desktop/lint.config.mjs`) stops main-process code other than
   `cloudAccess.ts` from importing the server provider.
 - User-facing text says DAEX Cloud, not its providers. The privacy policy
   (`apps/web/src/app/pages/PrivacyPage.tsx`) names each one: change it when a
@@ -3190,11 +3190,15 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   RAM-scaled `NODE_OPTIONS="--max-old-space-size=<safeMb>"` (reserving ~2 GB
   for the brain/OS/CLI when `--max-old-space-size` is not already set). The
   brain runs with that value too, because its terminals, agents and lane setup
-  inherit it; `brainHeapGrowth.ts` keeps the brain's own heap small without
-  lowering the limit or changing what they inherit. DAEX's
-  own `typecheck` / `lint` / `lint:ci` scripts launch via
-  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`; the tool
-  replaces the launcher process on macOS and Linux), and
+  inherit it. `brainHeapGrowth.ts` keeps the brain's own heap small without
+  lowering the limit or changing what they inherit.
+- **Native typechecking** in desktop and CLI uses TypeScript 7 via
+  `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
+  swap within container limits. Set `GOMEMLIMIT` to override the target.
+  Peak memory can exceed it.
+- **Node heap sizing** for desktop lint (`lint`, `lint:ci`) and the CLI's
+  tsup build comes from `scripts/run-node-sized.mjs`. On macOS and Linux,
+  the tool replaces the launcher process.
   `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
   and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`

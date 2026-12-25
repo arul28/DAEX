@@ -179,7 +179,7 @@ function readBrowserOverlayCandidate(element: HTMLElement): OverlayCandidateWith
     display: style.display,
     visibility: style.visibility,
     opacity: style.opacity,
-    hidden: element.hidden,
+    hidden: Boolean(element.hidden), // "until-found" stays hidden until the browser reveals it.
     ariaHidden: element.getAttribute("aria-hidden") === "true",
   };
   if (!isBrowserOverlayCandidateVisible(visibility)) return null;

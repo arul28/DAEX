@@ -207,8 +207,8 @@ jobs:
           INPUTS_HASH: ${{ hashFiles('apps/desktop/package-lock.json', 'apps/ade-cli/package-lock.json', 'apps/desktop/tsconfig.json') }}
         run: |
           set -euo pipefail
-          desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-desktop-v1-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript-native/package.json").version')"
+          echo "prefix=tsc-desktop-v2-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       # Only main saves build infos (the last step), so restore-keys can only
       # match a main commit's entry with the same inputs, the newest first.
@@ -220,10 +220,6 @@ jobs:
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
           restore-keys: ${{ steps.tsc_cache.outputs.prefix }}
       - name: "desktop: typecheck"
-        env:
-          # tsc on the desktop codebase sits near Node's default ~4GB heap;
-          # the lint script already needs --max-old-space-size=8192.
-          NODE_OPTIONS: --max-old-space-size=8192
         run: cd apps/desktop && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/desktop.tsbuildinfo"
       - name: Delete main's build info entries this save replaces
         id: prune_tsc
@@ -232,8 +228,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
         run: |
-          scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "$KEY"
-          scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
+          scripts/ci/prune-cache-entries.sh "tsc-desktop-v2-${RUNNER_OS}-" "$KEY"
+          # Only the current prefix should set the save decision.
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "tsc-desktop-v1-${RUNNER_OS}-none" || true
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
 
       - name: Save the desktop typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
@@ -264,8 +262,8 @@ jobs:
           INPUTS_HASH: ${{ hashFiles('apps/ade-cli/package-lock.json', 'apps/ade-cli/tsconfig.json') }}
         run: |
           set -euo pipefail
-          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-cli-v1-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript-native/package.json").version')"
+          echo "prefix=tsc-cli-v2-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       - name: Restore the ade-cli typecheck build info of main
         if: github.event_name == 'pull_request'
@@ -303,7 +301,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "$KEY"
+        run: |
+          scripts/ci/prune-cache-entries.sh "tsc-cli-v2-${RUNNER_OS}-" "$KEY"
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "tsc-cli-v1-${RUNNER_OS}-none" || true
       - name: Save the ade-cli typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
         uses: actions/cache/save@v6
@@ -313,11 +313,6 @@ jobs:
 
   lint-desktop:
     runs-on: ubuntu-latest
-    # Deletes main's lint cache entries that its save replaces
-    # (scripts/ci/prune-cache-entries.sh).
-    permissions:
-      contents: read
-      actions: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -327,35 +322,7 @@ jobs:
         with:
           install-on-miss: "true"
       - run: cd apps/desktop && npm run test:lint-tooling
-      - name: Lint cache key
-        id: lint_cache
-        env:
-          INPUTS_HASH: ${{ hashFiles('apps/desktop/eslint.config.mjs', 'apps/desktop/eslint-rules/**', 'apps/desktop/scripts/lint-ratchet.mjs', 'apps/desktop/package-lock.json') }}
-        run: |
-          set -euo pipefail
-          echo "prefix=eslint-desktop-v1-${RUNNER_OS}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
-          mkdir -p .eslint-cache
-      - name: Restore desktop lint cache of main
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v6
-        with:
-          path: .eslint-cache
-          key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
-          restore-keys: ${{ steps.lint_cache.outputs.prefix }}
-      - run: cd apps/desktop && npm run lint:ci -- --cache-file "$GITHUB_WORKSPACE/.eslint-cache/desktop.json"
-      - name: Delete main's lint cache entries this save replaces
-        id: prune_lint
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "eslint-desktop-v1-${RUNNER_OS}-" "$KEY"
-      - name: Save desktop lint cache
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_lint.outputs.save != 'false'
-        uses: actions/cache/save@v6
-        with:
-          path: .eslint-cache
-          key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
+      - run: cd apps/desktop && npm run lint:ci
       # The iOS scene shell and the web client's scene headers are copies of
       # the scene document's one source; this fails when either has drifted.
       - run: node apps/desktop/scripts/generate-ios-scene-shell.mjs --check
