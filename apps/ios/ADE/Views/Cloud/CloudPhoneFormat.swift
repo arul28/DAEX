@@ -659,13 +659,16 @@ struct CloudBalanceWords: Equatable {
   /// What a size uses, its rate in credits: "Uses 2.5 credits an hour".
   func uses(_ tier: CloudPhoneTier) -> String {
     guard tier.usesHours else { return neverUsesYours }
-    return "Uses \(spelled(tier.multiplierMilli)) an hour"
+    return "Uses \(hourly(milli: tier.multiplierMilli))"
   }
 
   /// A rate, short and lowercase, for a before → after line (`CloudUnitWords.hourly`):
   /// "0 credits an hour", "1 credit an hour", "2.5 credits an hour".
+  /// A price is never rounded down to a tenth as a balance is: 1.65 stays "1.65".
   func hourly(milli: Int) -> String {
-    "\(spelled(max(0, milli))) an hour"
+    let shown = (Double(max(0, milli) * scale) / 10).rounded() / 100
+    let text = shown.formatted(.number.precision(.fractionLength(0...2)).locale(Locale(identifier: "en_US")))
+    return "\(text) \(text == "1" ? "credit" : "credits") an hour"
   }
 
   /// A size change's rates, now → after (`cloudTierChangeRateText`): "4 credits

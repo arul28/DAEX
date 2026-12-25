@@ -27,7 +27,7 @@ import SwiftUI
 ///   wait on GitHub (the server sends 0 of them): the connect card.
 enum CloudPreviews {
   static let names: Set<String> = [
-    "duo-cloud", "duo-cloud-sizes", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-limits-sheet", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
+    "duo-cloud", "duo-cloud-sizes", "duo-cloud-new-computer", "duo-cloud-move-kept", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-limits-sheet", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
     "duo-cloud-sponsored-consent", "duo-cloud-sponsored-small", "duo-cloud-sponsored-notice", "duo-cloud-sponsored-again", "duo-cloud-sponsored-ad", "duo-cloud-sponsored-pick", "duo-cloud-sponsored-settings", "duo-cloud-sponsored-settings-gpc", "duo-cloud-sponsored-settings-lapsed", "duo-cloud-sponsored-settings-abroad",
     "duo-cloud-sponsored-ad-below", "duo-cloud-sponsored-ad-above-prompt", "duo-cloud-sponsored-ad-inline",
     "duo-cloud-sponsored-ad-question", "duo-cloud-sponsored-ad-midturn",
@@ -216,6 +216,13 @@ enum CloudPreviews {
         .navigationTitle(Brand.cloudName)
         .navigationBarTitleDisplayMode(.inline)
       })
+    case "duo-cloud-new-computer":
+      return AnyView(CloudNewComputerFixture(account: store.account))
+    case "duo-cloud-move-kept":
+      // A move that failed after the old computer went: its card opens the new one.
+      let move = #"{"moveId":"m1","sourceInstanceId":"gone","sourceName":"android-emulator-suite","targetInstanceId":"k2p8a1b2c3","to":"full","state":"failed","message":"The copy stopped partway. android-emulator-suite was deleted meanwhile, so DAEX kept the new computer with the files that arrived.","error":"The copy stopped partway. android-emulator-suite was deleted meanwhile, so DAEX kept the new computer with the files that arrived.","sourceDeleted":true}"#
+      guard let kept = try? JSONDecoder().decode(CloudServerMove.self, from: Data(move.utf8)) else { return nil }
+      return AnyView(CloudKeptMoveFixture(store: store, move: kept))
     case "duo-cloud-sizes":
       return AnyView(NavigationStack {
         ScrollView {
@@ -1355,6 +1362,46 @@ private struct CloudLaneApprovalChatFixture: View {
       .sheet(isPresented: $showingAlwaysAllowed) {
         CloudAlwaysAllowedSheet(store: store)
       }
+    }
+  }
+}
+/// The new-chat page with every size, on the fixture account.
+private struct CloudNewComputerFixture: View {
+  let account: CloudPhoneAccount?
+  @State private var mac = false
+  @State private var sizeId = cloudDefaultStartSizeId
+  @State private var sizePicked = false
+
+  var body: some View {
+    NavigationStack {
+      CloudComputerPage(choice: CloudComputerChoice(
+        offer: account?.macOffer,
+        tiers: cloudPhoneTiers(account?.catalog),
+        mac: $mac,
+        sizeId: $sizeId,
+        sizePicked: $sizePicked,
+        words: CloudBalanceWords(account),
+        leftMilli: account?.displayHoursLeftMilli,
+        refusal: nil,
+        ad: CloudAdPriceWords(account)
+      ))
+    }
+  }
+}
+
+/// The card of a failed move that kept its new computer, opening that computer.
+private struct CloudKeptMoveFixture: View {
+  let store: CloudPaneStore
+  let move: CloudServerMove
+  @State private var path: [String] = []
+
+  var body: some View {
+    NavigationStack(path: $path) {
+      ScrollView { CloudMoveCard(store: store, move: move, onOpenKept: { path = [$0] }).padding(16) }
+        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .navigationTitle(Brand.cloudName)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: String.self) { CloudMachineScreen(store: store, instanceId: $0) }
     }
   }
 }

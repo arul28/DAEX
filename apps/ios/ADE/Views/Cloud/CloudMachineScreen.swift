@@ -155,12 +155,15 @@ struct CloudMoveCard: View {
   var body: some View {
     ADEKitCard(title: title, symbol: failed ? "exclamationmark.triangle" : "arrow.left.arrow.right", hint: move.sourceName) {
       VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          if !move.isFinished { ProgressView().controlSize(.small) }
-          Text(sentence)
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
+        // A failed move's message is its reason, which the notice below says.
+        if !failed || sentence != failedSentence {
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if !move.isFinished { ProgressView().controlSize(.small) }
+            Text(sentence)
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
         if failed {
           ADESettingsNotice(message: failedSentence, tone: .crit, dismiss: {
@@ -286,7 +289,7 @@ struct CloudMachineSizeCard: View {
         ADESettingsNotice(message: blocked, tone: .warn)
       } else {
         let what = moving
-          ? "\(size.kind.label) is another kind of computer, so \(Brand.name) moves it: \(moves.prefix(1).lowercased() + moves.dropFirst()) to a new one."
+          ? "\(size.kind.label) is another kind of computer, so this is a move. \(moves) to a new computer, and this one is deleted."
           : "It restarts at the new size in a few minutes. Everything on it stays."
         Text([what, cloudSizeDiskLine(size, diskGb: machine.resources?.diskGb, from: shape)].compactMap { $0 }.joined(separator: " "))
           .font(.footnote)

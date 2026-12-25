@@ -14,7 +14,7 @@ enum CloudSizeKind: String, CaseIterable {
   /// What a computer of this kind runs.
   var runs: String {
     self == .full
-      ? "Runs Docker, the Android emulator and Windows VMs too."
+      ? "Runs Docker, Android and Windows VMs too."
       : "For agents, builds and tests."
   }
 }
