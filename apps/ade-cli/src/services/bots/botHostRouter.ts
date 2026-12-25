@@ -211,6 +211,7 @@ export type BotHostRouterDeps = {
       sessionId: string,
       options: { boot: boolean; hint?: ExternalChatScope | null },
     ): Promise<{ scope: ExternalChatScope; runtime?: AdeRuntime } | null>;
+    rebindRemoteChildrenParent?(fromParentSessionId: string, toParentSessionId: string, toScope: ExternalChatScope | null): number;
   } | null;
   /** The agents' machine bridge: `machines.call` and the account's machine list. */
   machineBridge: () => Promise<{ call: MachineCallLike; listAccountMachines(): Promise<AccountMachineLike[]> } | null>;
@@ -2750,6 +2751,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           // Boots only the project-less chats' scope to look, never a project.
           return chats ? await chats.locateChat(sessionId, { boot: true, hint: { kind: "personal" } }) : null;
         },
+        rebindRemoteChildren: (from, to) => deps.crossScopeChats()?.rebindRemoteChildrenParent?.(from, to, { kind: "bots" }) ?? 0,
         botsScope: () => {
           const scope = deps.botsScope();
           const boot = scope?.runtimeForDelivery?.bind(scope);

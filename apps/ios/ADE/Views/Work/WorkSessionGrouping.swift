@@ -267,6 +267,9 @@ struct WorkRootSessionPresentation: Equatable {
   private(set) var shellDrawerByParentId: [String: WorkShellDrawer]
   /// A parent row's one mark for its nested subagents.
   let subagentMarkByParentId: [String: WorkNestedSubagentMark]
+  /// Active Leads pinned to the top horizontal Leads shelf (excluded from regular
+  /// lane/group sections below so they never duplicate).
+  private(set) var leadSessions: [TerminalSessionSummary]
   private(set) var sessionGroups: [WorkSessionGroup]
   /// Every Workstream Group in the roster, for the row menu's assignment list.
   let workGroupsForAssignment: [SessionWorkGroup]
@@ -301,6 +304,7 @@ struct WorkRootSessionPresentation: Equatable {
     busySubagentParentIds: Set<String> = [],
     shellDrawerByParentId: [String: WorkShellDrawer] = [:],
     subagentMarkByParentId: [String: WorkNestedSubagentMark] = [:],
+    leadSessions: [TerminalSessionSummary] = [],
     sessionGroups: [WorkSessionGroup],
     workGroupsForAssignment: [SessionWorkGroup] = [],
     workStreamGroups: [WorkStreamGroupBucket] = [],
@@ -321,6 +325,7 @@ struct WorkRootSessionPresentation: Equatable {
     self.busySubagentParentIds = busySubagentParentIds
     self.shellDrawerByParentId = shellDrawerByParentId
     self.subagentMarkByParentId = subagentMarkByParentId
+    self.leadSessions = leadSessions
     self.sessionGroups = sessionGroups
     self.workGroupsForAssignment = workGroupsForAssignment
     self.workStreamGroups = workStreamGroups
@@ -329,6 +334,7 @@ struct WorkRootSessionPresentation: Equatable {
     self.lanePrTagsByLaneId = lanePrTagsByLaneId
     self.renderSignature = renderSignature
     self.placesSignature = workListPlacesSignature(
+      leadIds: leadSessions.map(\.id),
       groups: sessionGroups,
       buckets: workStreamGroups,
       topLevelIds: topLevelDisplaySessionIds,
@@ -351,6 +357,7 @@ struct WorkRootSessionPresentation: Equatable {
     kept.displaySessionIds = shown.displaySessionIds
     kept.topLevelDisplaySessionIds = shown.topLevelDisplaySessionIds
     kept.shellDrawerByParentId = shown.shellDrawerByParentId
+    kept.leadSessions = shown.leadSessions
     kept.workStreamGroups = shown.workStreamGroups.map { bucket in
       guard let fresh = freshBuckets[bucket.canonicalKey] else { return bucket }
       return bucket.updatingDisplayMetadata(from: fresh)
@@ -390,12 +397,14 @@ struct WorkRootSessionPresentation: Equatable {
 }
 
 private func workListPlacesSignature(
+  leadIds: [String],
   groups: [WorkSessionGroup],
   buckets: [WorkStreamGroupBucket],
   topLevelIds: Set<String>,
   drawers: [String: WorkShellDrawer]
 ) -> Int {
   var hasher = Hasher()
+  hasher.combine(leadIds)
   for group in groups {
     hasher.combine(group.listId)
     hasher.combine(group.isHeaderless)
@@ -569,6 +578,30 @@ func buildWorkRootSessionPresentation(
     sortMode: laneSortMode
   )
 
+  // Active Leads render in the dedicated top Leads shelf and are excluded from
+  // regular lane/group rows below so they never duplicate. Archived, snoozed, or
+  // settled Leads stay in their normal quiet/archived buckets. Read from the
+  // unfiltered roster: a Lead that search hides must not decide its group's
+  // shelf or place either.
+  let shelfLeadIds: Set<String> = selectedStatus == .archived
+    ? []
+    : Set(mergedSessions.compactMap { session -> String? in
+      guard session.isLead,
+            !archivedSessionIds.contains(session.id),
+            !session.isFiledAsSnoozed(summary: chatSummaries[session.id], now: now)
+      else { return nil }
+      let phase = workCanonicalSessionState(
+        session: session,
+        summary: chatSummaries[session.id],
+        now: now
+      ).phase
+      return phase == .settled ? nil : session.id
+    })
+  let leadSessions = workSortedLeadShelf(displaySessions.filter {
+    shelfLeadIds.contains($0.id) && topLevelDisplaySessionIds.contains($0.id)
+  })
+  let leadSessionIds = Set(leadSessions.map(\.id))
+
   let hasByLaneWorkGroups = organization == .byLane
     && mergedSessions.contains(where: { $0.workGroup != nil })
   let unfilteredShells: WorkAttachedShellFiling? = hasByLaneWorkGroups
@@ -588,11 +621,14 @@ func buildWorkRootSessionPresentation(
       now: now
     )
     workStreamGroups = buildWorkStreamGroupBuckets(
-      // Only rows the list draws at the top level: a nested subagent or an
-      // attached shell renders under its parent, so a group must not count
-      // it. Focus evaluation, shelf assignment, edit and dissolve read the
-      // full unfiltered roster (`allSessions`).
-      sessions: displaySessions.filter { topLevelDisplaySessionIds.contains($0.id) },
+      // Only rows the list draws at the top level (excluding active Leads on
+      // the top shelf): a nested subagent or an attached shell renders under
+      // its parent, so a group must not count it. Focus evaluation, shelf
+      // assignment, edit and dissolve read the full unfiltered roster
+      // (`allSessions`).
+      sessions: displaySessions.filter {
+        topLevelDisplaySessionIds.contains($0.id) && !leadSessionIds.contains($0.id)
+      },
       allSessions: mergedSessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
@@ -604,6 +640,7 @@ func buildWorkRootSessionPresentation(
       pinnedLaneIds: pinnedLaneIds,
       unfilteredNesting: unfilteredNesting,
       unfilteredShells: unfilteredShells,
+      shelfLeadIds: shelfLeadIds,
       sortMode: laneSortMode,
       now: now
     )
@@ -612,8 +649,10 @@ func buildWorkRootSessionPresentation(
   }
   let workGroupsForAssignment = collectWorkGroups(mergedSessions)
   let workStreamGroupedIds = Set(workStreamGroups.flatMap { $0.members.map(\.id) })
-  let laneDisplaySessions = organization == .byLane && !workStreamGroupedIds.isEmpty
-    ? displaySessions.filter { !workStreamGroupedIds.contains($0.id) }
+  let excludedFromRegularListIds = (organization == .byLane ? workStreamGroupedIds : Set<String>())
+    .union(leadSessionIds)
+  let laneDisplaySessions = !excludedFromRegularListIds.isEmpty
+    ? displaySessions.filter { !excludedFromRegularListIds.contains($0.id) }
     : displaySessions
   let laneQuietReferenceSessions: [TerminalSessionSummary]
   if hasByLaneWorkGroups, let unfilteredShells {
@@ -633,7 +672,11 @@ func buildWorkRootSessionPresentation(
     where topLevelGroupedIds.contains(parentId) {
       for child in drawer.children { ownedIds.insert(child.id) }
     }
-    laneQuietReferenceSessions = mergedSessions.filter { !ownedIds.contains($0.id) }
+    laneQuietReferenceSessions = mergedSessions.filter {
+      !ownedIds.contains($0.id) && !shelfLeadIds.contains($0.id)
+    }
+  } else if !shelfLeadIds.isEmpty {
+    laneQuietReferenceSessions = mergedSessions.filter { !shelfLeadIds.contains($0.id) }
   } else {
     laneQuietReferenceSessions = mergedSessions
   }
@@ -689,6 +732,7 @@ func buildWorkRootSessionPresentation(
     busySubagentParentIds: busySubagentParentIds,
     shellDrawerByParentId: shellFiling.groupsByParentId,
     subagentMarkByParentId: subagentMarkByParentId,
+    leadSessions: leadSessions,
     sessionGroups: sessionGroups,
     workGroupsForAssignment: workGroupsForAssignment,
     workStreamGroups: workStreamGroups,
@@ -703,6 +747,7 @@ func buildWorkRootSessionPresentation(
       topLevelDisplaySessionIds: topLevelDisplaySessionIds,
       shellDrawerByParentId: shellFiling.groupsByParentId,
       subagentMarkByParentId: subagentMarkByParentId,
+      leadSessions: leadSessions,
       sessionGroups: sessionGroups,
       workGroupsForAssignment: workGroupsForAssignment,
       workStreamGroups: workStreamGroups,
@@ -721,6 +766,7 @@ private func workRootSessionPresentationRenderSignature(
   topLevelDisplaySessionIds: Set<String>,
   shellDrawerByParentId: [String: WorkShellDrawer],
   subagentMarkByParentId: [String: WorkNestedSubagentMark],
+  leadSessions: [TerminalSessionSummary],
   sessionGroups: [WorkSessionGroup],
   workGroupsForAssignment: [SessionWorkGroup],
   workStreamGroups: [WorkStreamGroupBucket],
@@ -764,6 +810,7 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(session.wokeReason)
     hasher.combine(session.endedAt)
     hasher.combine(session.pinned)
+    hasher.combine(session.lead)
     if let summary = chatSummaries[session.id] {
       hasher.combine(summary.title)
       hasher.combine(summary.provider)
@@ -790,6 +837,7 @@ private func workRootSessionPresentationRenderSignature(
   }
   hasher.combine(displaySessions.map(\.id))
   hasher.combine(topLevelDisplaySessionIds.sorted())
+  hasher.combine(leadSessions.map(\.id))
   for group in sessionGroups {
     hasher.combine(group.id)
     hasher.combine(group.listId)
@@ -1800,3 +1848,23 @@ func workSnoozedShelfDetail(_ sessions: [TerminalSessionSummary], now: Date) -> 
 /// Stable id for the Working shelf. Uses the `status:` family so its collapse
 /// marker (`shelf-open:status:working`) persists like the other shelves.
 let workWorkingSectionId = "status:working"
+
+/// The Leads shelf's order, as on desktop: pinned, then newest start (`startedAt`),
+/// then id to break ties, so background activity never shuffles tiles around.
+func workSortedLeadShelf(
+  _ leads: [TerminalSessionSummary]
+) -> [TerminalSessionSummary] {
+  leads
+    .map { lead in
+      (
+        lead: lead,
+        startedAt: workParsedDate(lead.startedAt) ?? .distantPast
+      )
+    }
+    .sorted { lhs, rhs in
+      if lhs.lead.pinned != rhs.lead.pinned { return lhs.lead.pinned }
+      if lhs.startedAt != rhs.startedAt { return lhs.startedAt > rhs.startedAt }
+      return lhs.lead.id < rhs.lead.id
+    }
+    .map(\.lead)
+}

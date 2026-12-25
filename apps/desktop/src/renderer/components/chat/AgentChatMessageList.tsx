@@ -363,6 +363,9 @@ import { ThinkingIndicator, type DaexActivityKind } from "../ui/ThinkingIndicato
 import { ScheduledWorkChips, ScheduledWorkLine, WakeChainChip, WakeChainRow } from "./ScheduledWorkLine";
 import { SCHEDULED_WORK_PENDING_STATUSES } from "../../../shared/chatScheduledWork";
 import { applyWakeChains, foldIdsByHiddenRowKey, foldScheduledWorkRows, insertNewSinceDivider, moveScheduledWorkToTurnEnds } from "./chatScheduledWorkRows";
+import { useLeadBackgroundActivityShown } from "../leads/leadApi";
+import { leadTranscriptRows } from "../leads/leadTranscriptFolds";
+import { LeadWorkingFooter, type LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { useWakeLoopFolds } from "./useWakeLoopFolds";
 import {
   deriveSentSubagentAnswersIncremental,
@@ -7129,6 +7132,8 @@ function AgentChatMessageListMain({
   onReactToMessage,
     surfaceMode = "standard",
   surfaceProfile = "standard",
+  leadSurface = false,
+  leadWorkingInfo = null,
   assistantLabel,
   threadTitle = null,
   sessionTurnActive = false,
@@ -7231,6 +7236,10 @@ function AgentChatMessageListMain({
   onReactToMessage?: AgentChatReactHandler;
   surfaceMode?: ChatSurfaceMode;
   surfaceProfile?: ChatSurfaceProfile;
+  /** A DAEX Lead's own thread: its crew's news and quiet background turns are left out (`leadTranscriptRows`). */
+  leadSurface?: boolean;
+  /** On a Lead's thread, drawn at its end in place of the working indicator, also while only its crew works. */
+  leadWorkingInfo?: LeadWorkingInfo | null;
   assistantLabel?: string;
   /** This thread's name, for the "Back to …" pill after a handoff card opens another thread. */
   threadTitle?: string | null;
@@ -8032,9 +8041,12 @@ function AgentChatMessageListMain({
   const previousAllGroupedOutputRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
-    rows: readonly TranscriptGroupedEnvelope[];
+    hidesLeadBackground: boolean;
+    rows: TranscriptGroupedEnvelope[];
     structureRows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
+  const leadBackgroundShown = useLeadBackgroundActivityShown(leadSurface ? sessionId : null);
+  const hidesLeadBackground = leadSurface && !leadBackgroundShown;
   const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
     // before grouping: an empty (null-rendered) row still consumes a
@@ -8044,9 +8056,9 @@ function AgentChatMessageListMain({
     () => {
       const prevOut = previousAllGroupedOutputRef.current;
       const cached = collapseCacheState.cache;
-      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
+      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity" && !hidesLeadBackground) {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: cached.grouped, structureRows: cached.grouped };
         return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
@@ -8055,6 +8067,7 @@ function AgentChatMessageListMain({
         && prevOut
         && prevOut.inputRows === tailGrowthInfo.prevRows
         && prevOut.surfaceProfile === surfaceProfile
+        && prevOut.hidesLeadBackground === hidesLeadBackground
       ) {
         const patchedRaw = patchTailRow(previousAllGroupedRowsRef.current, tailGrowthInfo.nextTail);
         const patchedOut = prevOut.rows === previousAllGroupedRowsRef.current
@@ -8064,8 +8077,15 @@ function AgentChatMessageListMain({
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
           const { structureRows } = prevOut;
-          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: patchedOut, structureRows };
           return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
+        }
+        // A Lead's hidden background words grew: nothing on screen did.
+        if (hidesLeadBackground && patchedRaw && leadTranscriptRows([tailGrowthInfo.nextTail]).length === 0) {
+          cached.grouped = patchedRaw;
+          previousAllGroupedRowsRef.current = patchedRaw;
+          previousAllGroupedOutputRef.current = { ...prevOut, inputRows: rows };
+          return { rows: prevOut.rows, chipRows: patchedRaw, structureRows: prevOut.structureRows, prevRows: prevOut.rows, isTailPatched: false };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -8073,11 +8093,13 @@ function AgentChatMessageListMain({
       // The grouping pass reuses its own previous output, so it keeps the unfiltered rows.
       cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
-      const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
-      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
+      const output = surfaceProfile === "persistent_identity"
+        ? ctoTranscriptRows(grouped, visible)
+        : hidesLeadBackground ? leadTranscriptRows(grouped) : grouped;
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: output, structureRows: output };
       return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
-    [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
+    [collapseCacheState, hidesLeadBackground, rows, surfaceProfile, tailGrowthInfo],
   );
   const allGroupedRows = allGroupedStage.rows;
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
@@ -8834,7 +8856,7 @@ function AgentChatMessageListMain({
       turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
       return value;
     }
-    const loadedTranscriptStart = allGroupedRows.reduce((earliest, env) => {
+    const loadedTranscriptStart = allGroupedRows.reduce<number>((earliest, env) => {
       const at = Date.parse(env.timestamp);
       return Number.isFinite(at) ? Math.min(earliest, at) : earliest;
     }, Number.POSITIVE_INFINITY);
@@ -11691,7 +11713,25 @@ function AgentChatMessageListMain({
     wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries,
     { waking: wakingIndicator || Boolean(agentSetupWait), retrying: Boolean(activeProviderRetryActivity) },
   );
-  const streamingIndicator = liveTurnIndicator || wakingIndicator || scoutStart ? (
+  // A Lead's thread has one working line for the Lead and its crew. A turn that
+  // waits on its computer, its agent or its provider keeps the line that says so.
+  const showsLeadFooter = leadSurface && !sessionEnded && !wakingIndicator
+    && !(liveTurnIndicator && (activeProviderRetryActivity || agentSetupWait));
+  const streamingIndicator = showsLeadFooter ? (leadWorkingInfo ? (
+    <motion.div
+      className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
+      initial={rowEntranceGate.opening ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.12, ease: "easeOut" }}
+    >
+      <LeadWorkingFooter
+        {...leadWorkingInfo}
+        toolEntries={liveTurnIndicator ? transcriptToolActivity.activeEntries : EMPTY_WORK_LOG_ENTRIES}
+        // While a tool runs this label is its raw name or command, which the footer words itself.
+        activity={liveTurnIndicator && !/^(tool_calling|running_command)$/.test(latestActivity?.activity ?? "") ? workingActivity : null}
+      />
+    </motion.div>
+  ) : null) : liveTurnIndicator || wakingIndicator || scoutStart ? (
     <motion.div
       className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
       // Read when it mounts: shown with the chat it opened with, it does not fade in.

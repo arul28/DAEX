@@ -61,16 +61,51 @@ describe("createDaexVoiceMainService", () => {
     expect(sent.slice(1)).toEqual([{ path: "/voice/revoke", bearer }, { path: "/voice/usage", bearer }]);
   });
 
-  it("holds a sign-out until the live call has reported its usage, and no longer than three seconds", async () => {
+  it("retries /voice/revoke on transient 503 with the call's original account token", async () => {
     vi.useFakeTimers();
-    const { service, startCall, reportUsage } = createHarness();
+    let revokeAttempts = 0;
+    const { service, state, sent, startCall } = createHarness((path) => {
+      if (path === "/voice/revoke") {
+        revokeAttempts += 1;
+        return revokeAttempts === 1 ? Response.json({ error: "unavailable" }, { status: 503 }) : Response.json({ ok: true });
+      }
+      return Response.json({ ok: true });
+    });
+    expect((await startCall()).ok).toBe(true);
+    state.account = null;
+    const done = service.revokeToken({ interactionId: "call-1", authToken: `auth_tokens/${"a".repeat(32)}`, source: "daex" });
+    await vi.advanceTimersByTimeAsync(500);
+    await done;
+    expect(sent.slice(1)).toEqual([
+      { path: "/voice/revoke", bearer: "Bearer first-old" },
+      { path: "/voice/revoke", bearer: "Bearer first-old" },
+    ]);
+  });
+
+  it("holds a sign-out until the live call has revoked and reported its usage, and no longer than three seconds", async () => {
+    vi.useFakeTimers();
+    let releaseRevoke = (): void => {};
+    const { service, startCall, reportUsage } = createHarness((path) => {
+      if (path === "/voice/revoke") {
+        return new Promise<Response>((resolve) => {
+          releaseRevoke = () => resolve(Response.json({ ok: true }));
+        });
+      }
+      return Response.json({ ok: true });
+    });
     await startCall();
     const order: string[] = [];
-    await service.endCallsBeforeSignOut(() => {
+    const signOut = service.endCallsBeforeSignOut(() => {
       order.push("hang up");
+      void service.revokeToken({ interactionId: "call-1", authToken: `auth_tokens/${"a".repeat(32)}`, source: "daex" })
+        .then(() => order.push("revoked"));
       void reportUsage().then(() => order.push("reported"));
     });
+    await vi.advanceTimersByTimeAsync(0);
     expect(order).toEqual(["hang up", "reported"]);
+    releaseRevoke();
+    await signOut;
+    expect(order).toEqual(["hang up", "reported", "revoked"]);
 
     await startCall();
     const stuck = service.endCallsBeforeSignOut(() => {}).then(() => order.push("gave up"));

@@ -27,7 +27,7 @@ type DoneEvent = Extract<AgentChatEvent, { type: "done" }>;
  */
 export function doneEventChimes(event: DoneEvent, options: { open: boolean }): boolean {
   if (event.status !== "completed" && event.status !== "failed") return false;
-  if (event.quiet) return false;
+  if (event.quiet && !event.leadUpdated) return false;
   // A restart closed a turn that waits on the person's answer: nothing finished.
   if (event.waitedOnPerson) return false;
   if (event.subagent && !options.open) return false;

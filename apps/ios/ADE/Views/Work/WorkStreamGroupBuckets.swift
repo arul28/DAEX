@@ -216,6 +216,9 @@ func buildWorkStreamGroupBuckets(
   pinnedLaneIds: Set<String> = [],
   unfilteredNesting: WorkSpawnNestingIndex? = nil,
   unfilteredShells: WorkAttachedShellFiling? = nil,
+  /// Leads on the top Leads shelf: still edited and dissolved with their group,
+  /// but never deciding its shelf or its place.
+  shelfLeadIds: Set<String> = [],
   sortMode: WorkLaneSortMode = .created,
   now: Date = Date()
 ) -> [WorkStreamGroupBucket] {
@@ -424,7 +427,7 @@ func buildWorkStreamGroupBuckets(
     let key = workGroupKey(group)
     allIdsByKey[key, default: ([], [])].sessionIds.insert(session.id)
     allIdsByKey[key, default: ([], [])].groupIds.insert(group.id)
-    if unfilteredNestedChildIds.contains(session.id) { continue }
+    if unfilteredNestedChildIds.contains(session.id) || shelfLeadIds.contains(session.id) { continue }
 
     let archived = isArchived(session)
     let isPinnedLane = pinnedLaneIds.contains(session.laneId)

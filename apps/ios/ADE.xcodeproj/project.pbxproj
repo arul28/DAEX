@@ -137,7 +137,6 @@
 		E20000000000000000000F30 /* ADEFlat.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F30 /* ADEFlat.swift */; };
 		E20000000000000000000F3A /* ADEKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F3A /* ADEKit.swift */; };
 		5E77000000000000000B0008 /* ADEKitSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0008 /* ADEKitSettings.swift */; };
-		E20000000000000000000092 /* LinearSVGPath.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000092 /* LinearSVGPath.swift */; };
 		E20000000000000000000093 /* LinearLaunchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000093 /* LinearLaunchModel.swift */; };
 		E20000000000000000000094 /* LinearPaneStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000094 /* LinearPaneStore.swift */; };
 		E20000000000000000000095 /* LinearIssueListScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000095 /* LinearIssueListScreen.swift */; };
@@ -443,6 +442,11 @@
 		E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE01 /* SessionWorkGroup.swift */; };
 		E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */; };
 		E200000000000000000BEE03 /* WorkStreamGroupUi.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE03 /* WorkStreamGroupUi.swift */; };
+		E200000000000000000EAD01 /* SvgPathParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD01 /* SvgPathParser.swift */; };
+		E200000000000000000EAD02 /* LeadAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD02 /* LeadAvatarView.swift */; };
+		E200000000000000000EAD05 /* LeadAvatarCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD05 /* LeadAvatarCatalog.swift */; };
+		E200000000000000000EAD03 /* WorkLeadsShelf.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD03 /* WorkLeadsShelf.swift */; };
+		E200000000000000000EAD06 /* WorkLeadActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD06 /* WorkLeadActions.swift */; };
 		E200000000000000000BEE04 /* LaneStateGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000BEE04 /* LaneStateGrouping.swift */; };
 		E1000000000000000000003D /* WorkSpawnNesting.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003D /* WorkSpawnNesting.swift */; };
 		E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AF01 /* WorkLaneFocus.swift */; };
@@ -554,6 +558,7 @@
 		D30000000000000000000018 /* PrMergeMergeStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000008 /* PrMergeMergeStateTests.swift */; };
 		D30000000000000000000F71 /* ChatLogStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F61 /* ChatLogStoreTests.swift */; };
 		E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000F60003 /* WorkApprovalTextTests.swift */; };
+		E200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift */; };
 		E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */; };
 		7D25596AA48F69B1F566A9E2 /* MacDesktopInputHoldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */; };
 		FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */; };
@@ -959,7 +964,6 @@
 		D20000000000000000000F30 /* ADEFlat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEFlat.swift; path = ADE/Views/Components/ADEFlat.swift; sourceTree = "<group>"; };
 		D20000000000000000000F3A /* ADEKit.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEKit.swift; path = ADE/Views/Components/ADEKit.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0008 /* ADEKitSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEKitSettings.swift; path = ADE/Views/Components/ADEKitSettings.swift; sourceTree = "<group>"; };
-		D20000000000000000000092 /* LinearSVGPath.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearSVGPath.swift; path = ADE/Views/Linear/LinearSVGPath.swift; sourceTree = "<group>"; };
 		D20000000000000000000093 /* LinearLaunchModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearLaunchModel.swift; path = ADE/Views/Linear/LinearLaunchModel.swift; sourceTree = "<group>"; };
 		D20000000000000000000094 /* LinearPaneStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearPaneStore.swift; path = ADE/Views/Linear/LinearPaneStore.swift; sourceTree = "<group>"; };
 		D20000000000000000000095 /* LinearIssueListScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearIssueListScreen.swift; path = ADE/Views/Linear/LinearIssueListScreen.swift; sourceTree = "<group>"; };
@@ -1214,6 +1218,11 @@
 		D200000000000000000BEE01 /* SessionWorkGroup.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SessionWorkGroup.swift; path = ADE/Models/SessionWorkGroup.swift; sourceTree = "<group>"; };
 		D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupBuckets.swift; path = ADE/Views/Work/WorkStreamGroupBuckets.swift; sourceTree = "<group>"; };
 		D200000000000000000BEE03 /* WorkStreamGroupUi.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkStreamGroupUi.swift; path = ADE/Views/Work/WorkStreamGroupUi.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD01 /* SvgPathParser.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SvgPathParser.swift; path = ADE/Views/Work/SvgPathParser.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD02 /* LeadAvatarView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LeadAvatarView.swift; path = ADE/Views/Work/LeadAvatarView.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD05 /* LeadAvatarCatalog.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LeadAvatarCatalog.swift; path = ADE/Views/Work/LeadAvatarCatalog.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD03 /* WorkLeadsShelf.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLeadsShelf.swift; path = ADE/Views/Work/WorkLeadsShelf.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD06 /* WorkLeadActions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLeadActions.swift; path = ADE/Views/Work/WorkLeadActions.swift; sourceTree = "<group>"; };
 		D200000000000000000BEE04 /* LaneStateGrouping.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneStateGrouping.swift; path = ADE/Views/Lanes/LaneStateGrouping.swift; sourceTree = "<group>"; };
 		D1000000000000000000003D /* WorkSpawnNesting.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSpawnNesting.swift; path = ADE/Views/Work/WorkSpawnNesting.swift; sourceTree = "<group>"; };
 		D1000000000000000000AF01 /* WorkLaneFocus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkLaneFocus.swift; path = ADE/Views/Work/WorkLaneFocus.swift; sourceTree = "<group>"; };
@@ -1312,6 +1321,7 @@
 		D30000000000000000000008 /* PrMergeMergeStateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PrMergeMergeStateTests.swift; path = ADETests/PrMergeMergeStateTests.swift; sourceTree = "<group>"; };
 		D30000000000000000000F61 /* ChatLogStoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatLogStoreTests.swift; path = ADETests/ChatLogStoreTests.swift; sourceTree = "<group>"; };
 		D30000000000000000F60003 /* WorkApprovalTextTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApprovalTextTests.swift; path = ADETests/WorkApprovalTextTests.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LeadAvatarAndNestingTests.swift; path = ADETests/LeadAvatarAndNestingTests.swift; sourceTree = "<group>"; };
 		D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopStreamContractTests.swift; path = ADETests/MacDesktopStreamContractTests.swift; sourceTree = "<group>"; };
 		64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputHoldTests.swift; path = ADETests/MacDesktopInputHoldTests.swift; sourceTree = "<group>"; };
 		FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionCanonicalStateTests.swift; path = ADETests/WorkSessionCanonicalStateTests.swift; sourceTree = "<group>"; };
@@ -1742,7 +1752,6 @@
 			isa = PBXGroup;
 			children = (
 				D20000000000000000000091 /* LinearBrand.swift */,
-				D20000000000000000000092 /* LinearSVGPath.swift */,
 				D20000000000000000000093 /* LinearLaunchModel.swift */,
 				D20000000000000000000094 /* LinearPaneStore.swift */,
 				D20000000000000000000095 /* LinearIssueListScreen.swift */,
@@ -2169,6 +2178,11 @@
 				D1000000000000000000003C /* WorkSessionGrouping.swift */,
 				D200000000000000000BEE02 /* WorkStreamGroupBuckets.swift */,
 				D200000000000000000BEE03 /* WorkStreamGroupUi.swift */,
+				D200000000000000000EAD01 /* SvgPathParser.swift */,
+				D200000000000000000EAD02 /* LeadAvatarView.swift */,
+				D200000000000000000EAD05 /* LeadAvatarCatalog.swift */,
+				D200000000000000000EAD03 /* WorkLeadsShelf.swift */,
+				D200000000000000000EAD06 /* WorkLeadActions.swift */,
 				D1000000000000000000003D /* WorkSpawnNesting.swift */,
 				D1000000000000000000AF01 /* WorkLaneFocus.swift */,
 				D10000000000000000000F01 /* WorkLaneOrder.swift */,
@@ -2679,6 +2693,7 @@
 				B5A200000000000000000001 /* HeavyLoadBenchTests.swift */,
 				D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */,
 				D30000000000000000F60003 /* WorkApprovalTextTests.swift */,
+				D200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift */,
 				D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */,
 				64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */,
 				FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */,
@@ -3056,7 +3071,6 @@
 				E2A00000000000000000D2 /* GitHubIssuesPaneSheet.swift in Sources */,
 				E2A00000000000000000C4 /* CursorCloudAgentListScreen.swift in Sources */,
 				E2A00000000000000000C5 /* CursorCloudAgentDetailScreen.swift in Sources */,
-				E20000000000000000000092 /* LinearSVGPath.swift in Sources */,
 				E20000000000000000000093 /* LinearLaunchModel.swift in Sources */,
 				E20000000000000000000094 /* LinearPaneStore.swift in Sources */,
 				E20000000000000000000095 /* LinearIssueListScreen.swift in Sources */,
@@ -3561,6 +3575,11 @@
 				E200000000000000000BEE01 /* SessionWorkGroup.swift in Sources */,
 				E200000000000000000BEE02 /* WorkStreamGroupBuckets.swift in Sources */,
 				E200000000000000000BEE03 /* WorkStreamGroupUi.swift in Sources */,
+				E200000000000000000EAD01 /* SvgPathParser.swift in Sources */,
+				E200000000000000000EAD02 /* LeadAvatarView.swift in Sources */,
+				E200000000000000000EAD05 /* LeadAvatarCatalog.swift in Sources */,
+				E200000000000000000EAD03 /* WorkLeadsShelf.swift in Sources */,
+				E200000000000000000EAD06 /* WorkLeadActions.swift in Sources */,
 				E200000000000000000BEE04 /* LaneStateGrouping.swift in Sources */,
 				E1000000000000000000003D /* WorkSpawnNesting.swift in Sources */,
 				E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */,
@@ -3765,6 +3784,7 @@
 				B5A200000000000000000002 /* HeavyLoadBenchTests.swift in Sources */,
 				D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */,
 				E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */,
+				E200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift in Sources */,
 				E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */,
 				7D25596AA48F69B1F566A9E2 /* MacDesktopInputHoldTests.swift in Sources */,
 				FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */,

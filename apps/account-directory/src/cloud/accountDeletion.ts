@@ -1,5 +1,5 @@
 import { deleteAccountPhone } from "./phones";
-import { VOICE_FLEET_ROW, voiceSampleRowKey } from "../daexVoice";
+import { voiceAccountDeletionStatements } from "../daexVoiceLedger";
 import { purgeRelayAccountData, type RelayAccountPurgeEnv } from "../activityRelay";
 import { deleteAllAccountChats } from "./chats";
 import { deleteAccountLaunches } from "./launches";
@@ -251,20 +251,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from machine_grants where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_jobs where user_id = ?").bind(userId),
     env.DB.prepare("delete from jev_bonus_days where user_id = ?").bind(userId),
-    env.DB.prepare("delete from voice_usage_days where user_id in (?, ?)").bind(userId, voiceSampleRowKey(userId)),
-    // A call's open hold leaves the fleet row with its session; a call that never reported counts as spend.
-    env.DB.prepare(`
-      update voice_usage_days set
-        reserved_cost_micros = max(0, reserved_cost_micros - (
-          select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s where s.user_id = ? and s.day = voice_usage_days.day
-        )),
-        estimated_cost_micros = estimated_cost_micros + (
-          select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s
-          where s.user_id = ? and s.day = voice_usage_days.day and s.settled_at is null
-        )
-      where user_id = ? and day in (select day from voice_sessions where user_id = ?)
-    `).bind(userId, userId, VOICE_FLEET_ROW, userId),
-    env.DB.prepare("delete from voice_sessions where user_id = ?").bind(userId),
+    ...voiceAccountDeletionStatements(env.DB, userId),
     env.DB.prepare("delete from cloud_power_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_delete_log where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_idle_cleanup_log where user_id = ?").bind(userId),

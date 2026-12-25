@@ -673,6 +673,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // down it (automatic). Never the models, accounts or steps.
   "fallback_chain_set",
   "fallback_chain_moved",
+  // A chat became a DAEX Lead or a normal chat again. Never its avatar or crew.
+  "lead_mode_set",
   // Claude answered on its fallback model (outcome completed: the chat moved
   // to it | kept). Automatic. Never the models or the chat.
   "model_fallback",

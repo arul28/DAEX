@@ -50,6 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
+| `shared/lead.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom working footer, mirrored child cards, Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
@@ -97,6 +98,53 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/ai/tools/` | DAEX tools ([tool system](tool-system.md)). |
 | `shared/chatStopModes.ts`, `shared/steerOrder.ts` | Stop modes; queue reordering. |
 | `shared/chatErrorPresentation.ts`, `shared/providerAccountRefusal.ts` | Failed-turn copy; provider account refusal verdict. |
+
+## DAEX Leads
+
+A **DAEX Lead** is a full-power coordinating Work chat (`terminal_sessions.lead_json`,
+host-authoritative over cr-sqlite CRR, mirrored in `DatabaseBootstrap.sql` and
+`rosterBuilder.ts`). Unlike a permanent Scout/CTO, a Lead keeps raw model/provider
+capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap.
+
+- **Top shelf, Start pill & child encapsulation:** Active (non-archived, non-settled) Leads appear
+  in the Work sidebar's top **Leads** shelf (`WorkLeadsShelf`) as unboxed floating
+  `open-bot-avatar` characters (default `"fluffy"` finish, pointer-following when visible,
+  calm orbital ribbon glide while generating, reactive `blocked` / `working` / `waiting` /
+  happy-`idle` states; native SwiftUI `Canvas` + `SvgPathParser` on iOS). The new-chat
+  start switch offers **Chat · CLI · Lead** (`StartModeSwitch`), adapting the Lead pill's
+  avatar live via `matchLeadPresetLocally` + Jev (`lead_avatar`) across 45 validated presets
+  (`LEAD_AVATAR_CATALOG`). Cross-lane managed subagents (`spawnKind: "subagent"`) fold out
+  of the sidebar into **Chat Actions → Managing** (`sessionSpawnNesting.ts` /
+  `WorkSpawnNesting.swift`); settled/snoozed Leads pull up unfinished children automatically,
+  and search still surfaces hidden children.
+- **Clean Lead feed & bottom working indicator:** Lead transcripts stay Grokbot-clean —
+  hiding raw child relay bars (`metadata.leadRelay` / `spawnCompletion`), `spawn_completed`
+  notices, inline subagent spawn cards, and silent `done.quiet` / `leadInternal` wakes while
+  keeping user messages, clean Lead answers, questions, errors, and proof visible. The header
+  shows only avatar + title; active Lead or crew work displays a compact animated working
+  footer above the composer (`LeadWorkingFooter`).
+- **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
+  children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
+  switch the Lead's avatar to `blocked`.
+- **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
+  (default), intermediate child turns with an active continuation (PR watch, scheduled
+  wake, or running background tasks) stay quiet unless the child runs
+  `daex chat note --alert-parent "<reason>"`. A child in another
+  project or on another computer gets the mode from its Lead's calls there
+  (`leadReportModeOf`). Child reports arriving while a Lead is mid-turn wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
+  coalesce up to 12 s while siblings run (immediate bypass on failure/needs-you/alert).
+  Normal text on background wakes always renders visibly so final answers are never swallowed;
+  intermediate coordination wakes can end silently via `daex chat no-reply` (`chat.leadSilent`,
+  refused on direct user turns or completed crew summaries), hiding the turn with `done.quiet`.
+- **Lifecycle & two-stage avatars:** Normal chats managing 3+ lanes offer a dismissible
+  promotion card; Stage-1 Jev picks an immediate curated icon + color, and Stage-2
+  automatically upgrades the avatar once after 2+ substantive user messages (unless
+  `manuallyCustomized`) via the provider-family helper model using the official
+  `open-bot-avatar` geometry prompt (`leadAvatarGenerator.ts`, `HELPER_PROMPT_OPENINGS.leadAvatar`);
+  **Customize Lead…** offers Finish (`Fluffy` / `Flat` / `Glass`), Color, searchable 45-shape
+  catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
+  presents local/remote lane and DAEX Cloud computer cleanup controls; **Save as Scout**
+  graduates a Lead via `adoptChatAsBot` while re-parenting live children.
 
 ## Wait for an event
 
@@ -2413,7 +2461,7 @@ A chat can spawn another chat. The session carries `spawnKind = "subagent" |
 "peer"` with `orchestrationParentSessionId` (`SPAWN_LINEAGE_FIELD_NAMES` in
 `agentChatService.ts`). `subagent` (default) reports back; `peer` is side work
 the parent does not wait on. The product never says "peer": the flag is
-`--no-report`, the UI says "Started by <parent>", "Stop reports to <parent>",
+`--no-report`, the UI says "Started by <parent>", "Release from <parent>",
 "Report back to <parent>".
 
 Where it is set:

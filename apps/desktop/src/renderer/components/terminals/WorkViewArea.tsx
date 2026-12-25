@@ -3,7 +3,6 @@ import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalView
 import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
-import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
 import { STANDARD_EASE } from "../../lib/motion";
 import { previewRowsFromTranscript, transcriptMovesCursor, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
@@ -55,11 +54,12 @@ import {
 import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { CliLaunchChips } from "./CliLaunchChips";
 import { WorkStartSurface } from "./WorkStartSurface";
-import { StartModeSwitch } from "../work/StartModeSwitch";
+import { setLeadDraftMode } from "../leads/leadDraft";
+import { StartModeSwitch, type StartDraftMode } from "../work/StartModeSwitch";
 import { ProjectDashboardSurface } from "../projectDashboard/ProjectDashboardSurface";
 import type { ContextMenuEntry } from "../ui/ContextMenu";
 import { useProjectDashboardStore } from "../projectDashboard/projectDashboardLayout";
-import { switchStartModePage, useStartModeArrival } from "../work/startModeCarry";
+import { useStartModeArrival } from "../work/startModeCarry";
 import { useRemoteConnectionMark } from "../../state/projectMachines";
 import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chatLaunchDock";
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
@@ -1365,12 +1365,11 @@ type ParkedDraftLayerProps = {
   lanes: LaneSummary[];
   theme: ReturnType<typeof useAppStore.getState>["theme"];
   draftKind: WorkDraftKind;
+  draftIsLead?: boolean;
   draftLaneId: string | null;
   draftMachineId: string | null;
   draftContextTargetId: string | null;
-  projectKey: string | null;
-  navigate: ReturnType<typeof useNavigate>;
-  onShowDraftKind: (kind: WorkDraftKind) => void;
+  onPickStartMode: (kind: StartDraftMode) => void;
   onSelectItem: (id: string) => void;
   onGoToLane?: (laneId: string) => void;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
@@ -1406,12 +1405,11 @@ const ParkedDraftLayer = memo(
       lanes,
       theme,
       draftKind,
+      draftIsLead = false,
       draftLaneId,
       draftMachineId,
       draftContextTargetId,
-      projectKey,
-      navigate,
-      onShowDraftKind,
+      onPickStartMode,
       onSelectItem,
       onGoToLane,
       onOpenChatSession,
@@ -1449,15 +1447,9 @@ const ParkedDraftLayer = memo(
           }
           startSwitch={
             <StartModeSwitch
-              mode={draftKind}
+              mode={draftIsLead ? "lead" : draftKind}
               visible={draftLayerActive}
-              onPickDraft={onShowDraftKind}
-              onPickScout={(route, hasScout) => {
-                // Only glide the composer when opening an existing project CTO chat;
-                // a separate scout on `/bots` or the uncreated setup view navigates directly.
-                if (route !== "/cto" || !hasScout) navigate(route);
-                else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
-              }}
+              onPickDraft={onPickStartMode}
             />
           }
           onSelectSessionId={onSelectItem}
@@ -1465,6 +1457,7 @@ const ParkedDraftLayer = memo(
           renderStartSurface={({ aboveComposer, inline }) => (
             <WorkStartSurface
               draftKind={draftKind}
+              draftIsLead={draftIsLead}
               draftLaneId={draftLaneId}
               draftMachineId={draftMachineId}
               draftContextTargetId={draftContextTargetId}
@@ -1506,6 +1499,7 @@ function WorkViewAreaUnmemoized({
   visibleSessions,
   activeItemId,
   draftKind,
+  draftIsLead = false,
   draftLaneId = null,
   draftMachineId = null,
   draftContextTargetId = null,
@@ -1550,6 +1544,7 @@ function WorkViewAreaUnmemoized({
   visibleSessions: TerminalSessionSummary[];
   activeItemId: string | null;
   draftKind: WorkDraftKind;
+  draftIsLead?: boolean;
   draftLaneId?: string | null;
   draftMachineId?: string | null;
   draftContextTargetId?: string | null;
@@ -1643,7 +1638,6 @@ function WorkViewAreaUnmemoized({
 
   const showingDraft = activeItemId == null;
   const projectKey = useAppStore(selectActiveProjectStateKey);
-  const navigate = useNavigate();
   const draftRootRef = useRef<HTMLDivElement | null>(null);
   const draftLayerRef = useRef<HTMLDivElement | null>(null);
   const singleLayerRef = useRef<HTMLDivElement | null>(null);
@@ -1656,6 +1650,10 @@ function WorkViewAreaUnmemoized({
   const parkedSingleChatRef = useRef<TerminalSessionSummary | null>(null);
   // Stable, so the draft pane's launch callback keeps its identity across renders.
   const showChatDraft = useCallback(() => onShowDraftKind("chat"), [onShowDraftKind]);
+  const pickStartMode = useCallback((kind: StartDraftMode) => {
+    setLeadDraftMode(projectKey, kind === "lead");
+    onShowDraftKind(kind === "lead" ? "chat" : kind);
+  }, [onShowDraftKind, projectKey]);
   const listedActiveSession = showingDraft ? null : sessionsById.get(activeItemId) ?? null;
   // The open chat, with its machine, as the list last had it. While that
   // machine reconnects its rows leave the list; the open chat stays open
@@ -1830,12 +1828,11 @@ function WorkViewAreaUnmemoized({
       lanes={lanes}
       theme={theme}
       draftKind={draftKind}
+      draftIsLead={draftIsLead}
       draftLaneId={draftLaneId}
       draftMachineId={draftMachineId}
       draftContextTargetId={draftContextTargetId}
-      projectKey={projectKey}
-      navigate={navigate}
-      onShowDraftKind={onShowDraftKind}
+      onPickStartMode={pickStartMode}
       onSelectItem={onSelectItem}
       onGoToLane={onGoToLane}
       onOpenChatSession={onOpenChatSession}

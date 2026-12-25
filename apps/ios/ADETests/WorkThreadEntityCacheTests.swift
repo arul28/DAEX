@@ -864,13 +864,18 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       $0.snoozedAt = "2026-12-09T11:00:00.000Z"
     }
 
+    // 4b. An idle Lead of that group sits on the Leads shelf, so it must not wake the group up, also while search hides it.
+    let quietLead = groupChat("quiet-lead", group: quietGroup) {
+      $0.lead = createDefaultLeadConfig(seed: "quiet-lead", promotedAt: "2026-12-09T09:00:00Z")
+    }
+
     // 5. Grouped archived chat stays visible in `.active` under `selectedStatus == .archived`.
     let archRow = groupChat("arch-1", group: archivedGroup) {
       $0.archivedAt = "2026-12-09T11:30:00.000Z"
       $0.settledAt = "2026-12-09T11:00:00.000Z"
     }
 
-    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, archRow]
+    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, quietLead, archRow]
     let mainPres = buildWorkRootSessionPresentation(
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
       archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
@@ -883,6 +888,9 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(bucketsByName["Pinned Settled"]?.shelf, .active)
     XCTAssertEqual(bucketsByName["Pinned Settled"]?.liveMemberCount, 1)
     XCTAssertEqual(bucketsByName["Quiet Majority"]?.shelf, .settled)
+    XCTAssertEqual(mainPres.leadSessions.map(\.id), ["quiet-lead"])
+    XCTAssertEqual(bucketsByName["Quiet Majority"]?.members.contains { $0.id == "quiet-lead" }, false)
+    XCTAssertEqual(bucketsByName["Quiet Majority"]?.allMemberIds.contains("quiet-lead"), true)
 
     let searchPres = buildWorkRootSessionPresentation(
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],

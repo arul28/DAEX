@@ -239,7 +239,9 @@ import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
   externalChatContext,
   rememberChildWakeToken,
+  leadReportModeOf,
   noteExternalChatTurn,
+  readLeadChildReportMode,
   rememberExternalChat,
 } from "../../desktop/src/main/services/chat/externalChats";
 import {
@@ -2753,6 +2755,7 @@ export function createMultiProjectRpcRequestHandler(
         machineKey: typeof claim.machineKey === "string" ? claim.machineKey.trim().slice(0, 200) || null : null,
         machineName: typeof claim.machineName === "string" ? claim.machineName.trim().slice(0, 120) || null : null,
         permissionLevel: readPermissionLevel(claim.permissionLevel),
+        childReportMode: readLeadChildReportMode(claim.childReportMode),
       });
       // The latest turn it called in, for `release_remote_work_devices`.
       if (typeof claim.turnId === "string") noteExternalChatTurn(foreignId, claim.turnId.trim().slice(0, 200));
@@ -5733,6 +5736,7 @@ export function createMultiProjectRpcRequestHandler(
           caller: {
             chatSessionId: callerChat,
             permissionLevel: located?.runtime.agentChatService?.permissionLevelOf(callerChat ?? "") ?? null,
+            ...(callerChat && located ? { childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChat)) } : {}),
             turnId: callerChat ? located?.runtime.agentChatService?.remoteTurnIdOf(callerChat) ?? null : null,
             ...(wakeToken ? { wakeToken } : {}),
           },
@@ -5804,18 +5808,19 @@ export function createMultiProjectRpcRequestHandler(
           }
         }
         if (callerChat && wakeToken && childSessionId) {
+          const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
           options.crossScopeChats?.recordRemoteChild({
             parentChatSessionId: callerChat,
             parentScope: located?.scope ?? null,
             childSessionId,
             machineKey: answer.machine.machineKey,
             machineName: answer.machine.name,
+            ...(spawned.spawnKind === "peer" ? { peer: true as const } : {}),
             wakeToken,
           });
           // Emit `subagent_started` into the parent immediately so desktop and
           // iOS show the remote child card while it runs.
           try {
-            const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
             located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
               parentSessionId: callerChat,
               childSessionId,

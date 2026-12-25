@@ -22,6 +22,7 @@ import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 
 type WorkStartSurfaceProps = {
   draftKind: WorkDraftKind;
+  draftIsLead?: boolean;
   draftLaneId?: string | null;
   draftMachineId?: string | null;
   draftContextTargetId?: string | null;
@@ -61,6 +62,7 @@ type WorkStartSurfaceProps = {
 
 function WorkStartSurfaceUnmemoized({
   draftKind,
+  draftIsLead = false,
   draftLaneId = null,
   draftMachineId = null,
   draftContextTargetId = null,
@@ -239,6 +241,7 @@ function WorkStartSurfaceUnmemoized({
           popupHost={popupHost}
           composerHandleRef={composerHandleRef}
           workDraftKind={draftKind}
+          draftIsLead={draftIsLead}
           initialLinearIssueContext={initialLinearIssueContext}
           initialLinearIssueContextSource={initialLinearIssueContextSource}
           initialModelId={initialModelId}
