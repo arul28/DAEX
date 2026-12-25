@@ -29,6 +29,7 @@ describe("acpToolCallOnlyReads", () => {
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
     ["a revision range", { CommandLine: "git log main..HEAD" }],
+    ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main -- ${LANE}/src/a.ts` }],
     ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
     expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
@@ -54,6 +55,9 @@ describe("acpToolCallOnlyReads", () => {
     ["DAEX's own data by a relative path", { CommandLine: "cat ../../local.secret.yaml" }],
     ["DAEX's own data by a path in parts", { CommandLine: "cat .\".\"/.\\./local.secret.yaml" }],
     ["DAEX's own data after a cd", { CommandLine: "cd src/a && cat ../../../../local.secret.yaml" }],
+    ["DAEX's own data by an alias of ../..", { CommandLine: "git -C ... diff a b" }],
+    ["two folders compared outside the lane", { CommandLine: "git diff empty repo", Cwd: "/" }],
+    ["two folders compared after a cd", { CommandLine: "cd / && git diff empty repo" }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
     ["a command Devin replaced", { command: "git log" }, { _meta: { "cognition.ai/editableCommand": "rm -rf build" } }],
     ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
@@ -280,6 +284,8 @@ describe("Antigravity chats", () => {
     await expect(create("gemini-9-unknown")).rejects.toThrow("gemini-9-unknown");
     // Another provider's name: refused, not a Codex chat the person did not ask for.
     await expect(create("gpt-5.5")).rejects.toThrow("gpt-5.5");
+    const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
+    expect(onKey.provider).toBe("qwen");
     expect((await create("gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
 
     // The list could not be read now: the agent's own list decides before the first turn.

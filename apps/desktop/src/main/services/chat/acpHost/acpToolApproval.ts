@@ -121,7 +121,7 @@ export function acpToolCallOnlyReads(toolCall: ToolCall, sessionCwd: string): bo
   const folder = isWithinDir(sessionCwd, call.cwd) ? path.relative(sessionCwd, call.cwd) : call.cwd;
   return known
     && !namesAdeData(folder)
-    && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd });
+    && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd });
 }
 
 /** Every file an `edit` call changes, absolute and sorted, or null when the call may change one it does not name. */

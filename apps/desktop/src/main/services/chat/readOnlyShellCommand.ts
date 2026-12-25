@@ -17,11 +17,13 @@
  * and, for PowerShell, script blocks and `(...)` expressions.
  */
 
+import path from "node:path";
 import { ADE_CLI_COMMAND_NAMES, ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
 import { ADE_DIR_NAME_PATTERN } from "../../../shared/adeDirNames";
 import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
+import { isPathInside } from "../shared/pathCompare";
 
 export type ReadOnlyShellDialect = "bash" | "powershell";
 
@@ -32,9 +34,10 @@ export type ReadOnlyShellDialect = "bash" | "powershell";
  *
  * `cwd` is the folder the command runs in, when the caller knows it. A lane's
  * checkout is inside DAEX's data folder, so `cat ../../secrets/x` reads that
- * data and names no part of it.
+ * data and names no part of it. `root` is the chat's own folder (`cwd` when it
+ * is left out): a `git diff` of two folders stays below it.
  */
-export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string };
+export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string; root?: string };
 
 /** Programs that only read (their writing options are refused separately). */
 const READ_ONLY_PROGRAMS: ReadonlySet<string> = new Set([
@@ -142,10 +145,21 @@ const ADE_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--project-root",
 
 /**
  * Options that turn a reader into a writer or a runner: `git diff --output`,
- * `sort -o`, `tree -o`, `rg --pre`. `-o` is refused for every program (grep's
- * harmless `-o` included); a narrow list errs toward refusing.
+ * `sort -o`, `tree -o`, `rg --pre`, `rg --hostname-bin`. `-o` is refused for
+ * every program (grep's harmless `-o` included); a narrow list errs toward refusing.
  */
-const WRITING_OPTIONS = /^(--ou|--pre|-o)/;
+const WRITING_OPTIONS = /^(--ou|--pre|--hostname-bin|-o)/;
+/**
+ * jq words that read the environment, where tokens are, or a file named inside
+ * the filter (`import ".ade/secrets/x" as $x`). The field `.env` is not one.
+ */
+const JQ_READING_WORDS = /(?<!(?:^|[^.])\.)\b(env|ENV|import|include)\b/;
+/** jq options that take the filter from a file this check cannot see. */
+const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file)/;
+/** `gh`'s own jq filter (`--jq env`, `-q env`). */
+const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
+/** Programs that move the folder the next command runs in. */
+const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location", "sl", "chdir"]);
 /**
  * `sort` clusters short options (`-uo out`) and takes any unambiguous prefix
  * of a long one (`--outp=out`, `--com=./x`).
@@ -377,7 +391,8 @@ export function namesAdeData(word: string): boolean {
  */
 function climbsInsideAdeData(cwd: string, segments: Segment[]): boolean {
   const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
-  return args.some((word) => /\.\.[\\/]|(^|[\\/=])\.\.$/.test(word))
+  // zsh setups alias `...` to `../..`; PowerShell takes `-Path:..`.
+  return args.some((word) => /\.\.[\\/]|(^|[\\/=:])\.{2,}$/.test(word))
     && [cwd, ...args].some((word) => ADE_DIR_ARGUMENT.test(word));
 }
 /**
@@ -760,14 +775,54 @@ function sedCommandIsReadOnly(args: string[]): boolean {
   return scripts.every(sedScriptIsReadOnly);
 }
 
-function gitCommandIsReadOnly(args: string[]): boolean {
+/** A git command from its subcommand on, and the folders its `-C` options name. */
+function gitSubcommand(args: string[]): { rest: string[]; folders: string[] } {
   let rest = args;
+  const folders: string[] = [];
   while (rest.length > 0) {
     const head = rest[0]!;
     if (head === "--no-pager" || head === "--no-optional-locks" || head === "-P") rest = rest.slice(1);
-    else if (head === "-C") rest = rest.slice(2);
-    else break;
+    else if (head === "-C") {
+      folders.push(rest[1] ?? "");
+      rest = rest.slice(2);
+    } else break;
   }
+  return { rest, folders };
+}
+
+/** Whether an argument names a place outside the chat's folder. With no known folder, its text decides. */
+function leavesFolder(place: string, options: ReadOnlyShellOptions): boolean {
+  if (/^(~|\.{3,}$)/.test(place)) return true;
+  if (options.cwd !== undefined) return !isPathInside(path.resolve(options.cwd, place), options.root ?? options.cwd);
+  return /^([\\/]|[A-Za-z]:|\.\.([\\/]|$))/.test(place) && place.replace(ADE_LANE_WORKTREE, "") === place;
+}
+
+/**
+ * Whether a `git diff` can compare two folders instead of two revisions. Git
+ * does that for `--no-index`, and also for any two paths when one is outside
+ * the repository or the command runs outside one. It then prints every file
+ * below them, the data folder's too, like `grep -r`.
+ */
+function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions): boolean {
+  const knowsFolder = options.cwd !== undefined;
+  let moved = knowsFolder && leavesFolder(".", options);
+  for (const words of segments) {
+    const program = programName(words[0]) ?? "";
+    const args = words.slice(1).map((word) => word.text);
+    if (knowsFolder && FOLDER_PROGRAMS.has(program) && (args[0] === undefined || leavesFolder(args[0], options))) moved = true;
+    if (program !== "git") continue;
+    const { rest, folders } = gitSubcommand(args);
+    if (rest[0] !== "diff") continue;
+    if (rest.some((word) => longOptionMatches(word, "no-index", 4))) return true;
+    const places = rest.slice(1).filter((word) => word === "-" || !word.startsWith("-"));
+    const outside = moved || (knowsFolder && folders.some((folder) => leavesFolder(folder, options)));
+    if (places.length >= 2 && (outside || places.some((place) => leavesFolder(place, options)))) return true;
+  }
+  return false;
+}
+
+function gitCommandIsReadOnly(args: string[]): boolean {
+  const { rest } = gitSubcommand(args);
   if (rest.some((word) => GIT_RUNNING_OPTIONS.test(word))) return false;
   const sub = rest[0] ?? "";
   if (sub === "grep" && gitGrepSearchesUntracked(rest.slice(1))) return false;
@@ -780,6 +835,7 @@ function gitCommandIsReadOnly(args: string[]): boolean {
 }
 
 function ghCommandIsReadOnly(args: string[]): boolean {
+  if (args.some((word) => GH_JQ_OPTIONS.test(word)) && args.some((word) => JQ_READING_WORDS.test(word))) return false;
   const [group, verb] = args;
   if (group === "api") {
     return !args.slice(1).some((word) => GH_API_WRITING_OPTIONS.test(word));
@@ -805,6 +861,9 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;
   if (program === "git") return gitCommandIsReadOnly(args);
   if (program === "gh") return ghCommandIsReadOnly(args);
+  // `cd OLD NEW` (zsh) and `cd -Path:..` go to a folder that no argument names.
+  if (FOLDER_PROGRAMS.has(program) && (args.length > 1 || /^(-|\.{3,}$)/.test(args[0] ?? ""))) return false;
+  if (program === "jq") return !args.some((word) => JQ_READING_WORDS.test(word) || JQ_FILTER_FILE_OPTIONS.test(word));
   if (program === "find") return !args.some((word) => FIND_WRITING_OPTIONS.test(word));
   if (program === "date") return !args.some((word) => /^(-s|--set)/.test(word));
   // `uniq in out` writes `out`.
@@ -826,6 +885,7 @@ export function shellCommandIsReadOnly(
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
   if (options.cwd !== undefined && climbsInsideAdeData(options.cwd, segments)) return false;
+  if (gitDiffWalksFolders(segments, options)) return false;
   return segments.every((words) => segmentIsReadOnly(words, dialect, options));
 }
 

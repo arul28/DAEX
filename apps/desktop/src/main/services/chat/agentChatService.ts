@@ -68580,12 +68580,12 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(`Pi has no model '${normalizedInputModel}' (its list may need a refresh in Settings › Providers). ${unknownModelHint("pi")}`, "user");
     }
     // An ACP agent answers an unknown model on its own default with no error.
-    // `default` asks for that; a preset or a saved key brings its own model.
+    // `default` asks for that, and a preset brings its own model. A saved key
+    // can too, so its name is not refused, but it still names no other provider's.
     const requestedName = (rawModelId || normalizedInputModel).trim();
     if (
       isAcpChatProvider(launchingProvider)
       && !trimmedPresetId
-      && !(requestedCredentialId?.trim() && isHarnessPresetBody(launchingProvider))
       && requestedName.toLowerCase() !== "default"
     ) {
       // Other providers register some of the same names. Only a full id
@@ -68593,20 +68593,22 @@ export function createAgentChatService(args: {
       const found = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
       const keepsFound = found !== undefined
         && (requestedName.includes("/") || resolveProviderGroupForModel(found) === launchingProvider);
+      const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
       const row = resolveAcpModelDescriptor(launchingProvider, requestedName)
-        ?? (keepsFound
-          ? found
+        ?? (keepsFound ? found : undefined)
+        ?? (keyBringsModel
+          ? undefined
           : acpDialectFor(launchingProvider).modelChoicesIncomplete
             ? getModelById(acpRegistryIdFor(launchingProvider, requestedName))
-            : await resolveAcpModelByName(launchingProvider, requestedName));
-      if (!row) {
+            : await resolveAcpModelByName(launchingProvider, requestedName) ?? undefined);
+      if (!row && !keyBringsModel) {
         throw new AdeExpectedError(
           `${handoffProviderLabel(launchingProvider)} has no model '${requestedName}' for this account. ${unknownModelHint(launchingProvider)}`,
           "user",
         );
       }
       requestedModelDescriptor = row;
-      resolvedModelId = row.id;
+      resolvedModelId = row?.id;
     }
 
     const resolvedDescriptor = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);

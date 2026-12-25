@@ -703,8 +703,12 @@ the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
 can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both
 `.daex` and `.ade` (or `.*`), any `grep -R` (it follows links), `rg --hidden`,
 `-.`, `-uu` or a glob that matches the folder (`-g '*'`), `git grep --no-index`,
-and a PowerShell listing piped into `Select-String`. Long options match by any
-prefix the program accepts (`--recur`). Claude applies it in
+a `git diff` of two folders (`--no-index`, or two paths with one outside the
+folder), and a PowerShell listing piped into `Select-String`. A caller that knows
+the command's folder (the ACP agents) also gets a `..` path judged from there.
+A `jq` or `gh --jq` filter that reads the environment or another file is refused,
+and so is an option that starts a program (`rg --pre`, `--hostname-bin`). Long
+options match by any prefix the program accepts (`--recur`). Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
