@@ -1,4 +1,4 @@
-import { ACCOUNT_DELETED_SQL, deletedAccountKey } from "./deletedAccount";
+import { deletedAccountKey, DELETION_RECORDED_SQL } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
@@ -127,7 +127,7 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
     const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, ip);
     await env.DB.prepare(`
       insert into cloud_signup_ips (user_id, ip_hash, signed_up_at)
-      select case when ${ACCOUNT_DELETED_SQL} then ?2 else ?1 end, ?3, ?4
+      select case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?3, ?4
       where not exists (select 1 from cloud_signup_ips where user_id in (?1, ?2))
       on conflict (user_id) do nothing
     `).bind(userId, await deletedAccountKey(userId), hash, signedUpAt).run();
