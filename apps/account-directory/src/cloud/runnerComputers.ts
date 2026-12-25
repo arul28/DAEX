@@ -27,6 +27,7 @@ import {
   deleteOwedMeterStatements,
   endLaunchOfComputerStatement,
   logCloud,
+  replacedAt,
   reportCloudFailure,
   withBotLinks,
   type CloudDb,
@@ -310,7 +311,9 @@ type RunnerReleaseOptions = RunnerReleaseRuntime & {
  * deleted the lane (unless another live computer or kept lane holds it), and
  * launches on this computer for a chat not saved yet. After a size change a
  * chat's copy can still name the computer before this one, so those count too,
- * except one with later work there: this computer never had it.
+ * except one with later work there: this computer never had it. What went along
+ * to a computer that took this one's place (`replacedAt`) doesn't count: with
+ * that computer freed, it is its kept lane's.
  */
 async function chatIdsForDeletedComputer(
   env: CloudEnv,
@@ -319,7 +322,7 @@ async function chatIdsForDeletedComputer(
 ): Promise<string[]> {
   const parts: string[] = [
     ...[SAVED_RUNNER_OWNERS_SQL, LAUNCHED_NOT_SAVED_SQL].map((lived) =>
-      `select k.chat_id from ${lived} k join was on was.instance_id = k.instance_id where k.user_id = ? and (was.replaced_at is null or k.worked_at <= was.replaced_at)`),
+      `select k.chat_id, k.worked_at from ${lived} k join was on was.instance_id = k.instance_id where k.user_id = ? and (was.replaced_at is null or k.worked_at <= was.replaced_at)`),
   ];
   const binds: unknown[] = [
     computer.instance_id, computer.user_id,
@@ -331,7 +334,7 @@ async function chatIdsForDeletedComputer(
       "select 1 from cloud_computers where user_id = ? and lower(machine_key) = lower(?) and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1",
     ).bind(computer.user_id, computer.machine_key, computer.instance_id).first();
     if (!liveOtherMachine) {
-      parts.push(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lower(machine_key) = lower(?)`);
+      parts.push(`select chat_id, worked_at from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lower(machine_key) = lower(?)`);
       binds.push(computer.user_id, computer.machine_key);
     }
   }
@@ -345,7 +348,7 @@ async function chatIdsForDeletedComputer(
       ).bind(computer.user_id, computer.lane_id).first(),
     ]);
     if (!liveLane && !keptLane) {
-      parts.push(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lane_id = ?`);
+      parts.push(`select chat_id, worked_at from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lane_id = ?`);
       binds.push(computer.user_id, computer.lane_id);
     }
   }
@@ -356,8 +359,8 @@ async function chatIdsForDeletedComputer(
       select m.source_instance_id, min(m.created_at, coalesce(was.replaced_at, m.created_at)) from was
       join cloud_computer_moves m on m.target_instance_id = was.instance_id and m.user_id = ?
     )
-    ${parts.join(" union ")}
-  `).bind(...binds).all<{ chat_id: string }>()).results ?? [];
+    select chat_id from (${parts.join(" union ")}) group by chat_id having max(worked_at) > ?
+  `).bind(...binds, await replacedAt(env, computer) ?? -1).all<{ chat_id: string }>()).results ?? [];
   return rows.map((row) => row.chat_id);
 }
 

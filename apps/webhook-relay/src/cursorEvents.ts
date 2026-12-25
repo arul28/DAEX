@@ -6,7 +6,6 @@ import {
   claimPeriodicRun,
   contentLengthExceedsLimit,
   type CursorRow,
-  DEFAULT_RETENTION_DAYS,
   hasValidGitHubSignatureShape,
   isRecord,
   json,
@@ -23,6 +22,7 @@ import {
 } from "./shared";
 import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { authenticateAccount, readBearerToken } from "./auth";
+import { pruneEventsAfterDelivery } from "./eventRetention";
 import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransient";
 
 type CursorCloudEventRow = {
@@ -396,18 +396,6 @@ export async function handleCursorRegister(request: Request, env: RelayEnv): Pro
   return json({ ok: true, secretId: id });
 }
 
-async function pruneOldCursorEvents(env: RelayEnv): Promise<void> {
-  // Retention is measured in days; sweeping on every webhook only adds D1 reads/writes.
-  if (!claimPeriodicRun(env.DB, "prune-cursor-events", 10 * 60 * 1000)) return;
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB
-    .prepare("delete from cursor_events where received_at < ?")
-    .bind(cutoff)
-    .run();
-}
-
 export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   if (contentLengthExceedsLimit(request.headers, MAX_CURSOR_WEBHOOK_BODY_BYTES)) {
@@ -503,7 +491,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
         `)
         .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
         .run(),
-      pruneOldCursorEvents(env),
+      pruneEventsAfterDelivery(env, "cursor_events"),
     ], "cursor_background_task_failed");
   }, "cursor_background_task_failed");
   return json({ ok: true, duplicate: false, eventId });
@@ -543,15 +531,19 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
+      // Until December 2026 retention could empty this table, and an emptied
+      // table numbers its rows from 1 again. A cursor past the newest row is from
+      // before that, so every stored row is newer: read from the start.
       rows = (await env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, status, agent_id, received_at, body
             from cursor_events
-           where 1 = 1${accountPredicate} and rowid > ?
+           where 1 = 1${accountPredicate}
+             and rowid > (case when ? > (select max(rowid) from cursor_events) then 0 else ? end)
            order by rowid asc
            limit ?
         `)
-        .bind(...accountBinding, sequenceCursor, limit)
+        .bind(...accountBinding, sequenceCursor, sequenceCursor, limit)
         .all<CursorCloudEventRow>()).results ?? [];
     } else {
       const cursor = await env.DB
