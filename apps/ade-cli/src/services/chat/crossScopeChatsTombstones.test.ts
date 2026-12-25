@@ -1,0 +1,421 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
+import {
+  configureExternalChatStore,
+  type ExternalParentWake,
+} from "../../../../desktop/src/main/services/chat/externalChats";
+import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
+
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60_000;
+const req = {
+  requestId: "req-1",
+  itemId: "item-1",
+  source: "claude",
+  kind: "approval",
+  blocking: true,
+  canProceedWithoutAnswer: false,
+  questions: [],
+} as never;
+
+function fakeRuntime(ids: string[], deliver: (w: { parentSessionId: string }) => Promise<string> = async () => "delivered") {
+  const chats = {
+    deliverExternalChildCompletion: vi.fn(deliver),
+    noteExternalParentUnreachable: vi.fn(),
+    noteForwardUndelivered: vi.fn(),
+    receiveExternalChildPendingInput: vi.fn(),
+    respondToInput: vi.fn(async () => undefined),
+  };
+  const runtime = {
+    agentChatService: {
+      permissionLevelOf: (id: string) => (ids.includes(id) ? "full-auto" : null),
+      ...chats,
+    },
+  };
+  return { runtime: runtime as never, chats };
+}
+
+function remoteWake(parentChatSessionId: string, childSessionId: string, wakeToken: string, childTurnId = "t-1") {
+  return {
+    parentChatSessionId,
+    wakeToken,
+    wake: {
+      childSessionId,
+      childTitle: "Child",
+      childProvider: "claude",
+      spawnKind: "subagent" as const,
+      resultStatus: "completed" as const,
+      wakeText: "done",
+      spawnCompletion: { childSessionId, childTurnId, status: "completed" as const },
+    },
+  };
+}
+
+function remoteOpenCard(parentChatSessionId: string, childSessionId: string, wakeToken: string, childItemId = "item-hb") {
+  return {
+    parentChatSessionId,
+    wakeToken,
+    fromMachineKey: "mk-1",
+    card: {
+      kind: "open",
+      childSessionId,
+      childItemId,
+      eventKind: "tool_call",
+      description: "Approve?",
+      request: req,
+    },
+  };
+}
+
+function localCard(parentSessionId: string, childItemId: string) {
+  return {
+    kind: "open" as const,
+    parentSessionId,
+    childSessionId: "child-local",
+    childProjectRoot: "/projects/b",
+    childItemId,
+    eventKind: "tool_call" as const,
+    description: "Approve?",
+    request: req,
+  };
+}
+
+function localWake(parentSessionId: string, childTurnId: string): ExternalParentWake {
+  return {
+    parentSessionId,
+    childSessionId: "child-local",
+    childTitle: "Child",
+    childProvider: "claude",
+    spawnKind: "subagent",
+    resultStatus: "completed",
+    summary: "done",
+    spawnCompletion: { childSessionId: "child-local", childTitle: "Child", spawnKind: "subagent", status: "completed", childTurnId },
+    wakeText: "done",
+    childProjectRoot: "/projects/b",
+  };
+}
+
+type StoredTombstone = { parentSessionId: string; deletedAt: number; clearedAt?: number };
+
+function readStoredTombstones(stateDir: string): StoredTombstone[] {
+  return JSON.parse(fs.readFileSync(path.join(stateDir, "deleted-parents.json"), "utf8")) as StoredTombstone[];
+}
+
+const dirs: string[] = [];
+afterEach(() => {
+  configureExternalChatStore(null);
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function createBrain(options: {
+  stateDir?: string;
+  projects?: Array<{ projectId: string; rootPath: string }>;
+  isOpenBlocked?: (projectId: string) => boolean;
+  scopeGet?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }>;
+  scopeGetIfBooted?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }> | null;
+  logger?: CrossScopeChatsDeps["logger"];
+  now?: () => number;
+}) {
+  const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "ade-tombstones-"));
+  if (!options.stateDir) dirs.push(stateDir);
+  configureExternalChatStore(path.join(stateDir, "external-chats.json"));
+  let clock = 1_000_000;
+  const service = createCrossScopeChats({
+    projectRegistry: { list: () => options.projects ?? [{ projectId: "proj-a", rootPath: path.join(stateDir, "proj-a") }] },
+    scopeRegistry: {
+      get: options.scopeGet ?? (async () => ({ runtime: fakeRuntime([]).runtime })),
+      getIfBooted: options.scopeGetIfBooted ?? (() => null),
+      isOpenBlocked: options.isOpenBlocked ?? (() => false),
+    },
+    personalChatScope: null,
+    botsScope: null,
+    deliverRemote: null,
+    deliverRemoteCard: null,
+    callRemote: null,
+    cancelCloudLaunch: null,
+    ...(options.logger ? { logger: options.logger } : {}),
+    stateDir,
+    now: options.now ?? (() => clock),
+  });
+  return { service, stateDir, advance: (ms: number) => { clock += ms; } };
+}
+
+describe("cross-scope deleted-parent tombstones", () => {
+  it("persists tombstones across restarts, recovers from an unreadable startup file, clamps future skew, expires after 30d, and returns pending for unbooted on-disk parents", async () => {
+    let nowMs = 1_000_000;
+    const projDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-proj-"));
+    dirs.push(projDir);
+    const { service, stateDir } = createBrain({
+      projects: [{ projectId: "proj-a", rootPath: projDir }],
+      now: () => nowMs,
+    });
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-del",
+      parentScope: { kind: "project", projectId: "proj-a" },
+      childSessionId: "child-1",
+      machineKey: "mk-1",
+      machineName: "M1",
+      wakeToken: "tok-1",
+    });
+    service.router.pruneMirroredCardsForDeletedParents?.(["lead-del"]);
+    service.stop();
+
+    // Restart preserves persisted tombstone against remote and local opens.
+    const restarted = createBrain({
+      stateDir,
+      projects: [{ projectId: "proj-a", rootPath: projDir }],
+      now: () => nowMs,
+    }).service;
+    expect(await restarted.acceptRemoteWake(remoteOpenCard("lead-del", "child-1", "tok-1"))).toBe("parent_gone");
+    restarted.router.mirrorChildPendingInput?.(localCard("lead-del", "item-local-1"));
+    expect(restarted.router.collectExternalChildPendingInputs?.("lead-del")).toEqual([]);
+
+    // Unbooted project with a readable transcript on disk returns "pending" instead of destroying the card.
+    const txDir = resolveAdeLayout(projDir).chatTranscriptsDir;
+    fs.mkdirSync(txDir, { recursive: true });
+    fs.writeFileSync(path.join(txDir, "lead-del.jsonl"), "{}\n");
+    expect(await restarted.acceptRemoteWake(remoteOpenCard("lead-del", "child-1", "tok-1"))).toBe("pending");
+    fs.rmSync(path.join(txDir, "lead-del.jsonl"));
+    expect(await restarted.acceptRemoteWake(remoteOpenCard("lead-del", "child-1", "tok-1"))).toBe("parent_gone");
+    restarted.stop();
+
+    // Startup unreadable file retries once readable, and future-dated records clamp to now() so they expire in 30d.
+    const retryDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-retry-"));
+    dirs.push(retryDir);
+    const tombPath = path.join(retryDir, "deleted-parents.json");
+    fs.mkdirSync(tombPath); // EISDIR on macOS/Linux/Windows -> unreadable at startup.
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const retrySvc = createBrain({ stateDir: retryDir, logger, now: () => nowMs }).service;
+    expect(logger.warn).toHaveBeenCalledWith("cross_scope_chats.deleted_parents_load_failed", expect.any(Object));
+    fs.rmdirSync(tombPath);
+    fs.writeFileSync(tombPath, JSON.stringify([{ parentSessionId: "lead-future", deletedAt: nowMs + 365 * 24 * 60 * 60_000 }]));
+    retrySvc.router.mirrorChildPendingInput?.(localCard("lead-future", "item-f1"));
+    expect(retrySvc.router.collectExternalChildPendingInputs?.("lead-future")).toEqual([]);
+    // Because the +1yr timestamp clamped to `nowMs`, advancing 30d expires it cleanly.
+    nowMs += THIRTY_DAYS_MS;
+    retrySvc.router.mirrorChildPendingInput?.(localCard("lead-future", "item-f2"));
+    expect(retrySvc.router.collectExternalChildPendingInputs?.("lead-future")).toHaveLength(1);
+    retrySvc.stop();
+  });
+
+  it("converges tombstones and heals across sibling brains without resurrection, preserves newer deletes, handles backward clock skew, and supports frozen-clock re-deletes", async () => {
+    let clockA = 2_000_000;
+    let clockB = 2_000_000;
+    const liveRt = fakeRuntime(["lead-shared"]);
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-siblings-"));
+    dirs.push(stateDir);
+    const brainA = createBrain({
+      stateDir,
+      scopeGetIfBooted: () => Promise.resolve({ runtime: liveRt.runtime }),
+      now: () => clockA,
+    }).service;
+    const brainB = createBrain({ stateDir, now: () => clockB }).service;
+
+    // Brain A deletes lead-shared; Brain B loads it via file-stamp sync and never revives cards.
+    brainA.router.pruneMirroredCardsForDeletedParents?.(["lead-shared"]);
+    brainB.router.mirrorChildPendingInput?.(localCard("lead-shared", "item-b-blocked"));
+    expect(brainB.router.collectExternalChildPendingInputs?.("lead-shared")).toEqual([]);
+
+    // Step clock A backward before healing: heal stamps observed deletedAt, so it still succeeds immediately.
+    clockA -= 5_000;
+    brainA.router.mirrorChildPendingInput?.(localCard("lead-shared", "item-a-heal"));
+    await vi.waitFor(() => expect(brainA.router.collectExternalChildPendingInputs?.("lead-shared")).toHaveLength(1));
+
+    // Brain B still had lead-shared loaded; saving an unrelated delete must NOT resurrect lead-shared.
+    brainB.router.pruneMirroredCardsForDeletedParents?.(["lead-other"]);
+    const storedAfterB = readStoredTombstones(stateDir);
+    const sharedRec = storedAfterB.find((r) => r.parentSessionId === "lead-shared");
+    expect(sharedRec?.clearedAt).toBeGreaterThanOrEqual(sharedRec?.deletedAt ?? Infinity);
+    expect(storedAfterB.find((r) => r.parentSessionId === "lead-other")?.clearedAt).toBeUndefined();
+
+    // Restart sees lead-shared stayed healed while lead-other stays tombstoned.
+    const fresh = createBrain({ stateDir, now: () => clockB }).service;
+    fresh.router.mirrorChildPendingInput?.(localCard("lead-shared", "item-fresh-ok"));
+    fresh.router.mirrorChildPendingInput?.(localCard("lead-other", "item-fresh-blocked"));
+    expect(fresh.router.collectExternalChildPendingInputs?.("lead-shared")).toHaveLength(1);
+    expect(fresh.router.collectExternalChildPendingInputs?.("lead-other")).toEqual([]);
+
+    // Re-deleting lead-shared at the exact same frozen clock timestamp beats the prior clearedAt.
+    brainB.router.pruneMirroredCardsForDeletedParents?.(["lead-shared"]);
+    const redeleted = readStoredTombstones(stateDir).find((r) => r.parentSessionId === "lead-shared");
+    expect(redeleted?.clearedAt).toBeUndefined();
+    expect(redeleted?.deletedAt).toBeGreaterThan(sharedRec!.clearedAt!);
+
+    // Stale heal on Brain A (observed old gen/deletedAt) never erases Brain B's newer delete at a higher clock.
+    const staleDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-newer-"));
+    dirs.push(staleDir);
+    let sharedClock = 3_000_000;
+    let resolveLocate: (() => void) | null = null;
+    const raceRt = fakeRuntime(["lead-race"]);
+    const slowA = createBrain({
+      stateDir: staleDir,
+      scopeGetIfBooted: () => new Promise((resolve) => {
+        resolveLocate = () => resolve({ runtime: raceRt.runtime });
+      }),
+      now: () => sharedClock,
+    }).service;
+    const fastB = createBrain({ stateDir: staleDir, now: () => sharedClock }).service;
+    slowA.router.pruneMirroredCardsForDeletedParents?.(["lead-race"]);
+    slowA.router.mirrorChildPendingInput?.(localCard("lead-race", "item-slow"));
+    await vi.waitFor(() => expect(resolveLocate).not.toBeNull());
+    // While slowA's locateChat is suspended, fastB re-deletes lead-race at a newer timestamp.
+    sharedClock += 20_000;
+    fastB.router.pruneMirroredCardsForDeletedParents?.(["lead-race"]);
+    sharedClock += 5_000;
+    resolveLocate!();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(readStoredTombstones(staleDir).find((r) => r.parentSessionId === "lead-race")?.clearedAt).toBeUndefined();
+    expect(slowA.router.collectExternalChildPendingInputs?.("lead-race")).toEqual([]);
+
+    // Future-dated records preserve raw LWW timestamps across advancing clocks (heal -> re-delete -> sibling save).
+    const futureDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-future-lww-"));
+    dirs.push(futureDir);
+    let fClock = 5_000_000;
+    const futureTs = fClock + 10 * 24 * 60 * 60_000;
+    fs.writeFileSync(path.join(futureDir, "deleted-parents.json"), JSON.stringify([{ parentSessionId: "lead-fut", deletedAt: futureTs }]));
+    const futA = createBrain({ stateDir: futureDir, now: () => fClock }).service;
+    const futB = createBrain({ stateDir: futureDir, now: () => fClock }).service;
+    fClock += 1_000;
+    futA.router.clearDeletedParent?.("lead-fut");
+    expect(readStoredTombstones(futureDir).find((r) => r.parentSessionId === "lead-fut")).toEqual({
+      parentSessionId: "lead-fut",
+      deletedAt: futureTs,
+      clearedAt: futureTs,
+    });
+    fClock += 1_000;
+    futB.router.pruneMirroredCardsForDeletedParents?.(["lead-fut"]);
+    expect(readStoredTombstones(futureDir).find((r) => r.parentSessionId === "lead-fut")).toEqual({
+      parentSessionId: "lead-fut",
+      deletedAt: futureTs + 1,
+    });
+    fClock += 1_000;
+    futA.router.pruneMirroredCardsForDeletedParents?.(["lead-unrelated"]);
+    expect(readStoredTombstones(futureDir).find((r) => r.parentSessionId === "lead-fut")).toEqual({
+      parentSessionId: "lead-fut",
+      deletedAt: futureTs + 1,
+    });
+    futA.stop();
+    futB.stop();
+    brainA.stop();
+    brainB.stop();
+    fresh.stop();
+    slowA.stop();
+    fastB.stop();
+  });
+
+  it("flushes dirty tombstone writes on stop after lock contention and sets aside corrupt deleted-parents.json files", () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const { service, stateDir } = createBrain({ logger });
+    service.router.pruneMirroredCardsForDeletedParents?.(["lead-lock"]);
+    expect(readStoredTombstones(stateDir).map((r) => r.parentSessionId)).toEqual(["lead-lock"]);
+
+    // Hold the real lock so clearDeletedParent's save times out, then release before stop().
+    const lockPath = path.join(stateDir, "deleted-parents.json.lock");
+    withSyncFileLock(lockPath, () => {
+      service.router.clearDeletedParent?.("lead-lock");
+    });
+    expect(readStoredTombstones(stateDir)[0]?.clearedAt).toBeUndefined();
+    service.stop();
+    expect(readStoredTombstones(stateDir)[0]?.clearedAt).toBe(readStoredTombstones(stateDir)[0]?.deletedAt);
+
+    // Corrupt file on disk is set aside as `.corrupt-*` under lock and rewritten fresh.
+    const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-corrupt-"));
+    dirs.push(corruptDir);
+    fs.writeFileSync(path.join(corruptDir, "deleted-parents.json"), "{not-valid-json");
+    const corruptLogger = { info: vi.fn(), warn: vi.fn() };
+    const corruptSvc = createBrain({ stateDir: corruptDir, logger: corruptLogger }).service;
+    corruptSvc.router.pruneMirroredCardsForDeletedParents?.(["lead-fresh"]);
+    expect(corruptLogger.warn).toHaveBeenCalledWith("cross_scope_chats.deleted_parents_file_corrupt", { setAside: true });
+    expect(fs.readdirSync(corruptDir).some((name) => name.startsWith("deleted-parents.json.corrupt-"))).toBe(true);
+    expect(readStoredTombstones(corruptDir).map((r) => r.parentSessionId)).toEqual(["lead-fresh"]);
+    corruptSvc.stop();
+  });
+
+  it("guards deliverLocally and deliverInScope against concurrent deletes (including delivered) while healing clean deliveries", async () => {
+    const liveRt = fakeRuntime(["lead-local", "lead-scoped"]);
+    let mode: "delete_delivered" | "redelete_delivered" | "gone" | "failed" | "delivered" = "delete_delivered";
+    const { service, stateDir } = createBrain({
+      projects: [{ projectId: "proj-a", rootPath: "/projects/b" }],
+      scopeGetIfBooted: () => Promise.resolve({ runtime: liveRt.runtime }),
+      scopeGet: async () => ({ runtime: liveRt.runtime }),
+    });
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-local",
+      parentScope: { kind: "project", projectId: "proj-a" },
+      childSessionId: "child-r",
+      machineKey: "mk-1",
+      machineName: "M1",
+      wakeToken: "tok-r",
+    });
+    liveRt.chats.deliverExternalChildCompletion.mockImplementation(async (w: { parentSessionId: string }) => {
+      if (mode === "delete_delivered" || mode === "redelete_delivered") {
+        service.router.pruneMirroredCardsForDeletedParents?.([w.parentSessionId]);
+        return "delivered";
+      }
+      if (mode === "gone") return "parent_gone";
+      if (mode === "failed") return "failed";
+      return "delivered";
+    });
+
+    const isTombstonedOnDisk = (id: string) => {
+      const rec = readStoredTombstones(stateDir).find((r) => r.parentSessionId === id);
+      return rec !== undefined && rec.clearedAt === undefined;
+    };
+
+    // 1. Un-tombstoned parent deleted mid-delivery that still returned "delivered": tombstone must NOT be cleared.
+    mode = "delete_delivered";
+    expect(await service.acceptRemoteWake(remoteWake("lead-local", "child-r", "tok-r", "t-1"))).toBe("delivered");
+    expect(isTombstonedOnDisk("lead-local")).toBe(true);
+
+    // 2. Pre-existing tombstone re-deleted mid-delivery returning "delivered": newer gen must NOT be cleared.
+    mode = "redelete_delivered";
+    expect(await service.acceptRemoteWake(remoteWake("lead-local", "child-r", "tok-r", "t-2"))).toBe("delivered");
+    expect(isTombstonedOnDisk("lead-local")).toBe(true);
+
+    // 3. "parent_gone" and "failed" never clear an existing tombstone.
+    mode = "gone";
+    expect(await service.acceptRemoteWake(remoteWake("lead-local", "child-r", "tok-r", "t-3"))).toBe("parent_gone");
+    expect(isTombstonedOnDisk("lead-local")).toBe(true);
+    mode = "failed";
+    expect(await service.acceptRemoteWake(remoteWake("lead-local", "child-r", "tok-r", "t-4"))).toBe("failed");
+    expect(isTombstonedOnDisk("lead-local")).toBe(true);
+
+    // 4. Clean "delivered" with unchanged tombstone generation heals on disk.
+    mode = "delivered";
+    expect(await service.acceptRemoteWake(remoteWake("lead-local", "child-r", "tok-r", "t-5"))).toBe("delivered");
+    expect(isTombstonedOnDisk("lead-local")).toBe(false);
+
+    // 5. Same race guard & heal contract on deliverInScope (queueLocal).
+    mode = "delete_delivered";
+    service.router.queueLocal?.(localWake("lead-scoped", "t-s1"));
+    await vi.waitFor(() => expect(liveRt.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(6));
+    expect(isTombstonedOnDisk("lead-scoped")).toBe(true);
+    mode = "delivered";
+    service.router.queueLocal?.(localWake("lead-scoped", "t-s2"));
+    await vi.waitFor(() => expect(liveRt.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(7));
+    expect(isTombstonedOnDisk("lead-scoped")).toBe(false);
+    service.stop();
+  });
+
+  it("clears disk-only sibling tombstones explicitly via router.clearDeletedParent on same-id reopen", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-reopen-"));
+    dirs.push(stateDir);
+    const brainA = createBrain({ stateDir }).service;
+    const brainB = createBrain({ stateDir }).service;
+
+    brainA.router.pruneMirroredCardsForDeletedParents?.(["lead-reopened"]);
+    // Brain B never observed lead-reopened in memory before same-id reopen calls clearDeletedParent.
+    brainB.router.clearDeletedParent?.("lead-reopened");
+    const rec = readStoredTombstones(stateDir).find((r) => r.parentSessionId === "lead-reopened");
+    expect(rec?.clearedAt).toBe(rec?.deletedAt);
+
+    // Brain A immediately observes the healed state without resurrecting the tombstone.
+    brainA.router.mirrorChildPendingInput?.(localCard("lead-reopened", "item-after-reopen"));
+    expect(brainA.router.collectExternalChildPendingInputs?.("lead-reopened")).toHaveLength(1);
+    brainA.stop();
+    brainB.stop();
+  });
+});

@@ -24,6 +24,8 @@ import {
 } from "../../../shared/lead";
 import { usePaneOffScreen } from "../../lib/parkedSurface";
 import { isStructurallyEqual, useStableIdentity } from "../../lib/stableIdentity";
+import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
+import { useAppearanceStore } from "../../state/appearanceStore";
 import { cn } from "../ui/cn";
 import "./leadAvatar.css";
 
@@ -242,6 +244,8 @@ export const LeadAvatar = React.memo(function LeadAvatar({
   const materialKind = normalizeLeadAvatarMaterial(effectiveAvatar?.material);
   const generating = generatingProp ?? effectiveAvatar?.generating === true;
   const isStaticSize = size <= 24;
+  const systemReducedMotion = usePrefersReducedMotion();
+  const reducedMotion = useAppearanceStore((s) => s.interfacePreferences.reduceMotion) || systemReducedMotion;
   const shownState = generating ? "idle" : LEAD_AVATAR_STATES[state] ?? state;
   const shownMood = generating ? "neutral" : mood;
 
@@ -295,7 +299,7 @@ export const LeadAvatar = React.memo(function LeadAvatar({
       material: resolvedMaterial,
       followPointer: followPointer && !still,
       still,
-      reducedMotion: "system" as const,
+      reducedMotion,
       label,
     };
 
@@ -318,7 +322,7 @@ export const LeadAvatar = React.memo(function LeadAvatar({
         }
       }
     }
-  }, [color, eyeColor, followPointer, isStaticSize, label, liveAllowed, resolvedMaterial, shownMood, shownState, spec, still]);
+  }, [color, eyeColor, followPointer, isStaticSize, label, liveAllowed, reducedMotion, resolvedMaterial, shownMood, shownState, spec, still]);
 
   // Cleanup on unmount.
   useEffect(() => () => {

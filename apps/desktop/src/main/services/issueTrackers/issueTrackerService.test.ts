@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { createJiraCredentialService } from "../jira/jiraCredentialService";
@@ -52,7 +54,7 @@ describe("createIssueTrackerService bare-key resolution", () => {
           return jsonResponse({ data: { viewer: { id: "viewer-1", name: "Test User" }, organization: { id: "org-1" } } });
         });
         const credentials = createLinearCredentialService({
-          adeDir: "/tmp/ade-issue-tracker-linear-test",
+          adeDir: path.join(os.tmpdir(), "ade-issue-tracker-linear-test"),
           credentialStore: new MemoryCredentialStore(),
         });
         credentials.setToken("linear-test-token");
@@ -122,7 +124,7 @@ describe("Linear display preferences", () => {
   function trackerWith(handle: (body: GraphQLBody) => Promise<Response> | Response) {
     const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => handle(JSON.parse(String(init?.body)) as GraphQLBody));
     const credentials = createLinearCredentialService({
-      adeDir: "/tmp/ade-issue-tracker-linear-prefs-test",
+      adeDir: path.join(os.tmpdir(), "ade-issue-tracker-linear-prefs-test"),
       credentialStore: new MemoryCredentialStore(),
     });
     credentials.setToken("linear-test-token");

@@ -94,12 +94,26 @@ describe("shell helpers", () => {
     ["a script gets its switches", ["C:\\my tools\\x.ps1", "-Dry_Run", "-Confirm:$false"], '& "C:\\my tools\\x.ps1" -Dry_Run -Confirm:$false'],
     ["an alias of a cmdlet gets its switches", ["rm", "-Recurse", "-Confirm:$false", "-ErrorAction:Stop", "dist"], 'rm -Recurse -Confirm:$false -ErrorAction:Stop "dist"'],
     ["a cmdlet has no case", ["remove-item", "-confirm:$false"], "remove-item -confirm:$false"],
+    ["a cmdlet of another module gets its switches", ["remove-vm", "-confirm:$false"], "remove-vm -confirm:$false"],
+    ["a cmdlet without capitals gets its text as typed", ["set-content", "a.txt", 'say "hi there"', "", "$(calc)"], 'set-content "a.txt" "say `"hi there`"" "" "`$(calc)"'],
+    ["an alias of 5.1 gets its text as typed", ["sc", "a.txt", 'say "hi"'], 'sc "a.txt" "say `"hi`""'],
+    ["an alias gets its text as typed", ["sls", "-SimpleMatch", '"a b"', "C:\\my logs\\"], 'sls -SimpleMatch "`"a b`"" "C:\\my logs\\"'],
     ["a program gets the value as typed", ["docker-compose", "-Confirm:$false"], 'docker-compose "-Confirm:`$false"'],
     ["a switch value runs nothing", ["Remove-Item", "-Confirm:$(calc)", "-Confirm:$false;calc", "-Confirm:$env:X", "-Force\ncalc"], 'Remove-Item "-Confirm:`$(calc)" "-Confirm:`$false;calc" "-Confirm:`$env:X" "-Force`ncalc"'],
   ])("renders a PowerShell line: %s", (_case, argv, line) => {
     for (const shellPath of ["powershell.exe", "pwsh.exe"]) {
       expect(commandArrayToWindowsShellLine(argv, { kind: "powershell", shellPath }), shellPath).toBe(line);
     }
+  });
+
+  it("reads sc as a program on PowerShell 7", () => {
+    expect(commandArrayToWindowsShellLine(["sc", "-Force:$false"], { kind: "powershell", shellPath: "pwsh.exe" })).toBe('sc "-Force:`$false"');
+  });
+
+  it.each(["docker-compose", "test-storybook"])("escapes the quotes of the program %s for Windows PowerShell 5.1", (program) => {
+    const line = (...argv: string[]) => commandArrayToWindowsShellLine(argv, { kind: "powershell", shellPath: "powershell.exe" });
+    expect(line(program, 'say "hi there" now', "")).toBe(program + ' "say \\`"hi there\\`" now" \'""\'');
+    expect(line(program, 'x="c d"')).toMatch(/; [a-z-]+ --% %ADE_NATIVE_ARGS%$/);
   });
 
   // cmd.exe and PowerShell act on these with no space near them, and the command is pasted at one of the two.

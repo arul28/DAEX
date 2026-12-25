@@ -598,7 +598,7 @@ describe("a size an agent asks for", () => {
   // What the person says yes to is what is made and paid for, also in an app that knows only the four tiers.
   it("asks for a size with no tier by its own id, and never offers a retry once the old computer is gone", async () => {
     const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
-    const { cloudTierRequestAnswerOfCard, cloudTierRequestEndArgs, cloudTierRequestOfCard } = await import("../../../shared/cloudTierRequest");
+    const { cloudTierRequestAnswerOfCard, cloudTierRequestReportArgs, cloudTierRequestOfCard } = await import("../../../shared/cloudTierRequest");
     const transcript = new Map<string, AdeCardRead>();
     const told: string[] = [];
     const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
@@ -635,10 +635,10 @@ describe("a size an agent asks for", () => {
 
     const ended = { phase: "failed", timing: "now", error: "The copy stopped." } as const;
     const request = { requestId: large.requestId, chatSessionId: "chat_1" };
-    await actions.tier_request_answer(cloudTierRequestEndArgs(ended, request));
+    await actions.tier_request_answer(cloudTierRequestReportArgs(ended, request));
     expect(told.at(-1)).toContain("can retry it");
     const again = await ask("xlarge");
-    const end = (job: Parameters<typeof cloudTierRequestEndArgs>[0]) => actions.tier_request_answer(cloudTierRequestEndArgs(job, { ...request, requestId: again.requestId }));
+    const end = (job: Parameters<typeof cloudTierRequestReportArgs>[0], { requestId } = again) => actions.tier_request_answer(cloudTierRequestReportArgs(job, { ...request, requestId }));
     // An older app calls it failed while the server still undoes it. That holds back nothing, and undoes nothing said later.
     await end(ended);
     await end({ ...ended, keptTarget: { instanceId: "inst_2", machineKey: null } });
@@ -651,8 +651,15 @@ describe("a size an agent asks for", () => {
     expect(cloudTierRequestAnswerOfCard(cards().at(-1)!)).toMatchObject({ outcome: "failed", keptTarget: true });
 
     // An older command's word: Large was 4 CPU and 16 GB of the computer's own kind. And a Mac has no Linux size to ask for.
-    await actions.tier_request({ shape: "large", reason: "Ran out of memory", approval: { by: "agent", chatSessionId: "chat_1" } });
+    const older = await actions.tier_request({ shape: "large", reason: "Ran out of memory", approval: { by: "agent", chatSessionId: "chat_1" } });
     expect(cloudTierRequestOfCard(cards().at(-1)!, "chat_1")?.toSizeId).toBe("c-4x16");
+    // They kept the size while its move ran: a plain stop says nothing more, but an old computer that is gone is told.
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: older.requestId, answer: "dismiss" });
+    await end(ended, older);
+    expect(told).toHaveLength(4);
+    await end({ ...ended, keptTarget: { instanceId: "inst_2", machineKey: null } }, older);
+    expect(told).toHaveLength(5);
+    expect(told.at(-1)).toContain("nothing to retry");
     Object.assign(box, { type: "mac", os: "mac" });
     await expect(ask("large")).rejects.toThrow(/Mac/);
   });

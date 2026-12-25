@@ -26,9 +26,9 @@ import {
 } from "../../../../desktop/src/shared/cloudSavedChats";
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
-import { redactedSessionLead } from "../../../../desktop/src/shared/lead";
+import { redactedSessionLead, type SessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import type { TerminalSessionSummary } from "../../../../desktop/src/shared/types";
-import { redactedWorkGroup } from "../../../../desktop/src/shared/workGroups";
+import { redactedWorkGroup, type SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
@@ -57,7 +57,7 @@ const SENSITIVE_KEY = /^(?:api[_-]?key|secret|token|password|authorization)$/i;
  * `laneColor`: the lane color the saved row last carried, so a lane recolored (or a copy saved before rows carried it) gets its row again before a rest.
  * `generation`: counts the server copies this chat started over (`deleteAndRestart`): what went with an earlier copy (its proof) went with its delete.
  */
-type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; lead?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
+type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; lead?: string; laneColor?: string | null; generation?: number; /** Where the transcript ended when the computer got a new machine key: the copy is still under the old key, and its next change makes one here. */ movedOffset?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
 
 /** The settings of a row as one comparable string; "" when it has none. */
 function settingsKey(row: CloudSavedChatRowInput): string {
@@ -82,6 +82,7 @@ function leadKey(row: Pick<CloudSavedChatRowInput, "lead">): string {
 /** What the saved row has now, after an upload of `row` as part `seq`. */
 function noteRowSent(entry: Entry, seq: number, row: CloudSavedChatRowInput): void {
   entry.seq = seq;
+  delete entry.movedOffset;
   entry.laneId = row.laneId;
   entry.settings = settingsKey(row);
   entry.marks = marksKey(row);
@@ -90,6 +91,9 @@ function noteRowSent(entry: Entry, seq: number, row: CloudSavedChatRowInput): vo
   entry.laneColor = row.laneColor ?? null;
   entry.settledAt = row.settledAt ?? null;
 }
+
+/** The account has a copy of the chat, under this machine key or the one before it. */
+const hasCopy = (entry: Entry): boolean => entry.seq >= 1 || entry.movedOffset !== undefined;
 
 /**
  * A row whose lane color is unknown (`undefined`: the lane list could not be
@@ -147,6 +151,9 @@ export type CloudChatUploaderDeps = {
   logger?: { info(event: string, data?: unknown): void; warn(event: string, data?: unknown): void };
 };
 
+/** The Workstream Group and the Lead role of a saved row; undefined: the row doesn't say. */
+export type SavedFiling = { workGroup?: SessionWorkGroup | null; lead?: SessionLeadConfig | null };
+
 export type CloudChatUploadPendingResult = { uploaded: number; remaining: number; timedOut: boolean };
 
 export type CloudChatUploader = {
@@ -191,9 +198,10 @@ export type CloudChatUploader = {
   /**
    * A chat restored here from its saved copy (fork-continue): the server
    * already holds its history up to `seq`, so the upload goes on from the
-   * transcript's end as it is now. False when this project has no such chat.
+   * transcript's end as it is now. `copy` is the Workstream Group and the Lead
+   * role that copy has. False when this project has no such chat.
    */
-  adoptRestored(sessionId: string, seq: number, laneId: string | null): Promise<boolean>;
+  adoptRestored(sessionId: string, seq: number, laneId: string | null, copy?: SavedFiling): Promise<boolean>;
   /**
    * One native subagent's saved copy, as a chat row of its own under its
    * parent (`parentChatId`, `spawnKind: "native_subagent"`). The copy is one
@@ -310,10 +318,10 @@ export function cloudChatDeletePending(sessionId: string): boolean {
 }
 
 /** The restored chat's upload goes on from `seq` in the project that holds it (`CloudChatUploader.adoptRestored`). */
-export async function adoptRestoredCloudChat(sessionId: string, seq: number, laneId: string | null): Promise<boolean> {
+export async function adoptRestoredCloudChat(sessionId: string, seq: number, laneId: string | null, copy?: SavedFiling): Promise<boolean> {
   try {
     for (const uploader of uploaders) {
-      if (await uploader.adoptRestored(sessionId, seq, laneId)) return true;
+      if (await uploader.adoptRestored(sessionId, seq, laneId, copy)) return true;
     }
     return false;
   } finally {
@@ -659,11 +667,24 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     return token ? { authorization: `Bearer ${token}` } : null;
   };
 
-  /** This computer's machine key; a copy of the disk under a new key starts its uploads over. */
+  /**
+   * This computer's machine key; a copy of the disk under a new key starts its
+   * uploads over. A chat that doesn't change keeps the copy it has under the
+   * old key; one that does is saved whole under the new one. The edits done
+   * here stay done: a client's edit can come again under the new key.
+   */
   function currentMachineKey(): string | null {
     const key = deps.getMachineKey();
     if (key && state.machineKey && state.machineKey !== key) {
-      state = { ...emptyState(), machineKey: key };
+      const moved = Object.entries(state.chats).map(([id, entry]): [string, Entry] => [id, {
+        ...entry,
+        offset: 0,
+        seq: 0,
+        ...(hasCopy(entry) ? { movedOffset: entry.movedOffset ?? entry.offset } : {}),
+        generation: (entry.generation ?? 0) + 1,
+      }]);
+      const { doneEdits, editedSessions } = state;
+      state = { ...emptyState(), machineKey: key, chats: Object.fromEntries(moved), doneEdits, editedSessions };
       persist();
     } else if (key && !state.machineKey) {
       state.machineKey = key;
@@ -797,11 +818,11 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
   /**
    * No new text, but the row changed (a title set after the turn ended): an
    * empty part carries the row, so the saved copy shows the chat's name while
-   * its computer sleeps. Only for a copy that exists (`seq > 0`); a first part
+   * its computer sleeps. Only for a chat with a copy (`hasCopy`); a first part
    * carries its row anyway. True when it was sent.
    */
   async function sendStaleRow(sessionId: string, entry: Entry, base: string, machineKey: string, headers: Record<string, string>): Promise<boolean> {
-    if (!entry.rowStale || entry.seq < 1) {
+    if (!entry.rowStale || !hasCopy(entry)) {
       entry.dirty = false;
       persist();
       return false;
@@ -847,7 +868,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
   async function applySavedSettles(): Promise<number> {
     const apply = deps.applySavedSettle;
     const base = deps.directoryBaseUrl();
-    const machineKey = deps.getMachineKey();
+    const machineKey = currentMachineKey();
     if (!apply || !base || !machineKey) return 0;
     const token = (await deps.getAccessToken())?.trim() || "";
     if (!token) return 0;
@@ -952,7 +973,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
   async function applySavedEdits(): Promise<number> {
     const apply = deps.applySavedEdit;
     const base = deps.directoryBaseUrl();
-    const machineKey = deps.getMachineKey();
+    const machineKey = currentMachineKey();
     const auth = await authHeaders();
     if (!apply || !base || !machineKey || !auth || !instanceId) return 0;
     // The server hands a computer's edits to that computer only.
@@ -1022,12 +1043,12 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
    */
   async function markChangedSettings(): Promise<string[]> {
     const candidates = Object.entries(state.chats).filter(
-      ([sessionId, entry]) => !entry.dirty && entry.seq >= 1 && !running.has(sessionId) && !restoringChats.has(sessionId),
+      ([sessionId, entry]) => !entry.dirty && hasCopy(entry) && !running.has(sessionId) && !restoringChats.has(sessionId),
     );
     if (!candidates.length) return [];
     const marked: string[] = [];
     await runWithConcurrency(candidates, 8, async ([sessionId, entry]) => {
-      if (entry.dirty || entry.seq < 1 || running.has(sessionId) || restoringChats.has(sessionId)) return;
+      if (entry.dirty || !hasCopy(entry) || running.has(sessionId) || restoringChats.has(sessionId)) return;
       const row = await deps.readChatRow(sessionId).catch((error: unknown) => {
         log?.warn("cloud.chat_settings_row_read_failed", { sessionId, error: error instanceof Error ? error.name : "unknown" });
         return null;
@@ -1085,7 +1106,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       } catch {
         return;
       }
-      if (size === entry.offset) return;
+      if (size === (entry.movedOffset ?? entry.offset)) return;
       entry.dirty = true;
       marked.push(sessionId);
     }, () => disposed);
@@ -1131,10 +1152,19 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     return run;
   }
 
+  /** A session's group and Lead role, as `noteRowSent` records them. */
+  const filingKeys = ({ workGroup, lead }: SavedFiling): { group: string; lead: string } => ({
+    group: groupKey({ workGroup: redactedWorkGroup(workGroup, deps.redactSecrets) }),
+    lead: leadKey({ lead: redactedSessionLead(lead, deps.redactSecrets) }),
+  });
+
   const uploader: CloudChatUploader = {
     noteTurnStarted(sessionId) {
-      if (disposed || !sessionId || state.chats[sessionId]) return;
-      state.chats[sessionId] = { offset: 0, seq: 0, dirty: true, laneId: null };
+      if (disposed || !sessionId) return;
+      currentMachineKey();
+      const known = state.chats[sessionId];
+      if (known && known.movedOffset === undefined) return;
+      state.chats[sessionId] = known ? { ...known, dirty: true } : { offset: 0, seq: 0, dirty: true, laneId: null };
       persist();
     },
     noteTurnEnded(sessionId, turnStatus) {
@@ -1149,7 +1179,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     noteRowChanged(sessionId) {
       // Only a chat with a saved copy: a first upload carries its row anyway.
       const entry = state.chats[sessionId];
-      if (disposed || !sessionId || !entry || entry.seq < 1) return;
+      if (disposed || !sessionId || !entry || !hasCopy(entry)) return;
       entry.rowStale = true;
       entry.dirty = true;
       persist();
@@ -1157,9 +1187,9 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     },
     noteFiling(sessionId, session) {
       const entry = state.chats[sessionId];
-      if (disposed || !entry || entry.seq < 1) return;
-      const sameFiling = () => groupKey({ workGroup: redactedWorkGroup(session.workGroup, deps.redactSecrets) }) === (entry.group ?? "")
-        && leadKey({ lead: redactedSessionLead(session.lead, deps.redactSecrets) }) === (entry.lead ?? "");
+      if (disposed || !entry || !hasCopy(entry)) return;
+      const filing = filingKeys(session);
+      const sameFiling = () => filing.group === (entry.group ?? "") && filing.lead === (entry.lead ?? "");
       // While an upload runs, `entry` is not what the copy gets: the row goes again.
       if (!running.has(sessionId) && sameFiling()) return;
       uploader.noteRowChanged(sessionId);
@@ -1256,14 +1286,14 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       const remaining = (pending.length ? pending : Object.keys(state.chats)).filter((id) => state.chats[id]?.dirty).length;
       return { uploaded, remaining, timedOut };
     },
-    async adoptRestored(sessionId, seq, laneId) {
+    async adoptRestored(sessionId, seq, laneId, copy) {
       if (disposed || !sessionId || !Number.isSafeInteger(seq) || seq < 0) return false;
       await deps.flushTranscript(sessionId).catch(() => {});
       const reader = openTranscript(deps.chatTranscriptsDir, sessionId);
       if (!reader) return false;
       currentMachineKey();
       // A copy it did not save here: proof marks of an earlier copy don't hold for it.
-      state.chats[sessionId] = { offset: reader.size, seq, dirty: false, laneId, generation: (state.chats[sessionId]?.generation ?? 0) + 1 };
+      state.chats[sessionId] = { offset: reader.size, seq, dirty: false, laneId, ...filingKeys(copy ?? {}), generation: (state.chats[sessionId]?.generation ?? 0) + 1 };
       persist();
       // What a client did to it while it moved here came with it.
       void uploader.applySavedChanges();
@@ -1311,7 +1341,9 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       return true;
     },
     savedChats() {
-      return disposed ? [] : Object.entries(state.chats).filter(([, entry]) => entry.seq > 0).map(([id, entry]) => ({ id, generation: entry.generation ?? 0 }));
+      if (disposed) return [];
+      currentMachineKey();
+      return Object.entries(state.chats).filter(([, entry]) => entry.seq > 0).map(([id, entry]) => ({ id, generation: entry.generation ?? 0 }));
     },
     deletePending(sessionId) {
       return !disposed && state.deletes.some((item) => item.chatId === sessionId);

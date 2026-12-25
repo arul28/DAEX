@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
@@ -105,6 +105,25 @@ function workingLine({
     ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking…");
 }
 
+/** Quick tool calls would swap the line several times a second; each one stays at least this long. */
+const LINE_HOLD_MS = 1_500;
+
+/** `line`, held for a moment before the next one. A wait for the person shows, and goes, at once. */
+function useSteadyLine(line: string, urgent: boolean): string {
+  const [shown, setShown] = useState({ line, urgent });
+  const changedAt = useRef(Date.now());
+  const now = urgent || shown.urgent;
+  useEffect(() => {
+    if (line === shown.line && urgent === shown.urgent) return undefined;
+    const timer = window.setTimeout(() => {
+      changedAt.current = Date.now();
+      setShown({ line, urgent });
+    }, now ? 0 : Math.max(0, changedAt.current + LINE_HOLD_MS - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [line, now, shown, urgent]);
+  return now ? line : shown.line;
+}
+
 /**
  * The last line of a Lead's thread while the Lead or its crew works: its avatar
  * at work and what it does. A click opens the pane that lists its threads, or
@@ -122,10 +141,10 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   /** The live turn's generic label ("Editing file App.tsx"), for when no tool call has plain words. */
   activity: string | null;
 }) {
-  const line = waitingThread ? `${crewLabel(waitingThread.title)} needs you` : workingLine(work);
+  const line = useSteadyLine(waitingThread ? crewLabel(waitingThread.title) : workingLine(work), waitingThread != null);
   const title = waitingThread
     ? `Open ${waitingThread.title}`
-    : work.threadTitles.length > 0 ? "Show managed threads" : "Show activity";
+    : `${line}\n${work.threadTitles.length > 0 ? "Show managed threads" : "Show activity"}`;
   return (
     <button
       type="button"
@@ -138,9 +157,11 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
       <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />
       <span
         role="status"
-        className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
+        className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
       >
-        {line}
+        <span className="min-w-0 truncate">{line}</span>
+        {/* Never clipped: it is what asks the person to act. */}
+        {waitingThread ? <span className="shrink-0 whitespace-pre"> needs you</span> : null}
       </span>
     </button>
   );

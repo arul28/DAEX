@@ -1,7 +1,7 @@
 import type { SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import { cloudWorkGroupOf, type CloudComputerFeature } from "./contract";
 import { openJson, sealJson, type UserKeys } from "./seal";
-import { handOverEditsSql, logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
+import { handOverEditsSql, handedToSql, logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * The rows of `cloud_session_edits` as the saved copies read them: a session a
@@ -24,7 +24,7 @@ export type EditRow = {
   /** 1: a subagent that can be in another project than the chat it was deleted with (`maybeInOtherProjects`). */
   other_project: number | null;
   taken_at: number | null;
-  /** The computer that took this one's place and has the delete too (`movePendingEditsStatements`). */
+  /** The computers that took this one's place and got the delete too, an id a line (`movePendingEditsStatements`, `handedToSql`). */
   handed_to: string | null;
   /** The chat this subagent was deleted with, when it moved to this computer without it: its undo takes this one back too. */
   undo_with: string | null;
@@ -172,10 +172,10 @@ export function movePendingEditsStatements(
   const binds = [args.userId, args.fromMachineKey, ...(sessionId ? [sessionId, sessionId] : []), ...(onlyIf?.binds ?? [])];
   return [
     ...(sessionId ? [env.DB.prepare(`update cloud_session_edits as e set undo_with = coalesce(deleted_with, undo_with), deleted_with = null, other_project = null where ${which} and e.session_id = ?`).bind(...binds, sessionId)] : []),
-    env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}${besideInstanceId ? " and e.handed_to is not ?" : ""}`)).bind(args.toMachineKey, ...binds, ...(besideInstanceId ? [besideInstanceId] : [])),
+    env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}${besideInstanceId ? ` and not ${handedToSql("?")}` : ""}`)).bind(args.toMachineKey, ...binds, ...(besideInstanceId ? [besideInstanceId] : [])),
     env.DB.prepare(`delete from cloud_session_edits as e where ${which}${besideInstanceId ? " and e.deleted_at is null" : ""}`).bind(...binds),
     // Its rows are only deletes from here: a value left on one would go over later, over newer ones.
-    ...(besideInstanceId ? [env.DB.prepare(`update cloud_session_edits as e set title_sealed = null, pinned = null, snoozed_until = null, settled_at = null, handed_to = ? where ${which}`).bind(besideInstanceId, ...binds)] : []),
+    ...(besideInstanceId ? [env.DB.prepare(`update cloud_session_edits as e set title_sealed = null, pinned = null, snoozed_until = null, settled_at = null, handed_to = case when ${handedToSql("?")} then e.handed_to else coalesce(e.handed_to || char(10), '') || ? end where ${which}`).bind(besideInstanceId, besideInstanceId, ...binds)] : []),
   ];
 }
 
@@ -184,18 +184,14 @@ export function movePendingEditsStatements(
  * late. Whichever computer it waits for: any one hides the chat (`notDeletedSql`), and a size change can have moved it.
  */
 export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, root: string, now: number): Promise<boolean> {
-  const [result] = await env.DB.batch([
-    env.DB.prepare(`
-      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, undo_with = null, updated_at = max(updated_at + 1, ?)
-      where user_id = ? and session_id = ? and deleted_at is not null
-        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null and r.taken_at is not null)
-    `).bind(now, userId, root, userId, root),
-    env.DB.prepare(`
-      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, undo_with = null, updated_at = max(updated_at + 1, ?3)
-      where user_id = ?1 and (deleted_with = ?2 or (undo_with = ?2 and taken_at is null))
-        and exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2)
-        and not exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2 and r.deleted_at is not null)
-    `).bind(userId, root, now),
+  // The chat's own delete waits, and no computer has read it.
+  const inTime = `exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2 and r.deleted_at is not null)
+        and not exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2 and r.deleted_at is not null and r.taken_at is not null)`;
+  const takeBack = "update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, undo_with = null, updated_at = max(updated_at + 1, ?3)";
+  // The subagents first: they read the chat's row as it waits. Another change of the chat that waits says nothing of its delete.
+  const [, result] = await env.DB.batch([
+    env.DB.prepare(`${takeBack} where user_id = ?1 and session_id <> ?2 and (deleted_with = ?2 or (undo_with = ?2 and taken_at is null)) and ${inTime}`).bind(userId, root, now),
+    env.DB.prepare(`${takeBack} where user_id = ?1 and session_id = ?2 and deleted_at is not null and ${inTime}`).bind(userId, root, now),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
       .bind(userId),
   ]);

@@ -156,7 +156,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   (`savedChatSession`), and stays a Lead when its chat is restored on a new computer. The
   computer saves a promotion, a new look or a demotion at once (`noteFiling`) and checks again
   before it rests. A row from an older computer names no role, and the server then keeps the
-  one it has. The menu entries that change a Lead wait for a wake.
+  one it has. The menu entries, the header's look picker and the promotion card wait for a wake.
+  The row says in the same way which chat it reports to (null: to none now), so a restored lane
+  brings its parents back before their threads (`parentsFirst`).
 - **Person-only creation:** Only person-initiated starts may create a Lead; local paths
   reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
   in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,
@@ -2622,9 +2624,14 @@ written after, since the notice is the dedupe anchor.
   another machine when it is awake. Non-cascade deletes with `keepSubagents: true`
   (excluding moved-away copies) still prune the deleted parent's host-level mirrored
   cards (`pruneMirroredCardsForDeletedParents`) and tombstone the deleted parent
-  in `deletedParents` against stale remote heartbeats or local card re-opens
-  (clearing automatically when the parent is live in a booted scope or receives a
-  completion delivery), without touching its
+  in `deletedParents` (persisted to `<stateDir>/deleted-parents.json`, bounded to
+  1,024 entries / 30 days via `lockedSave` with last-writer-wins `clearedAt`
+  markers so tombstones and heals converge across sibling brains and survive
+  restarts) against stale remote heartbeats or local card re-opens (clearing in
+  memory and on disk via `clearDeletedParent` when reopened under its own id,
+  confirmed live in a booted scope, or accepting a completion delivery without a
+  newer delete, while returning `"pending"` if an unbooted scope still holds its
+  transcript on disk), without touching its
   subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
@@ -2647,13 +2654,16 @@ written after, since the notice is the dedupe anchor.
   (`askAboutHandedOffWakes`; the same message id queues nothing new), for up to
   7 days from first queue, while the account still keeps the row; one that
   never arrived is noted on the child and the forwarding copy.
-- **Shared records:** `remote-children.json`, `moved-parent-grants.json` and
+- **Shared records:** `remote-children.json`, `moved-parent-grants.json`,
+  `deleted-parents.json` and
   `external-chats.json` are shared by every brain on the home. Each write
   merges the file first under a `<file>.lock` (`withSyncFileLock`, strict: a
   lock it can't take, or a file it can't read, leaves the file as it is and the
   save reports failure). One that reads but does not parse is kept as
   `<file>.corrupt-<ms>` and this brain's records are written fresh. A wake no record here accepts reads the first two
-  again; an `external-chats.json` lookup that misses reads it again at most
+  again; `deleted-parents.json` loads at startup (retrying on read failure), reloads
+  when its file stamp changes, and retries dirty saves on the pump interval and at
+  shutdown; an `external-chats.json` lookup that misses reads it again at most
   every 5 s, and a deleted copy's route whenever the file changed.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and

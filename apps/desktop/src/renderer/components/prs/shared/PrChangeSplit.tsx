@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PrFile } from "../../../../shared/types/prs";
 import {
@@ -8,8 +8,8 @@ import {
   type PrChangeKind,
   type PrChangeKindSummary,
 } from "../../../../shared/prChangeKind";
-import { fixedFrameOf, fixedRect, fixedViewport } from "../../../lib/webZoom";
-import { computeTooltipPosition, type TooltipPlacement, type TooltipSide } from "../../ui/tooltipPosition";
+import type { TooltipSide } from "../../ui/tooltipPosition";
+import { useTooltipPlacement } from "../../ui/useTooltipPlacement";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { usePortalContainer } from "../../ui/portalContainer";
 import { prChangeSplitKey, requestPrChangeSplit, usePrChangeSplit } from "./prChangeSplitStore";
@@ -126,7 +126,6 @@ function PrChangeSplitCard({ summary }: { summary: PrChangeKindSummary }) {
 function useHoverCard(onIntent?: () => void) {
   const [visible, setVisible] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [placement, setPlacement] = useState<TooltipPlacement | null>(null);
   const triggerRef = useRef<HTMLSpanElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -143,7 +142,6 @@ function useHoverCard(onIntent?: () => void) {
     clearTimer();
     setVisible(false);
     setPinned(false);
-    setPlacement(null);
   }, [clearTimer]);
   const showAfterDelay = useCallback(() => {
     clearTimer();
@@ -197,26 +195,7 @@ function useHoverCard(onIntent?: () => void) {
     };
   }, [hide, pinned, visible]);
 
-  const place = useCallback((side: TooltipSide) => {
-    const trigger = triggerRef.current;
-    const card = cardRef.current;
-    if (!trigger || !card) return;
-    const frame = fixedFrameOf(card.parentElement);
-    const triggerBox = fixedRect(frame, trigger.getBoundingClientRect());
-    const cardBox = fixedRect(frame, card.getBoundingClientRect());
-    const viewport = fixedViewport(frame);
-    const next = computeTooltipPosition({
-      preferredSide: side,
-      trigger: triggerBox,
-      tooltip: { width: cardBox.width, height: cardBox.height },
-      viewport: { width: viewport.width, height: viewport.height },
-    });
-    setPlacement((previous) => (
-      previous && previous.x === next.x && previous.y === next.y && previous.side === next.side ? previous : next
-    ));
-  }, []);
-
-  return { visible, pinned, placement, triggerRef, cardRef, hide, leave, togglePinned, showAfterDelay, showNow, place };
+  return { visible, pinned, triggerRef, cardRef, hide, leave, togglePinned, showAfterDelay, showNow };
 }
 
 function HoverCardPortal({
@@ -229,10 +208,13 @@ function HoverCardPortal({
   side: TooltipSide;
 }) {
   const portalContainer = usePortalContainer();
-  const { place, visible } = card;
-  useLayoutEffect(() => {
-    if (visible) place(side);
-  }, [place, side, visible, summary]);
+  const placement = useTooltipPlacement({
+    open: card.visible,
+    triggerRef: card.triggerRef,
+    tooltipRef: card.cardRef,
+    side,
+    remeasureKey: summary,
+  });
   return createPortal(
     <div
       ref={card.cardRef}
@@ -241,10 +223,10 @@ function HoverCardPortal({
       aria-hidden
       style={{
         zIndex: Z_LAYERS.tooltip,
-        left: card.placement?.x ?? 0,
-        top: card.placement?.y ?? 0,
+        left: placement?.x ?? 0,
+        top: placement?.y ?? 0,
         pointerEvents: "none",
-        visibility: card.placement ? "visible" : "hidden",
+        visibility: placement ? "visible" : "hidden",
       }}
     >
       <PrChangeSplitCard summary={summary} />

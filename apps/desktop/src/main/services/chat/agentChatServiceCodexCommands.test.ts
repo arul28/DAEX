@@ -206,6 +206,32 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("allows an MCP call once when the chat enters plan mode during the turn, and offers no more", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "full-auto", codexApprovalPolicy: "never", codexSandbox: "danger-full-access" });
+      await service.sendMessage({ sessionId, text: "Do it." }, { awaitDispatch: true });
+      const ask = async (id: string) => {
+        mockState.emitCodexPayload({
+          jsonrpc: "2.0", id, method: "mcpServer/elicitation/request",
+          params: { threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form", _meta: { persist: ["session"] }, message: "Allow?", requestedSchema: { type: "object", properties: {} } },
+        });
+        await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([`mcp-elicitation:github:${id}`]));
+        return service.listPendingInputs({ sessionId }).requests[0]?.providerMetadata;
+      };
+      const answer = async (id: string) => {
+        await service.respondToInput({ sessionId, itemId: `mcp-elicitation:github:${id}`, decision: "accept_for_session" });
+        return mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result;
+      };
+      expect(await ask("before")).toMatchObject({ persistenceSupported: true });
+      expect(await answer("before")).toEqual({ action: "accept", content: {}, _meta: { persist: "session" } });
+      // The card is open when the plan starts.
+      await ask("open");
+      await service.updateSession({ sessionId, permissionMode: "plan" });
+      expect(await answer("open")).toEqual({ action: "accept", content: {}, _meta: null });
+      expect(await ask("after")).not.toMatchObject({ persistenceSupported: true });
+      expect(await answer("after")).toEqual({ action: "accept", content: {}, _meta: null });
+    });
+
     it("routes Codex /inject to thread/inject_items and emits a notice", async () => {
       mockState.codexResponseOverrides.set("thread/inject_items", () => ({}));
       const onEvent = vi.fn();

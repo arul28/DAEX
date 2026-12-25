@@ -10,7 +10,7 @@ import { createBotCallRouter, type BotQueueAnswer } from "../../../main/services
 import { createBotAgentChatApi } from "../../components/bots/botAgentChatApi";
 import { adeCloudQueueHoldsMessage } from "../../state/adeCloudChatQueue";
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
-import { createWebTierRequestTeller, createWebToldEnds } from "./cloudLaneLifeWeb";
+import { createWebTierRequestTeller, createWebToldEnds, webTierRequestOf } from "./cloudLaneLifeWeb";
 import { createWebCloudMoves, laneJobOfMove } from "./cloudMoves";
 
 function makeMove(overrides: Partial<CloudMoveRecord> & { step?: string } = {}): CloudMoveRecord {
@@ -159,6 +159,32 @@ describe("a move that ended while no tab was open", () => {
     await reload.moves.listJobs();
     await new Promise((resolve) => setImmediate(resolve));
     expect(reload.told).toEqual([]);
+  });
+
+  it("tells the end at once, and once, when the change ends while its wait is on the way", async () => {
+    const answers: Array<{ outcome: string | null; settle: (error?: Error) => void }> = [];
+    const teller = createWebTierRequestTeller({
+      answer: (_pin, args) => new Promise((resolve, reject) => {
+        answers.push({ outcome: args.outcome ?? null, settle: (error) => (error ? reject(error) : resolve({ answered: true, toldAgent: true })) });
+      }),
+      machineKeyOf: async () => "machine-old",
+      pinOnMachine: async () => { throw new Error("not needed"); },
+    });
+    const ended = laneJobOfMove(asked);
+    const request = webTierRequestOf(asked as never);
+    expect(request).toMatchObject({ requestId: "req-1", chatSessionId: "chat-1" });
+    teller.note(request, { ...ended, phase: "waiting" }, null);
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    teller.note(request, ended, null);
+    answers[0]!.settle(new Error("Its computer is asleep."));
+    // Not after the wait of a try that failed.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(answers.map(({ outcome }) => outcome)).toEqual([null, "failed"]);
+    answers[1]!.settle();
+    await new Promise((resolve) => setImmediate(resolve));
+    teller.note(request, ended, null);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(answers).toHaveLength(2);
   });
 
   it("ends one the server no longer knows, instead of following it for ever", async () => {

@@ -40,7 +40,7 @@ const HIDE_DELAY = 140;
 const GAP = 6;
 const VIEWPORT_PAD = 10;
 /**
- * Placement is `tooltipPosition.ts` — the same tested, flip-then-shift module
+ * Placement is `tooltipPosition.ts` — the same flip-then-shift module
  * the pane tooltip uses. This component used to carry its own `flipSide` /
  * `clampToRange` / `placeTooltip` trio with a weaker guarantee (it could land
  * on top of the trigger) and a different pad, so one placement bug had to be

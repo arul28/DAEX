@@ -2820,9 +2820,14 @@ and cloud automations send it with no computer. Routes:
   started project chats alone. A non-cascade delete with `keepSubagents: true` (for non-moved
   parents) instead prunes only the parent's host-level mirrored cards
   (`pruneMirroredCardsForDeletedParents`) and tombstones the deleted parent in
-  `deletedParents` so stale remote heartbeats or local card re-opens cannot revive
-  `activeMirroredCards` (automatically clearing when the parent is live in a booted scope
-  or receives a completion delivery), leaving
+  `deletedParents` (persisted to `<stateDir>/deleted-parents.json`, bounded to 1,024
+  entries / 30 days via `lockedSave` with last-writer-wins `clearedAt` markers so
+  tombstones and heals converge across sibling brains and survive restarts) so stale
+  remote heartbeats or local card re-opens cannot revive `activeMirroredCards`
+  (clearing both in memory and on disk via `clearDeletedParent` when the chat is
+  reopened under its own id, confirmed live in a booted scope, or accepts a completion
+  delivery without a newer delete, while returning `"pending"` if an unbooted scope
+  still holds its transcript on disk), leaving
   remote child records and Cloud provisioning alone.
 - **A Mac counts as used from its first report** (it is signed in then), in that
   report's own write: its screen and apps go past its brain, so nothing could
@@ -3117,8 +3122,10 @@ never a pin.
 - **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`
   (`--type`, `--shape` and `--size` work too; `cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
-  user-only), and the outcome is told to the agent (`tellRequestingChat`,
-  `createTierRequestTelling`). An unwatched agent cannot resize.
+  user-only). The layer that runs the change (this app, or DAEX on the web) tells
+  the chat the yes while the change waits for an idle agent, and then the end, with
+  retries (`tellRequestingChat`, `createTierRequestTelling`). The card says "told"
+  only after the chat took the message. An unwatched agent cannot resize.
   A chat keeps one open card per computer (`cloudTierRequestActions.ts`): asked
   again for the same size, the open card takes the new reason; for another size, a
   new card replaces it. The first answer closes the chat's other open cards about
