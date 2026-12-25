@@ -17,10 +17,10 @@ like Chats and Browser, exists only while music is on, and is itself the mini
 player. The home page's Now Playing widget reads the same renderer store.
 
 Apple Music works on macOS and Windows, Spotify also on Linux: opening Music there
-shows Spotify, unless Apple Music was picked (`provider` in `music-settings.json` is
-null until then). The hosted web
-client, iPhone and CLI have no Music surface, and choosing a remote project never
-moves music to that machine.
+shows Spotify, unless Apple Music was picked since DAEX started (`provider` in
+`music-settings.json` is null until a choice, and a saved `apple` is none on Linux).
+The hosted web client, iPhone and CLI have no Music surface, and choosing a remote
+project never moves music to that machine.
 
 ## Source file map
 

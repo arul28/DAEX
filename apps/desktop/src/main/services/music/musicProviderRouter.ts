@@ -45,7 +45,7 @@ const SETTINGS_FILE = "music-settings.json";
 const VOLUME_SAVE_MS = 250;
 const VOLUME_SAVE_RETRY_MS = 2_000;
 
-function createMusicSettings(dir: string, logger?: { warn: (event: string, data?: Record<string, unknown>) => void }) {
+function createMusicSettings(dir: string, hasApple: boolean, logger?: { warn: (event: string, data?: Record<string, unknown>) => void }) {
   const file = path.join(dir, SETTINGS_FILE);
   let value: Settings = { provider: null, volume: { apple: null }, makeWay: true, spotifyAllowed: false, spotifyMoved: false };
   let outdated = false;
@@ -53,7 +53,8 @@ function createMusicSettings(dir: string, logger?: { warn: (event: string, data?
     // `spotifyClientId` is from versions that signed in to Spotify themselves.
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<Settings> & { spotifyClientId?: string | null };
     value = {
-      provider: parsed.provider === "spotify" || parsed.provider === "apple" ? parsed.provider : null,
+      // Older versions saved "apple" for everyone. Where it cannot play, that is no choice.
+      provider: parsed.provider === "spotify" || (parsed.provider === "apple" && hasApple) ? parsed.provider : null,
       volume: { apple: clampVolume(parsed.volume?.apple) },
       makeWay: parsed.makeWay !== false,
       spotifyAllowed: parsed.spotifyAllowed === true,
