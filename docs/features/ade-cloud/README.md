@@ -2847,10 +2847,15 @@ scouts have their home there (`scoutFacts.ts`); no answer starts no move.
 - **Undo.** Files that aren't whole, or a handoff that doesn't end, undo the
   move: homes never change before the check, and ones that did are taken back by
   the old computer, which still has every file, before the new one is deleted.
-  An undo that can't take them back keeps both computers and says so.
+  The new one's DAEX is stopped first, with any handoff still running there, so
+  no home is written after the account was read. An undo that can't take them
+  back keeps both computers and says so.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
   what arrived whole, and the rest from each scout's account copy
-  (`--source-gone`). **It can't be deleted:** it is no longer the scout's
+  (`--source-gone`). The ask also stays on its disk
+  (`$ADE_HOME/cloud/scouts-to-take.json`): when the server stops asking after an
+  hour, its DAEX goes on by itself, also after a restart, until the scouts live
+  there. **It can't be deleted:** it is no longer the scout's
   computer, so nothing starts it as one, and its DAEX refuses to host a scout
   whose home is elsewhere.
 - **After a server rollback** an older server doesn't know the steps of such a

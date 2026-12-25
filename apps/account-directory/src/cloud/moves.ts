@@ -21,6 +21,7 @@ import {
   cloudReleaseHoldCommand,
   formerMachineKeysAfterMove,
   landScoutsCommand,
+  leaveScoutsToTakeCommand,
   moveArchiveUrl,
   moveCopyProblem,
   moveCopyStateOf,
@@ -33,6 +34,7 @@ import {
   receiveHomeOnceCommand,
   registerProjectsCommand,
   scoutAdoptionOf,
+  stopTakingScoutsCommand,
   FETCH_USED_AGENT_TOOLS_COMMAND,
   startMoveSaveCommand,
   type MoveCopyState,
@@ -66,7 +68,7 @@ import {
 import { BOT_COMPUTER_BUSY_MESSAGE, MOVE_UNDONE_DELETE_REASON, liveBotLaunchSql, machineLaunchMinVersion, markDeleteOwed, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
-import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { scoutsHomedOn } from "./scoutFacts";
 import {
@@ -901,9 +903,9 @@ async function settleOnTarget(env: CloudEnv, job: JobRow, ctx: JobContext): Prom
   ]);
 }
 
-/** The new computer's DAEX, held down while the files came in, runs again on them. False while it doesn't answer yet. */
-async function landScouts(ctx: JobContext, targetId: string): Promise<boolean> {
-  const read = await tryExec(ctx, targetId, `${cloudHoldCommand("move", MOVE_HOLD_MS)}\n${landScoutsCommand()}`, EXEC_MS);
+/** The new computer's DAEX, held down while the files came in, runs again on them. False while it doesn't answer yet. `left`: what it then takes over by itself, however long that lasts. */
+async function landScouts(ctx: JobContext, targetId: string, left?: ScoutAdoption): Promise<boolean> {
+  const read = await tryExec(ctx, targetId, [cloudHoldCommand("move", MOVE_HOLD_MS), ...(left ? [leaveScoutsToTakeCommand(left)] : []), landScoutsCommand()].join("\n"), EXEC_MS);
   return read != null && /^ready$/m.test(read.stdout);
 }
 
@@ -956,13 +958,28 @@ async function handoff(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Ste
   return { kind: "next", step: "delete_source", patch: { state: "finishing", message: "Finishing the move…", ...noted } };
 }
 
+/** The new computer takes no Scout over from here: a run that outlasted the move's wait could still write their homes. A computer that isn't running writes none. */
+async function stopTakingScouts(job: JobRow, ctx: JobContext): Promise<boolean> {
+  const targetId = job.target_instance_id!;
+  try {
+    const { status } = await ctx.provider.getInstance(targetId);
+    if (status === "deleted" || status === "deleting" || isRestingStatus(status)) return true;
+  } catch (error) {
+    return error instanceof CloudProviderError && error.status === 404;
+  }
+  const read = await tryExec(ctx, targetId, stopTakingScoutsCommand(job.job_id), EXEC_MS);
+  return read != null && !/^brain_running$/m.test(read.stdout);
+}
+
 /**
  * A move that failed once its new computer had been asked to take the Scouts
  * over: whichever it took go back to the old computer, which still holds all
  * of their files, before the new one is deleted. True once no live Scout's
- * home names the new computer; until then the undo asks again.
+ * home names the new computer, and none can any more; until then the undo asks
+ * again.
  */
 async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, source: ComputerRow): Promise<boolean> {
+  if (!await stopTakingScouts(job, ctx)) return false;
   const target = { instanceId: job.target_instance_id!, machineKey: job.target_machine_key };
   const there = async () => await scoutsHomedOn(env, job.user_id, target);
   const taken = await there();
@@ -1140,17 +1157,18 @@ async function saySourceGone(job: JobRow, ctx: JobContext, left: string, patch: 
  * since (deleted beside it): the new one holds what was copied, maybe the
  * only copy, so it stays, with the lane's messages, as a computer like any
  * other. The old one's Scouts live there from now on. False while they aren't
- * over yet: the undo asks again.
+ * over yet: the undo asks again. After its `last` ask the computer stays all
+ * the same: the ask is on its disk, and its DAEX goes on with it by itself.
  */
-async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: ComputerRow, scoutsToo = true): Promise<boolean> {
+async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: ComputerRow, last = false): Promise<boolean> {
   const projects = factsOf(job).projects ?? [];
-  if (scoutsToo && factsOf(job).scouts) {
+  if (factsOf(job).scouts) {
     // Their homes still name the computer that is gone. What arrived whole is used; the rest comes from each Scout's account copy.
-    if (!await landScouts(ctx, target.instance_id)) return false;
-    const answer = await adoptScouts(ctx, target.instance_id, { ...await handoffAsk(env, job, target), sourceGone: true });
-    if (answer.kind !== "done") {
-      logCloud("cloud.move_kept_scouts_wait", { jobId: job.job_id, instanceId: target.instance_id, answer: answer.kind });
-      return false;
+    const ask = { ...await handoffAsk(env, job, target), sourceGone: true };
+    const answer = await landScouts(ctx, target.instance_id, ask) ? (await adoptScouts(ctx, target.instance_id, ask)).kind : "waiting";
+    if (answer !== "done") {
+      logCloud("cloud.move_kept_scouts_wait", { jobId: job.job_id, instanceId: target.instance_id, answer, last });
+      if (!last) return false;
     }
   }
   await handOverHeldMessages(env, job, ctx);
@@ -1234,11 +1252,13 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
 async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<JobPatch> {
   const [source, target] = await Promise.all([sourceOf(env, job), targetOf(env, job)]);
   if (!target) return {};
-  // The files that arrived stay with the new computer, whether or not its DAEX took the Scouts over.
+  // The files that arrived stay with the new computer, whether or not its DAEX took the Scouts over yet.
   if (!source) {
-    await keepTarget(env, job, ctx, target, false);
+    await keepTarget(env, job, ctx, target, true);
     return {};
   }
+  // Its DAEX was held down for the undo (`stopTakingScouts`): it stays, so it runs.
+  if (factsOf(job).handoffAt != null) await tryExec(ctx, target.instance_id, `${MOVE_UNPAUSE_COMMAND}\n${cloudReleaseHoldCommand("move")}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   // A Scout that went over and couldn't be brought back lives on the new computer: its computer, its messages, and what its
   // chats borrowed (`tookPlaceStatement`) are that one's. Otherwise the new one took nobody's place.

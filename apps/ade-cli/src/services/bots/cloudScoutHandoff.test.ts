@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,8 @@ import { botSettingKey } from "../../../../desktop/src/shared/botRegistry";
 import type { BotHome, BotId, BotStatus } from "../../../../desktop/src/shared/types/bots";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { createBotRegistryStore, type BotRegistrySettings } from "./botRegistryStore";
+import { leaveScoutsToTakeCommand } from "../../../../account-directory/src/cloud/computerCommands";
+import { clearCloudScoutsArriving, cloudScoutsArriving, cloudScoutsToTakeFile } from "../power/cloudMoveMark";
 import { ownCloudScoutId } from "./cloudBootBot";
 import { createCloudScoutHandoff, type CloudScoutHandoffAsk, type CloudScoutHandoffDeps } from "./cloudScoutHandoff";
 
@@ -97,7 +100,7 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
     hostMovedScout: vi.fn(async (_botId: BotId, _fromHome: unknown) => { log.push("hosted"); }),
     expectMoveIn: vi.fn((..._args: unknown[]) => { log.push("copy_expected"); }),
     registerWakes: vi.fn(async (_options: { textsHookId?: string | null }): Promise<{ events: "confirmed" | "failed"; prs: "confirmed" }> => { log.push("wakes"); return { events: "confirmed", prs: "confirmed" }; }),
-    clearArriving: vi.fn(() => { log.push("arrived"); }),
+    clearArriving: vi.fn(() => { log.push("arrived"); clearCloudScoutsArriving(root); }),
     takeOwnScout: vi.fn(),
   };
   const handoff = () => createCloudScoutHandoff({
@@ -114,15 +117,23 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
     textsHookId: async (botId) => `hook-${botId}`,
     takeOwnScout: deps.takeOwnScout,
     clearArriving: deps.clearArriving,
+    leftAskFile: cloudScoutsToTakeFile(root),
+    holdAwake: async (work) => await work(),
     logger,
     now: () => new Date(NOW),
   });
   return {
-    ...deps, account, chats, dbPath, handoff, log, memoryDir, noteFilesMoved, openProjects, put, setHome, setRunOn, stateDir,
+    ...deps, account, chats, dbPath, handoff, log, memoryDir, noteFilesMoved, openProjects, put, root, setHome, setRunOn, stateDir,
     home: (botId: BotId) => rows.get(botSettingKey("home", botId))!.value as BotHome,
     status: (botId: BotId) => rows.get(botSettingKey("status", botId))!.value as BotStatus,
   };
 }
+
+/** Lets file reads and promises go on until it holds, with the clock standing still. */
+const until = async (holds: () => boolean): Promise<void> => {
+  for (let turn = 0; turn < 2_000 && !holds(); turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  expect(holds()).toBe(true);
+};
 
 const HERE = { kind: "cloud", instanceId: "inst-new", deviceId: "dev-new", machineKey: "mk-new", chosenAt: NOW };
 
@@ -233,5 +244,33 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     expect(c.noteFilesMoved).not.toHaveBeenCalled();
     expect(fs.existsSync(c.dbPath)).toBe(false);
     expect(fs.readFileSync(`${c.dbPath}.broken-${Date.parse(NOW)}`, "utf8")).toBe("half of a database");
+  });
+
+  describe.runIf(process.platform !== "win32")("with the old computer gone and the server no longer asking", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each([["once the account answers", false], ["after a restart", true]])("finishes by itself %s", async (_label, restarts) => {
+      const c = computer();
+      execFileSync("/bin/sh", ["-c", leaveScoutsToTakeCommand({ jobId: "move-1", fromInstanceId: OLD.instanceId, fromMachineKey: OLD.machineKey, ownScoutId: OWN })], { env: { ...process.env, ADE_HOME: c.root } });
+      c.account.online = false;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      c.handoff().finishLeft();
+      await until(() => vi.getTimerCount() === 1);
+      expect([c.home(OWN), cloudScoutsArriving(c.root)]).toEqual([onOld, true]);
+
+      c.account.online = true;
+      if (restarts) {
+        vi.clearAllTimers();
+        c.handoff().finishLeft();
+      } else {
+        vi.advanceTimersByTime(60_000);
+      }
+      await until(() => c.registerWakes.mock.calls.length === 2);
+
+      expect(c.home(OWN)).toMatchObject(HERE);
+      // Whole here, so its own files are used.
+      expect(c.hostMovedScout.mock.calls).toEqual([[OWN, null]]);
+      expect([cloudScoutsArriving(c.root), fs.existsSync(cloudScoutsToTakeFile(c.root)), vi.getTimerCount()]).toEqual([false, false, 0]);
+    });
   });
 });

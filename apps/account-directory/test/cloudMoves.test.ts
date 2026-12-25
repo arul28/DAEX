@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  MOVE_EXIT_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, adoptScoutsCommand, landScoutsCommand, moveArchiveUrl, moveCopyProblem,
-  moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf,
+  CLOUD_SCOUTS_TO_TAKE_FILE, MOVE_EXIT_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, adoptScoutsCommand, landScoutsCommand, moveArchiveUrl, moveCopyProblem,
+  moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf, stopTakingScoutsCommand,
 } from "../src/cloud/computerCommands";
 import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudMoveRecord } from "../src/cloud/contract";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
@@ -981,6 +981,42 @@ describe("a move of a computer a Scout lives on", () => {
     expect(harness.net.instances.get(TARGET)?.status).toBe("running");
     expect(queuedFor()).toEqual([{ instance_id: TARGET, state: "queued" }]);
     expect(asks(TARGET).at(-1)).toContain("--source-gone");
+    // Its DAEX goes on by itself with what the server stopped asking for: nothing else would move the home off a computer that is gone.
+    expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => command).filter((command) => command.includes(CLOUD_SCOUTS_TO_TAKE_FILE)).at(-1)).toMatch(/scouts-to-take\.json[^]*rm -f "\$ADE_HOME\/brain\.paused"/);
+  });
+
+  it("deletes no computer that could still take the Scout over: its DAEX stops before the account is asked", async () => {
+    seedHome();
+    await copied();
+    adopt = () => "running";
+    // The run that outlasted the move's wait writes the home at the worst moment: right after the account said "not yet".
+    let stopped = false;
+    const relay = (harness.env as unknown as { ACTIVITY_RELAY: { fetch: () => Promise<Response> } }).ACTIVITY_RELAY;
+    const read = relay.fetch;
+    relay.fetch = async () => {
+      const answer = await read();
+      if (job().step === "undo" && !stopped) goOver(TARGET, INSTANCE);
+      return answer;
+    };
+    let stubborn = true;
+    const exec = harness.net.hooks.exec!;
+    harness.net.hooks.exec = (id, command) => {
+      if (id !== TARGET || !command.includes("adopt[-]scouts")) return exec(id, command);
+      stopped = !stubborn;
+      return { exit_code: 0, stdout: stubborn ? "brain_running\n" : "" };
+    };
+    clock += 16 * MINUTE;
+    await drive("undo");
+    clock += 2 * MINUTE;
+    await step();
+    expect([job().step, harness.net.instances.has(TARGET), live()]).toEqual(["undo", true, [INSTANCE]]);
+
+    stubborn = false;
+    clock += 2 * MINUTE;
+    await drive("end");
+
+    undone();
+    expect(live()).toEqual([INSTANCE]);
   });
 
   it.each<[string, string, boolean]>([["which has the Scout, can't be left", TARGET, true], ["never took the Scout", INSTANCE, false]])("both computers stay when an undo gives up: the new one %s", async (_label, keeper, over) => {
@@ -1003,6 +1039,8 @@ describe("a move of a computer a Scout lives on", () => {
     // Its computer, its messages and what its chats borrowed all follow the Scout.
     expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], [keeper]]);
     expect(harness.rows("select target_instance_id from cloud_computer_moves")).toHaveLength(over ? 1 : 0);
+    // The undo held its DAEX down; it stays, so that runs again.
+    if (over) expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => /(touch|rm -f) "\$ADE_HOME\/brain\.paused"/.exec(command)?.[1]).filter(Boolean).at(-1)).toBe("rm -f");
   });
 
   it("an old computer that couldn't be deleted is no longer the Scout's: its next start wakes the new one", async () => {
@@ -1201,5 +1239,17 @@ describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
 
     const asked = `cloud adopt-scouts --from old12345 --from-key mk_old --own-scout ${SCOUT}`;
     expect(fs.readFileSync(path.join(root, "asked"), "utf8").trim().split("\n")).toEqual([`${asked} --json`, `${asked} --json`, `${asked} --source-gone --json`]);
+
+    // An undo ends a run still going, with its brain, and never its own shell. The ask after it starts anew instead of waiting for the ended one.
+    const started = path.join(root, "new-tmp", /touch \/tmp\/(\S+\.started)/.exec(adoptScoutsCommand(ask))![1]!);
+    fs.writeFileSync(started, "");
+    fs.rmSync(started.replace(".started", ".exit"));
+    fs.mkdirSync(path.join(root, "new/.ade"), { recursive: true });
+    const stop = stopTakingScoutsCommand(JOB);
+    expect(on("new", stop)).not.toContain("brain_running");
+    expect([fs.existsSync(path.join(root, "new-tmp/stopped")), fs.existsSync(path.join(root, "new/.ade/brain.paused"))]).toEqual([true, true]);
+    const ends = new RegExp(/pkill -f "(cloud [^"]+)"/.exec(stop)![1]!);
+    expect([ends.test(adoptScoutsCommand(ask)), ends.test(stop)]).toEqual([true, false]);
+    expect(scoutAdoptionOf(on("new", adoptScoutsCommand(ask))).kind).toBe("done");
   });
 });

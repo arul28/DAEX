@@ -158,6 +158,14 @@ export const CLOUD_SCOUTS_ARRIVING_FILE = "scouts-arriving";
 export const SCOUTS_ARRIVING_COMMAND = `mkdir -p "$ADE_HOME/cloud" && touch "$ADE_HOME/cloud/${CLOUD_SCOUTS_ARRIVING_FILE}"`;
 
 /**
+ * What the new computer still has to take over (`ScoutAdoption`, as JSON), in
+ * `$ADE_HOME/cloud`, once the old one is gone: nothing can be undone then, and
+ * the server stops asking after an hour. DAEX there goes on by itself until it
+ * is done, and removes the file (`cloudScoutHandoff.ts`).
+ */
+export const CLOUD_SCOUTS_TO_TAKE_FILE = "scouts-to-take.json";
+
+/**
  * Shell: marks the old computer as moving, from the making of the new one:
  * its ADE refuses a chat send from another device (`computer_moving`), which
  * then goes to the account's queue the move holds. Written with the move's
@@ -785,6 +793,8 @@ export type ScoutAdoption = {
 const ADOPT_WAIT_S = 40;
 /** One shell word: ids and keys only, whatever a row holds. */
 const plainWord = (value: string): string => value.replace(/[^A-Za-z0-9._:=+/-]/g, "");
+/** The files of one run of `adoptScoutsCommand`, by their common start. */
+const adoptRunFile = (jobId: string, back = false): string => `/tmp/ade-scouts-${shellJobId(jobId)}${back ? "-back" : ""}`;
 
 /**
  * `ade cloud adopt-scouts` (server only) on the computer that takes the Scouts
@@ -795,7 +805,7 @@ const plainWord = (value: string): string => value.replace(/[^A-Za-z0-9._:=+/-]/
  * starts a new run, which finds done what an earlier one did.
  */
 export function adoptScoutsCommand(ask: ScoutAdoption): string {
-  const file = `/tmp/ade-scouts-${shellJobId(ask.jobId)}${ask.back ? "-back" : ""}`;
+  const file = adoptRunFile(ask.jobId, ask.back);
   const run = [
     `ade cloud adopt-scouts --from ${plainWord(ask.fromInstanceId)}`,
     ...(ask.fromMachineKey ? [`--from-key ${plainWord(ask.fromMachineKey)}`] : []),
@@ -818,6 +828,22 @@ export type ScoutAdoptionAnswer =
   | { kind: "done"; scouts: string[]; warnings: string[] }
   /** `retry`: something passing (a server that didn't answer), so ask again; else what arrived isn't whole. */
   | { kind: "failed"; retry: boolean; error: string | null };
+
+/** Shell: leaves the ask on the new computer (`CLOUD_SCOUTS_TO_TAKE_FILE`), read as the RPC's params are (`readCloudScoutHandoffAsk`). */
+export function leaveScoutsToTakeCommand(ask: ScoutAdoption): string {
+  const left = { from: ask.fromInstanceId, fromKey: ask.fromMachineKey, ownScout: ask.ownScoutId, sourceGone: true };
+  return `d="$ADE_HOME/cloud"; mkdir -p "$d"; printf %s '${base64Of(JSON.stringify(left))}' | base64 -d > "$d/${CLOUD_SCOUTS_TO_TAKE_FILE}"`;
+}
+
+/**
+ * Before a move is undone, on its new computer: ends a run of
+ * `adoptScoutsCommand` that is still going and holds the brain down, so no
+ * Scout's home is written after the account was read. A later ask starts a
+ * run of its own. Prints `brain_running` when the brain didn't stop.
+ */
+export function stopTakingScoutsCommand(jobId: string): string {
+  return [`pkill -f "cloud adopt[-]scouts --from" || true`, PAUSE_BRAIN_COMMAND, `rm -f ${adoptRunFile(jobId)}.*`].join("\n");
+}
 
 /** `adoptScoutsCommand`'s output read. Anything unreadable is still running (the step's time limit ends it). */
 export function scoutAdoptionOf(stdout: string): ScoutAdoptionAnswer {

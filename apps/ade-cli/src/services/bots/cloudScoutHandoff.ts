@@ -24,7 +24,11 @@
  *
  * With `sourceGone` the old computer was deleted while its files were being
  * copied. Nothing fails then: a Scout whose files aren't whole here comes from
- * its account copy, as after any move to another computer.
+ * its account copy, as after any move to another computer. The server leaves
+ * that ask on this computer's disk too (`CLOUD_SCOUTS_TO_TAKE_FILE`): however
+ * long the account can't be reached, and after a restart, this computer goes on
+ * with it by itself (`finishLeft`). Nothing else would: the Scouts' homes name a
+ * computer that is gone.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -78,8 +82,12 @@ export type CloudScoutHandoffDeps = {
   textsHookId: (botId: BotId) => Promise<string | null>;
   /** This computer is this Scout's from now on, as if it had been launched with it (`startCloudBotHome`). */
   takeOwnScout: (botId: BotId) => void;
-  /** The files are no longer on their way in (`clearCloudScoutsArriving`). */
+  /** The files are no longer on their way in, and nothing is left to take over (`clearCloudScoutsArriving`). */
   clearArriving: () => void;
+  /** The ask the server left here (`cloudScoutsToTakeFile`). */
+  leftAskFile: string;
+  /** Keeps this computer awake while the work runs. */
+  holdAwake: <T>(work: () => Promise<T>) => Promise<T>;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
   now?: () => Date;
 };
@@ -88,6 +96,9 @@ export type CloudScoutHandoffDeps = {
 class NotYet extends Error {}
 /** What arrived isn't whole, however often it is asked. */
 class NotWhole extends Error {}
+
+/** Between two tries of an ask the server left here. */
+const LEFT_ASK_RETRY_MS = 60_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -318,20 +329,38 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
   };
 
   let running: Promise<CloudScoutHandoffResult> | null = null;
+  let nextTry: ReturnType<typeof setTimeout> | null = null;
+
+  /** Goes on with an ask the server left here, until it is done. Nothing without one. */
+  const finishLeft = (): void => {
+    let ask: CloudScoutHandoffAsk | null = null;
+    try {
+      ask = readCloudScoutHandoffAsk(JSON.parse(fs.readFileSync(deps.leftAskFile, "utf8")) as Record<string, unknown>);
+    } catch {
+      // None (the usual case).
+    }
+    if (ask) void adopt(ask);
+  };
 
   /** Takes the old computer's Scouts over. One run at a time: a call meanwhile gets that run's answer. */
   const adopt = (ask: CloudScoutHandoffAsk): Promise<CloudScoutHandoffResult> => {
-    running ??= run(ask)
+    running ??= deps.holdAwake(() => run(ask))
       .catch((error: unknown): CloudScoutHandoffResult => {
         const retry = !(error instanceof NotWhole);
         logger.warn("bots.cloud_handoff_failed", { from: ask.from.instanceId, retry, error: errorText(error) });
         return { ok: false, retry, error: errorText(error) };
       })
-      .finally(() => { running = null; });
+      .finally(() => {
+        running = null;
+        // Still there: the run didn't get to its end (`clearArriving`).
+        if (nextTry || !fs.existsSync(deps.leftAskFile)) return;
+        nextTry = setTimeout(() => { nextTry = null; finishLeft(); }, LEFT_ASK_RETRY_MS);
+        nextTry.unref?.();
+      });
     return running;
   };
 
-  return { adopt };
+  return { adopt, finishLeft };
 }
 
 /** Reads the server's ask out of an RPC call's params. Null when it names no computer. */

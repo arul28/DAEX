@@ -973,7 +973,7 @@ import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDelet
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
-import { clearCloudScoutsArriving, cloudMovingOut, cloudMoveSendRefusal, cloudScoutsArriving, isCloudMoveRefusal, isRemoteTurnStart, isScoutTurnStart } from "./services/power/cloudMoveMark";
+import { clearCloudScoutsArriving, cloudMovingOut, cloudMoveSendRefusal, cloudScoutsArriving, cloudScoutsToTakeFile, isCloudMoveRefusal, isRemoteTurnStart, isScoutTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { createSyncRemoteUse, rpcUseName } from "./services/power/syncRemoteUse";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -39675,7 +39675,8 @@ async function runServe(
         });
       };
       const own = ownCloudScoutId({ stateDir: scouts.stateDir, cloudInstanceId, logger: headlessProjectLogger });
-      if (own) takeOwnCloudScout(own);
+      // One still to be taken over from a computer that is gone comes with its files instead (`cloudScoutHandoff.ts`).
+      if (own && !fs.existsSync(cloudScoutsToTakeFile(layout.adeDir))) takeOwnCloudScout(own);
     }
     // Work copies here for chats on other machines: a sweep a minute after
     // start and then hourly deletes copies unused for a week and copies whose
@@ -40542,8 +40543,11 @@ async function runServe(
         },
         takeOwnScout: (botId) => takeOwnCloudScout(botId),
         clearArriving: () => clearCloudScoutsArriving(layout.adeDir),
+        leftAskFile: cloudScoutsToTakeFile(layout.adeDir),
+        holdAwake: async (work) => (holdCloudWork ? await holdCloudWork("move", 10 * 60_000, work, { noteUse: false }) : await work()),
         logger: headlessProjectLogger,
       });
+      cloudScoutHandoff.finishLeft();
     }
     // Wakes an earlier rest handed to the account's queue: asked about at start
     // and hourly while awake, as each rest asks, so a computer that woke and
@@ -40845,10 +40849,7 @@ async function runServe(
           }
         : null,
       adoptCloudScouts: holdCloudWork && cloudScoutHandoff
-        ? async (ask) => {
-            const handoff = cloudScoutHandoff!;
-            return await holdCloudWork("move", 10 * 60_000, () => handoff.adopt(ask), { noteUse: false });
-          }
+        ? async (ask) => await cloudScoutHandoff!.adopt(ask)
         : null,
       readCloudBusyState: cloudKeepAwake
         ? () => cloudKeepAwake.readBusyState()

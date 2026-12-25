@@ -28,7 +28,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { CLOUD_MOVING_MARK_FILE, CLOUD_SCOUTS_ARRIVING_FILE } from "../../../../account-directory/src/cloud/computerCommands";
+import { CLOUD_MOVING_MARK_FILE, CLOUD_SCOUTS_ARRIVING_FILE, CLOUD_SCOUTS_TO_TAKE_FILE } from "../../../../account-directory/src/cloud/computerCommands";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { codedError, isCodedError } from "../../../../desktop/src/shared/codedError";
@@ -154,6 +154,8 @@ export function cloudMovingOut(adeHome: string, now: number = Date.now()): boole
 /** A handoff that never ended is given up after this: what it kept is as old as any other computer's. */
 const SCOUTS_ARRIVING_MS = 3 * 60 * 60_000;
 const scoutsArrivingFile = (adeHome: string): string => path.join(adeHome, "cloud", CLOUD_SCOUTS_ARRIVING_FILE);
+/** What this computer takes over by itself, its old one being gone (`cloudScoutHandoff.ts`, `finishLeft`). */
+export const cloudScoutsToTakeFile = (adeHome: string): string => path.join(adeHome, "cloud", CLOUD_SCOUTS_TO_TAKE_FILE);
 
 /**
  * Whether scouts' files came to this computer with a move and their homes
@@ -161,6 +163,7 @@ const scoutsArrivingFile = (adeHome: string): string => path.join(adeHome, "clou
  * takes it away): what is kept here for one is not an old stay's.
  */
 export function cloudScoutsArriving(adeHome: string, now: number = Date.now()): boolean {
+  if (fs.existsSync(cloudScoutsToTakeFile(adeHome))) return true;
   try {
     return now - fs.statSync(scoutsArrivingFile(adeHome)).mtimeMs < SCOUTS_ARRIVING_MS;
   } catch {
@@ -168,8 +171,9 @@ export function cloudScoutsArriving(adeHome: string, now: number = Date.now()): 
   }
 }
 
-/** The scouts live here now (or not at all): the mark goes. */
+/** The scouts live here now (or not at all): the mark goes, and what was left to take over. */
 export function clearCloudScoutsArriving(adeHome: string): void {
+  fs.rmSync(cloudScoutsToTakeFile(adeHome), { force: true });
   fs.rmSync(scoutsArrivingFile(adeHome), { force: true });
 }
 
