@@ -21,7 +21,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { LeadChildReportMode } from "../../../shared/lead";
+import type { LeadChildReportMode, SessionLeadConfig } from "../../../shared/lead";
 import { readPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { AgentChatHostContinuationReason, AgentChatRespondToInputArgs, AgentChatSpawnCompletion, PendingInputKind, PendingInputRequest } from "../../../shared/types/chat";
@@ -72,6 +72,11 @@ export type ExternalChatContext = {
 
 export function readLeadChildReportMode(value: unknown): LeadChildReportMode | undefined {
   return value === "on_milestone" || value === "immediate" ? value : undefined;
+}
+
+/** What a chat asks of its children's reports: its own choice as a DAEX Lead, else each one as it comes. */
+export function leadReportModeOf(row: { lead?: SessionLeadConfig | null } | null | undefined): LeadChildReportMode {
+  return row?.lead?.childReportMode ?? "immediate";
 }
 
 /**

@@ -40,6 +40,7 @@ import {
   LOCAL_HOST_MESSAGE_TURN_ID,
   readExternalChatScope,
   readExternalParentWake,
+  leadReportModeOf,
   rememberExternalChat,
   routePastDeletedCopy,
   sameExternalChatScope,
@@ -807,6 +808,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         machineKey: null,
         machineName: null,
         permissionLevel,
+        childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChatSessionId)),
       });
     }
     return { scope: located.scope, permissionLevel };

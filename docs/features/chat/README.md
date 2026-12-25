@@ -129,8 +129,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
 - **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
   (default), intermediate child turns with an active continuation (PR watch, scheduled
   wake, or running background tasks) stay quiet unless the child runs
-  `daex chat note --alert-parent "<reason>"`. Child reports arriving while a Lead is mid-turn
-  wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
+  `daex chat note --alert-parent "<reason>"`. A child in another
+  project or on another computer gets the mode from its Lead's calls there
+  (`leadReportModeOf`). Child reports arriving while a Lead is mid-turn wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
   coalesce up to 12 s while siblings run (immediate bypass on failure/needs-you/alert).
   Normal text on background wakes always renders visibly so final answers are never swallowed;
   intermediate coordination wakes can end silently via `daex chat no-reply` (`chat.leadSilent`,
