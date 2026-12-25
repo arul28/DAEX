@@ -43,16 +43,9 @@ export function useTooltipPlacement({
     const viewport = fixedViewport(frame);
     const next = computeTooltipPosition({
       preferredSide: side,
-      trigger: {
-        top: triggerBox.top,
-        left: triggerBox.left,
-        right: triggerBox.right,
-        bottom: triggerBox.bottom,
-        width: triggerBox.width,
-        height: triggerBox.height,
-      },
+      trigger: triggerBox,
       tooltip: { width: tooltipBox.width, height: tooltipBox.height },
-      viewport: { width: viewport.width, height: viewport.height },
+      viewport,
       gap,
       pad,
     });

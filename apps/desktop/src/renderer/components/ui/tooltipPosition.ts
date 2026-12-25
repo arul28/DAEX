@@ -26,8 +26,16 @@ export type TooltipRect = {
   height: number;
 };
 
+/**
+ * The window's edges, in the same coordinate space as the trigger. That space
+ * starts at the window's corner only for a tooltip in the body: inside a
+ * transformed dialog the window's `left`/`top` are negative, so all four edges
+ * are required (`fixedViewport` returns them).
+ */
+export type TooltipViewport = { left: number; top: number; right: number; bottom: number };
+
 export type TooltipPlacement = {
-  /** Window coordinates of the tooltip's top-left corner. */
+  /** The tooltip's top-left corner, in the coordinate space of the input rects. */
   x: number;
   y: number;
   side: TooltipSide;
@@ -37,7 +45,7 @@ export type TooltipPositionInput = {
   preferredSide: TooltipSide;
   trigger: TooltipRect;
   tooltip: { width: number; height: number };
-  viewport: { width: number; height: number };
+  viewport: TooltipViewport;
   /** Distance between trigger edge and tooltip edge. */
   gap?: number;
   /** Minimum distance the tooltip keeps from the window edges. */
@@ -64,16 +72,16 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /** Free space between the trigger and the window edge on one side. */
-function spaceOn(side: TooltipSide, trigger: TooltipRect, viewport: { width: number; height: number }): number {
+function spaceOn(side: TooltipSide, trigger: TooltipRect, viewport: TooltipViewport): number {
   switch (side) {
     case "top":
-      return trigger.top;
+      return trigger.top - viewport.top;
     case "bottom":
-      return viewport.height - trigger.bottom;
+      return viewport.bottom - trigger.bottom;
     case "left":
-      return trigger.left;
+      return trigger.left - viewport.left;
     case "right":
-      return viewport.width - trigger.right;
+      return viewport.right - trigger.right;
   }
 }
 
@@ -118,35 +126,37 @@ export function computeTooltipPosition(input: TooltipPositionInput): TooltipPlac
 
   const centerX = trigger.left + trigger.width / 2 - tooltip.width / 2;
   const centerY = trigger.top + trigger.height / 2 - tooltip.height / 2;
-  const maxX = viewport.width - pad - tooltip.width;
-  const maxY = viewport.height - pad - tooltip.height;
+  const minX = viewport.left + pad;
+  const minY = viewport.top + pad;
+  const maxX = viewport.right - pad - tooltip.width;
+  const maxY = viewport.bottom - pad - tooltip.height;
 
   switch (side) {
     case "top":
       return {
         side,
-        x: clamp(centerX, pad, maxX),
+        x: clamp(centerX, minX, maxX),
         // `Math.min` keeps the bottom edge above the trigger even when the
         // clamp would otherwise push the tooltip down over it.
-        y: Math.min(clamp(trigger.top - gap - tooltip.height, pad, maxY), trigger.top - tooltip.height),
+        y: Math.min(clamp(trigger.top - gap - tooltip.height, minY, maxY), trigger.top - tooltip.height),
       };
     case "bottom":
       return {
         side,
-        x: clamp(centerX, pad, maxX),
-        y: Math.max(clamp(trigger.bottom + gap, pad, maxY), trigger.bottom),
+        x: clamp(centerX, minX, maxX),
+        y: Math.max(clamp(trigger.bottom + gap, minY, maxY), trigger.bottom),
       };
     case "left":
       return {
         side,
-        x: Math.min(clamp(trigger.left - gap - tooltip.width, pad, maxX), trigger.left - tooltip.width),
-        y: clamp(centerY, pad, maxY),
+        x: Math.min(clamp(trigger.left - gap - tooltip.width, minX, maxX), trigger.left - tooltip.width),
+        y: clamp(centerY, minY, maxY),
       };
     case "right":
       return {
         side,
-        x: Math.max(clamp(trigger.right + gap, pad, maxX), trigger.right),
-        y: clamp(centerY, pad, maxY),
+        x: Math.max(clamp(trigger.right + gap, minX, maxX), trigger.right),
+        y: clamp(centerY, minY, maxY),
       };
   }
 }

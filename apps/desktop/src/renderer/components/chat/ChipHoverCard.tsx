@@ -627,16 +627,9 @@ export function cardPlacement(trigger: HTMLElement, card: HTMLElement): TooltipP
   const viewport = fixedViewport(frame);
   return computeTooltipPosition({
     preferredSide: "top",
-    trigger: {
-      top: triggerBox.top,
-      left: triggerBox.left,
-      right: triggerBox.right,
-      bottom: triggerBox.bottom,
-      width: triggerBox.width,
-      height: triggerBox.height,
-    },
+    trigger: triggerBox,
     tooltip: { width: cardBox.width, height: cardBox.height },
-    viewport: { width: viewport.width, height: viewport.height },
+    viewport,
     gap: GAP,
     pad: VIEWPORT_PAD,
   });

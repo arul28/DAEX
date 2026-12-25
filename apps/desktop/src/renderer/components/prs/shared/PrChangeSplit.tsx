@@ -209,7 +209,7 @@ function useHoverCard(onIntent?: () => void) {
       preferredSide: side,
       trigger: triggerBox,
       tooltip: { width: cardBox.width, height: cardBox.height },
-      viewport: { width: viewport.width, height: viewport.height },
+      viewport,
     });
     setPlacement((previous) => (
       previous && previous.x === next.x && previous.y === next.y && previous.side === next.side ? previous : next
