@@ -1059,16 +1059,26 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "Daily rollup per account from the server's daily run: how often its DAEX Cloud computers woke, slept, stopped and started (counts capped at 1000).",
+      "purpose": "Daily rollup per account from the server's daily run: how often its DAEX Cloud computers woke, slept, stopped and started (counts capped at 1000), and what the day cost DAEX by kind. Sent for every account with a power change, a disk or any cost that day, so one whose computers slept all day, or that has only repository snapshots stored, is in it. Disks and costs are closed buckets, never a number: largest_disk (none, 0-20, 24-40, 44+ GB) and the *_cost ones (0, under_0.01, 0.01-0.10, 0.10-1, 1+ dollars); cost_driver is the biggest part (compute with a Mac's minutes in it, disk, snapshots, phone, none). The cost ones, containers, full_computers and unsized_snapshots are left out when the day's report didn't run.",
       "properties": [
         "client",
         "is_internal",
         "plan",
+        "comp",
         "wakes",
         "sleeps",
         "stops",
         "starts",
-        "computers"
+        "computers",
+        "largest_disk",
+        "containers",
+        "full_computers",
+        "compute_cost",
+        "disk_cost",
+        "snapshot_cost",
+        "phone_cost",
+        "cost_driver",
+        "unsized_snapshots"
       ]
     },
     {
@@ -1161,14 +1171,15 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A step of the idle-computer cleanup: warned, emailed, saved, push_refused, deleted, kept (how) or failed (reason). One per account, step, computer and hour.",
+      "purpose": "A step of the idle-computer cleanup: warned, emailed, saved, push_refused, deleted, kept (how) or failed (reason). warned and deleted carry the disk's bucket (disk: 0-20, 24-40 or 44+ GB), which sets the days. One per account, step, computer and hour.",
       "properties": [
         "client",
         "is_internal",
         "step",
         "plan",
         "reason",
-        "how"
+        "how",
+        "disk"
       ]
     },
     {

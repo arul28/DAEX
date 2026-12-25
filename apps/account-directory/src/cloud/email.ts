@@ -213,7 +213,7 @@ export async function accountEmail(env: CloudEmailEnv, userId: string): Promise<
   return (await readClerkUser(env, userId))?.email ?? null;
 }
 
-/** `skipped`: no sender or no address is set up, so trying again won't help. `failed`: refused or not reached. */
+/** `skipped`: no sender is set up or the account has no address, so trying again won't help. `failed`: refused or not reached, Clerk's lookup of the address too. */
 export type CloudEmailResult = "sent" | "skipped" | "failed";
 
 export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Promise<CloudEmailResult> {
@@ -229,7 +229,17 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
     return "skipped";
   }
   try {
-    const to = "owner" in email ? env.CLOUD_ALERT_EMAIL?.trim() || null : await accountEmail(env, email.userId);
+    let to: string | null;
+    if ("owner" in email) to = env.CLOUD_ALERT_EMAIL?.trim() || null;
+    else {
+      const lookup = await lookupClerkUser(env, email.userId);
+      if (lookup.kind === "unavailable") {
+        // Clerk refused or failed: the account may well have an address, so this is worth another try.
+        logEmail("cloud.email_failed", { ...meta, reason: "address_unavailable" });
+        return "failed";
+      }
+      to = lookup.kind === "found" ? lookup.user.email : null;
+    }
     if (!to) {
       warnEmailSkipped({ ...meta, reason: target === "owner" ? "no_alert_address" : "no_recipient" });
       return "skipped";

@@ -80,7 +80,7 @@ import {
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
-import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, type CloudSize } from "./plans";
+import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isMeteredStatus, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
 import { proofIds } from "./adProof";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
@@ -128,7 +128,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
-import { liveRunnerComputerForChat, runnerRowTier, runnerTierRank } from "./runnerComputers";
+import { liveRunnerComputerForChat, runnerHolds, runnerSizeName } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
@@ -411,15 +411,23 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
 /** A parsed start: a chat always names its first message (the launch id when the client left it out). */
 export type ParsedLaunchRequest = CloudServerLaunchRequest & { chat?: NonNullable<CloudServerLaunchRequest["chat"]> & { messageId: string } };
 
+/** The Linux size a new computer with no lane is made at: Small when its request names none, null for one DAEX Cloud doesn't have or no longer makes. */
+function newComputerSizeOf(body: Record<string, unknown>): CloudSize | null {
+  const asked = askedSize(body);
+  const size = asked === undefined ? cloudSizeForTier("small") : asked;
+  return size && size.type !== "mac" && !isLegacySize(size) ? size : null;
+}
+
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
   const kind = body.kind === "chat" || body.kind === "lane" ? body.kind : null;
   if (!kind) return "A launch is a chat or a lane.";
   // Left out (the web, the phone): Small, ADE's default, which may move up once (`CLOUD_AUTO_SIZE`).
-  const sizeOmitted = body.sizeId === undefined || body.sizeId === null;
-  const sizeId = sizeOmitted ? CLOUD_AUTO_SIZE.from : body.sizeId;
-  if (!cloudSizeForTier(sizeId)) return "That size isn't one DAEX Cloud offers.";
+  const asked = askedSize(body);
+  const sizeOmitted = asked === undefined;
+  const size = sizeOmitted ? cloudSizeForTier(CLOUD_AUTO_SIZE.from) : asked;
+  if (!size || size.type === "mac") return "That size isn't one DAEX Cloud offers.";
   // Linux (left out) or a Mac; anything else is refused as a size DAEX doesn't offer (the switch's own check is in `handleStart`).
   if (body.os != null && body.os !== "linux" && body.os !== "mac") return "That size isn't one DAEX Cloud offers.";
   const os = body.os === "mac" ? "mac" as const : undefined;
@@ -508,7 +516,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     launchId,
     kind,
     ...(os ? { os } : {}),
-    sizeId: sizeId as CloudTierId,
+    ...launchSizeFields(size),
     // A Mac has one size: nothing may move it.
     ...(os ? { sizeChoice: "picked" as const } : sizeChoice ? { sizeChoice } : {}),
     project: { origin },
@@ -572,7 +580,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
     kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? row.kind : null,
-    sizeId: (row.size_id as CloudTierId | null) ?? null,
+    ...sizeFactsOf(sizeOfKey(row.size_id)),
     autoSize: autoSizeOf(row),
     projectOrigin: row.project_origin,
     laneId: row.lane_id,
@@ -841,8 +849,9 @@ function setupKeyOf(request: CloudServerLaunchRequest | null): string {
  * that can't be read starts at the size asked for, and the launch's setup
  * moves it up again if it needs to.
  */
-async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<{ sizeId: CloudTierId; remembered: boolean }> {
-  if (parsed.sizeChoice !== "default" || parsed.sizeId !== CLOUD_AUTO_SIZE.from) return { sizeId: parsed.sizeId, remembered: false };
+async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<{ size: CloudSize; remembered: boolean }> {
+  const asked = launchSizeOf(parsed);
+  if (parsed.sizeChoice !== "default" || asked.tier !== CLOUD_AUTO_SIZE.from) return { size: asked, remembered: false };
   try {
     const row = await env.DB.prepare(`
       select size_id from cloud_repo_sizes where user_id = ? and project_origin in (select value from json_each(?)) and setup_key = ? and recorded_at > ?
@@ -852,12 +861,12 @@ async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLau
       const medium = cloudSizeForTier(CLOUD_AUTO_SIZE.to)!;
       const account = await loadAccount(env, userId, now);
       const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
-      if (!isOutOfHoursFor(account, liveUsed, medium.multiplierMilli)) return { sizeId: CLOUD_AUTO_SIZE.to, remembered: true };
+      if (!isOutOfHoursFor(account, liveUsed, medium.multiplierMilli)) return { size: medium, remembered: true };
     }
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_size_read_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
-  return { sizeId: parsed.sizeId, remembered: false };
+  return { size: asked, remembered: false };
 }
 
 /**
@@ -1035,6 +1044,19 @@ const computerNameOf = (laneName: string): string => laneName.replace(/\s+/g, " 
 /** Extra join window when a Mac waits in the queue before its brain can join (`CLOUD_MAC_QUEUE_JOIN_GRACE_MS`). */
 const MAC_QUEUE_JOIN_GRACE_MS = CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
 
+/**
+ * Whether a launch may name its size: a legacy one only to bring back a lane
+ * kept without its computer at the size that one had, or for this launch's own Retry.
+ */
+async function mayLaunchAt(env: CloudEnv, userId: string, parsed: ParsedLaunchRequest): Promise<boolean> {
+  const size = launchSizeOf(parsed);
+  if (!isLegacySize(size)) return true;
+  if ((await ownLaunch(env, userId, parsed.launchId))?.size_id === parsed.shapeId) return true;
+  const kept = await env.DB.prepare("select 1 as n from cloud_lanes_without_computer where user_id = ? and lane_id = ? and type = ? and cpu = ? and memory_gb = ?")
+    .bind(userId, parsed.lane.id, size.type, size.cpu, size.memoryGb).first<{ n: number }>();
+  return kept != null;
+}
+
 async function handleStart(request: Request, env: CloudEnv, userId: string, deps: LaunchRouteDeps): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -1055,6 +1077,7 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   const parsed = parseLaunchRequest(body);
   if (typeof parsed === "string") return badRequest(parsed);
+  if (!await mayLaunchAt(env, userId, parsed)) return badRequest(LEGACY_SIZE_MESSAGE);
   // A renamed repository's old remote URL (e.g. another machine's tab binding) still clones, loads
   // templates for, and hits warm snapshots under its current canonical address.
   const canonicalOrigin = await cloneOriginOf(env.DB, userId, parsed.project.origin);
@@ -1081,7 +1104,8 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   // The launch as this Retry found it, or made it above: a later Retry's restart moves its time.
   const taken = retry ? await ownLaunch(env, userId, parsed.launchId) : null;
-  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request }).catch(async (error: unknown) => {
+  const exactSize = body.shapeId != null || body.cpu != null || body.memoryGb != null;
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request, exactSize }).catch(async (error: unknown) => {
     // A provider's no (too many requests, say) is thrown, with the sentence that `providerCall` shows.
     if (taken) await endRefusedRetry(env, taken, error instanceof CloudProviderError ? error.message : undefined, deps.now);
     throw error;
@@ -1234,8 +1258,9 @@ export async function startServerLaunch(
    * `retry`: a Retry, whose refusal never deletes a launch that was there before it, nor its messages.
    * `restarted`: this start follows a Retry that deleted the launch's failed computer (`restartFailedLaunch`).
    * `request`: a person's own start (the route), whose first message is its new computer's ad-price proof.
+   * `exactSize`: the request named its size exactly, not only by a tier (`parsed` keeps no `shapeId` for one that has a tier).
    */
-  options: { retry?: boolean; restarted?: boolean; request?: Request } = {},
+  options: { retry?: boolean; restarted?: boolean; request?: Request; exactSize?: boolean } = {},
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
@@ -1254,6 +1279,11 @@ export async function startServerLaunch(
   }
   // The id finds a computer in the shared provider list, so it can only ever be one account's.
   if (existing && existing.user_id !== userId) return badRequest("That launch id can't be used.");
+  if (existing && !parsed.shapeId) {
+    // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
+    const before = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId, column: "request_json" });
+    if (!options.exactSize && before?.shapeId && before.sizeId === parsed.sizeId) parsed = { ...parsed, shapeId: before.shapeId };
+  }
   // The same launch again answers what it is now. A start whose create didn't
   // finish (`making` with no computer) goes on, and the create's own replay
   // gives back a computer an earlier attempt made.
@@ -1329,7 +1359,7 @@ export async function startServerLaunch(
     joinCodeOf(env, launchId, salt),
   ]);
   const autoSize = start.remembered ? "remembered" : null;
-  let sizeId = start.sizeId;
+  let linuxSize = start.size;
   // The join code's salt and hash land with the claim, before the provider is
   // called, so a retry after a lost create answer works the same code out again.
   let joinCode = initialJoinCode!;
@@ -1347,7 +1377,7 @@ export async function startServerLaunch(
       continue_machine_key = excluded.continue_machine_key, continue_chat_id = excluded.continue_chat_id
     where cloud_launches.user_id = excluded.user_id and cloud_launches.state = 'draft'
   `).bind(
-    launchId, userId, parsed.kind, start.sizeId, autoSize, parsed.project.origin, parsed.lane.id, parsed.lane.name, requestJson, salt, await sha256Hex(joinCode), now, now, expiresAt,
+    launchId, userId, parsed.kind, sizeKeyOf(start.size), autoSize, parsed.project.origin, parsed.lane.id, parsed.lane.name, requestJson, salt, await sha256Hex(joinCode), now, now, expiresAt,
     parsed.continueChat?.machineKey ?? null, parsed.continueChat?.chatId ?? null, ...guard.binds,
   ).run();
   let claimed: D1Result;
@@ -1387,10 +1417,10 @@ export async function startServerLaunch(
       await env.DB.prepare(`
         update cloud_launches set size_id = ?, auto_size = ?, request_json = ?, updated_at = ?
         where launch_id = ? and user_id = ? and state = 'making' and instance_id is null
-      `).bind(start.sizeId, autoSize, requestJson, now, launchId, userId).run();
-    } else if (cloudSizeForTier(row.size_id)) {
+      `).bind(sizeKeyOf(start.size), autoSize, requestJson, now, launchId, userId).run();
+    } else {
       // A create still in flight, or one whose answer was lost: the computer it may have made is the size it chose.
-      sizeId = row.size_id as CloudTierId;
+      linuxSize = sizeOfKey(row.size_id) ?? linuxSize;
     }
   }
 
@@ -1406,7 +1436,7 @@ export async function startServerLaunch(
     else await first.run();
   }
 
-  const size: CloudSize = parsed.os === "mac" ? MAC_SIZE : cloudSizeForTier(sizeId)!;
+  const size: CloudSize = parsed.os === "mac" ? MAC_SIZE : linuxSize;
   const metadata: Record<string, string> = {
     [CLOUD_LANE_METADATA.laneId]: parsed.lane.id,
     [CLOUD_LANE_METADATA.laneName]: parsed.lane.name,
@@ -1634,7 +1664,7 @@ export type MachineLaunchInput = {
 async function handleMachineStart(env: CloudEnv, userId: string, body: Record<string, unknown>, deps: LaunchRouteDeps): Promise<Response> {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return badRequest("A launch needs a launch id (a UUID).");
-  const size = body.sizeId == null ? cloudSizeForTier("small") : cloudSizeForTier(body.sizeId);
+  const size = newComputerSizeOf(body);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
   const madeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
   if (madeBy && madeBy.kind !== "person") return fail("person_only", "Only you can make a new computer this way. Ask in DAEX.", 403);
@@ -1673,12 +1703,12 @@ export async function startMachineLaunch(env: CloudEnv, userId: string, input: M
   }
   let salt = existing?.join_salt ?? newJoinSalt();
   if (!existing) {
-    const facts = { launchId, kind: "machine", sizeId: size.tier, type: size.type, name: input.name, movedFrom: input.moveFromInstanceId ?? null };
+    const facts = { launchId, kind: "machine", ...sizeFactsOf(size), type: size.type, name: input.name, movedFrom: input.moveFromInstanceId ?? null };
     const firstHash = await sha256Hex((await joinCodeOf(env, launchId, salt))!);
     const claimed = await env.DB.prepare(`
       insert into cloud_launches (launch_id, user_id, state, kind, size_id, request_json, join_salt, join_hash, created_at, updated_at, expires_at)
       values (?, ?, 'making', 'machine', ?, ?, ?, ?, ?, ?, ?) on conflict (launch_id) do nothing
-    `).bind(launchId, userId, size.tier, JSON.stringify(facts), salt, firstHash, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS).run();
+    `).bind(launchId, userId, sizeKeyOf(size), JSON.stringify(facts), salt, firstHash, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS).run();
     if ((claimed.meta?.changes ?? 0) !== 1) {
       // Another start of the same id got in first: answer it, or go on into its create's replay.
       const row = await readLaunch(env, launchId);
@@ -1859,8 +1889,8 @@ async function handleBotStart(request: Request, env: CloudEnv, userId: string, b
     : null;
   if (bot?.name != null && !shortString(bot.name, 60)) return badRequest("That name isn't valid.");
   const name = shortString(bot?.name, 60) ?? BRAND.BOT_NOUN;
-  const size = body.sizeId == null ? cloudSizeForTier("small") : cloudSizeForTier(body.sizeId);
-  if (!size || size.type === "mac") return badRequest("That size isn't one DAEX Cloud offers.");
+  const size = newComputerSizeOf(body);
+  if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
   const madeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
   if (madeBy && madeBy.kind !== "person" && !(madeBy.kind === "bot" && isBotId(madeBy.botId))) return badRequest("That launch can't be used.");
   const madeByBot = madeBy?.kind === "bot" ? madeBy.botId as string : null;
@@ -1889,7 +1919,7 @@ async function handleBotStart(request: Request, env: CloudEnv, userId: string, b
   }
   let salt = existing?.join_salt ?? newJoinSalt();
   if (!existing) {
-    const facts = { launchId, kind: "bot", botId, projectOrigin, sizeId: size.tier, type: size.type, name, madeBy: madeByBot ? { kind: "bot", botId: madeByBot } : { kind: "person" }, ...(proof ? { adProof: proof } : {}) };
+    const facts = { launchId, kind: "bot", botId, projectOrigin, ...sizeFactsOf(size), type: size.type, name, madeBy: madeByBot ? { kind: "bot", botId: madeByBot } : { kind: "person" }, ...(proof ? { adProof: proof } : {}) };
     const firstHash = await sha256Hex((await joinCodeOf(env, launchId, salt))!);
     // One write: claimed only while no other live launch is this bot's.
     const claimed = await env.DB.prepare(`
@@ -1898,7 +1928,7 @@ async function handleBotStart(request: Request, env: CloudEnv, userId: string, b
       where not exists (select 1 from cloud_launches where user_id = ? and bot_id = ? and kind = 'bot' and ${LIVE_BOT_LAUNCH_SQL})
       on conflict (launch_id) do nothing
     `).bind(
-      launchId, userId, size.tier, JSON.stringify(facts), salt, firstHash, botId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
+      launchId, userId, sizeKeyOf(size), JSON.stringify(facts), salt, firstHash, botId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
       userId, botId, now,
     ).run();
     if ((claimed.meta?.changes ?? 0) !== 1) {
@@ -1997,10 +2027,10 @@ function runnerLaunchFactsOf(row: LaunchRow): CloudRunnerLaunchFacts | null {
   const chatSessionId = row.runner_chat_id ?? (typeof raw?.chatSessionId === "string" ? raw.chatSessionId : null);
   if (!chatSessionId) return null;
   const os: CloudComputerOs = raw?.os === "mac" ? "mac" : "linux";
-  const sizeId = os === "mac" ? null : ((row.size_id as CloudTierId | null) ?? (typeof raw?.sizeId === "string" ? raw.sizeId as CloudTierId : null));
+  const size = os === "mac" ? null : sizeOfKey(row.size_id) ?? sizeOfKey(raw?.shapeId ?? raw?.sizeId);
   const projectOrigin = typeof raw?.projectOrigin === "string" ? raw.projectOrigin : row.project_origin ?? null;
   const name = typeof raw?.name === "string" && raw.name.trim() ? raw.name.trim() : BRAND.CLOUD_NAME;
-  return { chatSessionId, os, sizeId, projectOrigin, name };
+  return { chatSessionId, os, ...sizeFactsOf(size), projectOrigin, name };
 }
 
 const RUNNER_COMPUTER_BUSY_MESSAGE = `This chat's ${BRAND.CLOUD_NAME} runner is already being started. Try again in a moment.`;
@@ -2015,16 +2045,16 @@ async function liveRunnerLaunchAnswer(
   env: CloudEnv,
   userId: string,
   chatSessionId: string,
-  match: { os: CloudComputerOs; sizeId: CloudTierId | null; explicitSize?: boolean },
+  match: { os: CloudComputerOs; size: CloudSize; explicitSize?: boolean },
   now: number,
 ): Promise<Response | null> {
   const computer = await liveRunnerComputerForChat(env, userId, chatSessionId, { os: match.os });
   if (computer) {
-    const existingTier = runnerRowTier(computer);
-    if (match.os === "linux" && match.explicitSize && match.sizeId && existingTier && runnerTierRank(existingTier) < runnerTierRank(match.sizeId)) {
+    const existingSize = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
+    if (match.os === "linux" && match.explicitSize && existingSize && !runnerHolds(existingSize, match.size)) {
       return fail(
         "runner_too_small",
-        `This chat already has a ${existingTier} ${BRAND.CLOUD_NAME} runner, which is smaller than ${match.sizeId}. Resize it or delete it before starting a larger one.`,
+        `This chat already has a ${runnerSizeName(existingSize)} ${BRAND.CLOUD_NAME} runner, which is smaller than ${runnerSizeName(match.size)}. Resize it or delete it before starting a larger one.`,
         409,
       );
     }
@@ -2035,13 +2065,13 @@ async function liveRunnerLaunchAnswer(
     const facts: CloudRunnerLaunchFacts = {
       chatSessionId,
       os,
-      sizeId: os === "mac" ? null : existingTier,
+      ...sizeFactsOf(existingSize),
       projectOrigin: computer.runner_project_origin ?? null,
       name: computer.name ?? BRAND.CLOUD_NAME,
     };
     return json(recordOf({
       launch_id: computer.request_id ?? computer.instance_id, user_id: userId, state: "done", kind: "runner",
-      size_id: facts.sizeId, auto_size: null, project_origin: facts.projectOrigin, lane_id: null, lane_name: null,
+      size_id: os === "mac" || !existingSize ? null : sizeKeyOf(existingSize), auto_size: null, project_origin: facts.projectOrigin, lane_id: null, lane_name: null,
       request_json: JSON.stringify({ kind: "runner", ...facts }), instance_id: computer.instance_id,
       join_salt: null, join_hash: null, join_expires_at: null, join_used_at: null, join_rejoins: 0, join_user_code: null,
       approval_url: null, stages_json: null, error: null, session_id: null, sign_in_json: null, runner_chat_id: chatSessionId,
@@ -2061,12 +2091,12 @@ async function liveRunnerLaunchAnswer(
   for (const row of liveRows) {
     const facts = runnerLaunchFactsOf(row);
     if (!facts || facts.os !== match.os) continue;
-    if (match.os === "linux" && match.sizeId) {
-      const liveTier = facts.sizeId ?? cloudSizeForTier(row.size_id)?.tier ?? "small";
-      if (runnerTierRank(liveTier) < runnerTierRank(match.sizeId)) {
+    if (match.os === "linux") {
+      const liveSize = sizeOfKey(facts.shapeId ?? facts.sizeId) ?? cloudSizeForTier("small")!;
+      if (!runnerHolds(liveSize, match.size)) {
         return fail(
           "runner_too_small",
-          `This chat already has a ${liveTier} ${BRAND.CLOUD_NAME} runner starting, which is smaller than ${match.sizeId}. Wait for it to finish, then resize or delete it before starting a larger one.`,
+          `This chat already has a ${runnerSizeName(liveSize)} ${BRAND.CLOUD_NAME} runner starting, which is smaller than ${runnerSizeName(match.size)}. Wait for it to finish, then resize or delete it before starting a larger one.`,
           409,
         );
       }
@@ -2099,9 +2129,9 @@ async function handleRunnerStart(
   if (!os) return badRequest("Pick linux or mac for a runner.");
   const isMac = os === "mac";
   if (isMac && !await macReaches(env, userId)) return badRequest("DAEX Cloud Mac is not available on this account yet.");
-  const explicitSize = !isMac && body.sizeId != null && body.sizeId !== "";
-  const requestedSizeId = isMac ? null : (!explicitSize ? "small" : (typeof body.sizeId === "string" ? body.sizeId.trim().toLowerCase() : ""));
-  const size: CloudSize | null = isMac ? MAC_SIZE : cloudSizeForTier(requestedSizeId);
+  const sizeAsk = { ...body, sizeId: typeof body.sizeId === "string" ? body.sizeId.trim().toLowerCase() || null : body.sizeId };
+  const explicitSize = !isMac && askedSize(sizeAsk) !== undefined;
+  const size: CloudSize | null = isMac ? MAC_SIZE : newComputerSizeOf(sizeAsk);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
   const rawProjectOrigin = botProjectOriginOf(body.projectOrigin);
   if (rawProjectOrigin === undefined) return badRequest("That project isn't a repository DAEX can read.");
@@ -2111,7 +2141,8 @@ async function handleRunnerStart(
   if (body.name != null && !shortString(body.name, 60)) return badRequest("That name isn't valid.");
   const name = shortString(body.name, 60) ?? (isMac ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME);
   const channelRequested = readUpdateChannel(body.channel);
-  const sizeTier: CloudTierId | null = isMac ? null : (size.tier as CloudTierId);
+  // Null for a Mac, never for Linux: the claim below tells the two apart by it.
+  const sizeKey = isMac ? null : sizeKeyOf(size);
   const rawMadeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
   const madeByAgent = rawMadeBy?.kind === "agent"
     && (rawMadeBy.agent === "chat" || rawMadeBy.agent === "mcp" || rawMadeBy.agent === "automation")
@@ -2129,7 +2160,7 @@ async function handleRunnerStart(
   }
   if (existing && !(existing.state === "making" && !existing.instance_id)) return json(recordOf(existing, now), 200);
   if (!existing) {
-    const reused = await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, sizeId: sizeTier, explicitSize }, now);
+    const reused = await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, size, explicitSize }, now);
     if (reused) return reused;
     const refusal = await deps.refuseNewLaunch?.();
     if (refusal) return refusal;
@@ -2145,7 +2176,7 @@ async function handleRunnerStart(
       kind: "runner",
       chatSessionId,
       os,
-      sizeId: sizeTier,
+      ...sizeFactsOf(size),
       projectOrigin,
       name,
     };
@@ -2167,13 +2198,13 @@ async function handleRunnerStart(
       )
       on conflict (launch_id) do nothing
     `).bind(
-      launchId, userId, sizeTier, projectOrigin, JSON.stringify(facts), salt, firstHash, chatSessionId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
+      launchId, userId, sizeKey, projectOrigin, JSON.stringify(facts), salt, firstHash, chatSessionId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
       userId, chatSessionId, os, os, now,
     ).run();
     if ((claimed.meta?.changes ?? 0) !== 1) {
       const row = await readLaunch(env, launchId);
       if (!row) {
-        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, sizeId: sizeTier, explicitSize }, now)
+        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, size, explicitSize }, now)
           ?? fail("computer_busy", RUNNER_COMPUTER_BUSY_MESSAGE, 409);
       }
       if (row.user_id !== userId || row.kind !== "runner" || runnerLaunchFactsOf(row)?.chatSessionId !== chatSessionId) {
@@ -2314,7 +2345,7 @@ async function handleRunnerStart(
       await env.DB.prepare("delete from cloud_launches where launch_id = ? and state = 'making' and instance_id is null").bind(launchId).run();
       const code = await outcome.response.clone().json().then((answer) => (answer as { error?: { code?: unknown } }).error?.code).catch(() => null);
       if (code === CLOUD_RUNNER_HAS_COMPUTER_CODE) {
-        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, sizeId: sizeTier, explicitSize }, now)
+        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, size, explicitSize }, now)
           ?? fail("computer_busy", RUNNER_COMPUTER_BUSY_MESSAGE, 409);
       }
     }
@@ -2324,7 +2355,7 @@ async function handleRunnerStart(
   if ((after.state === "cancelled" || after.state === "failed") && after.instance_id) {
     await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
   }
-  logCloud("cloud.launch_started", { userId, launchId, instanceId: after.instance_id, launchKind: "runner", os, sizeId: sizeTier, replay: outcome.kind === "replayed" });
+  logCloud("cloud.launch_started", { userId, launchId, instanceId: after.instance_id, launchKind: "runner", os, sizeId: sizeKey, replay: outcome.kind === "replayed" });
   return json(recordOf(after, now), outcome.kind === "made" ? 201 : 200);
 }
 
@@ -2344,7 +2375,7 @@ export async function prepareCopyLaunch(
   env: CloudEnv,
   userId: string,
   launchId: string,
-  facts: { sizeId: CloudTierId | null; type: "default" | "vm"; name: string; copiedFrom: string },
+  facts: { size: CloudSize | null; type: "default" | "vm"; name: string; copiedFrom: string },
   now: number,
 ): Promise<boolean> {
   const existing = await readLaunch(env, launchId);
@@ -2355,11 +2386,11 @@ export async function prepareCopyLaunch(
     reportCloudFailure("cloud.launch_join_key_missing");
     return false;
   }
-  const request = { launchId, kind: "machine", sizeId: facts.sizeId, type: facts.type, name: facts.name, movedFrom: null, copiedFrom: facts.copiedFrom };
+  const request = { launchId, kind: "machine", ...sizeFactsOf(facts.size), type: facts.type, name: facts.name, movedFrom: null, copiedFrom: facts.copiedFrom };
   await env.DB.prepare(`
     insert into cloud_launches (launch_id, user_id, state, kind, size_id, request_json, join_salt, join_hash, created_at, updated_at, expires_at)
     values (?, ?, 'making', 'machine', ?, ?, ?, ?, ?, ?, ?) on conflict (launch_id) do nothing
-  `).bind(launchId, userId, facts.sizeId, JSON.stringify(request), salt, await sha256Hex(code), now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS).run();
+  `).bind(launchId, userId, facts.size ? sizeKeyOf(facts.size) : null, JSON.stringify(request), salt, await sha256Hex(code), now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS).run();
   const row = await readLaunch(env, launchId);
   return row?.user_id === userId && row.kind === "machine";
 }

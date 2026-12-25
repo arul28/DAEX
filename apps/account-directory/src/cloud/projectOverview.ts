@@ -13,7 +13,7 @@ import { laneWorkOfRow, lastActiveAtOf } from "./diskUsage";
 import { countsOf, listGitSummaries } from "./gitSummaries";
 import { launchOriginOf, fail, jsonWithEtag } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
-import { laneSizeIdOf } from "./lanesWithoutComputer";
+import { laneSizeOf } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { userKeys } from "./seal";
 import { listSessionRows } from "./sessionCopies";
@@ -164,7 +164,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
 
   // Both lists are the account's own, indexed by user (`idx_cloud_computers_user`) and bounded.
   // Share `computers`, `kept`, and `macShown` promises with `listSavedChats` so `savedChatComputers`
-  // and `lastLaneSizeIds` never duplicate those D1 reads.
+  // and `lastLaneSizes` never duplicate those D1 reads.
   const OVERVIEW_KEPT_LANES_LIMIT = 500;
   const computersPromise = env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and mac_delete_after_save_at is null order by created_at desc limit 500").bind(userId).all<ComputerRow>();
   const keptPromise = env.DB.prepare("select * from cloud_lanes_without_computer where user_id = ? order by created_at desc limit ?").bind(userId, OVERVIEW_KEPT_LANES_LIMIT).all<LaneKeptRow>();
@@ -268,7 +268,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
         reason: lane.reason === "inactive" || lane.reason === "idle_cleanup" || lane.reason === "plan_limit" ? lane.reason : "freed",
         since: lane.created_at,
         formerInstanceId: lane.former_instance_id,
-        sizeId: laneSizeIdOf(lane, macShown),
+        ...laneSizeOf(lane, macShown),
       },
       prState: null,
     });

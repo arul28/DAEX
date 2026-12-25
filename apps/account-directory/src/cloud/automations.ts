@@ -29,7 +29,7 @@ import { isCloudBlocked } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
-import { cloudSizeForTier } from "./plans";
+import { askedSize, isLegacySize, launchSizeFields } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { deleteComputer, logCloud, ownedComputer, reportCloudFailure } from "./store";
 
@@ -216,7 +216,8 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
   }
   if (triggers.filter((trigger) => trigger.kind === "schedule").length > 1) return "A rule on DAEX Cloud takes one schedule.";
   if (triggers.filter((trigger) => trigger.kind === "webhook").length > 1) return "A rule on DAEX Cloud takes one webhook.";
-  if (!cloudSizeForTier(spec.sizeId)) return "That size isn't one DAEX Cloud offers.";
+  const size = askedSize(spec);
+  if (!size || size.type === "mac" || isLegacySize(size)) return "That size isn't one DAEX Cloud offers.";
   const chat = spec.chat && typeof spec.chat === "object" ? spec.chat as Record<string, unknown> : null;
   const provider = typeof chat?.provider === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(chat.provider) ? chat.provider : null;
   const modelId = typeof chat?.modelId === "string" && /^[A-Za-z0-9_.:/-]{1,200}$/.test(chat.modelId) ? chat.modelId : null;
@@ -244,7 +245,7 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
       name,
       project: { origin },
       triggers,
-      sizeId: spec.sizeId as CloudTierId,
+      ...launchSizeFields(size),
       chat: { provider, modelId, ...(effort ? { effort } : {}), permissions, ...(chat?.fast === true ? { fast: true } : {}), prompt },
       lane: { from },
       limits: { maxRunsPerHour: perHour, keepComputer: limits?.keepComputer === true },
@@ -758,6 +759,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     launchId: run.run_id,
     kind: "chat",
     sizeId: spec.sizeId,
+    ...(spec.shapeId ? { shapeId: spec.shapeId } : {}),
     project: { origin },
     lane: { id: laneId, name: spec.name.slice(0, 120), ...(spec.lane?.from ? { from: spec.lane.from } : {}) },
     chat: {

@@ -36987,8 +36987,8 @@ async function runServe(
     };
     autoGrowNotice = {
       activeChats: readActiveChatsForAutoGrow,
-      onGrowing: async ({ fromGb, toGb, cardId, chats, reason }) => {
-        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, phase: "growing" });
+      onGrowing: async ({ fromGb, toGb, idleNote, cardId, chats, reason }) => {
+        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, idleNote, phase: "growing" });
         await Promise.allSettled(chats.map((chat) => postGrowCard(chat, card)));
       },
       onOutcome: async ({ phase, cardId, chats, fromGb, toGb, reason, detail, limitReason }) => {
@@ -37010,9 +37010,9 @@ async function runServe(
           stillIdle: growMayRestartNow,
           // Before the restart: awaited, so the card is saved before the computer goes down.
           onGrowing: chat
-            ? async ({ fromGb, toGb, cardId }) => {
+            ? async ({ fromGb, toGb, idleNote, cardId }) => {
               shown.card = { cardId, fromGb, toGb };
-              await postGrowCard(chat, buildCloudDiskGrowCard({ cardId, fromGb, toGb, askedToGb: ask.toGb, reason: ask.reason, phase: "growing" }));
+              await postGrowCard(chat, buildCloudDiskGrowCard({ cardId, fromGb, toGb, askedToGb: ask.toGb, reason: ask.reason, idleNote, phase: "growing" }));
             }
             : undefined,
         });
@@ -37040,7 +37040,7 @@ async function runServe(
     const told = cloudDiskGrower.afterRestart();
     if (told && !told.cardId) cloudDiskGrower.noticesSent();
     if (told?.cardId) {
-      const card = buildCloudDiskGrowCard({ cardId: told.cardId, fromGb: told.fromGb, toGb: told.toGb, askedToGb: told.askedToGb, reason: told.reason, phase: told.grew === false ? "same" : "grew", freeGb: told.freeGb });
+      const card = buildCloudDiskGrowCard({ cardId: told.cardId, fromGb: told.fromGb, toGb: told.toGb, askedToGb: told.askedToGb, reason: told.reason, phase: told.grew === false ? "same" : "grew", freeGb: told.freeGb, idleNote: told.idleNote });
       let pending = told.chats;
       let sent = 0;
       const attempt = async (left: number): Promise<void> => {
