@@ -362,7 +362,9 @@ export function AdeMcpPage() {
   const silent = included.filter((machine) => !isAnswering(machine));
   const onlyOffline = silent.length > 0 && silent.every(isOfflineMachine);
   const overall = overallState(status, loading);
-  const artTone = onlyOffline ? (answering > 0 ? "ok" : "neutral") : overall.tone;
+  const artTone = enabled && Boolean(serverUrl) && onlyOffline
+    ? (answering > 0 ? "ok" : "neutral")
+    : overall.tone;
   const lead = leadWords(status, loading, openComputersRow);
   // One mark for each app, the last used first.
   const artApps: McpArtApp[] = [];

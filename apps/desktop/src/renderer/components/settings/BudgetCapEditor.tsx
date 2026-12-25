@@ -8,6 +8,7 @@ import {
   deviceTimeZone,
   formatUsd,
   isDollarKind,
+  normalizeSpendCapRule,
   normalizeSpendCapSettings,
   percentWindowOf,
   ruleSpent,
@@ -147,6 +148,7 @@ export function BudgetCapEditor({
   className,
   saving = false,
   saveError = null,
+  onResetError = null,
   onSave,
 }: {
   rules: CountedSpendCapRule[];
@@ -160,6 +162,7 @@ export function BudgetCapEditor({
   className?: string;
   saving?: boolean;
   saveError?: string | null;
+  onResetError?: (() => void) | null;
   onSave?: ((rules: CountedSpendCapRule[]) => Promise<void> | void) | null;
 }) {
   const [caps, setCaps] = useState<CapDraft[]>(() => toDrafts(rules));
@@ -173,9 +176,15 @@ export function BudgetCapEditor({
   const submitted = useRef<CapDraft[] | null>(null);
 
   // The stored caps changed (a save here, or another computer, the phone or
-  // the web): show them, unless this draft has edits the person has not saved.
+  // the web): show them, unless a save is in flight or failed, or this draft
+  // has edits the person has not saved.
   useEffect(() => {
-    if ((dirty || saveError) && caps !== submitted.current && !sameCaps(rules, caps)) return;
+    if (saving) return;
+    if (saveError) {
+      submitted.current = null;
+      return;
+    }
+    if (dirty && caps !== submitted.current && !sameCaps(rules, caps)) return;
     // This save is stored: its fields close again.
     if (submitted.current) setOpenIds(new Set());
     submitted.current = null;
@@ -386,6 +395,8 @@ export function BudgetCapEditor({
                   setOpenIds(new Set());
                   setValidationError(null);
                   setDirty(false);
+                  submitted.current = null;
+                  onResetError?.();
                 }}
                 disabled={saving}
               >
@@ -399,7 +410,9 @@ export function BudgetCapEditor({
               onClick={() => {
                 const invalid = caps.filter((cap) => {
                   const limit = Number(cap.limit);
-                  return !Number.isFinite(limit) || limit <= 0 || (percentWindowOf(cap.kind) != null && limit > 100);
+                  const percent = percentWindowOf(cap.kind) != null;
+                  if (!Number.isFinite(limit) || (percent && limit > 100)) return true;
+                  return normalizeSpendCapRule({ ...cap, limit }) == null;
                 });
                 if (invalid.length > 0) {
                   setOpenIds((current) => {
@@ -407,7 +420,7 @@ export function BudgetCapEditor({
                     for (const cap of invalid) next.add(cap.id);
                     return next;
                   });
-                  setValidationError("Every spend cap must be greater than 0. Remove a cap if you no longer want it.");
+                  setValidationError("Every spend cap must be at least $0.01 (or 0.1% for plan windows). Remove a cap if you no longer want it.");
                   return;
                 }
                 setValidationError(null);
@@ -554,6 +567,8 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   const [error, setError] = useState<string | null>(null);
   const [pendingAliasCleanup, setPendingAliasCleanup] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const savingRef = useRef(false);
+  const deferredReloadRef = useRef(false);
 
   useEffect(() => {
     const store = window.ade?.accountSettings;
@@ -605,8 +620,16 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   }, [keysId, reloadNonce]);
 
   // Another computer, the phone or the web changed it: read again.
+  // Defer notifications while a multi-scope save is in flight so an intermediate
+  // write never reloads half-saved state and clobbers the user's draft.
   useEffect(() => {
-    const off = window.ade?.accountSettings?.onChanged?.(() => setReloadNonce((value) => value + 1));
+    const off = window.ade?.accountSettings?.onChanged?.(() => {
+      if (savingRef.current) {
+        deferredReloadRef.current = true;
+        return;
+      }
+      setReloadNonce((value) => value + 1);
+    });
     return () => off?.();
   }, []);
 
@@ -615,10 +638,13 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   const onSave = useCallback(async (rules: CountedSpendCapRule[]) => {
     const store = window.ade?.accountSettings;
     if (!store || status !== "ready") return;
+    savingRef.current = true;
+    deferredReloadRef.current = false;
     setSaving(true);
     setError(null);
     let wroteAny = false;
     let inAliasCleanup = false;
+    let triggeredReload = false;
     try {
       const before = loaded?.rules ?? [];
       const rowsOf = (list: readonly CountedSpendCapRule[], counts: SpendCapCounts) => list.filter((rule) => rule.counts === counts);
@@ -661,15 +687,24 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       }
       setPendingAliasCleanup(false);
       void store.sync?.();
+      triggeredReload = true;
       setReloadNonce((value) => value + 1);
     } catch (caught) {
       if (inAliasCleanup) setPendingAliasCleanup(true);
       setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
       // If an earlier scope write succeeded before a later one failed, reload
       // the true server state so Reset and dirty checks stay accurate.
-      if (wroteAny) setReloadNonce((value) => value + 1);
+      if (wroteAny) {
+        triggeredReload = true;
+        setReloadNonce((value) => value + 1);
+      }
     } finally {
+      savingRef.current = false;
       setSaving(false);
+      if (deferredReloadRef.current && !triggeredReload) {
+        setReloadNonce((value) => value + 1);
+      }
+      deferredReloadRef.current = false;
     }
   }, [keysId, loaded, pendingAliasCleanup, status, writeKey]);
 
@@ -696,6 +731,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       spendHint={spendHint}
       saving={saving}
       saveError={error}
+      onResetError={!pendingAliasCleanup ? () => setError(null) : null}
       onSave={onSave}
     />
   );
@@ -789,6 +825,7 @@ function CopySpendCap({ reason }: { reason: ComputerCapReason }) {
       spendHint={why}
       saving={saving}
       saveError={saveError}
+      onResetError={() => setSaveError(null)}
       onSave={onSave}
     />
   );
