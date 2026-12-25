@@ -238,7 +238,7 @@ private struct WorkLeadShelfBadge: View {
       symbol("xmark.circle.fill", tint: ADEColor.danger)
     case .blocked:
       Circle()
-        .fill(ADEColor.warning)
+        .fill(ADEColor.activityText(for: .amber))
         .frame(width: 10, height: 10)
         .padding(Self.cutout)
         .background(ADEColor.pageBackground, in: Circle())
@@ -249,7 +249,7 @@ private struct WorkLeadShelfBadge: View {
     case .waiting:
       symbol("alarm", tint: ADEColor.textMuted)
     case .idle where status.appearance.mood == .happy:
-      symbol("checkmark.circle.fill", tint: ADEColor.success)
+      symbol("checkmark.circle.fill", tint: ADEColor.activityText(for: .emerald))
     case .idle:
       EmptyView()
     }
