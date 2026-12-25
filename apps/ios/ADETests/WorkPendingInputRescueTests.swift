@@ -466,37 +466,48 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "cursor")
     XCTAssertEqual(host.lastArgs?["cursorSource"] as? String, "auto")
 
-    // App Store Guideline 3.1.1: strip paid-plan/billing upsell sentences while keeping factual refusal text.
+    // App Store Guideline 3.1.1: strip paid-plan/billing upsell sentences while keeping factual refusal text and GitHub remedies.
     XCTAssertEqual(
       cloudPhoneWords("Your computer limit is reached. Move to Plus for more computers."),
       "Your computer limit is reached."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Delete one to get back under the plan."),
+      "Delete one to get back under the plan."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Connect GitHub or add a card to start a new computer."),
+      "Connect GitHub to start a new computer."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings."),
+      "Connect GitHub in Settings."
     )
     XCTAssertNil(cloudPhoneWords("Move to Plus to run bigger computers."))
     XCTAssertNil(cloudPhoneWords("Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry."))
     XCTAssertNil(cloudPhoneWords("Your credits renew automatically next period, or choose a plan in Settings › DAEX Cloud."))
     XCTAssertNil(cloudPhoneWords("Add a card (no charge) to start now."))
     XCTAssertNil(cloudPhoneWords("Get Max to run more computers at once."))
+    XCTAssertNil(cloudPhoneWords("Update your card in Manage to continue."))
     XCTAssertEqual(
       cloudServerFailureMessage(
-        .refused(
+        CloudServerClient.Failure.refused(
           code: "credits_exhausted",
           message: "Out of cloud credits. Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry.",
           usage: nil
-        ),
-        fallback: "Couldn't start computer."
+        )
       ),
       "Out of cloud credits."
     )
     XCTAssertEqual(
       cloudServerFailureMessage(
-        .refused(
+        CloudServerClient.Failure.refused(
           code: "plan_required",
           message: "Add a card (no charge) to start now.",
           usage: nil
-        ),
-        fallback: "Couldn't start computer."
+        )
       ),
-      "Couldn't start computer."
+      "\(Brand.cloudName) couldn't do that right now."
     )
   }
 }

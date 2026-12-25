@@ -826,7 +826,6 @@ final class GitHubAccountConnection: ObservableObject {
       problem = nil
       negative = nil
       dropToken()
-      GitHubDirectClient.clearIfInitialized()
       installationsRevision &+= 1
       githubAccountLog.info("github_account.connected")
       ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
@@ -867,7 +866,6 @@ final class GitHubAccountConnection: ObservableObject {
         return nil
       }
       dropToken()
-      GitHubDirectClient.clearIfInitialized()
       negative = (.notConnected, Date().addingTimeInterval(Self.personStateRetry))
       state = .notConnected
       githubAccountLog.info("github_account.disconnected")

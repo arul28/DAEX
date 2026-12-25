@@ -62,10 +62,6 @@ struct OlderRowsReveal {
     firstRowId = renderEntries.first?.id
     rowCount = renderEntries.count
   }
-
-  init(visibleCount: Int, before: WorkTimelinePresentation) {
-    self.init(visibleCount: visibleCount, renderEntries: before.renderEntries)
-  }
 }
 
 /// The composer ⋯'s Issue context section, handed down to the composer's menu.
@@ -3458,7 +3454,8 @@ struct WorkChatSessionView: View, Equatable {
     hasher.combine(chatSummaryContext.fastModeAllowed)
     hasher.combine(isPersonalChat)
     hasher.combine(personalMachineKey)
-    hasher.combine(modelPickerCatalogProject)
+    hasher.combine(modelPickerCatalogProject?.id)
+    hasher.combine(modelPickerCatalogProject?.rootPath)
     hasher.combine(modelPickerCloudCatalog != nil)
     hasher.combine(modelPickerCloudCatalog?.version)
     hasher.combine(modelPickerCloudCatalog?.providers.count)

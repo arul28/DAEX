@@ -344,19 +344,27 @@ func cloudTimedWakesCancelledSentence(_ notice: CloudPhoneAccount.TimedWakesCanc
 /// plan named as a fact ("Plus allows 40 GB") stays. Nil when nothing is left.
 func cloudPhoneWords(_ message: String?) -> String? {
   guard let message else { return nil }
+  // Preserve the non-billing GitHub remedy when a server refusal offers
+  // "Connect GitHub or add a card …" before stripping purchase sentences.
+  let rewritten = message.replacingOccurrences(
+    of: #"connect github or add a card"#,
+    with: "Connect GitHub",
+    options: [.regularExpression, .caseInsensitive]
+  )
   let purchase = [
     "get plus", "get pro", "get max", "get a paid plan", "paid plan",
     "pick a plan", "pick a bigger plan", "bigger plan", "choose a plan",
     "move to plus", "move to pro", "move to max",
     "switch to plus", "switch to pro", "switch to max",
-    "upgrade", "add hours", "add credits", "add a card", "payment card",
+    "upgrade", "add hours", "add credits", "top up your credits", "get more credits",
+    "add a card", "update your card", "payment card", "payment method",
     "buy", "subscribe", "manage billing",
     "extra hours", "extra credits", "extra disk",
-    "settings › daex cloud › plans", "settings › ade cloud › plans", "› plans",
+    "see plans", "settings › daex cloud › plans", "settings › ade cloud › plans", "› plans",
   ]
-  let planPromptPattern = #"\b(pick|choose|get|move to|switch to)\b[^.!?]*\bplan\b"#
+  let planPromptPattern = #"\b(pick|choose|move to|switch to)\b[^.!?]*\bplan\b|\bget\s+(?:a\s+)?(?:new|paid|bigger|higher|plus|pro|max)\b[^.!?]*\bplan\b"#
   var kept: [String] = []
-  message.enumerateSubstrings(in: message.startIndex..., options: .bySentences) { sentence, _, _, _ in
+  rewritten.enumerateSubstrings(in: rewritten.startIndex..., options: .bySentences) { sentence, _, _, _ in
     guard let sentence = sentence?.trimmingCharacters(in: .whitespacesAndNewlines), !sentence.isEmpty else { return }
     let lower = sentence.lowercased()
     let hasPurchasePhrase = purchase.contains(where: lower.contains)

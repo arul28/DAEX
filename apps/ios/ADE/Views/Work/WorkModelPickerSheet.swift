@@ -755,9 +755,6 @@ struct WorkModelPickerSheet: View {
       }
       await loadAndRefreshCatalog()
     }
-    // The scoped catalog is cached, so a change to either scoping input must
-    // re-scope it. Both are `let`s the parent can replace while this `@State`
-    // survives, so neither can be assumed constant for the sheet's lifetime.
     // The computer is back: read its models without a tap on Retry.
     .task(id: catalogFleetWatchKey) {
       guard catalogObservesFleet, let fleet = syncService.machineFleet else { return }
@@ -779,6 +776,9 @@ struct WorkModelPickerSheet: View {
       guard !wasConnected, connected, machineCatalogError != nil, catalog.isEmpty else { return }
       retryCatalog()
     }
+    // The scoped catalog is cached, so a change to either scoping input must
+    // re-scope it. Both are `let`s the parent can replace while this `@State`
+    // survives, so neither can be assumed constant for the sheet's lifetime.
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.

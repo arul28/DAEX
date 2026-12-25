@@ -1133,6 +1133,14 @@ final class GitHubDirectClient {
     } catch let rejected as Rejected {
       guard epoch == signInEpoch, accountUserIdProvider() == scope else { return .failure(changed) }
       let refreshed = await tokenProvider(rejected.token)
+      if case .failure(let failure) = refreshed {
+        // `tokenProvider` itself clears the client on `needs_reauth` / `not_connected`,
+        // which bumps `signInEpoch`. Map the token failure before checking `epoch`
+        // so an expired GitHub grant still surfaces `.signInExpired` (reconnect prompt)
+        // as long as the same DAEX account is still signed in.
+        guard accountUserIdProvider() == scope else { return .failure(changed) }
+        return .failure(Self.error(for: failure))
+      }
       guard epoch == signInEpoch, accountUserIdProvider() == scope else { return .failure(changed) }
       guard case .success(let replacement) = refreshed,
             replacement != rejected.token else {

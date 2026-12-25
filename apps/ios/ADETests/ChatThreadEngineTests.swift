@@ -1178,8 +1178,7 @@ extension ChatThreadEngineTests {
   /// concurrent `loadOlder` joins it instead of leaking a held boundary frame
   /// or returning a spurious failure.
   func testRegistryTracksBoundaryPageLoadWithoutLeakingHeldFrame() async {
-    let store = makeStore()
-    let registry = ChatThreadRegistry(store: store)
+    let registry = ChatThreadRegistry(store: nil)
     var fetchEntered: CheckedContinuation<Void, Never>?
     var fetchFinish: CheckedContinuation<ChatThreadOlderPageInput, Error>?
     let transport = StubChatThreadOlderTransport { _, _ in

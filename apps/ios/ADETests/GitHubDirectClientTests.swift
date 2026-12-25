@@ -172,6 +172,45 @@ final class GitHubDirectClientTests: XCTestCase {
     }
     XCTAssertEqual(requestCount.withLock { $0 }, 0)
   }
+
+  @MainActor
+  func testReadPreservesSignInExpiredWhen401RefreshClearsClient() async {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [GitHubDirectEpochStubURLProtocol.self]
+    let stubSession = URLSession(configuration: config)
+    defer {
+      stubSession.invalidateAndCancel()
+      GitHubDirectEpochStubURLProtocol.reset()
+    }
+
+    GitHubDirectEpochStubURLProtocol.handler = { request in
+      let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+      return (response, Data(#"{"message":"Bad credentials"}"#.utf8))
+    }
+
+    var clientBox: GitHubDirectClient?
+    let client = GitHubDirectClient(
+      session: stubSession,
+      accountUserIdProvider: { "same-daex-user" },
+      tokenProvider: { rejected in
+        if rejected != nil {
+          // Simulates `dropToken()` clearing the client when the server answers `needs_reauth`.
+          clientBox?.clear()
+          return .failure(.needsReauth)
+        }
+        return .success("ghu_expired_token")
+      }
+    )
+    clientBox = client
+
+    let repo = GitHubDirectRepoRef(owner: "o", name: "r")!
+    let result = await client.getPull(repo, number: 7)
+    if case .failure(let error) = result {
+      XCTAssertEqual(error.kind, .signInExpired)
+    } else {
+      XCTFail("Expected .signInExpired after 401 -> needs_reauth, got \(result)")
+    }
+  }
 }
 
 private final class GitHubDirectEpochStubURLProtocol: URLProtocol {

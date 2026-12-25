@@ -629,6 +629,7 @@ actor ChatThreadEngine {
     let events = await store.loadBefore(key.logKey, beforeSequence: oldest, maxEvents: maxEvents)
     guard !events.isEmpty else {
       diskOldestSequence = oldest
+      pendingTimeline = max(pendingTimeline, .presentationOnly)
       return 0
     }
     let before = sequenced.count

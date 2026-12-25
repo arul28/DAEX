@@ -808,7 +808,7 @@ func cloudSaveFreeModelsConsent(_ consent: String, termsVersion: Int?) async -> 
     }
     switch error as? CloudServerClient.Failure {
     case .refused(_, let message, _), .server(_, .some(let message)):
-      return .failure(CloudSponsoredSaveFailure(message: message))
+      return .failure(CloudSponsoredSaveFailure(message: cloudPhoneWords(message) ?? "\(Brand.name) couldn't save that. Try again."))
     default:
       return .failure(CloudSponsoredSaveFailure(message: "\(Brand.name) couldn't save that. Try again."))
     }
@@ -871,7 +871,7 @@ func cloudSaveSponsoredConsent(_ consent: String, confirmed: Bool = false, since
     }
     switch error as? CloudServerClient.Failure {
     case .refused(_, let message, _), .server(_, .some(let message)):
-      return .failure(CloudSponsoredSaveFailure(message: message))
+      return .failure(CloudSponsoredSaveFailure(message: cloudPhoneWords(message) ?? "\(Brand.name) couldn't save that. Try again."))
     default:
       return .failure(CloudSponsoredSaveFailure(message: "\(Brand.name) couldn't save that. Try again."))
     }
