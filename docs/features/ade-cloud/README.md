@@ -544,7 +544,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   also one that keeps its old computer: there a delete is for both, since the old one has the
   chat on its disk too. An edit that waits there already stays: of each
   value the newer one counts, a title and a Workstream Group apart, and a delete counts
-  (`handOverEditsSql`). Each goes over once (`handed_over`), and a new computer that is on is told to
+  (`handOverEditsSql`). Each goes over once (`handed_to`), and a new computer that is on is told to
   read them (`tellNewComputerOfEdits`). Fix this server forward
   rather than rolling it back past `0142`: an older one lists the chats that are
   waiting to be deleted again.

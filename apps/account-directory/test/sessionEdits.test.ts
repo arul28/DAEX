@@ -208,6 +208,14 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const edits = new URL("https://dir.test/cloud/chats/mk-2/edits");
     const waiting = await routeSessionEdits(new Request(edits, { headers: { [CLOUD_INSTANCE_HEADER]: "inst2" } }), edits.pathname, resized.env, "user-1", NOW + 1000, undefined, async () => {});
     expect(await waiting!.json()).toMatchObject({ edits: [{ sessionId: "peer", deleted: true }] });
+
+    // It changed its size again and went. A chat that worked there after that did not go on, whatever its older copy says.
+    resized.exec("insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) select 'inst3', user_id, 'mk-3', name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at from cloud_computers where instance_id = 'inst2'");
+    resized.exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('inst2', 'inst3', 'user-1', ?)", NOW + 1);
+    resized.exec("update cloud_computers set deleted_at = ? where instance_id = 'inst2'", NOW + 3);
+    resized.exec("insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, last_activity_at, updated_at) select user_id, 'mk-2', chat_id, 'inst2', r2_key, ?, ? from cloud_chat_copies where chat_id = 'main'", NOW + 2, NOW + 2);
+    expect(await resized.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
+    expect(await resized.call("POST", "", { sessionIds: ["stray"], edit: { deleted: true } })).toMatchObject({ ok: true });
   });
 
   it.each([["main", "main"], ["child", "main"]])("hands a waiting delete to the new computer when %s moves there, deleted with %s, so it is not left running", async (moves, deleted) => {
@@ -220,6 +228,8 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     // The new computer has a change of its own yet to do.
     box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-2', ?, 1, ?)", moves, NOW + 2000);
     await box.call("POST", "", { sessionIds: [deleted], edit: { deleted: true } });
+    // Also one that another computer has to do too.
+    box.exec("update cloud_session_edits set handed_to = 'inst9' where machine_key = 'mk-1'");
     const url = new URL(`https://dir.test/cloud/chats/mk-1/${moves}/move`);
     const moved = await routeSavedChats(new Request(url, {
       method: "POST",

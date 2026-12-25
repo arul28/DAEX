@@ -2772,13 +2772,13 @@ async function tellNewComputerOfEdits(env: CloudEnv, provider: CloudProvider, ol
 async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow): Promise<void> {
   try {
     const target = await env.DB.prepare(`
-      select machine_key from cloud_computers
+      select instance_id, machine_key from cloud_computers
       where user_id = ? and moving_from = ? and deleted_at is null and mac_delete_after_save_at is null
         and machine_key is not null and instance_id not like 'pending:%'
       order by created_at desc limit 1
-    `).bind(computer.user_id, computer.instance_id).first<{ machine_key: string }>();
+    `).bind(computer.user_id, computer.instance_id).first<{ instance_id: string; machine_key: string }>();
     if (!target || !computer.machine_key || target.machine_key === computer.machine_key) return;
-    await env.DB.batch(movePendingEditsStatements(env, { userId: computer.user_id, fromMachineKey: computer.machine_key, toMachineKey: target.machine_key, fromStays: true }));
+    await env.DB.batch(movePendingEditsStatements(env, { userId: computer.user_id, fromMachineKey: computer.machine_key, toMachineKey: target.machine_key, besideInstanceId: target.instance_id }));
   } catch (error) {
     reportCloudFailure("cloud.left_computer_edits_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
   }

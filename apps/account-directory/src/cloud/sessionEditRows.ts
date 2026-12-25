@@ -24,8 +24,8 @@ export type EditRow = {
   /** 1: a subagent that can be in another project than the chat it was deleted with (`maybeInOtherProjects`). */
   other_project: number | null;
   taken_at: number | null;
-  /** 1: a delete the computer that took this one's place has too (`movePendingEditsStatements`). */
-  handed_over: number | null;
+  /** The computer that took this one's place and has the delete too (`movePendingEditsStatements`). */
+  handed_to: string | null;
   updated_at: number;
 };
 
@@ -157,23 +157,23 @@ export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: stri
  * it, and to subagents deleted with it, is that computer's to do now. Left
  * under the old key it would hide the session everywhere while the new
  * computer kept running it. No `sessionId`: all that waits under the old key.
- * `fromStays`: the old computer goes on, with the same sessions on its disk. A delete is then for both to do, or the
- * old one would save the chat again. A subagent that moves alone takes its delete along as its own: the chat it was
+ * `besideInstanceId`: the new computer, when the old one goes on with the same sessions on its disk. A delete is then
+ * for both to do, or the old one would save the chat again, and goes to the new one once. A subagent that moves alone takes its delete along as its own: the chat it was
  * deleted with has none there.
  */
 export function movePendingEditsStatements(
   env: Pick<CloudEnv, "DB">,
-  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId?: string; fromStays?: boolean; onlyIf?: { sql: string; binds: Array<string | number> } },
+  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId?: string; besideInstanceId?: string; onlyIf?: { sql: string; binds: Array<string | number> } },
 ): D1PreparedStatement[] {
-  const { sessionId, fromStays, onlyIf } = args;
+  const { sessionId, besideInstanceId, onlyIf } = args;
   const which = `e.user_id = ? and e.machine_key = ?${sessionId ? " and (e.session_id = ? or e.deleted_with = ?)" : ""}${onlyIf ? ` and ${onlyIf.sql}` : ""}`;
   const binds = [args.userId, args.fromMachineKey, ...(sessionId ? [sessionId, sessionId] : []), ...(onlyIf?.binds ?? [])];
   return [
     ...(sessionId ? [env.DB.prepare(`update cloud_session_edits as e set deleted_with = null, other_project = null where ${which} and e.session_id = ?`).bind(...binds, sessionId)] : []),
-    env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}`)).bind(args.toMachineKey, ...binds),
-    env.DB.prepare(`delete from cloud_session_edits as e where ${which}${fromStays ? " and e.deleted_at is null" : ""}`).bind(...binds),
+    env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}${besideInstanceId ? " and e.handed_to is not ?" : ""}`)).bind(args.toMachineKey, ...binds, ...(besideInstanceId ? [besideInstanceId] : [])),
+    env.DB.prepare(`delete from cloud_session_edits as e where ${which}${besideInstanceId ? " and e.deleted_at is null" : ""}`).bind(...binds),
     // Its rows are only deletes from here: a value left on one would go over later, over newer ones.
-    ...(fromStays ? [env.DB.prepare(`update cloud_session_edits as e set title_sealed = null, pinned = null, snoozed_until = null, settled_at = null, handed_over = 1 where ${which}`).bind(...binds)] : []),
+    ...(besideInstanceId ? [env.DB.prepare(`update cloud_session_edits as e set title_sealed = null, pinned = null, snoozed_until = null, settled_at = null, handed_to = ? where ${which}`).bind(besideInstanceId, ...binds)] : []),
   ];
 }
 
@@ -184,12 +184,12 @@ export function movePendingEditsStatements(
 export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, root: string, now: number): Promise<boolean> {
   const [result] = await env.DB.batch([
     env.DB.prepare(`
-      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_over = null, updated_at = max(updated_at + 1, ?)
+      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, updated_at = max(updated_at + 1, ?)
       where user_id = ? and session_id = ? and deleted_at is not null
         and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null and r.taken_at is not null)
     `).bind(now, userId, root, userId, root),
     env.DB.prepare(`
-      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_over = null, updated_at = max(updated_at + 1, ?)
+      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, updated_at = max(updated_at + 1, ?)
       where user_id = ? and deleted_with = ?
         and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null)
     `).bind(now, userId, root, userId, root),

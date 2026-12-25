@@ -1010,10 +1010,10 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
 const dropBotLinkStatement = (env: CloudEnv, instanceId: string): D1PreparedStatement =>
   env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(instanceId);
 
-/** What clients changed during the move, where the old computer stays or its row is still open: its chats are the new computer's now. */
-async function handOverEdits(env: CloudEnv, job: JobRow): Promise<void> {
+/** What clients changed during the move: its chats are the new computer's now. `stays`: the old computer goes on too. */
+async function handOverEdits(env: CloudEnv, job: JobRow, stays = true): Promise<void> {
   if (!job.source_machine_key || !job.target_machine_key || job.source_machine_key === job.target_machine_key) return;
-  await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, fromStays: true }));
+  await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, ...(stays ? { besideInstanceId: job.target_instance_id! } : {}) }));
 }
 
 /** The old computer is kept (its delete failed, or wasn't safe): its ADE starts again, and the move is done without it gone. */
@@ -1201,10 +1201,12 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
       if (!last) return false;
     }
   }
+  // The projects first: what waits for the chats goes to their projects.
+  if (!scouts && register.length) await tryExec(ctx, target.instance_id, register.join("\n"), EXEC_MS);
   // Now, not once the old one's row closes: nothing tells a computer that is on of a change that comes later.
-  await handOverEdits(env, job);
+  await handOverEdits(env, job, false);
   await handOverHeldMessages(env, job, ctx);
-  await tryExec(ctx, target.instance_id, [...(scouts ? [] : register), cloudReleaseHoldCommand("move")].join("\n"), EXEC_MS);
+  await tryExec(ctx, target.instance_id, cloudReleaseHoldCommand("move"), SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   await env.DB.batch(tookPlaceStatements(env, job, target.instance_id, ctx.now));
   // `source_deleted`: the lane's messages go to the new computer from now on (`moveMessageRouteOf`).

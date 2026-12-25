@@ -1600,16 +1600,16 @@ export const serverMoveToSql = (job: string, target: string): string =>
 
 /**
  * The live computers that took the place of computer `?2` of account `?1`, through every size change since
- * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along.
+ * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along. `first_id`: the first of them.
  */
 const REPLACED_BY_SQL = `(
-  with recursive took(instance_id, moved_at) as (
-    select target_instance_id, created_at from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
+  with recursive took(instance_id, moved_at, first_id) as (
+    select target_instance_id, created_at, target_instance_id from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
     union
-    select m.target_instance_id, min(m.created_at, took.moved_at) from took
+    select m.target_instance_id, min(m.created_at, took.moved_at), took.first_id from took
     join cloud_computer_moves m on m.source_instance_id = took.instance_id and m.user_id = ?1
   )
-  select t.instance_id, t.machine_key, t.created_at, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
+  select t.instance_id, t.machine_key, t.created_at, took.moved_at, took.first_id from took join cloud_computers t on t.instance_id = took.instance_id
   where t.user_id = ?1 and t.deleted_at is null and t.mac_delete_after_save_at is null
 )`;
 
@@ -1623,7 +1623,7 @@ const EDIT_WORDS = ["pinned", "snoozed_until", "settled_at"];
 const EDIT_DELETED_WITH = ["deleted_with", "other_project"];
 
 /**
- * Puts the edits that `from` reads (`cloud_session_edits e … where …`) under the machine key `to`, except those it got before (`handed_over`), together with what already
+ * Puts the edits that `from` reads (`cloud_session_edits e …`) under the machine key `to`, together with what already
  * waits there for the same session: of each word the newer one stands, and a delete stands (an undo leaves none
  * waiting, `takeBackDelete`), as a delete of its own when either is, and read when either was. Sealed words can't be read here: both stay, the
  * newer first (`openEditText`). The time moves on, so a computer that read the row before does not end what came in since.
@@ -1633,7 +1633,7 @@ export const handOverEditsSql = (to: string, from: string): string => {
   const newer = "excluded.updated_at > updated_at";
   return `
     insert into cloud_session_edits (user_id, machine_key, session_id, ${columns.join(", ")})
-    select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from} and e.handed_over is null
+    select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from}
     on conflict (user_id, machine_key, session_id) do update set
       title_sealed = case when title_sealed is null or excluded.title_sealed is null then coalesce(title_sealed, excluded.title_sealed)
         when ${newer} then excluded.title_sealed || char(10) || title_sealed else title_sealed || char(10) || excluded.title_sealed end,
@@ -1647,17 +1647,18 @@ export const handOverEditsSql = (to: string, from: string): string => {
 /**
  * What clients did to the sessions of a computer that closes, and it never read, is the one's to do that took its
  * place, and a delete can still be taken back there. By the link, as a change that ended with both computers has no
- * mark left; a session with later work here never went along, nor did what was deleted with it.
+ * mark left; a session with later work here never went along, nor did what was deleted with it. What it got while this
+ * one went on (`handed_to`) does not go again: it can be done and taken back there by now.
  */
 function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key">): D1PreparedStatement[] {
   if (!computer.machine_key) return [];
-  const taker = `(select machine_key, moved_at from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc, created_at desc limit 1) m`;
+  const taker = `(select machine_key, moved_at, first_id from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc, created_at desc limit 1) m`;
   const laterWork = (table: string, id: string) => `exists (select 1 from ${table} k where k.user_id = ?1 and k.machine_key = ?3
     and k.${id} = coalesce(e.deleted_with, e.session_id) and k.last_activity_at > m.moved_at)`;
   // The same key on both: they are under it already.
   const wentAlong = `m.machine_key <> ?3 and not ${laterWork("cloud_chat_copies", "chat_id")} and not ${laterWork("cloud_session_copies", "session_id")}`;
   return [
-    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and ${wentAlong}`),
+    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and e.handed_to is not m.first_id and ${wentAlong}`),
     `delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?3 and exists (select 1 from ${taker} where ${wentAlong})`,
   ].map((sql) => env.DB.prepare(sql).bind(computer.user_id, computer.instance_id, computer.machine_key));
 }

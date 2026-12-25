@@ -557,6 +557,8 @@ describe("one thing at a time on a computer", () => {
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "agent", deleted_at: NOW, taken_at: NOW, updated_at: NOW });
+    // Deletes the old one shares: with the new one, which did it since, and with one of an earlier change.
+    for (const [session_id, handed_to] of [["done-there", TARGET], ["shared-before", "earlier123"]]) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id, deleted_at: NOW, handed_to, updated_at: NOW });
     const goTarget = () => {
       harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", clock, TARGET);
       harness.net.instances.delete(TARGET);
@@ -584,6 +586,7 @@ describe("one thing at a time on a computer", () => {
     const stays = end === "deleted" ? [] : ["stayed"];
     expect(harness.rows("select session_id, machine_key from cloud_session_edits order by session_id")).toEqual([
       { session_id: "agent", machine_key },
+      { session_id: "shared-before", machine_key },
       ...stays.flatMap((id) => [{ session_id: id, machine_key: "mk_source" }, { session_id: `${id}-agent`, machine_key: "mk_source" }]),
       { session_id: "went-along", machine_key },
     ]);
@@ -1023,7 +1026,7 @@ describe("a move of a computer a Scout lives on", () => {
     seedHome();
     await copied();
     harness.exec("update cloud_jobs set facts_json = json_set(facts_json, '$.projects', json(?))", '["/home/node/app"]');
-    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: job().source_machine_key, session_id: "chat-1", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: job().source_machine_key, session_id: "chat-1", deleted_at: NOW, updated_at: NOW });
     // Gone from the account too, or so far only at the provider.
     if (takes) harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, INSTANCE);
     harness.net.instances.delete(INSTANCE);
