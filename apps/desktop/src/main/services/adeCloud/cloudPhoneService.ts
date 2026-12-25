@@ -99,6 +99,7 @@ import {
   isStorekitReservedOrUuid,
   joinAnswers,
   readVerifiedStoreKitFile,
+  removePackedFile,
   sleep,
   textAnswer,
   type CloudPhoneBuilt,
@@ -489,11 +490,7 @@ export function createLazyCloudPhoneApp(
     cleanup: async () => {
       await Promise.allSettled([archive.packed, archive.zipped].filter((packing): packing is Promise<CloudPhonePacked> => packing !== undefined));
       for (const file of made.splice(0)) {
-        // Windows may still hold an upload's read stream open for a moment: retried (Node retries only with
-        // `recursive`, harmless on one file), then logged.
-        await fs.promises.rm(file, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
-          options.logger?.warn?.("cloud_phone.app_cleanup_failed", { error: error instanceof Error ? error.message : String(error) });
-        });
+        await removePackedFile(file, options.logger, "cloud_phone.app_cleanup_failed");
       }
     },
   };
@@ -1244,7 +1241,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const by = Date.now() + READY_WAIT_MS;
     for (;;) {
       const read = await readPhone(phone);
-      if (read.state === "ready") return;
+      // A phone that still starts can be too busy to say so: asked again until it says that it is ready.
+      if (read.state === "ready" && !read.busy) return;
       if (read.state === "gone" || read.state === "unreadable") {
         throw new CloudPhoneError(`Reading the cloud iPhone failed (${read.code}).`, read.code);
       }
@@ -2367,7 +2365,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
             : `Built in ${first.built.seconds} s with no cloud iPhone started (build ${first.built.job}).`;
         return { ...textAnswer(`${words} ${BRAND.CLI} apple launch installs this build on the phone without building again while the source stays the same.`), ...sized, job: first.built.job };
       } finally {
-        fs.rmSync(packed.file, { force: true });
+        await removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed");
       }
     },
 
@@ -2405,7 +2403,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           buildNumber: released.buildNumber,
         };
       } finally {
-        fs.rmSync(packed.file, { force: true });
+        await removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed");
       }
     },
 
@@ -2620,7 +2618,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           seconds: built.seconds,
         };
       } finally {
-        fs.rmSync(packed.file, { force: true });
+        await removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed");
       }
     },
 
@@ -2670,6 +2668,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     async keepsComputerAwake(now = Date.now()): Promise<boolean> {
       const runs = [...liveRunBySlot.values()];
       if (!runs.length) return false;
+      const startedAt = Date.now();
       let anyAwake = false;
       for (const run of runs) {
         const cached = awakeReadByPhone.get(run.phoneId);
@@ -2677,7 +2676,6 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           if (cached.awake) anyAwake = true;
           continue;
         }
-        const askedAt = Date.now();
         const read = await driverOf(run.phone).read(run.phone).catch((error: unknown) => {
           deps.logger?.warn?.("cloud_phone.keep_awake_read_failed", { error: error instanceof Error ? error.message : String(error) });
           return null;
@@ -2699,7 +2697,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         const withinUnreadableGrace = unreadableAt != null && now - unreadableAt < 5 * 60_000;
         const awake = live || (unreadable && withinLimit && withinUnreadableGrace);
         // From its answer: a slow one, counted from its question, is old at once and is asked again.
-        awakeReadByPhone.set(run.phoneId, { at: now + (Date.now() - askedAt), awake });
+        awakeReadByPhone.set(run.phoneId, { at: now + (Date.now() - startedAt), awake });
         if (awakeReadByPhone.size > RECENT_PHONES_LIMIT) awakeReadByPhone.delete(awakeReadByPhone.keys().next().value as string);
         if (awake) anyAwake = true;
       }
@@ -2886,7 +2884,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         }
         return { ...explainBuildFailure(answer, refusal ?? METAL_SENTENCE), files: packed.count, bytes: packed.size };
       } finally {
-        fs.rmSync(packed.file, { force: true });
+        await removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed");
       }
       });
     },
@@ -3118,7 +3116,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           ...(only ? { only } : {}),
         }), "tests", { slot }));
       } finally {
-        fs.rmSync(packed.file, { force: true });
+        await removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed");
       }
       });
     },

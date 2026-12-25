@@ -20,6 +20,7 @@ import {
   STOREKIT_UUID_PATTERN,
   envValues,
   readVerifiedStoreKitFile,
+  removePackedFile,
   sleep,
   textAnswer,
   type CloudPhoneDriver,
@@ -124,14 +125,16 @@ const RUNNING_JOB_STATES = new Set(["running", "queued", "pending", "starting", 
 const tailLinesOf = (rawText: string): string[] => rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
 
 /**
- * What an answer's last lines say of a job that still runs, and its id when they name it. NoMac never hands back a
- * finished one, so the hint alone says it runs, unless a line below it says that the job ended.
+ * What an answer's last lines say of a job that still runs, and the ids they name, its own last. NoMac never hands back a
+ * finished one, so the hint alone says it runs, unless a line below it says that the job ended. `again`: NoMac's own
+ * last words ask to call again, whatever job the output above them names.
  */
-function jobHintOf(rawText: string): { running: boolean; jobId: string | null } {
+function jobHintOf(rawText: string): { again: boolean; jobIds: string[] } {
   const lines = tailLinesOf(rawText);
   const tail = lines.slice(lines.reduce((after, line, index) => (TERMINAL_JOB_TEXT.test(line) ? index + 1 : after), 0)).join("\n");
-  const jobId = [...tail.matchAll(new RegExp(JOB_PATTERN, "g"))].at(-1)?.[1] ?? null;
-  return { running: jobId != null || STILL_RUNNING.test(tail), jobId };
+  const named = [...tail.matchAll(new RegExp(JOB_PATTERN, "g"))];
+  const last = named.at(-1);
+  return { again: STILL_RUNNING.test(last ? tail.slice(last.index + last[0].length) : tail), jobIds: named.map((match) => match[1]!) };
 }
 
 /**
@@ -157,11 +160,12 @@ function classifyNomacJobBody(
   // Read as the job's end, a build that still ran came back as built and a test run as finished.
   const hint = jobHintOf(rawText);
   const saysRunning = jobStates.some((s) => RUNNING_JOB_STATES.has(s));
-  const hintRuns = hint.running && (!followed || !hint.jobId || hint.jobId === followed);
+  const hintRuns = hint.again || (followed ? hint.jobIds.includes(followed) : hint.jobIds.length > 0);
   const callEnded = (s: string): boolean => TERMINAL_JOB_STATES.has(s) && !(s === "done" && (saysRunning || hintRuns));
   const terminalState = failedState ?? jobStates.find((s) => TERMINAL_JOB_STATES.has(s)) ?? callStates.find(callEnded) ?? null;
   let textFailed = false;
-  if (isJobStatus) {
+  // A build's own output can say "job failed" too: with the hint below it, the job goes on.
+  if (isJobStatus && !saysRunning && !hintRuns) {
     textFailed = tailLinesOf(rawText).some((line) => FAILED_JOB_TEXT.test(line));
   }
   return {
@@ -259,9 +263,9 @@ function endOf(session: Record<string, unknown>): CloudPhoneRunEnd {
   return { why, at };
 }
 
-/** A session read in the driver's words. 409 (busy with another call) still runs: unreadable, never gone. One with all its calls in use is on. */
+/** A session read in the driver's words. 409 (busy with another call) still runs: unreadable, never gone. One with all its calls in use is on (`busy`). */
 function readOf(answer: NomacAnswer): CloudPhoneRead {
-  if (isPhoneBusy(answer)) return { state: "ready" };
+  if (isPhoneBusy(answer)) return { state: "ready", busy: true };
   const session = answer.body?.session as Record<string, unknown> | undefined;
   const state = session && typeof session === "object" ? session.state : undefined;
   if (answer.status === 200 && typeof state === "string") {
@@ -299,7 +303,8 @@ function withAdeToolNames(text: string): string {
   return out;
 }
 
-function answerOf(body: Record<string, unknown> | null, isJobStatus = false): CloudPhoneToolAnswer {
+/** `followed`: the job that a `job_status` answers for. */
+function answerOf(body: Record<string, unknown> | null, followed: string | null = null): CloudPhoneToolAnswer {
   const result = body?.result as { content?: unknown; isError?: unknown; status?: unknown } | undefined;
   const content = Array.isArray(result?.content) ? result.content as Array<Record<string, unknown>> : [];
   const rawText = content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n");
@@ -307,7 +312,7 @@ function answerOf(body: Record<string, unknown> | null, isJobStatus = false): Cl
     ? [{ mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/jpeg", data: block.data }]
     : []);
   const notice = body?.stop_notice as { message?: unknown } | null | undefined;
-  const { terminalState, failed } = classifyNomacJobBody(body, rawText, isJobStatus);
+  const { terminalState, failed } = classifyNomacJobBody(body, rawText, followed != null, followed);
   const text = rawText || (failed && terminalState ? `The cloud iPhone job ${terminalState}.` : "");
   return {
     text,
@@ -644,7 +649,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return "ended";
       }
       if (answer.status !== 200 || !answer.body?.result) return "running";
-      const still = isNomacJobStillRunning(answer, answerOf(answer.body), job);
+      const still = isNomacJobStillRunning(answer, answerOf(answer.body, job), job);
       if (!still) markJobFinished(phone, job);
       return still ? "running" : "ended";
     } catch (error) {
@@ -714,7 +719,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       let result = answerOf(answer.body);
       const initialClassified = classifyNomacJobBody(answer.body, result.text);
       // Never follow a job_id hint after a terminal failure/completion has already been established (#28).
-      job = !result.failed && !initialClassified.terminalState && JOB_TOOLS.has(name) ? jobHintOf(result.text).jobId : null;
+      job = !result.failed && !initialClassified.terminalState && JOB_TOOLS.has(name) ? jobHintOf(result.text).jobIds.at(-1) ?? null : null;
       // One deadline from the call's start (`by` is that start plus the call's wait).
       const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
       const startedAt = Date.now();
@@ -781,7 +786,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           throw failureOf(next, doing);
         }
         ctx.touched(phone);
-        result = answerOf(next.body, true);
+        result = answerOf(next.body, currentJob);
         if (isNomacJobStillRunning(next, result, currentJob)) {
           if (slot) report(result.text);
           // NoMac holds this question while the job works. One that waits its turn is answered at once: not asked without a pause.
@@ -953,9 +958,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           archive = link.body?.archive ?? { sha256: subset.sha256 };
         }
       } finally {
-        // Tried again, and never in place of the upload's own error: Windows can hold the file for a moment more.
-        await fs.promises.rm(subset.file, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) =>
-          ctx.logger?.warn?.("cloud_phone.nomac_sync_delta_leftover", { error: error instanceof Error ? error.message : String(error) }));
+        await removePackedFile(subset.file, ctx.logger, "cloud_phone.nomac_sync_delta_leftover");
       }
     }
     const deadline = Date.now() + 10 * 60_000;
