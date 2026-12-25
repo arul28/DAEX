@@ -197,7 +197,17 @@ export type CloudRestSave = {
    * the rest save sends nothing twice. Resolves with how many went up.
    */
   saveProof: (options: { chatIds: readonly string[]; budgetMs: number }) => Promise<number>;
+  /**
+   * Only what wakes this computer at rest (steps 5 and 6), for scouts and
+   * projects that just came here with a move: their events must find it before
+   * the old computer goes. `textsHookId`: the texts of a scout that isn't home
+   * yet. Throws when the account server can't be asked at all.
+   */
+  registerWakes: (options?: { textsHookId?: string | null }) => Promise<{ events: WakesOutcome; prs: WakesOutcome }>;
 };
+
+/** `unconfirmed`: the server didn't take, or this computer couldn't read, all of it. `failed`: the server didn't answer. */
+export type WakesOutcome = "confirmed" | "unconfirmed" | "failed";
 
 type RestSaveState = {
   v: 1;
@@ -218,6 +228,12 @@ type RestSaveState = {
   eventWakesDigest?: string | null;
   /** How many PR watches the server holds for this computer, as last sent; null before the first send or after a failed one. */
   prWakes?: number | null;
+  /**
+   * The computer (instance id) that sent the server a whole list of each kind.
+   * The server's list is worth more than a part of a new one only for that
+   * computer: another one, on a disk that moved or was copied, has none yet.
+   */
+  wholeListOf: { events?: string; prs?: string };
   /** Subagent copy id → the mark of what was saved (message count and last message id). */
   subagents?: Record<string, string>;
   /** Parent chat id → the activity mark its subagents were last read at. */
@@ -237,6 +253,7 @@ const emptyState = (machineKey: string | null): RestSaveState => ({
   eventWakes: null,
   eventWakesDigest: null,
   prWakes: null,
+  wholeListOf: {},
 });
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -969,6 +986,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           eventWakes: Array.isArray(parsed.eventWakes) ? parsed.eventWakes : null,
           eventWakesDigest: typeof parsed.eventWakesDigest === "string" ? parsed.eventWakesDigest : null,
           prWakes: typeof parsed.prWakes === "number" ? parsed.prWakes : null,
+          wholeListOf: parsed.wholeListOf ?? listsBeforeNoted(parsed),
           subagents: parsed.subagents ?? {},
           subagentScans: parsed.subagentScans ?? {},
           proofs: parsed.proofs ?? {},
@@ -982,6 +1000,15 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     }
     return emptyState(machineKey);
   };
+  /** From before `wholeListOf`, when only whole lists were sent: this computer's own, if the digest names it. */
+  const listsBeforeNoted = (parsed: Partial<RestSaveState>): RestSaveState["wholeListOf"] => {
+    try {
+      const sentBy = (JSON.parse(parsed.eventWakesDigest ?? "") as { instanceId?: unknown }).instanceId;
+      return instanceId && sentBy === instanceId ? { events: instanceId, prs: instanceId } : {};
+    } catch {
+      return {};
+    }
+  };
   /** False when it could not be written: the disk still holds the last state. */
   const writeState = (state: RestSaveState): boolean => {
     try {
@@ -994,6 +1021,103 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       logger.warn("cloud.rest_save_state_write_failed", { error: error instanceof Error ? error.name : "unknown" });
       return false;
     }
+  };
+
+  type WakeStep = {
+    api: CloudApiClient;
+    state: RestSaveState;
+    runtimes: readonly AdeRuntime[];
+    /** A project here didn't open: the server keeps the whole list it has of this computer (`wholeListOf`), else it gets what is known. */
+    partial: boolean;
+  };
+  /** The events that wake this computer at rest, as the server should hold them. */
+  const syncEventWakes = async (step: WakeStep & { textsHookId?: string | null }): Promise<WakesOutcome> => {
+    const { api, state, runtimes, partial } = step;
+    const { topics, filters, rulesReadFailed, waitsUncovered } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger, step.textsHookId === undefined ? deps.textsHookId?.() : step.textsHookId);
+    if (waitsUncovered) logger.warn("cloud.rest_save_wait_capacity_changed", { topicCount: topics.length });
+    // A previous brain cached requests without checking the response. The computer's id is part of
+    // it: a move or a copy forks the disk with its machine key, and the new computer has no list yet.
+    const digest = JSON.stringify({ version: 2, instanceId, topics, filters });
+    let failed = false;
+    let confirmed = state.eventWakesDigest === digest;
+    // On disk before the server changes: a brain stopped before this save ends must not trust the old list.
+    // When that can't be written, the server keeps the list the disk names.
+    const forgetInstalled = (): boolean => {
+      if (state.eventWakes == null && state.eventWakesDigest == null) return true;
+      state.eventWakes = null;
+      state.eventWakesDigest = null;
+      return writeState(state);
+    };
+    // What is known is a part: the server's last good subscriptions stay instead of being wiped, where this computer has any.
+    const part = partial || rulesReadFailed === true;
+    if (!confirmed && !(part && state.wholeListOf.events === instanceId) && forgetInstalled()) {
+      // One attempt per natural rest save. Failure never starts a timer,
+      // keeps the computer awake, or falls back to an unfiltered topic.
+      try {
+        const response = await api.putEventWakes(instanceId, topics, filters);
+        const installed = Array.isArray(response?.topics) ? response.topics : null;
+        const needsWaitSupport = Object.values(filters).some(list => list.some(filter => filter.waitUntil));
+        confirmed = installed !== null && installed.length === topics.length && topics.every(topic => installed.includes(topic))
+          && (!needsWaitSupport || response?.waitFilterVersion === 1);
+        if (confirmed) {
+          state.eventWakes = topics;
+          state.eventWakesDigest = digest;
+        } else {
+          logger.warn("cloud.rest_save_event_wakes_unconfirmed", { requested: topics.length, accepted: installed?.length ?? 0 });
+        }
+      } catch {
+        failed = true;
+        logger.warn("cloud.rest_save_event_wakes_failed");
+      }
+    }
+    if (confirmed && !part) state.wholeListOf = { ...state.wholeListOf, events: instanceId };
+    setCoverageProblem(runtimes, partial || waitsUncovered || rulesReadFailed || !confirmed
+      ? "Cloud could not confirm all event wakes. Some waits may miss events while this computer sleeps. Check connections and active waits."
+      : null);
+    return failed ? "failed" : confirmed && !partial && !rulesReadFailed && !waitsUncovered ? "confirmed" : "unconfirmed";
+  };
+  /**
+   * The PRs the server watches while this computer rests, to wake it on news.
+   * The whole list at every rest, so the server's baseline (head, last change,
+   * CI pending) is what this computer saw last; an empty list goes once, to
+   * clear the server's.
+   */
+  const syncPrWakes = async (step: WakeStep & { timeLeft: () => number }): Promise<WakesOutcome> => {
+    const { api, state, runtimes, partial, timeLeft } = step;
+    const reads = runtimes.map((runtime) => readRuntimePrWatchSnapshots(runtime, logger));
+    const { watches, capped } = restPrWakeWatches(reads.flatMap((read) => read.watches));
+    let serverWatched = false;
+    const part = partial || reads.some((read) => read.failed);
+    let outcome: WakesOutcome = part ? "unconfirmed" : "confirmed";
+    if (part && state.wholeListOf.prs === instanceId) {
+      // A part of the list is unknown: sending the rest would drop the server's rows
+      // for the PRs that could not be read. The server keeps its last list; the
+      // computer wakes itself for what it can read until the next rest sends a whole one.
+      logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "read_failed" });
+    } else if ((watches.length > 0 || state.prWakes !== 0) && timeLeft() <= 0) {
+      // Out of time: the server keeps its last list and the computer wakes itself.
+      outcome = "unconfirmed";
+      logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "out_of_time" });
+    } else if (watches.length > 0 || state.prWakes !== 0) {
+      try {
+        // An older server (null) has no PR wakes: the computer keeps its own timed wake.
+        const answer = await api.setPrWakes(instanceId, watches, { timeoutMs: timeLeft() });
+        state.prWakes = watches.length;
+        if (!part) state.wholeListOf = { ...state.wholeListOf, prs: instanceId };
+        // Past the server's limit, or not read here, some PRs went unsent: the computer keeps its own wake for them.
+        serverWatched = watches.length > 0 && !capped && !part && answer?.serverWatched === true;
+      } catch (error) {
+        state.prWakes = null;
+        outcome = "failed";
+        logger.warn("cloud.rest_save_pr_wakes_failed", { watches: watches.length, error: errorText(error) });
+      }
+    }
+    try {
+      deps.onPrWakesSynced?.(serverWatched);
+    } catch (error) {
+      logger.warn("cloud.rest_save_pr_wakes_listener_failed", { error: errorText(error) });
+    }
+    return outcome;
   };
 
   const run = async (options: CloudRestSaveOptions, deadline: number): Promise<CloudSaveForRestReport> => {
@@ -1505,80 +1629,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       + await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
-    if (idle()) {
-      const { topics, filters, rulesReadFailed, waitsUncovered } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger, deps.textsHookId?.());
-      if (waitsUncovered) logger.warn("cloud.rest_save_wait_capacity_changed", { topicCount: topics.length });
-      // A previous brain cached requests without checking the response. The computer's id is part of
-      // it: a move or a copy forks the disk with its machine key, and the new computer has no list yet.
-      const digest = JSON.stringify({ version: 2, instanceId, topics, filters });
-      let confirmed = state.eventWakesDigest === digest;
-      // On disk before the server changes: a brain stopped before this save ends must not trust the old list.
-      // When that can't be written, the server keeps the list the disk names.
-      const forgetInstalled = (): boolean => {
-        if (state.eventWakes == null && state.eventWakesDigest == null) return true;
-        state.eventWakes = null;
-        state.eventWakesDigest = null;
-        return writeState(state);
-      };
-      // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
-      if (!confirmed && !partial && !rulesReadFailed && forgetInstalled()) {
-        // One attempt per natural rest save. Failure never starts a timer,
-        // keeps the computer awake, or falls back to an unfiltered topic.
-        try {
-          const response = await api.putEventWakes(instanceId, topics, filters);
-          const installed = Array.isArray(response?.topics) ? response.topics : null;
-          const needsWaitSupport = Object.values(filters).some(list => list.some(filter => filter.waitUntil));
-          confirmed = installed !== null && installed.length === topics.length && topics.every(topic => installed.includes(topic))
-            && (!needsWaitSupport || response?.waitFilterVersion === 1);
-          if (confirmed) {
-            state.eventWakes = topics;
-            state.eventWakesDigest = digest;
-          } else {
-            logger.warn("cloud.rest_save_event_wakes_unconfirmed", { requested: topics.length, accepted: installed?.length ?? 0 });
-          }
-        } catch {
-          logger.warn("cloud.rest_save_event_wakes_failed");
-        }
-      }
-      setCoverageProblem(runtimes, partial || waitsUncovered || rulesReadFailed || !confirmed
-        ? "Cloud could not confirm all event wakes. Some waits may miss events while this computer sleeps. Check connections and active waits."
-        : null);
-    }
-    // 6. The open PRs this computer waits on (`daex prs watch`, `daex prs ship`): the server
-    // watches them while it rests and wakes it on news. The whole list at every rest, so the
-    // server's baseline (head, last change, CI pending) is what this computer saw last; an
-    // empty list goes once, to clear the server's.
-    if (idle()) {
-      const reads = runtimes.map((runtime) => readRuntimePrWatchSnapshots(runtime, logger));
-      const { watches, capped } = restPrWakeWatches(reads.flatMap((read) => read.watches));
-      const timeLeft = () => deadline - Date.now();
-      let serverWatched = false;
-      if (partial || reads.some((read) => read.failed)) {
-        // A part of the list is unknown: sending the rest would drop the server's rows
-        // for the PRs that could not be read. The server keeps its last list; the
-        // computer wakes itself for what it can read until the next rest sends a whole one.
-        logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "read_failed" });
-      } else if ((watches.length > 0 || state.prWakes !== 0) && timeLeft() <= 0) {
-        // Out of time: the server keeps its last list and the computer wakes itself.
-        logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "out_of_time" });
-      } else if (watches.length > 0 || state.prWakes !== 0) {
-        try {
-          // An older server (null) has no PR wakes: the computer keeps its own timed wake.
-          const answer = await api.setPrWakes(instanceId, watches, { timeoutMs: timeLeft() });
-          state.prWakes = watches.length;
-          // Past the server's limit some PRs went unsent: the computer keeps its own wake for them.
-          serverWatched = watches.length > 0 && !capped && answer?.serverWatched === true;
-        } catch (error) {
-          state.prWakes = null;
-          logger.warn("cloud.rest_save_pr_wakes_failed", { watches: watches.length, error: errorText(error) });
-        }
-      }
-      try {
-        deps.onPrWakesSynced?.(serverWatched);
-      } catch (error) {
-        logger.warn("cloud.rest_save_pr_wakes_listener_failed", { error: errorText(error) });
-      }
-    }
+    if (idle()) await syncEventWakes({ api, state, runtimes, partial });
+    // 6. The open PRs this computer waits on (`daex prs watch`, `daex prs ship`).
+    if (idle()) await syncPrWakes({ api, state, runtimes, partial, timeLeft: () => deadline - Date.now() });
     // 7. Undelivered remote child/scout completions waiting in this brain's
     // outbox: hand them to the account's message queue before resting so they
     // wake their target cloud computer without this computer staying awake.
@@ -1643,7 +1696,26 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     return proof.counts.sent;
   };
 
+  const runWakes = async (textsHookId: string | null | undefined): Promise<{ events: WakesOutcome; prs: WakesOutcome }> => {
+    const api = await deps.api();
+    const machineKey = deps.machineKey();
+    if (!api || !machineKey) throw new Error("the account server couldn't be asked");
+    const state = readState(machineKey);
+    const projects = await deps.openRuntimes();
+    const runtimes = projects.flatMap((entry) => (entry ? [entry.runtime] : []));
+    const step = { api, state, runtimes, partial: runtimes.length !== projects.length };
+    const events = await syncEventWakes({ ...step, ...(textsHookId === undefined ? {} : { textsHookId }) });
+    const prs = await syncPrWakes({ ...step, timeLeft: () => 30_000 });
+    writeState(state);
+    return { events, prs };
+  };
+
   return {
+    registerWakes: ({ textsHookId } = {}) => {
+      const next = queue.catch(() => undefined).then(() => runWakes(textsHookId));
+      queue = next.catch(() => undefined);
+      return next;
+    },
     save: (options) => {
       // The caller's budget starts now, not when an earlier save ends (the server's exec has its own limit).
       const deadline = Date.now() + Math.max(5_000, options.budgetMs);

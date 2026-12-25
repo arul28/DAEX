@@ -310,6 +310,16 @@ describe("Cursor Cloud webhook relay", () => {
       env,
     );
 
+    // From before retention emptied the table and its numbers started at 1 again.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.test/cursor/events?after=seq:900", {
+        headers: { authorization: `Bearer ${WEBHOOK_SECRET}` },
+      }),
+      env,
+    );
+
+    expect(((await pastNewest.json()) as { events: Array<{ eventId: string }> }).events.map((event) => event.eventId))
+      .toEqual(["delivery-1", "delivery-2", "delivery-3"]);
     expect(missingAuth.status).toBe(401);
     expect(page.status).toBe(200);
     const body = await page.json() as {
@@ -354,16 +364,15 @@ describe("Cursor Cloud webhook relay", () => {
     expect(seen).toEqual(["delivery-1", "delivery-2", "delivery-3"]);
   });
 
-  it("prunes Cursor events beyond the configured retention window after a write", async () => {
+  it("prunes Cursor events older than seven days after a write", async () => {
     const env = makeEnv();
-    env.EVENT_RETENTION_DAYS = "1";
     await connectClient(env);
     env.DB.insert("cursor_events", {
       event_id: "delivery-old",
       event_type: "statusChange",
       status: "FINISHED",
       agent_id: "bc-old",
-      received_at: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      received_at: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
       body: JSON.stringify(cursorPayload()),
       account_id: null,
       secret_id: env.DB.secrets[0]?.id ?? null,

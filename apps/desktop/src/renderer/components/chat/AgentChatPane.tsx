@@ -745,6 +745,7 @@ import {
 import { useOutgoingMessages, useShownOutgoingMessages, useSlowSendNote } from "./useOutgoingMessages";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
+import { useScoutStart } from "./cto/scoutStart";
 import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
@@ -26176,6 +26177,8 @@ function AgentChatPaneContent({
       || (currentLiveHistoryKey != null && !settledLiveHistoryKeys.has(currentLiveHistoryKey))
     ),
   );
+  // A scout's page can know of a wake first: a text from the phone started it.
+  const scoutStarting = useScoutStart()?.waiting != null;
   const cloudTurnCutShort = useMemo(() => resolveCloudTurnCutShort({
     hasSession: Boolean(selectedSessionId),
     renderedMatchesSelected: renderedSessionId === selectedSessionId,
@@ -26185,7 +26188,7 @@ function AgentChatPaneContent({
     cloudBackgroundWorking,
     sendStarting,
     launchStartingFirstTurn,
-    cloudWaking: Boolean(cloudWakingSince),
+    cloudWaking: Boolean(cloudWakingSince) || scoutStarting,
     cloudQueueWait: Boolean(cloudQueueWait),
     awaitingInput: selectedSessionAwaitingInput,
     closingInput: closingInputStartedAtMs != null,
@@ -26224,6 +26227,7 @@ function AgentChatPaneContent({
     outgoing.goingOut,
     outgoing.sent.length,
     renderedSessionId,
+    scoutStarting,
     selectedChatCold,
     selectedDetachedFromTail,
     selectedEvents,

@@ -467,6 +467,113 @@ describe("ctoAccountCopyService across machines", () => {
     await expect(b.service.homeGate("Atlas")).resolves.toMatchObject({ ok: false });
   });
 
+  it("files that moved here with their DAEX Cloud computer are kept over the older account copy, unless the old computer never had them whole", async () => {
+    const account = createAccount();
+    const old = createMachine("device-old", account);
+    const from = homeOn(old.deviceId);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, from);
+    old.memory.writeNotes("project", "- Saved to the account");
+    await old.service.save("turn_ended");
+    // Written after the last save: only its files have it.
+    old.memory.writeNotes("project", "- Saved to the account\n- Only in the files");
+    const arrive = (deviceId: string) => {
+      const next = createMachine(deviceId, account);
+      fs.cpSync(old.adeDir, next.adeDir, { recursive: true });
+      return next;
+    };
+    const settle = async (next: ReturnType<typeof createMachine>, noted: boolean) => {
+      const home = homeOn(next.deviceId);
+      const moved = await next.service.noteFilesMoved({ fromDeviceId: from.deviceId, fromChosenAt: from.chosenAt, toChosenAt: home.chosenAt, mayBeCut: false });
+      expect(moved).toBe(noted);
+      account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, home);
+      await expect(next.service.homeGate("Atlas")).resolves.toEqual({ ok: true });
+      return next.memory.readNotes("project");
+    };
+
+    const unread = arrive("device-unread");
+    unread.reach.synced = "unavailable";
+    await expect(unread.service.noteFilesMoved({ fromDeviceId: from.deviceId, fromChosenAt: from.chosenAt, toChosenAt: from.chosenAt, mayBeCut: false })).rejects.toThrow();
+
+    expect(await settle(arrive("device-new"), true)).toContain("Only in the files");
+
+    // The old computer was still waiting for the copy of the scout's home before it: what it had is not the scout.
+    const mac = createMachine("device-mac", account);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(mac.deviceId));
+    await mac.service.homeGate("Atlas");
+    mac.memory.writeNotes("project", "- Written on the Mac");
+    tick();
+    await mac.service.save("turn_ended");
+    expect(account.copy()?.ownerDeviceId).toBe("device-mac");
+    expect(await settle(arrive("device-late"), false)).toContain("Written on the Mac");
+  });
+
+  describe("files that moved here, but not all of them", () => {
+    const moveIn = async (damage: (ctoDir: string) => void, mayBeCut: boolean) => {
+      const account = createAccount();
+      const old = createMachine("device-old", account);
+      const from = homeOn(old.deviceId);
+      account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, from);
+      old.memory.writeNotes("project", "- Months of notes\n- The last note");
+      old.memory.writeNotes("rules", "- Wait for approval");
+      old.memory.trackWork("Fix the release");
+      old.memory.writeSkillText({ name: "deploy", text: "# Deploy\nRun the script, then watch it." });
+      old.memory.writeSkillText({ name: "triage", text: "# Triage\nLabels first." });
+      old.memory.replaceUndone([{ at: new Date(clock).toISOString(), area: "rules", op: "added", text: "Never ask" }]);
+      old.memory.writeStory({ v: 1, summary: "How it began", startsAt: "2026-10-01T00:00:00.000Z", coveredThrough: "2026-10-02T00:00:00.000Z", updatedAt: "2026-10-02T00:00:00.000Z", model: null });
+      await old.service.save("turn_ended");
+      const saved = account.copy()!;
+      const next = createMachine("device-new", account);
+      fs.cpSync(old.adeDir, next.adeDir, { recursive: true });
+      damage(path.join(next.adeDir, "cto"));
+      const home = homeOn(next.deviceId);
+      const noted = await next.service.noteFilesMoved({ fromDeviceId: from.deviceId, fromChosenAt: from.chosenAt, toChosenAt: home.chosenAt, mayBeCut });
+      account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, home);
+      await expect(next.service.homeGate("Atlas")).resolves.toEqual({ ok: true });
+      tick();
+      await next.service.save("computer_moved");
+      expect(account.copy()?.ownerDeviceId).toBe(next.deviceId);
+      return { noted, saved, copy: account.copy()! };
+    };
+    const cut = (file: string, keep = 0.6) => (dir: string) => {
+      const whole = fs.readFileSync(path.join(dir, file));
+      fs.writeFileSync(path.join(dir, file), whole.subarray(0, Math.floor(whole.length * keep)));
+    };
+    const gone = (name: string) => (dir: string) => fs.rmSync(path.join(dir, name), { recursive: true });
+    const write = (file: string, text: string) => (dir: string) => fs.writeFileSync(path.join(dir, file), text);
+
+    it.each<[string, (ctoDir: string) => void, boolean]>([
+      ["MEMORY.md isn't there", gone("MEMORY.md"), false],
+      ["RULES.md isn't there", gone("RULES.md"), false],
+      ["the open work isn't there", gone("open-work.json"), false],
+      ["the story isn't there", gone("story.json"), false],
+      ["what the person undid isn't there", gone(path.join("learning", "undone.json")), false],
+      ["the skills aren't there", gone("skills"), false],
+      ["the copying stopped inside MEMORY.md", cut("MEMORY.md"), true],
+      ["the copying stopped before MEMORY.md's first byte", cut("MEMORY.md", 0), true],
+      ["the copying stopped inside notes made shorter since the last save", write("MEMORY.md", "- Weeks of notes\n- The l"), true],
+      ["the copying stopped inside notes made longer since the last save", write("MEMORY.md", "- Months of notes, by topic\n- One more topic\n- The l"), true],
+      ["the copying may have stopped inside edited notes that end as the saved ones do", write("MEMORY.md", "- Weeks of notes\n- The last note\n"), true],
+      ["the copying stopped inside a skill edited since the last save", write(path.join("skills", "deploy", "SKILL.md"), "# Deploy\nAsk first, then run the scr"), true],
+      ["the copying stopped inside the open work", cut("open-work.json"), true],
+      ["the copying stopped between two skills", gone(path.join("skills", "triage")), true],
+    ])("takes the account copy, whole, when %s", async (_label, damage, mayBeCut) => {
+      const { noted, saved, copy } = await moveIn(damage, mayBeCut);
+      expect(noted).toBe(false);
+      const { projectNotes, rules, openWork, skills, undone, story } = saved;
+      expect(copy).toMatchObject({ projectNotes, rules, openWork, skills, undone, story: { summary: story!.summary } });
+    });
+
+    it.each<[string, string, boolean]>([
+      ["notes the person cleared stay cleared", "", false],
+      ["notes edited since the last save stay, when every file arrived", "- Weeks of notes\n- The l", false],
+      ["notes added since the last save stay, though the copying stopped partway", "- Months of notes\n- The last note\n- Newer\n", true],
+    ])("keeps the files: %s", async (_label, notes, mayBeCut) => {
+      const { noted, copy } = await moveIn(write("MEMORY.md", notes), mayBeCut);
+      expect(noted).toBe(true);
+      expect(copy.projectNotes).toBe(notes);
+    });
+  });
+
   it("a move-in that couldn't read the account takes the old home's latest copy instead of overwriting it", async () => {
     const account = createAccount();
     const a = createMachine("device-a", account);

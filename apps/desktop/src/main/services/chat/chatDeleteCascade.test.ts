@@ -55,23 +55,28 @@ describe("chat delete cascade races", () => {
     expect(chats.has("child")).toBe(true);
   });
 
-  it("cancels provisioning launches for individual Scout/CTO deletes without cascading, while skipping moved-away copies and keepSubagents", async () => {
+  it("cancels provisioning launches for individual Scout/CTO deletes without cascading, prunes mirrored cards on keepSubagents, and skips moved-away copies", async () => {
     const cancelled: string[][] = [];
+    const pruned: string[][] = [];
     const warnings: string[] = [];
     const chats = new Map<string, Chat>([
       ["scout-1", {}],
       ["scout-sub", { orchestrationParentSessionId: "scout-1", spawnKind: "subagent" }],
       ["moved-copy", {}],
+      ["moved-keep", {}],
       ["scout-keep", {}],
+      ["lead-keep", {}],
+      ["lead-keep-err", {}],
       ["scout-err", {}],
     ]);
-    const ownIds = new Set(["scout-1", "moved-copy", "scout-keep", "scout-err"]);
-    const movedIds = new Set(["moved-copy"]);
+    const ownIds = new Set(["scout-1", "moved-copy", "moved-keep", "scout-keep", "scout-err"]);
+    const movedIds = new Set(["moved-copy", "moved-keep"]);
     const cascade = createChatDeleteCascade({
       candidatesOf: () => [...chats.keys()],
       lineageOf: (id) => chats.get(id) ?? null,
       isWorkOfItsOwn: (id) => ownIds.has(id),
       shouldCancelProvisioningOnOwnDelete: (id) => ownIds.has(id) && !movedIds.has(id),
+      isCrossMachineMovedCopy: (id) => movedIds.has(id),
       exists: (id) => chats.has(id),
       indexLineage: () => {},
       deleteChat: async ({ sessionId }) => {
@@ -86,6 +91,10 @@ describe("chat delete cascade races", () => {
         if (ids.includes("scout-err")) throw new Error("router boom");
         cancelled.push(ids);
       },
+      pruneMirroredCardsForDeletedParents: (ids) => {
+        if (ids.includes("lead-keep-err")) throw new Error("prune boom");
+        pruned.push(ids);
+      },
       logger: { warn: (event) => warnings.push(event) },
     });
 
@@ -93,13 +102,20 @@ describe("chat delete cascade races", () => {
     expect(chats.has("scout-1")).toBe(false);
     expect(chats.has("scout-sub")).toBe(true);
     expect(cancelled).toEqual([["scout-1"]]);
+    expect(pruned).toEqual([]);
 
     await cascade.deleteSession({ sessionId: "moved-copy" });
+    await cascade.deleteSession({ sessionId: "moved-keep", keepSubagents: true });
     await cascade.deleteSession({ sessionId: "scout-keep", keepSubagents: true });
+    await cascade.deleteSession({ sessionId: "lead-keep", keepSubagents: true });
     expect(cancelled).toEqual([["scout-1"]]);
+    expect(pruned).toEqual([["scout-keep"], ["lead-keep"]]);
 
     await expect(cascade.deleteSession({ sessionId: "scout-err" })).resolves.toEqual({ recoverable: true });
+    await expect(cascade.deleteSession({ sessionId: "lead-keep-err", keepSubagents: true })).resolves.toEqual({ recoverable: true });
     expect(chats.has("scout-err")).toBe(false);
+    expect(chats.has("lead-keep-err")).toBe(false);
     expect(warnings).toContain("agent_chat.cancel_provisioning_for_deleted_parents_failed");
+    expect(warnings).toContain("agent_chat.prune_mirrored_cards_for_deleted_parents_failed");
   });
 });

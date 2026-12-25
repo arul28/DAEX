@@ -147,7 +147,7 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowIds(pid: record.pid), laneId: laneId)
+                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: keyWindowIds(of: record.pid), laneId: laneId)
                         ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
                     pointerHit: { [self] in pointerHit(laneId: laneId, at: $0) }
                 )
@@ -782,7 +782,7 @@ extension DriverRuntime {
             // ends on a DIFFERENT window would be a drop nobody receives, so it
             // is refused; ending on no window (a slider pulled past the edge)
             // is fine.
-            if let landing = backgroundHit(laneId: laneId, at: to, placement: placement, rows: rows),
+            if let landing = try backgroundHit(laneId: laneId, at: to, placement: placement, rows: rows),
                landing.windowId != target.windowId {
                 throw DriverError(
                     code: DriverErrorCode.invalidArgument,
@@ -828,21 +828,22 @@ extension DriverRuntime {
     }
 
     /// The frontmost lane window under `point` (see
-    /// `WindowHitTest.backgroundCandidates`), with no policy applied.
+    /// `WindowHitTest.backgroundCandidates`). A panel, a sheet or a popover of another
+    /// lane that shares the display is no window of this one, also when both have a
+    /// window of its app. Throws when the app does not tell; see `isOfAnotherLane`.
     private func backgroundHit(
         laneId: String,
         at point: CGPoint,
         placement: DisplayPlacement,
         rows: [WindowHitTest.WindowServerRow]
-    ) -> WindowHitCandidate? {
+    ) throws -> WindowHitCandidate? {
         let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
-        // A panel or a sheet of another lane that shares the display is no
-        // window of this one, also when both have a window of its app.
-        return WindowHitTest.backgroundCandidates(
+        return try WindowHitTest.backgroundCandidates(
             rows, laneWindowIds: listed, lanePids: Set(lane.map(\.pid)), display: placement.frame
         ).first {
-            $0.frame.contains(point)
-                && (listed.contains($0.windowId) || !windows.isHeldByAnotherLane([$0.windowId], than: laneId))
+            try $0.frame.contains(point)
+                && (listed.contains($0.windowId)
+                    || !isOfAnotherLane($0, at: point, rows: rows, laneId: laneId, listed: listed))
         }
     }
 
@@ -852,23 +853,23 @@ extension DriverRuntime {
         of hit: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
     ) -> WindowHitCandidate? {
         guard let service = windows.panelService(behind: hit) else { return nil }
-        let named = accessibility.hiddenWindowId(pid: hit.pid, at: point, onScreen: Set(rows.map(\.windowId)))
-            .flatMap(windows.hiddenWindow)
+        let named = accessibility.hiddenWindowId(in: hit, at: point, rows: rows).flatMap(windows.hiddenWindow)
         return named.flatMap { $0.pid == hit.pid && $0.frame.contains(point) ? $0 : nil } ?? service
     }
 
     /// Where a background click at a point goes now, or nil when that click
-    /// would find no window. What decides if an element is covered must
+    /// would find no window or be refused. What decides if an element is covered must
     /// ask this, and never build its own list of windows: such a list let a
     /// click through to the panel of another app, and saw a cover in the window
     /// of another lane that shares the display.
-    private func pointerHit(laneId: String, at point: CGPoint) -> PointerHit? {
+    func pointerHit(laneId: String, at point: CGPoint) -> PointerHit? {
         guard let placement = windows.placement(forLane: laneId), placement.frame.contains(point) else { return nil }
         let rows = onScreenRows()
-        return backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows).map {
+        return (try? backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows)).map {
             PointerHit(
                 windowId: $0.windowId, onScreen: Set(rows.map(\.windowId)),
-                drawnBy: panelPart(of: $0, at: point, rows: rows)?.pid ?? $0.pid
+                drawnBy: panelPart(of: $0, at: point, rows: rows)?.pid ?? $0.pid,
+                isBehindItsApp: WindowHitTest.isBehindItsApp($0, at: point, in: rows)
             )
         }
     }
@@ -885,13 +886,13 @@ extension DriverRuntime {
         placement: DisplayPlacement,
         rows: [WindowHitTest.WindowServerRow]
     ) throws -> BackgroundInput.Target {
-        guard let hit = backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows) else {
+        guard let hit = try backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows) else {
             throw DriverError(
                 code: DriverErrorCode.noWindow,
                 message: "No window of this lane is under (\(Int(point.x)), \(Int(point.y))). Observe first and aim inside a window."
             )
         }
-        guard canMoveKeyboard(of: hit.pid, from: accessibility.keyWindowIds(pid: hit.pid), laneId: laneId) else {
+        guard canMoveKeyboard(of: hit.pid, from: keyWindowIds(of: hit.pid), laneId: laneId) else {
             throw Self.keyboardRefusal(pid: hit.pid)
         }
         return BackgroundInput.Target(

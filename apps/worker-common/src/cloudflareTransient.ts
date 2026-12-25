@@ -8,6 +8,7 @@
 // Sentry fingerprint, so each carries one issue whatever its "reference = …".
 const TRANSIENT_KINDS: ReadonlyArray<[RegExp, string]> = [
   [/Durable Object reset because its code was updated/, "durable-object-code-updated"],
+  [/D1 DB reset because its code was updated/i, "d1-code-updated"],
   [/D1 DB is overloaded/, "d1-overloaded"],
   // The whole Cloudflare account's D1 work is over its limit, not one
   // database: every Worker's queries count. It asks callers to back off.

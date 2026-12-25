@@ -1711,6 +1711,7 @@ import {
   adeCardFallbackText,
   adeCardFingerprint,
   type AdeCardPayload,
+  type AdeCardRead,
   type AdeCardRow,
 } from "../../../shared/adeCard";
 import {
@@ -21372,10 +21373,9 @@ export function createAgentChatService(args: {
   const latestAdeCardEvent = (
     managed: ManagedChatSession,
     cardId: string,
-    options?: { includeBuffered?: boolean },
   ): Extract<AgentChatEvent, { type: "ade_card" }> | null => {
     let latest: Extract<AgentChatEvent, { type: "ade_card" }> | null = null;
-    for (const entry of readTranscriptEnvelopes(managed, options)) {
+    for (const entry of readTranscriptEnvelopes(managed)) {
       if (entry.event.type === "ade_card" && entry.event.cardId === cardId) latest = entry.event;
     }
     return latest;
@@ -65727,6 +65727,7 @@ export function createAgentChatService(args: {
       const check = ownWorkCheck(id);
       return check.hasIdentity && !movedCopyOf(check);
     },
+    isCrossMachineMovedCopy: (id) => movedCopyOf(ownWorkCheck(id)),
     exists: (id) => Boolean(sessionService.get(id)),
     indexLineage: () => ensureSpawnLineageIndexed(
       { sessionService, agentChatService: { readSpawnLineage }, logger },
@@ -65746,6 +65747,7 @@ export function createAgentChatService(args: {
     awaitStep: (id, step, work, timeoutMs) => awaitDeleteStep(id, step, work, timeoutMs),
     deleteSubagentsElsewhere: (ids) => getExternalParentRouter()?.deleteSubagentsElsewhere?.(ids),
     cancelProvisioningForDeletedParents: (ids) => getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(ids),
+    pruneMirroredCardsForDeletedParents: (ids) => getExternalParentRouter()?.pruneMirroredCardsForDeletedParents?.(ids),
     logger,
   });
 
@@ -68024,7 +68026,19 @@ export function createAgentChatService(args: {
     const parent = managedSessions.get(parentSessionId) ?? null;
     if (event.kind === "resolved") {
       const shown = takeExternalMirroredCard(parentSessionId, mirroredId);
-      if (!shown) return false;
+      if (!shown) {
+        // Cold Leads/Scouts on late-booted projects can advertise "Needs you"
+        // from host-level `activeMirroredCards` via read-only summary reads
+        // (`remember: false`) or after replay-cache eviction without an
+        // in-memory shown entry; notify so the badge clears without emitting
+        // a synthetic `closeMirroredCard`.
+        if (parent) {
+          if (isCoordinatorMirrorParent(parent)) mirroredCardsChanged(parent);
+        } else if (isColdCoordinatorMirrorParent(parentSessionId, sessionService.get(parentSessionId))) {
+          mirroredCardsChangedCold(parentSessionId);
+        }
+        return false;
+      }
       const sanitizedAnswers = event.resolution === "accepted"
         ? sanitizeAnswersForTranscript(shown.request.questions ?? [], event.answers)
         : undefined;
@@ -95196,6 +95210,31 @@ export function createAgentChatService(args: {
   ): "active" | "idle" | "ended" =>
     liveSession?.status ?? (row.status === "running" ? "idle" : "ended");
 
+  /**
+   * Live turn/coordinator summary fields shared by `summarizeSessionRow` and
+   * `listRosterLiveSessions` so focused summaries and roster projections stay
+   * aligned on turn start, open work count (zero included), and Jev verdicts.
+   */
+  const projectLiveTurnSummaryFields = (
+    sessionId: string,
+    liveSession: Pick<AgentChatSession, "status" | "currentTurnStartedAt"> | null | undefined,
+    liveManaged: Pick<ManagedChatSession, "turnOpenWork"> | null | undefined,
+  ): {
+    currentTurnStartedAt: string | null;
+    awaitingOwnWorkAt?: string;
+    turnOpenWorkCount?: number;
+  } => ({
+    currentTurnStartedAt: liveSession?.status === "active"
+      ? liveSession.currentTurnStartedAt ?? null
+      : null,
+    ...awaitingOwnWork.summaryFields(sessionId),
+    // Present (zero included) whenever a foreground turn is live: a reader
+    // treats a missing count as unknown (an older host) and never calls that stalled.
+    ...(liveSession?.status === "active"
+      ? { turnOpenWorkCount: liveManaged?.turnOpenWork?.size ?? 0 }
+      : {}),
+  });
+
   const resolveSummaryModel = (
     provider: AgentChatProvider,
     liveSession: Pick<AgentChatSessionSummary, "model" | "modelId"> | null | undefined,
@@ -95687,9 +95726,7 @@ export function createAgentChatService(args: {
         : {}),
       status: projectedStatus,
       ...(liveManaged && liveSession?.status === "active" ? { currentTurnId: recoveryTurnId(liveManaged) } : {}),
-      currentTurnStartedAt: liveSession?.status === "active"
-        ? liveSession.currentTurnStartedAt ?? null
-        : null,
+      ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),
       ...(liveSession?.status === "idle" && liveManaged?.turnAcceptedAt
         ? { turnAcceptedAt: liveManaged.turnAcceptedAt }
         : {}),
@@ -95711,7 +95748,6 @@ export function createAgentChatService(args: {
       summary: row.summary ?? null,
       ...(provider === "claude" ? { claudeTag } : {}),
       nextWakeAt,
-      ...awaitingOwnWork.summaryFields(row.id),
       ...(usageLimitParkedUntil ? { usageLimitParkedUntil } : {}),
       usageLimitResume,
       autoContinueAtUsageLimit: sessionAutoContinueAtUsageLimit(liveSession ?? persisted),
@@ -95721,11 +95757,6 @@ export function createAgentChatService(args: {
         : {}),
       activeBackgroundTaskCount,
       ...(activePrWatch ? { activePrWatch } : {}),
-      // Present (zero included) whenever a turn is live: a reader treats a
-      // missing count as unknown (an older host) and never calls that stalled.
-      ...(liveSession?.status === "active"
-        ? { turnOpenWorkCount: liveManaged?.turnOpenWork?.size ?? 0 }
-        : {}),
       ...(liveManaged?.ctoTurn?.silentWake ? { silentTurn: true as const } : {}),
       // Omitted when nothing is live, like every other optional field here: a
       // zero record carries no information and would ride along on every
@@ -96075,14 +96106,18 @@ export function createAgentChatService(args: {
       provider?: string | null;
       model?: string | null;
       lastActivityAt?: string | null;
+      startedAt?: string | null;
       activeBackgroundTaskCount?: number | null;
       nextWakeAt?: string | null;
+      awaitingOwnWorkAt?: string | null;
       toolUse?: SessionToolUse[] | null;
       currentTurnStartedAt?: string | null;
+      turnOpenWorkCount?: number | null;
       activePrWatch?: SessionActivePrWatch | null;
       identityKey?: string | null;
       spawnKind?: AgentChatSpawnKind | null;
       orchestrationParentSessionId?: string | null;
+      launchedBySessionId?: string | null;
       chatLogState?: AgentChatLogState | null;
       sidecarResolved: true;
     }> = [];
@@ -96172,14 +96207,16 @@ export function createAgentChatService(args: {
         provider,
         model,
         lastActivityAt: liveSession?.lastActivityAt ?? persisted?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
+        ...(row.startedAt ? { startedAt: row.startedAt } : {}),
         activeBackgroundTaskCount,
         nextWakeAt,
         toolUse,
-        currentTurnStartedAt: status === "active" ? liveSession?.currentTurnStartedAt ?? null : null,
+        ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),
         ...(activePrWatch ? { activePrWatch } : {}),
         ...(identityKey ? { identityKey } : {}),
         ...(lineage.spawnKind ? { spawnKind: lineage.spawnKind } : {}),
         ...(lineage.orchestrationParentSessionId ? { orchestrationParentSessionId: lineage.orchestrationParentSessionId } : {}),
+        ...(lineage.launchedBySessionId ? { launchedBySessionId: lineage.launchedBySessionId } : {}),
         chatLogState,
         sidecarResolved: true,
       });
@@ -114365,30 +114402,40 @@ ${schedule.prompt}`
     },
     emitAdeCard,
     /**
-     * One `ade_card` of a chat as its transcript holds it now (its newest
-     * emit), or null. ADE Cloud reads a size request's card back by its id
-     * here, never trusting a client's copy of it.
+     * A chat's `ade_card`s of one variant as its transcript holds them now
+     * (each one's newest emit), in the order they were first posted, with
+     * whether the person wrote in the chat after that emit. ADE Cloud reads a
+     * chat's size requests back here, never trusting a client's copy.
      */
-    readAdeCard(args: { sessionId: string; cardId: string }): AdeCardPayload | null {
+    readAdeCards(args: { sessionId: string; variant: AdeCardPayload["variant"] }): AdeCardRead[] {
       const sessionId = args.sessionId?.trim();
-      const cardId = args.cardId?.trim();
-      if (!sessionId || !cardId) return null;
-      // No such chat here (the common case): no card, quietly.
+      if (!sessionId) return [];
+      // No such chat here (the common case): no cards, quietly.
       if (!managedSessions.has(sessionId)) {
         const row = sessionService.get(sessionId);
-        if (!row || !isChatToolType(row.toolType)) return null;
+        if (!row || !isChatToolType(row.toolType)) return [];
       }
-      let event: Extract<AgentChatEvent, { type: "ade_card" }> | null;
+      const byId = new Map<string, AdeCardRead>();
+      // A steer writes one row per state: only its first is the person writing.
+      const steersSeen = new Set<string>();
       try {
-        event = latestAdeCardEvent(ensureManagedSession(sessionId), cardId, { includeBuffered: true });
+        for (const { event } of readTranscriptEnvelopes(ensureManagedSession(sessionId), { includeBuffered: true })) {
+          if (event.type === "user_message" && isPersonTypedMessage(event.metadata) && !event.metadata?.boardMove) {
+            if (!event.steerId || !steersSeen.has(event.steerId)) {
+              for (const read of byId.values()) read.personWroteSince = true;
+            }
+            if (event.steerId) steersSeen.add(event.steerId);
+          }
+          if (event.type !== "ade_card" || event.variant !== args.variant) continue;
+          const { type: _type, ...card } = event;
+          byId.set(event.cardId, { card, personWroteSince: false });
+        }
       } catch (error) {
-        // The chat is here but its transcript couldn't be read: the caller reads it as no such card.
-        logger.warn("agent_chat.ade_card_read_failed", { sessionId, cardId, error: getErrorMessage(error) });
-        return null;
+        // The chat is here but its transcript couldn't be read: the caller reads it as no cards.
+        logger.warn("agent_chat.ade_card_read_failed", { sessionId, variant: args.variant, error: getErrorMessage(error) });
+        return [];
       }
-      if (!event) return null;
-      const { type: _type, ...payload } = event;
-      return payload;
+      return [...byId.values()];
     },
     // Every public send strips a caller's `metadata.author`: only the host
     // sets one (`withHostMessageAuthor`). Internal sends keep what they carry.

@@ -43,7 +43,7 @@ Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.t
 
 ### GitHub relay and App
 
-- `apps/webhook-relay/`: the hosted Cloudflare Worker. Stores GitHub App deliveries in D1 (7 days, slimmed), serves repo-scoped `/status`, `/events` (`seq:<n>` cursors, ascending pages with `hasMore`) and `/subscribe` (WebSocket wake-ups, no payload), webhook heal/delivery routes, and custom hooks. See `apps/webhook-relay/README.md`.
+- `apps/webhook-relay/`: the hosted Cloudflare Worker. Stores GitHub App deliveries in D1 (2 days, check events slimmed), serves repo-scoped `/status`, `/events` (`seq:<n>` cursors, ascending pages with `hasMore`) and `/subscribe` (WebSocket wake-ups, no payload), webhook heal/delivery routes, and custom hooks. See `apps/webhook-relay/README.md`.
 - `main/services/github/githubRelayConfig.ts`: relay base URL (from the environment, else DAEX's own) and auth mode.
 - `main/services/github/githubAppUserAuth*.ts`: the App user token (device flow, store, lease, `getValidTokenForRelay`, refresh ledger, failure classification). Use `isGitHubOAuthError`, not `instanceof`, since two hosts load it through different paths.
 - `apps/ade-cli/src/services/credentials/credentialChangeRelayRepair.ts`: ends the relay's auth-pending cooldown when the App credential changes on disk.

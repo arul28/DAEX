@@ -639,7 +639,7 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -973,7 +973,7 @@ import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDelet
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
-import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
+import { clearCloudScoutsArriving, cloudMovingOut, cloudMoveSendRefusal, cloudScoutsArriving, cloudScoutsToTakeFile, isCloudMoveRefusal, isRemoteTurnStart, isScoutTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { createSyncRemoteUse, rpcUseName } from "./services/power/syncRemoteUse";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -8634,7 +8634,8 @@ const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOpt
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
     // A network path is never probed here (reading one can start an SMB sign-in).
-    if (!isNetworkPath(resolved) && !fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
+    // Nor is any other value that can only be a path: its drive may never answer.
+    if ((parseAccountProjectSelector(value) || isLocalProjectId(value)) && !isNetworkPath(resolved) && !fs.existsSync(resolved)) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
       return;
@@ -26304,6 +26305,34 @@ function buildCloudMessagesPlan(args: string[]): CliPlan {
   };
 }
 
+/**
+ * `ade cloud adopt-scouts --from <instance id> [--from-key <machine key>] [--from-device <id>] [--size <id>] [--own-scout <id>] [--source-gone] --json`:
+ * the Scouts of the computer that moved here live here from now on (`cloudScoutHandoff.ts`). The server runs it once the
+ * files are in and reads the last line and the exit code: 0 when they live here, else `retry` says whether to ask again.
+ */
+function buildCloudAdoptScoutsPlan(args: string[]): CliPlan {
+  const from = readValue(args, ["--from"])?.trim();
+  if (!from) throw new CliUsageError("daex cloud adopt-scouts --from <computer id> [--from-key <machine key>] [--from-device <id>] [--size <id>] [--own-scout <id>] [--source-gone]");
+  const fromKey = readValue(args, ["--from-key"])?.trim();
+  const fromDevice = readValue(args, ["--from-device"])?.trim();
+  const size = readValue(args, ["--size"])?.trim();
+  const ownScout = readValue(args, ["--own-scout"])?.trim();
+  return {
+    kind: "execute",
+    label: "cloud adopt-scouts",
+    steps: [{
+      key: "result",
+      method: "cloud.adoptScouts",
+      params: { from, ...(fromKey ? { fromKey } : {}), ...(fromDevice ? { fromDevice } : {}), ...(size ? { size } : {}), ...(ownScout ? { ownScout } : {}), ...(args.includes("--source-gone") ? { sourceGone: true } : {}) },
+    }],
+    machineOnly: true,
+    minTimeoutMs: 10 * 60_000,
+    // One line, whatever the output mode: the server reads the last one.
+    rawOutput: (result) => ({ stdout: `${JSON.stringify(result)}\n`, stderr: "" }),
+    exitCodeFromResult: (result) => (isRecord(result) && result.ok === true ? 0 : 1),
+  };
+}
+
 /** What the server runs on a computer, whatever the access answer. */
 const CLOUD_ON_COMPUTER_PLANS = new Map<string, (args: string[]) => CliPlan>([
   ["prepare-stop", buildCloudPrepareStopPlan],
@@ -26312,6 +26341,7 @@ const CLOUD_ON_COMPUTER_PLANS = new Map<string, (args: string[]) => CliPlan>([
   ["work-state", buildCloudWorkStatePlan],
   ["save-for-rest", buildCloudSaveForRestPlan],
   ["messages", buildCloudMessagesPlan],
+  ["adopt-scouts", buildCloudAdoptScoutsPlan],
 ]);
 
 function buildCloudPlan(args: string[]): CliPlan {
@@ -30380,6 +30410,10 @@ function resolveRoots(options: Pick<GlobalOptions, "projectRoot"> & Partial<Pick
   projectRoot: string;
   workspaceRoot: string;
 } {
+  // Both named: the shell's folder decides nothing, and it can be on a disk that never answers.
+  if (options.projectRoot != null && options.workspaceRoot != null) {
+    return { projectRoot: options.projectRoot, workspaceRoot: options.workspaceRoot };
+  }
   const discovered = findProjectRoots(process.cwd());
   const projectFromEnv = process.env.ADE_PROJECT_ROOT?.trim()
     ? path.resolve(process.env.ADE_PROJECT_ROOT.trim())
@@ -32090,6 +32124,7 @@ function isMachineRuntimeScopedMethod(method: string): boolean {
     method === "cloud.workState" ||
     method === "cloud.saveForRest" ||
     method === "cloud.drainMessages" ||
+    method === "cloud.adoptScouts" ||
     method === "cloud.busyState" ||
     method.startsWith("providers.remoteSignIn") ||
     method === "notify.send" ||
@@ -36460,7 +36495,7 @@ async function runServe(
     accountStore: () => (syncEnabled ? machineAccountStoresForRecords().settings : null),
     isSignedIn: () => machineAccountStoresForRecords().accountUserId() !== null,
     logger: headlessProjectLogger,
-    folderRefused: (project) => Boolean(project.projectId && projectOpenStrikes.blocked(project.projectId)),
+    folderRefused: (project) => Boolean(project.projectId && projectOpenStrikes.blocked(project.projectId)) || folderIsNotAnswering(project.rootPath),
     // The shared name follows a renamed repository through this computer's proof only.
     repositoryKeys: (own) => repositoryKeysOnThisComputer(own, machineAccountStoresForRecords().accountUserId()),
   });
@@ -36692,13 +36727,16 @@ async function runServe(
       );
     }
   }
+  // A blocking read of these folders would hold the whole brain.
+  const mustNotReadFolder = (record: ProjectRecord): boolean =>
+    scopeRegistry.isOpenBlocked(record.projectId) || folderIsNotAnswering(record.rootPath);
   // The phone's icon follows the shared record like the desktop's tab does.
   const mobileProjectIconDataUrl = (record: ProjectRecord): string | null => {
-    // For a refused project the records answer from the account only
-    // (`folderRefused` above), and detecting an icon in its folder is skipped.
+    // For a folder that must not be read the records answer from the account
+    // only (`folderRefused` above), and detecting an icon in its folder is skipped.
     const decision = projectRecords.iconDecision(record);
     if (decision.use === "record") return decision.icon.dataUrl;
-    if (scopeRegistry.isOpenBlocked(record.projectId)) return null;
+    if (mustNotReadFolder(record)) return null;
     if (decision.use === "detected") {
       const detected = resolveProjectIconPath(record.rootPath, { iconPathOverride: undefined });
       return detected ? resolveMobileProjectIconDataUrl(record.rootPath, { resolvedSourcePath: detected }) : null;
@@ -36721,7 +36759,7 @@ async function runServe(
         ...(withMainFolders([record], brainAccountUserId())[0]?.isMain ? { isMain: true } : {}),
         ...(record.holdsCto ? { holdsCto: true } : {}),
         // Its folder was not read: null would tell the phone "not on GitHub".
-        ...(!record.gitOriginUrl && scopeRegistry.isOpenBlocked(record.projectId) ? { repoOwner: undefined, repoName: undefined } : {}),
+        ...(!record.gitOriginUrl && mustNotReadFolder(record) ? { repoOwner: undefined, repoName: undefined } : {}),
         ...overrides,
       },
     );
@@ -36736,11 +36774,12 @@ async function runServe(
     if (scopeRegistry === undefined) return null;
     return (await scopeRegistry.getIfBooted(projectId)?.catch(() => null))?.runtime ?? null;
   };
-  /** Every runtime this brain has open: each project's, then the personal chats'. Boots none. */
+  /** Every runtime this brain has open: each project's, the personal chats', then the Scouts'. Boots none. */
   const bootedRuntimes = async () => {
     const projects = await Promise.all(projectRegistry.list().map((record) => bootedProjectRuntime(record.projectId)));
     const personal = await personalChatScope.bootedRuntime().catch(() => null);
-    return [...projects, personal].filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
+    const bots = await botsScopeForTimers?.bootedRuntime().catch(() => null);
+    return [...projects, personal, bots].filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
   };
   // One phone input ledger for the brain's own ingress and every project
   // sync host: a resent input id is a duplicate on either one. It holds the
@@ -36843,6 +36882,12 @@ async function runServe(
     busyFacts(): Promise<Pick<import("./services/power/cloudKeepAwake").CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">>;
   } | null = null;
   let botTextingNextWakeAt: (() => number | null) | null = null;
+  /** The scout this cloud computer is for (`ownCloudScoutId`): the one it was launched with, or one a move brought. */
+  let ownCloudScout: string | null = null;
+  /** Makes this computer that scout's: it takes the scout in, and again when it comes back later (bound below). */
+  let takeOwnCloudScout: (botId: string) => void = () => {};
+  /** Takes over the Scouts of the computer that moved here (`cloudScoutHandoff.ts`, set below on a cloud computer). */
+  let cloudScoutHandoff: ReturnType<typeof import("./services/bots/cloudScoutHandoff").createCloudScoutHandoff> | null = null;
   let markBootMachineKeyReady!: () => void;
   const bootMachineKeyReady = new Promise<void>((resolve) => {
     markBootMachineKeyReady = resolve;
@@ -37965,19 +38010,22 @@ async function runServe(
       const states = await readProjectFolderStates(records);
       const projects = records
         .map((record, index) => {
-          // A refused project is there (it froze while opening): not stat'd again.
+          // The check above is the only look at the folder: a blocking one
+          // on a mount that never answers would hold the whole brain. A
+          // refused project is there (it froze while opening), and a disk
+          // that did not answer in time may still hold its folder.
           const refused = scopeRegistry.isOpenBlocked(record.projectId);
-          const isAvailable = refused || fs.existsSync(record.rootPath);
+          const state = refused ? "unknown" : states[index];
           return toMobileProjectSummary(record, {
-            isAvailable,
-            ...(!isAvailable && states[index] === "gone" ? { exists: false } : {}),
+            isAvailable: state === "present" || state === "unknown",
+            ...(state === "gone" ? { exists: false } : {}),
             // Registry rows carry no lane data; read the count off disk so the
             // catalog does not advertise "0 lanes" for every project. A root
             // that isn't on this machine has nothing to read — skip the disk
             // work and leave the summary's default count.
-            // Nor for a project refused for being too slow to open: the count
-            // opens its database, on the drive that froze the brain.
-            ...(isAvailable && !refused
+            // Nor for a folder that is refused or does not answer: the count
+            // opens its database, on the drive that would freeze the brain.
+            ...(state === "present"
               ? { laneCount: headlessProjectLaneCount(record.rootPath) }
               : {}),
           });
@@ -38697,6 +38745,7 @@ async function runServe(
       localDeviceId,
       localMachineKey: thisMachineKey,
       cloudInstanceId: () => cloudInstanceId || null,
+      ...(isAdeCloudComputer() ? { movingOut: () => cloudMovingOut(layout.adeDir) } : {}),
       logger: headlessProjectLogger,
       runtimeSocketPath: socketPath,
     });
@@ -38727,6 +38776,9 @@ async function runServe(
       // A dev brain's own account stores (sync off) stand in for the account.
       signedIn: () => (syncEnabled ? machineAccountStoresForRecords().accountUserId() !== null : Boolean(devAccountStoresDir)),
       sendPush: sendScoutPush,
+      ...(isAdeCloudComputer()
+        ? { moveRefusal: () => cloudMoveSendRefusal(layout.adeDir), scoutsArriving: () => cloudScoutsArriving(layout.adeDir) }
+        : {}),
       texts: {
         readAccountToken: async () => (brainAccountAuthService.getStatus().signedIn
           ? await brainAccountAuthService.getAccessToken().catch(() => null)
@@ -39612,28 +39664,32 @@ async function runServe(
     // DAEX Scouts: the bots scope follows the registry from now on, and boots
     // only when this machine hosts a scout outside a project.
     scouts?.botsScope.start();
-    // A DAEX Cloud computer made for one scout takes it in (once).
-    const cloudBotId = scouts && cloudInstanceId
-      ? (await import("./services/bots/cloudBootBot")).cloudBotHomeId()
-      : null;
-    if (scouts && cloudBotId) {
-      const { startCloudBotHome } = await import("./services/bots/cloudBootBot");
-      startCloudBotHome({
-        botId: cloudBotId,
-        registry: scouts.registry,
-        botsScope: scouts.botsScope,
-        cloudInstanceId,
-        localDeviceId: scouts.localDeviceId,
-        localMachineKey: thisMachineKey,
-        stateDir: scouts.stateDir,
-        cloudApi: accountCloudApi,
-        onHosted: () => cloudRest?.drain("scout_hosted"),
-        waitReady: () => Promise.all([
-          bootMachineKeyReady,
-          ...(syncEnabled ? [firstRoutePublished] : []),
-        ]).then(() => undefined),
-        logger: headlessProjectLogger,
-      });
+    // A DAEX Cloud computer made for one scout, or one its computer moved to, takes it in (once).
+    if (scouts && cloudInstanceId) {
+      const { ownCloudScoutId, startCloudBotHome } = await import("./services/bots/cloudBootBot");
+      takeOwnCloudScout = (botId) => {
+        if (ownCloudScout === botId) return;
+        ownCloudScout = botId;
+        startCloudBotHome({
+          botId,
+          registry: scouts.registry,
+          botsScope: scouts.botsScope,
+          cloudInstanceId,
+          localDeviceId: scouts.localDeviceId,
+          localMachineKey: thisMachineKey,
+          stateDir: scouts.stateDir,
+          cloudApi: accountCloudApi,
+          onHosted: () => cloudRest?.drain("scout_hosted"),
+          waitReady: () => Promise.all([
+            bootMachineKeyReady,
+            ...(syncEnabled ? [firstRoutePublished] : []),
+          ]).then(() => undefined),
+          logger: headlessProjectLogger,
+        });
+      };
+      const own = ownCloudScoutId({ stateDir: scouts.stateDir, cloudInstanceId, logger: headlessProjectLogger });
+      // One still to be taken over from a computer that is gone comes with its files instead (`cloudScoutHandoff.ts`).
+      if (own && !fs.existsSync(cloudScoutsToTakeFile(layout.adeDir))) takeOwnCloudScout(own);
     }
     // Work copies here for chats on other machines: a sweep a minute after
     // start and then hourly deletes copies unused for a week and copies whose
@@ -40240,7 +40296,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, savedSessionEditedAt, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, savedSessionEditedAt, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -40375,12 +40431,12 @@ async function runServe(
           const ownsChat = scouts.syncHost.list().bots.some((bot) => bot.status?.sessionId === message.chatId);
           const runtime = booted ?? (ownsChat ? await scouts.botsScope.runtimeForDelivery().catch(() => null) : null);
           if (runtime?.sessionService.get(message.chatId)) return { projectId: scouts.projectId, rootPath: scouts.botsStateRoot };
-          // A cloud computer made for one scout (`cloudBotHomeId()`): other clients
+          // A cloud computer that is one scout's own (`ownCloudScout`): other clients
           // (web, iPhone, older apps) may still name the scout's previous chat id.
           // Hand it to that scout's one chat here once hosted, or wait while it boots.
           // A scout that lives elsewhere now never boots here: the message fails, not waits.
           // A message of a project's chat, or of another scout's, is never this scout's.
-          const homeBotId = cloudBotHomeId();
+          const homeBotId = ownCloudScout;
           const othersChat = named != null
             || scouts.syncHost.list().bots.some((bot) => bot.id !== homeBotId && bot.status?.sessionId === message.chatId);
           if (homeBotId && message.targetKind !== "cli" && !othersChat && !scouts.registry.isDeleted(homeBotId)) {
@@ -40470,6 +40526,43 @@ async function runServe(
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
     cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: applySavedCloudChanges });
+    if (scouts) {
+      const { createCloudScoutHandoff } = await import("./services/bots/cloudScoutHandoff");
+      cloudScoutHandoff = createCloudScoutHandoff({
+        registry: scouts.registry,
+        router: scouts.router,
+        botsScope: scouts.botsScope,
+        cloudInstanceId,
+        localDeviceId: scouts.localDeviceId,
+        localMachineKey: thisMachineKey,
+        botsStateRoot: scouts.botsStateRoot,
+        stateDir: scouts.stateDir,
+        openProjects: async () => {
+          const opened: Array<{ projectId: string; runtime: import("./bootstrap").AdeRuntime | null }> = [];
+          for (const { projectId } of projectRegistry.list({ skipOrigins: true })) {
+            const scope = await scopeRegistry.get(projectId).catch((error: unknown) => {
+              headlessProjectLogger.warn("bots.cloud_handoff_project_failed", { projectId, error: error instanceof Error ? error.message : String(error) });
+              return null;
+            });
+            opened.push({ projectId, runtime: scope?.runtime ?? null });
+          }
+          return opened;
+        },
+        registerWakes: (options) => restSave.registerWakes(options),
+        textsHookId: async (botId) => {
+          const api = await accountCloudApi();
+          if (!api) throw new Error("the account server couldn't be asked");
+          return (await api.connectScoutTexts(botId))?.hookId ?? null;
+        },
+        takeOwnScout: (botId) => takeOwnCloudScout(botId),
+        arriving: () => cloudScoutsArriving(layout.adeDir),
+        clearArriving: () => clearCloudScoutsArriving(layout.adeDir),
+        leftAskFile: cloudScoutsToTakeFile(layout.adeDir),
+        holdAwake: async (work) => (holdCloudWork ? await holdCloudWork("move", 10 * 60_000, work, { noteUse: false }) : await work()),
+        logger: headlessProjectLogger,
+      });
+      cloudScoutHandoff.finishLeft();
+    }
     // Wakes an earlier rest handed to the account's queue: asked about at start
     // and hourly while awake, as each rest asks, so a computer that woke and
     // stays up past the ask window still learns of a report that never arrived.
@@ -40695,8 +40788,7 @@ async function runServe(
         // message to a chat it has to the account's queue, which the move holds
         // and hands to the new computer. A new chat has no queue: the sender
         // shows the sentence and keeps the text.
-        const botsTurnStart = request.method === "bots.call" && isRecord(request.params)
-          && (request.params.method === "ask" || request.params.method === "chat.send" || request.params.method === "chat.startScout");
+        const botsTurnStart = request.method === "bots.call" && isRecord(request.params) && isScoutTurnStart(request.params.method);
         const moving = (isRemoteTurnStart(request.params) || deliverWakeWakesParent || botsTurnStart)
           ? cloudMoveSendRefusal(layout.adeDir)
           : null;
@@ -40770,6 +40862,9 @@ async function runServe(
             return await cloudRest.drainAnswer();
           }
         : null,
+      adoptCloudScouts: holdCloudWork && cloudScoutHandoff
+        ? async (ask) => await cloudScoutHandoff!.adopt(ask)
+        : null,
       readCloudBusyState: cloudKeepAwake
         ? () => cloudKeepAwake.readBusyState()
         : null,
@@ -40787,6 +40882,7 @@ async function runServe(
               timeoutMs,
               logger: headlessProjectLogger,
               keepTurns,
+              ...(syncEnabled ? { syncAccount: () => machineAccountStoresForRecords().vault.sync() } : {}),
               ...(saveForRest ? { saveForRest } : {}),
               // A disk grow keeps the computer; only a delete or the person's Sleep freezes it.
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),

@@ -368,7 +368,7 @@ const COMMAND_ALIASES: ReadonlyMap<string, string> = new Map([
   ["action", "actions"], ["machine", "machines"], ["device", "devices"], ["gh", "github"], ["provider", "providers"],
 ]);
 /** `ade cloud` subcommands only ADE's server runs, over exec on a cloud computer. */
-const SERVER_ONLY_CLOUD_COMMANDS: ReadonlySet<string> = new Set(["prepare-stop", "unfreeze", "push-work", "work-state", "save-for-rest", "messages"]);
+const SERVER_ONLY_CLOUD_COMMANDS: ReadonlySet<string> = new Set(["prepare-stop", "unfreeze", "push-work", "work-state", "save-for-rest", "messages", "adopt-scouts"]);
 /** `ade machines` subcommands that only read the roster. */
 const MACHINE_READ_SUBCOMMANDS: ReadonlySet<string> = new Set(["list", "ls", "show", "view", "get", "info"]);
 const SCOUT_COMMANDS: ReadonlySet<string> = new Set(["scouts", "scout", "bots", "bot"]);

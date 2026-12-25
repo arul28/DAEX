@@ -307,6 +307,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var cloudReplacementInstance: CloudServerInstance?
   var cloudWakeFailure: String?
   var cloudMachineIsWaking: Bool
+  /// When the text came that wakes this scout's computer now.
+  var scoutTextedAt: Date?
   var cloudFleetMachineIsLive: Bool
   var cloudMovedMachineKey: String?
   var cloudDeletedMachineKey: String?
@@ -530,6 +532,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       cloudReplacementInstance: isProjectCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
       cloudWakeFailure: isProjectCloudFleetKey ? syncService.cloudWakeFailure(fleetKey: sessionCloudMachineKey) : nil,
       cloudMachineIsWaking: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.wakingCloudMachineKeys.contains($0) } ?? false),
+      scoutTextedAt: syncService.scoutTextWake.flatMap { $0.botId == syncService.botChatId(for: sessionId) ? $0.textedAt : nil },
       cloudFleetMachineIsLive: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.machineFleet?.isLive($0) == true } ?? false),
       cloudMovedMachineKey: syncService.cloudMovedChatContext(sessionId: sessionId, from: chatContext)?.machineKey,
       cloudDeletedMachineKey: syncService.cloudDeletedChatContext(
@@ -698,17 +701,19 @@ struct WorkSessionDestinationOpening {
       prCreateCapabilities = ScreenMemory.shared.value(Self.prCreateScreen, scope: syncService.screenScope)
     }
     guard let session, WorkChatLanePrPolicy(showsLaneActions: showsLaneActions).resolvesLanePr else { return }
-    let laneId = workChatHeaderLaneId(
+    let headerMachineKey = workChatLaneMachineKey(
+      registered: inputs.remoteChatMachineKey,
+      context: chatContext,
+      isRemoteMachineChat: inputs.isRemoteMachineChat,
+      isOtherCheckout: inputs.isOtherCheckoutChatOfOpenProject,
+      focusedMachineKey: inputs.focusedMachineKey
+    )
+    let rawLaneId = workChatHeaderLaneId(
       session: session,
       lanes: lanes,
-      machineKey: workChatLaneMachineKey(
-        registered: inputs.remoteChatMachineKey,
-        context: chatContext,
-        isRemoteMachineChat: inputs.isRemoteMachineChat,
-        isOtherCheckout: inputs.isOtherCheckoutChatOfOpenProject,
-        focusedMachineKey: inputs.focusedMachineKey
-      )
+      machineKey: headerMachineKey
     ).trimmingCharacters(in: .whitespacesAndNewlines)
+    let laneId = headerMachineKey != nil ? syncService.laneId(rawLaneId, ofChat: session.id) : rawLaneId
     guard !laneId.isEmpty else { return }
     if let kept: WorkChatLanePrMemory = ScreenMemory.shared.value(
       WorkChatLanePrMemory.screen(sessionId: sessionId),
@@ -2007,7 +2012,8 @@ struct WorkSessionDestinationContent: View {
     // A quick look into another project: `lanes` are not its lanes, so none of
     // them stands in for its "Primary".
     if machineKey == nil, isCrossProject { return session.laneId }
-    return workChatHeaderLaneId(session: session, lanes: lanes, machineKey: machineKey)
+    let raw = workChatHeaderLaneId(session: session, lanes: lanes, machineKey: machineKey)
+    return machineKey != nil ? syncService.laneId(raw, ofChat: session.id) : raw
   }
 
   private func laneMachineKey(sessionId: String) -> String? {
@@ -4844,6 +4850,7 @@ struct WorkSessionDestinationContent: View {
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
     chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
     chatView.cloudLaneState = sessionCloudLaneState
+    chatView.scoutTextedAt = syncInputs.scoutTextedAt
     chatView.cloudComputerWords = sessionCloudComputerWords
     chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil
     chatView.cloudServerOffline = sessionCloudLaneState != nil && syncService.cloudServerLastReadFailed
@@ -5127,21 +5134,19 @@ struct WorkSessionDestinationContent: View {
   private func resolvedRemoteRosterLeadSnapshot(
     fleetMachines: [MachineFleet.Machine]? = nil
   ) -> WorkRemoteRosterLeadSnapshot {
-    if let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId) {
+    if let lookup = syncService.remoteMachineRosterChatLookup(
+      sessionId: sessionId,
+      fleetMachines: fleetMachines
+    ) {
       return workRemoteRosterLeadSnapshot(
         rosterLead: lookup.chat.lead,
-        fromSavedCloudCopy: lookup.usesSavedProjects || syncService.cloudSessionRest(sessionId) != nil
+        fromSavedCloudCopy: lookup.usesSavedProjects
       )
     }
     guard let machines = fleetMachines ?? syncService.machineFleet?.machines else {
       return .unlisted
     }
-    guard case .listed(let lead) = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
-    else { return .unlisted }
-    return workRemoteRosterLeadSnapshot(
-      rosterLead: lead,
-      fromSavedCloudCopy: syncService.cloudSessionRest(sessionId) != nil
-    )
+    return syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
   }
 
   @MainActor
@@ -5375,7 +5380,7 @@ struct WorkSessionDestinationContent: View {
       if let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId) {
         let snapshot = workRemoteRosterLeadSnapshot(
           rosterLead: lookup.chat.lead,
-          fromSavedCloudCopy: lookup.usesSavedProjects || syncService.cloudSessionRest(sessionId) != nil
+          fromSavedCloudCopy: lookup.usesSavedProjects
         )
         followRemoteRosterLead(snapshot)
       }

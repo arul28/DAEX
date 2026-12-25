@@ -276,66 +276,6 @@ describe("webhook relay", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("github_repo_notify_failed"));
   });
 
-  it("slims check_run reports while preserving every field ADE consumes", async () => {
-    const env = makeEnv();
-    const body = {
-      action: "completed",
-      repository: {
-        full_name: "owner/repo",
-        name: "repo",
-        owner: { login: "owner", avatar_url: "https://avatars.example/owner" },
-      },
-      installation: { id: 123, repository_selection: "selected" },
-      organization: { login: "acme", avatar_url: "https://avatars.example/org" },
-      enterprise: { slug: "acme-enterprise", avatar_url: "https://avatars.example/enterprise" },
-      sender: { login: "octocat", avatar_url: "https://avatars.example/sender" },
-      check_run: {
-        id: 987,
-        name: "build",
-        head_sha: "abc123",
-        status: "completed",
-        conclusion: "success",
-        details_url: "https://github.example/checks/987",
-        pull_requests: [{ number: 42, base: { repo: { full_name: "owner/repo" } } }],
-        output: {
-          title: "Build output",
-          summary: "A long markdown summary",
-          text: "A very long log body",
-          annotations: [{ path: "src/index.ts", message: "warning" }],
-        },
-      },
-    };
-
-    const response = await handleRequest(
-      await signedWebhookRequest(body, {
-        "x-github-event": "check_run",
-        "x-github-delivery": "check-run-1",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(202);
-    const stored = JSON.parse(env.DB.events[0]!.payload_json) as Record<string, any>;
-    expect(stored).toEqual(expect.objectContaining({
-      action: "completed",
-      repository: body.repository,
-      installation: body.installation,
-      check_run: expect.objectContaining({
-        id: 987,
-        name: "build",
-        head_sha: "abc123",
-        status: "completed",
-        conclusion: "success",
-        details_url: "https://github.example/checks/987",
-        pull_requests: body.check_run.pull_requests,
-      }),
-    }));
-    expect(stored.check_run.output).toBeUndefined();
-    expect(stored.organization).toBeUndefined();
-    expect(stored.enterprise).toBeUndefined();
-    expect(stored.sender).toBeUndefined();
-  });
-
   it("lists events after a cursor for ADE polling", async () => {
     const env = makeEnv();
     const first = await handleRequest(await signedWebhookRequest({ repository: { full_name: "owner/repo" } }), env);

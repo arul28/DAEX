@@ -407,9 +407,8 @@ describe("Linear webhook relay", () => {
     expect(seen).toEqual(["delivery-1", "delivery-2", "delivery-3"]);
   });
 
-  it("prunes Linear events beyond the configured retention window after a write", async () => {
+  it("prunes Linear events older than seven days after a write", async () => {
     const env = makeEnv();
-    env.EVENT_RETENTION_DAYS = "1";
     stubLinearViewer({ lin_api_retention: "org-1" });
     await registerOrganization(env, { token: "lin_api_retention" });
     env.DB.insert("linear_events", {
@@ -417,7 +416,7 @@ describe("Linear webhook relay", () => {
       event_id: "delivery-old",
       event_type: "Issue",
       action: "update",
-      received_at: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      received_at: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
       body: JSON.stringify(linearPayload()),
     });
 

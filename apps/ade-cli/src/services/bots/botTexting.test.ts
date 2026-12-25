@@ -35,8 +35,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     isCtoThreadBusy: vi.fn(async () => false),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening`, `account` and `sending`: what a chat, the account or a send waits for. `failPull`: the account's scouts can't be read; `stalePull`: they are read as they were before the newest setup. `at`: when texting was set up, as the server knows it; "" for one that doesn't. */
-  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, account: null as Promise<void> | null, sending: null as Promise<void> | null, failPull: false, stalePull: false, receivedAt: "", at: madeAt(1) };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening`, `account` and `sending`: what a chat, the account or a send waits for. `failPull`: the account's scouts can't be read; `stalePull`: they are read as they were before the newest setup. `at`: when texting was set up, as the server knows it; "" for one that doesn't. `moving`, `arriving`: DAEX Cloud moves this computer, or brought the scout's files here. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, account: null as Promise<void> | null, sending: null as Promise<void> | null, failPull: false, stalePull: false, receivedAt: "", at: madeAt(1), moving: false, arriving: false };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -93,6 +93,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       relayBaseUrl: () => "http://127.0.0.1:9",
       fetchImpl,
       stateDir,
+      movingOut: () => line.moving,
+      arriving: () => line.arriving,
       logger: { debug() {}, info() {}, warn() {}, error() {} } as unknown as BotTextingDeps["logger"],
       now: () => Date.now(),
     });
@@ -983,6 +985,30 @@ describe("texting a scout from its home computer", () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await expect(setUp).resolves.toMatchObject({ status: "on" });
     expect(scout.chat.respondToDaexCard.mock.calls[0]![0]).toMatchObject({ itemId: "card-1", decision: "accept" });
+  });
+
+  it("starts nothing for a text while DAEX Cloud moves its computer: the relay keeps a new one, and one that waited here goes with the files", async () => {
+    const scout = setup();
+    scout.open.push({ ...question("secret-1"), questions: [{ id: "q", question: "Production key?", isSecret: true }] } as unknown as PendingInputRequest);
+    await scout.arrive({ id: "t1", text: "after that" });
+    const { quiet } = claude(scout);
+    scout.line.moving = true;
+    scout.open.splice(0);
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    scout.held.set("d-t2", { v: 1, type: "text", botId: SCOUT, id: "t2", text: "and this", files: [], at: scout.line.at });
+    scout.reconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect([scout.chat.sendMessage.mock.calls.length, [...scout.held.keys()]]).toEqual([0, ["d-t2"]]);
+
+    // The files are on the new computer, whose scouts' homes aren't written for a while yet.
+    scout.homes.delete(SCOUT);
+    Object.assign(scout.line, { moving: false, arriving: true });
+    scout.restart();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    scout.line.arriving = false;
+    scout.returns();
+    await quiet();
+    expect(scout.chat.sendMessage.mock.calls.map(([sent]) => sent.text)).toEqual(["after that", "and this"]);
   });
 
   it("sets a wake time while a text reply waits to be sent, so a resting computer wakes for it", async () => {

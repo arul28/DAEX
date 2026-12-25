@@ -524,13 +524,15 @@ export type ScoutReleaseFacts = {
   deleted: string[];
   /** Every live scout's DAEX Cloud home (`bots.home.<id>` with `kind: "cloud"`): not deleted by its row or its record. */
   cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }>;
+  /** Every live scout whose home is a computer by its device (`kind: "machine"`): the directory knows which devices are DAEX Cloud computers. */
+  machineHomes: Array<{ botId: string; deviceId: string }>;
 };
 
 /**
  * `POST /directory/scouts/release-facts` from the account directory's minute
  * cron (`botComputerRelease.ts` there): for each account and the scouts whose
  * own DAEX Cloud computer rests, which of them are deleted for good, and
- * where every live scout of the account is homed on DAEX Cloud. The directory
+ * where every live scout of the account is homed. The directory
  * frees a scout's computer only when its scout is deleted and no live scout
  * names that computer; this route only answers, it changes nothing.
  * Directory provenance is the only credential (the cron has no account
@@ -567,7 +569,7 @@ export async function handleDirectoryScoutReleaseFacts(
   }
   const answers: ScoutReleaseFacts[] = [];
   for (const account of accounts) {
-    const facts: ScoutReleaseFacts = { userId: account.userId, deleted: [], cloudHomes: [] };
+    const facts: ScoutReleaseFacts = { userId: account.userId, deleted: [], cloudHomes: [], machineHomes: [] };
     for (const accountKey of await accountKeysFor(env, account.userId)) {
       const [deleted, homes] = await Promise.all([
         env.DB.prepare(`
@@ -577,12 +579,13 @@ export async function handleDirectoryScoutReleaseFacts(
         `).bind(accountKey, SCOUT_SCOPE, JSON.stringify(account.botIds)).all<{ bot_id: unknown }>(),
         // The range on `setting_key` is the primary key's (`bots.home/` follows every `bots.home.` key).
         env.DB.prepare(`
-          select substr(h.setting_key, ${SCOUT_HOME_PREFIX.length + 1}) as bot_id,
-            json_extract(h.value_json, '$.instanceId') as instance_id, json_extract(h.value_json, '$.machineKey') as machine_key
+          select substr(h.setting_key, ${SCOUT_HOME_PREFIX.length + 1}) as bot_id, json_extract(h.value_json, '$.kind') as kind,
+            json_extract(h.value_json, '$.instanceId') as instance_id, json_extract(h.value_json, '$.machineKey') as machine_key,
+            json_extract(h.value_json, '$.deviceId') as device_id
           from account_settings h
           where h.user_id = ? and h.scope_key = ? and h.deleted = 0
             and h.setting_key >= '${SCOUT_HOME_PREFIX}' and h.setting_key < 'bots.home/'
-            and json_valid(h.value_json) and json_extract(h.value_json, '$.kind') = 'cloud'
+            and json_valid(h.value_json) and json_extract(h.value_json, '$.kind') in ('cloud', 'machine')
             and not exists (
               select 1 from account_settings t where t.user_id = h.user_id and t.scope_key = h.scope_key and t.deleted = 0
                 and t.setting_key = '${SCOUT_DELETED_PREFIX}' || substr(h.setting_key, ${SCOUT_HOME_PREFIX.length + 1})
@@ -593,13 +596,17 @@ export async function handleDirectoryScoutReleaseFacts(
                 and ${scoutRecordDeletedSql("r")}
             )
           limit ?
-        `).bind(accountKey, SCOUT_SCOPE, RELEASE_FACTS_MAX_SCOUTS).all<{ bot_id: unknown; instance_id: unknown; machine_key: unknown }>(),
+        `).bind(accountKey, SCOUT_SCOPE, RELEASE_FACTS_MAX_SCOUTS).all<{ bot_id: unknown; kind: unknown; instance_id: unknown; machine_key: unknown; device_id: unknown }>(),
       ]);
       for (const row of deleted.results ?? []) {
         if (typeof row.bot_id === "string" && !facts.deleted.includes(row.bot_id)) facts.deleted.push(row.bot_id);
       }
       for (const row of homes.results ?? []) {
         if (typeof row.bot_id !== "string") continue;
+        if (row.kind === "machine") {
+          if (typeof row.device_id === "string") facts.machineHomes.push({ botId: row.bot_id, deviceId: row.device_id });
+          continue;
+        }
         facts.cloudHomes.push({
           botId: row.bot_id,
           instanceId: typeof row.instance_id === "string" ? row.instance_id : null,

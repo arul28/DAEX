@@ -262,7 +262,11 @@ failure remains inspectable in the work log.
   transcript; once a complete, successful transcript read confirms none exists,
   `awaitingInput` and stale `provider_structured` attention clear (a failed or
   incomplete read, or a transcript that is not there yet, never clears a saved
-  wait).
+  wait). Similarly, when an external mirrored child card resolves for a Lead or
+  Scout that advertised "Needs you" from host-level `activeMirroredCards` via a
+  read-only summary read (`remember: false`) without an in-memory shown entry,
+  `receiveExternalChildPendingInput` still notifies so the badge recomputes and
+  clears without emitting a synthetic `closeMirroredCard` envelope.
 - **Only the person ends a question a restart left open**: their answer, or a new
   message, whose turn start closes every remaining restart-preserved card with a
   `pending_input_resolved` receipt. Whatever starts work without them asks
@@ -2602,7 +2606,10 @@ written after, since the notice is the dedupe anchor.
   for them, then they finish in the background. Independent chats it started
   (`peer`) stay, and so do all subagents of a CTO, a scout, or the copy a move
   left behind. Subagents in another project go when it is open, and those on
-  another machine when it is awake. Undo and Recently
+  another machine when it is awake. Non-cascade deletes with `keepSubagents: true`
+  (excluding moved-away copies) still prune the deleted parent's host-level mirrored
+  cards (`pruneMirroredCardsForDeletedParents`) without touching its subagents or
+  Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
   its machine was asleep) reports to the nearest live ancestor, up to the

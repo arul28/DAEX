@@ -236,6 +236,7 @@ extension WorkRootListScreen {
       localChatSummaries: localProjectionIsCurrent ? chatSummaries : [:],
       syncChatSummaryCache: syncService.chatSummaryCache,
       activeRoster: activeRoster,
+      focusedMachineKey: syncService.focusedMachineKey,
       focusedListed: focusedListed,
       remoteMachineRepos: remoteRowsAreCurrent ? inputs.remoteMachineRepos : [],
       activeLaunches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : [],
@@ -314,7 +315,8 @@ extension WorkRootListScreen {
       workStreamGroups: next.workStreamGroups,
       chatSummaries: built.effectiveChatSummaries,
       archivedSessionIds: next.archivedSessionIds,
-      showingArchived: selectedStatus == .archived
+      showingArchived: selectedStatus == .archived,
+      organization: next.organization
     )
     // Re-arm unconditionally, even when the presentation was unchanged: the
     // deadline this rebuild just crossed is gone, and the next one has to be
@@ -2195,6 +2197,7 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var localChatSummaries: [String: AgentChatSessionSummary]
   var syncChatSummaryCache: [String: AgentChatSessionSummary]
   var activeRoster: RemoteRosterProject?
+  var focusedMachineKey: String? = nil
   var focusedListed: Bool
   var remoteMachineRepos: [WorkRemoteMachineRepo]
   var activeLaunches: [ChatLaunchEntry]
@@ -2250,6 +2253,7 @@ extension WorkRootPresentationBuildInput {
       localChatSummaries: chats,
       syncChatSummaryCache: sync.chatSummaryCache,
       activeRoster: roster,
+      focusedMachineKey: sync.focusedMachineKey,
       focusedListed: inputs.primaryListsWork,
       remoteMachineRepos: inputs.remoteMachineReposProjectId == project?.id ? inputs.remoteMachineRepos : [],
       activeLaunches: inputs.primaryListsWork ? sync.activeProjectChatLaunches() : [],
@@ -2327,7 +2331,8 @@ func workPrepareAndBuildRootSessionPresentation(
     sessions: input.focusedListed ? activeRosterProjection.sessions : [],
     lanes: input.focusedListed ? activeRosterProjection.lanes : [],
     remote: input.remoteMachineRepos,
-    focused: input.activeRoster
+    focused: input.activeRoster,
+    focusedMachineKey: input.focusedMachineKey
   )
   var optimisticSessions = input.optimisticSessions
   let startedElsewhere = optimisticSessions.keys.filter { remoteMerge.remoteChats[$0] != nil }
@@ -2372,6 +2377,7 @@ func workPrepareAndBuildRootSessionPresentation(
     focusedRosterLive: input.focusedRosterLive
   )
   var nextRosterStartedAtBySessionId: [String: String] = [:]
+  var effectiveChatSummaries = chatSummariesSnapshot
   let sessionsSnapshot: [TerminalSessionSummary] = laneFiling.sessions.compactMap { rawSession in
     guard !input.hiddenSessionIds.contains(rawSession.id) else { return nil }
     var session = rawSession
@@ -2420,9 +2426,13 @@ func workPrepareAndBuildRootSessionPresentation(
       } else if session.awaitingOwnWorkAt == nil, let value = nonEmptyTrimmed(liveSummary?.awaitingOwnWorkAt) {
         session.awaitingOwnWorkAt = value
       }
+      let previousSessionTurnStart = nonEmptyTrimmed(session.currentTurnStartedAt)
       let rosterTurnStart = nonEmptyTrimmed(rosterChat.currentTurnStartedAt)
       let liveSummaryTurnStart = nonEmptyTrimmed(liveSummary?.currentTurnStartedAt)
       if let rosterTurnStart {
+        if let previousSessionTurnStart, previousSessionTurnStart != rosterTurnStart {
+          session.turnOpenWorkCount = nil
+        }
         session.currentTurnStartedAt = rosterTurnStart
       } else if !liveTurn {
         session.currentTurnStartedAt = nil
@@ -2438,6 +2448,31 @@ func workPrepareAndBuildRootSessionPresentation(
         session.turnOpenWorkCount = nil
       } else if session.turnOpenWorkCount == nil, liveSummarySameTurn, let value = liveSummary?.turnOpenWorkCount {
         session.turnOpenWorkCount = value
+      }
+      // Reconcile the derived `effectiveChatSummaries` copy too so downstream
+      // consumers that read `summary?.X ?? session.X` (turn-stall, wake, Jev
+      // coordinator, timers, row cards) never observe stale `listChatSessions`
+      // values overriding live roster transitions.
+      if var reconciledSummary = liveSummary {
+        if !session.startedAt.isEmpty, nonEmptyTrimmed(rosterChat.startedAt) != nil {
+          reconciledSummary.startedAt = session.startedAt
+        }
+        if reconciledSummary.launchedBySessionId == nil, let launchedBy = session.launchedBySessionId {
+          reconciledSummary.launchedBySessionId = launchedBy
+        }
+        reconciledSummary.nextWakeAt = session.nextWakeAt
+        reconciledSummary.awaitingOwnWorkAt = session.awaitingOwnWorkAt
+        reconciledSummary.currentTurnStartedAt = session.currentTurnStartedAt
+        reconciledSummary.turnOpenWorkCount = session.turnOpenWorkCount
+        if let rosterActivity = nonEmptyTrimmed(rosterChat.lifecycleUpdatedAt)
+          ?? nonEmptyTrimmed(session.lastActivityAt) {
+          let summaryDate = workParsedDate(reconciledSummary.lastActivityAt)
+          let rosterDate = workParsedDate(rosterActivity)
+          if summaryDate == nil || (rosterDate != nil && rosterDate! > summaryDate!) {
+            reconciledSummary.lastActivityAt = rosterActivity
+          }
+        }
+        effectiveChatSummaries[session.id] = reconciledSummary
       }
     } else if let liveSummary {
       if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary.nextWakeAt) {
@@ -2461,7 +2496,7 @@ func workPrepareAndBuildRootSessionPresentation(
   let optimisticSessionsSnapshot = baseOptimistic.merging(input.pendingCreationOptimisticSessions) { current, _ in current }
   let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
     localStorage: input.archivedSessionIdsStorage,
-    chatSummaries: chatSummariesSnapshot,
+    chatSummaries: effectiveChatSummaries,
     sessions: sessionsSnapshot + Array(optimisticSessionsSnapshot.values)
   )
   let machineFilterSnapshot = workExpandMachineFilter(
@@ -2476,7 +2511,7 @@ func workPrepareAndBuildRootSessionPresentation(
   var presentation = buildWorkRootSessionPresentation(
     sessions: sessionsSnapshot,
     optimisticSessions: optimisticSessionsSnapshot,
-    chatSummaries: chatSummariesSnapshot,
+    chatSummaries: effectiveChatSummaries,
     archivedSessionIds: archivedSessionIdsSnapshot,
     selectedStatus: input.selectedStatus,
     selectedLaneId: input.selectedLaneId,
@@ -2495,14 +2530,14 @@ func workPrepareAndBuildRootSessionPresentation(
     laneReturnState: input.laneReturnState,
     workGroupReturnState: input.workGroupReturnState
   )
-  for chat in input.activeRoster?.chats ?? [] where chatSummariesSnapshot[chat.id] == nil {
+  for chat in input.activeRoster?.chats ?? [] where effectiveChatSummaries[chat.id] == nil {
     presentation.savedModelById[chat.id] = chat.model
   }
   return WorkRootPreparedPresentationResult(
     presentation: presentation,
     remoteChats: remoteMerge.remoteChats,
     startedElsewhereIds: startedElsewhere,
-    effectiveChatSummaries: chatSummariesSnapshot,
+    effectiveChatSummaries: effectiveChatSummaries,
     rosterStartedAtBySessionId: nextRosterStartedAtBySessionId
   )
 }

@@ -67,6 +67,14 @@ public enum WindowHitTest {
         }
     }
 
+    /// Whether another window of the same app is in front of a window at a point. The app
+    /// finds what is in that one, and a background event can go past it.
+    public static func isBehindItsApp(
+        _ window: WindowHitCandidate, at point: CGPoint, in rows: [WindowServerRow]
+    ) -> Bool {
+        rows.prefix { $0.windowId != window.windowId }.contains { $0.pid == window.pid && $0.frame.contains(point) }
+    }
+
     /// Where keys go: the frontmost window of the lane, or nil for none.
     public static func frontmostPid(in candidates: [WindowHitCandidate]) -> pid_t? {
         candidates.first(where: { !$0.minimized })?.pid

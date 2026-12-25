@@ -4,11 +4,9 @@ import {
   awaitAllBackgroundTasks,
   base64ToBytes,
   base64UrlEncode,
-  claimPeriodicRun,
   contentLengthExceedsLimit,
   hasValidGitHubSignatureShape,
   type CursorRow,
-  DEFAULT_RETENTION_DAYS,
   encoder,
   evictExpiredCacheEntries,
   isRecord,
@@ -48,6 +46,7 @@ import {
 } from "./linearEvents";
 import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
+import { heldGitHubEventDays, insertGitHubEvent, pruneEventsAfterDelivery } from "./eventRetention";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
@@ -1400,52 +1399,94 @@ function summarizeGitHubEvent(githubEvent: string, payload: Record<string, unkno
   ].filter(Boolean).join(" · ");
 }
 
-const SLIM_GITHUB_EVENT_TYPES = new Set(["check_run", "check_suite", "workflow_run", "status"]);
+/**
+ * The fields a stored event keeps: `true` keeps the value, a nested shape keeps
+ * those fields of an object, and a one-element array does so for each entry.
+ */
+type KeptFields = { readonly [field: string]: true | KeptFields | readonly [KeptFields] };
+
+const KEPT_REPOSITORY: KeptFields = {
+  id: true, name: true, full_name: true, default_branch: true, private: true, owner: { login: true },
+};
+const KEPT_PULL_BRANCH: KeptFields = { ref: true, sha: true, repo: { id: true, name: true } };
+const KEPT_PULL_REQUESTS: readonly [KeptFields] = [{ number: true, head: KEPT_PULL_BRANCH, base: KEPT_PULL_BRANCH }];
+const KEPT_APP: KeptFields = { id: true, slug: true, name: true };
+const KEPT_CHECK_SUITE: KeptFields = {
+  id: true, head_branch: true, head_sha: true, status: true, conclusion: true, pull_requests: KEPT_PULL_REQUESTS,
+};
+const KEPT_DELIVERY: KeptFields = { action: true, installation: true, repository: KEPT_REPOSITORY };
 
 /**
- * Check-family payloads dominate storage, so remove only fields proven unused
- * by ADE instead of maintaining a fragile allowlist. We retain `action`,
- * `repository` (full_name/name/owner), `installation`, status sha/context/state,
- * and every check_run/check_suite/workflow_run field including pull_requests,
- * head_sha, status, conclusion, and name. prService uses those repo/PR/SHA
- * references to project or invalidate PRs; automation ingress preserves the
- * remaining raw event. Full payloads are kept for PRs, reviews, comments, and
- * ping. For check-family events only, the avatar-heavy top-level actor/org
- * duplicates are unused, and check_run.output is a large rendered report that
- * clients never inspect.
+ * What is stored of each check-family event. These four were 93% of the stored
+ * rows and filled D1's 10 GB in under four days, nearly all of it copies of the
+ * repository (three in one `workflow_run`), account and API-link fields that no
+ * client reads. Every other event is stored whole.
+ *
+ * ADE's readers of a stored check event, all in the desktop app's code: PR refresh
+ * (`webhookPrRefsFromPayload` in prService.ts: the repository, `sha`, and each
+ * `pull_requests` entry), the automation drain (automationIngressService.ts) and
+ * the workflow-run wait, which reads the run itself. That wait compares
+ * `head_repository.full_name` with the repository, so a fork's branch named
+ * `main` does not pass for the repository's own. A reader of another field adds
+ * it here first; cloud wakes (`githubEventFacts`) read the full delivery.
  */
-export function slimGitHubPayloadForStorage(
+const KEPT_GITHUB_FIELDS: Readonly<Record<string, KeptFields>> = {
+  workflow_run: {
+    ...KEPT_DELIVERY,
+    workflow: { id: true, name: true, path: true },
+    workflow_run: {
+      id: true, run_number: true, run_attempt: true, name: true, display_title: true, path: true, event: true,
+      status: true, conclusion: true, workflow_id: true, check_suite_id: true, head_branch: true, head_sha: true,
+      html_url: true, created_at: true, updated_at: true, run_started_at: true,
+      actor: { login: true },
+      triggering_actor: { login: true },
+      head_repository: { full_name: true },
+      pull_requests: KEPT_PULL_REQUESTS,
+    },
+  },
+  check_run: {
+    ...KEPT_DELIVERY,
+    check_run: {
+      id: true, name: true, head_sha: true, status: true, conclusion: true, html_url: true, details_url: true,
+      started_at: true, completed_at: true,
+      app: KEPT_APP,
+      check_suite: KEPT_CHECK_SUITE,
+      pull_requests: KEPT_PULL_REQUESTS,
+    },
+  },
+  check_suite: {
+    ...KEPT_DELIVERY,
+    check_suite: { ...KEPT_CHECK_SUITE, created_at: true, updated_at: true, app: KEPT_APP },
+  },
+  status: {
+    ...KEPT_DELIVERY,
+    id: true, sha: true, name: true, context: true, state: true, description: true, target_url: true,
+    created_at: true, updated_at: true,
+    branches: [{ name: true }],
+  },
+};
+
+function keepFields(value: unknown, kept: true | KeptFields | readonly [KeptFields]): unknown {
+  if (kept === true) return value;
+  if (Array.isArray(kept)) return Array.isArray(value) ? value.map((entry) => keepFields(entry, kept[0])) : value;
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(kept)
+      .filter(([field]) => value[field] !== undefined)
+      .map(([field, nested]) => [field, keepFields(value[field], nested)]),
+  );
+}
+
+function slimGitHubPayloadForStorage(
   githubEvent: string,
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (!SLIM_GITHUB_EVENT_TYPES.has(githubEvent)) return payload;
-
-  const {
-    organization: _organization,
-    enterprise: _enterprise,
-    sender: _sender,
-    ...slimmed
-  } = payload;
-  if (githubEvent !== "check_run" || !isRecord(slimmed.check_run)) return slimmed;
-
-  const { output: _output, ...checkRun } = slimmed.check_run;
-  return { ...slimmed, check_run: checkRun };
-}
-
-function githubRetentionDays(env: RelayEnv): number {
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  return Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
+  const kept = Object.hasOwn(KEPT_GITHUB_FIELDS, githubEvent) ? KEPT_GITHUB_FIELDS[githubEvent] : undefined;
+  return kept ? keepFields(payload, kept) as Record<string, unknown> : payload;
 }
 
 async function pruneOldEvents(env: RelayEnv): Promise<void> {
-  // Retention is measured in days; sweeping on every webhook only adds reads.
-  if (!claimPeriodicRun(env.DB, "prune-github-events", 10 * 60 * 1000)) return;
-  const retentionDays = githubRetentionDays(env);
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB
-    .prepare("delete from github_events where received_at < ?")
-    .bind(cutoff)
-    .run();
+  if (!await pruneEventsAfterDelivery(env, "github_events")) return;
 
   // Authorization verdicts expire far sooner than events. Both deletes are
   // indexed and normally match nothing, so this stays off the billing radar.
@@ -1522,7 +1563,7 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
   ]);
   if (existing) return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   const receivedAt = new Date().toISOString();
-  const insertResult = await env.DB
+  const insertResult = await insertGitHubEvent(env, env.DB
     .prepare(`
       insert or ignore into github_events(
         project_id, event_id, github_event, github_delivery, repository_full_name,
@@ -1540,8 +1581,7 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
       payloadJson,
       receivedAt,
       appRepo?.account_id ?? null,
-    )
-    .run();
+    ));
   if ((insertResult.meta?.changes ?? 1) === 0) {
     return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   }
@@ -1817,7 +1857,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     events: rows.map(rowToEvent),
     nextCursor: nextCursorForRows(rows, after),
     cursorExpired,
-    ...(ascending ? { hasMore, retentionDays: githubRetentionDays(env) } : {}),
+    ...(ascending ? { hasMore, retentionDays: await heldGitHubEventDays(env) } : {}),
   });
 }
 
