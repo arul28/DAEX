@@ -479,11 +479,15 @@ export function createSandbox({
   const realRepoSkills = path.join(repoRoot, ".agents/skills");
   for (const sk of repoSkillsNeeded) {
     const src = path.join(realRepoSkills, sk);
+    const variantSrc = variantDir ? path.join(variantDir, "repo-skills", sk) : null;
     const dst = path.join(repo, ".agents/skills", sk);
-    if (fs.existsSync(src)) copyDirRecursive(src, dst);
-    if (variantDir && fs.existsSync(path.join(variantDir, "repo-skills", sk))) {
-      copyDirRecursive(path.join(variantDir, "repo-skills", sk), dst);
+    const hasSrc = fs.existsSync(src);
+    const hasVariant = Boolean(variantSrc && fs.existsSync(variantSrc));
+    if (!hasSrc && !hasVariant) {
+      throw new Error(`Case ${testCase.id}: repoSkills entry missing in checkout: .agents/skills/${sk}`);
     }
+    if (hasSrc) copyDirRecursive(src, dst);
+    if (hasVariant) copyDirRecursive(variantSrc, dst);
   }
   if (fs.existsSync(path.join(repo, ".agents/skills"))) {
     copyDirRecursive(path.join(repo, ".agents/skills"), path.join(repo, ".claude/skills"));
@@ -615,6 +619,7 @@ export function createSandbox({
     headSha,
     stubs: testCase.stubs ?? {},
     defaults: defaults ?? {},
+    extraStubTools: testCase.extraStubTools ?? [],
   };
   fs.writeFileSync(path.join(caseDir, "stub-config.json"), JSON.stringify(stubConfig, null, 2), "utf8");
 

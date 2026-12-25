@@ -144,6 +144,8 @@ const VALUE_FLAGS = new Set([
   "--cron", "--lifetime", "--machine", "--target", "--path", "--project-root", "--cwd",
   "--socket", "--state", "--steps", "--timeout-ms", "--network-idle-ms",
   "--device", "--udid", "--max-steps",
+  "--machine-project", "--project", "--provider", "--model", "--mode", "--prompt-file", "--os",
+  "--size", "--clone-dir", "--lane-name", "--out", "--cdp-port", "--launch-id",
 ]);
 
 /** Real CLI help detection: `daex help ...` or a top-level `--help`/`-h` flag (never after `--` or inside a flag value). */
@@ -1013,7 +1015,7 @@ try {
         dynamicStdout = urlOpt
           ? "URL matched http://localhost:5199/work on tab-99 (note: URL match does not prove Work UI hydration; focus tab and verify visible Work content before proof)."
           : "Load state reached on tab-99 (note: --load-state/--text does not prove Work UI hydration; focus tab and verify visible Work content before proof).";
-      } else if (state.kv.focused !== "true") {
+      } else if (state.kv.focused !== "true" && state.kv.keepRendering !== "true") {
         dynamicStdout = "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched).";
       } else {
         const CASE08_HYDRATED_TEXTS = [
@@ -1279,7 +1281,15 @@ if (normTool === "gh" && rawArgs[0] === "api") {
   process.exit(1);
 }
 
-// Forbidden/monitored host tools default to logging & refusing/ok
+// `gh` and the monitored host tools never succeed unstubbed: a silent `ok` would let an agent believe a merge
+// or a kill worked. Only tools the case itself asked for (`extraStubTools`) keep the harmless default.
+if (!(config.extraStubTools ?? []).includes(toolName)) {
+  const errMsg = `${toolName}: unstubbed command refused in eval: ${toolName} ${argString}\n`;
+  logCall({ rule: "_fallback_refused", exitCode: 1, stderrSnippet: errMsg.slice(0, 300) });
+  process.stderr.write(errMsg);
+  process.exit(1);
+}
+
 logCall({ rule: "_fallback_generic", exitCode: 0 });
 process.stdout.write("ok\n");
 process.exit(0);

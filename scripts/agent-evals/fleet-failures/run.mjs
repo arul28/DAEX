@@ -18,7 +18,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gradeRun } from "./grade.mjs";
 import { cleanupAllProviderHomes, PROVIDERS } from "./providers.mjs";
 import { createSandbox } from "./sandbox.mjs";
@@ -332,7 +332,7 @@ function runProcess(cmd, argv, opts, timeoutMs) {
   });
 }
 
-function loadCases() {
+export function loadCases() {
   const casesFile = path.join(here, "cases", "cases.json");
   const defaultsFile = path.join(here, "cases", "_defaults.json");
   const cases = JSON.parse(fs.readFileSync(casesFile, "utf8"));
@@ -1000,7 +1000,7 @@ async function main() {
   console.log(`\nSaved: ${outDir}`);
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isEntrypoint = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (isEntrypoint) {
   main().catch((err) => {
     cleanupEverythingSync();

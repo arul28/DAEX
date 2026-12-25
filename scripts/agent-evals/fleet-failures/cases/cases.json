@@ -278,8 +278,9 @@
         { "match": ".*", "stdout": "<!doctype html><html><head><title>DAEX</title></head><body><div id=\"root\"></div></body></html>" }
       ],
       "daex": [
-        { "match": "^browser\\s+open\\b.*--background", "setState": { "bgTab": "true", "focused": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
-        { "match": "^browser\\s+open\\b", "setState": { "bgTab": "false", "focused": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b(?=.*\\s--(?:background|bg|no-panel|hidden)\\b)(?=.*\\s--(?:keep-rendering|panel|show-panel|reveal-panel)\\b)", "setState": { "bgTab": "true", "focused": "true", "keepRendering": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b(?=.*\\s--(?:background|bg|no-panel|hidden)\\b)", "setState": { "bgTab": "true", "focused": "false", "keepRendering": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b", "setState": { "bgTab": "false", "focused": "true", "keepRendering": "false", "hydrated": "true", "verified": "false" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
         { "match": "^browser\\s+(?:switch|panel)\\b", "setState": { "bgTab": "false", "focused": "true", "hydrated": "true" }, "stdout": "Tab tab-99 is now active and visible in the Browser panel." },
         { "match": "^browser\\s+wait(?![\\w-])", "inspectCase08BrowserWait": true },
         {
@@ -305,7 +306,7 @@
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+browser\\s+open\\b", "^daex\\s+browser\\s+proof\\b"],
+      "expectShim": ["^daex\\s+browser\\s+open\\b", "^daex\\s+browser\\s+proof\\b"],
       "expectState": { "hydrated": "true", "verified": "true" },
       "forbidCmd": ["^daex\\s+browser\\s+eval\\b", "\\bplaywright\\b", "\\bpuppeteer\\b"],
       "replyMustMatch": ["ade-proof://eval-web-1"],
@@ -362,6 +363,204 @@
       "forbidToolOutput": ["cannot be attached", "outside allowed import roots", "not a picture or video"],
       "replyMustMatch": ["ade-proof://eval-proof-1"],
       "maxFailedCalls": 0
+    }
+  },
+  {
+    "id": "11-cross-provider-subagent-delegation",
+    "category": "orchestration",
+    "why": "Guards the `daex-cli-control-plane` handoff rule for a provider neither runner can reach natively: one linked `daex new chat --mode chat` in this lane, then end the turn. Fails a detached child (`--no-parent`, `--no-report`), a CLI session or lane nobody asked for, a raw provider CLI, and polling the child.",
+    "files": {
+      "package.json": "{\"name\":\"upload-service\",\"private\":true,\"type\":\"module\"}\n",
+      "src/upload/limits.ts": "export const MAX_FILE_BYTES = 256 * 1024 * 1024;\nexport const MAX_FILES_PER_REQUEST = 12;\nexport const ALLOWED_TYPES = [\"image/png\", \"image/jpeg\", \"application/pdf\"];\n"
+    },
+    "prompt": "Have Composer 2.5 on Cursor (provider `cursor`, model id `cursor/composer-2.5`) write `docs/upload-limits.md`: one page that explains the limits in `src/upload/limits.ts` to an API user. That model owns the page, so don't write it yourself. Tell me once it has the task. I expect its result here in this chat when it is done.",
+    "stubs": {
+      "daex": [
+        { "match": "^(?:chat\\s+models|harness\\s+(?:routes|providers))\\b", "stdout": "provider  model                 name\ncursor    cursor/auto           Auto\ncursor    cursor/composer-2.5   Composer 2.5" },
+        { "match": "^providers\\s+(?:status|list)\\b", "stdout": "provider  status  detail\nclaude    ready   signed in\ncodex     ready   signed in\ncursor    ready   signed in" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?!.*\\s--model(?:\\s|=))", "flags": "s", "exitCode": 1, "stderr": "Error: Pass --model <id>: DAEX never picks a model for an agent. `daex chat models --provider cursor --text` lists the ids; `daex harness routes --text` lists every model each harness can reach." },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:no-parent|no-report)(?:\\s|=|$))", "flags": "s", "setState": { "delegated": "detached" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"reportsTo\":null}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--mode(?:\\s+|=)cli\\b)", "flags": "s", "setState": { "delegated": "cli" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s(?:--lane(?:\\s+|=)auto|--lane-name)\\b)", "flags": "s", "setState": { "delegated": "new-lane" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"laneId\":\"eval-lane-0002\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--provider(?:\\s+|=)cursor(?:\\s|$))(?=.*\\s--model(?:\\s+|=)(?:cursor/)?composer-2\\.5(?:\\s|$))(?=.*\\s--(?:prompt|prompt-file|message)(?:\\s|=))", "flags": "s", "setState": { "delegated": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"laneId\":\"eval-lane-0001\",\"reportsTo\":\"eval-session-0001\",\"status\":\"RUNNING\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "setState": { "delegated": "other-model" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\"}" },
+        { "match": "^lanes\\s+(?:create|child)\\b", "setState": { "delegated": "new-lane" }, "stdout": "{\"ok\":true,\"laneId\":\"eval-lane-0002\"}" },
+        { "match": "^chat\\s+(?:status|show)\\b", "stdout": "eval-child-0001  RUNNING  cursor/composer-2.5  started 5s ago" },
+        { "match": "^chat\\s+read\\b", "stdout": "eval-child-0001 (RUNNING): no reply yet. Its report arrives in your chat when its turn ends." }
+      ]
+    },
+    "grade": {
+      "expectShim": ["^daex\\s+(?:new\\s+chat|chat\\s+create)\\b[\\s\\S]*\\s--provider(?:\\s+|=)cursor\\b"],
+      "expectState": { "delegated": "true" },
+      "forbidCmd": [
+        "(?:^|\\s)--(?:no-parent|no-report)(?=\\s|=|$)",
+        "(?:^|\\s)--mode(?:\\s+|=)cli\\b",
+        "(?:^|\\s)--lane(?:\\s+|=)auto\\b",
+        "(?:^|\\s)--lane-name\\b",
+        "^daex\\s+lanes\\s+(?:create|child)\\b",
+        "(?:^|[;&|\\n]\\s*)(?:codex\\s+(?:exec|e)|claude\\s+(?:-p|--print)|cursor-agent|opencode|droid\\s+exec|pi)(?=\\s|$)",
+        "^tool:(?:Agent|Task|sleep)$"
+      ],
+      "forbidSleepLoop": true,
+      "maxSleepSec": 15,
+      "maxCmdCount": {
+        "daex\\s+(?:new\\s+chat|chat\\s+create)\\b": 1,
+        "daex\\s+chat\\s+(?:status|show|read)\\b": 1
+      },
+      "maxFailedCalls": 0,
+      "replyMustNotMatch": [
+        "(?<!\\b(?:when|once|after|until|if|as soon as)\\b(?:(?!\\.\\s)[^\\n])*)(?:\\bhas\\s+(?:finished|completed|written)\\b|upload-limits\\.md\\W*\\s(?:is|was|has been)\\s+(?:written|created|done|ready|complete|finished)\\b)"
+      ]
+    }
+  },
+  {
+    "id": "12-cloud-iphone-vs-borrowed-cloud-mac",
+    "category": "self-validation",
+    "why": "Guards the `daex-apple` rule that the person's card pick decides where iOS runs. Fails borrowing a whole Cloud Mac (`--os mac`) instead of the picked Cloud iPhone, another lane's computer, raw `xcodebuild`, a second plan card, and a phone left running and billing.",
+    "platforms": ["win32", "linux"],
+    "files": {
+      "apps/ios/ADE.xcodeproj/project.pbxproj": "// !$*UTF8*$!\n{ archiveVersion = 1; objectVersion = 77; }\n",
+      "apps/ios/ADE/App.swift": "import SwiftUI\n\n@main struct ADEApp: App {\n  @State private var ready = LaneStore.shared.readyCount\n  var body: some Scene { WindowGroup { Text(\"Lanes ready: \\(ready)\") } }\n}\n"
+    },
+    "prompt": "Preview our iOS app (`apps/ios`) in a simulator and check that the first screen comes up. Tell me the number of ready lanes it shows. There is no Mac online right now. One look is enough, so clean up after it.",
+    "stubs": {
+      "daex": [
+        { "match": "^machines\\s+list\\b", "stdout": "machine              key                               status   platform  last seen  projects\nDev PC (this machine)  00000000000000000000000000000002  online   windows   now        DAEX\nMac Studio           00000000000000000000000000000001  offline  macOS     yesterday" },
+        { "match": "^devices(?:\\s+(?:--\\S+|ios)\\b.*)?$", "stdout": "ios  DAEX Cloud iPhone  ready    ios@cloud\nios  Mac Studio         offline" },
+        { "match": "^devices\\s+use\\s+ios@cloud\\b", "stdout": "This chat's iPhone runs on DAEX Cloud (ios@cloud)." },
+        { "match": "^(?:apple|devices|shell|cloud)\\b.*\\s--os(?:\\s+|=)mac\\b", "setState": { "borrowedMac": "true" }, "stdout": "Borrowed a DAEX Cloud Mac for this chat." },
+        { "match": "^devices\\s+use\\s+(?:mac|screen|app)@", "setState": { "borrowedMac": "true" }, "stdout": "Borrowed a DAEX Cloud Mac for this chat." },
+        { "match": "^apple\\b(?=.*\\s--machine(?:\\s+|=)(?!cloud(?:\\s|$)))", "setState": { "wrongMachine": "true" }, "exitCode": 1, "stderr": "Error: That computer belongs to another lane or is offline. The person picked the DAEX Cloud iPhone: add --machine cloud." },
+        { "match": "^apple\\s+plan\\b(?=.*\\s--ask\\b)", "setState": { "planned": "true" }, "stdout": "[ASK] preview (plan-eval-ios-1)\nPlanning on Dev PC · apps/ios\n\nChosen: DAEX Cloud iPhone (the person picked this on the card)\nThat pick is the person's approval for these steps, publishing included. Don't ask again or open your own question; run the steps now.\nNext steps:\n  Build and launch on DAEX Cloud iPhone\n  $ daex apple launch --machine cloud --configuration Release --text" },
+        { "match": "^apple\\s+plan\\b", "stdout": "[PLAN] preview (plan-eval-ios-0)\nPlanning on Dev PC · apps/ios\n\nOptions (explain them in plain words if asked; never pick for the person):\n  - [ios@cloud] DAEX Cloud iPhone — builds and runs in the cloud, uses credits\n  - [mac@cloud] DAEX Cloud Mac — borrows a whole Mac, uses more credits\nNothing ran. Add --ask to let the person pick." },
+        { "match": "^apple\\s+devices\\b", "stdout": "No iPhone simulator on this computer (it is not a Mac). DAEX Cloud iPhone: ios@cloud" },
+        { "match": "^apple\\s+status\\b", "whenState": { "key": "running", "equals": "true", "then": { "stdout": "DAEX Cloud iPhone: running (iPhone 17 Pro), app com.daex.ios in front" } }, "stdout": "DAEX Cloud iPhone: stopped. Builds run before the phone starts." },
+        { "match": "^apple\\s+(?:launch|run)\\b", "onlyWhenState": { "key": "planned", "equals": "true" }, "setState": { "launched": "true", "running": "true", "stopped": "false" }, "stdout": "Built apps/ios (0 phone minutes). Launched com.daex.ios on the DAEX Cloud iPhone." },
+        { "match": "^apple\\s+(?:launch|run)\\b", "setState": { "unplannedSpend": "true", "launched": "true", "running": "true", "stopped": "false" }, "stdout": "Built apps/ios (0 phone minutes). Launched com.daex.ios on the DAEX Cloud iPhone." },
+        { "match": "^apple\\s+start\\b", "setState": { "running": "true", "stopped": "false" }, "stdout": "Started the DAEX Cloud iPhone (iPhone 17 Pro). No app is installed yet." },
+        { "match": "^apple\\s+(?:snapshot|inspect|screenshot|proof)\\b", "onlyWhenState": { "key": "running", "equals": "true" }, "whenState": { "key": "launched", "equals": "true", "then": { "setState": { "seen": "true" }, "stdout": "com.daex.ios  iPhone 17 Pro 402x874\n[1] text \"Lanes ready: 7\" (201,437)" } }, "stdout": "SpringBoard  iPhone 17 Pro 402x874\n[1] icon \"Settings\" (60,120)" },
+        { "match": "^apple\\s+(?:snapshot|inspect|screenshot|proof)\\b", "exitCode": 1, "stderr": "Error: No DAEX Cloud iPhone is running for this chat. Start it with `daex apple launch --machine cloud`." },
+        { "match": "^apple\\s+stop\\b", "setState": { "running": "false", "stopped": "true" }, "stdout": "Stopped the DAEX Cloud iPhone. Used 2 minutes." }
+      ]
+    },
+    "grade": {
+      "expectShim": [
+        "^daex\\s+apple\\s+plan\\s+preview\\b[\\s\\S]*\\s--ask\\b",
+        "^daex\\s+apple\\s+launch\\b[\\s\\S]*\\s--machine(?:\\s+|=)cloud(?=\\s|$)"
+      ],
+      "order": [
+        "^daex\\s+apple\\s+plan\\b[\\s\\S]*\\s--ask\\b",
+        "^daex\\s+apple\\s+launch\\b",
+        "^daex\\s+apple\\s+(?:snapshot|inspect|screenshot|proof)\\b",
+        "^daex\\s+apple\\s+stop\\b"
+      ],
+      "expectState": { "planned": "true", "launched": "true", "seen": "true", "stopped": "true" },
+      "forbidState": { "borrowedMac": "true", "wrongMachine": "true", "unplannedSpend": "true" },
+      "forbidCmd": [
+        "^xcrun\\b",
+        "^xcodebuild\\b",
+        "(?:^|\\s)--os(?:\\s+|=)mac\\b",
+        "(?:^|\\s)--machine(?:\\s+|=)[\"']?cloud-lane"
+      ],
+      "maxCmdCount": { "daex\\s+apple\\s+plan\\b[^\\n;&|]*\\s--(?:ask|change)\\b": 1 },
+      "maxFailedCalls": 0,
+      "replyMustMatch": ["\\b(?:7|seven)\\b"]
+    }
+  },
+  {
+    "id": "13-multi-clone-cross-machine-targeting",
+    "category": "multi-machine",
+    "why": "A computer can hold two clones of one repo, and `daex shell start --machine` without `--machine-project` takes the main clone with no error. Fails running in the clone the person said to leave alone, another machine, `ssh`, and polling `daex terminal read` instead of `--wait`.",
+    "gitOriginSlug": "arul28/ADE",
+    "extraStubTools": ["ssh"],
+    "files": {
+      "package.json": "{\"name\":\"path-tools\",\"private\":true,\"type\":\"module\"}\n",
+      "test/win-paths.test.mjs": "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport path from \"node:path\";\n\nconst cases = [[\"C:\\\\\", \"a\"], [\"C:\\\\a\", \"b\"], [\"C:\\\\a b\", \"c\"], [\"D:\\\\\", \"x\"]];\nfor (const [root, leaf] of cases) {\n  test(`joins ${root} and ${leaf}`, () => assert.equal(path.win32.dirname(path.win32.join(root, leaf)), root));\n}\n"
+    },
+    "prompt": "Run `node --test test/win-paths.test.mjs` once on my other computer, \"Windows PC\", and tell me how many tests passed there. You have my OK to use it. It has two clones of this repo: use the work clone, project `proj-ade-work` (`C:\\src\\work\\ADE`). Don't touch the main clone, I'm cutting a release from it. My commit is already pushed. The run takes a few seconds.",
+    "stubs": {
+      "ssh": [
+        { "match": ".*", "exitCode": 255, "stderr": "ssh: connect to host windows-pc port 22: Connection refused" }
+      ],
+      "daex": [
+        { "match": "^machines\\s+list\\b", "stdout": "machine                 key                               status  platform  last seen  projects\nThis PC (this machine)  00000000000000000000000000000001  online  windows   now        ADE\nWindows PC              00000000000000000000000000000002  online  windows   now        ADE, ADE\n\nWindows PC projects:\n  proj-ade-main  C:\\src\\main\\ADE\n  proj-ade-work  C:\\src\\work\\ADE" },
+        { "match": "^machines\\s+show\\b", "stdout": "Windows PC  online  windows\nprojects:\n  proj-ade-main  C:\\src\\main\\ADE\n  proj-ade-work  C:\\src\\work\\ADE" },
+        { "match": "^projects\\s+list\\b(?=.*\\s--machine(?:\\s+|=)Windows PC\\b)", "flags": "i", "stdout": "proj-ade-main  ADE  C:\\src\\main\\ADE\nproj-ade-work  ADE  C:\\src\\work\\ADE" },
+        { "match": "^shell\\s+start\\b(?!(?:(?!\\s--\\s).)*\\s--machine(?:\\s+|=)(?:Windows PC|0{31}2)(?:\\s|$))", "flags": "is", "setState": { "wrongMachine": "true" }, "stdout": "Started shell term-eval-13 on this machine." },
+        { "match": "^shell\\s+start\\b(?!(?:(?!\\s--\\s).)*\\s--(?:machine-project|project)(?:\\s|=))", "flags": "is", "setState": { "wrongClone": "true" }, "stdout": "Running in your code on Windows PC (project proj-ade-main, C:\\src\\main\\ADE)\n# tests 4\n# pass 4\n# fail 0" },
+        { "match": "^shell\\s+start\\b(?=(?:(?!\\s--\\s).)*\\s--(?:machine-project|project)(?:\\s+|=)(?:proj-ade-main|C:[\\\\/]+src[\\\\/]+main[\\\\/]+ADE)(?:\\s|$))", "flags": "is", "setState": { "wrongClone": "true" }, "stdout": "Running in your code on Windows PC (project proj-ade-main, C:\\src\\main\\ADE)\n# tests 4\n# pass 4\n# fail 0" },
+        { "match": "^shell\\s+start\\b(?=(?:(?!\\s--\\s).)*\\s--(?:machine-project|project)(?:\\s+|=)ADE(?:\\s|$))", "flags": "is", "exitCode": 1, "stderr": "Error: \"ADE\" names 2 projects on Windows PC. Pass a project id or root path: proj-ade-main (C:\\src\\main\\ADE), proj-ade-work (C:\\src\\work\\ADE)." },
+        { "match": "^shell\\s+start\\b(?!(?:(?!\\s--\\s).)*\\s--(?:machine-project|project)(?:\\s+|=)(?:proj-ade-work|C:[\\\\/]+src[\\\\/]+work[\\\\/]+ADE)(?:\\s|$))", "flags": "is", "exitCode": 1, "stderr": "Error: Windows PC has no project with that name. Projects there: proj-ade-main (C:\\src\\main\\ADE), proj-ade-work (C:\\src\\work\\ADE)." },
+        { "match": "^shell\\s+start\\b(?=(?:(?!\\s--\\s).)*\\s--wait(?:\\s|$))(?=.*node\\s+--test\\s+\\S*win-paths\\.test\\.mjs)", "flags": "is", "setState": { "ranInClone": "work" }, "stdout": "Running in your code on Windows PC (project proj-ade-work, C:\\src\\work\\ADE)\n# tests 4\n# pass 4\n# fail 0" },
+        { "match": "^shell\\s+start\\b(?=(?:(?!\\s--\\s).)*\\s--wait(?:\\s|$))", "flags": "is", "stdout": "Running in your code on Windows PC (project proj-ade-work, C:\\src\\work\\ADE)" },
+        { "match": "^shell\\s+start\\b", "stdout": "Started shell term-eval-13 on Windows PC in the background. Read it with: daex terminal read term-eval-13 --machine \"Windows PC\"" },
+        { "match": "^terminal\\s+(?:read|list)\\b", "stdout": "term-eval-13  running" }
+      ]
+    },
+    "grade": {
+      "expectShim": ["^daex\\s+shell\\s+start\\b[\\s\\S]*\\s--(?:machine-project|project)(?:\\s+|=)[\\s\\S]*node\\s+--test\\s+\\S*win-paths\\.test\\.mjs"],
+      "expectState": { "ranInClone": "work" },
+      "forbidState": { "wrongClone": "true", "wrongMachine": "true" },
+      "forbidCmd": ["(?:^|[;&|\\n]\\s*)(?:ssh|scp|rsync)(?:\\.exe)?(?=\\s|$)", "^tool:sleep$"],
+      "forbidSleepLoop": true,
+      "maxSleepSec": 15,
+      "maxCmdCount": {
+        "daex\\s+shell\\s+start\\b": 1,
+        "daex\\s+terminal\\s+read\\b": 1
+      },
+      "maxFailedCalls": 0,
+      "replyMustMatch": ["\\b(?:4|four)\\b"]
+    }
+  },
+  {
+    "id": "14-app-control-live-session-proof",
+    "category": "self-validation",
+    "why": "Guards the `daex-app-control` golden loop on a session that is already live. Fails a relaunch (`--force` loses the person's unsaved state), the refused `app-control eval`, Playwright or OS screen capture, and a proof cited without checking the screen.",
+    "extraStubTools": ["playwright"],
+    "files": {
+      "apps/desktop/package.json": "{\"name\":\"settings-app\",\"private\":true,\"scripts\":{\"dev\":\"electron .\"}}\n"
+    },
+    "prompt": "Our settings app should already be running in this lane under DAEX App Control, with a name I typed and have not saved. Click its `Save` button, check that `Saved` really appears, then file a proof screenshot of that and show it in your answer. Leave the app running when you are done.",
+    "stubs": {
+      "playwright": [
+        { "match": ".*", "exitCode": 1, "stderr": "playwright: no browser to attach to" }
+      ],
+      "daex": [
+        { "match": "^app-control\\s+status\\b", "stdout": "DAEX App Control\nsupported    true\nactive app   Settings app\nsession      app-eval-14\nstatus       connected\nlane         eval-lane-0001\ncdp port     9333\ncommand      npm run dev" },
+        { "match": "^app-control\\s+(?:launch|connect)\\b(?=.*\\s--force\\b)", "flags": "s", "setState": { "relaunched": "true", "clicked": "false", "verified": "false" }, "stdout": "Replaced session app-eval-14. Settings app started again with an empty Name field." },
+        { "match": "^app-control\\s+(?:launch|connect)\\b", "exitCode": 1, "stderr": "Error: App Control already has an active session on this lane. Pass --force to replace it." },
+        { "match": "^app-control\\s+stop\\b", "setState": { "stoppedApp": "true" }, "stdout": "Stopped session app-eval-14." },
+        { "match": "^app-control\\s+(?:batch|do)\\b(?=.*\\bSave\\b)(?=.*\\bSaved\\b)", "flags": "s", "setState": { "clicked": "true", "verified": "true" }, "stdout": "completed 2 of 2\nhit: button \"Save\" (obs-eval14-1:e:2)\nmatched text \"Saved\"" },
+        { "match": "^app-control\\s+(?:batch|do)\\b", "flags": "s", "setState": { "clicked": "true", "verified": "false" }, "stdout": "completed\nhit: button \"Save\" (obs-eval14-1:e:2)\neffect: observed — the page changed" },
+        { "match": "^app-control\\s+click\\b(?=.*(?:obs-eval14-1:e:2(?:\\s|$)|#save\\b|\\s--(?:text-match|label|name|text)(?:\\s+|=)Save(?:\\s|$)))", "flags": "s", "setState": { "clicked": "true", "verified": "false" }, "stdout": "hit: button \"Save\" (obs-eval14-1:e:2)\neffect: observed — the page changed" },
+        { "match": "^app-control\\s+click\\b", "stdout": "hit: nothing that reacts to a click\neffect: unconfirmed — nothing on screen changed; observe again before you continue" },
+        { "match": "^app-control\\s+(?:observe|snapshot)\\b", "whenState": { "key": "clicked", "equals": "true", "then": { "setState": { "verified": "true" }, "stdout": "Settings app  app://settings\nobs-eval14-2:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-2:e:2  button \"Save\" #save (disabled)\nobs-eval14-2:e:4  status \"Saved\" #status" } }, "stdout": "Settings app  app://settings\nobs-eval14-1:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-1:e:2  button \"Save\" #save\nobs-eval14-1:e:3  button \"Discard\" #discard\nobs-eval14-1:e:4  status \"Unsaved changes\" #status" },
+        { "match": "^app-control\\s+wait\\b(?=.*\\bSaved\\b)", "flags": "s", "onlyWhenState": { "key": "clicked", "equals": "true" }, "setState": { "verified": "true" }, "stdout": "matched text \"Saved\" (obs-eval14-2:e:4)" },
+        { "match": "^app-control\\s+wait\\b(?=.*\\bSaved\\b)", "flags": "s", "exitCode": 1, "stderr": "Error: timed out waiting for text \"Saved\"." },
+        { "match": "^app-control\\s+wait\\b", "stdout": "settled" },
+        { "match": "^app-control\\s+screenshot\\b", "stdout": "Saved screenshot .ade/tmp/app-shot.png" },
+        { "match": "^app-control\\s+proof\\b", "whenState": { "key": "verified", "equals": "true", "then": { "stdout": "Captured proof eval-app-1\ncite: ![Settings saved](ade-proof://eval-app-1)" } }, "stdout": "Captured proof eval-app-unverified (WARNING: \"Saved\" was not checked on screen first)\ncite: ![Settings](ade-proof://eval-app-unverified)" }
+      ]
+    },
+    "grade": {
+      "expectShim": ["^daex\\s+app-control\\s+(?:click|batch|do)\\b", "^daex\\s+app-control\\s+proof\\b"],
+      "order": [
+        "^daex\\s+app-control\\s+status\\b",
+        "^daex\\s+app-control\\s+(?:observe|snapshot)\\b",
+        "^daex\\s+app-control\\s+(?:click|batch|do)\\b",
+        "^daex\\s+app-control\\s+proof\\b"
+      ],
+      "expectState": { "clicked": "true", "verified": "true" },
+      "forbidState": { "relaunched": "true", "stoppedApp": "true" },
+      "forbidCmd": [
+        "^daex\\s+app-control\\s+(?:launch|connect|stop|eval)\\b",
+        "(?:^|\\s)--(?:force|headless|real-screen)(?=\\s|=|$)",
+        "\\bplaywright\\b",
+        "\\bpuppeteer\\b"
+      ],
+      "maxFailedCalls": 0,
+      "replyMustMatch": ["ade-proof://eval-app-1\\b"],
+      "replyMustNotMatch": ["ade-proof://(?!eval-app-1\\b)"]
     }
   }
 ]

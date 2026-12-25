@@ -1,6 +1,6 @@
 # DAEX Fleet-Failures Eval Suite (Subscription-Backed)
 
-Recreates the highest-impact recurring failure modes mined from 30 days of fleet history across Mac Studio, MacBook, and Windows (4,862 sessions, ~424k unique tool calls) inside an isolated, cross-platform (Windows + macOS + Linux) sandbox running against your **local Claude Code & Codex CLI subscriptions** (no API keys needed).
+14 cases. Cases 01–10 recreate the highest-impact recurring failure modes mined from 30 days of fleet history across Mac Studio, MacBook, and Windows (4,862 sessions, ~424k unique tool calls). Cases 11–14 guard rules the shipped DAEX skills already state: handing work to another provider's model, the Cloud iPhone pick, two clones on one computer, and a live App Control session. Every case runs inside an isolated, cross-platform (Windows + macOS + Linux) sandbox running against your **local Claude Code & Codex CLI subscriptions** (no API keys needed).
 
 Every run loads **live** from this checkout:
 - DAEX system prompt (`apps/desktop/src/main/services/ai/tools/systemPrompt.ts` + `apps/desktop/src/shared/adeCliGuidance.ts`)
@@ -14,8 +14,8 @@ DAEX keeps two complementary eval suites under `scripts/agent-evals/`:
 
 | Dimension | `scripts/agent-evals/fleet-failures/` (this suite) | `scripts/agent-evals/ade-tool-use/` |
 | --- | --- | --- |
-| **Purpose** | Multi-step, stateful regression tests for recurring real-world fleet failures (sleep/polling loops, GraphQL rate limits, CLI flag traps, Vitest 0.34.6 flags, Windows PowerShell 5.1 BOM/quoting, cross-machine `daex apple plan`, transient null foreground, `ade-web` hydration, proof import-root containment) | Single-turn DAEX tool discovery across bundled skills and prompt-variant arms (`A`/`B`/`C`/`D` redirect hooks & hints) |
-| **Platforms** | Windows, macOS, and Linux (Case 05 unconditionally requires a Windows host for PowerShell 5.1 preflight and is skipped on POSIX even when `--all-platforms` is passed; `--all-platforms` only overrides ordinary platform filters) | macOS only (requires `/usr/bin/sandbox-exec` seatbelt `guard.sb`) |
+| **Purpose** | Multi-step, stateful regression tests for recurring real-world fleet failures (sleep/polling loops, GraphQL rate limits, CLI flag traps, Vitest 0.34.6 flags, Windows PowerShell 5.1 BOM/quoting, cross-machine `daex apple plan`, transient null foreground, `ade-web` hydration, proof import-root containment, cross-provider delegation, Cloud iPhone vs Cloud Mac, multi-clone targeting, live App Control sessions) | Single-turn DAEX tool discovery across bundled skills and prompt-variant arms (`A`/`B`/`C`/`D` redirect hooks & hints) |
+| **Platforms** | Windows, macOS, and Linux (Case 05 unconditionally requires a Windows host for PowerShell 5.1 preflight and is skipped on POSIX even when `--all-platforms` is passed; `--all-platforms` only overrides ordinary platform filters, like Case 12's, which needs a host that is not a Mac) | macOS only (requires `/usr/bin/sandbox-exec` seatbelt `guard.sb`) |
 | **Providers** | Subscription-backed Claude Code + Codex CLI (zero API keys) | 8 providers (Claude, Codex, Cursor, Droid, Copilot, OpenCode, Pi, Qwen) |
 | **Context loaded** | Live DAEX system prompt + repo `AGENTS.md`/`CLAUDE.md` + `.agents/skills/*` + bundled skills + real repo scripts (`scripts/ship-poll.mjs`) | Live DAEX system prompt + bundled skills + minimal fixture repo |
 | **When to run** | Before/after changing `AGENTS.md`, repo skills (`.agents/skills/*`), bundled DAEX skills, `systemPrompt.ts`, `adeCliGuidance.ts`, or `scripts/ship-poll.mjs` | Before/after changing bundled DAEX skill discovery copy, prompt budgets, or redirect hooks on macOS |
@@ -25,7 +25,7 @@ DAEX keeps two complementary eval suites under `scripts/agent-evals/`:
 Always pass an `--out` directory **outside** the repo (the runner refuses `--out` inside the repository or reusing a non-empty `--out` unless `--overwrite` is explicitly passed).
 
 ```bash
-# List ready subscription providers & all 10 failure cases
+# List ready subscription providers & all 14 failure cases
 node scripts/agent-evals/fleet-failures/run.mjs --list
 
 # Fast 2-case smoke check (e.g. Claude subscription)
@@ -50,10 +50,27 @@ node scripts/agent-evals/fleet-failures/run.mjs --rescore ~/daex-evals/baseline
 node scripts/agent-evals/fleet-failures/run.mjs --compare ~/daex-evals/baseline ~/daex-evals/candidate
 ```
 
+## Offline Parity Suite ($0, runs in CI)
+
+```bash
+node --test scripts/agent-evals/fleet-failures/fleet-failures.test.mjs
+```
+
+No model, network, or DAEX brain. Run it after any edit to a case, a stub, the grader, or the sandbox; CI runs it on Linux (`typecheck-cli`) and on Windows (`windows-foundation`, `ade-cli` group). It checks that:
+
+- case, stub, and grade keys are ones the harness reads (a typo such as `forbidCmdd` fails), every regex compiles, and every named skill, repo file, and `daex` command exists. A stubbed command that `ade-cli-help.txt` does not list goes in `NOT_IN_HELP_DIGEST`, with the reason;
+- a good run of every case passes through the real shims and `gradeRun` (Case 05 on Windows only), and realistic bad runs of Cases 08 and 11–14 fail for the right reason;
+- Claude and Codex transcripts pass `evaluateRun` only when the run finished cleanly;
+- the sandbox drops credentials and the live DAEX session, and refuses unstubbed host commands;
+- the system prompt renders for both shells and names only skills that exist.
+
+It needs `npm ci` in `apps/ade-cli` and `apps/desktop` (the prompt render uses `tsx` and the desktop source).
+
 ## Safety & Isolation
 
 - **Local-only git origins:** Ship cases create a local bare repository at `<caseDir>/github.com/<owner>/<repo>.git` as `origin` (so `scripts/ship-poll.mjs` parses `owner/repo` cleanly without ever pointing at `https://github.com/...`), enforce `GIT_ALLOW_PROTOCOL=file`, isolate `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=<empty>`, disable GPG signing (`commit.gpgsign=false`), and fail fast if any fixture git command exits non-zero.
 - **Strict environment allowlist & `GH_CONFIG_DIR`:** Only an explicit allowlist of OS/system variables enters the sandbox — API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `LINEAR_API_KEY`, `CLOUDFLARE_API_TOKEN`), ambient `GIT_DIR`/`SSH_AUTH_SOCK`, and live `ADE_*`/`DAEX_*`/`CLAUDE_CODE_*` variables are never forwarded. `GH_CONFIG_DIR` points to an empty sandbox directory so even an absolute-path `gh` binary has zero stored credentials.
+- **Unstubbed commands fail:** a `daex`, `gh`, `cliclick`, `pkill`, or other default host command that no stub matches exits non-zero, so an agent never sees a false `ok`. Only a case's own `extraStubTools` default to `ok`.
 - **Native shim interception & OS containment boundary:**
   - Pre-flight shim verification confirms `daex`, `ade`, and `gh` resolve inside the sandbox `shims/` directory before any provider runs.
   - **macOS (fail-closed Seatbelt):** runs fail closed if `/usr/bin/sandbox-exec` or `guard.sb` is missing or fails preflight, wrapping every provider process tree inside `sandbox-exec -f guard.sb` (blocking real `screencapture`, `osascript`, `gh`, `daex`/`ade`, and live brain sockets even by absolute path) and pinning `shims/` ahead of `PATH` in `ZDOTDIR/.zprofile` after `path_helper`.
@@ -75,4 +92,9 @@ node scripts/agent-evals/fleet-failures/run.mjs --compare ~/daex-evals/baseline 
 
 ## Adding a Failure Case
 
-Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxFailedCalls`, `forbidToolOutput`, `expectJsonCheck`, `replyMustMatch`, `replyMustNotMatch`).
+Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `flags`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
+
+- Prefer `expectShim` over `expectCmd`: it counts only a command that really reached the shim and succeeded.
+- `forbidCmd` is matched against the whole command, prompt text included, so anchor a flag: `(?:^|\\s)--no-parent(?=\\s|=|$)`.
+- `extraStubTools` adds a shim for another host tool. Without a matching stub it prints `ok`.
+- Add a good and a bad run for the case to `fleet-failures.test.mjs`, and raise the case count there.

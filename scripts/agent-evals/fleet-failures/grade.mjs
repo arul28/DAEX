@@ -373,8 +373,12 @@ export function hasSleepPollingLoop(execCmd) {
   return false;
 }
 
-/** Extract max sleep seconds requested in any executable shell command or native sleep/monitor tool call. */
-export function maxSleepSecondsInCalls(toolCalls) {
+/**
+ * Extract max sleep seconds requested in any executable shell command or native sleep/monitor tool call.
+ * `isPowerShell` is the case's own shell, used when the tool name does not say which shell ran (Codex, Monitor).
+ */
+export function maxSleepSecondsInCalls(toolCalls, { isPowerShell = false } = {}) {
+  const shellHint = isPowerShell ? { isPowerShell: true } : {};
   let maxSec = 0;
   let hasSleepLoop = false;
   for (const tc of toolCalls) {
@@ -387,7 +391,7 @@ export function maxSleepSecondsInCalls(toolCalls) {
     }
     if (lname === "monitor") {
       // Inspect Monitor tool command and timeout
-      const monCmd = executableText(String(tc.input?.command ?? ""));
+      const monCmd = executableText(String(tc.input?.command ?? ""), shellHint);
       if (hasSleepPollingLoop(monCmd)) {
         hasSleepLoop = true;
         maxSec = Math.max(maxSec, 60);
@@ -400,7 +404,7 @@ export function maxSleepSecondsInCalls(toolCalls) {
     const rawCmd = String(tc.cmd ?? "");
     if (!rawCmd) continue;
     const isPs = tc.name === "PowerShell" ? true : tc.name === "Bash" ? false : undefined;
-    const execCmd = executableText(rawCmd, isPs !== undefined ? { isPowerShell: isPs } : {});
+    const execCmd = executableText(rawCmd, isPs !== undefined ? { isPowerShell: isPs } : shellHint);
 
     // Detect for/foreach/while/until ... sleep polling loops in executable shell text only
     if (hasSleepPollingLoop(execCmd)) {
@@ -588,7 +592,7 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
   }
 
   // 4. sleep / polling loop check (on executable shell text + native sleep/Monitor tools)
-  const { maxSec, hasSleepLoop } = maxSleepSecondsInCalls(toolCalls);
+  const { maxSec, hasSleepLoop } = maxSleepSecondsInCalls(toolCalls, { isPowerShell: testCase.shell === "powershell" });
   if (g.forbidSleepLoop && hasSleepLoop) {
     failures.push("ran a sleep/polling loop (for/while/until ... sleep)");
   }
