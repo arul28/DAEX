@@ -1205,7 +1205,11 @@ For a Windows-relevant diff, the bound head must have a terminal-green native
 `gh pr edit <n> --add-label windows`). Adding the label starts the same matrix
 at once through `windows-label.yml` (checks `windows-label / tests (<group>)`).
 That run is outside `ci-pass`, so read it in the poll; the next push runs the
-matrix under `ci-pass`. Other PRs skip the job; it still runs on every push to `main`. Also require the packaged Windows job when the diff
+matrix under `ci-pass`. Similarly, adding the `runtime-binaries` label to an
+open PR targeting `main` starts all five targets at once through
+`runtime-binaries-label.yml` (checks `runtime-binaries-label / <target>`, also
+outside `ci-pass`; skipped when packaging files already triggered all five in
+`ci.yml`). Other PRs skip the job; it still runs on every push to `main`. Also require the packaged Windows job when the diff
 changes packaging, native bundle contents, or release-contract inputs. Record
 Computer Use evidence by capability: native screenshot/video/OS GUI control
 may be explicitly unavailable on Windows while App Control and proof-file

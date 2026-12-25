@@ -13,7 +13,7 @@ import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./ch
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import { sealJson, userKeys, type UserKeys } from "./seal";
-import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter } from "./sessionCopies";
+import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editTitleAad, editValues, pendingValues, showPendingSettles, takeBackDelete, type EditRow, type SummaryPatch } from "./sessionEditRows";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
@@ -74,7 +74,7 @@ async function liveComputer(env: CloudEnv, userId: string, machineKey: string): 
  * takes the same ones (`chatDeleteCascade.ts`). Copies of any computer count:
  * a moved lane's are still the old one's until the new one saves its own.
  */
-async function withSubagents(env: CloudEnv, userId: string, chatId: string): Promise<string[]> {
+async function withSubagents(env: CloudEnv, userId: string, chatId: string, now: number): Promise<string[]> {
   const rows = (await env.DB.prepare(`
     with recursive below(id) as (
       select ?
@@ -83,7 +83,9 @@ async function withSubagents(env: CloudEnv, userId: string, chatId: string): Pro
       where c.user_id = ? and c.spawn_kind in ('subagent', '${CLOUD_NATIVE_SUBAGENT_SPAWN_KIND}')
     ) select id from below
   `).bind(chatId, userId).all<{ id: string }>()).results ?? [];
-  return [chatId, ...rows.map((row) => row.id).filter((id) => id !== chatId)];
+  const chatIds = [chatId, ...rows.map((row) => row.id).filter((id) => id !== chatId)];
+  const cliSubagentIds = await subagentSessionIdsUnder(env, userId, chatIds, now);
+  return [...new Set([...chatIds, ...cliSubagentIds])];
 }
 
 async function deleteCopies(env: CloudEnv, userId: string, machineKey: string, sessionId: string): Promise<boolean> {
@@ -122,7 +124,7 @@ async function maybeInOtherProjects(env: CloudEnv, userId: string, chatId: strin
 /** Marks each session, and its subagents with it, as deleted for the computer to do. */
 async function markDeleted(env: CloudEnv, userId: string, machineKey: string, sessionIds: string[], now: number): Promise<void> {
   for (const root of sessionIds) {
-    const ids = await withSubagents(env, userId, root);
+    const ids = await withSubagents(env, userId, root, now);
     // Read now: at its next wake the computer can remove the copies before it answers for the delete.
     const elsewhere = ids.length > 1 ? await maybeInOtherProjects(env, userId, root, ids) : new Set<string>();
     await env.DB.batch(ids.flatMap((id) => [
@@ -213,7 +215,7 @@ async function editDelete(env: CloudEnv, userId: string, computer: ComputerRow |
     }
     // The chat last: one that fails part way is still listed, and can be deleted again.
     let gone = false;
-    for (const member of (await withSubagents(env, userId, id)).reverse()) {
+    for (const member of (await withSubagents(env, userId, id, now)).reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;
       }

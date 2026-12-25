@@ -813,19 +813,23 @@ function applyLinearPrLinkage(
   includeAdeSections = true,
 ): string {
   const refs = collectLinearPrIssueReferences(lane, closePrimaryOnMerge);
-  if (!refs.length) return body;
+  if (!refs.length) return includeAdeSections ? body : ensureLinearPrIssueLinkSection(body, []);
   const withMagicWords = ensureLinearPrReferences(body, refs, { preserveExisting: false });
-  return includeAdeSections ? ensureLinearPrIssueLinkSection(withMagicWords, refs) : withMagicWords;
+  return ensureLinearPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
 function applyGitHubPrLinkage(
   body: string,
   refs: GitHubPrIssueReference[],
   includeAdeSections = true,
+  targetRepo?: GitHubRepoRef,
 ): string {
-  if (!refs.length) return body;
-  const withMagicWords = ensureGitHubPrReferences(body, refs, { preserveExisting: false });
-  return includeAdeSections ? ensureGitHubPrIssueLinkSection(withMagicWords, refs) : withMagicWords;
+  if (!refs.length) return includeAdeSections ? body : ensureGitHubPrIssueLinkSection(body, []);
+  const withMagicWords = ensureGitHubPrReferences(body, refs, {
+    preserveExisting: false,
+    ...(targetRepo ? { targetRepo } : {}),
+  });
+  return ensureGitHubPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
 function applyJiraPrLinkage(body: string, keys: string[]): string {
@@ -1371,13 +1375,10 @@ function isGithubRateLimitFailure(error: unknown): boolean {
   return githubAuthFailureKindOf(error) === "rate_limited";
 }
 
+/** Whether GitHub answered HTTP 404, typed rather than by substring matching. */
 function isGithubNotFoundFailure(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const candidate = error as { status?: unknown; statusCode?: unknown; authFailure?: { status?: unknown } | null };
-  if (candidate.status === 404 || candidate.statusCode === 404 || candidate.authFailure?.status === 404) {
-    return true;
-  }
-  return /\b404\b|\bnot found\b/i.test(getErrorMessage(error));
+  return (error as { status?: unknown }).status === 404;
 }
 
 const CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS = [250, 500] as const;
@@ -2063,14 +2064,20 @@ export function createPrService({
     body: string,
     lane: LaneSummary,
     closePrimaryOnMerge: boolean,
-    options?: { includeAdeSections?: boolean },
+    options?: { includeAdeSections?: boolean; targetRepo?: GitHubRepoRef },
   ): string => {
     const githubRefs = collectGitHubPrIssueReferencesForLaneSessions(lane.id);
+    const targetRepo = options?.targetRepo;
     // An Upstream pull request goes to somebody else's project: only the words that close its issue.
-    if (isUpstreamPrText(body)) return ensureGitHubPrReferences(body, githubRefs, { preserveExisting: false });
+    if (isUpstreamPrText(body)) {
+      return ensureGitHubPrReferences(body, githubRefs, {
+        preserveExisting: false,
+        ...(targetRepo ? { targetRepo } : {}),
+      });
+    }
     const includeAdeSections = options?.includeAdeSections !== false;
     const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge, includeAdeSections);
-    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs, includeAdeSections);
+    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs, includeAdeSections, targetRepo);
     return applyJiraPrLinkage(withGitHub, collectJiraIssueKeysForLaneSessions(lane.id));
   };
 
@@ -2759,6 +2766,7 @@ export function createPrService({
       const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
       const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane), {
         includeAdeSections: includeAdeLink,
+        targetRepo: repo,
       });
       if (!includeAdeLink) return linked;
       return ensureAdeDeeplinkFooter(linked, {
@@ -3028,11 +3036,43 @@ export function createPrService({
       if (!comment) {
         throw new Error("GitHub did not return the review-thread reply.");
       }
+      const commentId = asString(comment.id);
+      forgetActivityInputs(repo, target.prNumber);
+      // Record the created comment id immediately, before pending-review
+      // handling can throw: if a pending review is later submitted on GitHub,
+      // PR Watch must still recognize this reply as DAEX-authored.
+      if (commentId) {
+        recordAdeCommentForPr(target, commentId);
+      }
+      const deletePendingReply = async (): Promise<boolean> => {
+        if (!commentId) return false;
+        try {
+          await graphqlRequest(
+            `
+              mutation AdeDeletePendingReplyComment($commentId: ID!) {
+                deletePullRequestReviewComment(input: { id: $commentId }) {
+                  pullRequestReview { id }
+                }
+              }
+            `,
+            { commentId },
+            { repo },
+          );
+          return true;
+        } catch (deleteError) {
+          logger.warn("prs.reply_pending_cleanup_failed", {
+            prNumber: target.prNumber,
+            commentId,
+            error: getErrorMessage(deleteError),
+          });
+          return false;
+        }
+      };
       let review = comment.pullRequestReview ?? null;
       const reviewState = asString(review?.state).toUpperCase();
       const reviewId = asString(review?.id);
       const isPendingReview = reviewState === "PENDING"
-        || (Boolean(reviewId) && review?.submittedAt === null);
+        || (!reviewState && Boolean(reviewId) && review?.submittedAt === null);
       if (isPendingReview) {
         const totalComments = typeof review?.comments?.totalCount === "number"
           ? review.comments.totalCount
@@ -3042,51 +3082,80 @@ export function createPrService({
         // single reply and no draft review body, so we never publish a user's
         // unfinished review draft.
         if (reviewId && totalComments === 1 && !hasReviewBody) {
-          const submitted = await graphqlRequest<{
-            submitPullRequestReview?: {
-              pullRequestReview?: {
-                id?: unknown;
-                state?: unknown;
-                submittedAt?: string | null;
-                author?: { login?: string | null } | null;
-              } | null;
-            } | null;
-          }>(
-            `
-              mutation AdeSubmitPendingReplyReview($reviewId: ID!) {
-                submitPullRequestReview(input: { pullRequestReviewId: $reviewId, event: COMMENT }) {
-                  pullRequestReview { id state submittedAt author { login } }
-                }
+          let submittedReview: {
+            id?: unknown;
+            state?: unknown;
+            submittedAt?: string | null;
+            author?: { login?: string | null } | null;
+          } | null = null;
+          let lastSubmitError: unknown = null;
+          // Retry submit once on transient failure so a single hiccup does not
+          // strand an orphaned PENDING review that blocks later replies.
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const submitted = await graphqlRequest<{
+                submitPullRequestReview?: {
+                  pullRequestReview?: {
+                    id?: unknown;
+                    state?: unknown;
+                    submittedAt?: string | null;
+                    author?: { login?: string | null } | null;
+                  } | null;
+                } | null;
+              }>(
+                `
+                  mutation AdeSubmitPendingReplyReview($reviewId: ID!) {
+                    submitPullRequestReview(input: { pullRequestReviewId: $reviewId, event: COMMENT }) {
+                      pullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const candidate = submitted.submitPullRequestReview?.pullRequestReview ?? null;
+              const candidateState = asString(candidate?.state).toUpperCase();
+              if (candidate && candidateState !== "PENDING" && candidate.submittedAt) {
+                submittedReview = candidate;
+                break;
               }
-            `,
-            { reviewId },
-            { repo },
-          );
-          const submittedReview = submitted.submitPullRequestReview?.pullRequestReview ?? null;
-          const submittedState = asString(submittedReview?.state).toUpperCase();
-          if (!submittedReview || submittedState === "PENDING" || !submittedReview.submittedAt) {
+              lastSubmitError = new Error(`Review ${reviewId} remained ${candidateState || "unsubmitted"}`);
+            } catch (submitError) {
+              lastSubmitError = submitError;
+            }
+          }
+          if (!submittedReview) {
+            const cleanedUp = await deletePendingReply();
+            const reason = lastSubmitError ? ` (${getErrorMessage(lastSubmitError)})` : "";
+            if (cleanedUp) {
+              throw new Error(
+                `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. The draft reply was removed; safe to retry.`,
+              );
+            }
             throw new Error(
-              `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it.`,
+              `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. Submitting that pending review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
             );
           }
           review = submittedReview;
         } else {
+          const cleanedUp = await deletePendingReply();
+          if (cleanedUp) {
+            throw new Error(
+              `Reply could not be published because you have an unsubmitted pending review on PR #${target.prNumber}. The temporary reply was removed from your draft; submit or discard your pending review on GitHub, then retry.`,
+            );
+          }
           throw new Error(
-            `Reply was attached to an unsubmitted pending review on PR #${target.prNumber} and is not visible to reviewers. Submit or discard your pending review on GitHub, then retry.`,
+            `Reply was attached to your unsubmitted pending review on PR #${target.prNumber} and is not visible to reviewers yet. Submitting that review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
           );
         }
       }
-      forgetActivityInputs(repo, target.prNumber);
-      // ADE posted it for an agent: a PR watch must not wake that agent with
-      // its own reply.
-      recordAdeCommentForPr(target, asString(comment.id));
       // GitHub can also emit an empty "commented" review for this reply.
       // Match both its author and timestamp, never just the time of our post.
       if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
         recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
       }
       return {
-        id: asString(comment.id) || String(randomUUID()),
+        id: commentId || String(randomUUID()),
         author: asString(comment.author?.login) || "unknown",
         authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
         body: asString(comment.body) || null,
@@ -8254,7 +8323,7 @@ export function createPrService({
       throw new Error("PR head commit is unavailable for inline review comments.");
     }
 
-    const { data } = await githubService.apiRequest<any>({
+    const { data } = await withPrReplyLock(repo, target.prNumber, () => githubService.apiRequest<any>({
       method: "POST",
       path: `/repos/${repo.owner}/${repo.name}/pulls/${target.prNumber}/reviews`,
       body: {
@@ -8271,7 +8340,7 @@ export function createPrService({
             }
           : {}),
       },
-    });
+    }));
 
     await refreshAfterMutation(target);
     const submittedAt = asString(data?.submitted_at) || null;
@@ -9529,6 +9598,7 @@ export function createPrService({
     const includeAdeLink = args.includeAdeLink ?? prDeeplinkFooterEnabled();
     const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge, {
       includeAdeSections: includeAdeLink,
+      targetRepo: repo,
     });
     // Append the branded "Open in ADE" footer when enabled (branch link only at this point;
     // we'll PATCH the PR body with the PR-number-aware variant once we know it).
@@ -9558,6 +9628,7 @@ export function createPrService({
             : includeAdeLink);
         let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge, {
           includeAdeSections: includeAdoptedLink,
+          targetRepo: repo,
         });
         if (includeAdoptedLink) {
           patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
@@ -9672,6 +9743,7 @@ export function createPrService({
       ?? prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
     const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge, {
       includeAdeSections: includeEnrichedLink,
+      targetRepo: repo,
     });
     const enrichedBody = includeEnrichedLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
@@ -9808,7 +9880,7 @@ export function createPrService({
     for (let attempt = 0; attempt <= CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS.length; attempt += 1) {
       if (attempt > 0) {
         await delay(CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS[attempt - 1]!);
-        callerSignal()?.throwIfAborted();
+        if (callerSignal()?.aborted) break;
       }
       try {
         refreshed = await refreshOne(prId);
@@ -9903,6 +9975,7 @@ export function createPrService({
     const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number);
     const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane), {
       includeAdeSections: includeAdeLink,
+      targetRepo: repo,
     });
     const patchedBody = includeAdeLink
       ? ensureAdeDeeplinkFooter(linkedBody, {

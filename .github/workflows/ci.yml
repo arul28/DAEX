@@ -667,8 +667,8 @@ jobs:
   # probe-runtime-crsqlite,
   # verify-built-cli and the build-runtime-npm-packages list it imports, and
   # desktop's packaged-ade-cli-resources.cjs); the vendored per-target
-  # cr-sqlite and native helpers; the bundle-source helper tsup imports; and
-  # this workflow.
+  # cr-sqlite and native helpers; the bundle-source helper tsup imports; this
+  # workflow, `runtime-binaries.yml`, and `scripts/ci/runtime-binaries-matrix.sh`.
   runtime-binaries-gate:
     runs-on: ubuntu-latest
     outputs:
@@ -687,34 +687,7 @@ jobs:
           REF: ${{ github.ref }}
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'runtime-binaries') }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          entry() { printf '{"target":"%s","os":"%s","binary":"%s"}' "$1" "$2" "$3"; }
-          # A fixed Ubuntu, as release-core pins: native modules need the glibc of the image that built them.
-          linux_x64="$(entry linux-x64 ubuntu-24.04 ade-linux-x64)"
-          all="$(entry darwin-arm64 macos-15 ade-darwin-arm64),$(entry darwin-x64 macos-15-intel ade-darwin-x64),$linux_x64,$(entry linux-arm64 ubuntu-24.04-arm ade-linux-arm64),$(entry win32-x64 windows-latest ade-win32-x64.exe)"
-          pick() {
-            echo "matrix={\"include\":[$1]}" >> "$GITHUB_OUTPUT"
-            echo "$2"
-          }
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            pick "$all" "Event push: building all five targets."
-            exit 0
-          elif [[ "$EVENT_NAME" == "pull_request" && "$HAS_LABEL" == "true" ]]; then
-            pick "$all" "The pull request has the runtime-binaries label: building all five targets."
-            exit 0
-          elif ! changed="$(scripts/ci/changed-files.sh)" || [[ -z "$changed" ]]; then
-            # Also every dispatch that is not on a pins/* branch.
-            pick "$all" "No diff to gate $EVENT_NAME on $REF: building all five targets."
-            exit 0
-          fi
-          packaging="$(printf '%s\n' "$changed" | grep -E '^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|darwin-x64-macho-sea|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/(ci|runtime-binaries)\.yml$)' || true)"
-          if [[ -n "$packaging" ]]; then
-            pick "$all" "Packaging files changed: building all five targets."
-            printf '%s\n' "$packaging" | sed 's/^/  /'
-            exit 0
-          fi
-          pick "$linux_x64" "No packaging files changed: building linux-x64 only. Add the runtime-binaries label to build all five."
+        run: bash scripts/ci/runtime-binaries-matrix.sh
 
   build-runtime-binaries:
     needs: runtime-binaries-gate

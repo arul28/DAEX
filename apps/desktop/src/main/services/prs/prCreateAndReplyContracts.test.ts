@@ -81,7 +81,7 @@ async function buildService(opts: {
   apiRequest: (args: any) => Promise<any>;
   lanes?: unknown[];
   githubIssuesForLane?: Array<{
-    issue: { id: string; repoOwner: string; repoName: string; number: number; title: string; url: string };
+    issue: { id: string; owner: string; repo: string; number: number; title: string; url: string };
     includeInPr: boolean;
     closeOnMerge: boolean;
   }>;
@@ -217,8 +217,9 @@ describe("prService create & review reply contracts", () => {
     }
   });
 
-  it("auto-submits a single-reply PENDING review and rejects when a reply lands in a pre-existing draft review", async () => {
+  it("auto-submits a single-reply PENDING review and deletes/rejects when a reply lands in a pre-existing draft review", async () => {
     const submittedReviews: string[] = [];
+    const deletedComments: string[] = [];
     const { service, cleanup } = await buildService({
       apiRequest: async (args) => {
         const query = String(args.body?.query ?? "");
@@ -275,6 +276,11 @@ describe("prService create & review reply contracts", () => {
             },
           };
         }
+        if (query.includes("deletePullRequestReviewComment")) {
+          const commentId = String(args.body?.variables?.commentId ?? "");
+          deletedComments.push(commentId);
+          return { data: { data: { deletePullRequestReviewComment: { pullRequestReview: { id: "PRR_user_draft" } } } } };
+        }
         throw new Error(`Unexpected GraphQL query: ${query}`);
       },
     });
@@ -285,27 +291,31 @@ describe("prService create & review reply contracts", () => {
       expect(published.githubId).toBe(201);
       expect(submittedReviews).toEqual(["PRR_auto_pending"]);
 
-      // A pre-existing multi-comment draft review must never be auto-submitted or silently reported as posted.
+      // A pre-existing multi-comment draft review must never be auto-submitted or silently reported as posted,
+      // and the temporary reply is removed from the draft before throwing.
       await expect(
         service.replyToReviewThread({ prId, threadId: "thread-user-draft", body: "Fixed too" }),
       ).rejects.toThrow("unsubmitted pending review");
       expect(submittedReviews).toEqual(["PRR_auto_pending"]);
+      expect(deletedComments).toEqual(["PRRC_thread-user-draft"]);
     } finally {
       cleanup();
     }
   });
 
-  it("tolerates transient and persistent 404 read-after-write lag in refreshOne right after createFromLane", async () => {
+  it("retries transient 404 read-after-write lag until refreshOne succeeds and falls back to saved row on persistent 404", async () => {
     vi.useFakeTimers();
     let getPullCalls = 0;
+    let failAllGets = false;
     const { service, cleanup } = await buildService({
       apiRequest: async (args) => {
         if (args.method === "POST" && args.path.endsWith("/pulls")) {
+          const prNum = failAllGets ? 110 : 109;
           return {
             data: {
-              number: 109,
-              html_url: "https://github.com/test-owner/test-repo/pull/109",
-              node_id: "PR_node109",
+              number: prNum,
+              html_url: `https://github.com/test-owner/test-repo/pull/${prNum}`,
+              node_id: `PR_node${prNum}`,
               title: "Create with lag",
               state: "open",
               draft: false,
@@ -319,21 +329,43 @@ describe("prService create & review reply contracts", () => {
             response: { status: 201, headers: new Headers() },
           };
         }
-        if (args.method === "PATCH" && args.path.endsWith("/pulls/109")) {
+        if (args.method === "PATCH" && /\/pulls\/1(09|10)$/.test(args.path)) {
           return { data: {}, response: { status: 200, headers: new Headers() } };
         }
-        if (args.method === "GET" && args.path.endsWith("/pulls/109")) {
+        if (args.method === "GET" && /\/pulls\/1(09|10)$/.test(args.path)) {
           getPullCalls += 1;
-          const err = new Error("Not Found") as Error & { status?: number };
-          err.status = 404;
-          throw err;
+          if (failAllGets || getPullCalls === 1) {
+            const err = new Error("Not Found") as Error & { status?: number };
+            err.status = 404;
+            throw err;
+          }
+          return {
+            data: {
+              number: 109,
+              html_url: "https://github.com/test-owner/test-repo/pull/109",
+              title: "Create with lag (refreshed)",
+              state: "open",
+              draft: false,
+              merged_at: null,
+              mergeable: true,
+              mergeable_state: "clean",
+              head: { ref: "my-feature", sha: "abc" },
+              base: { ref: "main", sha: "def" },
+            },
+            response: { status: 200, headers: new Headers() },
+          };
         }
+        if (args.path.endsWith("/commits/abc/status")) return { data: { state: "success", statuses: [] } };
+        if (args.path.endsWith("/commits/abc/check-runs")) return { data: { check_runs: [] } };
+        if (args.path.endsWith("/pulls/109/reviews")) return { data: [] };
+        if (args.path.includes("/compare/")) return { data: { behind_by: 0 } };
         return { data: [], response: { status: 200, headers: new Headers() } };
       },
     });
 
     try {
-      const pending = service.createFromLane({
+      // Transient 404: 1st GET returns 404, 2nd succeeds and returns refreshed title.
+      const transientPending = service.createFromLane({
         laneId: LANE_ID,
         title: "Create with lag",
         body: "body",
@@ -342,16 +374,32 @@ describe("prService create & review reply contracts", () => {
         includeAdeLink: false,
       });
       await vi.runAllTimersAsync();
-      const summary = await pending;
+      const transientSummary = await transientPending;
+      expect(transientSummary.githubPrNumber).toBe(109);
+      expect(transientSummary.title).toBe("Create with lag (refreshed)");
+      expect(getPullCalls).toBe(2);
 
-      expect(summary.githubPrNumber).toBe(109);
-      expect(getPullCalls).toBe(3); // initial attempt + 2 short read-after-write retries
+      // Persistent 404: retries twice then falls back cleanly to saved row.
+      getPullCalls = 0;
+      failAllGets = true;
+      const persistentPending = service.createFromLane({
+        laneId: LANE_ID,
+        title: "Create with lag",
+        body: "body",
+        draft: false,
+        allowDirtyWorktree: true,
+        includeAdeLink: false,
+      });
+      await vi.runAllTimersAsync();
+      const persistentSummary = await persistentPending;
+      expect(persistentSummary.githubPrNumber).toBe(110);
+      expect(getPullCalls).toBe(3);
     } finally {
       cleanup();
     }
   });
 
-  it("preserves explicit Fixes #N and omits ade:github-links when includeAdeLink is false (--no-daex-link)", async () => {
+  it("preserves same-repo Fixes #N, qualifies cross-repo issues, and omits ade:github-links with --no-daex-link", async () => {
     const postedBodies: string[] = [];
     const patchedBodies: string[] = [];
     const { service, cleanup } = await buildService({
@@ -359,11 +407,23 @@ describe("prService create & review reply contracts", () => {
         {
           issue: {
             id: "issue-18",
-            repoOwner: REPO.owner,
-            repoName: REPO.name,
+            owner: REPO.owner,
+            repo: REPO.name,
             number: 18,
             title: "Bad grading system",
             url: `https://github.com/${REPO.owner}/${REPO.name}/issues/18`,
+          },
+          includeInPr: true,
+          closeOnMerge: true,
+        },
+        {
+          issue: {
+            id: "issue-other-18",
+            owner: "other-owner",
+            repo: "other-repo",
+            number: 18,
+            title: "Cross-repo issue",
+            url: "https://github.com/other-owner/other-repo/issues/18",
           },
           includeInPr: true,
           closeOnMerge: true,
@@ -429,7 +489,11 @@ describe("prService create & review reply contracts", () => {
         includeAdeLink: false,
       });
 
-      expect(postedBodies).toEqual(["Fixes #18\n\nSmall focused fix."]);
+      // Same-repo `Fixes #18` stays untouched; cross-repo issue is qualified with
+      // `Closes other-owner/other-repo#18`; no ADE link sections or footer added.
+      expect(postedBodies).toEqual([
+        "Closes other-owner/other-repo#18\n\nFixes #18\n\nSmall focused fix.",
+      ]);
       expect(patchedBodies).toEqual([]);
       expect(postedBodies[0]).not.toContain("Closes test-owner/test-repo#18");
       expect(postedBodies[0]).not.toContain("ade:github-links");

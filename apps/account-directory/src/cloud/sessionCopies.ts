@@ -141,8 +141,10 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   if (!kind) return null;
   const laneId = pickText(record, "laneId", 160);
   const parentChatId = pickText(record, "parentChatId", 160);
-  const rawChatSessionId = pickText(record, "chatSessionId", 160);
-  const chatSessionId = rawChatSessionId && ROW_ID.test(rawChatSessionId) ? rawChatSessionId : null;
+  const rawChatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId.trim() : "";
+  const chatSessionId = rawChatSessionId.length > 0 && rawChatSessionId.length <= 160 && ROW_ID.test(rawChatSessionId)
+    ? rawChatSessionId
+    : null;
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const lastActivityAt = pickText(record, "lastActivityAt", 40);
   const time = (key: string): string | null => {
@@ -201,6 +203,35 @@ export async function cliSessionCopy(env: CloudEnv, keys: UserKeys, userId: stri
   const row = await env.DB.prepare("select * from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and kind = 'cli'")
     .bind(userId, machineKey, sessionId).first<SessionRow>();
   return row ? await rowOf(keys, row) : null;
+}
+
+/** Saved CLI subagent session ids whose parent chat is in `parentIds`, for delete cascades. */
+export async function subagentSessionIdsUnder(
+  env: CloudEnv,
+  userId: string,
+  parentIds: readonly string[],
+  now: number,
+): Promise<string[]> {
+  if (!parentIds.length) return [];
+  const rows = (await env.DB.prepare(`
+    select machine_key, session_id, summary_sealed from cloud_session_copies
+    where user_id = ? and kind = 'cli' and parent_chat_id in (select value from json_each(?))
+  `).bind(userId, JSON.stringify(parentIds)).all<{
+    machine_key: string;
+    session_id: string;
+    summary_sealed: string | null;
+  }>()).results ?? [];
+  if (!rows.length) return [];
+  const keys = await userKeys(env, userId, now);
+  if (!keys) return [];
+  const out: string[] = [];
+  for (const row of rows) {
+    const summary = await openJson(keys, summaryAad(userId, row.machine_key, row.session_id), row.summary_sealed);
+    if (summary && typeof summary === "object" && !Array.isArray(summary) && (summary as Record<string, unknown>).spawnKind === "subagent") {
+      out.push(row.session_id);
+    }
+  }
+  return out;
 }
 
 async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> {

@@ -322,6 +322,13 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       parentChatId: null,
       chatSessionId: "bad/id with spaces",
     });
+    await putSession("shell-too-long-chat-id", {
+      kind: "shell",
+      title: "Shell 3",
+      toolType: null,
+      parentChatId: null,
+      chatSessionId: "a".repeat(161),
+    });
 
     const listUrl = new URL("https://dir.test/cloud/sessions?machine=mk-1");
     const listResponse = await routeSessionCopies(new Request(listUrl), listUrl, listUrl.pathname, box.env, "user-1", NOW);
@@ -341,5 +348,12 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     });
     expect(byId.get("shell-attached-1")?.spawnKind).toBeUndefined();
     expect(byId.get("shell-bad-chat-id")?.chatSessionId).toBeUndefined();
+    expect(byId.get("shell-too-long-chat-id")?.chatSessionId).toBeUndefined();
+
+    // Deleting the parent chat cascades to its CLI subagent copy so it stays hidden.
+    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+    const afterDeleteRes = await routeSessionCopies(new Request(listUrl), listUrl, listUrl.pathname, box.env, "user-1", NOW + 2000);
+    const afterDelete = await afterDeleteRes.json() as { sessions: CloudSessionRow[] };
+    expect(afterDelete.sessions.map((entry) => entry.sessionId)).not.toContain("cli-sub-1");
   });
 });

@@ -2078,8 +2078,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
     var isOpen: Bool { self == .running || self == .standby }
   }
 
-  let taskId: String
-  let agentId: String?
+  var taskId: String
+  var agentId: String?
   let agentType: String?
   var provider: String? = nil
   let parentToolUseId: String?
