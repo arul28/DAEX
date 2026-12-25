@@ -914,9 +914,9 @@ final class CloudPaneStore: ObservableObject {
     }
   }
 
-  /// A failed move the person has read.
+  /// A failed move the person has read, once the server settled it.
   func dismissMove(_ moveId: String) {
-    guard moves[moveId]?.isFinished == true else { return }
+    guard let move = moves[moveId], move.isFinished, !move.isUndoing else { return }
     moves[moveId] = nil
   }
 

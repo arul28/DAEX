@@ -166,7 +166,8 @@ struct CloudMoveCard: View {
           }
         }
         if failed {
-          ADESettingsNotice(message: failedSentence, tone: .crit, dismiss: {
+          // No × until the server settled which computer stays: put away sooner, that news would be lost.
+          ADESettingsNotice(message: failedSentence, tone: .crit, dismiss: move.isUndoing ? nil : {
             store.dismissMove(move.moveId)
           })
         }
