@@ -508,6 +508,8 @@ const sharedDeviceRecordings = new Map<string, Map<string, SharedRecordingOwner>
  * `onTurnEnded` no-ops for a session it does not own.
  */
 const turnEndTargets = new Set<SimRecordingService>();
+/** Starts with no answer to remember, over all devices. */
+const MAX_LOST_STARTS = 20;
 
 /** Called by `createSimRecordingService`; exported for tests. */
 export function setActiveSimRecordingService(service: SimRecordingService | null): void {
@@ -585,11 +587,11 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
   const active = new Map<string, ActiveRecording>();
   const pendingStarts = new Set<PendingRecordingStart>();
   /**
-   * The last start on each device whose answer never came. The helper can be
+   * By recording id, the last starts whose answer never came. The helper can be
    * recording it all the same, and its sidecar was never written, so this says
    * whose video it is once the recording is taken back (`orphanRecord`).
    */
-  const lostStarts = new Map<string, Pick<SimRecording, "id" | "chatSessionId" | "label" | "mode">>();
+  const lostStarts = new Map<string, Pick<SimRecording, "chatSessionId" | "label" | "mode">>();
   /**
    * Stops still running, by lane. A stop leaves `active` at once, but making
    * the demo takes seconds; a second `record-stop` in that time waits for
@@ -950,7 +952,8 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       pendingStarts.delete(pendingEntry);
       if (!scopeTokenTransferred) {
         releaseScopeOwner(scopeToken);
-        lostStarts.set(args.udid, { id, chatSessionId: args.chatSessionId, label: args.label ?? null, mode: args.mode });
+        lostStarts.set(id, { chatSessionId: args.chatSessionId, label: args.label ?? null, mode: args.mode });
+        if (lostStarts.size > MAX_LOST_STARTS) lostStarts.delete(lostStarts.keys().next().value!);
       }
       pendingOp?.release();
       resolveSettled();
@@ -1244,8 +1247,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     const endedAt = new Date().toISOString();
     const known = readSidecar(laneId, id);
     if (known) return { ...known, endedAt, ...lengths, bytes: size };
-    const lost = lostStarts.get(udid);
-    const start = lost?.id === id ? lost : null;
+    const start = lostStarts.get(id);
     return {
       id,
       laneId,
@@ -1515,7 +1517,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         await Promise.all(ownPending.map((pending) => pending.settled));
         const { id, udid } = ownPending[0]!;
         // It can also have started and stopped again by itself (the device went off).
-        const started = active.has(args.laneId)
+        const started = active.get(args.laneId)?.record.id === id
           || stoppingLanes.get(args.laneId)?.id === id
           || uncollected.peek(args.laneId)?.id === id;
         if (started) return service.stop(args);
@@ -1527,7 +1529,8 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       if (inFlight) {
         const ended = await inFlight.run;
         // One that ended by itself waits in `uncollected`: it is collected, or discarded, below.
-        if (!ended || uncollected.peek(args.laneId) !== ended) return ended;
+        // Gone from there, another stop took it; its files are gone too if that one discarded it.
+        if (!ended || uncollected.peek(args.laneId) !== ended) return ended && fs.existsSync(ended.path) ? ended : null;
       }
       if (!entry) {
         const ended = uncollected.peek(args.laneId);

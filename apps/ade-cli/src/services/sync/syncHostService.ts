@@ -4909,7 +4909,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           onCursorResolved: (info) => logPeerCursorRewound(snapshot.metadata?.deviceId ?? null, info),
         });
         // The deposited cursor can be past steps the peer never heard of: its own hello is what it had for sure.
-        peer.peerDbVersion = initialSyncHostCursorForPeer(resolvedCursor);
+        peer.peerDbVersion = Math.min(peer.lastKnownServerDbVersion, initialSyncHostCursorForPeer(resolvedCursor));
         // First, and with no await since the peer was registered: everything
         // below, and every batch from the pump, is about this host's database.
         if (supportsProjectSwitchInPlace(peer) && !sendProjectHostChanged(peer)) {

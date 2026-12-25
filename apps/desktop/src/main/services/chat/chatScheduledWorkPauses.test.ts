@@ -306,6 +306,18 @@ describe("unattended scheduled-work runaway cap", () => {
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(second.fire).not.toHaveBeenCalled();
 
+    // One the first brain finished stays finished, and a third brain's cancel stays known through a save of the second.
+    await first.scheduler.upsert(wakeup({ id: "finished", fireAt: START + 40 * 60_000 }));
+    await saveInSecond();
+    const third = await brain();
+    await first.scheduler.markFired("finished");
+    await third.scheduler.upsert(wakeup({ id: "unknown", fireAt: START + 40 * 60_000 }));
+    await third.scheduler.cancel("unknown");
+    await saveInSecond();
+    expect(stored("finished")).toMatchObject({ status: "done" });
+    expect(stored("unknown")).toMatchObject({ status: "cancelled" });
+    third.scheduler.dispose();
+
     // Set again under the same id after the cancel: the first brain's old cancel does not end it.
     await second.scheduler.upsert(wakeup({ fireAt: START + 30 * 60_000 }));
     await first.scheduler.cancel("wake-new");
