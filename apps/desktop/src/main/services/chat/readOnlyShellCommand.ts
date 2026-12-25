@@ -327,12 +327,12 @@ function namesProcessData(program: string, word: string): boolean {
 /**
  * Whether a command goes up with `..` and names `proc` or `fd`. `/proc/net` and
  * `/dev/fd` are links into a process's folder, so `/proc/net/../../<process>`
- * is another one, and a `cd` can hide the start of the path.
+ * is another one, and a `cd` or the command's folder can hide the start of the path.
  */
-function climbsInsideProcessData(segments: Segment[]): boolean {
+function climbsInsideProcessData(cwd: string, segments: Segment[]): boolean {
   const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
-  return args.some((word) => /(^|[\\/=])\.\.([\\/]|$)/.test(word))
-    && args.some((word) => /(^|[\\/=])(proc|fd)([\\/]|$)/.test(word));
+  return args.some((word) => /(^|[\\/=]|^-[A-Za-z0-9]+)\.\.([\\/]|$)/.test(word))
+    && [cwd, ...args].some((word) => /(^|[\\/=])(proc|fd)([\\/]|$)/.test(word));
 }
 
 /** Null-device targets a redirection may name. */
@@ -911,7 +911,8 @@ export function shellCommandIsReadOnly(
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
   if (options.cwd !== undefined && climbsInsideAdeData(options.cwd, segments)) return false;
-  if (climbsInsideProcessData(segments)) return false;
+  // The folder is judged like the start of a walk: `/`, `/proc` and a process's folder are refused.
+  if (namesProcessData("rg", options.cwd ?? "") || climbsInsideProcessData(options.cwd ?? "", segments)) return false;
   if (gitDiffWalksFolders(segments, options)) return false;
   return segments.every((words) => segmentIsReadOnly(words, dialect, options));
 }

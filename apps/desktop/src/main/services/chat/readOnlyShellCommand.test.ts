@@ -193,6 +193,7 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["cd /proc/sys && cat ../1234/fd/17", false],
     ["cat /proc/net/../../1234/cwd/secrets/key.json", false],
     ["cd /dev && cat fd/../../1234/fd/17", false],
+    ["cd /proc/sys && rg -f../1234/cwd/secrets/key.json a", false],
     ["cat ../src/a.ts", true],
     ["rg -E utf-16le . /proc/net", false],
     ["grep -rl '--exclude-dir=.*' TOKEN=a /proc", false],

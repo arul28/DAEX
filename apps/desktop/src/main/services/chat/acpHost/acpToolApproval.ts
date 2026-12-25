@@ -65,6 +65,11 @@ function inputsAgree(toolCall: ToolCall): boolean {
   return isEmpty(args) || isDeepStrictEqual(args, toolCall.rawInput);
 }
 
+/** Whether a path goes up with `..`. After a link that is not the folder its text gives (`/repo/link/..`), so DAEX does not judge it. */
+function goesUp(place: string): boolean {
+  return /(^|[\\/])\.\.([\\/]|$)/.test(place);
+}
+
 /** The one string these fields agree on; null when none is set; undefined when they differ or one is not a string. */
 function agreedText(input: Record<string, unknown>, keys: readonly string[]): string | null | undefined {
   let agreed: string | null = null;
@@ -79,7 +84,7 @@ function agreedText(input: Record<string, unknown>, keys: readonly string[]): st
 
 type ShellCall = {
   command: string;
-  /** Absolute, with no `..` left in it. */
+  /** Absolute. */
   cwd: string;
   otherInput: [string, unknown][];
 };
@@ -97,7 +102,7 @@ function shellCallOf(toolCall: ToolCall, sessionCwd: string): ShellCall | null {
   }
   const command = agreedText(input, COMMAND_KEYS);
   const cwd = agreedText(input, CWD_KEYS);
-  if (!command?.trim() || cwd === undefined) return null;
+  if (!command?.trim() || cwd === undefined || goesUp(cwd ?? "")) return null;
   // Devin names the command here too, and the card shows that one first.
   const edited = record(toolCall._meta)?.["cognition.ai/editableCommand"];
   if (!isEmpty(edited) && edited !== command) return null;
@@ -130,7 +135,7 @@ function editedFilesOf(toolCall: ToolCall, sessionCwd: string): string[] | null 
   const files = new Set<string>();
   const add = (value: unknown): boolean => {
     // `~/x` and `file:///x` name a file that is not below the session's folder.
-    if (typeof value !== "string" || !value.trim() || /^\s*(~|[a-z][a-z0-9+.-]+:\/\/)/i.test(value)) return false;
+    if (typeof value !== "string" || !value.trim() || goesUp(value) || /^\s*(~|[a-z][a-z0-9+.-]+:\/\/)/i.test(value)) return false;
     files.add(path.resolve(sessionCwd, value.replace(WINDOWS_URL_PATH, "$1")));
     return true;
   };
