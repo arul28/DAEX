@@ -348,13 +348,11 @@ func cloudLaneStatusModel(
   // What it costs when on, from the catalog's prices (both under Pricing v3), for a computer that isn't on now:
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
   // The new-computer line's words (`CloudStartWords`), so a size reads one price everywhere.
-  // A second computer borrowed by a cloud-hosted chat runs at full price: omit ad pricing here.
-  let adsCoverAnother = isBorrowed && chatRunsOnCloudComputer
-  let adWords = adWords?.forComputer(borrowedByCloudChat: adsCoverAnother)
-  let rateAdWords = adsCoverAnother ? nil : adWords
+  // A second computer borrowed by a cloud-hosted chat runs at full price: these words show no price with ads.
+  let adWords = adWords?.forComputer(borrowedByCloudChat: isBorrowed && chatRunsOnCloudComputer)
   let rateWhenOn: String? = isMac
-    ? offer.flatMap { $0.creditMilliPerMinute > 0 ? CloudStartWords.macPrice($0, words: words, ad: rateAdWords) : nil }
-    : tier.map { CloudStartWords.linuxPrice($0, words: words, ad: rateAdWords) }
+    ? offer.flatMap { $0.creditMilliPerMinute > 0 ? CloudStartWords.macPrice($0, words: words, ad: adWords) : nil }
+    : tier.map { CloudStartWords.linuxPrice($0, words: words, ad: adWords) }
   let whenOn: (String) -> String = { "When on: \($0)" }
 
   // Stopped or asleep with nothing wrong: four short lines at most.

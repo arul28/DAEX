@@ -336,14 +336,13 @@ struct CloudLaneStatusSheet: View {
     .alert(
       heldDeleteAsk?.words.confirmTitle ?? "",
       isPresented: Binding(get: { heldDeleteAsk != nil }, set: { if !$0 { heldDeleteAsk = nil } }),
-      presenting: heldDeleteAsk?.words
-    ) { words in
-      Button(CloudIdleHeldWords.confirmLabel, role: .destructive) {
-        if let ask = heldDeleteAsk { deleteHeld(instanceId: ask.instanceId, words: words) }
-      }
+      presenting: heldDeleteAsk
+    ) { ask in
+      // From `ask`: SwiftUI can clear the state before it runs the button.
+      Button(CloudIdleHeldWords.confirmLabel, role: .destructive) { deleteHeld(instanceId: ask.instanceId, words: ask.words) }
       Button("Cancel", role: .cancel) {}
-    } message: { words in
-      Text(cloudHeldDeleteBody(words, machineKey: instance?.machineKey, sync: syncService))
+    } message: { ask in
+      Text(cloudHeldDeleteBody(ask.words, instanceId: ask.instanceId, sync: syncService))
     }
     .alert(
       "Delete this chat's \(CloudBorrowedDeleteWords.noun(mac: instance?.isMac == true))?",

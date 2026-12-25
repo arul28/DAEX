@@ -494,7 +494,7 @@ struct CloudComputerLimitSheet: View {
     picker(chosen: deleteLane?.instanceId, freeOnly: false) { deleteId = $0 }
     if let lane = deleteLane {
       // The lane's own question comes next and warns of what its chats borrowed; the others are deleted from here.
-      if !lane.hasLane, !lane.borrowed, let warning = cloudBorrowedDeleteSentence(syncService.cloudBorrowedInstances(onComputer: machineKey(lane)), subject: .computer) {
+      if !lane.hasLane, !lane.borrowed, let warning = cloudBorrowedDeleteSentence(syncService.cloudBorrowedInstances(onComputer: lane.instanceId), subject: .computer) {
         ADESettingsNotice(message: warning, tone: .warn)
       }
       what(lane.hasLane
@@ -521,10 +521,6 @@ struct CloudComputerLimitSheet: View {
         fact(account.flatMap(cloudSmallTierUsingHours) != nil ? "Unlimited Small Linux hours" : "Small Linux hours stay unlimited")
       }
     }
-  }
-
-  private func machineKey(_ lane: CloudComputerLimit.Lane) -> String? {
-    syncService.cloudServerInstances.first { $0.id == lane.instanceId }?.machineKey
   }
 
   private func delete(_ lane: CloudComputerLimit.Lane) {

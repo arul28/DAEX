@@ -137,6 +137,8 @@ struct CloudLaneHeaderStateButton: View {
   var body: some View {
     let live = syncService.cloudBorrowedInstances(forChatId: chatId)
     let borrowed = live + [openBorrowed].compactMap { $0 }.filter { open in !live.contains { $0.id == open.id } }
+    // The button holds its sheet, so it stays while the sheet is open, whatever the computer does meanwhile.
+    let shown = self.shown ?? (open ? Shown(word: "Needs a look", symbol: "exclamationmark.icloud", dim: false, mac: false, trouble: true) : nil)
     if shown != nil || !borrowed.isEmpty {
       if inToolbar {
         Group {
@@ -235,7 +237,7 @@ struct CloudLaneHeaderStateButton: View {
         .accessibilityIdentifier("Work.Chat.Header.CloudBorrowed.\(runner.id)")
       }
     }
-    .sheet(isPresented: Binding(get: { openBorrowed?.id == runner.id }, set: { if !$0 { openBorrowed = nil } })) {
+    .sheet(isPresented: Binding(get: { openBorrowed?.id == runner.id }, set: { if !$0, openBorrowed?.id == runner.id { openBorrowed = nil } })) {
       CloudLaneStatusSheet(
         subject: .borrowed(instanceId: runner.id, chatComputer: chatComputer),
         inTerminal: inTerminal,

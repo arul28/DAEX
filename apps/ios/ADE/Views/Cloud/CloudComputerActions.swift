@@ -117,9 +117,9 @@ func signInCloudComputerAgain(_ box: CloudServerInstance, sync: SyncService) asy
 /// The "Delete anyway" question of a computer kept after a failed save. One with no lane takes
 /// its chats along, and what they borrowed; with a lane, the chats stay.
 @MainActor
-func cloudHeldDeleteBody(_ words: CloudIdleHeldWords, machineKey: String?, sync: SyncService) -> String {
+func cloudHeldDeleteBody(_ words: CloudIdleHeldWords, instanceId: String, sync: SyncService) -> String {
   guard !words.hasLane else { return words.confirmBody }
-  return cloudPrependingBorrowedDelete(sync.cloudBorrowedInstances(onComputer: machineKey), subject: .computer, to: words.confirmBody)
+  return cloudPrependingBorrowedDelete(sync.cloudBorrowedInstances(onComputer: instanceId), subject: .computer, to: words.confirmBody)
 }
 
 enum CloudComputerActionWords {

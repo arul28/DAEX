@@ -118,6 +118,8 @@ struct CloudServerInstance: Decodable, Equatable {
   let runnerChatId: String?
   /// The project origin the runner was started for (`runnerProjectOrigin`); nil otherwise.
   let runnerProjectOrigin: String?
+  /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
+  let runnerChatInstanceIds: [String]?
 
   struct StatusReason: Decodable, Equatable {
     let code: String?
@@ -153,7 +155,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds
   }
 
   init(
@@ -194,6 +196,7 @@ struct CloudServerInstance: Decodable, Equatable {
     botId = nil
     self.runnerChatId = runnerChatId
     self.runnerProjectOrigin = runnerProjectOrigin
+    runnerChatInstanceIds = nil
   }
 
   init(from decoder: Decoder) throws {
@@ -224,6 +227,7 @@ struct CloudServerInstance: Decodable, Equatable {
     botId = c.lenient(String.self, forKey: .botId)
     runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
     runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
+    runnerChatInstanceIds = c.lenient([String].self, forKey: .runnerChatInstanceIds)
   }
 
   var isMac: Bool { os == "mac" }

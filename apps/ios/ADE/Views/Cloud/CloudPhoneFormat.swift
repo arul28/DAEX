@@ -1267,7 +1267,7 @@ enum CloudMacWords {
 
   /// The rate a Mac uses now: its ad price while ads are on (and two prices show), else the full one.
   private static func rateNow(_ offer: CloudMacOffer, ad: CloudAdPriceWords?) -> Double {
-    guard let ad, ad.pricing.showsTwoPrices, ad.pricing.ads.on, let adRate = offer.adCreditMilliPerMinute,
+    guard let ad, ad.pricing.showsTwoPrices, ad.pricing.ads.on, !ad.adsCoverAnother, let adRate = offer.adCreditMilliPerMinute,
           adRate > 0, adRate < offer.creditMilliPerMinute else { return offer.creditMilliPerMinute }
     return adRate
   }
@@ -1284,8 +1284,9 @@ enum CloudMacWords {
 
   /// How long `leftMilli` lasts on a Mac at the price paid now, rounded down:
   /// "1 h 40 min", "45 min", "20 h". Pass every credit the person can spend.
-  static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil) -> String {
-    minutesText(leftMilli, per: rateNow(offer, ad: ad))
+  /// `paysNow`: what one Mac pays a minute now, as the server says (`CloudShownPrice.nowMilli`).
+  static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil, paysNow: Double? = nil) -> String {
+    minutesText(leftMilli, per: paysNow ?? rateNow(offer, ad: ad))
   }
 
   /// Why `provider` can't start on a Mac (`cloudMacProviderRefusal`), or nil.

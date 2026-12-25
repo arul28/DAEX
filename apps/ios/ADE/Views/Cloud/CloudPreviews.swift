@@ -386,7 +386,7 @@ enum CloudPreviews {
     if borrowed {
       json = json.replacingOccurrences(
         of: #""lane":{"laneId":"l-mac0running","laneName":"ios-snapshot-tests","projectOrigin":"github.com/arul/ade"}"#,
-        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade""#
+        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade","runnerChatInstanceIds":["preview-lane-computer"]"#
       )
       CloudBorrowedPreviews.seed(chatId: "preview-borrowing-chat", laneId: "l-borrowing")
     }

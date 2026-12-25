@@ -263,10 +263,10 @@ struct CloudAdPriceWords: Equatable {
   /// The words for one computer of the account's list.
   @MainActor init?(_ account: CloudPhoneAccount?, for machine: CloudPhoneMachine) {
     self.init(account)
-    adsCoverAnother = machine.isBorrowed && SyncMenuSafePublisher.shared.service.livesOnCloudComputer(chatId: machine.runnerChatId)
+    adsCoverAnother = machine.runnerChatInstanceIds?.isEmpty == false
   }
 
-  /// These words for one computer; `borrowedByCloudChat` as `SyncService.livesOnCloudComputer` says of the chat that borrowed it.
+  /// These words for one computer; `borrowedByCloudChat`: the chat that borrowed it runs on a cloud computer itself.
   func forComputer(borrowedByCloudChat: Bool) -> CloudAdPriceWords {
     var words = self
     words.adsCoverAnother = borrowedByCloudChat
@@ -306,7 +306,7 @@ struct CloudAdPriceWords: Equatable {
   /// credits an hour · 8 with ads", "10 credits an hour", "Free", "Free with
   /// ads · 5 credits an hour with no ads".
   func rate(_ pair: CloudRatePair, unit: CloudRateUnit = .hour) -> String {
-    twoPrices(pair, unit, adFirst: ads.on)
+    twoPrices(adsCoverAnother ? CloudRatePair(fullMilli: pair.fullMilli, adMilli: nil) : pair, unit, adFirst: ads.on)
   }
 
   /// The compact form for a narrow place: "8/h with ads", "10/h", "Free", "4/min with ads".
@@ -445,7 +445,7 @@ struct CloudAdPriceWords: Equatable {
     "Full price until your next message. Then \(price.otherMilli <= 0 ? "free" : per(price.otherMilli, price.unit)) with ads."
   }
 
-  private static let adsCoverAnotherLine = "Full price: this chat's ads cover its own computer"
+  private static let adsCoverAnotherLine = "Full price: a chat's ads cover its own computer"
 
   // MARK: The notice and the switch
 

@@ -37,7 +37,7 @@ enum CloudBorrowedPreviews {
   static func seed(chatId: String, laneId: String?, instanceId: String = "mac0borrowed") {
     let sync = SyncMenuSafePublisher.shared.service
     let now = Date().timeIntervalSince1970 * 1000
-    let mac = #"{"id":"\#(instanceId)","name":"DAEX Cloud Mac","status":"running","pastDue":false,"type":"mac","os":"mac","mac":{"state":"running","since":\#(now - 600_000),"drive":{"sizeGb":20,"usedGb":7.5}},"resources":{"cpu":6,"memory":8,"disk":20},"metadata":{},"runnerChatId":"\#(chatId)","runnerProjectOrigin":"github.com/octocat/hello-world"}"#
+    let mac = #"{"id":"\#(instanceId)","name":"DAEX Cloud Mac","status":"running","pastDue":false,"type":"mac","os":"mac","mac":{"state":"running","since":\#(now - 600_000),"drive":{"sizeGb":20,"usedGb":7.5}},"resources":{"cpu":6,"memory":8,"disk":20},"metadata":{},"runnerChatId":"\#(chatId)","runnerProjectOrigin":"github.com/octocat/hello-world","runnerChatInstanceIds":\#(laneId == nil ? "[]" : #"["preview-lane-computer"]"#)}"#
     if let decoded = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(mac.utf8)) {
       sync.cloudServerInstances = sync.cloudServerInstances.filter { $0.id != decoded.id } + [decoded]
     }

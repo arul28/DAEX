@@ -1251,12 +1251,12 @@ struct WorkSessionListRow: View {
         .tint(ADEColor.danger)
       } else if computer.blockedLine == nil {
         if canStopRuntime(status: rowStatus) {
-          Button("Stop runtime", role: .destructive) {
+          // No destructive role here or below: SwiftUI then takes the row out at the tap, before a question has its answer.
+          Button("Stop runtime") {
             onStopRuntime(session)
           }
           .tint(ADEColor.danger)
         } else if shouldShowDeleteAction {
-          // No destructive role: SwiftUI then takes the row out at the tap, before the delete question has its answer.
           Button("Delete chat") {
             onDelete(session)
           }

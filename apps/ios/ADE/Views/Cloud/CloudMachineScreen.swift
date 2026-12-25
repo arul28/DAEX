@@ -529,7 +529,7 @@ struct CloudMachineControls: View {
         Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.borrowerStays))
       } else {
         Text(cloudPrependingBorrowedDelete(
-          store.syncService.cloudBorrowedInstances(onComputer: machine.machineKey),
+          store.syncService.cloudBorrowedInstances(onComputer: machine.instanceId),
           subject: .computer,
           to: "Everything on its disk is gone for good: repos, lanes, and any work not pushed."
         ))
@@ -551,7 +551,7 @@ struct CloudMachineControls: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(heldWords.map { cloudHeldDeleteBody($0, machineKey: machine.machineKey, sync: store.syncService) } ?? "")
+      Text(heldWords.map { cloudHeldDeleteBody($0, instanceId: machine.instanceId, sync: store.syncService) } ?? "")
     }
     .alert(
       CloudComputerActionWords.freeTitle(machine.displayName, mac: machine.isMac),
@@ -1126,7 +1126,7 @@ struct CloudLaneDeleteSheet: View {
           if let failure {
             ADESettingsNotice(message: failure, tone: .crit, dismiss: { self.failure = nil })
           }
-          let borrowed = syncService.cloudBorrowedInstances(forLaneId: target.laneId, accountMachineKey: target.accountMachineKey)
+          let borrowed = syncService.cloudBorrowedInstances(onComputer: target.instanceId, laneId: target.laneId)
           if let borrowedWarning = cloudBorrowedDeleteSentence(borrowed, subject: .lane) {
             ADESettingsNotice(message: borrowedWarning, tone: .warn)
           }
