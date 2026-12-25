@@ -162,6 +162,7 @@ struct MachineDisplaySession: Decodable, Identifiable {
   let display: Display?
   let viewOnly, locked: Bool?
   var target: Target? = nil
+  var displayMode: String? = nil
   var id: String { sessionId }
 }
 
