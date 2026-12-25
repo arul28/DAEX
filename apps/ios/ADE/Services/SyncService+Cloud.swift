@@ -2887,6 +2887,7 @@ enum CloudSessionRest {
 /// A chat in no list here that owns a borrowed computer, or a parent of one, and the computer that answered for it.
 struct UnlistedBorrower {
   let machineKey: String
+  let projectId: String
   let chat: AgentChatSessionSummary
 }
 
@@ -3108,7 +3109,7 @@ extension SyncService {
             guard self.accountDataGeneration == account, self.unlistedBorrowersAsked.contains(ask) else { return }
             // A delete question that is open now names its computer.
             self.objectWillChange.send()
-            self.unlistedBorrowers[chatId] = UnlistedBorrower(machineKey: place.machineKey, chat: chat)
+            self.unlistedBorrowers[chatId] = UnlistedBorrower(machineKey: place.machineKey, projectId: place.projectId, chat: chat)
             self.readUnlisted(self.unlistedAbove([chatId], listed: self.listedChatParents), stepsLeft: stepsLeft - 1)
           } catch where error is DecodingError || isRemoteCommandApplicationError(error) {
             // The empty answer, or a refusal: this project has no such chat, so it is not asked again.
@@ -3142,12 +3143,13 @@ extension SyncService {
     let plainLaneId = remote?.laneId ?? laneId
     let fleetKey = remote?.machineKey ?? focusedMachineKey
     var chats = chatIds(on: fleetKey, accountMachineKey: fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }, inLane: plainLaneId)
-    // Another copy of the project there can hold a lane with this id too: what only that copy lists stays.
+    // Another copy of the project there can hold a lane with this id too: what only that copy holds stays.
     let ownProject = remote == nil && hasLocalLane(id: plainLaneId) ? activeProject.flatMap { rosterProject(for: $0) }?.projectId : remote?.checkoutProjectId
     if let ownProject {
       let projects = listedProjects(on: fleetKey)
       func listed(_ projects: [RemoteRosterProject]) -> Set<String> { Set(projects.flatMap { $0.chats.map(\.id) }) }
-      chats.subtract(listed(projects.filter { $0.projectId != ownProject }).subtracting(listed(projects.filter { $0.projectId == ownProject })))
+      let unlistedElsewhere = unlistedBorrowers.filter { $0.value.machineKey == fleetKey && $0.value.projectId != ownProject }.keys
+      chats.subtract(listed(projects.filter { $0.projectId != ownProject }).union(unlistedElsewhere).subtracting(listed(projects.filter { $0.projectId == ownProject })))
     }
     return cloudBorrowedInstances(deletingChats: chats, inLanes: [plainLaneId], on: fleetKey)
   }

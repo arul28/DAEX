@@ -248,12 +248,11 @@ struct CloudComputerLimitSheet: View {
       }
   }
 
-  /// A borrowed computer by what it is, with the chat that borrowed it; any other as it came.
+  /// A borrowed computer by what it is, with the chat that borrowed it; any other as it came, and one that holds a lane too: that lane's work is checked first.
   private func namingBorrowed(_ lane: CloudComputerLimit.Lane) -> CloudComputerLimit.Lane {
-    guard let instance = syncService.cloudServerInstances.first(where: { $0.id == lane.instanceId }), instance.isBorrowed else { return lane }
+    guard !lane.hasLane, let instance = syncService.cloudServerInstances.first(where: { $0.id == lane.instanceId }), instance.isBorrowed else { return lane }
     var named = lane
     named.laneName = CloudBorrowedDeleteWords.name(mac: instance.isMac)
-    named.hasLane = false
     named.borrowed = true
     named.borrowedBy = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
     return named
