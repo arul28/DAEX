@@ -456,6 +456,7 @@ struct FilesRootContent: View, Equatable {
     }
     .listStyle(.plain)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .adeScreenBackground()
     .refreshable {
       await refreshFromPullGesture()
@@ -534,6 +535,7 @@ struct FilesRootContent: View, Equatable {
       .environment(\.defaultMinListRowHeight, 0)
       .listStyle(.plain)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .adeScreenBackground()
       .scrollDisabled(true)
     }

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
-import { ModernRow, ModernRows, ModernSection, SettingsTextField } from "./primitives";
+import { ModernRow, ModernRows, ModernSection } from "./primitives";
 import { announceProjectDisplayNameChanged, useProjectRecords } from "../../lib/useProjectRecords";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -71,24 +71,24 @@ export function ProjectNameSection() {
               ? `Every computer on your account shows it. Empty shows the folder's name, ${folderName}.`
               : `Shown on this computer. Empty shows the folder's name, ${folderName}.`}
           control={(
-            <>
-              <SettingsTextField
+            <div className="ade-loc-name-control">
+              <input
+                type="text"
+                className="ade-modern-field ade-loc-name-input"
                 value={draft}
-                onChange={setDraft}
+                onChange={(event) => setDraft(event.target.value)}
                 placeholder={folderName}
-                ariaLabel="Display name"
+                aria-label="Display name"
                 disabled={blocked || saving}
-                fullWidth={false}
                 spellCheck={false}
-                style={{ width: 220 }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") void save();
                 }}
               />
               <button type="button" className="ade-modern-btn" disabled={!changed || saving || blocked} onClick={() => void save()}>
-                {saving ? "Saving" : "Save"}
+                {saving ? "Saving…" : "Save"}
               </button>
-            </>
+            </div>
           )}
         />
       </ModernRows>

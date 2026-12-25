@@ -394,31 +394,54 @@ const activeServices: Array<ReturnType<typeof createLinearOAuthService>> = [];
 // The service binds Linear's callback on one fixed port (19836, the redirect
 // URI Linear has on file). Another process on a shared CI runner can hold it,
 // so in this file a bind of 19836 lands on a free port picked before each test;
-// every bind in the same test (another service's, a restart's, the free-port
-// probe's) asks for that same port, so they collide exactly as two binds of
-// 19836 would. The port is below the range the OS hands out by itself, so no
-// other process gets it between a close and the next bind.
+// every bind in the same test (another service's, a restart's) asks for that
+// same port, so they collide exactly as two binds of 19836 would. The port is
+// below the range the OS hands out by itself, so no other process gets it
+// between a close and the next bind.
 const LINEAR_CALLBACK_PORT = 19836;
 let boundCallbackPort = 0;
+// The open listener that found the port free. The next bind takes it over: after
+// a close the system can hold the port for a moment, and a new bind then fails.
+let openCallbackPort: http.Server | null = null;
 const realListen = http.Server.prototype.listen;
 beforeAll(() => {
   http.Server.prototype.listen = function (this: http.Server, ...listenArgs: unknown[]) {
-    if (listenArgs[0] === LINEAR_CALLBACK_PORT) listenArgs[0] = boundCallbackPort;
+    if (listenArgs[0] === LINEAR_CALLBACK_PORT) {
+      listenArgs[0] = boundCallbackPort;
+      // A bind of another address does not take it over, so it collides and fails.
+      if (openCallbackPort && listenArgs[1] === "127.0.0.1") {
+        listenArgs.splice(0, 2, openCallbackPort);
+        openCallbackPort = null;
+      }
+    }
     return Reflect.apply(realListen, this, listenArgs) as http.Server;
   } as typeof realListen;
 });
 afterAll(() => {
   http.Server.prototype.listen = realListen;
 });
+/** Opens the port and keeps it open for the next bind. False when it is not free. */
+async function openPort(port: number): Promise<boolean> {
+  const listener = http.createServer();
+  const free = await new Promise<boolean>((resolve) => {
+    listener.once("error", () => resolve(false));
+    Reflect.apply(realListen, listener, [port, "127.0.0.1", () => resolve(true)]);
+  });
+  if (free) openCallbackPort = listener;
+  return free;
+}
+async function closeOpenPort(): Promise<void> {
+  const open = openCallbackPort;
+  openCallbackPort = null;
+  if (!open) return;
+  const closed = new Promise<void>((resolve) => open.close(() => resolve()));
+  open.closeAllConnections();
+  await closed;
+}
 beforeEach(async () => {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     const port = 20_000 + Math.floor(Math.random() * 12_000);
-    const free = await new Promise<boolean>((resolve) => {
-      const probe = http.createServer();
-      probe.once("error", () => resolve(false));
-      probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(true)));
-    });
-    if (!free) continue;
+    if (!(await openPort(port))) continue;
     boundCallbackPort = port;
     return;
   }
@@ -431,22 +454,11 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Waits until the port is free, then keeps it open for the next bind. */
 async function waitForCallbackPortFree(): Promise<void> {
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    const free = await new Promise<boolean>((resolve) => {
-      const probe = http.createServer();
-      const finish = (ok: boolean) => {
-        probe.removeAllListeners();
-        resolve(ok);
-      };
-      probe.once("error", () => finish(false));
-      probe.listen(LINEAR_CALLBACK_PORT, "127.0.0.1", () => {
-        probe.closeAllConnections();
-        probe.close(() => finish(true));
-      });
-    });
-    if (free) return;
+    if (await openPort(boundCallbackPort)) return;
     await waitMs(10);
   }
   throw new Error("Linear OAuth callback port 19836 stayed in use after disposing test servers.");
@@ -471,7 +483,9 @@ async function waitForSessionStatus(
 afterEach(async () => {
   await Promise.all(activeServices.map((service) => service.dispose()));
   activeServices.length = 0;
-  await waitForCallbackPortFree();
+  // Still open here: no service of this test had the port at the end.
+  if (!openCallbackPort) await waitForCallbackPortFree();
+  await closeOpenPort();
 });
 
 describe("linearOAuthService", () => {

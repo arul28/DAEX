@@ -14380,6 +14380,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   if (pollIntervalMs <= 0) throw new CliUsageError("chat launch --poll-interval-ms must be greater than zero.");
   // Text after `--` is the prompt, never flags: split it off before reading selectors.
   const promptTail = takeArgsAfterTerminator(args);
+  const noParent = readFlag(args, ["--no-parent"]);
   const providerRaw = readValue(args, ["--provider"]);
   const selected = readLaunchIdentitySelectors(args, {
     provider: providerRaw,
@@ -14416,6 +14417,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   maybePut(create, "credentialId", credentialId);
   if (fastMode !== undefined) create.fastMode = fastMode;
   if (readFastTierFlag(args)) create.fastTier = "ultrafast";
+  if (noParent) create.noParent = true;
   const launchArgs: JsonObject = {
     kind: "chat",
     // Nothing on this side opens the chat; "foreground" is for a client that does.
@@ -14445,6 +14447,15 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
       const chat = launchArgs.chat as JsonObject;
       if (isRecord(value.create)) Object.assign(chat.create as JsonObject, value.create);
       if (isRecord(value.message)) Object.assign(chat.message as JsonObject, value.message);
+      continue;
+    }
+    if (key === "workGroup") {
+      if (isRecord(launchArgs.chat) && isRecord(launchArgs.chat.create)) {
+        const inputChatCreate = isRecord(input.chat) && isRecord(input.chat.create) ? input.chat.create : null;
+        if (!inputChatCreate || !("workGroup" in inputChatCreate)) {
+          launchArgs.chat.create.workGroup = value;
+        }
+      }
       continue;
     }
     launchArgs[key] = value;
@@ -39186,6 +39197,7 @@ async function runServe(
       const { deviceWorkFor } = await import("../../desktop/src/main/services/adeActions/registry");
       return {
         chat,
+        sessions: located.runtime.sessionService ?? null,
         devicePicks: () => deviceWorkFor(located.runtime).picks,
         projectRoot: located.runtime.projectRoot ?? null,
         projectScoutId: located.runtime.projectScoutId ?? null,
@@ -39824,7 +39836,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, savedSessionEditedAt, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -39898,6 +39910,7 @@ async function runServe(
       textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
       savedChats: savedCloudChats,
+      sessionEditedAt: savedSessionEditedAt,
       onPrWakesSynced: (serverWatched) => {
         cloudPrWakesServerWatched = serverWatched;
       },
@@ -40224,7 +40237,8 @@ async function runServe(
       const directUseKind = classifyRemoteRpcUse(request);
       if (!cloudKeepAwake) {
         const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
-        if (directUseKind === "work" || directUseKind === "typing" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) {
+        const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
+        if (directUseKind === "work" || directUseKind === "typing" || toolWork) {
           noteRemoteInteraction();
         }
         return await handler(request);
@@ -40245,7 +40259,8 @@ async function runServe(
       // Under a freeze `noteTyping` counts nothing (refused work is not use), and the keystroke still meets the door.
       const remoteWork = useKind === "work" || (useKind === "typing" && (keepAwake.noteTyping() || cloudFreezeRefusal() != null));
       const toolWrite = !remoteWork && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
-      if (useKind === "work" || useKind === "typing" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) {
+      const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
+      if (useKind === "work" || useKind === "typing" || toolWork) {
         noteRemoteInteraction();
       }
       // A personal chat's other writes (a delete, a rename, an interrupt) or a
@@ -40259,7 +40274,7 @@ async function runServe(
       // Noted before the door below: during the idle sleep's last look, before its ask, the use
       // ends the freeze at once (`cloudKeepAwake.ts`), so this work goes ahead and the computer
       // stays awake. A chat's own cleanup at its turn's end is not use.
-      if (useKind === "work" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) void keepAwake.noteUse(rpcUseName(request.method, request.params));
+      if (useKind === "work" || toolWork) void keepAwake.noteUse(rpcUseName(request.method, request.params));
       if (remoteWork || toolWrite || personalWrite) {
         // The server deletes this computer next, or it goes to sleep and asked for it already
         // (`cloudDeleteFreeze.ts`): work that came now would be lost with it, or land after the
@@ -40282,10 +40297,17 @@ async function runServe(
           ? cloudMoveSendRefusal(layout.adeDir)
           : null;
         if (moving) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, encodeCodedErrorMessage(moving.code, moving.message), { code: moving.code });
+      }
+      if (remoteWork || toolWork) {
         // The server's idle cleanup may be saving this computer for its delete
         // (`/use`, cloudComputerRest.ts): once the delete started, the work is refused.
         // Typing is refused then too, but never reported: it is not use.
-        const refusal = await cloudRest?.noteRemoteWork({ report: useKind === "work", signInUse: !isWatchingReadOnlyTool(request.params) });
+        // A tool called by its name never ends a sign-in wait. A chat's completion wake is work, but no person sent it.
+        const refusal = await cloudRest?.noteRemoteWork({
+          report: useKind === "work" || toolWork,
+          signInUse: remoteWork && !isWatchingReadOnlyTool(request.params),
+          person: !deliverWakeWakesParent,
+        });
         if (refusal) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal);
       }
       // Counted for a grow's restart now; held awake once it outlasts a short wait (a push with a slow hook).

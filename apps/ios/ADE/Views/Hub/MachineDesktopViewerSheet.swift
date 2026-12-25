@@ -462,6 +462,7 @@ struct MachineDesktopViewerSheet: View {
       .padding(.vertical, 14)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
+    .scrollIndicators(.hidden)
   }
 
   private func laptopBottomContent(width: CGFloat) -> some View {
@@ -502,6 +503,7 @@ struct MachineDesktopViewerSheet: View {
       .padding(.vertical, 16)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
+    .scrollIndicators(.hidden)
   }
 
   private func chooserContent(fold: DuoFold, size: CGSize) -> some View {
@@ -550,6 +552,7 @@ struct MachineDesktopViewerSheet: View {
       .padding(.vertical, 20)
       .frame(maxWidth: .infinity, minHeight: size.height, alignment: .top)
     }
+    .scrollIndicators(.hidden)
   }
 
   @ViewBuilder
@@ -822,6 +825,7 @@ struct MachineDesktopViewerSheet: View {
       .scenePadding(.horizontal)
       .padding(.bottom, 28)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.ambient)
     .navigationTitle("App window")
     .navigationBarTitleDisplayMode(.inline)

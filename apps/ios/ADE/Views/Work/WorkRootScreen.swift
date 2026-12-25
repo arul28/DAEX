@@ -3318,6 +3318,7 @@ struct WorkRootListScreen: View, Equatable {
       // subagent/shell marks row into a 44pt band floating between chats.
       .environment(\.defaultMinListRowHeight, 1)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .scrollDismissesKeyboard(.interactively)
       .contentMargins(.bottom, workRootBottomTabBarScrollMargin, for: .scrollContent)
       // The header sits in a safe-area inset directly above; the list's own

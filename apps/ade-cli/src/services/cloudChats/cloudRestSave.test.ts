@@ -965,6 +965,7 @@ describe("createCloudRestSave PR wakes", () => {
           orchestrationParentSessionId: "chat-parent-1",
           spawnKind: "subagent" as "subagent" | "peer",
           chatSessionId: null as string | null,
+          workGroup: null as { id: string; name: string } | null,
         },
         {
           id: "shell-1",
@@ -1007,6 +1008,7 @@ describe("createCloudRestSave PR wakes", () => {
         }),
       } as unknown as CloudApiClient;
 
+      let editedAt: number | undefined;
       const saver = createCloudRestSave({
         adeHome: dir,
         instanceId: "inst-1",
@@ -1016,6 +1018,7 @@ describe("createCloudRestSave PR wakes", () => {
         openRuntimes: async () => [{ projectId: "project-1", runtime }],
         flushChats: async () => ({}) as CloudChatUploadPendingResult,
         accountUserId: () => null,
+        sessionEditedAt: (id) => (id === "cli-sub-1" ? editedAt : undefined),
       });
 
       const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
@@ -1047,6 +1050,24 @@ describe("createCloudRestSave PR wakes", () => {
         sessionId: "cli-sub-1",
         row: { spawnKind: "peer", parentChatId: "chat-parent-1" },
       });
+
+      // So does its Workstream Group, and leaving it.
+      uploads.length = 0;
+      for (const workGroup of [{ id: "wg-1", name: "Group" }, null]) {
+        sessions[0]!.workGroup = workGroup;
+        await run();
+      }
+      expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }, null]);
+
+      // Saved in the group, taken out of it on the account while asleep, put back while awake: the row is as it
+      // was last saved, and the copy is not.
+      sessions[0]!.workGroup = { id: "wg-1", name: "Group" };
+      await run();
+      uploads.length = 0;
+      editedAt = 5;
+      await run();
+      await run();
+      expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

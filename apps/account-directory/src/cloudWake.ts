@@ -3,6 +3,7 @@ import { CLOUD_INSTANCE_ID, CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from ".
 import { RETRIED_WAKE_OUTCOMES, type EventWakeOutcome } from "./cloud/eventWakes";
 import { AWAKE_COMPUTER_CAP, isMacRow } from "./cloud/plans";
 import { AWAKE_CAP_COUNT_SQL, PENDING_TIMEOUT_MS, logCloud, reportCloudFailure } from "./cloud/store";
+import { noteTimerWake, clearTimerWakeMark } from "./cloud/timerIdle";
 import { refuseSignedOutMachine } from "./machineGrants";
 import { readBoundedJson } from "./sinkUtils";
 
@@ -213,16 +214,20 @@ export async function runCloudWakes(
   const settle = async (row: (typeof rows)[number], outcome: TimedWakeOutcome) => {
     await env.DB.prepare("delete from cloud_wakes where user_id = ? and instance_id = ? and wake_at = ?")
       .bind(row.user_id, row.instance_id, row.wake_at).run();
+    if (outcome.startsWith("gave_up")) await clearTimerWakeMark(env, row.instance_id);
     // Logged once the wake is settled: a failed delete leaves it pending, and its next tick logs it.
     await logTimedWake(env, row, outcome, now);
   };
   await Promise.all(givenUp.map((row) => settle(row, "gave_up_capped")));
   failed += givenUp.length;
   await Promise.all(allowed.map(async (row) => {
+    // On Free a timer's wake isn't use: the idle clock is kept from before it (`timerIdle.ts`).
+    await noteTimerWake(env, row, now);
     if (row.wake_url === MAC_WAKE_URL) {
       const outcome = await wakeMacRow(row, now, options.wakeMac);
       if (outcome === "woken") woken += 1;
       else if (outcome !== "awake") failed += 1;
+      if (outcome.startsWith("refused:")) await clearTimerWakeMark(env, row.instance_id);
       const settlement = macWakeSettlement(outcome, now - row.wake_at > GIVE_UP_AFTER_MS);
       if (settlement === "gave_up_refused" || (settlement === "gave_up_unreachable" && outcome === "gone")) {
         logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome });
@@ -251,6 +256,8 @@ export async function runCloudWakes(
         await settle(row, verdict === "woken" ? "woke" : "awake");
         return;
       }
+      // A refusal reached no computer. One that failed may still have (a late boot): its mark stays until it is given up on.
+      if (verdict.startsWith("refused:")) await clearTimerWakeMark(env, row.instance_id);
       if (verdict === "gone") {
         logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome: verdict });
         await settle(row, "gave_up_unreachable");
@@ -270,6 +277,8 @@ export async function runCloudWakes(
         failed += 1;
         return;
       }
+      // Again: the check can have found it asleep where the row still said running.
+      await noteTimerWake(env, row, now);
     }
     let reached = false;
     let outcome: TimedWakeOutcome | null = null;

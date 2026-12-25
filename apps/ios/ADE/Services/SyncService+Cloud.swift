@@ -563,8 +563,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
   }
 
   /// A computer the idle cleanup warned about, or kept because its work
-  /// couldn't be saved (`CloudIdleCleanupEntry`). The phone shows the warning
-  /// and how to keep it; "Keep it" is on the computer's page.
+  /// couldn't be saved (`CloudIdleCleanupEntry`).
   struct IdleCleanup: Decodable, Equatable {
     struct IgnoredFiles: Decodable, Equatable {
       let paths: [String]
@@ -588,11 +587,17 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let laneName: String?
     let branch: String?
     let idleDays: Int?
+    /// The plan's usual days, where a big disk made this computer's fewer.
+    let usualDays: Int?
+    /// The big disk's size: what it holds outside the lane's folder isn't saved.
+    let bigDiskGb: Double?
+    /// A timer woke it or will, and on the plan that isn't use. An older server leaves it out.
+    let timersDontCount: Bool?
     let ignoredFiles: IgnoredFiles?
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, ignoredFiles, held
+      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -603,6 +608,9 @@ struct CloudPhoneAccount: Decodable, Equatable {
       laneName = c.lenient(String.self, forKey: .laneName)
       branch = c.lenient(String.self, forKey: .branch)
       idleDays = c.lenient(Int.self, forKey: .idleDays)
+      usualDays = c.lenient(Int.self, forKey: .usualDays)
+      bigDiskGb = c.lenient(Double.self, forKey: .bigDiskGb)
+      timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
       held = c.lenient(Held.self, forKey: .held)
     }
@@ -1457,7 +1465,7 @@ extension SyncService {
     return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
   }
 
-  /// Deletes, renames, pins, snoozes or settles a session whose computer isn't
+  /// Deletes, renames, pins, groups, snoozes or settles a session whose computer isn't
   /// awake, through the account: every device shows it now, and the computer
   /// does the same at its next wake. Nothing wakes here. False when the
   /// session's own computer takes the change (it is live, or not a cloud one).
@@ -1530,6 +1538,7 @@ extension SyncService {
         case .pinned(let pinned): row.pinned = pinned
         case .snoozedUntil(let until): row.snoozedUntil = until
         case .settled: row.settledAt = settledAt
+        case .workGroup(let group): row.workGroup = group
         case .deleted: return nil
         }
         return row
@@ -2547,6 +2556,7 @@ extension SyncService {
           // that died on an error reads Failed.
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
+          workGroup: row.workGroup,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
           snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
           savedSettings: row.settings
@@ -2596,6 +2606,7 @@ extension SyncService {
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
             ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000)),
           settledAt: nonEmptyTrimmed(copy.settledAt),
+          workGroup: copy.workGroup,
           snoozedUntil: nonEmptyTrimmed(copy.snoozedUntil)
         ))
       }

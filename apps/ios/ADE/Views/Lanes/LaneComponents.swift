@@ -961,6 +961,7 @@ struct LaneDuoDashboard: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground)
     .listSectionSpacing(.compact)
     // Right under the column's segmented control: no grouped-list gap above.

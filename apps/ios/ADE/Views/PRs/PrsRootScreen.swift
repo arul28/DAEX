@@ -569,6 +569,7 @@ struct PRsTabView: View, Equatable {
     // Another project's list starts at its own place, not at this one's.
     .id(ObjectIdentifier(model.place))
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .environment(\.defaultMinListRowHeight, 44)
     // Flat: the header bar above is opaque `pageBackground`.
     .adeScreenBackground()

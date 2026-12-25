@@ -656,6 +656,7 @@ struct WorkRunOnSheet: View {
         .frame(maxWidth: .infinity)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
       }
+      .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Run on")

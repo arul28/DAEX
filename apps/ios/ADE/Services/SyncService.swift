@@ -17624,8 +17624,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// Whether every computer holding one of these chats takes Workstream
   /// Group edits (a group header's "…"), asked of each chat's own computer as
-  /// the row menu is. Older desktop builds omit the actions; the UI then hides
-  /// the control instead of offering one that fails on some members.
+  /// the row menu is. For a chat whose computer rests, the account takes the
+  /// edit. Older desktop builds omit the actions; the UI then hides the control
+  /// instead of offering one that fails on some members.
   func supportsWorkGroupEditing(memberSessionIds: [String]) -> Bool {
     supportsWorkGroupAction("session.updateWorkGroup", memberSessionIds: memberSessionIds)
   }
@@ -17636,7 +17637,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func supportsWorkGroupAction(_ action: String, memberSessionIds: [String]) -> Bool {
     !memberSessionIds.isEmpty
-      && memberSessionIds.allSatisfy { supportsChatRemoteAction(action, sessionId: $0) }
+      && memberSessionIds.allSatisfy { savedCloudSession($0) != nil || supportsChatRemoteAction(action, sessionId: $0) }
   }
 
   /// Put chats in a Workstream Group, or take them out with `nil`.
@@ -17644,12 +17645,52 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The group is chat-carried metadata (`terminal_sessions.work_group_json`),
   /// so every id moves through the same host command desktop's drag-and-drop
   /// uses. Rows are written locally first for instant feedback; the rows of a
-  /// computer that refuses the change are restored.
+  /// computer that refuses the change are restored. A chat whose DAEX Cloud
+  /// computer rests changes on the account instead, and nothing wakes.
   func setSessionWorkGroup(_ sessionIds: [String], group: SessionWorkGroup?) async throws {
-    let uniqueIds = Array(Set(sessionIds
+    let ids = Array(Set(sessionIds
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }))
-    guard !uniqueIds.isEmpty else { return }
+    let resting = ids.filter { savedCloudSession($0) != nil }
+    let live = ids.filter { !resting.contains($0) }
+    try await changeWorkGroups(resting: resting.map { (sessionId: $0, group: group) }, live: live) {
+      try await self.setLiveWorkGroup(live, group: group)
+    }
+  }
+
+  /// Both halves of a group change, so one refusing never leaves the other
+  /// half in the old group. Throws the first refusal.
+  private func changeWorkGroups(
+    resting: [(sessionId: String, group: SessionWorkGroup?)],
+    live: [String],
+    changeLive: () async throws -> Void
+  ) async throws {
+    var firstError: Error?
+    if !live.isEmpty {
+      do { try await changeLive() } catch { firstError = error }
+    }
+    for (sessionId, group) in resting {
+      do {
+        if try await editSavedCloudSession(sessionId, .workGroup(group)) { continue }
+        // Its computer woke since the tap: it takes the change itself now.
+        try await setLiveWorkGroup([sessionId], group: group)
+      } catch {
+        if firstError == nil { firstError = error }
+      }
+    }
+    if let firstError { throw firstError }
+  }
+
+  /// A change these chats' own computers take wins over what the account took
+  /// earlier. Run the result with the chats whose computer refused it.
+  private func replaceAccountWorkGroups(_ sessionIds: [String]) -> ([String]) -> Void {
+    let showAgain = Dictionary(uniqueKeysWithValues: sessionIds.map { ($0, replaceAccountEdit(.workGroup, for: $0)) })
+    return { failedIds in
+      for id in failedIds { showAgain[id]?() }
+    }
+  }
+
+  private func setLiveWorkGroup(_ uniqueIds: [String], group: SessionWorkGroup?) async throws {
     guard uniqueIds.allSatisfy({ supportsChatRemoteAction("session.setWorkGroup", sessionId: $0) }) else {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
@@ -17657,6 +17698,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       result[id] = database.fetchSession(id: id)?.workGroup
     }
     try database.setSessionWorkGroup(sessionIds: uniqueIds, group: group)
+    let showAccountGroupsAgain = replaceAccountWorkGroups(uniqueIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     var failedIds: [String] = []
     var firstError: Error?
@@ -17676,6 +17718,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         if firstError == nil { firstError = error }
       }
     }
+    showAccountGroupsAgain(failedIds)
     try settleWorkGroupWrite(
       baseline: baseline,
       written: Dictionary(uniqueKeysWithValues: uniqueIds.map { ($0, group) }),
@@ -17700,11 +17743,54 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       throw sessionLifecycleUnsupportedError("workstream group editing")
     }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let split = splitWorkGroupMembers(memberIds, rawGroupIds: rawGroupIds)
+    try await changeWorkGroups(
+      resting: split.resting.map { (sessionId: $0.sessionId, group: $0.group.renamed(like: group)) },
+      live: split.live
+    ) {
+      try await self.updateLiveWorkGroup(group, rawGroupIds: rawGroupIds, memberIds: split.live)
+    }
+  }
+
+  /// The Workstream Group the Work row of a session at rest shows: the phone's
+  /// own copy of the open computer's row with what the account took since,
+  /// else the saved copy's.
+  private func savedCloudWorkGroup(_ rowId: String) -> SessionWorkGroup? {
+    if cloudSessionCopyRef(rowId: rowId) != nil { return CloudAtRestStore.shared.session(rowId: rowId)?.workGroup }
+    guard let saved = savedCloudSession(rowId) else { return nil }
+    if cloudFleetKey(accountMachineKey: saved.accountKey) == focusedMachineKey, let row = database.fetchSession(id: rowId) {
+      return accountSessionEdits.apply(to: row).workGroup
+    }
+    let accountKey = saved.accountKey.lowercased()
+    return cloudSavedChats.first { $0.chatId == saved.sessionId && $0.machineKey.lowercased() == accountKey }?.workGroup
+  }
+
+  /// A group's members by who takes the change: their own computers, or the
+  /// account for one whose computer rests. A resting chat moved into another
+  /// group since the sheet opened is in neither, and keeps that group.
+  private func splitWorkGroupMembers(
+    _ memberIds: [String],
+    rawGroupIds: [String]
+  ) -> (resting: [(sessionId: String, group: SessionWorkGroup)], live: [String]) {
+    var resting: [(sessionId: String, group: SessionWorkGroup)] = []
+    var live: [String] = []
+    for id in memberIds {
+      if savedCloudSession(id) == nil {
+        live.append(id)
+      } else if let group = savedCloudWorkGroup(id), rawGroupIds.contains(group.id) {
+        resting.append((sessionId: id, group: group))
+      }
+    }
+    return (resting, live)
+  }
+
+  private func updateLiveWorkGroup(_ group: SessionWorkGroup, rawGroupIds: [String], memberIds: [String]) async throws {
     let baseline = try database.updateSessionWorkGroupMeta(
       sessionIds: memberIds,
       groupIds: rawGroupIds,
       group: group
     )
+    let showAccountGroupsAgain = replaceAccountWorkGroups(memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.updateWorkGroup",
@@ -17722,6 +17808,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         "color": group.color ?? NSNull(),
       ]
     }
+    showAccountGroupsAgain(failedIds)
     try settleWorkGroupWrite(
       baseline: baseline.mapValues { Optional($0) },
       written: baseline.mapValues { Optional($0.renamed(like: group)) },
@@ -17743,7 +17830,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let split = splitWorkGroupMembers(memberIds, rawGroupIds: rawGroupIds)
+    try await changeWorkGroups(resting: split.resting.map { (sessionId: $0.sessionId, group: nil) }, live: split.live) {
+      try await self.dissolveLiveWorkGroup(rawGroupIds: rawGroupIds, memberIds: split.live)
+    }
+  }
+
+  private func dissolveLiveWorkGroup(rawGroupIds: [String], memberIds: [String]) async throws {
     let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds, groupIds: rawGroupIds)
+    let showAccountGroupsAgain = replaceAccountWorkGroups(memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.dissolveWorkGroup",
@@ -17754,6 +17849,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // dissolve wants.
       zeroIsFailure: false
     ) { groupId in ["groupId": groupId] }
+    showAccountGroupsAgain(failedIds)
     try settleWorkGroupWrite(
       baseline: baseline.mapValues { Optional($0) },
       written: baseline.mapValues { _ -> SessionWorkGroup? in nil },

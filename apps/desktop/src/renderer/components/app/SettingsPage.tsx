@@ -68,10 +68,17 @@ const NARROW_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "general",
   "machines",
   "notifications",
+  "voice",
+  "ade-mcp",
+  "projects",
+  "location",
   "lanes-git",
+  "sharing",
   "storage",
   "browser",
   "simulators",
+  "apple",
+  "android",
   "advanced",
 ]);
 
@@ -640,7 +647,7 @@ export function SettingsPage({
               minHeight: 32,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, rowGap: 6, minWidth: 0, maxWidth: "100%" }}>
               {/* Standalone Settings has no project to return to but the
                   new-project screen, so it carries its own Back. */}
               {standalone && onClose ? (
@@ -678,7 +685,7 @@ export function SettingsPage({
                     : titlePicker ? `${pageTitle} on` : pageTitle}
               </h1>
               {titlePicker ? (
-                <span style={{ marginLeft: 8 }} data-ph-mask="">
+                <span style={{ marginLeft: 4, minWidth: 0, maxWidth: "100%" }} data-ph-mask="">
                   <MachinePicker
                     variant="title"
                     kind={titlePickerKind}

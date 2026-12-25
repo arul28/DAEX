@@ -78,14 +78,32 @@ const WORKTREE_REMOVE_RETRY_MS = 250;
  * at one held file can leave most of them, so even a retry here would stall
  * every other file operation in this process.
  */
-export async function removeWorktreeDirectoryWithRecovery(targetPath: string): Promise<void> {
+export async function removeWorktreeDirectoryWithRecovery(
+  targetPath: string,
+  options?: { expectedRealPath?: string },
+): Promise<void> {
+  const expectedRealPath = options?.expectedRealPath;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await removeTreeOffProcess(targetPath);
+      await removeTreeOffProcess(targetPath, options);
       return;
     } catch (error) {
       if (!isInUseError(error) || attempt >= WORKTREE_REMOVE_ATTEMPTS) throw error;
-      if (isPermissionError(error)) await makeTreeWritableForRemoval(targetPath);
+      if (isPermissionError(error)) {
+        if (expectedRealPath) {
+          let real: string;
+          try {
+            real = nonAsarFs.realpathSync.native(targetPath);
+          } catch (realError) {
+            if ((realError as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
+            throw realError;
+          }
+          if (real !== expectedRealPath) {
+            throw Object.assign(new Error(`Could not remove ${targetPath}: The folder moved after it was checked.`), { code: "ECHANGED" });
+          }
+        }
+        await makeTreeWritableForRemoval(targetPath);
+      }
       if (attempt > 1 || !isPermissionError(error)) {
         await new Promise((resolve) => setTimeout(resolve, WORKTREE_REMOVE_RETRY_MS));
       }
@@ -131,9 +149,13 @@ export async function removeWorktreeCheckout(target: string, projectRoot: string
 }
 
 /** A lane folder renamed aside (see `shared/deletingTrash`), removed without waiting. */
-export function removeLaneTrashInBackground(trashPath: string, logger: Pick<Logger, "info" | "warn">): void {
+export function removeLaneTrashInBackground(
+  trashPath: string,
+  logger: Pick<Logger, "info" | "warn">,
+  options?: { expectedRealPath?: string },
+): void {
   removeTrashInBackground(trashPath, {
-    remove: removeWorktreeDirectoryWithRecovery,
+    remove: (resolved) => removeWorktreeDirectoryWithRecovery(resolved, options),
     logger,
     events: { done: "lane.delete.background_remove_done", failed: "lane.delete.background_remove_failed" },
   });

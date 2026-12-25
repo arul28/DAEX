@@ -218,6 +218,7 @@ private struct CtoWaitingOnYouCard: View {
         ScrollView {
           rowList(rows)
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .frame(maxHeight: 220)
       } else {

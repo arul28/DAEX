@@ -92,6 +92,7 @@ struct ConnectionSettingsView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 36)
             }
+            .scrollIndicators(.hidden)
           )
         }
         .environment(\.settingsClose, { dismiss() })
@@ -227,6 +228,7 @@ struct ConnectionSettingsView: View {
         grouped: { groupedCardList(grouped) }
       )
     }
+    .scrollIndicators(.hidden)
   }
 
   /// The split view's list column: flat rows, no cards.

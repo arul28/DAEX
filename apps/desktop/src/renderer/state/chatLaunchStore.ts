@@ -12,6 +12,7 @@ import type {
   TerminalSessionSummary,
 } from "../../shared/types";
 import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot, isChatLaunchPending, isChatLaunchSucceeded, mergeChatLaunchSnapshot } from "../../shared/chatLaunch";
+import type { SessionWorkGroup } from "../../shared/workGroups";
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
@@ -104,6 +105,12 @@ type ChatLaunchState = {
    */
   bridgeRetired: Record<string, true>;
   /**
+   * Workstream Group edits made in the Work sidebar while a launch's chat is
+   * not yet listed on its host (rename, dissolve, drag-to-group, ungroup).
+   * Shown on the stand-in row immediately and flushed once the real row lands.
+   */
+  pendingWorkGroups: Record<string, SessionWorkGroup | null>;
+  /**
    * Launches whose setup a chat pane shows on screen now (`watchChatLaunch`),
    * with how many panes: the slide-out leaves these out, since the person is
    * looking at their setup already.
@@ -115,6 +122,7 @@ export const chatLaunchStore = createStore<ChatLaunchState>(() => ({
   entries: {},
   dismissed: {},
   bridgeRetired: {},
+  pendingWorkGroups: {},
   watched: {},
 }));
 
@@ -490,9 +498,50 @@ function setEntries(mutate: (entries: Record<string, ChatLaunchEntry>) => Record
     return {
       entries: next,
       bridgeRetired: retiredWithin(state.bridgeRetired, next),
+      pendingWorkGroups: pendingWorkGroupsWithin(state.pendingWorkGroups, next),
       dismissed: automaticDismissalsEndedByFailure(state.dismissed, next),
     };
   });
+}
+
+function pendingWorkGroupsWithin(
+  pending: Record<string, SessionWorkGroup | null>,
+  entries: Record<string, ChatLaunchEntry>,
+): Record<string, SessionWorkGroup | null> {
+  const ids = Object.keys(pending);
+  if (ids.every((id) => entries[id] && entries[id]!.snapshot.phase !== "cancelled")) return pending;
+  const kept: Record<string, SessionWorkGroup | null> = {};
+  for (const id of ids) {
+    if (entries[id] && entries[id]!.snapshot.phase !== "cancelled") kept[id] = pending[id]!;
+  }
+  return kept;
+}
+
+/** Queues a Workstream Group edit for a launch whose real chat row is not listed yet. */
+export function setChatLaunchPendingWorkGroup(launchId: string, workGroup: SessionWorkGroup | null): void {
+  chatLaunchStore.setState((state) => {
+    const entry = state.entries[launchId];
+    if (!entry || entry.snapshot.phase === "cancelled") return state;
+    return { pendingWorkGroups: { ...state.pendingWorkGroups, [launchId]: workGroup } };
+  });
+}
+
+/** Clears a launch's deferred Workstream Group edit after it has been flushed or superseded. */
+export function clearChatLaunchPendingWorkGroup(launchId: string): void {
+  chatLaunchStore.setState((state) => {
+    if (!Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId)) return state;
+    const next = { ...state.pendingWorkGroups };
+    delete next[launchId];
+    return { pendingWorkGroups: next };
+  });
+}
+
+/** Returns a launch's deferred Workstream Group edit, or `undefined` when none is queued. */
+export function getChatLaunchPendingWorkGroup(launchId: string): { workGroup: SessionWorkGroup | null } | undefined {
+  const state = chatLaunchStore.getState();
+  return Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId)
+    ? { workGroup: state.pendingWorkGroups[launchId]! }
+    : undefined;
 }
 
 /**
@@ -1212,7 +1261,7 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
 }
 
 export function resetChatLaunchStoreForTests(): void {
-  chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, watched: {} });
+  chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, pendingWorkGroups: {}, watched: {} });
   localRecords.clear();
   launchOwnedHeldPaths.clear();
   launchPromptRestored.clear();
@@ -1333,6 +1382,7 @@ export type ChatLaunchRowSource = {
   pendingEndedAtMs?: number | null;
   bridgeRetired?: boolean;
   hostRow?: TerminalSessionSummary;
+  pendingWorkGroup?: { workGroup: SessionWorkGroup | null };
 };
 
 /** Every launch in this window as row sources, in launch-id order. */
@@ -1347,12 +1397,16 @@ export function chatLaunchRowSourcesNow(state: ChatLaunchState = chatLaunchStore
       pendingEndedAtMs: entry.pendingEndedAtMs,
       bridgeRetired: Boolean(state.bridgeRetired[entry.launchId]),
       hostRow: state.bridgeRetired[entry.launchId] ? undefined : currentUnlistedCheck(entry)?.row,
+      ...(Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, entry.launchId)
+        ? { pendingWorkGroup: { workGroup: state.pendingWorkGroups[entry.launchId]! } }
+        : {}),
     }))
     .sort((a, b) => a.snapshot.launchId.localeCompare(b.snapshot.launchId));
 }
 
 function rowSignature(source: ChatLaunchRowSource): string {
   const s = source.snapshot;
+  const wg = source.pendingWorkGroup ? source.pendingWorkGroup.workGroup : s.workGroup;
   return [
     s.launchId,
     s.kind,
@@ -1361,10 +1415,12 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.laneName,
     s.title,
     s.modelId ?? "",
+    wg ? `${wg.id}\u0002${wg.name}\u0002${wg.icon ?? ""}\u0002${wg.color ?? ""}` : "",
+    source.pendingWorkGroup ? "pending-wg" : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
-    // `chatLaunchAwaitsHostRow`).
-    s.phase === "cancelled" ? "cancelled" : "live",
+    // `chatLaunchAwaitsHostRow`) and its failed vs running status.
+    s.phase === "cancelled" ? "cancelled" : s.phase === "failed" ? "failed" : "live",
     s.sessionCreated ? "created" : "reserved",
     isChatLaunchPending(s) ? "pending" : "started",
     isChatLaunchSucceeded(s) ? "succeeded" : "unsucceeded",

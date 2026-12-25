@@ -36,6 +36,8 @@
 .ade-ls-model { display: flex; width: 100%; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--color-fg); }
 .ade-ls-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-ls-limit { width: 96px; text-align: right; }
+.ade-ls-limit:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
+.ade-ls-limit[aria-invalid="true"] { border-color: var(--kit-crit); }
 /* A pick row under its row's title, wrapping as one control rather than a row of tokens. */
 .ade-ls-multipick { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; }
 

@@ -25,7 +25,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
-import { ModernRows, ModernSection, SettingsMore, SettingsMoreRow } from "../settings/primitives";
+import { ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsMoreRow } from "../settings/primitives";
 import { useAccountMachines } from "../../lib/account";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
 import { Banner } from "../ui/notice";
@@ -76,7 +76,7 @@ import {
   withdrawOutgoingRequestWithToast,
 } from "./guest/laneShareGuestStore";
 import { openLaneShare } from "./guest/laneShareOpen";
-import { RequestsForYou } from "./SharingRequestsSection";
+import { RequestsForYou, type RequestsSummary } from "./SharingRequestsSection";
 import "./sharingSettings.css";
 
 /**
@@ -147,6 +147,21 @@ function GroupHead({ title, count, label, action }: { title: string; count: numb
   );
 }
 
+/** A calm single-row skeleton while a list reads. */
+function LoadingRow() {
+  return (
+    <ModernRows>
+      <div className="ade-shr-row ade-shr-loading" aria-busy="true" aria-label="Loading">
+        <span className="ade-shr-skel-avatar" aria-hidden />
+        <div className="ade-shr-main">
+          <span className="ade-shr-skel-line" style={{ width: "36%" }} aria-hidden />
+          <span className="ade-shr-skel-line" style={{ width: "58%", height: 10 }} aria-hidden />
+        </div>
+      </div>
+    </ModernRows>
+  );
+}
+
 /** An empty list: one quiet row, a glyph and a sentence. */
 function EmptyRow({ icon, title, hint }: { icon: React.ReactNode; title: string; hint: string }) {
   return (
@@ -198,9 +213,24 @@ function RiskDot({ level }: { level: "low" | "medium" | "high" | null | undefine
   );
 }
 
+type GivenSummary = {
+  status: "loading" | "ready" | "error";
+  count: number;
+  liveGuests: number;
+  signedOut: boolean;
+};
+
+type ReceivedSummary = {
+  status: "idle" | "loading" | "ready" | "error";
+  count: number;
+  pendingInvites: number;
+  waiting: number;
+  signedOut: boolean;
+};
+
 // ── Lanes you shared ─────────────────────────────────────────────────────
 
-function LanesYouShared() {
+function LanesYouShared({ onSummary }: { onSummary?: (summary: GivenSummary) => void }) {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const pinKey = pin?.key ?? null;
   const pinRef = React.useRef(pin);
@@ -275,6 +305,17 @@ function LanesYouShared() {
   const rows = (state.data ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
   const groups = groupBy(rows);
   const listKey = laneShareListKey(pin, boundKey);
+  const liveGuests = rows.filter((entry) => entry.state === "active" && entry.connectedDevices > 0).length;
+  const signedOut = state.problem?.code === "signed_out";
+
+  React.useEffect(() => {
+    onSummary?.({
+      status: state.status,
+      count: rows.length,
+      liveGuests,
+      signedOut,
+    });
+  }, [liveGuests, onSummary, rows.length, signedOut, state.status]);
 
   const edit = (entry: LaneShareGivenEntry) => {
     openLaneShareSheet({
@@ -376,7 +417,7 @@ function LanesYouShared() {
 
   let body: React.ReactNode = null;
   if (state.status === "loading") {
-    body = <p className="ade-modern-muted">Loading…</p>;
+    body = <LoadingRow />;
   } else if (groups.length === 0 && state.status === "ready") {
     body = (
       <EmptyRow
@@ -526,7 +567,7 @@ function SharedByMeRow({ entry, computer, revokePending, onMenu }: {
 
 // ── Lanes shared with you ────────────────────────────────────────────────
 
-function LanesSharedWithYou() {
+function LanesSharedWithYou({ onSummary }: { onSummary?: (summary: ReceivedSummary) => void }) {
   // Account level: the guest calls go from this device to the account
   // directory (no project and no machine needed). Opening a lane connects
   // to the owner's computer with a one-use ticket (`/shared`).
@@ -581,6 +622,18 @@ function LanesSharedWithYou() {
 
   const rows = (received ?? []).filter((entry) => entry.state === "pending" || entry.state === "active" || entry.state === "expired");
   const groups = groupBy(rows);
+  const pendingInvites = rows.filter((entry) => entry.state === "pending" && !laneShareInviteExpired(entry)).length;
+  const signedOut = problem?.code === "signed_out";
+
+  React.useEffect(() => {
+    onSummary?.({
+      status,
+      count: rows.length,
+      pendingInvites,
+      waiting: waiting.length,
+      signedOut,
+    });
+  }, [onSummary, pendingInvites, rows.length, signedOut, status, waiting.length]);
   // My asks the owner has not answered: kept here (and in the `/shared` rail)
   // so an ask left with Keep working is never lost.
   const waitingRows = waiting.length > 0 ? (
@@ -596,7 +649,7 @@ function LanesSharedWithYou() {
 
   let body: React.ReactNode = null;
   if (status === "loading" && rows.length === 0 && !waitingRows) {
-    body = <p className="ade-modern-muted">Loading…</p>;
+    body = <LoadingRow />;
   } else if (rows.length === 0 && waitingRows) {
     body = <div className="ade-shr-groups">{waitingRows}</div>;
   } else if (status === "ready" && rows.length === 0) {
@@ -852,12 +905,84 @@ function DefaultAccess() {
 }
 
 export function SharingSettingsPage() {
+  const [requests, setRequests] = React.useState<RequestsSummary>({ ready: false, count: 0, failed: false });
+  const [given, setGiven] = React.useState<GivenSummary>({ status: "loading", count: 0, liveGuests: 0, signedOut: false });
+  const [received, setReceived] = React.useState<ReceivedSummary>({ status: "loading", count: 0, pendingInvites: 0, waiting: 0, signedOut: false });
+
+  const signedOut = given.signedOut || received.signedOut;
+  const anyLoading = given.status === "loading" || received.status === "loading" || received.status === "idle" || !requests.ready;
+  const anyError = given.status === "error" || received.status === "error" || requests.failed;
+
+  let leadFact: string;
+  let leadSub: string;
+  let leadAction: React.ReactNode = undefined;
+
+  if (signedOut) {
+    leadFact = "Sign in to share lanes";
+    leadSub = "Shared lanes, invites and access requests follow your account.";
+  } else if (requests.count > 0) {
+    leadFact = `${countText(requests.count, "access request", "access requests")} waiting`;
+    const extras = [
+      given.count > 0 ? `Sharing ${countText(given.count, "lane", "lanes")}` : null,
+      given.liveGuests > 0 ? `${given.liveGuests} live now` : null,
+      received.count > 0 ? `${received.count} shared with you` : null,
+    ].filter(Boolean);
+    leadSub = extras.length > 0 ? extras.join(" · ") : "Approve or deny requests below.";
+    leadAction = (
+      <button
+        type="button"
+        className="ade-modern-btn"
+        data-variant="ghost"
+        onClick={() => document.getElementById("sharing-requests")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+      >
+        Jump to requests
+      </button>
+    );
+  } else if (given.count > 0 || received.count > 0 || received.waiting > 0) {
+    leadFact = given.count > 0
+      ? `Sharing ${countText(given.count, "lane", "lanes")}`
+      : received.count > 0
+        ? `${countText(received.count, "lane", "lanes")} shared with you`
+        : `${countText(received.waiting, "request", "requests")} waiting for approval`;
+    const details = [
+      given.liveGuests > 0 ? `${given.liveGuests} live now` : null,
+      given.count > 0 && received.count > 0 ? `${received.count} shared with you` : null,
+      received.pendingInvites > 0 ? `${countText(received.pendingInvites, "invite", "invites")} to accept` : null,
+      received.waiting > 0 && (given.count > 0 || received.count > 0) ? `${received.waiting} waiting` : null,
+    ].filter(Boolean);
+    leadSub = details.length > 0 ? details.join(" · ") : "Manage access and shared lanes across your computers.";
+    if (received.pendingInvites > 0) {
+      leadAction = (
+        <button
+          type="button"
+          className="ade-modern-btn"
+          data-variant="ghost"
+          onClick={() => document.getElementById("sharing-with-me")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        >
+          Review invites
+        </button>
+      );
+    }
+  } else if (anyLoading) {
+    leadFact = "Checking shared lanes…";
+    leadSub = "Reading shares, invites and access requests on your account.";
+  } else if (anyError) {
+    leadFact = "Couldn't check shared lanes";
+    leadSub = "Try again below to reload your shared lanes.";
+  } else {
+    leadFact = "No shared lanes yet";
+    leadSub = "Click Share in any lane or chat header to invite someone with a live pass.";
+  }
+
   // Each section carries its own anchor, so search and links (`#sharing-with-me`) land on it.
   return (
     <div className="ade-settings-stack">
-      <RequestsForYou />
-      <LanesYouShared />
-      <LanesSharedWithYou />
+      <div className="ade-shr-lead">
+        <SettingsLead tone="teal" fact={leadFact} sub={leadSub} action={leadAction} />
+      </div>
+      <RequestsForYou onSummary={setRequests} />
+      <LanesYouShared onSummary={setGiven} />
+      <LanesSharedWithYou onSummary={setReceived} />
       <SettingsMore>
         <DefaultAccess />
       </SettingsMore>

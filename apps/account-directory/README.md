@@ -606,7 +606,9 @@ wake-up, an automation's cron) can't fire there.
 
 **Timed wakes** (`src/cloudWake.ts`, `cloud_wakes`). Before its ADE lets it
 sleep, the computer sends its next time, and the minute cron wakes it two
-minutes early (a DAEX Cloud Mac four minutes early, for its boot).
+minutes early (a DAEX Cloud Mac four minutes early, for its boot). On the
+Free plan the wake is not use: the idle cleanup keeps its clock from before it
+(`src/cloud/timerIdle.ts`, `cloud_timer_idle`).
 
 - `PUT /cloud/wake` `{instanceId, url, at}` (account bearer) records the
   computer's one row. A Linux computer's `url` must be its own
@@ -1062,7 +1064,9 @@ least 30 days old, one free plan per GitHub account).
   `rate_limited`.
 - **The owner's cap counts free use only.** `owner_cost_limit_usd` is compared
   with this month's free-rules cost (`free_cost_mtd_micros`; each stretch
-  stamps `cloud_computer_days.free_cost_micros` and `cloud_disk_days.free`). A
+  stamps `cloud_computer_days.free_cost_micros` and `cloud_disk_days.free`,
+  and what DAEX's own model key spent counts unless the account is on paid
+  rules now). A
   disk-day is free only if the account was on free rules at every write that
   day. At the cap, free accounts get no new computer, copy or disk grow (503,
   no reason given); paid accounts are never refused. The backfill `update`s at
@@ -1073,7 +1077,9 @@ least 30 days old, one free plan per GitHub account).
   public price only when Agent 37 gives no amount; NoMac and Revyl phones carry
   the cost the provider reports per phone; Revyl's other charges (app builds,
   mostly) are read per workspace each day from its partner usage into
-  `cloud_revyl_days` (`recordRevylDayCosts`). All of it counts toward the cap
+  `cloud_revyl_days` (`recordRevylDayCosts`); DAEX Free Models on DAEX's own
+  key cost what OpenRouter reported per call (`cloud_free_model_spend`). All
+  of it counts toward the cap
   and the daily report. The report also has an all-costs line: Cloudflare's
   newest invoice (secret `CLOUDFLARE_BILLING_TOKEN`, a read-only token with
   billing read) and the owner's fixed monthly costs, a JSON object of dollars by
@@ -1085,8 +1091,11 @@ least 30 days old, one free plan per GitHub account).
   send gives the key back). Each names the account, plan, ages, GitHub login,
   reason, counts and the `curl` that blocks it. The alerts:
   - a sign-up burst from one hashed IP (`SIGNUP_BURST_PER_IP_HOUR`, on each
-    Clerk `user.created`)
+    Clerk `user.created`; an account DAEX's one-step GitHub sign-in made is
+    counted when its browser takes the sign-in, since Clerk saw only this
+    Worker's address)
   - free use at 50%, 80% and 100% of the cap (once each a month per cap value)
+  - DAEX's own model key past its daily warning, and at its hard daily cap
   - a card used again for a free unlock
   - a blocked GitHub account or card on a new account
 - **Logging.** `reportCloudAbuse` (`store.ts`) logs, sends a Sentry error each
@@ -1101,7 +1110,8 @@ least 30 days old, one free plan per GitHub account).
   conditional claim before the send).
 - **The daily run** writes `cloud_account_days` (cost and income per
   account, the cost split into `compute_cost_micros` (a Mac's minutes too),
-  `disk_cost_micros`, `snapshot_cost_micros` and `phone_micros`, and how many
+  `disk_cost_micros`, `snapshot_cost_micros`, `phone_micros` and
+  `model_cost_micros` (DAEX Free Models on DAEX's own key), and how many
   standard and full computers it had), raises alarms (a paid account that costs more than it pays, a
   free one past $3 a month, a day at twice the week's mean), and emails the
   owner the daily report, with the same split on each total and alarm. The day
@@ -1167,7 +1177,7 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 
 | Route | What it holds | Caps |
 | --- | --- | --- |
-| `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
+| `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. So is the chat's Workstream Group (below). | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
@@ -1176,6 +1186,21 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
 | `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
 | `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. Each lane has its pull requests (`lanes[].prs`, at most 10; the Git summaries here leave them out) from three sources: its Git summary, its Upstream task (also a pull request from a fork, which comes first so a full saved list never drops it, and a merge while the computer sleeps), and the number in the account lane index when the summary has no `prs`. One fixed set of indexed reads, no provider call. | |
+
+**Workstream Group** (`workGroup` on saved chats and on CLI and shell copies;
+`cloudWorkGroupOf`). The id, name, icon and color are sealed in the summary,
+never plain in D1 or in a log. A row says one of three things: a group, `null`
+(in no group), or nothing (no key: saved by an older computer). A save that says
+nothing, or holds a malformed group, keeps the group the copy has. A client
+changes it at rest with `POST /cloud/chats/:m/edits` (`{ workGroup }`, `null` to
+take it out; malformed is a 400). A group edit waits in `title_sealed` as a
+sealed `{ title?, workGroup? }`; a title alone stays a plain sealed string, which
+older server versions read. A computer that does groups answers
+`/edits/applied` with `workGroup: true`. Without it, the rest of the edit ends
+and the group waits until that computer updates, or until the session is used
+there again: a save that says nothing of a group, with a `lastActivityAt` later
+than the edit, ends the waiting group (`cloud.session_group_outlived`), and the
+copy says nothing of one either, as its computer.
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
@@ -1350,9 +1375,20 @@ OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 setting may go: unset or `off` is a hard off, then `on`, then `only`, which
 sends every call it serves there first). Its spend is bounded by each
 account's bar, kept in `cloud_free_model_spend` with running calls held in
-`cloud_free_model_holds`; nothing bounds every account together. Past
-`free_models_fallback_daily_usd` (default $20) in a UTC day the owner gets one
-email. It is not part of the month's cost estimate; the daily report has its own line.
+`cloud_free_model_holds`, and for every account together by the instant
+`free_models_fallback_hard_daily_usd` setting (default $40 a UTC day, one
+owner email when it stops a call; until its real cost is in, a call counts at
+what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
+(default $20) the owner gets one email and nothing stops. It is part of the
+month's cost estimate, and the daily report has its own line. An account with
+neither GitHub nor a card may use $0.50 a day of it, and ten turns in a row
+with no ad to show pause these calls for the account until one comes
+(migration `0156`). Before a rollback to a Worker from before 0156, set
+`free_models_fallback` to `off`, and check that Terra and Sol answer nobody:
+that Worker has no cap for every account together. Its minute cron also settles
+a stopped answer whose cost it can't read at a guess, which gives that call's
+room in the cap away. So once the new one is back, turn the setting on again
+only after the next midnight UTC, when a new day's cap starts.
 
 ## The account lane index
 

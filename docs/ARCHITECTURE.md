@@ -134,7 +134,8 @@ machine. No surface shows these computers as machines.
 Only cloud computers upload chats and sessions. Own computers never do. Proof
 is never uploaded.
 
-**Idle cleanup** deletes an unused cloud computer after a warning, in the order
+**Idle cleanup** deletes an unused cloud computer after a warning (on Free a
+timed wake is not use, `timerIdle.ts`), in the order
 prepare, push to the project's origin, save for rest, check (`planCleanup.ts`,
 `idleCleanup.ts`). The lane's chats show a "deleting soon" band with **Keep it**
 (`components/cloudLane/CloudLaneDeletingSoonBand.tsx`). The next message to a

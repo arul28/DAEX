@@ -12,7 +12,8 @@
  *   no message and no timer);
  * - the person's use during the server's idle cleanup (`/use`): once the
  *   server has started the delete, remote work is refused, so nothing new
- *   is lost with the computer.
+ *   is lost with the computer. Outside it, once an hour: on the Free plan a
+ *   timer's wake is not use, so the server needs to hear of a person's.
  *
  * The save and the queue are made later than this object (they need the
  * registries and the sign-in runners), and `attach` hands them in.
@@ -35,8 +36,10 @@ type Logger = {
 const CLEANUP_WINDOW_MS = 10 * 60_000;
 /** A person's use is reported at most this often during the cleanup. */
 const USE_REPORT_EVERY_MS = 30_000;
-/** A sign-in wait's first use that the server didn't take goes again after each of these, then with the next use. */
-const SIGN_IN_USE_RETRIES_MS = [2_000, 10_000, 30_000];
+/** Outside the cleanup, a person's use is reported at most this often. */
+const PERSON_USE_REPORT_EVERY_MS = 60 * 60_000;
+/** A use the server didn't take goes again after each of these, then with the next use. */
+const USE_RETRIES_MS = [2_000, 10_000, 30_000];
 /** The person's work waits at most this long for the `/use` answer. */
 const USE_REPORT_WAIT_MS = 5_000;
 /** The server's drain exec gets its answer by then; the drain goes on after it. */
@@ -92,12 +95,16 @@ export type CloudComputerRest = {
   noteSignInWait: (waiting: boolean) => void;
   /**
    * A person's remote work reached the computer. During the cleanup it is
-   * reported (`/use`). Answers the refusal sentence once the delete started.
+   * reported (`/use`) before it goes on, and otherwise once an hour in the
+   * background. Answers the refusal sentence once the delete started.
    * Typing (`report: false`) is refused the same way but never reported: it
    * must not count as use for the idle cleanup. `signInUse: false`: work the
-   * idle cleanup counts but a sign-in wait doesn't (watching a read-only tool).
+   * idle cleanup counts but a sign-in wait doesn't (watching a read-only tool,
+   * a tool called by its name).
+   * `person: false`: work no person sent (another chat's completion wake), told
+   * only during the cleanup, so nothing new is lost with the computer.
    */
-  noteRemoteWork: (options?: { report?: boolean; signInUse?: boolean }) => Promise<string | null>;
+  noteRemoteWork: (options?: { report?: boolean; signInUse?: boolean; person?: boolean }) => Promise<string | null>;
 };
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -110,6 +117,10 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
   let applyChanges: (() => Promise<number>) | null = null;
   let cleanupUntil = 0;
   let lastUseReportAt = 0;
+  /** The cleanup's own: an hourly report just before it never stands in for the use the server must hear of now. */
+  let lastCleanupReportAt = 0;
+  /** The last `/use` the server took. */
+  let lastUseTakenAt = 0;
   /** The server answered `/use` with `computer_deleting`. */
   let deleting = false;
   /** A launch's sign-in wait runs (`noteSignInWait`), and whether its first work went to the server. */
@@ -149,6 +160,8 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     if (!api) return false;
     try {
       await api.recordComputerUse(instanceId);
+      lastUseTakenAt = now();
+      deleting = false;
       return true;
     } catch (error) {
       if (error instanceof CloudApiError && error.code === "computer_deleting") {
@@ -160,16 +173,22 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     }
   };
 
+  /** `sendUse` again after each of `USE_RETRIES_MS` while the server doesn't have it and `wanted` holds; false when it never did. */
+  const sendUseWithRetries = async (wanted: () => boolean): Promise<boolean> => {
+    for (const delayMs of [0, ...USE_RETRIES_MS]) {
+      if (delayMs) await new Promise<void>((resolve) => { setTimeout(resolve, delayMs).unref?.(); });
+      if (!wanted()) return false;
+      if (await sendUse()) return true;
+    }
+    return false;
+  };
+
   /** The first use of a sign-in wait. Unreported, the wait's end could delete the computer with a file the person saved. */
   const reportSignInUse = async (): Promise<void> => {
     const wait = signInWaits;
-    for (const delayMs of [0, ...SIGN_IN_USE_RETRIES_MS]) {
-      if (delayMs) await new Promise<void>((resolve) => { setTimeout(resolve, delayMs).unref?.(); });
-      // The server can't tell which wait a report is for: a late one would end a newer wait's free time.
-      if (signInWaiting && wait !== signInWaits) return;
-      if (await sendUse()) return;
-    }
-    if (wait === signInWaits) signInUseReported = false;
+    // The server can't tell which wait a report is for: a late one would end a newer wait's free time.
+    const sent = await sendUseWithRetries(() => !signInWaiting || wait === signInWaits);
+    if (!sent && wait === signInWaits) signInUseReported = false;
   };
 
   /** `sendUse` for work that waits for it. Its answer is read whenever it comes, so a slow `computer_deleting` still counts. */
@@ -242,12 +261,16 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
         lastUseReportAt = at;
         void reportSignInUse();
       }
-      if (at >= cleanupUntil) return null;
-      if (options?.report !== false && !deleting && at - lastUseReportAt > USE_REPORT_EVERY_MS) {
+      const cleaning = at < cleanupUntil;
+      // Never during a sign-in wait: the server ends its free time at any `/use`.
+      const due = cleaning || (options?.person !== false && !signInWaiting && at - lastUseTakenAt >= PERSON_USE_REPORT_EVERY_MS);
+      if (due && options?.report !== false && !(cleaning && deleting) && at - (cleaning ? lastCleanupReportAt : lastUseReportAt) > USE_REPORT_EVERY_MS) {
         lastUseReportAt = at;
-        await reportUse();
+        if (cleaning) lastCleanupReportAt = at;
+        if (cleaning) await reportUse();
+        else void sendUseWithRetries(() => !signInWaiting);
       }
-      return deleting ? CLOUD_COMPUTER_DELETING_SENTENCE : null;
+      return cleaning && deleting ? CLOUD_COMPUTER_DELETING_SENTENCE : null;
     },
   };
 }
