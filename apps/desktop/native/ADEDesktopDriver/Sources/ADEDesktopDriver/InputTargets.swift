@@ -42,7 +42,9 @@ extension DriverRuntime {
     ) -> Bool {
         guard isAppActive(pid) else { return false }
         guard let lane = windows.placement(forLane: laneId)?.frame else { return true }
-        return WindowHitTest.hasWindowOnUserScreen(rows(), pid: pid, laneDisplays: Self.adeDisplayFrames(including: lane))
+        return WindowHitTest.hasWindowOnUserScreen(
+            rows(), pid: pid, keyWindow: accessibility.keyWindowId(pid: pid), laneDisplays: Self.adeDisplayFrames(including: lane)
+        )
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {
@@ -65,13 +67,15 @@ extension DriverRuntime {
 
     /// The frames of every ADE lane display on this Mac — this helper's and
     /// any other ADE helper's, which all share one vendor id — plus `lane`.
+    /// A display in a mirror set is none: while a person controls this Mac from
+    /// a phone, `PhysicalScreenFit` shows their own desktop on one.
     static func adeDisplayFrames(including lane: CGRect) -> [CGRect] {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [lane] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [lane] }
         return [lane] + ids.prefix(Int(count))
-            .filter { VirtualDisplayIdentity.isADEDisplay($0) }
+            .filter { VirtualDisplayIdentity.isADEDisplay($0) && CGDisplayIsInMirrorSet($0) == 0 }
             .map { CGDisplayBounds($0) }
     }
 
