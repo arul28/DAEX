@@ -23,9 +23,10 @@ permissions:
 # others' code. One full run per merge used about a third of the account's
 # runners on a busy day, and held up every pull request and deploy. A beta
 # takes the newest green main commit, so a merge without its own run is fine.
-# A dispatch keeps a group of its own.
+# A dispatch keeps a group of its own, and so does a re-run, or re-running an
+# old merge would push out the newest one's waiting run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.run_attempt == 1 && 'main') || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
