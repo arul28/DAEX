@@ -91,6 +91,10 @@ const PULL_BACKOFF_BASE_MS = 60 * 1000;
 const PULL_BACKOFF_MAX_MS = 30 * 60 * 1000;
 /** Even with no visible change, look at the folders again this often (a deleted folder). */
 const FULL_RECHECK_MS = 30 * 60 * 1000;
+/** How long a run waits for the disk to say which folders are there. A new folder it does not hear of is not published. */
+const FOLDER_READ_BUDGET_MS = 1_000;
+/** When a new folder that could not be read is looked at again. */
+const UNREAD_FOLDER_RECHECK_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_LIST_BODY_BYTES = 24 * 1024 * 1024;
 /** Path segments that mark a scratch folder. */
@@ -154,7 +158,7 @@ export type AccountProjectSyncOptions = {
   /** The account signed in on this machine now, or null. */
   getAccountUserId: () => string | null;
   lookupRepo: GithubRepoLookup;
-  readFolderStates: (records: readonly { rootPath: string }[]) => Promise<ProjectFolderState[]>;
+  readFolderStates: (records: readonly { rootPath: string }[], options: { budgetMs: number }) => Promise<ProjectFolderState[]>;
   isDevTestMachine: () => boolean;
   fetchImpl?: typeof fetch;
   watchChanges?: boolean;
@@ -562,6 +566,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
   let queued: AccountProjectHeartbeat | null = null;
   let stopped = false;
   let runs = 0;
+  /** New folders the last check held back because it could not read them. */
+  let unreadFolders = 0;
   /** List reads that failed in a row; the next one waits a backoff, not 30 minutes. */
   let pullFailures = 0;
   /**
@@ -691,10 +697,22 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
     // A folder that is gone is not a copy. A drive that is not plugged in, or
     // a check that ran out of time, keeps the copy: it is still the person's.
-    // Nor is a Git worktree: its repository's copy is its main checkout.
+    // Nor is a Git worktree: its repository's copy is its main checkout. A
+    // folder that can't be read may be one, so only a copy the account already
+    // has stays; any other is published once it is read.
     const folders = withIdentity.map((candidate) => candidate.record);
-    const [states, marks] = await Promise.all([options.readFolderStates(folders), readProjectFolderMarks(folders)]);
-    return withIdentity.filter((_candidate, index) => states[index] !== "gone" && !isLinkedWorktree(marks[index]!));
+    const budget = { budgetMs: FOLDER_READ_BUDGET_MS };
+    const [states, marks] = await Promise.all([options.readFolderStates(folders, budget), readProjectFolderMarks(folders, budget)]);
+    let unread = 0;
+    const eligible = withIdentity.filter(({ record }, index) => {
+      const mark = marks[index]!;
+      if (states[index] === "gone" || isLinkedWorktree(mark)) return false;
+      if (states[index] === "present" || mark.worktreeOf === null || record.accountProjectId) return true;
+      unread += 1;
+      return false;
+    });
+    unreadFolders = unread;
+    return eligible;
   };
 
   const runLookups = async (candidates: Candidate[], state: AccountProjectSyncState, limit: number): Promise<void> => {
@@ -1026,6 +1044,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
           ...(pullFailures > 0 && state.cursor !== event.accountProjectsCursor
             ? [at + backoff(PULL_BACKOFF_BASE_MS, PULL_BACKOFF_MAX_MS, pullFailures)]
             : []),
+          ...(unreadFolders > 0 ? [at + UNREAD_FOLDER_RECHECK_MS] : []),
         ),
       }
       : null;

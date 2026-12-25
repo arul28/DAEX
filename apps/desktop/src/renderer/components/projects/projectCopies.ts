@@ -244,7 +244,7 @@ export function existingCopiesForRepo(
   const copies = new Map<string, ExistingCopy>();
   if (!repoKey) return copies;
   const here = sources.recents.filter((recent) =>
-    recent.kind !== "remote" && recent.exists !== false && !recent.worktreeOf
+    recent.kind !== "remote" && recent.exists !== false && !isLinkedWorktree(recent)
     && sameRepositoryNow(repoKeyForUrl(recent.gitOriginUrl), repoKey));
   const recent = here.find((entry) => entry.isMain) ?? here[0];
   if (recent) {

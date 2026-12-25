@@ -154,14 +154,15 @@ async function serveClones({ unplugged = false } = {}) {
       return project("p-main", main);
     }
     if (method === "projects.list") {
-      if (unplugged) return [project("p-gone", path.join(dir, "gone"), { exists: false })];
+      if (unplugged) return [project(goneId, path.join(dir, "gone"), { exists: false }), project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" })];
       return [
         project(secondId, second, { lastOpenedAt: 9 }),
         // An older brain says nothing of a lane's worktree but its path.
         project("p-lane", path.join(main, ".ade", "worktrees", "lane")),
         project("p-main", main, { isMain: true }),
         project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
-        project("p-gone", path.join(dir, "gone"), { exists: false }),
+        project(goneId, path.join(dir, "gone"), { exists: false }),
+        project(goneElsewhereId, path.join(dir, "gone-elsewhere"), { exists: false, gitOriginUrl: "https://github.com/example/unlisted.git" }),
         project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" }),
       ];
     }
@@ -192,6 +193,9 @@ async function serveClones({ unplugged = false } = {}) {
 }
 
 const secondId = `project_${"2".repeat(24)}`;
+/** Registered here, with no folder left here. */
+const goneId = `project_${"3".repeat(24)}`;
+const goneElsewhereId = `project_${"4".repeat(24)}`;
 
 it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
   const { main, second, registered, list } = await serveClones();
@@ -224,6 +228,10 @@ it("reads the named project with --all-machines, not the current folder", async 
     ["Here", `repo (${main})`, "here-main"],
     ...box,
   ]);
+  // The folder of that id was deleted: its record still says which repository, so its clones are read.
+  expect(await list("--project-root", goneId)).toEqual(mainFirst);
+  // No machine has a folder of it: the id means nothing on Box, and Box is not asked for the current folder's repository.
+  expect(await list("--project-root", goneElsewhereId)).toEqual([["Box", undefined, undefined]]);
   // No folder of it here: nothing here is read, and the other machine is asked by name.
   expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
   expect(registered).toEqual([]);
@@ -244,6 +252,7 @@ it("reads the named project with --all-machines, not the current folder", async 
 it("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in", async () => {
   const { list } = await serveClones({ unplugged: true });
   expect((await list("--project-root", "example/repo")).filter(([machine]) => machine === "Box")).toEqual([["Box", "repo", "box-main"]]);
+  expect(await list("--project-root", goneId)).toEqual([["Box", "repo", "box-main"]]);
 });
 
 it("runs a command that names a repository in its clone here, never in a Git worktree registered as a project", async () => {
@@ -274,6 +283,9 @@ it("runs a command that names a repository in its clone here, never in a Git wor
 
   registry.remove(projectId);
   usedRoots.length = 0;
+  await expect(list()).rejects.toThrow(`${worktree} (${registeredWorktree.projectId})`);
+  // The main clone is on a drive that is not plugged in: the worktree is still one.
+  fs.renameSync(main, `${main}-unplugged`);
   await expect(list()).rejects.toThrow(`${worktree} (${registeredWorktree.projectId})`);
   expect(usedRoots).toEqual([]);
 });

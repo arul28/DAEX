@@ -8,7 +8,6 @@ import { sameRepository } from "../../../shared/repositoryAliases";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { ModernRows, ModernSection } from "../settings/primitives";
 import { Banner } from "../ui/notice";
 import { logRendererDebugEvent } from "../../lib/debugLog";
@@ -19,8 +18,10 @@ import {
   connectionForMachine,
   connectionOf,
   laneShareTopologyKey,
+  laneTypeOnCheckouts,
   openTabPins,
   pinsForRequest,
+  useBoundRuntimeReady,
   useLaneShareTopology,
   type LaneShareTopology,
   type ReachablePin,
@@ -40,14 +41,6 @@ import "./sharingSettings.css";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
-  const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
-  const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
-  const tabActive = sameBindingKey(boundKey, activeKey);
-  const pin = useActiveRepositoryReader(tabActive);
-  return { boundKey, active: tabActive && pin != null, pin };
 }
 
 /** Facts on one line, set apart by space (and their own icons), never a chain of dots. Empty parts are skipped. */
@@ -88,33 +81,6 @@ type RequestAnswer =
   /** Its computer can't be reached: say which, and let a no go through any computer of the owner's. */
   | { kind: "away"; text: string; denyPin: OpenProjectBinding | null };
 
-/**
- * The lane's type as this window already knows it, from the lists of the
- * checkouts that answer the request only: a lane id says nothing alone, since a
- * folder copied with its `.ade` holds the same ids.
- */
-function storeLaneTypeFor(
-  laneId: string,
-  pins: readonly OpenProjectBinding[],
-  activeBindingKey: string | null,
-  activeLanes: readonly { id: string; laneType?: string | null }[],
-  crossMachineSlices: Readonly<Record<string, { binding?: { key: string } | null; lanes: readonly { id: string; laneType?: string | null }[] }>>,
-): string | null {
-  for (const target of pins) {
-    if (sameBindingKey(target.key, activeBindingKey)) {
-      const own = activeLanes.find((lane) => lane.id === laneId);
-      if (own) return own.laneType ?? null;
-    }
-    for (const slice of Object.values(crossMachineSlices)) {
-      if (sameBindingKey(slice.binding?.key, target.key)) {
-        const matched = slice.lanes.find((lane) => lane.id === laneId);
-        if (matched) return matched.laneType ?? null;
-      }
-    }
-  }
-  return null;
-}
-
 export type RequestsSummary = {
   ready: boolean;
   count: number;
@@ -138,7 +104,7 @@ export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (su
   const topologyRef = React.useRef(topology);
   topologyRef.current = topology;
   // Read again only when a computer, a tab or a copy of a project comes or goes.
-  const topologyKey = laneShareTopologyKey(topology);
+  const topologyKey = React.useMemo(() => laneShareTopologyKey(topology), [topology]);
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
   const [readProblem, setReadProblem] = React.useState<LaneShareProblem | null>(null);
@@ -219,13 +185,7 @@ export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (su
       if (request.kind === "wake") continue;
       const routedPins = nextRoutes.get(request.id);
       if (!routedPins || routedPins.length === 0) continue;
-      const knownType = storeLaneTypeFor(
-        request.laneId,
-        routedPins,
-        rootState.projectBinding?.key ?? null,
-        rootState.lanes,
-        rootState.crossMachineLanesByMachineId,
-      );
+      const knownType = laneTypeOnCheckouts(request.laneId, routedPins, rootState);
       if (knownType != null) {
         if (knownType === "primary") nextPrimaryIds.add(request.id);
         continue;
@@ -387,7 +347,11 @@ export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (su
   const isPrimaryFor = (request: LaneShareGiverRequestView, answer: RequestAnswer): boolean => {
     if (primaryRequestIds.has(request.id)) return true;
     if (answer.kind !== "here") return false;
-    return storeLaneTypeFor(request.laneId, answer.pins, boundKey, activeLanes, crossMachineLanesByMachineId) === "primary";
+    return laneTypeOnCheckouts(request.laneId, answer.pins, {
+      projectBinding: boundKey ? { key: boundKey } : null,
+      lanes: activeLanes,
+      crossMachineLanesByMachineId,
+    }) === "primary";
   };
 
   const requestsReady = requests !== null;

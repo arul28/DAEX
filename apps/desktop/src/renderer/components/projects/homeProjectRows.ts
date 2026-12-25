@@ -341,7 +341,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
   const hiddenLocal: RecentProjectSummary[] = [];
   for (const recent of usable) {
     const origin = originOfRecent(recent);
-    const project = recent.worktreeOf
+    const project = isLinkedWorktree(recent)
       ? undefined
       : (origin ? projectByOrigin.get(origin) : undefined)
         ?? (!origin ? projectAtPlaceOf(recent) : undefined);

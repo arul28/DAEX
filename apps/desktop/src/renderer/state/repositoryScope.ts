@@ -26,7 +26,7 @@ import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
-import { arePathsEqual, sameLocalPath } from "../lib/pathUtils";
+import { arePathsEqual, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
 import { originUrlForBinding, subscribeProjectOriginMemory } from "../components/lanes/laneMachines";
 import { useStableBinding } from "./laneMachineRouting";
 import { useRemoteTargetMachineKey, useRemoteTargetState, withMachineTimeout } from "./projectMachines";
@@ -210,7 +210,7 @@ export function useOnlineCopyPins(active = true): readonly MachineAddress[] {
     const pins: MachineAddress[] = tabPin ? [tabPin] : [];
     for (const copy of copies) {
       if (!copy.online || !copy.address) continue;
-      if (pins.some((pin) => pin.key === copy.address?.key)) continue;
+      if (pins.some((pin) => sameBindingKey(pin.key, copy.address?.key))) continue;
       pins.push(copy.address);
     }
     return pins;

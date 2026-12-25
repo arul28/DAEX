@@ -4,6 +4,7 @@ import { BRAND } from "../../../../shared/brand";
 import { formatBytes } from "../../../../shared/formatting";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { base64ToBytes, bytesToBase64 } from "../../../lib/base64";
+import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
 import { revealLabel } from "../../../lib/platform";
 import { showToast } from "../../app/toast/toastStore";
@@ -775,7 +776,7 @@ export async function copyBetweenWorkspaces(args: {
   const sourcePath = source.path;
   let destPath = assertSafeRelativeTransferPath(destination.path);
   const sameWorkspace =
-    source.files.pin.key === destination.files.pin.key
+    sameBindingKey(source.files.pin.key, destination.files.pin.key)
     && source.workspaceId === destination.workspaceId;
 
   if (sameWorkspace) {

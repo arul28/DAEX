@@ -24,6 +24,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import { authorizeRecentProjectRuntimeRoot } from "./recentProjectRuntimeAuthorization";
+import { readGitOriginUrlAsync } from "./recentProjectSummary";
 
 describe("authorizeRecentProjectRuntimeRoot", () => {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-runtime-root-")));
@@ -223,6 +224,24 @@ describe("authorizeRecentProjectRuntimeRoot", () => {
       expect(authorize(true)).toBe(root);
       change(root);
       expect([authorize(true), authorize(false)]).toEqual([null, null]);
+    });
+
+    // "No origin" would let a caller clear the origin on the folder's record.
+    it("tells a config git cannot parse from a repository with no origin, off the event loop too", async () => {
+      const root = path.join(temp, "async-unparsable");
+      execFileSync("git", ["init", "-q", root]);
+      fs.appendFileSync(path.join(root, ".git", "config"), "[include]\n\tpath = extra.inc\n");
+      const include = (text: string) => fs.writeFileSync(path.join(root, ".git", "extra.inc"), text);
+      include("[core]\n\tpager = cat\n");
+      await expect(readGitOriginUrlAsync(root, { throwOnTransient: true })).resolves.toBeNull();
+      include("[remote \"origin\"\n");
+      const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_001);
+      try {
+        await expect(readGitOriginUrlAsync(root, { throwOnTransient: true })).rejects.toThrow("git config gave no answer");
+        await expect(readGitOriginUrlAsync(root)).resolves.toBeNull();
+      } finally {
+        later.mockRestore();
+      }
     });
 
     // arul28/ADE became arul28/DAEX: this machine holds a checkout on each

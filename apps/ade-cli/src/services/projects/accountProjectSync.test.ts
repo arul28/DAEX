@@ -292,6 +292,38 @@ describe("account project sync", () => {
     await expect(sync.setMainCheckout("worktree")).resolves.toMatchObject({ ok: false, code: "not_a_copy" });
   });
 
+  // After a restart nothing is known of a folder on a drive that is not plugged
+  // in, and it may be a worktree. A copy the account already has is the person's.
+  it("publishes a folder it can't read only when the account already has it, and never picks a new one as main", async () => {
+    const record = (projectId: string, repo: string, lastOpenedAt: number, extra: Partial<ProjectRecord> = {}) => ({
+      projectId, rootPath: `/Volumes/ade-unplugged/${projectId}`, lastOpenedAt, gitOriginUrl: `https://github.com/octo/${repo}.git`,
+      catalogVisibility: "recent", registrationSource: "desktop", ...extra,
+    }) as unknown as ProjectRecord;
+    const known = { accountProjectId: `ap_${"a".repeat(32)}`, accountProjectUserId: "account-a" };
+    const published: Array<{ checkoutId: string; isMain: boolean }> = [];
+    const sync = createAccountProjectSync({
+      adeDir,
+      registry: {
+        path: path.join(adeDir, "projects.json"),
+        list: () => [record("maybe-worktree", "app", 3), record("known", "app", 2, known), record("only", "tool", 1)],
+        setAccountLinks: () => 0,
+        resolveMovedProjectId: () => null,
+      } as unknown as Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">,
+      getAccountUserId: () => "account-a",
+      lookupRepo: async () => ({ kind: "not_found" }),
+      readFolderStates: async (list) => list.map(({ rootPath }) => (rootPath.endsWith("only") ? "unknown" as const : "driveMissing" as const)),
+      isDevTestMachine: () => false,
+      fetchImpl: async (_url, init) => {
+        if (init?.method === "PUT") published.push(...JSON.parse(String(init.body)).copies);
+        return Response.json({ projects: [], cursor: 0, reset: true, copies: [] });
+      },
+    });
+    sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "machine-1", accountOwnerId: null, accountProjectsCursor: 0 });
+    await sync.idle();
+
+    expect(published.map((copy) => [copy.checkoutId, copy.isMain])).toEqual([["known", true]]);
+  });
+
   // What a phone or another computer receives for a linked folder: the link
   // only for the account it was made for, and never the account id.
   it.each<[string, string | null, boolean]>([

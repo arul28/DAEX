@@ -307,7 +307,9 @@ function findCheckoutRoot(start: string, stopAt: Set<string>): string | null {
 function projectRootForCheckout(checkoutRoot: string): string {
   const managed = findAdeManagedWorktreeRoot(checkoutRoot);
   if (managed) return managed.projectRoot;
-  return linkedWorktreeParentRoot(checkoutRoot) ?? realpathIfExists(checkoutRoot);
+  const main = linkedWorktreeParentRoot(checkoutRoot);
+  // A main checkout on an unplugged drive can't be opened; the folder can.
+  return main && fs.existsSync(main) ? main : realpathIfExists(checkoutRoot);
 }
 
 /** Folders that are never projects: scratch, downloads, temp, the home folder. */

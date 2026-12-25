@@ -32986,7 +32986,7 @@ function accountAddLine(answer: unknown): string | null {
     : answer.copy === "pending"
     ? " This folder joins it as this computer's copy at the next heartbeat."
     : answer.copy === "not_a_copy"
-    ? " This folder is a lane, tool or temp folder, so the account does not list it as a copy."
+    ? " This folder is a Git worktree, or a lane, tool or temp folder, so the account does not list it as a copy."
     : "";
   return `${head}${copy}`;
 }
@@ -41534,7 +41534,7 @@ async function runServe(
             return accountProjectGithubRequest;
           },
         }),
-        readFolderStates: (records) => readProjectFolderStates(records),
+        readFolderStates: readProjectFolderStates,
         isDevTestMachine: () => isDevTestMachineProcess() || isDevTestMachineHome(layout.adeDir),
         logger: headlessProjectLogger,
         onListChanged: () => noteAccountProjectListChanged(),

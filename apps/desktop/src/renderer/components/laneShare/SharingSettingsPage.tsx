@@ -23,8 +23,6 @@ import {
 import type { LaneShareGivenEntry, LaneShareReceivedEntry, LaneShareRequestView } from "../../../shared/types/laneShare";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsMoreRow } from "../settings/primitives";
 import { useAccountMachines } from "../../lib/account";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
@@ -77,7 +75,7 @@ import {
   withdrawOutgoingRequestWithToast,
 } from "./guest/laneShareGuestStore";
 import { openLaneShare } from "./guest/laneShareOpen";
-import { ownSharesAcrossCheckouts, ownSharesHere, siblingCheckoutPins, useLaneShareTopology, type OwnedShares } from "./laneShareRoutes";
+import { ownSharesAcrossCheckouts, ownSharesHere, siblingCheckoutPins, useBoundRuntimeReady, useLaneShareTopology, type OwnedShares } from "./laneShareRoutes";
 import { RequestsForYou, type RequestsSummary } from "./SharingRequestsSection";
 import "./sharingSettings.css";
 
@@ -128,14 +126,6 @@ function peopleCount(rows: readonly LaneShareGivenEntry[]): number {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
-  const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
-  const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
-  const tabActive = sameBindingKey(boundKey, activeKey);
-  const pin = useActiveRepositoryReader(tabActive);
-  return { boundKey, active: tabActive && pin != null, pin };
 }
 
 /** A project's name and how many rows it holds, with an optional action on the right. */
