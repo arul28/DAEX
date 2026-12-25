@@ -2565,8 +2565,8 @@ import {
   brainRestartCause,
   brainRestartCauseRun,
   brainStoppingForUpdate,
-  brainUnplannedRestart,
   continueAfterRestartAllowed,
+  crashedBrain,
   noteRestartContinuation,
 } from "../runtime/brainUnplannedRestart";
 import { providerFromTool } from "../../utils/terminalSessionSignals";
@@ -16147,10 +16147,7 @@ export function createAgentChatService(args: {
 
   const claudeSubprocessReaper = injectedClaudeSubprocessReaper ?? createClaudeSubprocessReaper({
     logger,
-    crashedOwner: () => {
-      const pid = brainUnplannedRestart()?.previousPid;
-      return pid == null ? null : { pid, lastAliveMs: brainRestartCause()?.endedAtMs ?? undefined };
-    },
+    crashedOwner: () => crashedBrain(processRegistry),
   });
 
   // Materialize the session's attached Linear issues into a per-session context

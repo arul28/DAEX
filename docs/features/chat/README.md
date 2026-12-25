@@ -1365,9 +1365,12 @@ maximum context; the running thread's reported limit is authoritative. See
   children at shutdown, and the next start reaps what a crashed brain left. On
   Windows a brain crash ends Claude but not what Claude started, so 30 seconds
   after that start it also stops the dead Claude's own children, found by parent
-  pid and start time (`killOrphansOfDeadWindowsProcesses`). The chat's wakes and
-  its continue wait for that (`stopsLeftoversOf`), and the note for its next turn
-  says that DAEX stops them.
+  pid and start time (`killOrphansOfDeadWindowsProcesses`). A child counts only
+  if it started before that brain was dead at the latest (`crashedBrain`: one
+  missed heartbeat or process registry beat, never after this start), because
+  Windows gives the pid out again. With no such beat DAEX stops nothing. The
+  chat's wakes and its continue wait for that (`stopsLeftoversOf`), and the note
+  for its next turn says that DAEX stops them.
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.

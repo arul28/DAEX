@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { BRAIN_HEARTBEAT_INTERVAL_MS } from "../../../../../ade-cli/src/services/runtime/brainHeartbeat";
 import type { RestartCause } from "../../../shared/restartCause";
 import { captureError } from "../../../shared/sentry/capture";
 import { sanitizeUpdateRequestedBy, type UpdateRequestedBy } from "../../../shared/types/remoteRuntime";
@@ -10,6 +11,7 @@ import { canonicalizeSocketEndpoint } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { deriveBrainRestartCause, type BrainRestartCauseFacts, type BrainStartFacts } from "./brainRestartCause";
 import type { BrainStopIntent } from "./liveTurnProjects";
+import type { ProcessRegistryService } from "./processRegistryService";
 
 /**
  * Whether this brain started because the one before it on the same endpoint
@@ -40,6 +42,8 @@ import type { BrainStopIntent } from "./liveTurnProjects";
 const RECORD_DIR = "brain-run";
 /** Continuations counted after this are lazy recoveries, not this restart's. */
 const COUNT_WINDOW_MS = 10 * 60_000;
+/** How late a sign of life can be on a busy computer. */
+const LATE_BEAT_MARGIN_MS = 5_000;
 
 export type BrainUnplannedRestart = {
   /** This brain's start: when the service came back. */
@@ -372,6 +376,40 @@ export function brainRestartCause(): RestartCause | null {
 export function brainRestartCauseRun(): BrainRestartCauseRun | null {
   const run = holder().cause ? holder().causeRun : null;
   return run ? { ...run } : null;
+}
+
+/**
+ * The brain whose crash this one started after, and the latest it can have
+ * lived. Nothing records the moment of a crash. So this is when its next sign
+ * of life was due and did not come, and never after this brain's own start.
+ *
+ * The sign is the heartbeat, or the watchdog's kill. Only the machine brain
+ * writes a heartbeat; for any other brain its row in the project's process
+ * registry counts. With no sign at all `aliveUntilMs` is absent: a restart in
+ * seconds and one after hours look the same, and in hours the pids of what
+ * that brain ran belong to other programs.
+ */
+export function crashedBrain(
+  registry: Pick<ProcessRegistryService, "heartbeatIntervalMs" | "listAllProcesses"> | null | undefined,
+): { pid: number; aliveUntilMs?: number } | null {
+  const { restart, cause, causeRun } = holder();
+  if (!restart) return null;
+  const pid = restart.previousPid;
+  if (!causeRun) return { pid };
+  const { startedAtMs, nextStartedAtMs } = causeRun;
+  let nextSignMs: number | null = null;
+  // With no sign of life, the cause ends that brain at its own start.
+  if (cause?.endedAtMs != null && cause.endedAtMs > startedAtMs) {
+    nextSignMs = cause.endedAtMs + BRAIN_HEARTBEAT_INTERVAL_MS;
+  } else if (registry) {
+    const seenMs = registry.listAllProcesses()
+      .filter((row) => row.pid === pid)
+      .map((row) => Date.parse(row.lastSeen))
+      // An earlier brain can have had the same pid.
+      .filter((ms) => ms >= startedAtMs && ms <= nextStartedAtMs);
+    if (seenMs.length > 0) nextSignMs = Math.max(...seenMs) + registry.heartbeatIntervalMs;
+  }
+  return nextSignMs == null ? { pid } : { pid, aliveUntilMs: Math.min(nextStartedAtMs, nextSignMs + LATE_BEAT_MARGIN_MS) };
 }
 
 /**

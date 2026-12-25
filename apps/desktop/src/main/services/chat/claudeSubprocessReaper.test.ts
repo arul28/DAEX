@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { brainRunEndpointKey, crashedBrain, recordBrainRunStart } from "../runtime/brainUnplannedRestart";
 import { createClaudeSubprocessReaper, parseEtimeSeconds } from "./claudeSubprocessReaper";
 
 /**
@@ -868,7 +869,7 @@ describe("createClaudeSubprocessReaper", () => {
     ["nothing when that brain did not crash (an update may run there)", null, []],
   ])("on Windows stops %s", async (_label, crashedPid, killed) => {
     const startedAt = Date.parse("2026-12-24T10:00:00.000Z");
-    const lastAliveMs = startedAt + 60_000;
+    const aliveUntilMs = startedAt + 60_000;
     const registryPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-")), "registry.json");
     fs.writeFileSync(registryPath, JSON.stringify([{
       pid: 3456, ownerPid: 999_001, sessionId: "chat-orphan", laneId: "lane-1", cwd: "C:\\lane",
@@ -879,7 +880,10 @@ describe("createClaudeSubprocessReaper", () => {
       { pid: 4002, ppid: 4001, started: startedAt + 6_000 },
       // Another process held the pid before or after Claude did.
       { pid: 4003, ppid: 3456, started: startedAt - 1 },
-      { pid: 4004, ppid: 3456, started: lastAliveMs + 1 },
+      { pid: 4004, ppid: 3456, started: aliveUntilMs + 1 },
+      // The program that has the pid now took it right after the crash: its children are its own.
+      { pid: 3456, ppid: 1, started: aliveUntilMs - 1_000 },
+      { pid: 4006, ppid: 3456, started: aliveUntilMs - 500 },
       // This brain runs below a process Claude started.
       { pid: 4005, ppid: 3456, started: startedAt + 7_000 },
       { pid: process.pid, ppid: 4005, started: startedAt + 8_000 },
@@ -892,7 +896,7 @@ describe("createClaudeSubprocessReaper", () => {
         platform: "win32",
         registryPath,
         processKill: () => { throw new Error("missing"); },
-        crashedOwner: () => (crashedPid ? { pid: crashedPid, lastAliveMs } : null),
+        crashedOwner: () => (crashedPid ? { pid: crashedPid, aliveUntilMs } : null),
       });
       const projects = [openProject()];
       // An installer that ended the brain by force replaces this one first.
@@ -913,6 +917,82 @@ describe("createClaudeSubprocessReaper", () => {
       // Kept for the brain that knows how its owner ended: another channel can start first.
       expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toHaveLength(crashedPid ? 0 : 1);
     } finally {
+      vi.useRealTimers();
+      taskkill.capture = null;
+    }
+  });
+
+  // The moment of a crash is on no disk: only the last sign of life before it, and the next start after it.
+  it.each([
+    { name: "a heartbeat, then a restart in seconds", sign: "heartbeat", restartMs: 12_000, strangerMs: 12_001, stops: true },
+    { name: "a heartbeat, then hours down", sign: "heartbeat", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "no heartbeat (its own socket), then a restart in seconds", sign: "registry", restartMs: 12_000, strangerMs: 12_001, stops: true },
+    { name: "no heartbeat (its own socket), then hours down", sign: "registry", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "no sign of life at all", sign: "none", restartMs: 12_000, strangerMs: 12_001, stops: false },
+  ])("on Windows stops what Claude started until the brain crashed, after $name", async ({ sign, restartMs, strangerMs, stops }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-"));
+    const registryPath = path.join(dir, "registry.json");
+    const socketPath = path.join(dir, "ade.sock");
+    const brainPid = 987_654_321;
+    const brainStartedAt = Date.parse("2026-12-24T10:00:00.000Z");
+    const lastSignAt = brainStartedAt + 3_600_000;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    fs.mkdirSync(path.join(dir, "brain-run"));
+    fs.writeFileSync(
+      path.join(dir, "brain-run", `${brainRunEndpointKey(socketPath)}.json`),
+      JSON.stringify({ pid: brainPid, startedAt: iso(brainStartedAt), build: "b1" }),
+    );
+    fs.writeFileSync(registryPath, JSON.stringify([{
+      pid: 3456, ownerPid: brainPid, sessionId: "chat-orphan", laneId: "lane-1", cwd: "C:\\lane",
+      command: "claude.exe", args: [], createdAt: iso(brainStartedAt + 60_000),
+    }]));
+    windowsProcesses.rows = [
+      { pid: 4001, ppid: 3456, started: brainStartedAt + 61_000 },
+      { pid: 4002, ppid: 3456, started: lastSignAt + 10_000 },
+      // Its parent got the pid after the crash, and is gone too.
+      { pid: 4003, ppid: 3456, started: lastSignAt + strangerMs },
+    ];
+    taskkill.capture = [];
+    vi.useFakeTimers();
+    const uptime = vi.spyOn(os, "uptime").mockReturnValue(7 * 24 * 3_600);
+    try {
+      recordBrainRunStart({
+        runtimeDir: dir,
+        socketPath,
+        build: "b1",
+        writeOwnRecord: false,
+        nowMs: lastSignAt + restartMs,
+        causeFacts: {
+          currentVersion: "1.0.0",
+          lastHeartbeat: sign === "heartbeat" ? { pid: brainPid, ts: lastSignAt } : null,
+          wedge: null,
+          memoryPressure: null,
+          updateRequest: null,
+          diskGrow: null,
+        },
+      });
+      const seen = (lastSeenMs: number) => ({
+        pid: brainPid, role: "ade-serve-daemon", projectRoot: null, startedAt: iso(lastSeenMs - 1_000), lastSeen: iso(lastSeenMs),
+      });
+      const processRegistry = {
+        heartbeatIntervalMs: 30_000,
+        // An earlier brain had the same pid.
+        listAllProcesses: () => [seen(brainStartedAt - 3_600_000), ...(sign === "registry" ? [seen(lastSignAt)] : [])],
+      };
+      const reaper = createClaudeSubprocessReaper({
+        logger: createLogger(),
+        platform: "win32",
+        registryPath,
+        processKill: () => { throw new Error("missing"); },
+        crashedOwner: () => crashedBrain(processRegistry),
+      });
+
+      // A chat waits only for a cleanup that can find something.
+      expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(stops);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(taskkill.capture.map(({ args }) => args[1])).toEqual(stops ? ["4001", "4002"] : []);
+    } finally {
+      uptime.mockRestore();
       vi.useRealTimers();
       taskkill.capture = null;
     }

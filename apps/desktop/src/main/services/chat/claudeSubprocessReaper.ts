@@ -86,7 +86,7 @@ export type ClaudeSubprocessRecord = ClaudeSubprocessMetadata & {
   createdAt: string;
   /** Windows: when a start first found this process and its owner gone (`WINDOWS_GONE_RECORD_KEEP_MS`). */
   goneSinceMs?: number;
-  /** Windows, with `goneSinceMs`: the owner crashed, and was last known alive then (`reapWindowsOrphans`). */
+  /** Windows, with `goneSinceMs`: the owner crashed, and was dead by then (`reapWindowsOrphans`). */
   ownerAliveUntilMs?: number;
 };
 
@@ -316,8 +316,11 @@ export function createClaudeSubprocessReaper(args: {
   platform?: NodeJS.Platform;
   /** POSIX identity/process-group probe; overridable for the same reason. */
   readProcessInfo?: (pid: number) => PosixProcessInfo | null;
-  /** The brain whose crash this one started after, or null after any orderly stop (see `reapWindowsOrphans`). */
-  crashedOwner?: () => { pid: number; lastAliveMs?: number } | null;
+  /**
+   * The brain whose crash this one started after, and the latest it can have
+   * lived when that is known (`crashedBrain`). Null after any orderly stop.
+   */
+  crashedOwner?: () => { pid: number; aliveUntilMs?: number } | null;
 }) {
   const logger = args.logger;
   const platform = args.platform ?? process.platform;
@@ -528,7 +531,7 @@ export function createClaudeSubprocessReaper(args: {
   const keptGoneRecord = (record: ClaudeSubprocessRecord): ClaudeSubprocessRecord | null => {
     const goneSinceMs = record.goneSinceMs ?? Date.now();
     const ownerAliveUntilMs = record.ownerAliveUntilMs
-      ?? (record.ownerPid === crashedOwner?.pid ? crashedOwner.lastAliveMs : undefined);
+      ?? (record.ownerPid === crashedOwner?.pid ? crashedOwner.aliveUntilMs : undefined);
     if (Date.now() - goneSinceMs >= WINDOWS_GONE_RECORD_KEEP_MS) return null;
     if (ownerAliveUntilMs == null && record.pid === process.pid) return null;
     return { ...record, goneSinceMs, ...(ownerAliveUntilMs != null ? { ownerAliveUntilMs } : {}) };
@@ -718,7 +721,7 @@ export function createClaudeSubprocessReaper(args: {
     crashedOwner
       ? readRegistry()
         .filter((record) => record.ownerAliveUntilMs != null
-          || (record.ownerPid === crashedOwner.pid && crashedOwner.lastAliveMs != null))
+          || (record.ownerPid === crashedOwner.pid && crashedOwner.aliveUntilMs != null))
         .map((record) => record.sessionId)
       : [],
   );
