@@ -669,11 +669,13 @@ export type CloudKeepAwake = {
    */
   holdPings(ms: number): Promise<void>;
   /**
-   * The server ended the person's Sleep freeze or a delete's (`ade cloud unfreeze`): the computer woke from a
-   * sleep too short for the checks to see, or it stays after all. Counts as a wake: pings again, and `onWoke`.
-   * An idle sleep under way goes on: its own watch ends that one.
+   * The person's Sleep comes next: its prepare is done and the server sleeps the computer within seconds. The
+   * watch of the idle sleep's freeze takes over: it holds the door until the wake (one too short for the checks to
+   * see, too), or until the server says the computer runs on, then `onWoke`.
    */
-  noteUnfrozen(): void;
+  watchPersonSleep(): void;
+  /** The server keeps the computer after all (`ade cloud unfreeze`): the Sleep or the delete it prepared does not come. */
+  noteKept(): void;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -797,6 +799,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     leaveAsk: (() => void) | null;
   } | null = null;
   const freezeLimitMs = onMac ? CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS : CLOUD_IDLE_SLEEP_FREEZE_LIMIT_MS;
+  const newFreeze = (): NonNullable<typeof freeze> => ({
+    askedAt: null, answered: false, answeredAt: 0, answeredAwakeMs: 0, relayPaused: false, watch: null, lastLookAt: now(), lastLookMono: monotonicNow(), awakeMs: 0,
+    nextReadAt: freezeLimitMs, recheckAttempts: 0, reading: false, driftSeen: false, openAskRecheckAt: null, leaveAsk: null,
+  });
 
   /** The busy reasons of the last check: since when each has held, and whether its long hold was reported. */
   const heldReasons = new Map<string, { since: number; lastSeenAt: number; reported: boolean }>();
@@ -890,6 +896,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     // An ask still open (its answer lost to the sleep) no longer holds the checks back.
     current.leaveAsk?.();
     liftCloudIdleSleepFreeze(now());
+    if (current.answered) pingsHeldUntil = 0;
     if (current.relayPaused) options.relayLink?.resume(why);
     const askedMsAgo = current.askedAt == null ? null : now() - current.askedAt;
     options.logger?.info("cloud.idle_sleep_freeze_lifted", { why, askedMsAgo });
@@ -1325,7 +1332,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // runs). Someone's work during the look ends the freeze at once
       // (`useEndsFreezeBeforeAsk`) and goes ahead; from the ask on, work is
       // refused at the door with `computer_sleeping`, before it changes anything.
-      freeze = { askedAt: null, answered: false, answeredAt: 0, answeredAwakeMs: 0, relayPaused: false, watch: null, lastLookAt: now(), lastLookMono: monotonicNow(), awakeMs: 0, nextReadAt: freezeLimitMs, recheckAttempts: 0, reading: false, driftSeen: false, openAskRecheckAt: null, leaveAsk: null };
+      // The person's own Sleep came during the save: its watch (`watchPersonSleep`) has the door.
+      if (freeze) return;
+      freeze = newFreeze();
       freezeCloudComputerForIdleSleep(now(), Math.max(freezeLimitMs, FREEZE_ASK_TIMEOUT_MS) + FREEZE_BACKSTOP_SLACK_MS);
       // Busy is read again too: work that started during the save may not be in it.
       // A timer that changed during the save (a project done opening) is
@@ -1775,11 +1784,19 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       pingsHeldUntil = Math.max(pingsHeldUntil, now() + ms);
       await Promise.all(pingsOut);
     },
-    noteUnfrozen() {
-      if (!enabled || disposed || freeze) return;
-      pingsHeldUntil = 0;
-      // As after a sleep: the next rest save gets its pings. Only a person's Sleep or a delete gets here, never a loop.
-      woke(now(), true);
+    watchPersonSleep() {
+      // An idle sleep still on its way has its own watch, which sees this sleep too.
+      if (!enabled || disposed || (freeze && !freeze.answered)) return;
+      if (freeze?.watch) clearInterval(freeze.watch);
+      freeze = { ...newFreeze(), answered: true, answeredAt: now(), relayPaused: freeze?.relayPaused ?? false };
+      freezeCloudComputerForIdleSleep(now(), freezeLimitMs + FREEZE_BACKSTOP_SLACK_MS);
+      watchFreeze();
+    },
+    noteKept() {
+      if (!enabled || disposed) return;
+      if (freeze?.answered) endFreeze("refused");
+      // The messages the delete's freeze held go now. An idle sleep still on its way goes on.
+      else if (!freeze) woke(now(), false);
     },
     tick,
   };

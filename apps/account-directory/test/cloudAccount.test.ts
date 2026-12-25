@@ -6364,24 +6364,16 @@ describe("ADE Cloud without a computer", () => {
     expect(powerRows()).toEqual(rewokenFor("lm2", "idle_request"));
   });
 
-  it("a message sent during the person's Sleep wakes the computer once and ends its freeze; one from before the press waits, and so soon a wake ends the freeze too", async () => {
+  it("a message sent during the person's Sleep wakes the computer once; one from before the press waits", async () => {
     await readyForMessages();
     const press = (action: string) => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/${action}`);
-    const commands = () => providerCalls(harness, /POST .*\/exec$/).map((call) => /prepare-stop|unfreeze|drain/.exec(String(call.body?.command))?.[0]);
     queueDuringSleep(async () => { expect((await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId: "m1", text: "Fix the footer." })).status).toBe(201); });
     expect((await press("sleep")).status).toBe(200);
     expect(powerRows()).toEqual(rewokenFor("m1", "user"));
-    expect(commands()).toEqual(["prepare-stop", "drain", "unfreeze", "drain"]);
     // Never delivered, and from before this press: the computer sleeps, as asked.
     clock += 1;
     expect((await press("sleep")).status).toBe(200);
     expect(computer(harness).status).toBe("sleeping");
-    for (const [later, ends] of [[MINUTE, 2], [10 * MINUTE, 2]] as const) { // Its brain notices the longer sleep by itself.
-      clock += later;
-      expect((await press("start")).status).toBe(200);
-      expect(commands().filter((command) => command === "unfreeze")).toHaveLength(ends);
-      expect((await press("sleep")).status).toBe(200);
-    }
   });
 
   it.each<[string, () => void]>([

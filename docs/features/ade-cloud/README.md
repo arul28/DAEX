@@ -3083,10 +3083,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   Under the freeze the message queue claims nothing, so a message stays the
   server's (`deliverInOrder`). A message sent after the person pressed Sleep
   wakes the computer again once the sleep is done, once a message, as after an
-  idle sleep; an older one waits for the next wake. A wake within 4 minutes of
-  that Sleep also runs `daex cloud unfreeze`: the brain can't notice so short a
-  sleep on its own, so this ends the freeze and counts as its wake
-  (`noteUnfrozen`: queue, timers, pings).
+  idle sleep; an older one waits for the next wake. After the prepare the brain
+  watches its clocks as it does for its idle sleep (`watchPersonSleep`), so it
+  notices every wake within seconds, however short the sleep: the freeze ends
+  and its queue, timers and pings go on.
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key

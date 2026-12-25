@@ -116,7 +116,7 @@ export async function queuedDuringSleep(
       select lm.message_id, lm.created_at from cloud_launch_messages lm join cloud_launches l on l.launch_id = lm.launch_id
       where l.instance_id = ?1 and lm.user_id = ?2 and lm.seq > 1 and lm.state in ${states} and lm.created_at >= ?3
     ) as m
-    where not exists (select 1 from cloud_power_log p where p.instance_id = ?1 and p.action = '${IDLE_REWOKEN_ACTION}' and p.reason = m.message_id and p.created_at >= ?3)
+    where not exists (select 1 from cloud_power_log p where p.instance_id = ?1 and p.action = '${IDLE_REWOKEN_ACTION}' and p.reason = m.message_id)
     order by created_at limit 1
   `).bind(computer.instance_id, computer.user_id, options.personSleep ? now : now - IDLE_RECENT_USE_MS).first<{ message_id: string }>();
   return row?.message_id ?? null;

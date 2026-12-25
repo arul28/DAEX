@@ -116,12 +116,11 @@ export function liftCloudIdleSleepFreeze(now: number = Date.now()): boolean {
   return wasFrozen;
 }
 
-/** Ends the server's freezes (it keeps the computer), and no move's own. True when one was in force. */
+/** Ends the server's freezes (it keeps the computer), and no move's or idle sleep's own. True when one was in force. */
 export function liftCloudDeleteFreeze(now: number = Date.now()): boolean {
-  const wasFrozen = frozenUntil > now || sleepFrozenUntil > now || idleFrozenUntil > now;
+  const wasFrozen = frozenUntil > now || sleepFrozenUntil > now;
   frozenUntil = 0;
   sleepFrozenUntil = 0;
-  idleFrozenUntil = 0;
   return wasFrozen;
 }
 

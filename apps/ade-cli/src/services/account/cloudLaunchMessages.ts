@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CLOUD_COMPUTER_SLEEPING_SENTENCE, cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
+import { CLOUD_COMPUTER_MOVE_DELETE_SENTENCE, CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 
 type MessageDeps = Pick<CloudBootLaunchDeps, "launchId" | "logger" | "stateFile" | "api" | "sendChatMessage" | "waitForChatIdle" | "typeIntoCli">;
 /** The chat the queued messages go to; `cli`: a restored CLI, so each one is typed at its prompt. */
@@ -65,12 +65,15 @@ function isTurnInFlight(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "turn_in_flight";
 }
 
+const FREEZE_SENTENCES = [CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_MOVE_DELETE_SENTENCE];
+
 /**
- * A send the chat refused because this computer goes to sleep (`cloudDeleteFreeze.ts`; the chat's refusal is only
- * that sentence, with no code). The computer wakes for a message that waits, so it is sent then.
+ * A send the chat refused because this computer goes to sleep or is about to be deleted (`cloudDeleteFreeze.ts`;
+ * the chat's refusal is only that sentence, with no code). It is sent at the wake, or once the computer stays.
  */
-function isGoingToSleep(error: unknown): boolean {
-  return errorText(error).includes(CLOUD_COMPUTER_SLEEPING_SENTENCE);
+function isRefusedByFreeze(error: unknown): boolean {
+  const text = errorText(error);
+  return FREEZE_SENTENCES.some((sentence) => text.includes(sentence));
 }
 
 /** One queued message, as both queues list it. Its `text` is the owner's: never in a log. */
@@ -184,8 +187,8 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
     try {
       await channel.send(message);
     } catch (error) {
-      // Refused for a running turn (Codex) or by the computer's sleep: not sent, so not an attempt; a later round sends it.
-      if (isTurnInFlight(error) || isGoingToSleep(error)) {
+      // Refused for a running turn (Codex) or by the computer's freeze: not sent, so not an attempt; a later round sends it.
+      if (isTurnInFlight(error) || isRefusedByFreeze(error)) {
         journal.attempted = journal.attempted.filter((id) => id !== message.messageId);
         channel.saveJournal();
         done = false;
