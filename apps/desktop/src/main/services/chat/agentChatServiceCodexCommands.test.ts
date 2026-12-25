@@ -208,8 +208,9 @@ describe("createAgentChatService", () => {
 
     it("grants permissions for one turn when the chat enters plan mode while the card is open", async () => {
       const { service } = createService();
-      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "edit" });
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "full-auto", codexApprovalPolicy: "never", codexSandbox: "danger-full-access" });
       await service.sendMessage({ sessionId, text: "Do it." }, { awaitDispatch: true });
+      // Outside the lane, so Full access asks too.
       const permissions = { fileSystem: { write: [path.join(path.dirname(tmpRoot), "escape.txt")] } };
       const ask = async (id: string) => {
         mockState.emitCodexPayload({ jsonrpc: "2.0", id, method: "item/permissions/requestApproval", params: { itemId: id, turnId: "turn-1", permissions } });
