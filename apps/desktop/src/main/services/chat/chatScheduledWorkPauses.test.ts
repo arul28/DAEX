@@ -227,7 +227,13 @@ describe("unattended scheduled-work runaway cap", () => {
     await second.noteHumanActivity("session-1");
     // A save of the other brain about something else keeps this resume, and later a person's own pause.
     await other.upsert(wakeup({ id: "wake-other", fireAt: START + 90 * 24 * 60 * 60_000 }));
-    expect(requireState(state).schedules.find(({ id }) => id === "cron-five")).toMatchObject({ status: "scheduled", pausedFlag: false });
+    expect(requireState(state).schedules.find(({ id }) => id === "cron-five")).toMatchObject({
+      status: "scheduled",
+      pausedFlag: false,
+      // The next run after the resume, not the one that the pause skipped.
+      fireAt: second.nextWakeAt("session-1"),
+    });
+    expect(other.nextWakeAt("session-1")).toBeGreaterThan(Date.now());
     await minutes(5);
     expect(second.list()[0]).toMatchObject({ status: "scheduled", pausedFlag: false });
     expect(fire).toHaveBeenCalledTimes(MAX_REFUSED_CRON_RUNS - 1);

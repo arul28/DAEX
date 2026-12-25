@@ -728,6 +728,10 @@ export function createChatScheduledWorkScheduler(
     else delete schedule.refusedRuns;
     if (shared.outcomeSummary) schedule.outcomeSummary = shared.outcomeSummary;
     else delete schedule.outcomeSummary;
+    // A resume skips the occurrences it missed. A run under way keeps the one it claimed and moves on by itself.
+    if (shared.fireAt != null && shared.fireAt > (schedule.fireAt ?? 0) && !inFlight.has(schedule.id)) {
+      schedule.fireAt = shared.fireAt;
+    }
     return true;
   };
 
@@ -738,10 +742,10 @@ export function createChatScheduledWorkScheduler(
       savedPauses.set(schedule.id, pauseOf(schedule));
       if (schedule.status !== "scheduled" && schedule.status !== "paused") continue;
       const status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
-      if (status === schedule.status) continue;
+      const changed = status !== schedule.status;
       schedule.status = status;
       arm(schedule);
-      void emitTransition(schedule, status);
+      if (changed) void emitTransition(schedule, status);
     }
   };
 
