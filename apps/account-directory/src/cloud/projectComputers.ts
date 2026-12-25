@@ -9,12 +9,12 @@ import {
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneWorkOfRow } from "./diskUsage";
-import { claimComputerDelete, cleanupBusy, unclaimComputerDelete } from "./jobs";
+import { claimComputerDelete, cleanupBusy } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
-import { saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
+import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { ComputerCloseError, deleteComputer, listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * Delete the cloud computers of one project (C10, plan-final decision 5):
@@ -157,20 +157,10 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
     const now = Date.now();
     const held = await claimComputerDelete(env, computer.instance_id, now, { waits: true });
     if (held) {
-      if (!work.resting) await unfreezeComputer(provider, computer.instance_id);
+      if (!work.resting) await unfreezeComputer(env, provider, computer.instance_id);
       return settle(env, row, "kept", held.message);
     }
-    try {
-      await deleteComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, now);
-    } catch (error) {
-      if (!(error instanceof ComputerCloseError)) {
-        await unclaimComputerDelete(env, computer.instance_id, now);
-        if (!work.resting) await unfreezeComputer(provider, computer.instance_id);
-        throw error;
-      }
-      // Deleted, only its row still open: the tick that finds the computer gone closes it.
-      reportCloudFailure("cloud.project_delete_close_failed", { instanceId: computer.instance_id, message: error.message });
-    }
+    await deleteClaimedComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, { claimedAt: now, frozen: !work.resting });
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {

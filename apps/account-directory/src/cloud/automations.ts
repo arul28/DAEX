@@ -27,12 +27,12 @@ import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
-import { claimComputerDelete, cleanupBusy, unclaimComputerDelete } from "./jobs";
-import { saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
+import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
+import { claimComputerDelete, cleanupBusy } from "./jobs";
+import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, reportCloudFailure } from "./store";
+import { logCloud, ownedComputer, reportCloudFailure } from "./store";
 
 /**
  * Automations whose home is ADE Cloud (docs/features/ade-cloud/README.md,
@@ -83,6 +83,8 @@ const START_STALE_MS = 10 * 60_000;
 const START_GIVE_UP_MS = 60 * 60_000;
 /** A finishing claim older than this was lost (the Worker died): the next tick takes it again. */
 const FINISH_CLAIM_MS = 20 * 60_000;
+/** A run whose computer is busy tries again after this, not every minute: the runs that can end now come first (`FINISHES_PER_TICK`). */
+const FINISH_RETRY_MS = 5 * 60_000;
 const CRON_ROWS = 40;
 const FINISHES_PER_TICK = 3;
 /** The relay signs at send time, so a forward older than this is a replay. */
@@ -924,9 +926,9 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
   if (rule?.keep_computer === 1) return end("kept", "This rule keeps its computer after a run.");
   // A blocked account's computer stays as it is.
   if (await isCloudBlocked(env, run.user_id)) return end("kept", "Its computer stays: DAEX Cloud is turned off for this account.");
-  /** The next tick tries again. */
   const wait = async (): Promise<void> => {
-    await env.DB.prepare("update cloud_automation_runs set claimed_at = null where run_id = ? and state = 'finishing'").bind(run.run_id).run();
+    await env.DB.prepare("update cloud_automation_runs set claimed_at = ? where run_id = ? and state = 'finishing'")
+      .bind(Date.now() - FINISH_CLAIM_MS + FINISH_RETRY_MS, run.run_id).run();
     logCloud("cloud.automation_run_free_waits", { runId: run.run_id, instanceId: computer.instance_id });
   };
   try {
@@ -939,22 +941,11 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
     // As every delete: what began on it during the save is asked in the same write, and nothing starts on it from here on.
     const now = Date.now();
     if (await claimComputerDelete(env, computer.instance_id, now, { waits: true })) {
-      if (!saved.resting) await unfreezeComputer(provider, computer.instance_id);
+      if (!saved.resting) await unfreezeComputer(env, provider, computer.instance_id);
       return await wait();
     }
-    try {
-      if (laneKept) await markKeepLaneStatement(env, computer, lane, "freed").run();
-      await deleteComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" }, now);
-    } catch (error) {
-      if (!(error instanceof ComputerCloseError)) {
-        await unclaimComputerDelete(env, computer.instance_id, now);
-        if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
-        if (!saved.resting) await unfreezeComputer(provider, computer.instance_id);
-        throw error;
-      }
-      // Deleted, only its row still open: it keeps its marks, and the tick that finds the computer gone closes it.
-      reportCloudFailure("cloud.automation_run_close_failed", { runId: run.run_id, instanceId: computer.instance_id, message: error.message });
-    }
+    await deleteClaimedComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" },
+      { claimedAt: now, keepLane: laneKept ? { lane, reason: "freed" } : null, frozen: !saved.resting });
     logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
     return end("freed", null);
   } catch (error) {

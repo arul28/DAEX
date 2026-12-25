@@ -20,15 +20,13 @@ import {
   type CloudIgnoredFiles,
 } from "./contract";
 import { sendCloudEmail } from "./email";
-import { computerJobBusy, computersInJobs, notInJobSql, notUpdatingSql } from "./jobs";
+import { computerJobBusy, computersInJobs, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
-import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, saveBeforeDelete } from "./planCleanup";
+import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteClaimedComputer, saveBeforeDelete } from "./planCleanup";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
-  ComputerCloseError,
-  deleteComputer,
   groupByUser,
   hydrateUpstreamCredits,
   isCompAccount,
@@ -945,11 +943,6 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
   return (claimed.meta?.changes ?? 0) === 1;
 }
 
-/** A delete that didn't happen gives its claim back, so Keep it works again. */
-const unclaimDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
-  env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
-    .catch((error: unknown) => reportCloudFailure("cloud.idle_cleanup_undelete_claim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
-
 /**
  * A run that failed outside the save (a refused delete, a throw): marked, so
  * the next tick doesn't redo the whole save at once. Tried again after
@@ -1002,20 +995,14 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     }
     const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(work.metadata));
     const laneKept = namesLane(lane);
-    if (laneKept) await markKeepLaneStatement(env, computer, lane, "idle_cleanup").run();
     try {
-      await deleteComputer(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` }, Date.now());
+      await deleteClaimedComputer(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` },
+        { claimedAt: now, keepLane: laneKept ? { lane, reason: "idle_cleanup" } : null });
     } catch (error) {
-      if (!(error instanceof ComputerCloseError)) {
-        await unclaimDelete(env, computer.instance_id, now);
-        if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
-        // Its work is saved; the delete is tried again after a wait, never every minute.
-        reportCloudFailure("cloud.idle_cleanup_delete_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-        await markFailed(env, waitUntil, fresh, "delete_failed", now);
-        return;
-      }
-      // Deleted, only its row still open: it keeps its marks, and the tick that finds the computer gone closes it with the lane kept.
-      reportCloudFailure("cloud.idle_cleanup_close_failed", { instanceId: computer.instance_id, message: error.message });
+      // Its work is saved; the delete is tried again after a wait, never every minute.
+      reportCloudFailure("cloud.idle_cleanup_delete_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+      await markFailed(env, waitUntil, fresh, "delete_failed", now);
+      return;
     }
     deleted = true;
     logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, resting: work.resting });
@@ -1027,7 +1014,7 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
   } catch (error) {
     reportCloudFailure("cloud.idle_cleanup_run_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     if (!deleted) {
-      await unclaimDelete(env, computer.instance_id, now);
+      await unclaimComputerDelete(env, computer.instance_id, now);
       await markFailed(env, waitUntil, fresh, "run_failed", now);
     }
   } finally {

@@ -2340,7 +2340,7 @@ async function handleSleepLike(env: CloudEnv, computer: ComputerRow, provider: C
     return json({ status });
   } catch (error) {
     // The computer stays awake: it takes new work again now, not when its freeze runs out.
-    if (prepare.frozen) await unfreezeComputer(provider, computer.instance_id);
+    if (prepare.frozen) await unfreezeComputer(env, provider, computer.instance_id);
     if (error instanceof CloudProviderError && error.status === 400) return json({ status: computer.status });
     throw error;
   }
@@ -2625,8 +2625,9 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
   const capped = await awakeRoom(env, computer, now);
   if (capped) return capped.response;
   if (reason === "manual") {
-    // As every wake: it is use, and it takes a resting computer out of the saved rest a delete needs.
-    const refused = await idleUseRefusal(env, computer, now);
+    // It is use, as every wake: an idle cleanup in flight sees it before its delete. A resting computer keeps its saved rest
+    // until the update boots it: from the update's own claim on, every delete waits for it.
+    const refused = await idleMarkRefusal(env, computer, now);
     if (refused) return refused;
   }
   try {
