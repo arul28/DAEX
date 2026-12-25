@@ -340,10 +340,11 @@ export type RegisteredCheckoutRank = LinkedWorktreeFlags & {
  * copies in a temp folder, another tool's worktrees), and every caller that
  * routes by repository must land on the same one: a folder that is there beats
  * one that is gone, a real checkout beats a Git worktree registered as a
- * project, the repository's main folder beats another copy of it, a project the person opened beats one ADE registered on its own, then the most
- * recently opened wins, then registry order. A folder that is
- * gone still wins when nothing else matches, so the caller hears why it can't
- * be opened (an unplugged drive) instead of "not found".
+ * project, the repository's main folder beats another copy of it, a project the
+ * person opened beats one ADE registered on its own, then the most recently
+ * opened wins, then registry order. A folder that is gone still wins when
+ * nothing else matches, so the caller hears why it can't be opened (an
+ * unplugged drive) instead of "not found".
  *
  * `candidates` are the records that already match the repository.
  */

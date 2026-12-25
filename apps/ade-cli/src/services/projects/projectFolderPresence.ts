@@ -236,7 +236,8 @@ function refreshWorktreeParent(rootPath: string, now: number): Promise<void> {
 
 /**
  * What a project list says of each folder, by index: whether it is there, and
- * the main checkout when it is a Git worktree of one (`worktreeOf`). Such a
+ * the main checkout when it is a Git worktree of one (`worktreeOf`, null for a
+ * folder that was read and is none). Such a
  * folder is not a checkout of its own, so a list of a repository's checkouts
  * leaves it out. Only a folder that answered as there is read. A read that
  * runs out of time is no answer: the folder's last one stands, else what its
@@ -246,7 +247,7 @@ function refreshWorktreeParent(rootPath: string, now: number): Promise<void> {
 export async function readProjectFolderMarks(
   records: readonly { rootPath: string }[],
   options: { budgetMs?: number } = {},
-): Promise<Array<{ exists?: boolean; worktreeOf?: WorktreeParentRef }>> {
+): Promise<Array<{ exists?: boolean; worktreeOf?: WorktreeParentRef | null }>> {
   const budgetMs = options.budgetMs ?? FOLDER_CHECK_BUDGET_MS;
   const presence = await readProjectFolderPresence(records, { budgetMs });
   const now = Date.now();
@@ -269,7 +270,7 @@ export async function readProjectFolderMarks(
     const parent = folderWorktrees.get(record.rootPath)?.known;
     const worktreeOf = parent
       ? { rootPath: parent, displayName: path.basename(parent) }
-      : parent === undefined ? worktreeParentFromPath(record.rootPath) : null;
-    return { ...(exists === undefined ? {} : { exists }), ...(worktreeOf ? { worktreeOf } : {}) };
+      : parent === undefined ? worktreeParentFromPath(record.rootPath) ?? undefined : null;
+    return { ...(exists === undefined ? {} : { exists }), ...(worktreeOf === undefined ? {} : { worktreeOf }) };
   });
 }

@@ -334,6 +334,37 @@ describe("lane share host service, a share made by an agent", () => {
     expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
   });
 
+  // The guest is out at once; only the account's record of the share is left.
+  it("revokes a deleted lane's share again when the directory was down, but not one it never held", async () => {
+    const otherGrant = `ls_${"b".repeat(32)}`;
+    let down = true;
+    let label = "widgets";
+    const { service, store, fetchImpl } = makeService(async (_url, init) => {
+      if (init?.method === "POST") return down ? json(503, {}) : json(200, {});
+      const grant = { state: "active", machineKey: "machine-1", repoKey: "repo:github.com/acme/widgets", laneId };
+      return json(200, { grants: [{ ...grant, id: grantId, projectLabel: label }, { ...grant, id: otherGrant, projectLabel: "widgets" }] });
+    });
+    store.put({ grantId, laneId, receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") });
+    vi.spyOn(store, "laneState").mockReturnValue("missing");
+    expect(await service.endLane(laneId)).toBe(0);
+    down = false;
+
+    expect((await service.list()).shares).toMatchObject([
+      { grantId, local: true, laneState: "missing", rights: null },
+      { grantId: otherGrant, local: false },
+    ]);
+    fetchImpl.mockClear();
+    // Another clone's live share, and a lane id a copied clone shared again since.
+    await expect(service.revoke({ grantId: otherGrant }, "person")).rejects.toMatchObject({ code: "not_found" });
+    label = "widgets-copy";
+    await expect(service.revoke({ grantId }, "person")).rejects.toMatchObject({ code: "not_found" });
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+
+    label = "widgets";
+    await expect(service.revoke({ grantId }, "person")).resolves.toMatchObject({ grantId, directoryRevoked: true });
+    await expect(service.revoke({ grantId }, "person")).rejects.toMatchObject({ code: "not_found" });
+  });
+
   it("lets a person raise an agent's share, which keeps its label", async () => {
     const { service, store } = makeAgentService();
     const created = await service.create({ laneId, receiverEmail: "guest@example.com" }, "agent");

@@ -1,6 +1,7 @@
 import { BRAND } from "./brand";
 import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest } from "./types/chat";
 import { isUserOnlyConsentCard } from "./types/macDesktop";
+import { commandFlag, isCommandId } from "./shell";
 import { buildAnswers, isQuestionKind, optionsForQuestion } from "./pendingInputAnswers";
 
 /**
@@ -47,7 +48,9 @@ export function pendingInputItemId(request: Pick<PendingInputRequest, "itemId" |
 
 export function describePendingInputForAgent(sessionId: string, request: PendingInputRequest): string {
   const itemId = pendingInputItemId(request);
-  const base = `ade chat respond ${sessionId} --item ${itemId}`;
+  // Another computer can send these ids, and an agent runs the command as written.
+  const item = isCommandId(sessionId) ? commandFlag("--item", itemId) : null;
+  const base = `ade chat respond ${sessionId} ${item}`;
   const heading = clip(request.title?.trim() || request.description?.trim() || "Input requested", MAX_QUESTION_CHARS);
   const lines: string[] = [`Item ${itemId} (${request.kind}): ${heading}`];
   const answerable = pendingInputIsAnswerable(request);
@@ -59,6 +62,11 @@ export function describePendingInputForAgent(sessionId: string, request: Pending
       lines.push(`  ${clip(description, MAX_QUESTION_CHARS)}`);
     }
     lines.push(`  Answer in ${BRAND.NAME} (only the person may answer this card).`);
+    return lines.join("\n");
+  }
+
+  if (!item) {
+    lines.push(`  Answer in ${BRAND.NAME} (this card's id can't go into a command).`);
     return lines.join("\n");
   }
 

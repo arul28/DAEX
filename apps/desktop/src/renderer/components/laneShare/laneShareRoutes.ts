@@ -13,6 +13,7 @@ import { useAccountProjectList, useThisMachineKey } from "../../state/accountPro
 import { localProjectBindingForRoot, rootAppStoreApi } from "../../state/appStore";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 import { originUrlForBinding } from "../lanes/laneMachines";
+import { isLiveLaneShare } from "./laneShareModel";
 
 /**
  * Which project of which computer answers for a lane share: the open tabs, the
@@ -156,21 +157,30 @@ export type OwnedShares = {
   owners: ReadonlyMap<string, OpenProjectBinding>;
 };
 
+/** `shares` as `pin`'s own list gives them, before any other checkout is asked. */
+export function ownSharesHere(shares: LaneShareGivenEntry[], pin: OpenProjectBinding | null): OwnedShares {
+  return {
+    shares,
+    owners: new Map(pin ? shares.filter((entry) => entry.local).map((entry) => [entry.grantId, pin] as const) : []),
+  };
+}
+
 /**
  * Finds the checkout that holds each share `pin`'s own list does not. Every
  * checkout enforces its own shares and refuses another's, so an edit, a resend
  * or a revoke has to reach that one. The siblings are asked only while this
- * computer has a share of the repository that none asked so far holds.
+ * computer has a live share of the repository that none asked so far holds: an
+ * ended one stays listed for weeks, and nothing on it can change.
  */
 export async function ownSharesAcrossCheckouts(
   pin: OpenProjectBinding,
   shares: LaneShareGivenEntry[],
   topology: LaneShareTopology,
 ): Promise<OwnedShares> {
-  const owners = new Map(shares.filter((entry) => entry.local).map((entry) => [entry.grantId, pin] as const));
+  const owners = new Map(ownSharesHere(shares, pin).owners);
   const home = homeOfPin(pin, topology);
   const held = new Map(shares.map((entry) => [entry.grantId, entry] as const));
-  const unowned = () => home != null && shares.some((entry) => !owners.has(entry.grantId)
+  const unowned = () => home != null && shares.some((entry) => isLiveLaneShare(entry) && !owners.has(entry.grantId)
     && sameMachineKey(entry.machineKey, home.machineKey)
     && entry.repoKey != null && sameRepository(entry.repoKey, home.repoKey, topology.projects));
   for (const sibling of siblingCheckoutPins(pin, topology)) {

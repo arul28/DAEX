@@ -113,9 +113,10 @@ export type RemoteRuntimeProjectRecord = {
   exists?: boolean;
   /**
    * The main checkout, when the folder is a Git worktree of one and so not a
-   * checkout of its own. Absent from older hosts and when the check ran out of time.
+   * checkout of its own. Null: the host looked, and it is none. Absent from
+   * older hosts and when the check ran out of time.
    */
-  worktreeOf?: WorktreeParentRef;
+  worktreeOf?: WorktreeParentRef | null;
   /** The repository's main folder on the host, and the folder its CTO lives in (`RegisteredCheckoutRank`). Absent: no. */
   isMain?: boolean;
   holdsCto?: boolean;

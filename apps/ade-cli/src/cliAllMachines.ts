@@ -6,12 +6,11 @@
 import path from "node:path";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { THIS_MACHINE_NAME } from "../../desktop/src/shared/machineIdentity";
-import { isLinkedWorktree, worktreeParentFromPath } from "../../desktop/src/shared/linkedWorktree";
-import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { worktreeParentOf } from "../../desktop/src/shared/linkedWorktree";
+import { commandFlag } from "../../desktop/src/shared/shell";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
-import { pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { findSameFolder, sameFolder } from "../../desktop/src/main/services/shared/sameFolder";
 import { sameRepositoryHere } from "./services/projects/accountProjectAliases";
-import { realpathIfExists } from "./services/projects/projectRoots";
 import {
   CliUsageError,
   asString,
@@ -63,9 +62,11 @@ function repositoryCheckouts(
     const projectId = asString(project.projectId);
     const rootPath = asString(project.rootPath);
     if (!projectId || !PROJECT_ID.test(projectId) || !rootPath) return [];
-    // A registry row names the main checkout, a roster row only says so. An
-    // older brain says neither: then a lane folder's path does.
-    if (isRecord(project.worktreeOf) || isLinkedWorktree({ isWorktree: project.isWorktree === true }) || worktreeParentFromPath(rootPath)) return [];
+    // A roster row says it plainly, a registry row names the main checkout.
+    const isWorktree = typeof project.isWorktree === "boolean"
+      ? project.isWorktree
+      : worktreeParentOf({ rootPath, worktreeOf: project.worktreeOf }) !== null;
+    if (isWorktree) return [];
     const origin = asString(project.gitOriginUrl);
     // A roster row carries the identity itself, a registry row the address.
     const identities = origin ? [gitRemoteIdentity(origin), peerGitRemoteIdentity(origin)] : [asString(project.origin)];
@@ -106,7 +107,7 @@ type LocalSide = {
  */
 function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalSide {
   const ofFolder = (rootPath: string, projectId: string | null): LocalSide => {
-    const registered = registeredHere.find((project) => isSameFolder(project.rootPath, rootPath));
+    const registered = findSameFolder(registeredHere, (project) => asString(project.rootPath), rootPath);
     const origin = getGitRemote(rootPath) ?? asString(registered?.gitOriginUrl);
     const accountProjectId = asString(registered?.accountProjectId);
     return {
@@ -140,7 +141,7 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
   const registered = registeredHere.filter((project) => project.exists !== false && asString(project.rootPath) && asString(project.projectId));
   const byId = registered.find((project) => project.projectId === named);
   if (byId) return ofFolder(byId.rootPath as string, byId.projectId as string);
-  const byPath = registered.find((project) => isSameFolder(project.rootPath, named));
+  const byPath = findSameFolder(registered, (project) => asString(project.rootPath), named);
   const byName = registered.filter((project) => asString(project.displayName)?.toLowerCase() === named.toLowerCase());
   if (!byPath && byName.length > 1) {
     throw new CliUsageError(`"${named}" names ${byName.length} projects on this machine. Pass a project id: ${byName.map((project) => `${String(project.projectId)} (${String(project.rootPath)})`).join(", ")}.`);
@@ -153,27 +154,8 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
   };
 }
 
-/** One folder of this machine however it is spelled: the registry keeps the real path, a shell can stand in a symlink. */
-function isSameFolder(registered: unknown, folder: string): boolean {
-  return typeof registered === "string"
-    && (pathsEqual(registered, folder) || pathsEqual(realpathIfExists(registered), realpathIfExists(folder)));
-}
-
 /** The shape of a project id. Another machine sends its own, and it goes into a command run here. */
-const PROJECT_ID = /^[\w.-]{1,128}$/;
-
-/** Characters cmd.exe or PowerShell acts on, even inside quotes of the other one. */
-const WINDOWS_SHELL_SYNTAX = /[&|<>^%$`"'();!{}\r\n]/;
-
-/**
- * `flag value` for a command a person or an agent runs here, or null when no
- * quoting is safe: on Windows the shell is not known, and cmd.exe and
- * PowerShell quote in different ways.
- */
-function commandFlag(flag: string, value: string): string | null {
-  if (process.platform === "win32" && WINDOWS_SHELL_SYNTAX.test(value)) return null;
-  return `${flag} ${quoteShellArg(value, { platform: process.platform })}`;
-}
+const PROJECT_ID = /^\w[\w.-]{0,127}$/;
 
 /** The chat a row is about, so a chat two folders both list shows once. */
 function listRowId(row: JsonObject): string | null {
@@ -243,8 +225,8 @@ export async function executePlanOnAllMachines(
     ? localSide(options, registeredHere)
     : { folder: { rootPath: resolveRoots(options).projectRoot, projectId: null }, repository: { identities: new Set(), accountProjectIds: new Set() }, oneFolder: true };
   const named = perProject ? options.machineProject?.trim() || null : null;
-  const isThisFolder = (rootPath: unknown): boolean => here.folder !== null && isSameFolder(rootPath, here.folder.rootPath);
-  const projectHere = registeredHere.find((project) => isThisFolder(project.rootPath));
+  const isThisFolder = (rootPath: unknown): boolean => here.folder !== null && sameFolder(asString(rootPath), here.folder.rootPath);
+  const projectHere = here.folder ? findSameFolder(registeredHere, (project) => asString(project.rootPath), here.folder.rootPath) : null;
   // A folder here stands for the project the command names, so another machine
   // is asked for the same repository. With none here, it gets the name itself.
   const single: GlobalOptions = {
@@ -297,11 +279,17 @@ export async function executePlanOnAllMachines(
   const nameHere = !perProject || !here.folder ? null
     : asString(projectHere?.displayName) ?? path.basename(here.folder.rootPath);
   const clonesHere = here.folder ? checkoutsOn(registeredHere).filter((checkout) => !isThisFolder(checkout.rootPath)) : [];
-  // The project's id, not its path: a Windows path needs quotes that differ by shell.
-  const throughProject = (projectId: string) => (command: string): string | null => {
-    const project = commandFlag("--project-root", projectId);
+  // An answer runs in the shell's folder. When the command named a folder
+  // (`--project-root <path>`), that can be another repository's, so the answer
+  // names it too.
+  const folderNamed = perProject && options.projectRoot != null;
+  // The project's id where there is one: a Windows path can need quotes that differ by shell.
+  const throughProject = (selector: string) => (command: string): string | null => {
+    const project = commandFlag("--project-root", selector);
     return project && command.replace(/^daex /, () => `daex ${project} `);
   };
+  const answersHere = here.folder?.projectId
+    ?? (folderNamed ? asString(projectHere?.projectId) ?? here.folder?.rootPath ?? null : null);
   if (!here.folder && !projectsUnread) {
     process.stderr.write(`daex: this machine has no folder of ${named}. Showing the other machines.\n`);
   }
@@ -312,7 +300,7 @@ export async function executePlanOnAllMachines(
       executePlan(plan, single).then(
         (value) => {
           keepReportExtras(value, localName, true);
-          return tag(rowsOfListValue(kind, value), localName, nameHere, here.folder?.projectId ? throughProject(here.folder.projectId) : null);
+          return tag(rowsOfListValue(kind, value), localName, nameHere, answersHere ? throughProject(answersHere) : null);
         },
         (error): JsonObject[] => [{
           [MACHINE_ROW_KEY]: localName,
@@ -365,10 +353,14 @@ export async function executePlanOnAllMachines(
             keepReportExtras(value, name, false);
             // `--machine` gets the key: two computers can share a display name.
             // A named project stays named: the answer runs in this folder, which can be another repository's.
-            const projectThere = projectId ?? (named ? routed?.projectId ?? named : null);
+            const projectThere = projectId ?? (named || folderNamed ? routed?.projectId ?? named : null);
             const target = [commandFlag("--machine", selector), ...(projectThere ? [commandFlag("--machine-project", projectThere)] : [])];
-            return tag(rowsOfListValue(kind, value), name, label, (command) =>
-              target.includes(null) ? null : [command, ...target].join(" "));
+            // It answered, but its roster row names no folder: this machine's folder routes the answer too.
+            const throughHere = !projectThere && folderNamed && here.folder ? throughProject(here.folder.rootPath) : null;
+            return tag(rowsOfListValue(kind, value), name, label, (command) => {
+              const routedCommand = throughHere ? throughHere(command) : command;
+              return routedCommand === null || target.includes(null) ? null : [routedCommand, ...target].join(" ");
+            });
           } catch (error) {
             return [{
               [MACHINE_ROW_KEY]: name,

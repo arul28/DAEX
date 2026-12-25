@@ -20,7 +20,6 @@ import type { ExportHistoryResult, GitConflictState, LaneSummary, OpenProjectBin
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { useAppStore } from "../../state/appStore";
 import {
-  checkoutGroupNames,
   foreignLaneKey,
   machineBlockedReason,
   personMachineCount,
@@ -269,7 +268,6 @@ export function TimelineToolbar({
       }];
     }
     const groups: HistoryLanePickerGroup[] = [];
-    const groupNames = checkoutGroupNames(allMachineLanes.machines);
     for (const machine of allMachineLanes.machines) {
       const options = allMachineLanes.lanes
         .filter((row) => row.machineId === machine.machineId)
@@ -277,7 +275,7 @@ export function TimelineToolbar({
       if (options.length === 0) continue;
       const group: HistoryLanePickerGroup = {
         key: machine.machineId,
-        machineName: machineLabelFor({ machineId: machine.machineId, binding: machine.binding, name: groupNames.get(machine.machineId) ?? machine.machineName }),
+        machineName: machineLabelFor({ machineId: machine.machineId, binding: machine.binding, name: machine.checkoutLabel }),
         // A resting ADE Cloud lane reads from the account, so it is never blocked.
         disabledReason: machine.isActiveBinding || isAccountAnsweredPin(machine.pin) ? null : machineBlockedReason(machine),
         options,

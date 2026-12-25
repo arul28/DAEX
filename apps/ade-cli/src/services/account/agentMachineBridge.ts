@@ -191,7 +191,7 @@ export type AgentMachineRosterEntry = {
     catalogVisibility?: "recent" | "system";
     exists?: boolean;
     isMain?: boolean;
-    /** A Git worktree of another checkout there, not a checkout of its own. */
+    /** A Git worktree of another checkout there, not a checkout of its own. False: that machine looked. */
     isWorktree?: boolean;
     /** The account project the folder is a copy of: it joins two folders of a renamed repository. */
     accountProjectId?: string;
@@ -477,7 +477,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       if (worktree) {
         throw new Error(
           `${machineName(machine)} has this repository (${origin}) only as a Git worktree, ${worktree.rootPath}. `
-          + `Open its main folder in ${BRAND.NAME} there, or pass --project ${worktree.projectId} to use the worktree.`,
+          + `Pass --project ${worktree.projectId} to use the worktree. ${CLONE_HINT}`,
         );
       }
       throw new Error(
@@ -1086,7 +1086,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
             ...(record.catalogVisibility ? { catalogVisibility: record.catalogVisibility } : {}),
             ...(record.exists !== undefined ? { exists: record.exists } : {}),
             ...(record.isMain ? { isMain: true } : {}),
-            ...(record.isWorktree ? { isWorktree: true } : {}),
+            ...(record.isWorktree !== undefined ? { isWorktree: record.isWorktree } : {}),
             ...(record.accountProjectId ? { accountProjectId: record.accountProjectId } : {}),
           })),
         };

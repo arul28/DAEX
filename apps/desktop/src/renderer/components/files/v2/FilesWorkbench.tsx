@@ -65,7 +65,6 @@ import { StatusBar } from "./StatusBar";
 import { WarmEmptyState } from "./WarmEmptyState";
 import { WorkspacePicker, type WorkspacePickerMachineGroup } from "./WorkspacePicker";
 import {
-  checkoutGroupNames,
   machineBlockedReason,
   machineChipFor,
   personMachineCount,
@@ -762,7 +761,6 @@ function FilesWorkbenchOnCopy({
     // computer (`targets`). An asleep lane opens from its chat, which wakes it.
     let cloudGroup: WorkspacePickerMachineGroup | null = null;
     const asleepCloudLanes: WorkspacePickerMachineGroup["lanes"] = [];
-    const groupNames = checkoutGroupNames(allMachineLanes.machines);
     for (const machine of allMachineLanes.machines) {
       if (machine.machineId === currentMachineId) continue;
       const lanes = allMachineLanes.lanes.filter(
@@ -772,7 +770,7 @@ function FilesWorkbenchOnCopy({
       const options = () => lanes.map((row) => {
         const value = `lane-on-machine:${targets.size}`;
         targets.set(value, { machineId: machine.machineId, laneId: row.lane.id });
-        return { value, name: row.lane.name, branchRef: row.lane.branchRef ?? null };
+        return { value, name: row.lane.name, laneType: row.lane.laneType, branchRef: row.lane.branchRef ?? null };
       });
       if (machine.isAdeCloud) {
         if (!machine.online || !machine.routable) {
@@ -787,7 +785,7 @@ function FilesWorkbenchOnCopy({
         continue;
       }
       groups.push({
-        machine: { ...machineChipFor(machine), machineName: groupNames.get(machine.machineId) ?? machine.machineName },
+        machine: { ...machineChipFor(machine), machineName: machine.checkoutLabel },
         disabledReason: machineBlockedReason(machine),
         lanes: options(),
       });

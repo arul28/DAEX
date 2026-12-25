@@ -56,15 +56,17 @@ daex usage limits --all-machines --text
   `--all-machines` reports each failing machine as a row.
 - `--all-machines` reads every clone of this repo on each machine, never a Git
   worktree registered beside it (`repositoryCheckouts` in `cliAllMachines.ts`),
-  a session id once per machine. A second
-  clone's rows name its folder; commands without `--machine-project` still go
-  to the main copy.
+  a session id once per machine. A second clone's rows name its folder.
 - `--all-machines` with `--project-root <project id|owner/name>` (or
   `--machine-project`) reads that project's folders here too, never the current
   folder's (`localSide`). With no folder of it here, only the other machines are
   read, and stderr says so.
-- A Git worktree registered as a project is used only when named by its own id,
-  path or name. A machine that has nothing else is told apart in the refusal.
+- `--machine` without `--machine-project` goes to one folder there: the
+  repository's main one, else the one a person opened last (`pickLiveCheckout`).
+- A Git worktree registered as a project is used only when a command names it by
+  its own id, path or name. When a machine has the repository only as a worktree,
+  the command is refused with the worktree's path and id, and `--clone` makes a
+  real copy there.
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets

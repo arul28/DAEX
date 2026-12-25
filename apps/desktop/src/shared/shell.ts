@@ -57,6 +57,32 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
   return `"${arg.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
+/**
+ * An id that goes into a suggested command as it is. It can come from another
+ * computer, and a person or an agent pastes the command into a shell this app
+ * does not know: no spaces or quotes, nothing a shell acts on, and never a
+ * leading dash, which would read as a flag.
+ */
+const COMMAND_ID = /^\w[\w.:/@+-]{0,255}$/;
+
+export function isCommandId(value: string): boolean {
+  return COMMAND_ID.test(value);
+}
+
+/** Characters cmd.exe or PowerShell acts on, even inside quotes of the other one. */
+const WINDOWS_SHELL_SYNTAX = /[&|<>^%$`"'();!{}\r\n]/;
+
+/**
+ * `flag value` for a command a person or an agent runs, or null when nothing
+ * makes the value safe: it would read as a flag, or it needs quotes on Windows,
+ * where the shell is not known and cmd.exe and PowerShell quote in different ways.
+ */
+export function commandFlag(flag: string, value: string, platform: ShellPlatform = currentShellPlatform()): string | null {
+  if (!value || value.startsWith("-")) return null;
+  if (isWindowsPlatform(platform) && WINDOWS_SHELL_SYNTAX.test(value)) return null;
+  return `${flag} ${quoteShellArg(value, { platform })}`;
+}
+
 /** Join an array of command args into a shell-safe command line. */
 export function commandArrayToLine(command: string[], options: { platform?: ShellPlatform } = {}): string {
   if (!command.length) return "";

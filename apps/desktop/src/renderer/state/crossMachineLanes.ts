@@ -641,7 +641,7 @@ type RetainedCrossMachineSlices = {
   pendingMachineIds: Set<string> | null;
   /** Derived array & lookup indices, replaced only when `machinesById` actually mutates. */
   slices: readonly CrossMachineMachineLanes[];
-  byBindingKey: Map<string, CrossMachineMachineLanes>;
+  byBindingKey: BindingKeyMap<CrossMachineMachineLanes>;
   laneIdBySessionId: Map<string, string>;
   /** Last root store references reconciled into this slot for O(1) idempotent reads. */
   lastLive: Record<string, CrossMachineMachineLanes> | null;
@@ -687,7 +687,7 @@ function emptyRetainedSlices(
     machinesById: new Map(),
     pendingMachineIds: null,
     slices: EMPTY_RETAINED_SLICES,
-    byBindingKey: new Map(),
+    byBindingKey: new BindingKeyMap(),
     laneIdBySessionId: new Map(),
     lastLive: null,
     lastIntended: null,
@@ -1105,7 +1105,7 @@ export function useForeignSessionLaneId(
  */
 export function usePinTargetsTab(pin: { key: string } | null | undefined): boolean {
   const key = pin?.key ?? null;
-  return useAppStore((state) => key == null || key === state.projectBinding?.key);
+  return useAppStore((state) => key == null || sameBindingKey(key, state.projectBinding?.key));
 }
 
 /**
@@ -1133,7 +1133,7 @@ export function useLanesForPin(
   const entryLanes = usePinnedMachineSlice(pinKey, (entry) => entry.lanes);
   // A pin that names the tab's own copy reads the tab's live lane list.
   const tabLanes = useAppStore((state) =>
-    (pinKey && pinKey === state.projectBinding?.key ? state.lanes : null));
+    (sameBindingKey(pinKey, state.projectBinding?.key) ? state.lanes : null));
   const cachedLanes = useAppStore((state) =>
     (pinCacheKey ? state.laneCacheByProject[pinCacheKey]?.lanes ?? null : null));
   if (!pinKey) return null;
@@ -1168,7 +1168,7 @@ export function readMachineRowsForPin(
   if (!pin) return { lanes: null, sessions: null };
   const entry = machineEntryForBinding(rootAppStoreApi.getState(), pin);
   return {
-    lanes: (pin.key === tabState.projectBinding?.key ? tabState.lanes : null)
+    lanes: (sameBindingKey(pin.key, tabState.projectBinding?.key) ? tabState.lanes : null)
       ?? entry?.lanes
       ?? tabState.laneCacheByProject[laneCacheKeyForPin(pin)]?.lanes
       ?? EMPTY_LANES,
@@ -3410,7 +3410,7 @@ async function readUnionSlot(slotId: string, generation: number): Promise<void> 
 }
 
 /** The copies whose event feeds the union holds: every slot it reads, but the tab's own copy (`retargetTabFeed`). */
-function wantedSessionFeeds(targets: readonly UnionReadTarget[]): Map<string, { slotId: string; binding: OpenProjectBinding }> {
+function wantedSessionFeeds(targets: readonly UnionReadTarget[]): BindingKeyMap<{ slotId: string; binding: OpenProjectBinding }> {
   const wanted = new BindingKeyMap<{ slotId: string; binding: OpenProjectBinding }>();
   if (runtime.refCount === 0) return wanted;
   for (const target of targets) {

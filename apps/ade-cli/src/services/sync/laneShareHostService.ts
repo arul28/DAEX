@@ -487,9 +487,21 @@ export function createLaneShareHostService(options: {
   };
   const refuseGrantOfAnotherClone = (grantId: string, laneId: string, projectLabel: string | null): void => {
     if (!holdsGrant(grantId, laneId, projectLabel)) {
-      throw new LaneShareHostError("not_found", "That lane isn't in this project.");
+      throw new LaneShareHostError("not_found", options.store.laneState(laneId) === "missing"
+        ? "That lane isn't in this project. If it was deleted, remove the share in Settings › Sharing."
+        : "That lane isn't in this project.");
     }
   };
+  /**
+   * Shares this checkout held and closed, whose revoke did not reach the
+   * directory. Once the lane is deleted nothing stored tells such a share from
+   * another clone's, so only what this process closed itself counts: another
+   * clone's live share is never in here. After a restart the account revoke of
+   * Settings › Sharing ends it; its guest is already out.
+   */
+  const closedHereUnrevoked = new Set<string>();
+  const isLeftoverOfThisCheckout = (grantId: string, projectLabel: string | null): boolean =>
+    closedHereUnrevoked.has(grantId) && sameProjectLabel(projectLabel, options.getProjectLabel());
 
   /** Throws unless `laneId` is an active, readable lane of this computer. */
   const assertShareableLane = (laneId: string): void => {
@@ -669,6 +681,8 @@ export function createLaneShareHostService(options: {
       const heldHere = (grant: Record<string, unknown>): boolean => isOwnGrant(grant, machineKey, repoKey)
         // An older directory row with no lane has nothing to place it by.
         && (typeof grant.laneId !== "string" || !grant.laneId || holdsGrant(grant.id as string, grant.laneId, str(grant.projectLabel)));
+      const leftoverHere = (grant: Record<string, unknown>): boolean =>
+        isOwnGrant(grant, machineKey, repoKey) && isLeftoverOfThisCheckout(grant.id as string, str(grant.projectLabel));
       const unadoptedLinkGrant = grants.some((grant) => grant.origin === "link"
         && grant.state === "active"
         && heldHere(grant)
@@ -704,7 +718,7 @@ export function createLaneShareHostService(options: {
         // A final grant's rights and records go (kept until the grant is final).
         let record = options.store.get(grantId);
         if (record && !live) options.store.delete(grantId);
-        if (!heldHere(grant)) {
+        if (!heldHere(grant) && !leftoverHere(grant)) {
           shares.push({
             ...base,
             local: false,
@@ -819,13 +833,16 @@ export function createLaneShareHostService(options: {
      * of another computer of the account; an agent only a share of this
      * machine and project. A share of another clone on this machine is refused
      * for both: that clone closes its guest at once, and from here the guest
-     * would stay connected until that clone's next grant read.
+     * would stay connected until that clone's next grant read. A share this
+     * checkout closed itself, when its lane was deleted but the directory did
+     * not answer, can be revoked again (`closedHereUnrevoked`).
      */
     async revoke(args: { grantId?: unknown; laneId?: unknown; receiverEmail?: unknown }, caller: LaneShareCaller) {
       const grantId = args.grantId === undefined || args.grantId === null || args.grantId === ""
         ? grantIdForEmail(args.laneId, args.receiverEmail)
         : cleanGrantId(args.grantId);
       const stored = options.store.get(grantId);
+      let held = stored !== null;
       if (stored) {
         // Older versions stored rights for another clone's lane too.
         refuseGrantOfAnotherClone(grantId, stored.laneId, null);
@@ -836,8 +853,10 @@ export function createLaneShareHostService(options: {
           options.logger?.warn("lane_share.host_revoke_grant_read_failed", { grantId, code: (error as LaneShareHostError).code ?? null });
           return null;
         });
-        if (grant) refuseGrantOfAnotherClone(grantId, grant.laneId, grant.projectLabel);
-        else if (caller !== "person") throw new LaneShareHostError("not_found", "This computer has no live lane share with that id.");
+        held = grant !== null;
+        if (grant) {
+          if (!isLeftoverOfThisCheckout(grantId, grant.projectLabel)) refuseGrantOfAnotherClone(grantId, grant.laneId, grant.projectLabel);
+        } else if (caller !== "person") throw new LaneShareHostError("not_found", "This computer has no live lane share with that id.");
       }
       const laneId = options.store.get(grantId)?.laneId ?? null;
       // No await before this line and the close: no hello or action of the
@@ -850,8 +869,10 @@ export function createLaneShareHostService(options: {
       let directoryMessage: string | null = null;
       try {
         await request("POST", `/lane-shares/${encodeURIComponent(grantId)}/revoke`);
+        closedHereUnrevoked.delete(grantId);
       } catch (error) {
         directoryRevoked = false;
+        if (held) closedHereUnrevoked.add(grantId);
         directoryMessage = "The share is closed on this computer, but the account directory did not record the revoke "
           + `(${error instanceof Error ? error.message : String(error)}). Revoke it again to finish.`;
         options.logger?.warn("lane_share.host_revoke_directory_failed", { grantId, code: (error as LaneShareHostError).code ?? null });
@@ -957,6 +978,7 @@ export function createLaneShareHostService(options: {
           ended += 1;
         } catch (error) {
           // Closed here already, and the lane is gone; the owner's list shows the grant until a revoke reaches the directory.
+          closedHereUnrevoked.add(record.grantId);
           options.logger?.warn("lane_share.host_end_lane_directory_failed", {
             grantId: record.grantId,
             code: (error as LaneShareHostError).code ?? null,

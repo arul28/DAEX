@@ -56,7 +56,7 @@ import {
   getSharedAccountDirectoryBaseUrl,
 } from "./sharedAccountAuthService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
+import { worktreeParentOf } from "../../../../desktop/src/shared/linkedWorktree";
 
 /** Opening a route, including one re-pair. */
 const CONNECT_BUDGET_MS = 25_000;
@@ -99,7 +99,7 @@ export type RemoteProjectRecord = {
   isMain?: boolean;
   /** The project's CTO lives in this folder (`pickCtoCheckout`). */
   holdsCto?: boolean;
-  /** The folder is a Git worktree of another checkout there, not a checkout of its own; absent from older brains. */
+  /** The folder is a Git worktree of another checkout there, not a checkout of its own. False: that machine looked. */
   isWorktree?: boolean;
 };
 
@@ -261,8 +261,8 @@ export function coerceProjects(value: unknown): RemoteProjectRecord[] {
         : {}),
       ...(entry.isMain === true ? { isMain: true } : {}),
       ...(entry.holdsCto === true ? { holdsCto: true } : {}),
-      // An older brain does not say; a lane folder's path still does.
-      ...(isRecord(entry.worktreeOf) || worktreeParentFromPath(rootPath) ? { isWorktree: true } : {}),
+      ...(worktreeParentOf({ rootPath, worktreeOf: entry.worktreeOf }) ? { isWorktree: true }
+        : entry.worktreeOf === null ? { isWorktree: false } : {}),
     }];
   });
 }

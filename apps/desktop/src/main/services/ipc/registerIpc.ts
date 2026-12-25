@@ -273,7 +273,6 @@ import {
   readGitOriginUrlFromConfigOrGit,
   toShallowRecentProjectSummary,
 } from "../projects/recentProjectSummary";
-import { worktreeParentFromPath } from "../../../shared/linkedWorktree";
 import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
 import { parseAttentionItem } from "../attention/attentionItemRouting";
 import { computerGoneByOwnRead, readSavedChatAccount, type SavedChatAccountRead } from "../../../shared/savedChatRoute";
@@ -5028,8 +5027,7 @@ export function registerIpc({
       .filter((record) => record.catalogVisibility !== "system" && record.exists !== false)
       .map((record): RecentProjectSummary => {
         // A worktree registered as a project is not a checkout of its own, as in
-        // the recents. A brain older than this app does not say: a lane's path does.
-        const worktreeOf = record.worktreeOf ?? worktreeParentFromPath(record.rootPath);
+        // the recents (`worktreeParentOf` in `coerceProjects` settled it).
         return {
           rootPath: record.rootPath,
           displayName: record.displayName,
@@ -5039,7 +5037,7 @@ export function registerIpc({
           gitOriginUrl: record.gitOriginUrl ?? null,
           ...(record.isMain ? { isMain: true } : {}),
           ...(record.holdsCto ? { holdsCto: true } : {}),
-          ...(worktreeOf ? { worktreeOf } : {}),
+          ...(record.worktreeOf ? { worktreeOf: record.worktreeOf } : {}),
         };
       });
   });

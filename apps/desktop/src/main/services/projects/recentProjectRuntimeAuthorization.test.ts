@@ -181,7 +181,14 @@ describe("authorizeRecentProjectRuntimeRoot", () => {
       setOrigin("https://github.com/arul28/ade.git");
       expect(authorize()).toBe(root);
       setOrigin("https://github.com/arul28/another-repository.git");
-      expect(authorize()).toBeNull();
+      // Git is not asked again for every call: its answer stands a few seconds.
+      expect(authorize()).toBe(root);
+      const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_001);
+      try {
+        expect(authorize()).toBeNull();
+      } finally {
+        later.mockRestore();
+      }
     });
 
     // arul28/ADE became arul28/DAEX: this machine holds a checkout on each

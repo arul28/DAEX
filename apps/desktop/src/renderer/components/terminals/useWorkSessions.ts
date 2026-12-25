@@ -15,7 +15,7 @@ import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
-import { BindingKeyMap } from "../../lib/pathUtils";
+import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
@@ -1120,7 +1120,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const launchPins = useMemo(() => {
     const pins = new Map<string, OpenProjectBinding>();
     for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
-      if (!binding || !snapshot.sessionId || binding.key === activeBindingKey) continue;
+      if (!binding || !snapshot.sessionId || sameBindingKey(binding.key, activeBindingKey)) continue;
       if (bridgeRetired && !isChatLaunchPending(snapshot)) continue;
       pins.set(snapshot.sessionId, binding);
     }
@@ -1131,7 +1131,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
-  const ownSessionIds = useOwnSessionIds(hostSessions);
+  /** The project whose rows `hostSessions` holds (set where they are seeded). */
+  const hostSessionsKeyRef = useRef<string | null>(null);
+  const hostSessionIds = useOwnSessionIds(hostSessions);
+  // Right after a project switch the rows are still the last project's, and
+  // none of them is this tab's own.
+  const ownSessionIds = hostSessionsKeyRef.current === projectStateKey ? hostSessionIds : null;
   // The router reads bindings only, so it takes the raw slices and does not
   // re-derive for a pending settle or snooze.
   const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins, ownSessionIds);
@@ -1326,8 +1331,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // The project the rows belong to by its state key: the binding key on a tab
   // on another machine, so two copies of one repository never share rows.
   const projectStateKeyRef = useRef<string | null>(projectStateKey);
-  /** The project whose rows `hostSessions` holds (set where they are seeded). */
-  const hostSessionsKeyRef = useRef<string | null>(null);
   const laneRecoveryRefreshKeyRef = useRef<string | null>(null);
   const isWorkRoute = active && (location.pathname === "/work" || location.pathname.startsWith("/work/"));
   // Read by a request that answers later (`hiddenChatRedirect`).
@@ -2033,7 +2036,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         const expiresAtMs = Date.now() + PENDING_PIN_TTL_MS;
         const foreignByPinKey = new Map<string, { pin: OpenProjectBinding; ids: Set<string> }>();
         for (const { session, pin } of rows) {
-          if (!pin || pin.key === tabPinKey) {
+          if (!pin || sameBindingKey(pin.key, tabPinKey)) {
             // This tab's machine: held over the host roster's reads below.
             pendingPinsRef.current.set(session.id, { pinned: value, expiresAtMs });
             const hydratedRow = hydratedLocalSessionsRef.current.get(session.id);
@@ -3045,7 +3048,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null });
     const targetPin = resolvedHintPin ?? activePin;
     if (!targetPin) return Promise.resolve(null);
-    const isForeignTarget = targetPin.key !== activePin?.key;
+    const isForeignTarget = !sameBindingKey(targetPin.key, activePin?.key);
     // When no explicit binding or lane hint resolved the owner, fall back to
     // probing online foreign machines if the active checkout returns null.
     const shouldProbeForeignFallback = !resolvedHintPin;
@@ -3079,7 +3082,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         }
         const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
           .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
-            slice.online === true && slice.binding != null && slice.binding.key !== targetPin.key,
+            slice.online === true && slice.binding != null && !sameBindingKey(slice.binding.key, targetPin.key),
           )
           .map((slice) => slice.binding);
         const candidates: Array<{ pin: OpenProjectBinding; foreign: boolean }> = [
@@ -4497,7 +4500,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // active roster's ids as claimed, so the same row is suppressed from the
       // foreign lane group where it does belong.
       const runtimePin = args.pin ?? null;
-      const belongsToActiveBinding = !runtimePin || runtimePin.key === activeBindingKey;
+      const belongsToActiveBinding = !runtimePin || sameBindingKey(runtimePin.key, activeBindingKey);
       if (belongsToActiveBinding) {
         pendingOptimisticSessionsRef.current.set(result.sessionId, {
           session: optimisticSession,
@@ -4570,7 +4573,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         runtimePin,
       );
       if (!canMutatePinnedProjectUi(runtimePin)) return;
-      const belongsToActiveBinding = !runtimePin || runtimePin.key === activeBindingKey;
+      const belongsToActiveBinding = !runtimePin || sameBindingKey(runtimePin.key, activeBindingKey);
       invalidateSessionListCache();
       if (result.kind === "cli") {
         const startedAt = new Date().toISOString();

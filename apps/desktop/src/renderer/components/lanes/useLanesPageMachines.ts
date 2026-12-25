@@ -5,12 +5,12 @@ import { rootAppStoreApi } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import {
   buildLaneMachineFilterEntries,
-  checkoutGroupNames,
   createLaneMachineRouter,
   foreignLaneKey,
   laneFilterEntryId,
   machineBlockedReason,
   machineChipFor,
+  personMachineCount,
   shouldShowMachineChips,
   useAllMachineLanes,
   type MachineChipModel,
@@ -18,7 +18,7 @@ import {
 } from "../../state/laneMachineRouting";
 import { LANES_MACHINE_FILTER_ALL } from "../../state/laneMachineFilterIds";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
-import { machineIdOfSlot, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachine";
 import { machineIsCloudResting } from "../../state/cloudRestingRows";
@@ -266,6 +266,7 @@ export function useLanesPageMachines({
           lane,
           machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID,
           machineName: ADE_CLOUD_NAME,
+          checkoutLabel: ADE_CLOUD_NAME,
           online: false,
           isThisMachine: false,
           isActiveBinding: false,
@@ -368,7 +369,7 @@ export function useLanesPageMachines({
   const machineCount = useMemo(() => {
     // Two checkouts of one computer are that one computer.
     const own = liveMachines.filter((machine) => !isCloudMachine(machine));
-    return new Set(own.map((machine) => machineIdOfSlot(machine.machineId))).size
+    return personMachineCount(own)
       + (own.length < liveMachines.length || hasDeletedCloudLanes ? 1 : 0);
   }, [hasDeletedCloudLanes, isCloudMachine, liveMachines]);
   const multiMachine = shouldShowMachineChips(machineCount);
@@ -443,7 +444,6 @@ export function useLanesPageMachines({
   const machineChipCacheRef = useRef(new Map<string, MachineChipModel>());
   const machineByLaneId = useMemo(() => {
     if (!multiMachine && liveMachines.length < 2) return undefined;
-    const groupNames = checkoutGroupNames(liveMachines);
     const prevChips = machineChipCacheRef.current;
     const byMachineId = new Map<string, MachineChipModel>();
     for (const machine of liveMachines) {
@@ -451,10 +451,9 @@ export function useLanesPageMachines({
       const hasStale = staleUpdatedAtByMachineId.has(chip.machineId);
       const staleUpdatedAtMs = hasStale ? (staleUpdatedAtByMachineId.get(chip.machineId) ?? null) : undefined;
       const online = chip.online || restingMachineIds.has(chip.machineId);
-      const groupName = groupNames.get(chip.machineId) ?? chip.machineName;
       const machineName = chip.isThisMachine
-        ? groupName
-        : cloudMachineLabel({ machineId: chip.machineId, name: groupName });
+        ? machine.checkoutLabel
+        : cloudMachineLabel({ machineId: chip.machineId, name: machine.checkoutLabel });
       const prev = prevChips.get(machine.machineId);
       const nextChip: MachineChipModel = prev
         && prev.machineId === chip.machineId

@@ -133,15 +133,6 @@ export function isReallyInside(candidate: string, parent: string): boolean {
   return isPathInside(realLocation(candidate), realLocation(parent));
 }
 
-/**
- * {@link pathsEqual} by where both paths really are: a link, a junction or a
- * mapped Windows drive names the folder it leads to. The disk is read only when
- * the spellings differ.
- */
-export function isReallySamePath(a: string, b: string): boolean {
-  return pathsEqual(path.resolve(a), path.resolve(b)) || pathsEqual(realLocation(a), realLocation(b));
-}
-
 function realLocation(target: string): string {
   const resolved = path.resolve(target);
   const realpath = fs.realpathSync.native ?? fs.realpathSync;

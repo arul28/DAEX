@@ -15,7 +15,7 @@ import { formatBytes } from "../../../../shared/formatting";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { plainErrorText } from "../../../lib/plainError";
-import { checkoutGroupNames, useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
+import { useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
 import { showToast } from "../../app/toast/toastStore";
 import { Dialog, type DialogAction } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
@@ -103,9 +103,8 @@ export function CopyToResourceDialog() {
 
   const groupedByMachine = useMemo<MachineDestinationGroup[]>(() => {
     const groups: MachineDestinationGroup[] = [];
-    const groupNames = checkoutGroupNames(allMachineLanes.machines);
     for (const machine of allMachineLanes.machines) {
-      const machineName = groupNames.get(machine.machineId) ?? machine.machineName;
+      const machineName = machine.checkoutLabel;
       const binding = machine.binding ?? machine.pin ?? null;
       const disabledReason = disabledReasonForMachine(machine);
       const machineLanes = allMachineLanes.lanesByMachineId.get(machine.machineId) ?? [];

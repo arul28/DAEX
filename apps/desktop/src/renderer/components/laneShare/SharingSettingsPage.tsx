@@ -76,7 +76,7 @@ import {
   withdrawOutgoingRequestWithToast,
 } from "./guest/laneShareGuestStore";
 import { openLaneShare } from "./guest/laneShareOpen";
-import { ownSharesAcrossCheckouts, siblingCheckoutPins, useLaneShareTopology, type OwnedShares } from "./laneShareRoutes";
+import { ownSharesAcrossCheckouts, ownSharesHere, siblingCheckoutPins, useLaneShareTopology, type OwnedShares } from "./laneShareRoutes";
 import { RequestsForYou, type RequestsSummary } from "./SharingRequestsSection";
 import "./sharingSettings.css";
 
@@ -231,6 +231,8 @@ type ReceivedSummary = {
   signedOut: boolean;
 };
 
+const NO_OWNERS: OwnedShares["owners"] = new Map();
+
 // ── Lanes you shared ─────────────────────────────────────────────────────
 
 function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: GivenSummary) => void; reloadNonce?: number }) {
@@ -241,13 +243,14 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
   const revokePending = useLaneShareStore((s) => s.revokePending);
   const { machines } = useAccountMachines(true);
   const machineNames = React.useMemo(() => new Map(machines.map((machine) => [machine.machineKey, machine.name])), [machines]);
-  const [state, setState] = React.useState<ListState<LaneShareGivenEntry[]>>({ status: "loading", data: null, problem: null });
+  const [state, setState] = React.useState<ListState<OwnedShares>>({ status: "loading", data: null, problem: null });
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
 
   // Which checkout holds each share: this tab's, or another clone of it on the
-  // same computer. That one's runtime makes the change.
-  const [owners, setOwners] = React.useState<OwnedShares["owners"]>(() => new Map());
+  // same computer. That one's runtime makes the change. Kept with the list, so
+  // a row is never on screen without its owner.
+  const owners = state.data?.owners ?? NO_OWNERS;
   const topology = useLaneShareTopology(pin);
   const topologyRef = React.useRef(topology);
   topologyRef.current = topology;
@@ -267,13 +270,11 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
     const listPin = active ? pinRef.current : null;
     const show = async (shares: LaneShareGivenEntry[]) => {
       // The first list shows at once; the other checkouts answer after it.
-      setState((current) => (current.data ? current : { status: "ready", data: shares, problem: null }));
-      const owned = listPin
-        ? await ownSharesAcrossCheckouts(listPin, shares, topologyRef.current)
-        : { shares, owners: new Map() };
+      const here = ownSharesHere(shares, listPin);
+      setState((current) => (current.data ? current : { status: "ready", data: here, problem: null }));
+      const owned = listPin ? await ownSharesAcrossCheckouts(listPin, shares, topologyRef.current) : here;
       if (seq !== loadSeq.current) return;
-      setOwners(owned.owners);
-      setState({ status: "ready", data: owned.shares, problem: null });
+      setState({ status: "ready", data: owned, problem: null });
     };
     if (listPin?.kind === "local") {
       try {
@@ -351,7 +352,7 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
 
   const ownerOf = (entry: LaneShareGivenEntry): OpenProjectBinding | null => owners.get(entry.grantId) ?? null;
 
-  const rows = (state.data ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
+  const rows = (state.data?.shares ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
   const liveRows = rows.filter((entry) => isLiveLaneShare(entry) && !laneShareInviteExpired(entry));
   const laneCount = new Set(liveRows.map((entry) => `${entry.machineKey ?? ""}\0${entry.repoKey ?? ""}\0${entry.laneId}`)).size;
   const sharedPeopleCount = peopleCount(liveRows);

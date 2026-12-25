@@ -1,4 +1,4 @@
-import { foldsCase, type ContainmentPlatform } from "./pathCase";
+import { foldsCase, withoutExtendedLengthPrefix, type ContainmentPlatform } from "./pathCase";
 
 /**
  * Path spelling and comparison by string alone, for code with no `node:path`
@@ -112,13 +112,6 @@ export function normalizePath(value: string): string {
   if (!root.length) return normalizedSegments.join("/");
   if (!normalizedSegments.length) return root;
   return root === "/" ? `/${normalizedSegments.join("/")}` : `${root}${root.endsWith("/") ? "" : "/"}${normalizedSegments.join("/")}`;
-}
-
-/** Windows' extended-length prefix gone: `\\?\C:\x` is `C:\x`, and `\\?\UNC\server\share` is `\\server\share`. */
-function withoutExtendedLengthPrefix(value: string): string {
-  return value
-    .replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, "//")
-    .replace(/^[\\/]{2}\?[\\/](?=[A-Za-z]:)/, "");
 }
 
 /**

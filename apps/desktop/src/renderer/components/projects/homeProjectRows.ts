@@ -12,7 +12,7 @@ import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
-import { arePathsEqual, isSystemTempPath, localPathKey, normalizePathForComparison } from "../../lib/pathUtils";
+import { isSystemTempPath, localPathKey, normalizePathForComparison, sameLocalPath } from "../../lib/pathUtils";
 import type { RemovalCopy, RemoveProjectTarget } from "./RemoveProjectDialog";
 import { repoKeyForUrl } from "./projectCopies";
 import {
@@ -153,7 +153,7 @@ function locationsOfCopies(
   const gitOriginUrl = canonicalAccountProjectOrigin(project) ?? undefined;
   const connections = input.sources.connections;
   const openedAt = (rootPath: string): number => {
-    const recent = facts?.recents.find((entry) => entry.kind !== "remote" && arePathsEqual(entry.rootPath, rootPath));
+    const recent = facts?.recents.find((entry) => entry.kind !== "remote" && sameLocalPath(entry.rootPath, rootPath));
     return recent ? ms(recent.lastOpenedAt) : 0;
   };
   return copies.map((copy): RecentProjectLocation => {
@@ -314,7 +314,9 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
   // project's row. A folder with a known origin joins by origin only: it can
   // hold another repository now than the one the account lists at its path.
   const thisMachineKey = input.sources.thisMachine?.machineKey ?? null;
-  const placeKey = (computer: string, rootPath: string) => `${computer}\u0000${normalizePathForComparison(rootPath)}`;
+  // This computer's folders compare by its own case rule; another computer's by the path's shape.
+  const placeKey = (computer: string, rootPath: string) =>
+    `${computer}\u0000${!webMode && computer === thisMachineKey ? localPathKey(rootPath) : normalizePathForComparison(rootPath)}`;
   const projectByPlace = new Map<string, AccountProjectView>();
   for (const project of projects) {
     for (const copy of project.copies) {

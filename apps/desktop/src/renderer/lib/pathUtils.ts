@@ -119,10 +119,29 @@ export function remapPathForRename(filePath: string, oldPath: string, newPath: s
   return `${normalizedNew}${normalizedPath.slice(normalizedOld.length)}`;
 }
 
-/** A map by `OpenProjectBinding.key` that finds one checkout however its folder is spelled. */
-export class BindingKeyMap<V> extends Map<string, V> {
-  override get(key: string): V | undefined { return super.get(bindingComparisonKey(key)); }
-  override has(key: string): boolean { return super.has(bindingComparisonKey(key)); }
-  override set(key: string, value: V): this { return super.set(bindingComparisonKey(key), value); }
-  override delete(key: string): boolean { return super.delete(bindingComparisonKey(key)); }
+/**
+ * A map by `OpenProjectBinding.key` that finds one checkout however its folder
+ * is spelled. Reading it back gives each key as it was last set, never the
+ * folded comparison key, which names no folder on a disk that keeps case.
+ */
+export class BindingKeyMap<V> implements ReadonlyMap<string, V> {
+  readonly #byComparisonKey = new Map<string, [key: string, value: V]>();
+
+  get size(): number { return this.#byComparisonKey.size; }
+  get(key: string): V | undefined { return this.#byComparisonKey.get(bindingComparisonKey(key))?.[1]; }
+  has(key: string): boolean { return this.#byComparisonKey.has(bindingComparisonKey(key)); }
+  set(key: string, value: V): this {
+    this.#byComparisonKey.set(bindingComparisonKey(key), [key, value]);
+    return this;
+  }
+  delete(key: string): boolean { return this.#byComparisonKey.delete(bindingComparisonKey(key)); }
+  clear(): void { this.#byComparisonKey.clear(); }
+
+  entries() { return this.#byComparisonKey.values(); }
+  keys() { return new Map(this.entries()).keys(); }
+  values() { return new Map(this.entries()).values(); }
+  [Symbol.iterator]() { return this.entries(); }
+  forEach(visit: (value: V, key: string, map: ReadonlyMap<string, V>) => void): void {
+    for (const [key, value] of this.entries()) visit(value, key, this);
+  }
 }

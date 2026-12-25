@@ -390,9 +390,10 @@ function resolveProjectMatch(
   if (repoAccountProjectId || repoIdentity) {
     // Same rule as `--machine` calls from the CLI: the live checkout, not the
     // first registry entry, which is often a deleted temp copy of the repo.
-    const joined = pickLiveCheckout(projects.filter((project) =>
+    // A Git worktree registered as a project is no copy of the repository.
+    const joined = pickLiveCheckout(projects.filter((project) => !isLinkedWorktree(project) && (
       (!!repoAccountProjectId && project.accountProjectId === repoAccountProjectId)
-      || (!!repoIdentity && sameRepositoryNow(cachedGitRemoteIdentity(project.gitOriginUrl), repoIdentity)),
+      || (!!repoIdentity && sameRepositoryNow(cachedGitRemoteIdentity(project.gitOriginUrl), repoIdentity))),
     ));
     if (joined) {
       return {
@@ -404,6 +405,7 @@ function resolveProjectMatch(
     }
   }
   const byName = pickLiveCheckout(projects.filter((project) => {
+    if (isLinkedWorktree(project)) return false;
     const nameMatches =
       sameRepoName(project.displayName, repoDisplayName)
       || sameRepoName(pathBaseName(project.rootPath), repoDisplayName);

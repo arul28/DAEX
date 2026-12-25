@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import { gitRemoteIdentity, isSameGitRepository } from "../github/githubSshAlias";
-import { isReallySamePath, pathsEqual } from "../shared/pathCompare";
+import { pathsEqual } from "../shared/pathCompare";
+import { findSameFolder, sameFolder } from "../shared/sameFolder";
 import { readGitOriginUrlFromConfigOrGit } from "./recentProjectSummary";
 import type { RecentProjectSummary } from "../../../shared/types";
 
 /** A local checkout a window may reach: its root and the origin something recorded for it. */
-type RuntimeRootCandidate = { rootPath: string; gitOriginUrl: string | null };
+type RuntimeRootCandidate = { rootPath: string; gitOriginUrl?: string | null };
 
 /**
  * This machine's registered project at a root, with the repository links the
@@ -52,19 +53,19 @@ export function authorizeRecentProjectRuntimeRoot(args: {
 }): string | null {
   // The brain registers a folder's real path and a recent keeps the spelling
   // the person opened, so a symlink or another case is the same folder. The
-  // answer is always the root that passed the origin check below.
+  // answer is always the root that passed the origin check below. Real paths
+  // of the recents come last: they are one disk read each, on the main thread.
   const recents = args.localRecentProjects.filter((entry) => entry.kind !== "remote" && entry.exists);
-  const recent = recents.find((entry) => pathsEqual(entry.rootPath, args.requestedRootPath))
-    ?? recents.find((entry) => isReallySamePath(entry.rootPath, args.requestedRootPath));
-  const candidate = recent
-    ? { rootPath: recent.rootPath, gitOriginUrl: recent.gitOriginUrl ?? null }
-    : registeredCandidate(args.requestedRootPath, args.findRegisteredProject, args.logger);
+  const candidate: RuntimeRootCandidate | null =
+    recents.find((entry) => pathsEqual(entry.rootPath, args.requestedRootPath))
+    ?? registeredCandidate(args.requestedRootPath, args.findRegisteredProject, args.logger)
+    ?? findSameFolder(recents, (entry) => entry.rootPath, args.requestedRootPath);
   if (!candidate) return null;
   // The origin on disk now, over the one recorded: a checkout whose origin
   // changed since must not pass as the old repository. An origin that comes
   // through `[include]` or `[includeIf]` is git's to answer.
   const originOnDisk = readGitOriginUrlFromConfigOrGit(candidate.rootPath);
-  const candidateOrigin = originOnDisk ?? candidate.gitOriginUrl;
+  const candidateOrigin = originOnDisk ?? candidate.gitOriginUrl ?? null;
   const requestedIdentity = gitRemoteIdentity(candidateOrigin);
   if (!requestedIdentity) return null;
   const sameOrigin = args.activeOriginIsPeer
@@ -128,7 +129,7 @@ function currentRegisteredLinks(
     });
     return null;
   }
-  if (!record || !isReallySamePath(record.rootPath, rootPath)) return null;
+  if (!record || !sameFolder(record.rootPath, rootPath)) return null;
   const recorded = gitRemoteIdentity(record.gitOriginUrl);
   return recorded && recorded === gitRemoteIdentity(originOnDisk) ? record : null;
 }
@@ -149,6 +150,6 @@ function registeredCandidate(
     });
     return null;
   }
-  if (!registered || !isReallySamePath(registered.rootPath, requestedRootPath)) return null;
+  if (!registered || !sameFolder(registered.rootPath, requestedRootPath)) return null;
   return fs.existsSync(registered.rootPath) ? registered : null;
 }
