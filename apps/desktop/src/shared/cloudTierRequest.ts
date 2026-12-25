@@ -61,6 +61,8 @@ export type CloudTierRequest = {
   /** The agent's reason, in its words. */
   reason: string;
   chatSessionId: string;
+  /** It is the computer the chat itself runs on, so the change restarts that one. */
+  ownComputer?: boolean;
 };
 
 /** Row keys the card carries its request in, so a client reads it back without parsing text. */
@@ -70,6 +72,7 @@ const ROW = {
   toLabel: "tier_request_to_label",
   reason: "tier_request_reason",
   from: "tier_request_from",
+  own: "tier_request_own",
 } as const;
 
 const TIER_REQUEST_CARD_PREFIX = "cloud-tier-request:";
@@ -107,6 +110,7 @@ export function buildCloudTierRequestCard(
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
     { key: ROW.reason, icon: "info", text: request.reason, detail: labels.askedAt ?? null },
+    ...(request.ownComputer ? [{ key: ROW.own, icon: "info" as const, text: "This chat runs on it", detail: "1" }] : []),
   ];
   return {
     cardId: cloudTierRequestCardId(request.requestId),
@@ -146,6 +150,7 @@ export function cloudTierRequestOfCard(card: AdeCardPayload, chatSessionId: stri
     toLabel: row(ROW.toLabel)?.text.trim() || legacyToLabel(size.text) || size.detail,
     reason: row(ROW.reason)?.text ?? "",
     chatSessionId,
+    ...(row(ROW.own) ? { ownComputer: true } : {}),
   };
 }
 
@@ -192,18 +197,26 @@ export function cloudTierRequestOutcomeOfJob(job: Pick<CloudLaneJobSnapshot, "ph
   return job.phase === "online" || job.phase === "failed" || job.phase === "cancelled" ? job.phase : null;
 }
 
+/** What a job has to tell the chat that asked: the yes, while it waits for the agent to be idle, then how it ended. */
+export type CloudTierRequestReport = CloudTierRequestOutcome | "waiting";
+
+/** Null while the change runs: its computer may be restarting, and the end says it all. */
+export function cloudTierRequestReportOfJob(job: Pick<CloudLaneJobSnapshot, "phase">): CloudTierRequestReport | null {
+  return cloudTierRequestOutcomeOfJob(job) ?? (job.phase === "waiting" ? "waiting" : null);
+}
+
 /**
- * What tells the asking chat how its job ended (`cloud.tier_request_answer`):
- * the one call this app's main process and ADE Web's tab make, once the job
- * ended. Throws while it waits or runs, so a try then fails and nothing is
- * marked told.
+ * What tells the asking chat of its job (`cloud.tier_request_answer`): the
+ * one call this app's main process and ADE Web's tab make. A job that waits
+ * tells the yes, so no other screen still asks; one that ended tells how.
+ * Throws while it runs, so a try then fails and nothing is marked told.
  */
-export function cloudTierRequestEndArgs(
+export function cloudTierRequestReportArgs(
   job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error" | "keptTarget">,
   request: { requestId: string; chatSessionId: string },
 ): CloudTierRequestAnswerArgs {
   const outcome = cloudTierRequestOutcomeOfJob(job);
-  if (!outcome) throw new Error("This change hasn't ended, so there is nothing to tell the chat yet.");
+  if (!cloudTierRequestReportOfJob(job)) throw new Error("This change runs, so there is nothing to tell the chat yet.");
   return {
     chatSessionId: request.chatSessionId,
     requestId: request.requestId,
@@ -273,27 +286,28 @@ export function cloudTierRequestProjectRef(
 
 /** One telling's calls. The newest `note` of a key gives them; each try reads them again. */
 export type CloudTierRequestTell<End extends string = string> = {
-  /** The end to tell now, or null while the change waits or runs (a Retry). */
+  /** The end (or the wait) to tell now, or null while the change runs (a Retry too). */
   read: () => End | null;
-  /** Tells the chat that end; throws when its machine can't take it now. */
+  /** Tells the chat that end; throws when its machine can't take it now. Returns with nothing sent when `read` gives another end by then. */
   tell: (end: End) => Promise<void>;
   isTold: (end: End) => boolean;
   /** That end was told, and the change still ends so (a Retry that started meanwhile keeps its own end to tell). */
   markTold: (end: End) => void;
 };
 
+/** The waits between tries of a telling: quick first (the chat's machine restarts, wakes or pairs), then long. */
+export const TIER_REQUEST_TELL_RETRY_MS: readonly number[] = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000];
+
 /**
  * Tells the chat whose size request started a change how it ended: the loop
- * this app's main process and ADE Web's tab share, each with its own reach
- * and retry schedule. One telling per key at a time; each try reads the end
+ * this app's main process and ADE Web's tab share, each with its own reach.
+ * One telling per key at a time; each try reads the end
  * again, so a change that runs again is told when it ends; a new end starts
  * its tries over; an end told stops it; and an end that comes while a try
  * waits wakes that wait, so it is told at once. A woken wait clears its timer.
  */
 export function createTierRequestTelling<End extends string = string>(options: {
-  /** The waits between tries; after the last, the end is left untold. */
-  retryMs: readonly number[];
-  /** A try that failed; `final` when no try follows. */
+  /** A try that failed; `final` when no try of that end follows (`TIER_REQUEST_TELL_RETRY_MS` is over). */
   onFailed: (error: unknown, info: { key: string; end: End; attempt: number; final: boolean }) => void;
 }) {
   type Telling = { calls: CloudTierRequestTell<End>; trying: End | null; wake: (() => void) | null };
@@ -323,8 +337,11 @@ export function createTierRequestTelling<End extends string = string>(options: {
           await telling.calls.tell(end);
           if (telling.calls.read() === end) telling.calls.markTold(end);
         } catch (error) {
-          const wait = options.retryMs[attempt];
-          options.onFailed(error, { key, end, attempt, final: wait == null });
+          // The change went on while this try ran: what it says now is told at once, with its own tries.
+          const wentOn = telling.calls.read() !== end;
+          const wait = TIER_REQUEST_TELL_RETRY_MS[attempt];
+          options.onFailed(error, { key, end, attempt, final: !wentOn && wait == null });
+          if (wentOn) continue;
           attempt += 1;
           if (wait == null) return;
           await waitOrWake(telling, wait);

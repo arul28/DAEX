@@ -21,12 +21,12 @@ import {
 } from "../../../shared/cloudLaneLife";
 import {
   cloudTierRequestChatMachineKey,
-  cloudTierRequestEndArgs,
+  cloudTierRequestReportArgs,
   cloudTierRequestIdsOf,
-  cloudTierRequestOutcomeOfJob,
+  cloudTierRequestReportOfJob,
   cloudTierRequestProjectRef,
   createTierRequestTelling,
-  type CloudTierRequestOutcome,
+  type CloudTierRequestReport,
 } from "../../../shared/cloudTierRequest";
 import { cloudAllSizes, cloudSizeIdOf, cloudTier, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
@@ -133,8 +133,6 @@ const SAVE_FRESH_MS = 2 * 60_000;
 /** How long a cancel of a move waits for ADE's answer (the server ends a step first) before it answers with the job as it is. */
 const MOVE_CANCEL_WAIT_MS = 30_000;
 const MOVE_STOPPED_MESSAGE = `The move already stopped. ${BRAND.NAME} is cleaning up.`;
-/** A chat that couldn't be told how its change ended (its machine restarting or pairing) is retried quickly first, then backs off. */
-const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000] as const;
 /** A disk-only job that stopped after its save: its own note goes (a newer grow's note stays). */
 const clearGrowNoteCommand = (jobId: string): string =>
   `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`;
@@ -155,16 +153,17 @@ type JobRecord = {
   serverMoveId?: string;
   /**
    * The agent's size request the person confirmed: its chat is told how the
-   * job ended, on the chat's own machine (`pin`). `told` is the outcome it
-   * was told, so a restart doesn't tell it again; a Retry clears it.
+   * job ended, on the chat's own machine (`pin`), and that it waits when it
+   * does. `told` is what it was told last, so a restart doesn't tell it
+   * again; a Retry clears it.
    */
   request?: {
     requestId: string;
     chatSessionId: string;
     pin: OpenProjectBinding;
     requestedFromLaneComputer?: boolean;
-    told?: CloudTierRequestOutcome | null;
-    /** Set when `TELL_CHAT_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
+    told?: CloudTierRequestReport | null;
+    /** Set when `TIER_REQUEST_TELL_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
     tellFailed?: boolean;
   };
 };
@@ -293,15 +292,18 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   };
 
   /** Jobs whose chat is being told now, one telling at a time per job (`createTierRequestTelling`). */
-  const telling = createTierRequestTelling<CloudTierRequestOutcome>({
-    retryMs: TELL_CHAT_RETRY_MS,
+  const telling = createTierRequestTelling<CloudTierRequestReport>({
     onFailed: (error, { key, end, attempt, final }) => {
       logger.warn?.("cloud.lane_job_chat_tell_failed", { jobId: key, outcome: end, attempt, final, error: getErrorMessage(error) });
       if (final) {
         const record = jobs.get(key);
         if (record) {
-          if (record.request) record.request.tellFailed = true;
-          if (record.job.requestResumePending) record.job.requestResumePending = false;
+          // A wait that couldn't be told is let go; the end is still told.
+          if (record.request && end === "waiting") record.request.told = end;
+          else {
+            if (record.request) record.request.tellFailed = true;
+            if (record.job.requestResumePending) record.job.requestResumePending = false;
+          }
           persist(record);
           deps.emit(structuredClone(record.job));
         }
@@ -339,8 +341,9 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   };
 
   /**
-   * The job ended: the chat whose size request started it is told how, on
-   * that chat's own machine, whatever window shows it (none may). A machine
+   * The job ended (or waits for the agent to be idle, so every screen's card
+   * says the yes): the chat whose size request started it is told, on that
+   * chat's own machine, whatever window shows it (none may). A machine
    * that can't take it now (asleep, restarting, a move's new computer still
    * pairing) is tried again a few times; a quit tries again at the next start.
    * Each try reads the job again: a Retry that runs is told when it ends, and
@@ -353,11 +356,12 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     const calls = deps.chatCalls;
     if (!request || !calls || isDismissed(job) || request.tellFailed) return;
     telling.note(job.jobId, {
-      read: () => (disposed ? null : cloudTierRequestOutcomeOfJob(job)),
+      read: () => (disposed ? null : cloudTierRequestReportOfJob(job)),
       tell: async (outcome) => {
-        // `read` just gave this end, so the job has ended; if not, the try fails and nothing is marked told.
-        const args = cloudTierRequestEndArgs(job, request);
-        await calls.callAction(await chatPinNow(record, request.pin, calls), { domain: "cloud", action: "tier_request_answer", args });
+        const pin = await chatPinNow(record, request.pin, calls);
+        // To reach the chat can wake its machine. The change may have gone on (or its lane moved) by then.
+        if (disposed || cloudTierRequestReportOfJob(job) !== outcome) return;
+        await calls.callAction(pin, { domain: "cloud", action: "tier_request_answer", args: cloudTierRequestReportArgs(job, request) });
         logger.info?.("cloud.lane_job_chat_told", { jobId: job.jobId, outcome });
       },
       isTold: (outcome) => request.told === outcome,

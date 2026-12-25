@@ -1275,23 +1275,19 @@ describe("ADE Cloud agent actions: approvals", () => {
     const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
     const { buildCloudTierRequestCard, cloudTierRequestToldOfCard } = await import("../../../shared/cloudTierRequest");
     const requestId = "req_late_wake";
-    let storedCard = buildCloudTierRequestCard(
-      {
-        requestId,
-        instanceId: "inst_1",
-        computerName: "DAEX Cloud Approval Flow",
-        fromSizeId: "medium",
-        toSizeId: "xlarge",
-        toLabel: "X-Large",
-        reason: "Needs more memory",
-        chatSessionId: "chat_1",
-      },
-      { from: "Medium", rate: "2×" },
-    );
-    const tellAgent = vi.fn(async () => undefined);
+    const asked = { instanceId: "inst_1", computerName: "DAEX Cloud Approval Flow", fromSizeId: "medium", toSizeId: "xlarge", toLabel: "X-Large", reason: "Needs more memory", chatSessionId: "chat_1" } as const;
+    const specs = { from: "Medium", rate: "2×" };
+    let storedCard = buildCloudTierRequestCard({ ...asked, requestId, ownComputer: true }, specs);
+    // What the card says was told while the agent is being told: a crash then must leave it untold.
+    const saidToldMeanwhile: Array<string | null> = [];
+    let writesMeanwhile = false;
+    let personWroteSince = false;
+    const tellAgent = vi.fn(async () => {
+      saidToldMeanwhile.push(cloudTierRequestToldOfCard(storedCard));
+      personWroteSince = writesMeanwhile;
+    });
     const notices: string[] = [];
     const notes: string[] = [];
-    let resumed = true;
     const { actions } = buildCloudTierRequestActions({
       resolveMachine: async () => { throw new Error("unused"); },
       logger: {},
@@ -1300,41 +1296,28 @@ describe("ADE Cloud agent actions: approvals", () => {
         permissionLevel: () => null,
         isAutomationRun: async () => false,
         notice: (_id, message) => { notices.push(message); },
-        noteForNextTurn: (_id, note) => { notes.push(note); },
-        readCards: async () => [{ card: storedCard, personWroteSince: false }],
-        postCard: async (_id, card) => { storedCard = card; },
+        noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
+        readCards: async () => [{ card: storedCard, personWroteSince }],
+        postCard: async (_id, card) => { storedCard = card; personWroteSince = false; },
         tellAgent,
-        chatResumedSince: async () => resumed,
+        chatResumedSince: async () => true,
       },
     });
 
-    const skipped = await actions.tier_request_answer({
-      chatSessionId: "chat_1",
-      requestId,
-      answer: "idle",
-      outcome: "online",
-    });
-    expect(skipped).toEqual({ answered: true, toldAgent: false });
+    // A note that the chat didn't take fails, and the next report tells it.
+    const report = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId, answer: "idle", outcome: "online" });
+    await expect(report()).rejects.toThrow(/reached/);
+    expect(cloudTierRequestToldOfCard(storedCard)).toBeNull();
+    await expect(report()).resolves.toEqual({ answered: true, toldAgent: true });
+    await expect(report()).resolves.toEqual({ answered: true, toldAgent: false });
     expect(tellAgent).not.toHaveBeenCalled();
     expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
     expect(notices).toEqual(["DAEX Cloud Approval Flow now runs at X-Large."]);
     // The notice is the person's: the agent learns it with its next message.
     expect(notes).toEqual([expect.stringContaining("X-Large")]);
 
-    resumed = false;
-    storedCard = buildCloudTierRequestCard(
-      {
-        requestId: "req_normal_wake",
-        instanceId: "inst_1",
-        computerName: "DAEX Cloud Approval Flow",
-        fromSizeId: "medium",
-        toSizeId: "xlarge",
-        toLabel: "X-Large",
-        reason: "Needs more memory",
-        chatSessionId: "chat_1",
-      },
-      { from: "Medium", rate: "2×" },
-    );
+    // Another computer's change: what the person wrote here meanwhile says nothing about its end.
+    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_normal_wake" }, specs);
     const woke = await actions.tier_request_answer({
       chatSessionId: "chat_1",
       requestId: "req_normal_wake",
@@ -1343,6 +1326,16 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
     expect(woke).toEqual({ answered: true, toldAgent: true });
     expect(tellAgent).toHaveBeenCalledTimes(1);
+    expect(saidToldMeanwhile).toEqual([null]);
+    expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
+
+    // Two screens keep the size while the person writes: the agent is told once, and what they wrote stays the newest.
+    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_two_screens" }, specs);
+    writesMeanwhile = true;
+    const keep = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_two_screens", answer: "dismiss" });
+    await expect(Promise.all([keep(), keep()])).resolves.toEqual([{ answered: true, toldAgent: true }, { answered: true, toldAgent: false }]);
+    expect(tellAgent).toHaveBeenCalledTimes(2);
+    expect(personWroteSince).toBe(true);
   });
 
   it("keeps one open size request per computer, and lets one answer end them all", async () => {
@@ -1395,7 +1388,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
     told.length = 0;
 
-    // One no closes every open card, and the agent hears it once.
+    // One no closes every open card, and the agent hears it once. A change that stops after it changes nothing.
     const leftOpen = buildCloudTierRequestCard(
       { requestId: "req_older", instanceId: "inst_1", computerName: "Fix login", fromSizeId: null, toSizeId: "xlarge", toLabel: "X-Large", reason: "Older", chatSessionId: "chat_1" },
       { from: null, rate: null },
@@ -1407,6 +1400,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "dismiss" });
     expect(open()).toEqual([]);
     await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_older", answer: "dismiss" });
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "idle", outcome: "failed" });
     expect(told).toHaveLength(1);
 
     // The no stands for a repeat until the person writes in the chat again, also over a card an older DAEX left open behind it.
@@ -1450,7 +1444,7 @@ describe("ADE Cloud agent actions: approvals", () => {
   // What the person says yes to is what is made and paid for, also in an app that knows only the four tiers.
   it("asks for a size with no tier by its own id, and never offers a retry once the old computer is gone", async () => {
     const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
-    const { cloudTierRequestAnswerOfCard, cloudTierRequestEndArgs, cloudTierRequestOfCard } = await import("../../../shared/cloudTierRequest");
+    const { cloudTierRequestAnswerOfCard, cloudTierRequestReportArgs, cloudTierRequestOfCard } = await import("../../../shared/cloudTierRequest");
     const transcript = new Map<string, AdeCardRead>();
     const told: string[] = [];
     const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
@@ -1487,10 +1481,10 @@ describe("ADE Cloud agent actions: approvals", () => {
 
     const ended = { phase: "failed", timing: "now", error: "The copy stopped." } as const;
     const request = { requestId: large.requestId, chatSessionId: "chat_1" };
-    await actions.tier_request_answer(cloudTierRequestEndArgs(ended, request));
+    await actions.tier_request_answer(cloudTierRequestReportArgs(ended, request));
     expect(told.at(-1)).toContain("can retry it");
     const again = await ask("xlarge");
-    await actions.tier_request_answer(cloudTierRequestEndArgs(
+    await actions.tier_request_answer(cloudTierRequestReportArgs(
       { ...ended, keptTarget: { instanceId: "inst_2", machineKey: null } },
       { ...request, requestId: again.requestId },
     ));

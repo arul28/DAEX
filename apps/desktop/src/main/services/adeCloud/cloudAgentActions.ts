@@ -217,15 +217,16 @@ export type CloudChatApprovals = {
   /**
    * A note the chat's agent reads once ahead of its next turn, with no turn
    * of its own (the restart-note channel). Plain text: the chat service adds
-   * the "ADE note:" prefix. Unset where the chat service can't.
+   * the "ADE note:" prefix. Fails when the chat didn't take it. Unset where
+   * the chat service can't.
    */
-  noteForNextTurn?: (chatSessionId: string, note: string) => void;
+  noteForNextTurn?: (chatSessionId: string, note: string) => Promise<void>;
   /**
-   * True when the chat already has an active/accepted turn or received a non-host
-   * user message after the size-request card / host restart (anchored strictly on
-   * host-local transcript state, immune to desktop/cloud clock skew).
+   * For a size change of the computer this chat runs on: true when that
+   * computer restarted since `askedAt` and the person wrote in the chat after
+   * it (by this computer's own clock and transcript).
    */
-  chatResumedSince?: (chatSessionId: string, requestId: string, askedAt: string | null) => Promise<boolean>;
+  chatResumedSince?: (chatSessionId: string, askedAt: string | null) => Promise<boolean>;
 };
 
 export type CloudAgentActionDeps = {
@@ -932,7 +933,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // The command's own answer may never reach the agent (its turn was the
         // one stopped), so its next turn starts with it too.
         try {
-          approvals.noteForNextTurn?.(chatSessionId, closed);
+          await approvals.noteForNextTurn?.(chatSessionId, closed);
         } catch (noteError) {
           logger.warn?.("cloud.approval_closed_note_failed", { error: getErrorMessage(noteError) });
         }
