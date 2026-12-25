@@ -20,14 +20,13 @@ import {
   type CloudIgnoredFiles,
 } from "./contract";
 import { sendCloudEmail } from "./email";
-import { computerJobBusy, computersInJobs, notInJobSql } from "./jobs";
+import { computerJobBusy, computersInJobs, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
-import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, saveBeforeDelete } from "./planCleanup";
+import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteClaimedComputer, saveBeforeDelete } from "./planCleanup";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
-  deleteComputer,
   groupByUser,
   hydrateUpstreamCredits,
   isCompAccount,
@@ -44,6 +43,7 @@ import {
   type ComputerRow,
 } from "./store";
 import { lastUseSql, paidIdleSql, timerIdleSql, usedStatement, withTimerIdle } from "./timerIdle";
+import { isUpdateOrRollbackInFlight } from "./updates";
 
 /**
  * Idle cleanup (the owner's rules for Cloud 7; it replaces the 30-day delete).
@@ -832,9 +832,9 @@ type Fresh = { computer: ComputerRow; account: AccountRow; state: IdleState };
 const movingSourcesOf = (computers: Pick<ComputerRow, "moving_from">[]): Set<string> =>
   new Set(computers.map((computer) => computer.moving_from).filter((id): id is string => id != null));
 
-/** A move's new computer, its source, or a computer mid-update: the cleanup leaves it alone. */
+/** A move's new computer, its source, or a computer mid-update or mid-rollback: the cleanup leaves it alone. */
 const inMoveOrUpdate = (computer: ComputerRow, movingSources: Set<string>): boolean =>
-  computer.moving_from != null || movingSources.has(computer.instance_id) || computer.update_state === "updating";
+  computer.moving_from != null || movingSources.has(computer.instance_id) || isUpdateOrRollbackInFlight(computer);
 
 /**
  * Whether the computer has a wake booked that counts as use: on a paid plan a timed wake-up (a chat's scheduled
@@ -921,7 +921,7 @@ async function cameBack(env: CloudEnv, fresh: Fresh, now: number): Promise<CameB
 /**
  * The run's claim to delete: one write that holds only while the row and the
  * account still read as this run read them (not used, kept, given hours back,
- * or booked a timed wake since), no move, resize or other job works on it,
+ * or booked a timed wake since), no move, resize, update or other job works on it,
  * and the run still holds the save. The same
  * facts `cameBack` reads, closed in one statement so nothing slips between.
  * One due sooner for its disk also has no event that can wake it, which would
@@ -932,7 +932,7 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
   if (!state.emailedForDelete || computer.backup_rest_at == null || computer.backup_report_state !== "current") return false;
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
-    where instance_id = ? and deleted_at is null and idle_claimed_at = ? and disk_reserved_at is null and ${NOT_DELETING_SQL} and ${notInJobSql("cloud_computers")}
+    where instance_id = ? and deleted_at is null and idle_claimed_at = ? and disk_reserved_at is null and ${NOT_DELETING_SQL} and ${notUpdatingSql("cloud_computers")} and ${notInJobSql("cloud_computers")}
       and last_awake_at is ? and idle_kept_at is ? and ${timerIdleSql("cloud_computers")} is ?
       and (last_active_at is null or last_active_at <= idle_claimed_at)
       and backup_rest_at = ? and backup_report_state = 'current'
@@ -942,11 +942,6 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
   `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, computer.timer_idle_since ?? null, computer.backup_rest_at, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
   return (claimed.meta?.changes ?? 0) === 1;
 }
-
-/** A delete that didn't happen gives its claim back, so Keep it works again. */
-const unclaimDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
-  env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
-    .catch((error: unknown) => reportCloudFailure("cloud.idle_cleanup_undelete_claim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
 /**
  * A run that failed outside the save (a refused delete, a throw): marked, so
@@ -971,6 +966,7 @@ async function markFailed(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh
 /** One computer, already claimed: deleted with its lane kept when it rests with every lane saved, else kept with the reason. Never woken. */
 async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: CloudWaitUntil, fresh: Fresh, now: number): Promise<void> {
   const { computer, account } = fresh;
+  let deleted = false;
   try {
     const comp = isCompAccount(account);
     const plan = planIdOf(account);
@@ -999,17 +995,16 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     }
     const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(work.metadata));
     const laneKept = namesLane(lane);
-    if (laneKept) await markKeepLaneStatement(env, computer, lane, "idle_cleanup").run();
     try {
-      await deleteComputer(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` }, Date.now());
+      await deleteClaimedComputer(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` },
+        { claimedAt: now, keepLane: laneKept ? { lane, reason: "idle_cleanup" } : null });
     } catch (error) {
-      await unclaimDelete(env, computer.instance_id, now);
-      if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
       // Its work is saved; the delete is tried again after a wait, never every minute.
       reportCloudFailure("cloud.idle_cleanup_delete_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
       await markFailed(env, waitUntil, fresh, "delete_failed", now);
       return;
     }
+    deleted = true;
     logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, resting: work.resting });
     await logStep(env, computer, "deleted", laneKept ? "lane_kept" : null, now);
     captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan, ...(comp ? { comp: true } : {}), disk: cloudDiskBucket(computer.disk_gb) }, computer.instance_id, now);
@@ -1018,8 +1013,10 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     await sendStepEmail(env, waitUntil, account, computer, "deleted", idleDeletedEmail(computer, lane.branch, laneKept, now - fresh.state.since), now);
   } catch (error) {
     reportCloudFailure("cloud.idle_cleanup_run_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    await unclaimDelete(env, computer.instance_id, now);
-    await markFailed(env, waitUntil, fresh, "run_failed", now);
+    if (!deleted) {
+      await unclaimComputerDelete(env, computer.instance_id, now);
+      await markFailed(env, waitUntil, fresh, "run_failed", now);
+    }
   } finally {
     await unclaimSave(env, computer.instance_id, now);
   }

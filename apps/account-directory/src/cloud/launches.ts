@@ -103,6 +103,7 @@ import {
   LAUNCH_COMPUTER_DELETED,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
+  ComputerCloseError,
   deleteComputer,
   deleteOwedMeterStatements,
   endFreeWindow,
@@ -2800,8 +2801,9 @@ async function deleteLaunchComputer(
       return "deleted";
     }
     if (!owe) {
-      // The computer stays: its lane is not kept for it (a later delete of it marks again).
-      if (laneMarked) await unmarkKeepLaneStatement(env, computer.instance_id).run();
+      // The computer stays: its lane is not kept for it (a later delete of it marks again). Deleted with only its row still
+      // open, the mark stays: the tick that finds the computer gone closes the row, and keeps the lane from it.
+      if (laneMarked && !(error instanceof ComputerCloseError)) await unmarkKeepLaneStatement(env, computer.instance_id).run();
       throw error;
     }
     await markDeleteOwed(env, provider, row, computer, why, now, error);

@@ -3569,6 +3569,10 @@ describe("ADE Cloud plan cleanup", () => {
       answerExecs(quiet, [cleanLane]);
       harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { seedComputer(harness, { instance_id: "pending_move_target", moving_from: INSTANCE, status: "provisioning", created_at: NOW }); } });
     }, false, true],
+    ["another delete of it that began while it saved: that one's freeze stays", () => {
+      answerExecs(quiet, [cleanLane]);
+      harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE); } });
+    }, false, false],
     ["asleep, rested with every lane saved: freed with no start and no command", () => {
       harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ? where instance_id = ?", NOW - HOUR, INSTANCE);
       harness.net.instances.get(INSTANCE)!.status = "sleeping";

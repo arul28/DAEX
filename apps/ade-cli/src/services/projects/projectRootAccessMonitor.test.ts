@@ -61,16 +61,25 @@ it("lists a project on a mount that never answers, with its saved origin, and ne
     const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry });
     await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } } });
 
+    // Its disk answers now. That answer is still kept when the list next looks at the folders.
+    await registry.listForRpc();
+
     // The mount stops: a read off the event loop never ends, and one on it is recorded.
     const heldTheBrain: string[] = [];
+    const heldAThread: string[] = [];
+    const drive = path.parse(hung).root;
     const inHung = (target: unknown): boolean => typeof target === "string" && target.startsWith(hung);
     // Enough such reads take every thread of the pool: the project list's own file waits behind them too.
     const waits = (target: unknown): boolean => inHung(target) || String(target).endsWith("projects.json");
     const giveUp: Array<() => void> = [];
     for (const name of ["stat", "lstat", "readFile", "readdir", "realpath"] as const) {
       const real = fs.promises[name] as (...args: unknown[]) => Promise<unknown>;
-      vi.spyOn(fs.promises, name).mockImplementation(((...args: unknown[]) =>
-        waits(args[0]) ? new Promise((_resolve, reject) => giveUp.push(() => reject(Object.assign(new Error("gone"), { code: "ENOENT" })))) : real.apply(fs.promises, args)) as never);
+      vi.spyOn(fs.promises, name).mockImplementation(((...args: unknown[]) => {
+        if (inHung(args[0])) heldAThread.push(`${name} ${String(args[0])}`);
+        // The drive itself answers, at once.
+        if (args[0] === drive) return Promise.resolve({ isDirectory: () => true });
+        return waits(args[0]) ? new Promise((_resolve, reject) => giveUp.push(() => reject(Object.assign(new Error("gone"), { code: "ENOENT" })))) : real.apply(fs.promises, args);
+      }) as never);
     }
     for (const name of ["statSync", "lstatSync", "existsSync", "readFileSync", "readdirSync", "realpathSync"] as const) {
       const real = fs[name] as (...args: unknown[]) => unknown;
@@ -79,20 +88,27 @@ it("lists a project on a mount that never answers, with its saved origin, and ne
         return real.apply(fs, args);
       }, real) as never);
     }
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + 7_000);
     const list = () => handler({ jsonrpc: "2.0", id: 2, method: "projects.list", params: {} });
     for (const answer of [await list(), await list()]) {
       expect(answer).toMatchObject([{ projectId, gitOriginUrl: origin, folderState: "unknown", icon: { dataUrl: null } }]);
     }
+    // One check of the folder holds a thread. The icon and the marks start no other read behind it.
+    expect(heldAThread).toEqual([`stat ${hung}`]);
     // Every other reader of the registry skips the folder too, from then on.
     expect(registry.list()).toMatchObject([{ projectId, gitOriginUrl: origin }]);
     expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
-    // The system gives up on the share much later and says "no such folder". That is still no disk that answers.
-    for (const end of giveUp.splice(0)) end();
-    await new Promise((resolve) => setImmediate(resolve));
-    vi.setSystemTime(Date.now() + 60_000);
-    expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
-    await list();
+    // The system gives up on the share much later and says "no such folder". That is still no disk that
+    // answers: neither for the list's check, nor for the one that the first read after it starts.
+    for (const _check of ["the list's", "a later read's"]) {
+      vi.setSystemTime(Date.now() + 60_000);
+      for (const end of giveUp.splice(0)) end();
+      await new Promise((resolve) => setImmediate(resolve));
+      vi.setSystemTime(Date.now() + 6_000);
+      expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
+    }
+    // Nor is the folder deleted, which would take the project off Home.
+    expect(await list()).toMatchObject([{ projectId, exists: true, folderState: "unknown" }]);
     expect(heldTheBrain).toEqual([]);
   } finally {
     vi.restoreAllMocks();

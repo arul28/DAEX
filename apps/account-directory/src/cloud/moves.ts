@@ -52,7 +52,6 @@ import {
   UNDO_STEP,
   deleteClaimCutoff,
   jobMayStartSql,
-  notUpdatingSql,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -1533,7 +1532,7 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ? where ${jobMayStartSql(notUpdatingSql)}
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ? where ${jobMayStartSql()}
         and ${noBotLaunch}
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),

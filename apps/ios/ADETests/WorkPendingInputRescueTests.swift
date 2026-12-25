@@ -494,7 +494,7 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
         CloudServerClient.Failure.refused(
           code: "credits_exhausted",
           message: "Out of cloud credits. Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry.",
-          usage: nil
+          github: nil
         )
       ),
       "Out of cloud credits."
@@ -504,7 +504,7 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
         CloudServerClient.Failure.refused(
           code: "plan_required",
           message: "Add a card (no charge) to start now.",
-          usage: nil
+          github: nil
         )
       ),
       "\(Brand.cloudName) couldn't do that right now."
