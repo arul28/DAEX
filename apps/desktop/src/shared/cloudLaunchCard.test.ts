@@ -29,7 +29,8 @@ describe("a cloud launch whose setup moved its computer up", () => {
   it("takes the 16 GB size, which has no tier, and says its own CPU and memory, never the nearest tier's", () => {
     const held = card({ sizeId: "small" });
     expect(takeCloudLaunchSize(held, at(sixteen))).toBe(true);
-    expect(held.cloud).toMatchObject({ sizeId: "medium", shapeId: "c-4x16" });
+    // A Retry is checked as the size first asked for.
+    expect(held.cloud).toMatchObject({ sizeId: "medium", shapeId: "c-4x16", askedSize: { sizeId: "small" } });
     const medium = { id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, adMultiplierMilli: null, diskMaxGb: 20, shapeId: "c-4x8", offered: true } as const;
     expect(cloudLaunchComputerWords(held.cloud, medium)).toBe("Standard · 4 CPU, 16 GB. Setup needed more than 8 GB.");
     expect(takeCloudLaunchSize(held, at(sixteen))).toBe(false);

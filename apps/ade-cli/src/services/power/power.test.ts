@@ -2201,12 +2201,13 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
   // 48. An older server's Large held 50, which a 4 GB start in 4 GB steps can't land on, so its last whole step is 48. Last: what the next boot (a new
   // grower on the same state file, as after the grow's restart) tells the chat: the size grown to, and the `--disk`
   // asked for when it stopped short of it, so its card can say why.
-  it.each<[string, number, number, number, { needFreeBytes: number } | { toGb: number }, string, number[], RegExp | null, { toGb: number; askedToGb: number | null } | null]>([
+  it.each<[string, number, number, number, { needFreeBytes: number } | { toGb: number }, string, number[], RegExp | null, { toGb: number; askedToGb: number | null } | null, string?]>([
     ["--free grows to the smallest step that frees what was asked, with nothing to ask", 16, 8, 2.7, { needFreeBytes: 7.2 * GB }, "grown", [16], null, { toGb: 16, askedToGb: null }],
     ["--disk at a maximum off the step ladder grows to its last whole step, and says why", 8, 4, 3.4, { toGb: 50 }, "grown", [48], /48 GB is the most this size's disk grows to/, { toGb: 48, askedToGb: 50 }],
     ["--disk at the maximum on a disk already at its last step grows nothing, and says so", 8, 48, 3, { toGb: 50 }, "limit", [], /already 48 GB, the most/, null],
     ["--disk past the maximum is refused", 8, 4, 3.4, { toGb: 60 }, "limit", [], /grows to 50 GB/, null],
-  ])("%s", async (_label, memoryGb, diskGb, freeGb, want, state, grows, message, nextBoot) => {
+    ["a grow the provider has no room for says so at once, and leaves nothing to wait on", 16, 8, 2.7, { needFreeBytes: 7.2 * GB }, "unavailable", [], /no room for it right now/, null, "no_capacity"],
+  ])("%s", async (_label, memoryGb, diskGb, freeGb, want, state, grows, message, nextBoot, refusedWith) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-disk-fit-"));
     try {
       const statfs = vi.spyOn(fs, "statfsSync").mockReturnValue(disk(freeGb, diskGb));
@@ -2222,6 +2223,7 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
           catalog: { ...catalog, sizes: catalog.sizes.map((size) => (size.tier === "large" ? { ...size, diskMaxGb: 50 } : size)) },
         }),
         resizeInstance: async (_id: string, resources: { disk?: number }) => {
+          if (refusedWith) throw new CloudProviderError("DAEX Cloud has no room for it right now.", refusedWith, 503);
           resized.push(resources.disk ?? 0);
           // The bigger disk lands (here without the restart that would end the brain).
           statfs.mockReturnValue(disk(10.5, resources.disk ?? diskGb));
