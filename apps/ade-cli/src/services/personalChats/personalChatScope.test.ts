@@ -10,6 +10,7 @@ import {
   isPersonalChatActionViewerAllowed,
 } from "../../../../desktop/src/shared/types/personalChats";
 import { PersonalChatScope } from "./personalChatScope";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import {
   validatePersonalAttachmentRoots,
   validatePersonalHostCwd,
@@ -1000,6 +1001,11 @@ describe("PersonalChatScope", () => {
     await expect(scope.call("getImageDataUrl", { path: viewed })).resolves.toMatchObject({
       result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
     });
+    fs.unlinkSync(viewed);
+    const missingErr = await scope.call("getImageDataUrl", { path: viewed }).catch((error: unknown) => error);
+    expect(missingErr).toBeInstanceOf(Error);
+    expect((missingErr as Error).message).toBe("That picture is no longer on this computer.");
+    expect(expectedErrorKind(missingErr)).toBe("user");
 
     await expect(scope.call("saveTempAttachment", {
       filename: "fake.png",

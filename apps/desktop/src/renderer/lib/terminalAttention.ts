@@ -354,8 +354,8 @@ export function sessionFilingBucket(
 
 /**
  * Resolve relationship-aware filing without changing a child session's real
- * runtime state. A non-chat helper attached to a settled chat files with its
- * parent unless it currently needs the user's attention.
+ * runtime state. A non-chat helper attached to a settled or snoozed chat files
+ * with its parent unless it currently needs the user's attention.
  */
 export function effectiveSessionFilingBuckets(
   sessions: readonly TerminalSessionSummary[],
@@ -363,24 +363,53 @@ export function effectiveSessionFilingBuckets(
 ): Map<string, SessionFilingBucket> {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const buckets = new Map<string, SessionFilingBucket>();
+  const phases = new Map<string, CanonicalSessionPhase>();
 
   for (const session of sessions) {
-    buckets.set(session.id, sessionFilingBucket(session, nowMs));
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    phases.set(session.id, phase);
+    buckets.set(
+      session.id,
+      isSessionFiledAsSnoozed(session, phase, nowMs) ? "snoozed" : canonicalStatusBucket(phase),
+    );
   }
 
   for (const session of sessions) {
     const parentId = session.chatSessionId;
     if (!parentId || parentId === session.id || isChatToolType(session.toolType)) continue;
-    const parent = byId.get(parentId);
-    if (
-      !parent
-      || parent.laneId !== session.laneId
-      || !isChatToolType(parent.toolType)
-      || buckets.get(session.id) === "snoozed"
-      || buckets.get(parent.id) !== "settled"
-      || sessionNeedsYou(canonicalInputFromSummary(session))
-    ) continue;
-    buckets.set(session.id, "settled");
+    const ownBucket = buckets.get(session.id);
+    if (ownBucket === "snoozed" || ownBucket === "settled") continue;
+    if (phases.get(session.id) === "needs_you") continue;
+    // Walk up same-lane ended subagent chat parents so a shell attached to an
+    // ended nested subagent inherits its snoozed/settled root chat's quietness
+    // too. Stop if an intermediate subagent is itself live/asking/failed/stale
+    // so a running subagent's shell never inherits a quiet grandparent.
+    let parent = byId.get(parentId);
+    const seen = new Set<string>([session.id]);
+    let inheritedBucket: "settled" | "snoozed" | null = null;
+    while (parent && !seen.has(parent.id)) {
+      seen.add(parent.id);
+      if (parent.laneId !== session.laneId || !isChatToolType(parent.toolType)) break;
+      const parentBucket = buckets.get(parent.id);
+      if (parentBucket === "settled" || parentBucket === "snoozed") {
+        inheritedBucket = parentBucket;
+        break;
+      }
+      const parentPhase = phases.get(parent.id);
+      if (
+        parent.spawnKind !== "subagent"
+        || parentPhase === "starting"
+        || parentPhase === "running"
+        || parentPhase === "needs_you"
+        || parentPhase === "failed"
+        || parentPhase === "stale"
+      ) {
+        break;
+      }
+      const nextParentId = parent.orchestrationParentSessionId?.trim() ?? "";
+      parent = nextParentId ? byId.get(nextParentId) : undefined;
+    }
+    if (inheritedBucket) buckets.set(session.id, inheritedBucket);
   }
 
   return buckets;

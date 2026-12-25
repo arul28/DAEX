@@ -161,6 +161,7 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useTicker } from "../../lib/ticker";
 import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
+import { isBotsScopePin } from "../../../shared/botScreen";
 
 /**
  * The preload's declared browser namespace, with presence relaxed.
@@ -2378,6 +2379,7 @@ export function ChatBuiltInBrowserPanel({
   /* ── Link routing ───────────────────────────────────────────────────────── */
 
   const handleLinkModeChange = useCallback((next: BrowserLinkOpenMode) => {
+    if (isBotsScopePin(runtimePinRef.current)) return;
     const previous = linkMode;
     setLinkModeState(next);
     // Push it into the router now: the next click has to obey the choice that
@@ -2566,13 +2568,19 @@ export function ChatBuiltInBrowserPanel({
 
   // Read once on mount and again whenever the device menu opens: a booted
   // simulator is a fact about right now, and polling for it would cost every
-  // panel that never opens the menu.
-  const hasSimulatorRuntime = browserRuntimePin != null || activeProjectBinding != null;
+  // panel that never opens the menu. Bots-scope pins do not expose project
+  // services (`ios_simulator`, `work_tools`), so never probe them there.
+  const isBotsPin = isBotsScopePin(browserRuntimePin);
+  const isRemoteBotsPin = isBotsPin && browserRuntimePin?.kind === "remote";
+  const hasSimulatorRuntime = !isBotsPin && (browserRuntimePin != null || activeProjectBinding != null);
   useEffect(() => {
     const simulator = window.ade?.iosSimulator;
     // The simulator service lives in a project runtime. With no project open
     // and no machine pinned there is none to ask, so no device row.
-    if (!simulator?.getStatus || !hasSimulatorRuntime) return undefined;
+    if (!simulator?.getStatus || !hasSimulatorRuntime || isBotsScopePin(runtimePinRef.current)) {
+      setBootedSimulatorName(null);
+      return undefined;
+    }
     let cancelled = false;
     void simulator.getStatus(runtimePinRef.current)
       .then((simulatorStatus) => {
@@ -2593,7 +2601,7 @@ export function ChatBuiltInBrowserPanel({
     started or stopped, which is the cue to re-read the full list below. For a
     lane on another machine that is the only way the chips can change.
   */
-  const laneDevServers = useLaneDevServers(contextLaneId, browserRuntimePin, Boolean(contextLaneId));
+  const laneDevServers = useLaneDevServers(contextLaneId, browserRuntimePin, Boolean(contextLaneId) && !isBotsPin);
 
   /**
    * The real dev servers, asked for rather than guessed at.
@@ -2604,6 +2612,14 @@ export function ChatBuiltInBrowserPanel({
    * build has no such list, so the port probe below stays as the fallback.
    */
   useEffect(() => {
+    // Remote bots-scope pins have neither a local Electron server registry nor
+    // project `work_tools.listDevServers`; local bots pins still list this
+    // computer's local dev servers while `preload.ts` skips the refused runtime RPC.
+    if (isRemoteBotsPin) {
+      setDevServers([]);
+      setDiscoveryEmpty(false);
+      return undefined;
+    }
     const api = getBrowserApi();
     if (!api?.getDevServers) return undefined;
     let cancelled = false;
@@ -2627,7 +2643,7 @@ export function ChatBuiltInBrowserPanel({
     return () => {
       cancelled = true;
     };
-  }, [contextLaneId, laneDevServers, remotePin]);
+  }, [contextLaneId, isRemoteBotsPin, laneDevServers, remotePin]);
 
   /*
     The port probe, as a fallback rather than an alternative.
@@ -2641,6 +2657,7 @@ export function ChatBuiltInBrowserPanel({
     can name a command for.
   */
   useEffect(() => {
+    if (isRemoteBotsPin) return undefined;
     const api = getBrowserApi();
     if (api?.getDevServers && !discoveryEmpty) return undefined;
     const probePort = window.ade?.localhost?.probePort;
@@ -2648,6 +2665,7 @@ export function ChatBuiltInBrowserPanel({
     // On a remote lane the probe runs on that machine: its ports are the ones
     // this pane's `localhost` means.
     const pin = runtimePinRef.current;
+    if (pin?.kind === "remote" && isBotsScopePin(pin)) return undefined;
     let cancelled = false;
     void (async () => {
       for (const port of DEV_SERVER_PROBE_PORTS) {
@@ -2665,7 +2683,7 @@ export function ChatBuiltInBrowserPanel({
     return () => {
       cancelled = true;
     };
-  }, [discoveryEmpty, remotePin]);
+  }, [discoveryEmpty, isRemoteBotsPin, remotePin]);
 
   // Only offered when the booted device maps onto metrics ADE actually has.
   const simulatorPreset = useMemo(
@@ -3283,7 +3301,7 @@ export function ChatBuiltInBrowserPanel({
               recordingFps={recordingFps}
               setRecordingFps={setRecordingFps}
               linkMode={linkMode}
-              onLinkModeChange={handleLinkModeChange}
+              onLinkModeChange={isBotsPin ? undefined : handleLinkModeChange}
               onToggleProfile={handleToggleProfile}
               onOpenLoginImport={() => setImportOpen(true)}
               currentUrl={currentUrl}

@@ -33,6 +33,7 @@ import { computerUseActionText } from "../../../shared/computerUseActionPresenta
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { ChatCommandBackgroundAction } from "./ChatCommandBackgroundAction";
 
 const NAVIGATION_SURFACES = new Set(["work", "lanes", "cto"]);
@@ -1307,7 +1308,9 @@ function LocalhostServersStrip({
   const detectedUrls = useMemo(() => collectLocalhostUrls(entries), [entries]);
   // The chat's machine: `localhost` in its output is that machine's.
   const { homePin: runtimePin, scoutRests } = useChatRuntimeScope();
-  const urls = useLiveLocalhostUrls(scoutRests !== undefined && !runtimePin ? [] : detectedUrls, runtimePin);
+  const skipLocalhostProbes = (scoutRests !== undefined && !runtimePin)
+    || (runtimePin?.kind === "remote" && isBotsScopePin(runtimePin));
+  const urls = useLiveLocalhostUrls(skipLocalhostProbes ? [] : detectedUrls, runtimePin);
   const [busy, setBusy] = useState(false);
   if (urls.length === 0) return null;
 

@@ -11,7 +11,63 @@ import {
 } from "../../../desktop/src/shared/chatAttachmentStagingFs";
 import { sniffImageMimeType } from "../../../desktop/src/shared/imageSniff";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../desktop/src/shared/types/chat";
-export { readImageFileAsDataUrl } from "../../../desktop/src/main/services/chat/imageAttachmentConverter";
+import { readImageFileAsDataUrl, type ImageAttachmentConverterOptions } from "../../../desktop/src/main/services/chat/imageAttachmentConverter";
+export { readImageFileAsDataUrl };
+
+function isPathWithinRoot(candidate: string, root: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function isMissingImageErrno(error: unknown): boolean {
+  const code = error && typeof error === "object" && "code" in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * Reads an image as a data URL only when `inputPath` resolves inside one of
+ * `allowedRoots`. Checks lexical containment (against both unresolved and
+ * realpath'd roots so macOS `/var` -> `/private/var` stays accepted) BEFORE
+ * calling `realpath(candidate)` so outside-root paths never act as a file
+ * existence oracle, then re-checks containment after `realpath` to block
+ * symlink escapes and maps `ENOENT`/`ENOTDIR` to the caller's expected error.
+ */
+export async function readScopedImageDataUrl(args: {
+  baseDir: string;
+  inputPath: string;
+  allowedRoots: readonly string[];
+  onOutsideRoot: () => Error;
+  onMissing: () => Error;
+  options?: ImageAttachmentConverterOptions;
+}): Promise<{ dataUrl: string; mimeType: string }> {
+  const candidate = path.resolve(args.baseDir, args.inputPath);
+  const resolvedRoots = args.allowedRoots.map((root) => path.resolve(root));
+  const realRoots = (await Promise.all(
+    resolvedRoots.map((root) => fs.promises.realpath(root).catch(() => null)),
+  )).filter((root): root is string => root !== null);
+  const lexicalRoots = new Set<string>([...resolvedRoots, ...realRoots]);
+  if (![...lexicalRoots].some((root) => isPathWithinRoot(candidate, root))) {
+    throw args.onOutsideRoot();
+  }
+  let requested: string;
+  try {
+    requested = await fs.promises.realpath(candidate);
+  } catch (cause) {
+    if (isMissingImageErrno(cause)) throw args.onMissing();
+    throw cause;
+  }
+  if (!realRoots.some((root) => isPathWithinRoot(requested, root))) {
+    throw args.onOutsideRoot();
+  }
+  try {
+    return await readImageFileAsDataUrl(requested, args.options);
+  } catch (cause) {
+    if (isMissingImageErrno(cause)) throw args.onMissing();
+    throw cause;
+  }
+}
 
 // The base64/in-memory ceiling, single-sourced so the constant and every
 // rejection message that renders it stay in step.

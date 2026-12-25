@@ -1,4 +1,5 @@
 import type { ListSessionsArgs, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { SessionWorkGroup } from "../../shared/workGroups";
 import { normalizeSettledCursor } from "../../shared/sessionPagination";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
 import { isHiddenFromWork } from "../../shared/types/sessions";
@@ -439,6 +440,76 @@ export function removeSessionListCacheRow(
   }
 
   return removedAny;
+}
+
+/** Value equality for two optional Workstream Group snapshots. */
+export function sameSessionWorkGroupValue(
+  a: SessionWorkGroup | null | undefined,
+  b: SessionWorkGroup | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id
+    && a.name === b.name
+    && (a.icon ?? null) === (b.icon ?? null)
+    && (a.color ?? null) === (b.color ?? null);
+}
+
+/**
+ * Patch `workGroup` across cached session lists for the active project and
+ * machine binding so an optimistic group assignment/ungroup/dissolve is never
+ * overwritten by a cached pre-mutation list read.
+ */
+export function patchSessionListCacheWorkGroups(
+  pin: OpenProjectBinding | null,
+  updates: ReadonlyMap<string, SessionWorkGroup | null>,
+): boolean {
+  if (!pin || updates.size === 0) return false;
+  const state = useAppStore.getState();
+  const activeProjectRoot = selectActiveProjectRoot(state);
+  const activeProjectKey = selectActiveProjectStateKey(state);
+  let patchedAny = false;
+
+  for (const key of [...cache.keys()]) {
+    let parsed: {
+      projectRoot?: string | null;
+      projectKey?: string | null;
+      machine?: string | null;
+    };
+    try {
+      parsed = JSON.parse(key) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (
+      parsed.machine !== pin.key
+      || parsed.projectRoot !== activeProjectRoot
+      || parsed.projectKey !== activeProjectKey
+    ) {
+      continue;
+    }
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.inFlight) {
+      cache.delete(key);
+      continue;
+    }
+    if (!entry.value) continue;
+    let changed = false;
+    const nextValue = entry.value.map((row) => {
+      if (!updates.has(row.id)) return row;
+      const nextGroup = updates.get(row.id) ?? null;
+      if (sameSessionWorkGroupValue(row.workGroup, nextGroup)) return row;
+      changed = true;
+      return { ...row, workGroup: nextGroup };
+    });
+    if (changed) {
+      cache.set(key, { ...entry, value: nextValue });
+      patchedAny = true;
+    }
+  }
+
+  return patchedAny;
 }
 
 /**
