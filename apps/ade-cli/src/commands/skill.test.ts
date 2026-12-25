@@ -112,6 +112,39 @@ describe("ade skill (bundled agent skills)", () => {
     try {
       fs.symlinkSync(path.join(root, "outside.md"), path.join(skillDir, "references", "leak.md"));
       expect(refusal("references/leak.md")).toContain("is not a Markdown file inside the guide skill");
+      // Nor can `SKILL.md` itself be a link to a secret, or to a note in DAEX's data. That data has a folder for skills.
+      const targets = { json: "secret.json", note: ".ade/cto/note.md", shared: ".ade/skills/shared/SKILL.md" };
+      for (const [name, target] of Object.entries(targets)) {
+        const file = path.join(root, "project", target);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, "TOKEN");
+        fs.mkdirSync(path.join(path.dirname(skillDir), `linked-${name}`));
+        fs.symlinkSync(file, path.join(path.dirname(skillDir), `linked-${name}`, "SKILL.md"));
+        fs.symlinkSync(file, path.join(root, "project", `${name}.md`));
+      }
+      // The folder of a skill can be a link to the whole project, which holds DAEX's data.
+      fs.writeFileSync(path.join(root, "project", "SKILL.md"), "Top.");
+      fs.symlinkSync(path.join(root, "project"), path.join(path.dirname(skillDir), "top"));
+      // The catalog of `project` is in the memo from before the links.
+      const found = listAgentSkills({ cwd: skillDir, includeUser: false, env: process.env }).map((entry) => entry.name);
+      expect(found.filter((name) => name.startsWith("linked-"))).toEqual(["linked-shared"]);
+      const top = readAgentSkill("top", { cwd: skillDir, includeUser: false, env: process.env })!;
+      for (const file of ["json.md", "note.md"]) expect(() => readAgentSkillFile(top.entry, file), file).toThrow("is not a Markdown file inside the top skill");
+      expect(readAgentSkillFile(top.entry, "shared.md").content).toBe("TOKEN");
+      // From a lane, the main checkout can give the bundled skills, and the data folder is a folder above. A remote computer keeps the bundled skills in its data.
+      const lane = path.join(root, "project", ".ade", "worktrees", "lane");
+      const kits = [path.join(root, "project", "resources", "agent-skills"), path.join(root, "home", ".ade", "agent-skills")];
+      for (const folder of [lane, path.join(kits[0]!, "linked-kit"), path.join(kits[1]!, "linked-own"), path.join(root, "project", ".ade", ".claude", "skills", "linked-deep")]) {
+        fs.mkdirSync(folder, { recursive: true });
+        if (folder.endsWith("own")) fs.writeFileSync(path.join(folder, "SKILL.md"), "Own.");
+        else if (folder !== lane) fs.symlinkSync(path.join(root, "project", targets.note), path.join(folder, "SKILL.md"));
+      }
+      // The folder above the skills can be a link into the data.
+      fs.mkdirSync(path.join(root, "project", ".ade", "cto", "skills", "linked-cto"), { recursive: true });
+      fs.writeFileSync(path.join(root, "project", ".ade", "cto", "skills", "linked-cto", "SKILL.md"), "TOKEN");
+      fs.symlinkSync(path.join("..", "..", "cto"), path.join(lane, ".claude"));
+      const seen = listAgentSkills({ cwd: lane, includeUser: false, env: { ...process.env, ADE_AGENT_SKILLS_DIRS: kits.join(path.delimiter) } });
+      expect(seen.map((entry) => entry.name).filter((name) => name.startsWith("linked-"))).toEqual(["linked-own", "linked-shared"]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

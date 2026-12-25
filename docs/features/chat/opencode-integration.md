@@ -250,8 +250,10 @@ endpoint that cannot read them rejects every request.
 
 - Rules are ordered, last match wins, after OpenCode's base policy.
   `ade-full-auto` = `* allow`; `ade-plan` denies edits and asks for shell, and the
-  chat service answers a shell ask `once` when every parsed command only reads
-  (`shellCommandIsReadOnlyOnPlatform`); `ade-edit` asks for edits and shell; `ade-helper` denies
+  chat service answers a shell ask `once` when the command only reads
+  (`shellCommandIsReadOnlyOnPlatform`). It judges the tool call's own `command` and
+  `workdir` (from `session.tool.called`), because the ask leaves out every `cd` and
+  the `workdir`; a call DAEX did not see, or a host policy, gets a card. `ade-edit` asks for edits and shell; `ade-helper` denies
   all side effects.
 - Agent rules do not reach children (a child runs under its own agent), so the
   mode's rules are also set on the session (`openCodeSessionRulesFor`) and

@@ -114,6 +114,8 @@ export type CursorSdkModelParameterValue = {
 export type CursorSdkHookDecision =
   | {
       permission: "allow";
+      /** Cursor runs the call with this input: for a shell call, its `command` and `cwd`. */
+      updated_input?: Record<string, unknown>;
     }
   | {
       permission: "deny";

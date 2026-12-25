@@ -288,14 +288,17 @@ describe("claude tool CALL fences", () => {
     ["PowerShell", "Remove-Item -Recurse build", false],
     ["Write", "", false],
   ])("%s %j allowed: %s", (tool, command, allowed) => {
-    expect(claudeToolCallAllowedInPlanMode(tool, { command })).toBe(allowed);
-    expect(claudeToolCallAllowedInSideChat(tool, { command })).toBe(allowed);
+    for (const allowedIn of [claudeToolCallAllowedInPlanMode, claudeToolCallAllowedInSideChat]) {
+      expect(allowedIn(tool, { command }, { cwd: path.resolve("/repo") })).toBe(allowed);
+      // An earlier `cd` can have moved the shell, so a command in a folder that is not known is refused.
+      expect(allowedIn(tool, { command }, null)).toBe(false);
+    }
   });
 
   it("keeps the plan allowlist and side-chat list for non-shell tools", () => {
-    expect(claudeToolCallAllowedInPlanMode("Agent", {})).toBe(true);
-    expect(claudeToolCallAllowedInSideChat("Agent", {})).toBe(false);
-    expect(claudeToolCallAllowedInPlanMode("Bash", {})).toBe(false);
+    expect(claudeToolCallAllowedInPlanMode("Agent", {}, null)).toBe(true);
+    expect(claudeToolCallAllowedInSideChat("Agent", {}, null)).toBe(false);
+    expect(claudeToolCallAllowedInPlanMode("Bash", {}, { cwd: path.resolve("/repo") })).toBe(false);
   });
 });
 

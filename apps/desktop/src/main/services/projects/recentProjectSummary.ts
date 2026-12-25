@@ -447,7 +447,7 @@ function cacheGitOriginSpawnResult(projectRoot: string, signature: string | null
   gitOriginSpawnCache.set(projectRoot, { signature, url });
 }
 
-function globalGitConfigFiles(): string[] {
+export function globalGitConfigFiles(): string[] {
   // git finds the global file through HOME; on Windows os.homedir() reads
   // USERPROFILE, which Git Bash and some setups point elsewhere.
   const home = process.env.HOME?.trim() || os.homedir();

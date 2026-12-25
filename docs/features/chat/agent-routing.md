@@ -703,12 +703,81 @@ the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
 can walk into it without naming it: `grep -r` unless `--exclude-dir` skips every
 name of the folder (`.*`, or `.daex*` and `.ade*`), any `grep -R` (it follows
 links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folder
-(`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` of two folders
-(`--no-index`, or two paths with one outside the folder), and a PowerShell listing
-piped into `Select-String`. A caller that knows the command's folder (the ACP
-agents) also gets a `..` path judged from there. A `jq` or `gh --jq` filter that
+(`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` that can compare
+two folders, and a PowerShell listing piped into `Select-String`. Where git sees
+no repository, `git diff a b` compares the folders and prints their files, also
+with `--` and without `--no-index`. Git needs both to exist, so two operands pass
+when one of them is not on the disk. No operand, `-C` or earlier `cd` may leave the
+folder.
+
+The folder a command runs in counts too: a lane's checkout is inside the data
+folder, and a link or a repository in the project changes what a command does. So
+the check needs that folder (`cwd`), and an earlier `cd` can move a shell that stays
+open:
+
+- Claude's shell stays open. Its `PreToolUse` hook says where the shell is, and
+  `canUseTool` finds the folder by the call's tool use id. Without it, a command is
+  refused.
+- Cursor's shell stays open, and its hook does not say where the shell is. In plan
+  and ask, the answer sets the call's `cwd` to the folder that DAEX judged
+  (`allowCursorCall`).
+- Copilot, Kimi, Qwen, Antigravity, OpenCode, Pi and Grok's `Bash` tool start a new
+  shell in the chat's folder for each command, or in the folder that the call names.
+- A Devin call, or a call of another Grok tool, that names no absolute folder gets a
+  card.
+
+From inside the data folder a `..` path is refused, and so is a `cd` from the main
+checkout into a lane. `reachesPastItsText` then looks at the disk: it refuses a link
+that leads into the data folder (also as `~/x`, or straight after an option's letter),
+`~+` and `~name`, and a `cd`, `git -C` or start folder that git takes for a repository
+although it is an ordinary folder of the project (its `config` can name a program that
+`git status` runs). For git it looks from each `-C` folder and from the top of the
+checkout, where `git blame` opens the files that its options name. An unquoted `^` or `#`
+(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`).
+A `cd` in a POSIX shell must name a real folder from where the shell then is, because
+`CDPATH` can name another one. When a `CDPATH` that DAEX passes on
+does not start with the shell's own folder, only a place that starts with `/`, `./` or `../`
+passes. A `CDPATH` that only a shell profile sets is not seen. After `ls && cd a; cd b` the shell can be in two folders, and
+`b` must be in both.
+`rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
+no pattern, so `rg` is refused when such a file is a link into the data folder: in or above
+the searched folder, or tracked by git in the checkout. An untracked link below the searched
+folder is not seen, for example one from a separate clone in the project or from an unpacked
+archive. To find it, the check must read each folder, and the brain does not answer in that
+time. A `!` pattern in an ignore file shows a hidden folder to `rg`. It also cancels an
+`--exclude-dir` in `ugrep`, which is the `grep` of Claude's shell. So `rg` and a `grep` that skips
+folders are refused when one can match the data folder itself (`ignorePatterns.ts`): `!.ade`, but
+also `*` with `!*/`. For `rg` the check reads the ignore files in and above the folder that has the data
+folder, and the ones of git (`info/exclude`, `core.excludesFile`). `ugrep` reads only the
+`.gitignore` files from the searched folder down, but it compares a pattern with the path as the
+command line writes it. So only the last part of a pattern counts there (`ugrepPatternMayMatch`),
+and a line such as `!src/lib/**` or `!pro**` refuses the `grep`. An ignore file in UTF-16 refuses both. It looks for a data folder in the searched
+folder, and from there down to the chat's folder, but not in other folders below the searched
+one. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
+refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
+from git's index file, and `gitPathSettings.ts` reads the settings from the config files of
+the checkout and the person (not from the system's file). Git is refused when its folder of hooks (`core.hooksPath`,
+or its own) has a `post-index-change` hook, because `git status` runs that one. Other settings
+of the person can also name a program that a read runs, for example `core.fsmonitor`,
+`filter.<name>.clean` and `diff.external`. The check does not judge these, also when the
+program is a file of the project. The check starts no program: that
+would hold up the brain, and Windows would start a `git.exe` of the project.
+The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
+a link themselves, because they do not start in the shell's folder. For a link, the
+file and diff services refuse the whole data folder except the folders that a project shares
+(`linkLeadsToAdeState`), also the logs that a direct path can open. A skill's second file
+(`daex skill show <name> <file>`) has the same rule as its `SKILL.md`, in project folders and
+in bundled ones. Only a link is judged there, because a remote computer keeps the bundled
+skills in its own data folder (`~/.daex/agent-skills`).
+It looks at 2,000 places at most and refuses a command with more. On Windows a path to
+another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
+whose name ends in a dot or a space are refused.
+
+A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are
-`/proc/<process>` and `gh auth status -t`. `find`, `rg`, `grep`, `uniq`, `sort`,
+`/proc/<process>` and `gh auth status -t`. `gh` passes only when each address and each
+repository in the line is on github.com (`ghMayAskOtherHost`), because the request takes the
+text of the line with it. A chat for GitHub Enterprise gets a card for these. `find`, `rg`, `grep`, `uniq`, `sort`,
 `tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
 each word judged on its own; add a harmless option there when a read needs it.
 Claude applies it in
@@ -717,10 +786,43 @@ programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
 plan/ask gets `shell` behind the read-only hook; Pi gets `bash` (and
 `powershell` on Windows) behind `withPiReadOnlyShell`; OpenCode and Copilot
-answer a plan's shell ask `once` when it reads; Grok, Kimi, Qwen, Devin and
+answer a plan's shell ask `once` when it reads, but not when a host policy says
+`ask` (on OpenCode, any host policy); Grok, Kimi, Qwen, Devin and
 Antigravity allow an `execute` request once when it reads. Droid and Muse keep
-their own read-only modes. On Windows a Cursor or OpenCode command must read
-under both PowerShell and a POSIX shell (`shellCommandIsReadOnlyOnPlatform`).
+their own read-only modes. On Windows DAEX does not know which shell runs a
+Cursor or OpenCode command, so it must read under PowerShell, a POSIX shell and
+`cmd.exe` (`shellCommandIsReadOnlyOnPlatform`). A command inside a shell call
+(`powershell -Command "…"`, `bash -lc '…'`) is read only when every shell that can
+run the outer line sees one call with the same words
+(`shellInvocationIsReadOnly`). Text that a shell or a program can split again is
+refused: a PowerShell word with a `"` inside, a comma list with quotes or spaces
+for a program (`a,"b --output=x"` is two arguments), a word with `'`, `{`, `}` or a
+first `@` for a program that Git for Windows may bring (it reads its arguments
+again), `%NAME%` in `cmd.exe`, and
+`&`, `|`, `<`, `>`, `^`, `%` in the words of a `.cmd` file, which `daex` is on
+Windows. PowerShell also refuses a cmdlet option that stores its output in a
+variable, and a line that starts with a variable without `&`. `shellWords.ts`
+splits the line, `shellFolders.ts` looks at the disk.
+To `cmd.exe` a `'` is a part of a name. It starts `'git'.cmd` of the project for `'git' status`,
+so a program's name with a `'` is refused on Windows. It also runs what follows the `|` in
+`'a|b'`, and takes the one in `^|` for a letter. So a word with `&`, `|`, `<`, `>` or a `"` in
+it is refused there, also in a read such as `rg "a|b" src`. `argumentsFromCmd` reads the
+names that a program can get, and the disk is looked at for all of them. Codex starts the
+shell itself and only shows its arguments, so its call can have an operator in `'…'`
+(`joinedArguments`). In a POSIX shell the CLI's
+variable counts only by its exact name, with no quote or `\` in the name, and when the shell
+expands it (`posixShellRunsCli`):
+`$daex_cli_path` disappears there, and the next word is the program. That also happens to
+`$DAEX_CLI_PATH` without quotes when it is not set, so then `--help` after a command and
+`git` are refused. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
+refused when a folder where the shell can be has a file such as `git.cmd` for one of its
+programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
+program gives it, so on Windows a bash line must read as written and in that form
+(`lineForGitBash`). `bash` can also be the one of WSL, so the script of a `bash -lc` call
+has no quotes and no `\` there, except from Codex. `node-pty`, which Qwen uses, adds no
+quotes around a line that starts and ends with a `"`, so such a line is refused when it has
+an operator, a tab or a `$` after its first word, also around a PowerShell call. An example is
+`"$DAEX_CLI_PATH" linear issue X | rg "foo"`.
 
 
 ## Model selection flow

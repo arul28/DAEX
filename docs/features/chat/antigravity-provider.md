@@ -282,7 +282,9 @@ before each prompt and reads only the newest new step after it
   (`acpToolCallOnlyReads`). It reads the command from `command`, `cmd` or
   `CommandLine`. If they differ, or the call has any field DAEX does not know,
   the card is shown. So is one for a read of DAEX's own data: a `..` path from a
-  lane counts, the folder DAEX made for a personal chat or a scout does not.
+  lane counts, the folder DAEX made for a personal chat or a scout does not. A
+  host policy of `ask` or `deny` outranks this: the card is shown, or the call is
+  refused.
 - Since 1.5.25, `auto` and `accept-edits` escalations carry
   `_meta.antigravity.autoReview` metadata; `acpPermissionBridge.ts` extracts its escalation reason into the
   permission card's `decisionReason` and description.

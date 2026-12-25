@@ -6,6 +6,7 @@ import {
   mockState,
   path,
   tmpHomeRoot,
+  tmpRoot,
   waitFor,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, vi } from "vitest";
@@ -202,6 +203,20 @@ describe("copilot chat runtime", () => {
       decision: "decline",
     } as never);
     await expect(planWrite).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // A command that only reads also asks when the host's policy says "ask".
+    const planRead = planChat.ask({ kind: "shell", fullCommandText: "git log --oneline -5", commands: [{ identifier: "git log", readOnly: true }] });
+    await waitFor(() => planChat.cards().length === 2);
+    await planChat.harness.service.respondToInput({
+      sessionId: planChat.session.id,
+      itemId: (planChat.cards()[1]!.event as { itemId: string }).itemId,
+      decision: "decline",
+    } as never);
+    await expect(planRead).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // With no policy it runs, unless the runtime says that it runs in DAEX's data.
+    const plainPlan = await openCopilotChat("plan");
+    await expect(plainPlan.ask({ kind: "shell", fullCommandText: "cat notes.md" })).resolves.toMatchObject({ kind: "approve-once" });
+    void plainPlan.ask({ kind: "shell", fullCommandText: "cat notes.md", resolvedWorkingDirectory: path.join(tmpRoot, ".ade", "secrets") });
+    await waitFor(() => plainPlan.cards().length === 1);
 
     // `fallback: "ask"` is never bypassed by `full-auto` mode, `requestSandboxBypass`,
     // symlink targets escaping `sandboxRoot`, or `toolName` shadowing `kind`.
