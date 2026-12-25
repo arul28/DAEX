@@ -243,6 +243,10 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const response = await routeSessionEdits(new Request(edits, { headers: { [CLOUD_INSTANCE_HEADER]: "inst2" } }), edits.pathname, box.env, "user-1", NOW + 1000, undefined, async () => {});
     expect(await response!.json()).toMatchObject({ edits: [{ sessionId: moves, deleted: true }] });
     expect(await box.ids()).toEqual(["peer", "stray"]);
+    // Until a computer has read its part, an undo of the chat takes back all that went with it, on both computers.
+    box.exec("update cloud_session_edits set taken_at = null");
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: ["main"] });
+    expect(await box.ids()).toEqual(["child", "grandchild", "main", "peer", "stray"]);
   });
 
   it("shows a new title, pin, snooze and settle while asleep and hands them to the computer", async () => {

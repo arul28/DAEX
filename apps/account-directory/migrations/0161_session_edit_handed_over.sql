@@ -4,3 +4,8 @@
 -- second time (`handOverEditsStatements` in `src/cloud/store.ts`).
 -- Additive only: a Worker from before it never reads it.
 alter table cloud_session_edits add column handed_to text;
+
+-- The chat a subagent was deleted with, on the row it took along when it moved to
+-- another computer alone (`movePendingEditsStatements` in `src/cloud/sessionEditRows.ts`):
+-- a delete of its own there, which the undo of that chat's delete still takes back.
+alter table cloud_session_edits add column undo_with text;

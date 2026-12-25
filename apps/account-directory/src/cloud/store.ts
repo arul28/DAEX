@@ -1620,7 +1620,7 @@ export async function replacedAt(env: CloudDb, computer: Pick<ComputerRow, "user
 }
 
 const EDIT_WORDS = ["pinned", "snoozed_until", "settled_at"];
-const EDIT_DELETED_WITH = ["deleted_with", "other_project"];
+const EDIT_DELETED_WITH = ["deleted_with", "other_project", "undo_with"];
 
 /**
  * Puts the edits that `from` reads (`cloud_session_edits e …`) under the machine key `to`, together with what already

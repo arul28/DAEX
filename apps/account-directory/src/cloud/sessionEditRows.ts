@@ -26,6 +26,8 @@ export type EditRow = {
   taken_at: number | null;
   /** The computer that took this one's place and has the delete too (`movePendingEditsStatements`). */
   handed_to: string | null;
+  /** The chat this subagent was deleted with, when it moved to this computer without it: its undo takes this one back too. */
+  undo_with: string | null;
   updated_at: number;
 };
 
@@ -159,7 +161,7 @@ export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: stri
  * computer kept running it. No `sessionId`: all that waits under the old key.
  * `besideInstanceId`: the new computer, when the old one goes on with the same sessions on its disk. A delete is then
  * for both to do, or the old one would save the chat again, and goes to the new one once. A subagent that moves alone takes its delete along as its own: the chat it was
- * deleted with has none there.
+ * deleted with has none there, and still takes it back with its own (`undo_with`).
  */
 export function movePendingEditsStatements(
   env: Pick<CloudEnv, "DB">,
@@ -169,7 +171,7 @@ export function movePendingEditsStatements(
   const which = `e.user_id = ? and e.machine_key = ?${sessionId ? " and (e.session_id = ? or e.deleted_with = ?)" : ""}${onlyIf ? ` and ${onlyIf.sql}` : ""}`;
   const binds = [args.userId, args.fromMachineKey, ...(sessionId ? [sessionId, sessionId] : []), ...(onlyIf?.binds ?? [])];
   return [
-    ...(sessionId ? [env.DB.prepare(`update cloud_session_edits as e set deleted_with = null, other_project = null where ${which} and e.session_id = ?`).bind(...binds, sessionId)] : []),
+    ...(sessionId ? [env.DB.prepare(`update cloud_session_edits as e set undo_with = coalesce(deleted_with, undo_with), deleted_with = null, other_project = null where ${which} and e.session_id = ?`).bind(...binds, sessionId)] : []),
     env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}${besideInstanceId ? " and e.handed_to is not ?" : ""}`)).bind(args.toMachineKey, ...binds, ...(besideInstanceId ? [besideInstanceId] : [])),
     env.DB.prepare(`delete from cloud_session_edits as e where ${which}${besideInstanceId ? " and e.deleted_at is null" : ""}`).bind(...binds),
     // Its rows are only deletes from here: a value left on one would go over later, over newer ones.
@@ -184,15 +186,16 @@ export function movePendingEditsStatements(
 export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, root: string, now: number): Promise<boolean> {
   const [result] = await env.DB.batch([
     env.DB.prepare(`
-      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, updated_at = max(updated_at + 1, ?)
+      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, undo_with = null, updated_at = max(updated_at + 1, ?)
       where user_id = ? and session_id = ? and deleted_at is not null
         and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null and r.taken_at is not null)
     `).bind(now, userId, root, userId, root),
     env.DB.prepare(`
-      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, updated_at = max(updated_at + 1, ?)
-      where user_id = ? and deleted_with = ?
-        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null)
-    `).bind(now, userId, root, userId, root),
+      update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, undo_with = null, updated_at = max(updated_at + 1, ?3)
+      where user_id = ?1 and (deleted_with = ?2 or (undo_with = ?2 and taken_at is null))
+        and exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2)
+        and not exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2 and r.deleted_at is not null)
+    `).bind(userId, root, now),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
       .bind(userId),
   ]);
