@@ -1,10 +1,11 @@
-import type {
-  SessionAttentionSource,
-  SessionSettleOverride,
-  SessionWakeReason,
-  TerminalRuntimeState,
-  TerminalSessionStatus,
-  TerminalToolType,
+import {
+  isChatToolType,
+  type SessionAttentionSource,
+  type SessionSettleOverride,
+  type SessionWakeReason,
+  type TerminalRuntimeState,
+  type TerminalSessionStatus,
+  type TerminalToolType,
 } from "./types/sessions";
 
 /**
@@ -491,6 +492,47 @@ export function canonicalSessionState(args: CanonicalSessionInputs): CanonicalSe
   }
 
   return { phase: "running", badge: null, liveness: "turn" };
+}
+
+/**
+ * The summary fields that feed `canonicalSessionState`. Derived directly from
+ * `CanonicalSessionInputs` so new canonical inputs cannot drift silently across
+ * summary-projection call sites.
+ */
+export type CanonicalSessionSummaryInput = Omit<
+  CanonicalSessionInputs,
+  "nowMs" | "isChatTool" | "prWatchActive"
+> & {
+  activeBackgroundTaskCount?: number | null;
+  activePrWatch?: unknown;
+};
+
+/**
+ * Derive canonical session state from a summary object (renderer summary,
+ * nesting row, or stale-deadline input) through one shared mapping.
+ */
+export function canonicalStateFromSummary(
+  summary: CanonicalSessionSummaryInput,
+  nowMs?: number,
+): CanonicalSessionState {
+  return canonicalSessionState({
+    status: summary.status,
+    runtimeState: summary.runtimeState ?? null,
+    toolType: summary.toolType ?? null,
+    pendingInputItemId: summary.pendingInputItemId ?? null,
+    attentionSource: summary.attentionSource ?? null,
+    lastOutputPreview: summary.lastOutputPreview,
+    lastActivityAt: summary.lastActivityAt ?? null,
+    exitCode: summary.exitCode ?? null,
+    settledAt: summary.settledAt ?? null,
+    settleOverride: summary.settleOverride ?? null,
+    attentionRequestedAt: summary.attentionRequestedAt ?? null,
+    lastTurnFailedAt: summary.lastTurnFailedAt ?? null,
+    backgroundWork: backgroundWorkFromSummary(summary),
+    prWatchActive: Boolean(summary.activePrWatch),
+    nowMs,
+    isChatTool: isChatToolType,
+  });
 }
 
 /**

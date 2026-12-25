@@ -142,7 +142,7 @@ extension WorkRootListScreen {
   func leadDeletePlan(for session: TerminalSessionSummary) -> WorkLeadDeletePlan? {
     syncService.leadDeletePlan(
       for: session,
-      sessions: syncService.leadDeleteCandidateSessions(additional: mergedSessions),
+      sessions: syncService.leadDeleteCandidateSessions(of: session, additional: mergedSessions),
       chatSummaries: chatSummaries,
       listedCount: max(
         sessionPresentation.subagentMarkByParentId[session.id]?.count ?? 0,
@@ -1102,7 +1102,7 @@ extension WorkRootListScreen {
   }
 
   func goToLane(_ session: TerminalSessionSummary) {
-    let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
+    let laneId = syncService.laneId(resolvedWorkNavigationLaneId(for: session, lanes: lanes), ofChat: session.id)
     Task { @MainActor in
       // Context-menu actions fire before iOS finishes dismissing the menu. Wait
       // briefly so Lanes can present detail without feeling sluggish.
@@ -1440,8 +1440,15 @@ extension WorkRootListScreen {
     let machineKey = lane.machineKey
     // One of the focused computer's other checkouts opens there: its rows are
     // not on a light link that could stream them.
-    let projectId = projectId ?? syncService.remoteLaneRepo(laneId: laneId)?.projectId
-    let project = projectId.flatMap { syncService.checkoutProject(machineKey: machineKey, projectId: $0) }
+    let ownProjectId: String?
+    do {
+      ownProjectId = try projectId ?? syncService.laneRepo(laneId: laneId)?.projectId
+    } catch {
+      ADEHaptics.error()
+      actionErrorMessage = error.localizedDescription
+      return
+    }
+    let project = ownProjectId.flatMap { syncService.checkoutProject(machineKey: machineKey, projectId: $0) }
     guard let project else {
       ADEHaptics.error()
       actionErrorMessage = "That machine is not paired with this phone any more."
@@ -1695,12 +1702,20 @@ extension WorkRootListScreen {
   func startChatInLane(_ lane: LaneSummary) {
     // The new-chat page starts in the open project on this computer, so a lane
     // of its other checkout opens that one first, as "Run on" does there.
-    if let remote = workParseRemoteLaneId(lane.id), remote.machineKey == syncService.focusedMachineKey,
-       let checkout = syncService.remoteLaneRepo(laneId: lane.id) {
-      openCheckout(ofLane: lane.id, projectId: checkout.projectId) { plainLaneId in
-        syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: plainLaneId, startsChat: true)
+    if let remote = workParseRemoteLaneId(lane.id), remote.machineKey == syncService.focusedMachineKey {
+      do {
+        if let checkout = try syncService.laneRepo(laneId: lane.id) {
+          openCheckout(ofLane: lane.id, projectId: checkout.projectId) { plainLaneId in
+            syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: plainLaneId, startsChat: true)
+          }
+          return
+        }
+      } catch {
+        // Two copies list the lane: the open project's Primary is neither.
+        ADEHaptics.error()
+        actionErrorMessage = error.localizedDescription
+        return
       }
-      return
     }
     pushNewChatRoute(preferredLaneId: lane.id)
   }

@@ -72,27 +72,42 @@ func fleetProjectsMatch(
 
 /// Lane ids of another machine live in the list under a namespaced id, so a
 /// lane never merges with a focused-machine lane (or another machine's).
-func workRemoteLaneId(machineKey: String, laneId: String) -> String {
-  "\(workRemoteLaneIdPrefix)\(machineKey)|\(laneId)"
+/// `checkoutProjectId` names the lane's checkout too, for a lane id that two
+/// copies of the project on that machine have (`SyncCopyLaneIds`).
+func workRemoteLaneId(machineKey: String, laneId: String, checkoutProjectId: String? = nil) -> String {
+  let tagged = "\(workRemoteLaneIdPrefix)\(machineKey)|\(laneId)"
+  return checkoutProjectId.map { "\(tagged)\(workRemoteLaneCheckoutSeparator)\($0)" } ?? tagged
 }
 
 private let workRemoteLaneIdPrefix = "fleet|"
+private let workRemoteLaneCheckoutSeparator: Character = "\u{1}"
 
 /// Whether a lane id is another machine's namespaced lane id.
 func isWorkRemoteLaneId(_ laneId: String) -> Bool {
   laneId.hasPrefix(workRemoteLaneIdPrefix)
 }
 
-/// The machine and the plain lane id of a namespaced lane id, or nil for a
-/// focused-machine lane id.
-func workParseRemoteLaneId(_ laneId: String) -> (machineKey: String, laneId: String)? {
+/// What a namespaced lane id says.
+struct WorkRemoteLaneRef: Equatable {
+  let machineKey: String
+  /// The lane's id on its machine.
+  let laneId: String
+  /// The project of the checkout the id names, when it names one.
+  var checkoutProjectId: String?
+}
+
+/// The parts of a namespaced lane id, or nil for a focused-machine lane id.
+func workParseRemoteLaneId(_ laneId: String) -> WorkRemoteLaneRef? {
   guard laneId.hasPrefix(workRemoteLaneIdPrefix) else { return nil }
   let rest = laneId.dropFirst(workRemoteLaneIdPrefix.count)
   guard let bar = rest.firstIndex(of: "|") else { return nil }
   let machineKey = String(rest[..<bar])
-  let plain = String(rest[rest.index(after: bar)...])
+  let lane = rest[rest.index(after: bar)...]
+  let separator = lane.firstIndex(of: workRemoteLaneCheckoutSeparator)
+  let plain = String(lane[..<(separator ?? lane.endIndex)])
   guard !machineKey.isEmpty, !plain.isEmpty else { return nil }
-  return (machineKey, plain)
+  let projectId = separator.map { String(lane[lane.index(after: $0)...]) }
+  return WorkRemoteLaneRef(machineKey: machineKey, laneId: plain, checkoutProjectId: projectId.flatMap(nonEmptyTrimmed))
 }
 
 /// The machine name of another machine's namespaced lane id, for a picker

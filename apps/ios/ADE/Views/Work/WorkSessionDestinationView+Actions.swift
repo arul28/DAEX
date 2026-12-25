@@ -321,10 +321,6 @@ extension WorkSessionDestinationContent {
             chatSessionId: sessionId
           )
           updateLocalEchoAttachments(echoId: echoId, attachments: liveRefs.isEmpty ? nil : liveRefs)
-          // The woken computer may have sent a newer list meanwhile.
-          if let sendingCommentsToken {
-            try syncService.confirmThreadCommentsForSend(sendingCommentsToken, hasOtherContent: true)
-          }
           do {
             delivery = try await syncService.sendChatMessage(
               sessionId: sessionId,
@@ -665,11 +661,8 @@ extension WorkSessionDestinationContent {
     syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.focusedMachineKey ?? "focused"
   }
 
-  /// The sign-in card may run here: a same-machine quick look at another
-  /// project's chat stays read-only until it activates, like its composer.
-  var providerSignInAllowed: Bool {
-    !(isCrossProject && !isRemoteMachineChat)
-  }
+  /// The sign-in card may run here.
+  var providerSignInAllowed: Bool { !isReadOnlyQuickLook }
 
   /// The chat machine's connection, where a signed-out agent signs in again;
   /// nil for a chat on a machine the phone has no connection to, which must
@@ -728,9 +721,7 @@ extension WorkSessionDestinationContent {
 
   /// The account row's switch, when this device may move the chat.
   var chatAccountSwitchAction: (@MainActor (String) async -> String?)? {
-    // A same-machine quick look at another project's chat stays read-only
-    // until it activates, like its composer.
-    if isCrossProject && !isRemoteMachineChat { return nil }
+    if isReadOnlyQuickLook { return nil }
     guard syncService.canInvokeChatRemoteAction("chat.switchAccount", sessionId: sessionId) else { return nil }
     return { instanceId in await switchChatAccount(to: instanceId) }
   }
@@ -1722,12 +1713,24 @@ extension WorkSessionDestinationContent {
       errorMessage = "Open \(machine)'s projects from the Hub to browse its files."
       return
     }
+    guard !isReadOnlyQuickLook else {
+      errorMessage = "Open this chat's project to browse its files."
+      return
+    }
     guard let session else { return }
 
     do {
-      let workspaces = try await syncService.listWorkspaces()
-      guard let workspace = workFilesWorkspace(for: session.laneId, in: workspaces) else {
-        errorMessage = "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
+      // As the header names it: never the open project's lane for a chat of
+      // another checkout that carries the same plain id.
+      let isOtherCheckout = isOtherCheckoutChatOfOpenProject
+      let laneId = isOtherCheckout ? syncService.laneId(headerMenuLaneId, ofChat: session.id) : session.laneId
+      let found = isOtherCheckout
+        ? try await filesWorkspaceOfOtherCheckout(laneId: laneId, sync: syncService)
+        : workFilesWorkspace(for: laneId, in: try await syncService.listWorkspaces())
+      guard let workspace = found else {
+        errorMessage = isOtherCheckout
+          ? "This chat's lane is no longer in its copy of the project."
+          : "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
         return
       }
 
@@ -1756,20 +1759,20 @@ extension WorkSessionDestinationContent {
       case .file(let resolvedPath):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: resolvedPath
         )
       case .directory(let resolvedPath):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: resolvedPath,
           pathKind: .directory
         )
       case .ambiguous(let name):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: nil,
           searchQuery: name
         )
@@ -1781,7 +1784,7 @@ extension WorkSessionDestinationContent {
         if relativePath.contains("/") {
           syncService.requestedFilesNavigation = FilesNavigationRequest(
             workspaceId: workspace.id,
-            laneId: session.laneId,
+            laneId: laneId,
             relativePath: relativePath
           )
         } else {
@@ -1838,8 +1841,10 @@ extension WorkSessionDestinationContent {
   }
 
   func openSessionLane() {
-    guard session ?? initialSession != nil else { return }
-    syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: headerMenuLaneId)
+    guard let current = session ?? initialSession else { return }
+    syncService.requestedLaneNavigation = LaneNavigationRequest(
+      laneId: syncService.laneId(headerMenuLaneId, ofChat: current.id)
+    )
   }
 
   /// Routes a standalone spawned chat back to its parent through the same
@@ -1973,8 +1978,9 @@ extension WorkSessionDestinationContent {
 
   /// The chat's row with its newest Lead config and title, for the Lead sheets and calls.
   private var leadRow: TerminalSessionSummary? {
+    // The phone's own rows are the open project's: another copy's chat is not there.
     guard var row = session
-      ?? syncService.localSession(id: sessionId)
+      ?? (isRemoteOnlyChat ? nil : syncService.localSession(id: sessionId))
       ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: "")
       ?? initialSession
     else { return nil }
@@ -2076,6 +2082,7 @@ extension WorkSessionDestinationContent {
     if !confirmed, let lead = leadRow, lead.isLead {
       let listed = (try? await syncService.fetchSessions()) ?? []
       let candidates = syncService.leadDeleteCandidateSessions(
+        of: lead,
         additional: Array(effectiveChatChildRoster.childrenById.values) + listed
       )
       let summaries = syncService.chatSummaryCache.merging(effectiveChatChildRoster.summaries) { _, roster in roster }
@@ -2121,9 +2128,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func copyCurrentSessionDeepLink() {
-    let laneId = (session ?? initialSession).map {
-      resolvedWorkNavigationLaneId(for: $0, lanes: lanes)
-    }
+    let laneId = nonEmptyTrimmed(headerMenuLaneId)
     let lane = laneId.flatMap { id in lanes.first(where: { $0.id == id }) }
     // A personal chat belongs to a machine, not a project: no owner pair.
     let ownership = personalChat

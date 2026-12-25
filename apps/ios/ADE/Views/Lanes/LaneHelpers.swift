@@ -38,11 +38,38 @@ private func laneLinearIssueLinkRoleRank(_ role: String) -> Int {
   }
 }
 
+/// The lanes pinned in Lanes and Work, which share the saved list. A pin has the
+/// lane's computer and never its copy of the project, as Work's rows do: it
+/// stays when a second copy comes or goes, and counts for the lane in both.
+struct LanePins: Equatable {
+  private(set) var ids: Set<String>
+
+  init(storage: String) {
+    ids = Set(storage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+  }
+
+  var storage: String { ids.sorted().joined(separator: ",") }
+
+  func contains(_ laneId: String) -> Bool { ids.contains(Self.pinId(laneId)) }
+
+  mutating func toggle(_ laneId: String) {
+    let id = Self.pinId(laneId)
+    if ids.remove(id) == nil { ids.insert(id) }
+  }
+
+  mutating func keep(where isStillHere: (String) -> Bool) { ids = ids.filter(isStillHere) }
+
+  private static func pinId(_ laneId: String) -> String {
+    guard let lane = workParseRemoteLaneId(laneId), lane.checkoutProjectId != nil else { return laneId }
+    return workRemoteLaneId(machineKey: lane.machineKey, laneId: lane.laneId)
+  }
+}
+
 func laneListFilteredSnapshots(
   _ snapshots: [LaneListSnapshot],
   scope: LaneListScope,
   searchText: String,
-  pinnedLaneIds: Set<String>
+  pinnedLaneIds: LanePins
 ) -> [LaneListSnapshot] {
   snapshots
     .filter { snapshot in

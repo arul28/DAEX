@@ -1,21 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   nextScheduledWakeDeadlineMs,
+  nextSessionStaleDeadlineMs,
   nextTurnStallDeadlineMs,
+  type SessionStaleInput,
   type TurnStallInput,
 } from "../../shared/sessionStatusPresentation";
 
 const MAX_CLOCK_DELAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * "Now" for the turn-stall rule. A silent turn becomes stalled five minutes
- * after its last output with no new data at all, so the caller re-renders
- * exactly at the next such deadline instead of polling. A scheduled wake that
- * never starts turns overdue the same way, so its deadline counts too. The
+ * "Now" for time-driven session status rules. A silent turn stalls five
+ * minutes after its last output, a scheduled wake turns overdue past its grace
+ * window, and any active run (or resting non-`pr_watch` background work) turns
+ * stale after `SESSION_STALE_AFTER_MS` (3h) with no new data at all — so the
+ * caller re-renders right at the next such deadline instead of polling. The
  * value also moves whenever `sessions` changes identity.
  */
 export function useTurnStallClock(
-  sessions: readonly (TurnStallInput & { nextWakeAt?: string | null })[],
+  sessions: readonly (TurnStallInput & SessionStaleInput & { nextWakeAt?: string | null })[],
 ): number {
   const [epoch, setEpoch] = useState(0);
   const nowMs = useMemo(() => {
@@ -24,8 +27,11 @@ export function useTurnStallClock(
     return Date.now();
   }, [epoch, sessions]);
   useEffect(() => {
-    const deadlines = [nextTurnStallDeadlineMs(sessions, nowMs), nextScheduledWakeDeadlineMs(sessions, nowMs)]
-      .filter((value): value is number => value != null);
+    const deadlines = [
+      nextTurnStallDeadlineMs(sessions, nowMs),
+      nextScheduledWakeDeadlineMs(sessions, nowMs),
+      nextSessionStaleDeadlineMs(sessions, nowMs),
+    ].filter((value): value is number => value != null);
     if (deadlines.length === 0) return undefined;
     const deadline = Math.min(...deadlines);
     // A wake can be weeks away, past setTimeout's 32-bit limit, which would fire

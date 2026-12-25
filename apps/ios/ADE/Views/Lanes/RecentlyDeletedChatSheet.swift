@@ -256,7 +256,10 @@ struct RecentlyDeletedChatSheet: View {
           repo: repo,
           timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
         )
-        next = laneSnapshotsWithoutCloudMainCheckout(snapshots, machineKey: repo.machineKey, sync: syncService).map(\.lane)
+        next = syncService.pickerLanes(
+          laneSnapshotsWithoutCloudMainCheckout(snapshots, machineKey: repo.machineKey, sync: syncService).map(\.lane),
+          in: repo
+        )
       }
       next = next.filter { $0.archivedAt == nil }
       lanes = next

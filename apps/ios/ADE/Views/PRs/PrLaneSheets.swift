@@ -228,7 +228,7 @@ struct PrLaneLinkSheet: View {
                 selectedLaneId = lane.id
               } label: {
                 ADESettingsRow(
-                  title: machineContext.machineName(forLaneId: lane.id).map { "\(lane.name) · \($0)" } ?? lane.name,
+                  title: machineContext.pickerPlace(forLaneId: lane.id).map { "\(lane.name) · \($0)" } ?? lane.name,
                   hint: lane.branchRef,
                   symbol: "arrow.triangle.branch"
                 ) {

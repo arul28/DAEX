@@ -227,6 +227,7 @@ import {
   countCommentsForNextSend,
   flushThreadCommentsForSend,
   guestCommentsForNextSend,
+  hasCommentsHostWillTakeForSend,
   threadCommentClientIdsToExclude,
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
@@ -22931,13 +22932,14 @@ function AgentChatPaneContent({
         includeThreadComments && threadCommentsSessionAtSend ? shownThreadComments(threadCommentsSessionAtSend) : [],
       );
       if (guestCommentChanged) throw new Error(GUEST_COMMENT_CHANGED_NOT_SENT);
-      // The hand-over can find them gone. The host takes an empty message without a word, so nothing goes.
+      // The hand-over can find them gone (or leave only unpicked guest comments
+      // that the host skips). The host takes an empty message without a word, so nothing goes.
       if (
         includeThreadComments
         && threadCommentsSessionAtSend
         && !finalText.trim().length
         && !attachmentsSnapshot.length
-        && !threadCommentsReadyToSend(threadCommentsSessionAtSend, sendingComments).length
+        && !hasCommentsHostWillTakeForSend(threadCommentsSessionAtSend, sendingComments, guestCommentsForSend)
       ) {
         throw new Error("Not sent. Your comments were sent or removed on another device.");
       }

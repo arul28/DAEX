@@ -33,13 +33,37 @@ extension SyncService {
     return !isCloudFleetKey(machineKey ?? focusedMachineKey) && supportsBotAdopt(machineKey: machineKey)
   }
 
+  /// This chat's Lead in a fleet snapshot, from the chat's own copy when the
+  /// phone knows which one that is.
+  func fleetLeadSnapshot(sessionId: String, machines: [MachineFleet.Machine]) -> WorkRemoteRosterLeadSnapshot {
+    let copy = remoteMachineChat(sessionId: sessionId)
+    let scope = chatCommandScope(for: sessionId)
+    // Another project on the focused computer: no other computer has its row.
+    if copy == nil, scope.projectId != nil || scope.rootPath != nil { return .unlisted }
+    return workFleetRemoteRosterLeadSnapshot(
+      sessionId: sessionId,
+      focusedMachineKey: focusedMachineKey,
+      machines: machines,
+      copy: copy.flatMap { mayHaveMovedToAnotherCloudComputer($0) ? nil : $0 }
+    )
+  }
+
   /// Collects every known session across `additional`, the focused machine's
   /// hub roster, and connected/resting fleet machines so Lead delete planning
   /// outside `WorkRootScreen` (Hub, notifications, deep links) never misses
   /// cross-machine or DAEX Cloud threads.
-  func leadDeleteCandidateSessions(additional: [TerminalSessionSummary]) -> [TerminalSessionSummary] {
-    var result = additional
-    var seen = Set(additional.map(\.id))
+  ///
+  /// A folder copied with its `.ade` has threads with the same ids, and the
+  /// first row of an id wins: the rows of the Lead's own copy come first, and
+  /// each row says which copy it is of, so the delete never takes the threads
+  /// of another copy. A resting DAEX Cloud computer's saved copies stay last: a
+  /// thread that moved to a new computer has its live row there.
+  func leadDeleteCandidateSessions(
+    of lead: TerminalSessionSummary,
+    additional: [TerminalSessionSummary]
+  ) -> [TerminalSessionSummary] {
+    var result: [TerminalSessionSummary] = []
+    var seen = Set<String>()
 
     func append(projects: [RemoteRosterProject], machineKey: String?) {
       for project in projects {
@@ -50,23 +74,49 @@ extension SyncService {
           let laneName = laneNameById[chat.laneId] ?? ""
           var row = chat.asTerminalSessionSummary(laneName: laneName)
           if !isPlainActive, let machineKey, !machineKey.isEmpty {
-            row.laneId = workRemoteLaneId(machineKey: machineKey, laneId: chat.laneId)
+            row.laneId = workRemoteLaneId(
+              machineKey: machineKey,
+              laneId: chat.laneId,
+              checkoutProjectId: project.projectId
+            )
           }
           result.append(row)
         }
       }
     }
 
-    append(projects: rosterProjectsIncludingOlderChats, machineKey: focusedMachineKey)
-    if let fleet = machineFleet {
-      for machine in fleet.machines where machine.machineKey != focusedMachineKey {
-        append(projects: machine.projects, machineKey: machine.machineKey)
-      }
-      for machine in fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
-        append(projects: machine.projects, machineKey: machine.machineKey)
-      }
+    let others = ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
+      .filter { $0.machineKey != focusedMachineKey }
+    if let home = leadHomeOutsideOpenProject(lead) {
+      let projects = home.machineKey == focusedMachineKey
+        ? rosterProjectsIncludingOlderChats
+        : others.first { $0.machineKey == home.machineKey && !$0.usesSavedProjects }?.projects ?? []
+      append(projects: projects.filter { $0.projectId == home.projectId }, machineKey: home.machineKey)
     }
+    for row in additional where seen.insert(row.id).inserted { result.append(row) }
+    append(projects: rosterProjectsIncludingOlderChats, machineKey: focusedMachineKey)
+    for machine in others { append(projects: machine.projects, machineKey: machine.machineKey) }
     return result
+  }
+
+  /// The copy a Lead is in; nil for one of the open project.
+  private func leadHomeOutsideOpenProject(_ lead: TerminalSessionSummary) -> (machineKey: String?, projectId: String)? {
+    let owner = leadOwner(of: lead.id)
+    if !owner.keepsPhoneRow { return (owner.machineKey, owner.projectId) }
+    guard localSession(id: lead.id) == nil, let location = leadThreadLocation(lead),
+          location.machineKey != focusedMachineKey
+            || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
+    else { return nil }
+    return (location.machineKey, location.projectId)
+  }
+
+  private func leadThreadLocation(_ thread: TerminalSessionSummary) -> SyncFleetChatLocation? {
+    let lane = workParseRemoteLaneId(thread.laneId)
+    return fleetChatLocation(
+      sessionId: thread.id,
+      preferredMachineKey: lane?.machineKey,
+      preferredProjectId: lane?.checkoutProjectId
+    )
   }
 
   /// The threads a Lead's delete is about, or nil when it manages none.
@@ -173,11 +223,9 @@ extension SyncService {
   private func registerTemporaryLeadThreadRouteIfNeeded(_ thread: TerminalSessionSummary) -> Bool {
     guard remoteMachineChat(sessionId: thread.id) == nil,
           chatCommandScope(for: thread.id).projectId == nil,
-          localSession(id: thread.id) == nil,
-          let location = fleetChatLocation(
-            sessionId: thread.id,
-            preferredMachineKey: workParseRemoteLaneId(thread.laneId)?.machineKey
-          )
+          // A row of another copy is not the phone's own row with the same id.
+          localSession(id: thread.id) == nil || isWorkRemoteLaneId(thread.laneId),
+          let location = leadThreadLocation(thread)
     else { return false }
     if location.machineKey == focusedMachineKey,
        isActiveProject(id: location.projectId, rootPath: location.rootPath) {

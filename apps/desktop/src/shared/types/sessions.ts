@@ -199,6 +199,16 @@ export function isTrackedAgentCliToolType(
     || toolType === "opencode-orchestrated";
 }
 
+/**
+ * Whether `toolType` represents an agent chat (Cursor or any `*-chat` tool);
+ * tracked CLIs and plain shells return false.
+ */
+export function isChatToolType(toolType: string | null | undefined): boolean {
+  if (!toolType) return false;
+  const normalized = toolType.trim().toLowerCase();
+  return normalized === "cursor" || normalized.endsWith("-chat");
+}
+
 export type TerminalRuntimeState = "running" | "waiting-input" | "idle" | "exited" | "killed";
 
 /** Explicit settle pin. Cleared on activity with `settled_at`. */
