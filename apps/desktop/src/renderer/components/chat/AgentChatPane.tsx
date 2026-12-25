@@ -748,7 +748,7 @@ import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
 import { adeCloudOsForInstanceId, isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
-import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import {
   LAUNCH_PROFILE_TITLE,
@@ -20567,13 +20567,14 @@ function AgentChatPaneContent({
   const handleDeleteSelectedChat = useCallback(async () => {
     if (!selectedSessionId || !selectedSession) return;
     const label = chatSessionTitle(selectedSession).trim() || "this chat";
+    await readBorrowers(chatRuntimePinRef.current);
     const runnerWarning = borrowedRunnersWarningForChats(
-      [
-        selectedSessionId,
-        selectedSession.sideChatSessionId ?? null,
-        ...selectedSubagentSnapshots.map((snapshot) => snapshot.childSessionId ?? null),
-      ],
+      [selectedSessionId, selectedSession.sideChatSessionId],
       "chat",
+      // Only for a pane whose chats are in no list (a personal chat): a loaded row says better whether a thread stays.
+      selectedSubagentSnapshots.flatMap((snapshot) => snapshot.childSessionId
+        ? [{ id: snapshot.childSessionId, orchestrationParentSessionId: selectedSessionId, spawnKind: snapshot.spawnKind ?? "subagent" }]
+        : []),
     );
     const confirmed = await confirmDialog({
       title: "Delete chat?",

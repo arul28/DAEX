@@ -5,7 +5,7 @@ import { confirmDialog } from "../ui/dialog";
 import { withChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
-import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 
 /**
@@ -327,6 +327,7 @@ export async function endSideChatWithConfirm(args: {
   shownSideSessionId: string;
 }): Promise<boolean> {
   const { mainSessionId, runtimePin, shownSideSessionId } = args;
+  await readBorrowers(runtimePin);
   const runnerWarning = borrowedRunnersWarningForChats([shownSideSessionId], "chat");
   const end = await confirmDialog({
     title: "End the side chat?",

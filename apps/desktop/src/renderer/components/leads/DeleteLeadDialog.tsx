@@ -13,7 +13,7 @@ import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSaved
 import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
 import { cloudLanePendingPower, holdCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
-import { borrowedRunnersWarningForLead } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForLead, useReadBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
 import { callCloudMachineAction } from "../remoteTargets/useCloudBoxActions";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -193,6 +193,7 @@ export function DeleteLeadDialog({
   const awakeKept = rows.filter((row) => row.cloud?.awake && ["release", "delete_chats"].includes(actionFor(row))).length;
 
   const rowsGoing = (...actions: LeadCleanupAction[]) => rows.filter((row) => actions.includes(actionFor(row)));
+  useReadBorrowers(binding ?? projectBinding);
   const cloudGoing = new Set(rowsGoing("delete_cloud").map((row) => row.cloud?.instanceId));
   const borrowedWarning = borrowedRunnersWarningForLead(session.id, {
     chatIds: rowsGoing("delete_chats").flatMap((row) => row.threads.map((thread) => thread.id)),

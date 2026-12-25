@@ -33,7 +33,8 @@ import {
 import { showToast } from "../app/toast/toastStore";
 import { renameBot } from "../bots/avatar/botLookRegistry";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "../bots/botActions";
-import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { rootAppStoreApi } from "../../state/appStore";
+import { borrowedRunnersWarningForChats, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import type { PersonalChatRow } from "./personalChatMachines";
@@ -206,6 +207,7 @@ export function useRailActions({
     const scoutItemsToDelete = items.filter((item): item is ScoutItem => item.kind === "scout");
     const chatItemsToDelete = items.filter((item): item is ChatItem => item.kind === "chat");
     if (scoutItemsToDelete.length === 0 && chatItemsToDelete.length === 0) return;
+    await readBorrowers(rootAppStoreApi.getState().projectBinding);
     const copy = deleteConfirmCopy(scoutItemsToDelete.map((item) => item.bot), chatItemsToDelete.map((item) => item.session));
     const confirmed = await confirmDialog({ ...copy, destructive: true });
     if (!confirmed) return;

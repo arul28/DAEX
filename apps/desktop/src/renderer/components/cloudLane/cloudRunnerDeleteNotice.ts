@@ -1,6 +1,8 @@
+import { useEffect, useReducer } from "react";
+
 import { cloudRunnerDeleteSentence, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
-import type { TerminalSessionSummary } from "../../../shared/types";
+import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import {
   adeCloudLaneComputersNow,
   adeCloudRunnersNow,
@@ -15,23 +17,76 @@ type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessi
   laneId?: string | null;
 };
 
+/** Chats that own a borrowed computer and are in no list, such as a finished subagent; `readBorrowers` reads them. */
+const readRows = new Map<string, SessionLike>();
+const BORROWER_READ_MS = 2_000;
+const MAX_PARENT_STEPS = 4;
+
+/** The rows the window's session lists hold, on any machine. */
+function listedSessions(): SessionLike[] {
+  const cross = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId);
+  return [...cachedSessionsNow(), ...cross.flatMap((entry) => entry.sessions)];
+}
+
+/** Each chat once: a listed row first, then one read for a question, then what the caller knows. */
 function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): SessionLike[] {
-  const seen = new Set<string>();
-  const out: SessionLike[] = [];
-  const push = (session: SessionLike) => {
-    if (!session.id || seen.has(session.id)) return;
-    seen.add(session.id);
-    out.push(session);
+  const byId = new Map<string, SessionLike>();
+  for (const session of [...listedSessions(), ...readRows.values(), ...(extraSessions ?? [])]) {
+    if (session.id && !byId.has(session.id)) byId.set(session.id, session);
+  }
+  return [...byId.values()];
+}
+
+/**
+ * Reads, on these machines, the chats that own a borrowed computer and that no list holds (the lists leave out
+ * finished subagents), with their parents. Wait for it before a delete question. It reads nothing when every owner
+ * is listed, wakes no computer and gives up after 2 seconds.
+ */
+export async function readBorrowers(...bindings: (OpenProjectBinding | null | undefined)[]): Promise<void> {
+  const owners = new Set(adeCloudRunnersNow().map((runner) => runner.chatId));
+  if (!owners.size) return;
+  // A row read before may have changed since: only a listed one is known.
+  const listed = new Set(listedSessions().map((session) => session.id));
+  const missing = [...owners].filter((id) => !listed.has(id));
+  if (!missing.length) return;
+  const readOn = async (binding: OpenProjectBinding) => {
+    const asked = new Set<string>();
+    let ids = missing;
+    for (let step = 0; step < MAX_PARENT_STEPS && ids.length; step += 1) {
+      for (const id of ids) asked.add(id);
+      const rows = await Promise.all(ids.map((id) => window.ade.sessions.get(id, binding)));
+      const parents = new Set<string>();
+      for (const row of rows) {
+        if (!row) continue;
+        readRows.set(row.id, row);
+        const parent = unwrapParentSessionId(row.orchestrationParentSessionId);
+        if (parent && !listed.has(parent) && !asked.has(parent)) parents.add(parent);
+      }
+      ids = [...parents];
+    }
   };
-  for (const session of cachedSessionsNow()) push(session);
-  const cross = rootAppStoreApi.getState().crossMachineLanesByMachineId;
-  for (const entry of Object.values(cross)) {
-    for (const session of entry.sessions) push(session);
-  }
-  if (extraSessions) {
-    for (const session of extraSessions) push(session);
-  }
-  return out;
+  const machines = new Map(bindings.flatMap((binding) => (binding ? [[binding.key, binding] as const] : [])));
+  const reads = [...machines.values()].map((binding) => readOn(binding).catch((error: unknown) => {
+    console.warn("[cloud] reading the chats that borrowed a computer failed", error instanceof Error ? error.message : String(error));
+  }));
+  let timer: number | undefined;
+  await Promise.race([
+    Promise.all(reads),
+    new Promise<void>((resolve) => { timer = window.setTimeout(resolve, BORROWER_READ_MS); }),
+  ]);
+  window.clearTimeout(timer);
+}
+
+/** `readBorrowers` for a dialog that names the computers as it draws: draws again once they are read. */
+export function useReadBorrowers(binding: OpenProjectBinding | null | undefined): void {
+  const [, redraw] = useReducer((count: number) => count + 1, 0);
+  const key = binding?.key ?? null;
+  useEffect(() => {
+    let open = true;
+    void readBorrowers(binding).then(() => { if (open) redraw(); });
+    return () => { open = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
 }
 
 /**

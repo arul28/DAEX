@@ -25,7 +25,7 @@ import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
 import { NoProjectCopyNotice } from "./ProjectCopyScope";
-import { borrowedRunnersWarningForChats, borrowedRunnersWarningForLanes } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, borrowedRunnersWarningForLanes, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 
 /**
@@ -443,6 +443,7 @@ export function ArchiveSection() {
         laneId: item.laneId,
         ...(item.parentChatId ? { orchestrationParentSessionId: item.parentChatId, spawnKind: "subagent" as const } : {}),
       }));
+    await readBorrowers(...targets.map((row) => row.pin));
     const laneWarning = laneIds.length > 0
       ? borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", extraSessions)
       : null;

@@ -3,7 +3,7 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
-import { borrowedRunnersWarningForLanes } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForLanes, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 
 export type HistoryLaneActionId =
@@ -521,6 +521,7 @@ export async function runHistoryLaneAction(args: {
       }
       case "delete_lane_worktree": {
         const currentName = laneName?.trim() || "this lane";
+        await readBorrowers(pin);
         const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
         if (!await promptConfirmOrCancel(
           withBorrowedLead(runnerWarning, `Delete ${currentName}'s ${BRAND.NAME} lane and worktree? Type delete to confirm. The local branch stays.`),
@@ -538,6 +539,7 @@ export async function runHistoryLaneAction(args: {
         const remote = await window.ade.git.getOriginRemote({ laneId }, pin);
         const branch = remote.branch?.trim() || "";
         const expected = branch || "delete";
+        await readBorrowers(pin);
         const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
         const message = withBorrowedLead(
           runnerWarning,
