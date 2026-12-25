@@ -905,9 +905,12 @@ type PersonUse = "typed" | "input" | "scroll" | "keep";
 
 function personKeyUse(input: Electron.Input): PersonUse {
   if (/^(PageUp|PageDown|Shift|Control|Alt|AltGraph|Meta|CapsLock)$/.test(input.key)) return "scroll";
-  // AltGr arrives as Control+Alt and types a character. A paste types too.
-  const shortcut = input.meta || (input.control && !input.alt);
-  return (shortcut ? /^[vx]$/i : /^(.|Process|Backspace|Delete)$/u).test(input.key) ? "typed" : "input";
+  // AltGr arrives as Control+Alt and types a character. A paste or cut types
+  // too: by the key's place on the board, as its letter differs by layout.
+  const typed = input.meta || (input.control && !input.alt)
+    ? /^[vx]$/i.test(input.key) || /^Key[VX]$/.test(input.code)
+    : /^(.|Process|Backspace|Delete)$/u.test(input.key) || (input.shift && input.key === "Insert");
+  return typed ? "typed" : "input";
 }
 
 type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {

@@ -380,6 +380,13 @@ describe("built-in browser — agents beside the person", () => {
       service.handTabToChat({ tabId: first, chatSessionId: null });
       service.claim({ tabId: first, ...agent });
       expect(await open()).toBe(second);
+      for (const paste of [{ key: "м", code: "KeyV", control: true }, { key: "Insert", code: "Insert", shift: true }]) {
+        await service.navigate({ tabId: first, url: "https://mine.test" });
+        type(paste);
+        service.handTabToChat({ tabId: first, ...agent });
+        expect(await open()).toBe(second);
+      }
+      await service.navigate({ tabId: first, url: "https://mine.test" });
       service.handTabToChat({ tabId: first, ...agent });
       expect(await open()).toBe(first);
       type();
