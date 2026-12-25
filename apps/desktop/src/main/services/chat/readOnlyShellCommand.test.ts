@@ -521,11 +521,18 @@ describe("folders on disk", () => {
     expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
   });
 
-  // `rg` opens such a file on its own, and prints each line of it that is no pattern.
-  it.each([".ignore", ".rgignore", ".gitignore"])("refuses `rg` when a linked %s leads into DAEX's data", (name) => {
+  // `rg` opens such a file on its own, and prints each line of it that is no pattern. Git's index file has several forms.
+  it.each([
+    [".ignore", ["--index-version", "2"]],
+    [".rgignore", ["--index-version", "4"]],
+    [".gitignore", ["--split-index"]],
+  ])("refuses `rg` when a linked %s leads into DAEX's data (index %j)", (name, form) => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     fs.mkdirSync(path.join(checkout, "src", "deep"), { recursive: true });
     execFileSync("git", ["init", "-q", checkout]);
+    for (const file of ["a.ts", "src/b.ts"]) fs.writeFileSync(path.join(checkout, file), file);
+    execFileSync("git", ["-C", checkout, "add", "."]);
+    execFileSync("git", ["-C", checkout, "update-index", ...form]);
     const rg = (folder: string): boolean => shellCommandIsReadOnly("rg token", "bash", { cwd: path.join(checkout, folder), root: checkout });
     expect(rg("src")).toBe(true);
     const link = path.join(checkout, "src", name);
@@ -545,6 +552,7 @@ describe("folders on disk", () => {
     const blame = (): boolean => shellCommandIsReadOnly("git blame a.ts", "bash", { cwd: path.join(checkout, "src"), root: checkout });
     expect(blame()).toBe(true);
     fs.symlinkSync(path.join(cwd, ".ade", "secrets", "key"), path.join(checkout, name));
+    if (name.includes("/")) execFileSync("git", ["-C", checkout, "-c", "core.symlinks=true", "add", name]);
     expect(blame()).toBe(false);
   });
 

@@ -739,10 +739,11 @@ A `cd` in a POSIX shell must name a real folder from where the shell then is, be
 `b` must be in both.
 `rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
 no pattern, so `rg` is refused when such a file is a link into the data folder: in or above
-the searched folder, or tracked by git in the checkout (`linkedIgnoreFiles` asks git).
-`git blame` does the same with the files of the setting `blame.ignoreRevsFile`
-(`skippedRevisionFiles`). DAEX starts git from its own folder for these questions, because
-Windows looks for `git.exe` in the folder of the call first, and the project can hold one.
+the searched folder, or tracked by git in the checkout. `git blame` does the same with the
+file of the setting `blame.ignoreRevsFile`, so it is refused when a tracked link leads to a
+file there. `gitIndexLinks.ts` reads the tracked links from git's index file. The check
+starts no program: that would hold up the brain, and Windows would start a `git.exe` of the
+project.
 The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
 a link themselves, because they do not start in the shell's folder. For a link, the
 file and diff services refuse all of DAEX's own state (`linkLeadsToAdeState`), also the logs

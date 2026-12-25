@@ -3,10 +3,10 @@
  * command does not show a link, or a `cd` that failed.
  */
 
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readGitIndexLinks } from "../git/gitIndexLinks";
 
 /** Far more than a person's or an agent's read needs, and little enough that a look at each one takes no time. */
 const MAX_LOOKS = 2_000;
@@ -37,36 +37,6 @@ function spellings(place: string): string[] {
 /** The repository that git finds from a folder: the top of a checkout, or an ordinary folder that it takes for one. */
 type Repository = { top?: string; embedded?: boolean };
 
-/**
- * What git says about a checkout. Windows looks for a program in the folder of
- * the call before `PATH`, so git starts in DAEX's own folder: a `git.exe` in
- * the project must not run.
- */
-function askGit(top: string, args: string[]): { status: number | null; items: string[] } {
-  const { status, stdout } = spawnSync("git", ["-C", top, "-c", "core.fsmonitor=false", ...args], {
-    cwd: path.dirname(process.execPath), encoding: "utf8", timeout: 3_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
-  });
-  return { status, items: (stdout ?? "").split("\0").filter(Boolean) };
-}
-
-/** The linked ignore files that git tracks below the top of a checkout, or null when git fails. */
-function findTrackedIgnoreLinks(top: string): string[] | null {
-  // Git before 2.36 cannot list the files of submodules here.
-  for (const options of [["--recurse-submodules"], []]) {
-    const { status, items } = askGit(top, ["ls-files", "-s", "-z", ...options, "--", ...IGNORE_FILES.map((name) => `:(glob,icase)**/${name}`)]);
-    // `120000 <hash> <stage>\t<path>` is a link.
-    if (status === 0) return items.filter((entry) => entry.startsWith("120000 ")).map((entry) => path.join(top, entry.slice(entry.indexOf("\t") + 1)));
-  }
-  return null;
-}
-
-/** The files that `git blame` opens for its setting, and the name that most projects give such a file, or null when git fails. */
-function findSkippedRevisionFiles(top: string): string[] | null {
-  const { status, items } = askGit(top, ["config", "-z", "--type=path", "--get-all", "blame.ignoreRevsFile"]);
-  // 1 says that nobody made the setting.
-  return status === 0 || status === 1 ? [".git-blame-ignore-revs", ...items].map((file) => path.resolve(top, file)) : null;
-}
-
 /** Looks at the disk for one command: each place once, and no more places than `MAX_LOOKS`. */
 export class ShellFolders {
   private looks = 0;
@@ -74,7 +44,7 @@ export class ShellFolders {
   private readonly names = new Map<string, string[]>();
   private readonly repositories = new Map<string, Repository>();
   private readonly ignoreLinks = new Map<string, string[]>();
-  private readonly gitAnswers = new Map<string, string[] | null>();
+  private readonly trackedLinks = new Map<string, string[] | null>();
 
   private look<T>(find: () => T): T {
     this.looks += 1;
@@ -174,33 +144,41 @@ export class ShellFolders {
    * The ignore files that `rg` opens for a search from this folder, when they
    * are links: in the folder and each one above it, and the ones that git tracks
    * in the checkout. `rg` prints each line of them that is no pattern. Null when
-   * git gives no answer.
+   * the index of git cannot be read.
    */
   linkedIgnoreFiles(folder: string): string[] | null {
     const above = this.ignoreLinksFrom(folder);
     const { top } = this.repository(folder);
-    if (!top) return above;
-    const tracked = this.askOnce("ignore files", top, findTrackedIgnoreLinks);
-    return tracked && [...above, ...tracked];
+    const tracked = top ? this.linksTrackedIn(top) : [];
+    return tracked && [...above, ...tracked.filter((link) => IGNORE_FILES.includes(path.basename(link).toLowerCase()))];
   }
 
   /**
-   * The files of revisions that `git blame` leaves out in this checkout. It
-   * prints the first line of them that names no revision. Null when git gives no
-   * answer.
+   * The links that `git blame` can open for the setting `blame.ignoreRevsFile`,
+   * which names a file from the top of the checkout: any linked file that git
+   * tracks, and the name that most projects give it. Git prints the first line
+   * of the file that names no revision. Null when the index cannot be read.
    */
-  skippedRevisionFiles(top: string): string[] | null {
-    return this.askOnce("skipped revisions", top, findSkippedRevisionFiles);
+  linkedRevisionFiles(top: string): string[] | null {
+    const tracked = this.linksTrackedIn(top);
+    return tracked && [path.join(top, ".git-blame-ignore-revs"), ...tracked].filter((link) => !this.isFolder(link, "."));
   }
 
-  /** Git's answer about a checkout: one start of git for each question. */
-  private askOnce(question: string, top: string, find: (top: string) => string[] | null): string[] | null {
-    const key = `${question}\0${top}`;
-    const known = this.gitAnswers.get(key);
+  /** Every link that git tracks in a checkout and in its submodules, or null when an index cannot be read. */
+  private linksTrackedIn(top: string): string[] | null {
+    const known = this.trackedLinks.get(top);
     if (known !== undefined) return known;
-    const answer = this.look(() => find(top));
-    this.gitAnswers.set(key, answer);
-    return answer;
+    this.trackedLinks.set(top, []);
+    const index = this.look(() => readGitIndexLinks(top));
+    let links = index && index.links.map((link) => path.join(top, link));
+    for (const submodule of index?.submodules ?? []) {
+      // Git finds the outer checkout from the empty folder of a submodule that nobody fetched.
+      const inner = this.repository(path.join(top, submodule)).top;
+      const more = inner ? this.linksTrackedIn(inner) : [];
+      links = links && more && [...links, ...more];
+    }
+    this.trackedLinks.set(top, links);
+    return links;
   }
 
   private ignoreLinksFrom(folder: string): string[] {
