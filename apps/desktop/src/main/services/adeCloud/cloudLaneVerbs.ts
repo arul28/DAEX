@@ -871,20 +871,21 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           confirm: "Delete chat",
           personPlace: PERSON_PLACE,
         });
-        return await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
-          if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
-          else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ended });
+        const done = await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
+          try {
+            if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
+            else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ended });
+          } catch (error) {
+            if (!onComputer || !(error instanceof CloudApiError) || error.code !== "computer_gone") throw error;
+            return null;
+          }
           return { deleted: true as const, chatId: chat.chatId };
-        });
-      };
-      try {
-        return await remove(gone);
-      } catch (error) {
+        }, (result) => (result ? {} : { title: `The computer of ${what} is gone` }));
         // It worked on after the size change, on the computer that is gone now, so it never went along: only this copy is
         // left. That delete is for good, so it is a question of its own.
-        if (gone || !(error instanceof CloudApiError) || error.code !== "computer_gone") throw error;
-        return await remove(true);
-      }
+        return done ?? await remove(true);
+      };
+      return await remove(gone);
     },
 
     /** The account's saved CLI and shell copies (`ade cloud sessions`). */

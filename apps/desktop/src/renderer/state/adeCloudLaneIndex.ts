@@ -262,8 +262,9 @@ function noteCloudLaneComputers(
   computers: readonly AdeCloudLaneComputer[],
   cloudComputers: readonly AdeCloudComputerId[] = state.cloudComputers,
   runners: readonly AdeCloudRunnerComputer[] = state.runners,
+  /** When the account's computers were read; a change this window makes itself is no read. */
+  readAtMs: number | null = Date.now(),
 ): void {
-  const readAtMs = Date.now();
   if (state.known && state.readAtMs !== null && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)) {
     // Same list: fresher, but nothing for a listener to redraw.
     state = { ...state, readAtMs };
@@ -331,7 +332,12 @@ export function forgetCloudLaneComputer(instanceId: string, machineKey: string |
     .map((runner) => (runner.chatInstanceIds?.includes(instanceId) ? { ...runner, chatInstanceIds: runner.chatInstanceIds.filter((id) => id !== instanceId) } : runner));
   if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length
     && runners.length === state.runners.length && runners.every((runner, index) => runner === state.runners[index])) return;
-  noteCloudLaneComputers(computers, cloudComputers, runners);
+  noteCloudLaneComputers(computers, cloudComputers, runners, state.readAtMs);
+}
+
+/** Whether this window read the account's computers itself: until then the index is the copy it kept. */
+export function adeCloudLaneIndexRead(): boolean {
+  return state.readAtMs !== null;
 }
 
 /**

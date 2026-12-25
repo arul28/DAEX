@@ -8,6 +8,7 @@ import {
   adeCloudInstanceIdForBinding,
   adeCloudInstanceIdForMachine,
   adeCloudLaneComputersNow,
+  adeCloudLaneIndexRead,
   adeCloudRunnersNow,
   cloudRunnersForChats,
   subscribeAdeCloudLaneComputers,
@@ -162,16 +163,31 @@ export async function readSavedSessionsOfLane(laneId: string): Promise<SessionLi
   if (!adeCloudRunnersNow().length) return [];
   const sessions: SessionLike[] = [];
   const failed = (error: unknown) => console.warn("[cloud] reading the saved chats of a lane failed", error instanceof Error ? error.message : String(error));
+  let inTime = true;
+  const readPages = async (readPage: (cursor: string | null) => Promise<string | null>): Promise<void> => {
+    try {
+      for (let cursor = await readPage(null); cursor && inTime;) cursor = await readPage(cursor);
+    } catch (error) {
+      failed(error);
+    }
+  };
   let timer: number | undefined;
   await Promise.race([
     Promise.all([
-      window.ade.cloud?.savedChats?.list({ laneId, limit: 500 })
-        .then((list) => { for (const row of list?.chats ?? []) if (row.laneId === laneId) sessions.push(savedChatSession(row)); }, failed),
-      window.ade.adeCloud?.savedSessions({ laneId })
-        .then((list) => { for (const row of list?.sessions ?? []) if (row.laneId === laneId) sessions.push(savedTerminalSession(row)); }, failed),
+      readPages(async (cursor) => {
+        const list = await window.ade.cloud?.savedChats?.list({ laneId, limit: 500, cursor });
+        for (const row of list?.chats ?? []) if (row.laneId === laneId) sessions.push(savedChatSession(row));
+        return list?.nextCursor ?? null;
+      }),
+      readPages(async (cursor) => {
+        const list = await window.ade.adeCloud?.savedSessions({ laneId, cursor });
+        for (const row of list?.sessions ?? []) if (row.laneId === laneId) sessions.push(savedTerminalSession(row));
+        return list?.nextCursor ?? null;
+      }),
     ]),
     new Promise<void>((resolve) => { timer = window.setTimeout(resolve, LANE_READ_MS); }),
   ]);
+  inTime = false;
   window.clearTimeout(timer);
   return sessions;
 }
@@ -361,6 +377,8 @@ function chatIdsOfLanes(lanes: ReadonlySet<string>, sessions: readonly SessionLi
  */
 function chatIdsOfComputers(instanceIds: ReadonlySet<string>, lanes: ReadonlySet<string>, sessions: readonly SessionLike[]): Set<string> {
   const chats = chatIdsOfLanes(lanes, sessions, chatIdsOnComputers(instanceIds));
+  // The copy from before this window opened can name a home that is gone by now: then one name too many is better.
+  if (!adeCloudLaneIndexRead()) return chats;
   for (const { chatId, chatInstanceIds } of adeCloudRunnersNow()) {
     if (chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
   }
