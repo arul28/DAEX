@@ -335,7 +335,7 @@ it("leaves no durable phantom working child when start() fails preflight, and re
   if (blockCreate) blockCreate();
 });
 
-it("deterministically closes a remote mirrored card after child restart/sleep on delivered answer or forward turn end while keeping pending answers open", async () => {
+it("deterministically closes a remote mirrored card after child restart/sleep on delivered answer (redacting secrets) or forward turn end while keeping pending answers open", async () => {
   const { here, cloud } = await linkedPair();
   const openCard = (childItemId: string, childTurnId: string): ExternalChildPendingInputEvent => ({
     kind: "open",
@@ -348,31 +348,67 @@ it("deterministically closes a remote mirrored card after child restart/sleep on
     description: "Proceed?",
     request: {
       requestId: childItemId, source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
-      questions: [{ id: "q", question: "Proceed?" }],
+      questions: [
+        { id: "q", question: "Proceed?" },
+        { id: "api_key", question: "API key?", isSecret: true },
+      ],
     } as never,
   });
 
   // Case 1: Child restarts/sleeps (respondToInput settles without pushing a "resolved" card back).
-  cloud.service.router.mirrorChildPendingInput!(openCard("ask-restart", "2026-12-25T10:00:00.000Z"));
+  cloud.service.router.mirrorChildPendingInput!(openCard("ask-restart", "opaque-turn-alpha"));
   await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
   await here.service.router.respondToExternalChildPendingInput!({
     childProjectRoot: "",
     childSessionId: LAUNCH,
     childItemId: "ask-restart",
-    response: { sessionId: PARENT, itemId: "mirrored", decision: "accept", answers: { q: "yes" } },
+    response: {
+      sessionId: PARENT,
+      itemId: "mirrored",
+      decision: "accept",
+      answers: { q: "yes", api_key: "sk-remote-secret-value" },
+    },
   });
-  // Even with no "resolved" push from the child, the card is deterministically closed on the Lead.
+  // Even with no "resolved" push from the child, the card is deterministically closed on the Lead
+  // with `isSecret: true` answers stripped before touching the durable transcript.
   expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
-  expect(here.chat.receiveExternalChildPendingInput).toHaveBeenLastCalledWith(expect.objectContaining({
+  const acceptedEvent = here.chat.receiveExternalChildPendingInput.mock.calls.at(-1)![0] as Record<string, unknown>;
+  expect(acceptedEvent).toMatchObject({
     kind: "resolved",
     parentSessionId: PARENT,
     childSessionId: LAUNCH,
     childItemId: "ask-restart",
     resolution: "accepted",
     answers: { q: "yes" },
-  }));
+  });
+  expect(acceptedEvent.answers).not.toHaveProperty("api_key");
 
-  // Case 2: Slow answer returns "pending" (stays open!), then child settles on a new turnId_2 and reports completion.
+  // Case 1b: Decline/cancel must never attach answers on deterministic close.
+  cloud.service.router.mirrorChildPendingInput!(openCard("ask-decline", "opaque-turn-beta"));
+  await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
+  await here.service.router.respondToExternalChildPendingInput!({
+    childProjectRoot: "",
+    childSessionId: LAUNCH,
+    childItemId: "ask-decline",
+    response: {
+      sessionId: PARENT,
+      itemId: "mirrored",
+      decision: "decline",
+      answers: { q: "no", api_key: "sk-declined-secret" },
+    },
+  });
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  const declinedEvent = here.chat.receiveExternalChildPendingInput.mock.calls.at(-1)![0] as Record<string, unknown>;
+  expect(declinedEvent).toMatchObject({
+    kind: "resolved",
+    parentSessionId: PARENT,
+    childSessionId: LAUNCH,
+    childItemId: "ask-decline",
+    resolution: "declined",
+  });
+  expect(declinedEvent).not.toHaveProperty("answers");
+
+  // Case 2: Slow answer returns "pending" (stays open!), then child settles on a new opaque turnId and reports completion.
   cloud.service.router.mirrorChildPendingInput!(openCard("ask-slow", "turn-old"));
   await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
   let resolveSlow!: () => void;
@@ -400,23 +436,49 @@ it("deterministically closes a remote mirrored card after child restart/sleep on
   cloud.service.router.route(wakeNewTurn);
   await cloud.service.pump();
   expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+
+  // Case 3: Child machine restarts (empty remoteCardSender state) and resolves a card still open on the remote parent.
+  cloud.service.router.mirrorChildPendingInput!(openCard("ask-post-restart", "turn-restart"));
+  await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
+  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  const restartedCloud = brain("cloud-restarted", LAUNCH, {
+    thisMachineKey: () => "key-cloud",
+    deliverRemoteCard: async (machineKey, payload) =>
+      machineKey === "key-here" ? await here.service.acceptRemoteWake(wire(payload)) : "failed",
+  });
+  restartedCloud.service.router.mirrorChildPendingInput!({
+    kind: "resolved",
+    parentSessionId: FOREIGN_PARENT,
+    childSessionId: LAUNCH,
+    childItemId: "ask-post-restart",
+    resolution: "cancelled",
+  });
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenLastCalledWith(
+    expect.objectContaining({ kind: "resolved", childItemId: "ask-post-restart", resolution: "cancelled" }),
+  ));
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  restartedCloud.service.stop();
   cloud.service.stop();
 });
 
-it("re-emits a remote mirrored card on repeat push after a plain chat is promoted to a Lead or its runtime restarts", async () => {
+it("suppresses repeat pushes for live Leads and CTO/Scouts when accepted, and re-emits when cold/non-coordinator or after restart", async () => {
   const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-  let parentRow: { id: string; provider: string; lead: Record<string, unknown> | null } = {
-    id: PARENT,
-    provider: "codex",
-    lead: null,
-  };
-  let receiveCalls = 0;
+  let acceptsCards = false;
+  // Raw `sessionService.get()` rows never carry `identityKey`; suppression must follow
+  // `receiveExternalChildPendingInput`'s boolean return value, not `row.identityKey`.
+  const parentRow = { id: PARENT, provider: "codex", lead: null };
+  let totalCalls = 0;
+  let acceptedCalls = 0;
   const makeParentRuntime = () => {
     const chat = {
       permissionLevelOf: (id: string) => (id === PARENT ? "auto-edit" : null),
       deliverExternalChildCompletion: vi.fn(async () => "delivered"),
       receiveExternalChildPendingInput: vi.fn((event: ExternalChildPendingInputEvent) => {
-        if (event.kind === "open" && parentRow.lead) receiveCalls += 1;
+        if (event.kind !== "open") return true;
+        totalCalls += 1;
+        if (!acceptsCards) return false;
+        acceptedCalls += 1;
+        return true;
       }),
       respondToInput: vi.fn(async () => undefined),
       noteExternalParentUnreachable: vi.fn(),
@@ -463,22 +525,90 @@ it("re-emits a remote mirrored card on repeat push after a plain chat is promote
     wake: { notice: "awaiting_user" },
   });
 
-  // Push 1: parent is NOT a Lead yet -> dropped by parent, still retained for collectExternalChildPendingInputs.
+  // Push 1: cold/non-coordinator returns `false` -> not cached as shown, still retained for replay.
   expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
-  expect(receiveCalls).toBe(0);
+  expect(totalCalls).toBe(1);
+  expect(acceptedCalls).toBe(0);
   expect(hereService.router.collectExternalChildPendingInputs!(PARENT)).toEqual([expect.objectContaining({ childItemId: "ask-pre-lead" })]);
 
-  // Parent is promoted to a Lead -> repeat push must re-emit cleanly instead of being suppressed for 5 minutes.
-  parentRow = { ...parentRow, lead: { childReportMode: "immediate" } };
+  // Parent is a live CTO/Scout (raw row has no `lead` or `identityKey`, but `receiveExternalChildPendingInput` returns `true`).
+  acceptsCards = true;
   expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
-  expect(receiveCalls).toBe(1);
+  expect(totalCalls).toBe(2);
+  expect(acceptedCalls).toBe(1);
 
-  // Another repeat push on the same live Lead runtime does not spam duplicate opens.
+  // Repeat push on the same live runtime is suppressed (no duplicate call at all).
   expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
-  expect(receiveCalls).toBe(1);
+  expect(totalCalls).toBe(2);
+  expect(acceptedCalls).toBe(1);
 
   // Parent runtime restarts (new runtime instance) -> repeat push re-emits cleanly onto the new runtime.
   currentParent = makeParentRuntime();
   expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
-  expect(receiveCalls).toBe(2);
+  expect(totalCalls).toBe(3);
+  expect(acceptedCalls).toBe(2);
+});
+
+it("normalizes launchId in pendingLinks, drops discarded links immediately, and cancels orphaned launches when parent is deleted mid-preflight", async () => {
+  const cancelled: Array<{ launchId: string; parentChatSessionId: string }> = [];
+  let parentsRef: ReturnType<typeof createCloudLaunchParents> | null = null;
+  const here = brain("here-discard", PARENT, {
+    thisMachineKey: () => "key-here",
+    onDeleteParents: (ids) => { parentsRef?.discardPendingForParents(ids); },
+  });
+  const parents = createCloudLaunchParents({
+    chats: here.service,
+    cancelCloudLaunch: async (input) => {
+      cancelled.push(input);
+      return { launch: { launchId: input.launchId, phase: "cancelled" } };
+    },
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  parentsRef = parents;
+
+  // (a) Uppercase launchId is normalized to lowercase on commit.
+  const upperId = "5E6F7A8B-9C0D-4E1F-8A2B-3C4D5E6F7A8B";
+  const normalizedId = upperId.toLowerCase();
+  const linkNorm = await parents.link({ launchId: upperId, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  linkNorm!.started({ launchId: upperId, laneId: "lane-1", laneName: "Norm", title: "Norm", phase: "running" } as never);
+  expect(here.service.remoteChild(normalizedId)).toMatchObject({ childSessionId: normalizedId, parentChatSessionId: PARENT });
+
+  // (b) `discard()` deletes the uncommitted pending link immediately so a later launchChanged never commits it.
+  const discardedId = "6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c";
+  const linkDiscard = await parents.link({ launchId: discardedId, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  linkDiscard!.discard();
+  parents.launchChanged({ launchId: discardedId, laneName: "Discarded", phase: "running", startedAt: 1 } as never, false);
+  expect(here.service.remoteChild(discardedId)).toBeNull();
+
+  // (c) Parent deleted mid-preflight via deleteSubagentsElsewhere discards the pending subagent link
+  // and cancels the launch if it finishes preflight afterwards, without committing a phantom child.
+  const orphanId = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
+  const linkOrphan = await parents.link({ launchId: orphanId, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  here.service.router.deleteSubagentsElsewhere?.([PARENT]);
+  parents.launchChanged({ launchId: orphanId, laneName: "Orphan", phase: "running", startedAt: 2 } as never, false);
+  linkOrphan!.started({ launchId: orphanId, laneId: "lane-o", laneName: "Orphan", title: "Orphan", phase: "running" } as never);
+  await vi.waitFor(() => expect(cancelled).toEqual([{ launchId: orphanId, parentChatSessionId: PARENT }]));
+  expect(here.service.remoteChild(orphanId)).toBeNull();
+  expect(here.chat.notifyRemoteChildSpawned).toHaveBeenCalledTimes(1);
+
+  // (d) Parent deleted while `link()` awaits `thisMachine()` still marks the normalized launchId
+  // orphaned so the first `launchChanged` cancels it instead of booting an unlinked Cloud computer.
+  let resolveMachine!: (value: { deviceId: string; machineKey: string; name: string }) => void;
+  const slowParents = createCloudLaunchParents({
+    chats: here.service,
+    cancelCloudLaunch: async (input) => {
+      cancelled.push(input);
+      return { launch: { launchId: input.launchId, phase: "cancelled" } };
+    },
+    thisMachine: () => new Promise((resolve) => { resolveMachine = resolve; }),
+  });
+  parentsRef = slowParents;
+  const awaitOrphanId = "8B9C0D1E-2F3A-4B4C-9D5E-6F7A8B9C0D1E";
+  const linkPromise = slowParents.link({ launchId: awaitOrphanId, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  here.service.router.deleteSubagentsElsewhere?.([PARENT]);
+  resolveMachine({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" });
+  expect(await linkPromise).toBeNull();
+  slowParents.launchChanged({ launchId: awaitOrphanId, laneName: "AwaitOrphan", phase: "running", startedAt: 3 } as never, false);
+  await vi.waitFor(() => expect(cancelled).toContainEqual({ launchId: awaitOrphanId.toLowerCase(), parentChatSessionId: PARENT }));
+  expect(here.service.remoteChild(awaitOrphanId.toLowerCase())).toBeNull();
 });

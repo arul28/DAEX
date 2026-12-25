@@ -49,7 +49,7 @@ import type { AdeRuntime } from "../../bootstrap";
 import type { BotRegistryStore } from "./botRegistryStore";
 
 const MIRRORABLE_CARD_KINDS: ReadonlySet<string> = new Set<PendingInputKind>([
-  "approval", "question", "structured_question", "permissions", "plan_approval", "model_selection",
+  "approval", "question", "structured_question", "plan_approval", "model_selection",
 ]);
 
 /** One refusal, as a plain sentence; `code` for a client that branches. */
@@ -305,11 +305,15 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
                 && typeof chatService.listPendingInputs === "function"
               ) {
                 try {
+                  const alreadyMirrored = new Set(
+                    (router.collectExternalChildPendingInputs?.(newSessionId) ?? [])
+                      .map((entry) => `${entry.childSessionId}\0${entry.childItemId}`),
+                  );
                   const openRequests: PendingInputRequest[] = chatService.listPendingInputs({ sessionId: child.sessionId })?.requests ?? [];
                   for (const req of openRequests) {
                     if (!req || req.blocking === false || req.subagent || !MIRRORABLE_CARD_KINDS.has(req.kind)) continue;
                     const childItemId = (req.itemId ?? req.requestId)?.trim();
-                    if (!childItemId) continue;
+                    if (!childItemId || alreadyMirrored.has(`${child.sessionId}\0${childItemId}`)) continue;
                     const mirroredRequest = buildMirroredChildPendingRequest(
                       child.sessionId,
                       child.title?.trim() || "Subagent",

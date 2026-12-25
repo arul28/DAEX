@@ -633,6 +633,16 @@ export function createSessionService({
     return true;
   };
 
+  const writeLeadJson = (id: string, lead: SessionLeadConfig | null): void => {
+    const serialized = serializeSessionLeadConfig(lead);
+    mutateSessionMeta(id, (targetId) => {
+      db.run(
+        "update terminal_sessions set lead_json = ? where id = ?",
+        [serialized, targetId],
+      );
+    });
+  };
+
   type ParsedWorkGroupRow = {
     id: string;
     group: SessionWorkGroup;
@@ -3618,13 +3628,7 @@ export function createSessionService({
       }
       const existing = this.get(trimmed);
       if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
-      const serialized = serializeSessionLeadConfig(normalized);
-      mutateSessionMeta(existing.id, (id) => {
-        db.run(
-          "update terminal_sessions set lead_json = ? where id = ?",
-          [serialized, id],
-        );
-      });
+      writeLeadJson(existing.id, normalized);
       return this.get(existing.id);
     },
 
@@ -3644,13 +3648,7 @@ export function createSessionService({
         if (!lead?.avatar.generating || !runsHere(row.id)) continue;
         const existing = this.get(row.id);
         if (!existing || !isLiveChatToolType(existing.toolType)) continue;
-        const serialized = serializeSessionLeadConfig({ ...lead, avatar: { ...lead.avatar, generating: false } });
-        mutateSessionMeta(existing.id, (id) => {
-          db.run(
-            "update terminal_sessions set lead_json = ? where id = ?",
-            [serialized, id],
-          );
-        });
+        writeLeadJson(existing.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
         cleared += 1;
       }
       return cleared;

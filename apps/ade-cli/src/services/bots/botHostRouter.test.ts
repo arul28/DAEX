@@ -9,6 +9,7 @@ import { getSessionInputOrigin } from "../../../../desktop/src/main/services/cha
 import {
   configureExternalChatStore,
   setExternalParentRouter,
+  spawnDeliveryKey,
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { createCrossScopeChats } from "../chat/crossScopeChats";
@@ -862,23 +863,77 @@ describe("asks kept for a resting cloud home", () => {
         listSessions: vi.fn(async () => [
           { sessionId: leadId, archivedAt: null },
           { sessionId: "child-a1", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker A" },
+          { sessionId: "child-a2", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker A2" },
         ]),
         listPendingInputs: vi.fn(({ sessionId }: { sessionId: string }) => ({
           requests: sessionId === "child-a1"
-            ? [{
-                requestId: "req-a1",
-                itemId: "req-a1",
+            ? [
+                {
+                  requestId: "req-a1",
+                  itemId: "req-a1",
+                  source: "codex",
+                  kind: "question",
+                  title: "Confirm migration?",
+                  questions: [{ id: "q1", question: "Confirm migration?" }],
+                  allowsFreeform: true,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                },
+                {
+                  requestId: "req-perm",
+                  itemId: "req-perm",
+                  source: "codex",
+                  kind: "permissions",
+                  title: "Grant permissions",
+                  questions: [],
+                  allowsFreeform: false,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                },
+              ]
+            : sessionId === "child-a2"
+              ? [{
+                  requestId: "req-a2",
+                  itemId: "req-a2",
+                  source: "codex",
+                  kind: "question",
+                  title: "Already mirrored by setParent",
+                  questions: [{ id: "q2", question: "Already mirrored?" }],
+                  allowsFreeform: true,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                }]
+              : [],
+        })),
+        setParent: vi.fn((args: { sessionId: string; parentSessionId: string }) => {
+          reparentedA.push(args);
+          // Simulate real `agentChatService.setParent` migrating child-a2's card itself.
+          if (args.sessionId === "child-a2") {
+            chats.router.mirrorChildPendingInput?.({
+              kind: "open",
+              parentSessionId: args.parentSessionId,
+              childSessionId: "child-a2",
+              childProjectRoot: projARoot,
+              childItemId: "req-a2",
+              eventKind: "tool_call",
+              requestKind: "question",
+              description: "Already mirrored by setParent",
+              detail: null,
+              request: {
+                requestId: "child_card:child-a2:req-a2",
+                itemId: "child_card:child-a2:req-a2",
                 source: "codex",
                 kind: "question",
-                title: "Confirm migration?",
-                questions: [{ id: "q1", question: "Confirm migration?" }],
+                title: "Already mirrored by setParent",
+                questions: [{ id: "q2", question: "Already mirrored?" }],
                 allowsFreeform: true,
                 blocking: true,
                 canProceedWithoutAnswer: false,
-              }]
-            : [],
-        })),
-        setParent: vi.fn((args: unknown) => { reparentedA.push(args); }),
+                turnId: null,
+              },
+            });
+          }
+        }),
         deleteSession: vi.fn(async (args: unknown) => { leadDeleted.push(args); }),
       },
     };
@@ -914,6 +969,28 @@ describe("asks kept for a resting cloud home", () => {
         get: (id: string) => (createdScoutSessionId && id === createdScoutSessionId ? { id: createdScoutSessionId, identityKey: "cto" } : null),
       },
     };
+
+    // Seed a backed-off local outbox wake for the unbooted Lead so graduation
+    // migrates and delivers it to the new Scout without pre-booting project A.
+    fs.writeFileSync(path.join(stateDir, "external-parent-wakes.json"), JSON.stringify([{
+      key: spawnDeliveryKey(leadId, "child-b1", "turn-b1"),
+      wake: {
+        parentSessionId: leadId,
+        childSessionId: "child-b1",
+        childTitle: "Worker B",
+        childProvider: "codex",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "done",
+        spawnCompletion: { childSessionId: "child-b1", childTitle: "Worker B", spawnKind: "subagent", status: "completed", childTurnId: "turn-b1" },
+        wakeText: "Worker B finished",
+        childProjectRoot: projBRoot,
+      },
+      target: { kind: "local" },
+      attempts: 1,
+      firstQueuedAt: Date.now(),
+      nextAttemptAt: Date.now() + 60_000,
+    }]));
 
     const chats = createCrossScopeChats({
       projectRegistry: {
@@ -1019,20 +1096,34 @@ describe("asks kept for a resting cloud home", () => {
       expect(adopted.sessionId).toBe(createdScoutSessionId);
       // Unbooted project A was discovered via findChat and booted.
       expect(bootedA).toBe(true);
-      // Both same-project (child-a1) and cross-project (child-b1) children were re-parented to the new Scout.
-      expect(reparentedA).toEqual([{ sessionId: "child-a1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true }]);
+      // Both same-project (child-a1, child-a2) and cross-project (child-b1) children were re-parented to the new Scout.
+      expect(reparentedA).toEqual([
+        { sessionId: "child-a1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
+        { sessionId: "child-a2", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
+      ]);
       expect(reparentedB).toEqual([{ sessionId: "child-b1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true }]);
       expect(leadDeleted).toEqual([{ sessionId: leadId, keepSubagents: true }]);
-      // Both the cross-project card (item-b1) and the same-project card (req-a1) are now mirrored on the new Scout.
+      // Cross-project card (item-b1) and mirrorable same-project cards (req-a1, req-a2) are on the new Scout;
+      // non-mirrorable `permissions` card (`req-perm`) is skipped and `req-a2` is never duplicated.
       expect(chats.router.collectExternalChildPendingInputs?.(leadId)).toEqual([]);
-      expect(chats.router.collectExternalChildPendingInputs?.(adopted.sessionId)).toEqual(expect.arrayContaining([
+      const migratedCards = chats.router.collectExternalChildPendingInputs?.(adopted.sessionId) ?? [];
+      expect(migratedCards).toEqual(expect.arrayContaining([
         expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-b1", childItemId: "item-b1" }),
         expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-a1", childItemId: "req-a1" }),
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-a2", childItemId: "req-a2" }),
       ]));
-      expect(botsMirroredEvents).toEqual(expect.arrayContaining([
+      expect(migratedCards.some((card) => card.childItemId === "req-perm")).toBe(false);
+      await vi.waitFor(() => expect(botsMirroredEvents).toEqual(expect.arrayContaining([
         expect.objectContaining({ kind: "open", parentSessionId: adopted.sessionId, childSessionId: "child-b1", childItemId: "item-b1" }),
+        expect.objectContaining({ kind: "open", parentSessionId: adopted.sessionId, childSessionId: "child-a2", childItemId: "req-a2" }),
+      ])));
+      expect(botsMirroredEvents.filter((event) =>
+        (event as { kind?: string; childItemId?: string }).kind === "open"
+        && (event as { childItemId?: string }).childItemId === "req-a2")).toHaveLength(1);
+      // Queued outbox wake for the old Lead was migrated and delivered to the new Scout.
+      await vi.waitFor(() => expect(botsDeliveries).toEqual([
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-b1" }),
       ]));
-      expect(botsDeliveries).toEqual([]);
     } finally {
       restoreRouter();
       configureExternalChatStore(null);

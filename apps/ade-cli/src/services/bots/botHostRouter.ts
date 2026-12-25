@@ -212,7 +212,7 @@ export type BotHostRouterDeps = {
       options: { boot: boolean; hint?: ExternalChatScope | null },
     ): Promise<{ scope: ExternalChatScope; runtime?: AdeRuntime } | null>;
     findChat?(sessionId: string): Promise<ExternalChatScope | null>;
-    runtimesForParentChildren?(parentSessionId: string): Promise<AdeRuntime[]>;
+    runtimesForParentChildren(parentSessionId: string): Promise<AdeRuntime[]>;
     rebindRemoteChildrenParent?(fromParentSessionId: string, toParentSessionId: string, toScope: ExternalChatScope | null): number;
   } | null;
   /** The agents' machine bridge: `machines.call` and the account's machine list. */
@@ -2761,14 +2761,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         },
         otherLocalRuntimes: async (parentSessionId) => {
           const chats = deps.crossScopeChats();
-          if (chats?.runtimesForParentChildren) {
-            return await chats.runtimesForParentChildren(parentSessionId);
-          }
-          const booted = await Promise.all(
-            deps.projects.list().map(async (record) =>
-              (await deps.scopes.getIfBooted(record.projectId)?.catch(() => null))?.runtime ?? null),
-          );
-          return booted.filter((candidate): candidate is AdeRuntime => candidate != null);
+          return chats ? await chats.runtimesForParentChildren(parentSessionId) : [];
         },
         rebindRemoteChildren: (from, to) => deps.crossScopeChats()?.rebindRemoteChildrenParent?.(from, to, { kind: "bots" }) ?? 0,
         botsScope: () => {

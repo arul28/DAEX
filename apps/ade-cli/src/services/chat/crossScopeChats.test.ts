@@ -66,6 +66,8 @@ function setup(options: {
   project?: ReturnType<typeof fakeRuntime>;
   bots?: ReturnType<typeof fakeRuntime>;
   deliverRemote?: CrossScopeChatsDeps["deliverRemote"];
+  deliverRemoteCard?: CrossScopeChatsDeps["deliverRemoteCard"];
+  callRemote?: CrossScopeChatsDeps["callRemote"];
   cancelCloudLaunch?: CrossScopeChatsDeps["cancelCloudLaunch"];
   logger?: CrossScopeChatsDeps["logger"];
   stateDir?: string;
@@ -97,6 +99,8 @@ function setup(options: {
         }
       : null,
     deliverRemote: options.deliverRemote ?? null,
+    deliverRemoteCard: options.deliverRemoteCard ?? null,
+    callRemote: options.callRemote ?? null,
     cancelCloudLaunch: options.cancelCloudLaunch ?? null,
     ...(options.logger ? { logger: options.logger } : {}),
     stateDir,
@@ -1124,7 +1128,7 @@ describe("cross-scope chat wakes", () => {
     expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toEqual([]);
   });
 
-  it("deterministically closes a local cross-scope mirrored card when a reloaded child settles without emitting resolved", async () => {
+  it("deterministically closes a local cross-scope mirrored card when a reloaded child settles without emitting resolved, redacting secrets and omitting answers on cancel", async () => {
     const bots = fakeRuntime(["scout-session-1"]);
     const project = fakeRuntime(["child-lane-1"]);
     const { service } = setup({ bots, project });
@@ -1134,30 +1138,36 @@ describe("cross-scope chat wakes", () => {
       machineName: null,
       permissionLevel: "full-auto",
     });
-    service.router.mirrorChildPendingInput?.({
-      kind: "open",
-      parentSessionId: "scout-session-1",
-      childSessionId: "child-lane-1",
-      childProjectRoot: "/projects/b",
-      childItemId: "item-reload",
-      eventKind: "tool_call",
-      requestKind: "question",
-      description: "Which region?",
-      detail: null,
-      request: {
-        requestId: "child_card:child-lane-1:item-reload",
-        itemId: "child_card:child-lane-1:item-reload",
-        source: "ade",
-        kind: "question",
-        title: "Which region?",
+    const openLocalCard = (itemId: string) => {
+      service.router.mirrorChildPendingInput?.({
+        kind: "open",
+        parentSessionId: "scout-session-1",
+        childSessionId: "child-lane-1",
+        childProjectRoot: "/projects/b",
+        childItemId: itemId,
+        eventKind: "tool_call",
+        requestKind: "question",
         description: "Which region?",
-        questions: [{ id: "q1", header: "Region", question: "US or EU?", allowsFreeform: true }],
-        allowsFreeform: true,
-        blocking: true,
-        canProceedWithoutAnswer: false,
-        turnId: null,
-      },
-    });
+        detail: null,
+        request: {
+          requestId: `child_card:child-lane-1:${itemId}`,
+          itemId: `child_card:child-lane-1:${itemId}`,
+          source: "ade",
+          kind: "question",
+          title: "Which region?",
+          description: "Which region?",
+          questions: [
+            { id: "q1", header: "Region", question: "US or EU?", allowsFreeform: true },
+            { id: "secret_tok", header: "Token", question: "Deploy token?", isSecret: true },
+          ],
+          allowsFreeform: true,
+          blocking: true,
+          canProceedWithoutAnswer: false,
+          turnId: null,
+        },
+      });
+    };
+    openLocalCard("item-reload");
     await vi.waitFor(() => expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenCalledTimes(1));
 
     // Child runtime reloaded and lost mirror tracking: respondToInput resolves without emitting resolved.
@@ -1165,17 +1175,49 @@ describe("cross-scope chat wakes", () => {
       childProjectRoot: "/projects/b",
       childSessionId: "child-lane-1",
       childItemId: "item-reload",
-      response: { sessionId: "scout-session-1", itemId: "child_card:child-lane-1:item-reload", decision: "accept", answers: { q1: "US" } },
+      response: {
+        sessionId: "scout-session-1",
+        itemId: "child_card:child-lane-1:item-reload",
+        decision: "accept",
+        answers: { q1: "US", secret_tok: "tok-super-secret" },
+      },
     });
     expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toEqual([]);
-    expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenLastCalledWith(expect.objectContaining({
+    const acceptedEvent = bots.chats.receiveExternalChildPendingInput.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(acceptedEvent).toMatchObject({
       kind: "resolved",
       parentSessionId: "scout-session-1",
       childSessionId: "child-lane-1",
       childItemId: "item-reload",
       resolution: "accepted",
       answers: { q1: "US" },
-    }));
+    });
+    expect(acceptedEvent.answers).not.toHaveProperty("secret_tok");
+
+    // Cancel/decline must omit `answers` entirely.
+    openLocalCard("item-cancel");
+    await vi.waitFor(() => expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toHaveLength(1));
+    await service.router.respondToExternalChildPendingInput?.({
+      childProjectRoot: "/projects/b",
+      childSessionId: "child-lane-1",
+      childItemId: "item-cancel",
+      response: {
+        sessionId: "scout-session-1",
+        itemId: "child_card:child-lane-1:item-cancel",
+        decision: "cancel",
+        answers: { q1: "EU", secret_tok: "tok-cancelled-secret" },
+      },
+    });
+    expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toEqual([]);
+    const cancelledEvent = bots.chats.receiveExternalChildPendingInput.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(cancelledEvent).toMatchObject({
+      kind: "resolved",
+      parentSessionId: "scout-session-1",
+      childSessionId: "child-lane-1",
+      childItemId: "item-cancel",
+      resolution: "cancelled",
+    });
+    expect(cancelledEvent).not.toHaveProperty("answers");
   });
 
   it("migrates local outbox entries and local mirrored cards on rebindRemoteChildrenParent even with zero remote children", async () => {
@@ -1242,59 +1284,160 @@ describe("cross-scope chat wakes", () => {
     })));
   });
 
-  it("cancels provisioning DAEX Cloud subagent launches and clears working state when their Lead is deleted", async () => {
+  it("redirects an in-flight outbox wake and closes a mid-flight answered remote card on the new Scout when rebindRemoteChildrenParent races both", async () => {
+    let settleLeadWake!: (result: "parent_gone" | "delivered") => void;
+    const personal = fakeRuntime(["old-lead"], () => new Promise<string>((resolve) => {
+      settleLeadWake = resolve;
+    }));
+    const bots = fakeRuntime(["new-scout"]);
+    const project = fakeRuntime(["local-child-race"]);
+    let settleRemoteAnswer!: (result: "delivered") => void;
+    const deliverRemoteCard = vi.fn(() => new Promise<"delivered">((resolve) => {
+      settleRemoteAnswer = resolve;
+    }));
+    const { service } = setup({ personal, bots, project, deliverRemoteCard });
+    rememberExternalChat("old-lead", { scope: { kind: "personal" }, machineKey: null, machineName: null, permissionLevel: "full-auto" });
+    rememberExternalChat("new-scout", { scope: { kind: "bots" }, machineKey: null, machineName: null, permissionLevel: "full-auto" });
+    service.recordRemoteChild({
+      parentChatSessionId: "old-lead",
+      parentScope: { kind: "personal" },
+      childSessionId: "remote-child-race",
+      machineKey: "mk-remote",
+      machineName: "Cloud Box",
+      wakeToken: "tok-race",
+    });
+
+    // Open a remote mirrored card on old-lead.
+    expect(await service.acceptRemoteWake({
+      parentChatSessionId: "old-lead",
+      wakeToken: "tok-race",
+      fromMachineKey: "mk-remote",
+      card: {
+        kind: "open",
+        childSessionId: "remote-child-race",
+        childItemId: "ask-race",
+        childTurnId: "turn-r1",
+        eventKind: "tool_call",
+        description: "Confirm?",
+        request: {
+          requestId: "ask-race", source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+          questions: [
+            { id: "q", question: "Confirm?" },
+            { id: "secret", question: "Secret?", isSecret: true },
+          ],
+        },
+      },
+      wake: { notice: "awaiting_user" },
+    })).toBe("delivered");
+
+    // Start BOTH an in-flight local outbox wake AND an in-flight remote card answer against old-lead.
+    expect(service.router.route(wake("old-lead", "turn-race", "local-child-race"))).toBe(true);
+    await vi.waitFor(() => expect(personal.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(1));
+    const answerPromise = service.router.respondToExternalChildPendingInput!({
+      childProjectRoot: "",
+      childSessionId: "remote-child-race",
+      childItemId: "ask-race",
+      response: { sessionId: "old-lead", itemId: "mirrored", decision: "accept", answers: { q: "ok", secret: "shh" } },
+    });
+    await vi.waitFor(() => expect(deliverRemoteCard).toHaveBeenCalledTimes(1));
+
+    // Rebind from old-lead to new-scout while BOTH operations are in flight.
+    expect(service.rebindRemoteChildrenParent("old-lead", "new-scout", { kind: "bots" })).toBe(1);
+    await vi.waitFor(() => expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "open",
+      parentSessionId: "new-scout",
+      childSessionId: "remote-child-race",
+      childItemId: "ask-race",
+    })));
+
+    // Settle the in-flight card answer ("delivered") and the old-lead wake ("parent_gone").
+    settleRemoteAnswer("delivered");
+    await answerPromise;
+    settleLeadWake("parent_gone");
+
+    // Card closed deterministically on new-scout (with secret redacted) and no stale cards left on either parent.
+    expect(service.router.collectExternalChildPendingInputs?.("old-lead")).toEqual([]);
+    expect(service.router.collectExternalChildPendingInputs?.("new-scout")).toEqual([]);
+    const closedOnScout = bots.chats.receiveExternalChildPendingInput.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(closedOnScout).toMatchObject({
+      kind: "resolved",
+      parentSessionId: "new-scout",
+      childSessionId: "remote-child-race",
+      childItemId: "ask-race",
+      resolution: "accepted",
+      answers: { q: "ok" },
+    });
+    expect(closedOnScout.answers).not.toHaveProperty("secret");
+
+    // In-flight wake redirected cleanly to new-scout instead of dropping as parent_gone.
+    await vi.waitFor(() => expect(bots.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(1));
+    expect(bots.chats.deliverExternalChildCompletion).toHaveBeenCalledWith(expect.objectContaining({
+      parentSessionId: "new-scout",
+      childSessionId: "local-child-race",
+    }));
+    expect(project.chats.noteExternalParentUnreachable).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(service.hasActiveDeliveries()).toBe(false));
+  });
+
+  it("cancels provisioning DAEX Cloud subagent launches only on confirmed cancel and surfaces locate errors on no-op cancel", async () => {
     const cancelled: Array<{ launchId: string; parentChatSessionId: string }> = [];
     const logger = { info: vi.fn(), warn: vi.fn() };
     const { service, stateDir } = setup({
+      callRemote: async () => {
+        throw new Error("machine unreachable");
+      },
       cancelCloudLaunch: async (input) => {
         cancelled.push(input);
         if (input.launchId === "launch-err") throw new Error("cloud api offline");
+        if (input.launchId === "launch-noop" || input.launchId === "launch-bound-noop") return null;
+        return { launch: { launchId: input.launchId, phase: "cancelled" } };
       },
       logger,
     });
-    service.recordRemoteChild({
-      parentChatSessionId: "lead-del",
-      parentScope: { kind: "project", projectId: "project-b" },
-      childSessionId: "launch-ok",
-      machineKey: null,
-      machineName: "DAEX Cloud",
-      cloud: true,
-      wakeToken: "tok-ok",
-    });
-    service.recordRemoteChild({
-      parentChatSessionId: "lead-del",
-      parentScope: { kind: "project", projectId: "project-b" },
-      childSessionId: "launch-err",
-      machineKey: null,
-      machineName: "DAEX Cloud",
-      cloud: true,
-      wakeToken: "tok-err",
-    });
-    service.recordRemoteChild({
-      parentChatSessionId: "lead-del",
-      parentScope: { kind: "project", projectId: "project-b" },
-      childSessionId: "launch-peer",
-      machineKey: null,
-      machineName: "DAEX Cloud",
-      cloud: true,
-      peer: true,
-      wakeToken: "tok-peer",
-    });
-    expect(service.countActiveRemoteChildren("lead-del")).toBe(2);
+    for (const [id, extra] of [
+      ["launch-ok", { machineKey: null }],
+      ["launch-noop", { machineKey: null }],
+      ["launch-err", { machineKey: null }],
+      ["launch-bound-noop", { machineKey: "mk-cloud-1" }],
+      ["launch-peer", { machineKey: null, peer: true as const }],
+    ] as const) {
+      service.recordRemoteChild({
+        parentChatSessionId: "lead-del",
+        parentScope: { kind: "project", projectId: "project-b" },
+        childSessionId: id,
+        machineName: "DAEX Cloud",
+        cloud: true,
+        wakeToken: `tok-${id}`,
+        ...extra,
+      });
+    }
+    expect(service.countActiveRemoteChildren("lead-del")).toBe(4);
 
     service.router.deleteSubagentsElsewhere?.(["lead-del"]);
-    await vi.waitFor(() => expect(cancelled).toHaveLength(2));
-    expect(cancelled).toEqual([
-      { launchId: "launch-ok", parentChatSessionId: "lead-del" },
-      { launchId: "launch-err", parentChatSessionId: "lead-del" },
-    ]);
+    await vi.waitFor(() => expect(cancelled).toHaveLength(4));
     await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
       "cross_scope_chats.subagent_delete_failed",
-      expect.objectContaining({ step: "cloud_launch" }),
+      expect.objectContaining({ step: "cloud_launch", error: "cloud api offline" }),
     ));
-    // Working state cleared durably even when cancelCloudLaunch threw.
-    expect(service.countActiveRemoteChildren("lead-del")).toBe(0);
+    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
+      "cross_scope_chats.subagent_delete_failed",
+      expect.objectContaining({ step: "other_machine", error: "machine unreachable" }),
+    ));
+    expect(logger.info).toHaveBeenCalledWith(
+      "cross_scope_chats.cloud_launch_cancelled",
+      expect.objectContaining({ launchId: "launch-ok" }),
+    );
+    expect(logger.info).not.toHaveBeenCalledWith(
+      "cross_scope_chats.cloud_launch_cancelled",
+      expect.objectContaining({ launchId: "launch-noop" }),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "cross_scope_chats.cloud_launch_cancel_skipped",
+      expect.objectContaining({ launchId: "launch-noop", reason: "launch_not_found" }),
+    );
+    // Only the confirmed cancel (`launch-ok`) cleared `working`; failed/no-op cancels remain `working: true`.
+    expect(service.countActiveRemoteChildren("lead-del")).toBe(3);
     const reloaded = setup({ stateDir });
-    expect(reloaded.service.countActiveRemoteChildren("lead-del")).toBe(0);
+    expect(reloaded.service.countActiveRemoteChildren("lead-del")).toBe(3);
   });
 });

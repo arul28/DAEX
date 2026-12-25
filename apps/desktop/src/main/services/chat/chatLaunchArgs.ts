@@ -200,7 +200,7 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
   const workGroup = normalizeSessionWorkGroup(value.workGroup);
   if (workGroup) parsed.workGroup = workGroup;
-  if (value.lead != null && parsed.runtimeActor?.kind !== "agent") {
+  if (value.lead != null && !parsed.runtimeActor) {
     const lead = normalizeSessionLeadConfig(value.lead);
     if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
     parsed.lead = lead;

@@ -530,7 +530,7 @@ describe("DAEX Leads runtime contracts", () => {
     expect(sessionService.get(lead.id)?.lead?.avatar.generating).toBeFalsy();
   });
 
-  it("strips lead config for agent callers on createSession and startLaunch parsing", async () => {
+  it("strips lead config for agent and cto callers on createSession and startLaunch parsing", async () => {
     mockClaudeReplies([]);
     const { service, sessionService } = createService();
     const config = createDefaultLeadConfig({ seed: "agent-attempt" });
@@ -544,6 +544,15 @@ describe("DAEX Leads runtime contracts", () => {
     });
     expect(sessionService.get(created.id)?.lead ?? null).toBeNull();
 
+    const ctoCreated = await service.createSession({
+      laneId: "lane-1",
+      provider: "claude",
+      model: "sonnet",
+      lead: config,
+      runtimeActor: { kind: "cto" },
+    });
+    expect(sessionService.get(ctoCreated.id)?.lead ?? null).toBeNull();
+
     const parsedAgentLaunch = parseAgentChatCreateFields({
       provider: "claude",
       model: "sonnet",
@@ -551,6 +560,14 @@ describe("DAEX Leads runtime contracts", () => {
       runtimeActor: { kind: "agent", chatSessionId: "caller-chat" },
     });
     expect(parsedAgentLaunch.lead).toBeUndefined();
+
+    const parsedCtoLaunch = parseAgentChatCreateFields({
+      provider: "claude",
+      model: "sonnet",
+      lead: config,
+      runtimeActor: { kind: "cto" },
+    });
+    expect(parsedCtoLaunch.lead).toBeUndefined();
 
     const parsedUserLaunch = parseAgentChatCreateFields({
       provider: "claude",
@@ -631,7 +648,7 @@ describe("DAEX Leads runtime contracts", () => {
     await pendingAsk;
   });
 
-  it("transfers mirrored child cards on setParent, backfills external cards on Lead promotion, and closes external cards deterministically on answer", async () => {
+  it("transfers mirrored child cards on setParent and cancels them on detach", async () => {
     const events: AgentChatEventEnvelope[] = [];
     vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(() => ({
       send: vi.fn().mockResolvedValue(undefined),
@@ -674,8 +691,13 @@ describe("DAEX Leads runtime contracts", () => {
 
     await service.respondToInput({ sessionId: child, itemId: moveItemId, decision: "cancel" });
     await pendingAsk;
+  });
 
-    // External child card already open before promoting a chat to a Lead is backfilled and deterministically closed when answered.
+  it("backfills external mirrored cards on Lead promotion and closes them deterministically on answer", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([]);
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+
     const candidate = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Future lead" });
     const extCardId = mirroredChildCardItemId("remote-child-1", "ext-item-1");
     let externalCards = [{
@@ -720,8 +742,20 @@ describe("DAEX Leads runtime contracts", () => {
       expect(events.some((e) => e.sessionId === candidate.id && e.event.type === "pending_input_resolved" && e.event.itemId === extCardId && e.event.resolution === "accepted")).toBe(true);
       expect(mirroredEvents).toContainEqual(expect.objectContaining({ kind: "resolved", parentSessionId: candidate.id, childSessionId: "remote-child-1", childItemId: "ext-item-1", resolution: "accepted" }));
       expect(service.listPendingInputs({ sessionId: candidate.id }).requests).toEqual([]);
+    } finally {
+      restoreRouter();
+    }
+  });
 
-      // Child-side resolution when in-memory tracking is empty (e.g. after restart) still forwards resolved to external parent.
+  it("forwards child-side pending-input resolution to external parent when in-memory tracking is empty", async () => {
+    mockClaudeReplies([]);
+    const { service } = createService();
+    const mirroredEvents: ExternalChildPendingInputEvent[] = [];
+    const restoreRouter = setExternalParentRouter({
+      route: () => true,
+      mirrorChildPendingInput: (event) => { mirroredEvents.push(event); },
+    });
+    try {
       const foreignParent = "remote:mac-lead:lead-remote-1";
       rememberExternalChat(foreignParent, { scope: null, machineKey: "mac-lead", machineName: "Mac", permissionLevel: "full-auto" });
       const restartedChild = await service.createSession({
@@ -738,6 +772,245 @@ describe("DAEX Leads runtime contracts", () => {
         childSessionId: restartedChild.id,
         childItemId: "post-restart-card",
       }));
+    } finally {
+      restoreRouter();
+    }
+  });
+
+  it("redacts isSecret answers and omits non-accepted answers on external mirrored cards", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([]);
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const leadId = await createLead(service);
+    const plainChat = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+
+    const makeSecretRequest = (itemId: string) => ({
+      requestId: itemId,
+      itemId,
+      source: "claude" as const,
+      kind: "question" as const,
+      title: "Deploy credentials",
+      description: "Deploy credentials",
+      questions: [
+        { id: "api_key", question: "API key?", isSecret: true },
+        { id: "env", question: "Environment?" },
+      ],
+      allowsFreeform: true,
+      blocking: true,
+      canProceedWithoutAnswer: false,
+      turnId: null,
+    });
+
+    // Non-Lead parent rejects mirrored external cards.
+    expect(service.receiveExternalChildPendingInput({
+      kind: "open",
+      parentSessionId: plainChat.id,
+      childSessionId: "ext-child",
+      childProjectRoot: "",
+      childItemId: "ignored-1",
+      eventKind: "tool_call",
+      requestKind: "question",
+      description: "Ignored",
+      request: makeSecretRequest(mirroredChildCardItemId("ext-child", "ignored-1")),
+    })).toBe(false);
+
+    // 1. receiveExternalChildPendingInput accepted: keeps public answer, drops isSecret answer.
+    const itemAccepted = mirroredChildCardItemId("ext-child", "secret-1");
+    expect(service.receiveExternalChildPendingInput({
+      kind: "open",
+      parentSessionId: leadId,
+      childSessionId: "ext-child",
+      childProjectRoot: "",
+      childItemId: "secret-1",
+      eventKind: "tool_call",
+      requestKind: "question",
+      description: "Deploy credentials",
+      request: makeSecretRequest(itemAccepted),
+    })).toBe(true);
+    expect(service.receiveExternalChildPendingInput({
+      kind: "resolved",
+      parentSessionId: leadId,
+      childSessionId: "ext-child",
+      childItemId: "secret-1",
+      resolution: "accepted",
+      answers: { api_key: "sk-live-secret", env: "prod" },
+    })).toBe(true);
+    const acceptedEvent = eventsOf(events, leadId, "pending_input_resolved").find((e) => e.itemId === itemAccepted);
+    expect(acceptedEvent).toMatchObject({ resolution: "accepted", answers: { env: "prod" } });
+    expect(acceptedEvent?.answers?.api_key).toBeUndefined();
+
+    // 2. receiveExternalChildPendingInput declined/cancelled: omits answers outright.
+    for (const [childItemId, resolution] of [["secret-dec", "declined"], ["secret-can", "cancelled"]] as const) {
+      const mirroredId = mirroredChildCardItemId("ext-child", childItemId);
+      expect(service.receiveExternalChildPendingInput({
+        kind: "open",
+        parentSessionId: leadId,
+        childSessionId: "ext-child",
+        childProjectRoot: "",
+        childItemId,
+        eventKind: "tool_call",
+        requestKind: "question",
+        description: "Deploy credentials",
+        request: makeSecretRequest(mirroredId),
+      })).toBe(true);
+      expect(service.receiveExternalChildPendingInput({
+        kind: "resolved",
+        parentSessionId: leadId,
+        childSessionId: "ext-child",
+        childItemId,
+        resolution,
+        answers: { api_key: "sk-live-secret", env: "prod" },
+      })).toBe(true);
+      const closed = eventsOf(events, leadId, "pending_input_resolved").find((e) => e.itemId === mirroredId);
+      expect(closed?.resolution).toBe(resolution);
+      expect(closed?.answers).toBeUndefined();
+    }
+
+    // 3. respondToInput on an external mirrored card: redacts isSecret on accept and omits answers on decline.
+    const mirroredRouterEvents: ExternalChildPendingInputEvent[] = [];
+    const respAcceptId = mirroredChildCardItemId("ext-child", "resp-accept");
+    const respDeclineId = mirroredChildCardItemId("ext-child", "resp-decline");
+    const routerCards = [
+      { parentSessionId: leadId, childSessionId: "ext-child", childProjectRoot: "", childItemId: "resp-accept", request: makeSecretRequest(respAcceptId) },
+      { parentSessionId: leadId, childSessionId: "ext-child", childProjectRoot: "", childItemId: "resp-decline", request: makeSecretRequest(respDeclineId) },
+    ];
+    const restoreRouter = setExternalParentRouter({
+      route: () => true,
+      collectExternalChildPendingInputs: (parentId) => routerCards.filter((c) => c.parentSessionId === parentId),
+      mirrorChildPendingInput: (event) => { mirroredRouterEvents.push(event); },
+      respondToExternalChildPendingInput: vi.fn().mockResolvedValue(undefined),
+    });
+    try {
+      await service.respondToInput({
+        sessionId: leadId,
+        itemId: respAcceptId,
+        decision: "accept",
+        answers: { api_key: "sk-live-secret", env: "staging" },
+      });
+      const respAccepted = eventsOf(events, leadId, "pending_input_resolved").find((e) => e.itemId === respAcceptId);
+      expect(respAccepted).toMatchObject({ resolution: "accepted", answers: { env: "staging" } });
+      expect(respAccepted?.answers?.api_key).toBeUndefined();
+      expect(mirroredRouterEvents).toContainEqual(expect.objectContaining({
+        kind: "resolved",
+        childItemId: "resp-accept",
+        resolution: "accepted",
+        answers: { env: "staging" },
+      }));
+
+      await service.respondToInput({
+        sessionId: leadId,
+        itemId: respDeclineId,
+        decision: "decline",
+        answers: { api_key: "sk-live-secret", env: "staging" },
+      });
+      const respDeclined = eventsOf(events, leadId, "pending_input_resolved").find((e) => e.itemId === respDeclineId);
+      expect(respDeclined?.resolution).toBe("declined");
+      expect(respDeclined?.answers).toBeUndefined();
+    } finally {
+      restoreRouter();
+    }
+  });
+
+  it("surfaces external mirrored child cards for a cold Lead in getChatEventHistory and listUnresolvedPendingInputEnvelopes", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([]);
+    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const makeColdLead = (id: string) => {
+      sessionService.create({
+        sessionId: id,
+        laneId: "lane-1",
+        ptyId: null,
+        tracked: true,
+        title: "Cold release lead",
+        startedAt: "2026-12-24T00:00:00.000Z",
+        transcriptPath: "",
+        toolType: "claude-chat",
+      });
+      sessionService.get(id)!.status = "completed";
+      sessionService.setLead(id, createDefaultLeadConfig({ seed: id }));
+    };
+    const coldLeadId = "cold-lead-1";
+    const coldLeadResolveId = "cold-lead-2";
+    makeColdLead(coldLeadId);
+    makeColdLead(coldLeadResolveId);
+
+    const extCardId = mirroredChildCardItemId("remote-child-cold", "cold-item-1");
+    const extCard2Id = mirroredChildCardItemId("remote-child-cold", "cold-item-2");
+    const makeCard = (parentSessionId: string, childItemId: string, mirroredId: string) => ({
+      parentSessionId,
+      childSessionId: "remote-child-cold",
+      childProjectRoot: "",
+      childItemId,
+      request: {
+        requestId: mirroredId,
+        itemId: mirroredId,
+        source: "claude" as const,
+        kind: "question" as const,
+        title: "Approve migration",
+        description: "Approve migration",
+        questions: [
+          { id: "api_key", question: "API key?", isSecret: true },
+          { id: "env", question: "Environment?" },
+        ],
+        allowsFreeform: true,
+        blocking: true,
+        canProceedWithoutAnswer: false,
+        turnId: null,
+      },
+    });
+    let externalEntries = [
+      makeCard(coldLeadId, "cold-item-1", extCardId),
+      makeCard(coldLeadResolveId, "cold-item-1", extCardId),
+      makeCard(coldLeadResolveId, "cold-item-2", extCard2Id),
+    ];
+    const restoreRouter = setExternalParentRouter({
+      route: () => true,
+      collectExternalChildPendingInputs: (parentId) => externalEntries.filter((entry) => entry.parentSessionId === parentId),
+    });
+    try {
+      // Confirm the Lead is unhydrated (cold): live push returns false, yet read paths still surface its mirrored card.
+      expect(service.receiveExternalChildPendingInput({
+        kind: "open",
+        parentSessionId: coldLeadId,
+        childSessionId: "remote-child-cold",
+        childProjectRoot: "",
+        childItemId: "cold-item-1",
+        eventKind: "command",
+        requestKind: "question",
+        description: "Approve migration",
+        request: externalEntries[0]!.request,
+      })).toBe(false);
+
+      const history = await service.getChatEventHistory(coldLeadId);
+      expect(history.events.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(true);
+
+      const unresolved = await service.listUnresolvedPendingInputEnvelopes(coldLeadId);
+      expect(unresolved.envelopes.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(true);
+
+      // Once archived, cold mirrored cards are no longer surfaced.
+      sessionService.archiveSession(coldLeadId);
+      const archivedHistory = await service.getChatEventHistory(coldLeadId);
+      expect(archivedHistory.events.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(false);
+      const archivedUnresolved = await service.listUnresolvedPendingInputEnvelopes(coldLeadId);
+      expect(archivedUnresolved.envelopes.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(false);
+
+      // Resolving a cached card while the Lead is still cold must clear the cache entry,
+      // emit a sanitized close, and never cache unrelated sibling cards on lookup.
+      expect(service.isUserOnlyPendingInput({ sessionId: coldLeadResolveId, itemId: extCardId })).toBe(false);
+      externalEntries = [];
+      expect(service.receiveExternalChildPendingInput({
+        kind: "resolved",
+        parentSessionId: coldLeadResolveId,
+        childSessionId: "remote-child-cold",
+        childItemId: "cold-item-1",
+        resolution: "accepted",
+        answers: { api_key: "sk-cold-secret", env: "prod" },
+      })).toBe(true);
+      const coldResolved = eventsOf(events, coldLeadResolveId, "pending_input_resolved").find((e) => e.itemId === extCardId);
+      expect(coldResolved).toMatchObject({ resolution: "accepted", answers: { env: "prod" } });
+      expect(coldResolved?.answers?.api_key).toBeUndefined();
+      // Warming up the cold Lead afterwards must not resurrect either the resolved card or the sibling card.
+      expect(service.listPendingInputs({ sessionId: coldLeadResolveId }).requests).toEqual([]);
     } finally {
       restoreRouter();
     }
@@ -837,13 +1110,17 @@ describe("DAEX Leads runtime contracts", () => {
     const drawPromise = lifecycle.generate({ sessionId: "lead-1", prompt: "a cloud" });
     lifecycle.settleLook("lead-1", { drawing: false });
     disposed = true;
+    const getCallsAtDispose = sessionService.get.mock.calls.length;
+    const setLeadCallsAtDispose = sessionService.setLead.mock.calls.length;
+    expect(getCallsAtDispose).toBeGreaterThan(0);
     helperGate.resolve();
     jevGate.resolve();
     await expect(drawPromise).resolves.toBeNull();
     // Allow settleLook microtask chain to finish without throwing against the disposed sessionService.
     await Promise.resolve();
     await Promise.resolve();
-    expect(sessionService.setLead).toHaveBeenCalledTimes(1);
+    expect(sessionService.get).toHaveBeenCalledTimes(getCallsAtDispose);
+    expect(sessionService.setLead).toHaveBeenCalledTimes(setLeadCallsAtDispose);
   });
 
   it("sessionService.setLead matches strictly by id and refuses archived or non-chat rows", async () => {

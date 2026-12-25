@@ -39257,6 +39257,16 @@ async function runServe(
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
     externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
+    const cancelCloudLaunch = async ({ launchId, parentChatSessionId }: { launchId: string; parentChatSessionId: string }) => {
+      const cloud = (await machineAccountDomains()).cloud as Record<string, ((args?: unknown) => Promise<unknown>) | undefined> | undefined;
+      const cancel = cloud?.lane_launch_cancel;
+      if (typeof cancel !== "function") return null;
+      return await cancel({
+        launchId,
+        approval: { by: "agent", chatSessionId: parentChatSessionId },
+      });
+    };
+    let cloudLaunchParents: ReturnType<typeof createCloudLaunchParents> | null = null;
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
       scopeRegistry: {
@@ -39284,25 +39294,9 @@ async function runServe(
         caller: { chatSessionId: callerChatSessionId, permissionLevel: null },
         wake: false,
       })).result,
-      cancelCloudLaunch: async ({ launchId, parentChatSessionId }) => {
-        const cloud = (await machineAccountDomains()).cloud as Record<string, ((args?: unknown) => Promise<unknown>) | undefined> | undefined;
-        const cancel = cloud?.lane_launch_cancel;
-        if (typeof cancel !== "function") return null;
-        try {
-          return await cancel({
-            launchId,
-            approval: { by: "agent", chatSessionId: parentChatSessionId },
-          });
-        } catch (error) {
-          const { CloudDeclined } = await import("../../desktop/src/main/services/adeCloud/cloudAgentActions");
-          if (!(error instanceof CloudDeclined)) throw error;
-          // The launch's recorded `madeByChat` differed (e.g. person-started or re-parented);
-          // cancel without `deleteComputer` so unused VMs stop without deleting user work.
-          return await cancel({
-            launchId,
-            approval: { by: "person" },
-          });
-        }
+      cancelCloudLaunch,
+      onDeleteParents: (parentSessionIds) => {
+        cloudLaunchParents?.discardPendingForParents(parentSessionIds);
       },
       stateDir: crossMachineStateDir,
       // Brains sharing this home keep one outbox file each, named by their
@@ -39313,8 +39307,9 @@ async function runServe(
     });
     externalChats.setExternalParentRouter(crossScopeChats.router);
     // A chat started on DAEX Cloud from a chat here reports back to it.
-    setCloudLaneLaunchParents(createCloudLaunchParents({
+    cloudLaunchParents = createCloudLaunchParents({
       chats: crossScopeChats,
+      cancelCloudLaunch,
       thisMachine: async () => {
         const { deviceId, machineKey } = machineIdentity.getOrCreateLocalAccountMachineIdentity();
         if (!deviceId || !machineKey) return null;
@@ -39323,7 +39318,8 @@ async function runServe(
         return { deviceId, machineKey, name: (own && accountMachineDisplayName(own)) || os.hostname() };
       },
       logger: headlessProjectLogger,
-    }));
+    });
+    setCloudLaneLaunchParents(cloudLaunchParents);
     crossScopeChatsForPower = crossScopeChats;
     crossScopeChats.start();
     // Register the cross-scope cloud card locator before starting scouts so

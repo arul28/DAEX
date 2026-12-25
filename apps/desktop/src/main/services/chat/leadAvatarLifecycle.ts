@@ -88,8 +88,8 @@ export function createLeadAvatarLifecycle(deps: {
     const sessionId = args.sessionId?.trim();
     if (!sessionId) throw new Error("Session id is required.");
     const row = sessionService.get(sessionId);
-    // Not a Lead (any more): a drawing never makes one.
-    if (!row?.lead) return row;
+    // Not a Lead (any more), or archived: a drawing never makes or updates one.
+    if (!row?.lead || row.archivedAt) return row;
     const existing = row.lead;
     const automatic = options.automatic === true;
     const attempt = (upgradeAttempts.get(sessionId) ?? 0) + 1;
@@ -116,7 +116,10 @@ export function createLeadAvatarLifecycle(deps: {
     const drawing = Symbol(sessionId);
     drawings.set(sessionId, drawing);
     try {
-      sessionService.setLead(sessionId, started);
+      if (!sessionService.setLead(sessionId, started)) {
+        if (drawings.get(sessionId) === drawing) drawings.delete(sessionId);
+        return deps.isDisposed() ? null : sessionService.get(sessionId);
+      }
       const helper = await deps.resolveHelper(sessionId);
       if (deps.isDisposed()) return null;
       if (drawings.get(sessionId) !== drawing) return sessionService.get(sessionId);
@@ -170,8 +173,8 @@ export function createLeadAvatarLifecycle(deps: {
       const latest = leadOf(sessionId);
       const look = latest && drawings.get(sessionId) === drawing ? drawnLook(latest.avatar) : null;
       if (latest && look) {
-        drawings.delete(sessionId);
         sessionService.setLead(sessionId, { ...latest, avatar: look });
+        if (drawings.get(sessionId) === drawing) drawings.delete(sessionId);
       }
     } finally {
       const ownsDrawing = drawings.get(sessionId) === drawing;
@@ -185,7 +188,7 @@ export function createLeadAvatarLifecycle(deps: {
   const pickStarter = async (sessionId: string): Promise<boolean> => {
     if (deps.isDisposed()) return false;
     const row = sessionService.get(sessionId);
-    if (!jevDecide || !row?.lead || startersPicked.has(sessionId) || !hasStarterLeadAvatar(row.lead.avatar)) return false;
+    if (!jevDecide || !row?.lead || row.archivedAt || startersPicked.has(sessionId) || !hasStarterLeadAvatar(row.lead.avatar)) return false;
     const text = buildLeadAvatarTopic(row.title, personMessages(sessionId), STARTER_TOPIC_MAX_CHARS);
     if (!text) return false;
     setBounded(startersPicked, sessionId, true, MAX_REMEMBERED_LEADS);
