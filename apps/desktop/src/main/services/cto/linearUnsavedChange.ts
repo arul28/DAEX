@@ -8,6 +8,8 @@ type UnsavedLinearChange = {
   replaces: string | null | undefined;
   /** Makes the whole change in the store, and nothing else, because it can run again much later. */
   write: () => void;
+  /** It is the sign-out that the record had at the start. Another process can complete that one. */
+  isFromRecord?: boolean;
 };
 
 /**
@@ -27,7 +29,7 @@ export function createLinearUnsavedChange(args: {
   writeDisconnect: () => void;
 }) {
   let change: UnsavedLinearChange | null = args.disconnect.read()
-    ? { credential: null, replaces: undefined, write: args.writeDisconnect }
+    ? { credential: null, replaces: undefined, write: args.writeDisconnect, isFromRecord: true }
     : null;
   /** What the last good read showed. A change made while the store cannot be read replaces this token, not a later one. */
   let lastStoredToken: string | null | undefined;
@@ -72,6 +74,11 @@ export function createLinearUnsavedChange(args: {
   const settle = (): Pick<UnsavedLinearChange, "credential"> | null => {
     const readable = readStoredToken();
     if (!change || !readable) return change;
+    if (change.isFromRecord && !args.disconnect.read()) {
+      // Another process completed it. What the store has now came after it.
+      change = null;
+      return null;
+    }
     if (change.replaces === undefined) change.replaces = lastStoredToken;
     // Its own token there is a change that stopped halfway, not another process's.
     if (lastStoredToken !== change.replaces && lastStoredToken !== (change.credential?.token ?? null)) {

@@ -109,13 +109,15 @@ account: a refused copy can be an old turn, so it goes from this computer alone,
 and the same turn is not adopted again.
 
 A connection that the account shares never renews while nobody can say who owns
-it: the DAEX session expired, or the vault does not answer, has no item yet or has
-one that this computer can't read. It waits for the next
-sign-in to DAEX. That is a copy from the account (credential provenance
-`account`), and also a connection made here from the moment the account took it
-(provenance entry `linear.sharedWith.v1`, an account id only). A connection that no
-account has renews on its own; so does one made here after a DAEX sign-out, or
-after the account gave it up, or with another account.
+it: the DAEX session expired, or the vault does not answer or has an item that
+this computer can't read. It waits for the next sign-in to DAEX. When the vault's
+list has no item, a connection made here first asks for a sync: only after a
+`ready` answer that still shows none does it renew, and the account then gets the
+new turn. That is a copy from the account (credential provenance `account`), and
+also a connection made here from the moment the account took it (provenance entry
+`linear.sharedWith.v1`, an account id only). A connection that no account has
+renews on its own; so does one made here after a DAEX sign-out, or after the
+account gave it up, or with another account.
 
 ### A disconnect stays done
 
@@ -128,10 +130,12 @@ later try names the revision that it saw, and gives up when an item is newer tha
 the disconnect. Nobody renews the connection meanwhile, because a new turn would
 look like a new sign-in. A sign-in to Linear made here before the account took the
 removal replaces the old connection. `linear-sign-in.<desktop|brain>.json`
-(account id and time) keeps it waiting over a restart until every address took
-it. `linear-disconnect.<desktop|brain>.json` (time only) records a disconnect that
+(account id, time, and a mark that this computer's own removal is done, because the
+relay gives that removal its own, later time) keeps it waiting over a restart until
+every address took it. `linear-disconnect.<desktop|brain>.json` (time only) records a disconnect that
 the store itself did not take, so the connection ends when the drive is back,
-also when it was made on this computer. A renewed turn replaces only the turn
+also when it was made on this computer. When another process completes that
+disconnect, the record is gone, and what the store has then stays. A renewed turn replaces only the turn
 before it (`writeRenewed`), so a sign-in or a disconnect that came during the
 exchange stays. While the account can't be read, the removal waits for that same
 account; after a DAEX sign-out, a disconnect stays on this computer.

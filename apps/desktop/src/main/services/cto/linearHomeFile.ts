@@ -72,13 +72,17 @@ export type LinearUnsharedSignIn = {
   /** The account that it waits for, or null when nobody was known then. */
   userId: string | null;
   at: number;
+  /** This computer's own removal of the connection before it is done, so the removal in the account is not for this one. */
+  isAfterRemoval?: boolean;
 };
 
 export function createLinearUnsharedSignIn(args: HomeFileArgs & { store: LinearStoreName }) {
   return createLinearHomeFile<LinearUnsharedSignIn>({
     ...args,
     name: `linear-sign-in.${args.store}.json`,
-    decode: ({ userId, at }) => (typeof at === "number" && (userId === null || typeof userId === "string") ? { userId, at } : null),
+    decode: ({ userId, at, isAfterRemoval }) => (typeof at === "number" && (userId === null || typeof userId === "string")
+      ? { userId, at, ...(isAfterRemoval === true ? { isAfterRemoval } : {}) }
+      : null),
   });
 }
 
