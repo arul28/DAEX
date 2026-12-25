@@ -229,9 +229,10 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
    * connection names this machine as the one that renews it: it is published
    * only on a sign-in here or by the owner after it renews.
    */
-  const publish = (record: LinearAccountCredential | null, target = accountTarget(), askedAt = Date.now()): void => {
+  const publish = (record: LinearAccountCredential | null, target = accountTarget(), again?: { askedAt: number; expectedRevision?: string }): void => {
     if (!target) return;
     removalOwed = null;
+    const askedAt = again?.askedAt ?? Date.now();
     const options = { getAccountVault: args.getAccountVault, logger: args.logger, logEvent: "linear_sync.account_vault_sync_failed" };
     const guarded = startPublish(target);
     const turn = publishTurn;
@@ -250,7 +251,10 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
       }
       removalsPending += 1;
       void fireAndForgetVaultWrite(options, "remove", (vault) => guarded(
-        () => vault.remove(address, LINEAR_ACCOUNT_VAULT_KIND, LINEAR_ACCOUNT_VAULT_KEY, { expectedAccountUserId: target.userId }),
+        () => vault.remove(address, LINEAR_ACCOUNT_VAULT_KIND, LINEAR_ACCOUNT_VAULT_KEY, {
+          expectedAccountUserId: target.userId,
+          ...(again?.expectedRevision ? { expectedRevision: again.expectedRevision } : {}),
+        }),
       )).then((removed) => {
         removalsPending -= 1;
         if (!removed && turn === publishTurn) removalOwed = { userId: target.userId, askedAt };
@@ -304,12 +308,17 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     if (!vault) return;
     const mayAdopt = watchAdoption();
     const remote = await readRemote(vault, accountScope);
-    if (!remote || !mayAdopt()) return;
+    // A sync that ran at the same time can have started the removal again.
+    if (!remote || !mayAdopt() || removalsPending > 0) return;
     if (removalOwed?.userId === userId) {
       const { askedAt } = removalOwed;
+      const { item } = remote;
+      // An item saved after the sign-out here is a new sign-in, or a renewal, of another computer. This
+      // computer can have an older list, so the removal names the revision that it saw.
+      if (item && item.deleted !== true && !(Date.parse(item.updatedAt) > askedAt)) {
+        return publish(null, { userId, scopes: [remote.scope] }, { askedAt, expectedRevision: item.revision });
+      }
       removalOwed = null;
-      // A connection saved after the sign-out here is a new sign-in, or a renewal, of another computer.
-      if (remote.value && !(Date.parse(remote.item?.updatedAt ?? "") > askedAt)) return publish(null, accountTarget(), askedAt);
     }
 
     let local: LinearAccountCredential | null;

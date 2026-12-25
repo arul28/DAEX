@@ -1180,9 +1180,11 @@ describe("linearCredentialService OAuth token refresh", () => {
     expect(vault.remove).toHaveBeenCalledTimes(2);
 
     // Each try failed, so the next sync tries again. It keeps a connection that another computer saved later.
-    await service.hydrateFromVault();
+    vault.list.mockResolvedValue({ ok: true, value: [{ ...linearVaultItem("this-device"), revision: "r1" }] } as never);
+    await Promise.all([service.hydrateFromVault(), service.hydrateFromVault()]);
     await vi.advanceTimersByTimeAsync(10_000);
     expect([service.getToken(), vault.remove.mock.calls.length]).toEqual([null, 5]);
+    expect(vault.remove).toHaveBeenLastCalledWith(LINEAR_REPO_SCOPE, "integration", "linear", { expectedAccountUserId: "account-a", expectedRevision: "r1" });
     vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", "2026-12-26T00:00:00.000Z")] } as never);
     await service.hydrateFromVault();
     expect([service.getToken(), vault.remove.mock.calls.length]).toEqual(["at_1", 5]);
