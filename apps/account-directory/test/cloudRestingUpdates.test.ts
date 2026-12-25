@@ -110,7 +110,10 @@ describe("a wake update whose computer went to rest", () => {
     expect(await computer()).toMatchObject({ template_version: "ade@60", update_state: "failed", update_failed_template: "ade@70" });
   });
 
-  // A rollback restarts the computer, which would cut the copy a server job makes of it.
+  const COPY = [`insert into cloud_jobs (job_id, kind, user_id, source_instance_id, state, step, params_json, facts_json, next_at, created_at, updated_at, expires_at)
+    values ('job-1', 'copy', 'user_1', '${ID}', 'copying', 'copy', '{}', '{}', ${NOW}, ${NOW}, ${NOW}, ${NOW + 24 * HOUR})`, "update cloud_jobs set state = 'done', step = 'end'"] as const;
+  const held = (column: string) => [`update cloud_computers set ${column} = ${NOW + 24 * MINUTE}`, `update cloud_computers set ${column} = null`] as const;
+  // A rollback restarts the computer, which would cut a server job's copy of it, its resize or its delete.
   it.each<[string, () => Promise<unknown>, (now: number) => Promise<unknown>]>([
     ["at the end of its report time", async () => { await wake(NOW); await setStatus("running", NOW + MINUTE, "seen_by_tick"); }, (now) => tick(now)],
     ["at the wake after a failed start", async () => {
@@ -119,14 +122,14 @@ describe("a wake update whose computer went to rest", () => {
       await setStatus("sleeping", NOW + 12 * MINUTE, "seen_by_tick");
       await tick(NOW + 21 * MINUTE);
     }, async (now) => rollbackFailedRestingUpdate(env, provider, await computer(), now)],
-  ])("rolls back %s only once no server job works on the computer", async (_label, fail, rollBack) => {
+  ])("rolls back %s only once nothing else works on the computer", async (_label, fail, rollBack) => {
     await fail();
-    await run(`insert into cloud_jobs (job_id, kind, user_id, source_instance_id, state, step, params_json, facts_json, next_at, created_at, updated_at, expires_at)
-      values ('job-1', 'copy', 'user_1', ?, 'copying', 'copy', '{}', '{}', ?, ?, ?, ?)`, ID, NOW, NOW, NOW, NOW + 24 * HOUR);
-    await rollBack(NOW + 25 * MINUTE);
-    expect(updates).toEqual(["ade@70"]);
-
-    await run("update cloud_jobs set state = 'done', step = 'end'");
+    for (const [begins, ends] of [COPY, held("disk_reserved_at"), held("idle_deleting_at")]) {
+      await run(begins);
+      await rollBack(NOW + 25 * MINUTE);
+      expect(updates, begins).toEqual(["ade@70"]);
+      await run(ends);
+    }
     await rollBack(NOW + 26 * MINUTE);
     expect(updates).toEqual(["ade@70", "ade@60"]);
   });

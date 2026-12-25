@@ -14,7 +14,7 @@ import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_
 import { backupNotSavedReason } from "./laneBackups";
 import { sendCloudEmail } from "./email";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
-import { claimComputerDelete, serverJobHolds, unclaimComputerDelete } from "./jobs";
+import { claimComputerDelete, cleanupBusy, unclaimComputerDelete } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
@@ -622,12 +622,10 @@ async function stillPicked(env: CloudEnv, userId: string, instanceId: string, ch
   const account = await env.DB.prepare("select * from cloud_accounts where user_id = ? and deleted_at is null").bind(userId).first<AccountRow>();
   const current = account ? choiceOf(account) : null;
   if (!(account != null && current != null && current.at === choice.at && current.instanceIds.includes(instanceId) && choiceApplies(account, current))) return false;
-  // A move that began after the run's snapshot carries this computer's files: deleting it would cut the move short.
-  const moving = await env.DB.prepare(
-    "select 1 as busy from cloud_computers where deleted_at is null and (moving_from = ? or (instance_id = ? and moving_from is not null)) limit 1",
-  ).bind(instanceId, instanceId).first();
-  const busy = moving != null || await serverJobHolds(env, instanceId) != null;
-  if (busy) logCloud("cloud.plan_cleanup_skip_moving", { userId, instanceId });
+  // A move that began after the run's snapshot carries this computer's files: deleting it would cut the move short. A
+  // resize or an update is over in minutes: the next tick asks again.
+  const busy = await cleanupBusy(env, instanceId) != null;
+  if (busy) logCloud("cloud.plan_cleanup_skip_busy", { userId, instanceId });
   return !busy;
 }
 
@@ -701,7 +699,7 @@ async function freeComputer(env: CloudEnv, provider: CloudProvider, choice: Plan
     if (resting && !(await stillRestsWithBackups(env, computer.instance_id))) return await release();
 
     // As every delete: what began on it since is asked in the same write, and nothing starts on it from here on.
-    const held = await claimComputerDelete(env, computer.instance_id, now);
+    const held = await claimComputerDelete(env, computer.instance_id, now, { waits: true });
     if (held) {
       if (!resting) await unfreezeComputer(provider, computer.instance_id);
       return await release();
@@ -712,11 +710,14 @@ async function freeComputer(env: CloudEnv, provider: CloudProvider, choice: Plan
       if (laneKept) await markKeepLaneStatement(env, computer, lane, "plan_limit").run();
       await deleteComputer(env, provider, computer, { who: "system", reason: "plan_limit" }, Date.now());
     } catch (error) {
+      if (!(error instanceof ComputerCloseError)) {
+        await unclaimComputerDelete(env, computer.instance_id, now);
+        if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
+        if (!resting) await unfreezeComputer(provider, computer.instance_id);
+        throw error;
+      }
       // Deleted, only its row still open: it keeps its marks, and the tick that finds the computer gone closes it.
-      if (error instanceof ComputerCloseError) throw error;
-      await unclaimComputerDelete(env, computer.instance_id, now);
-      if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
-      throw error;
+      reportCloudFailure("cloud.plan_cleanup_close_failed", { instanceId: computer.instance_id, message: error.message });
     }
     logCloud("cloud.plan_cleanup_freed", { instanceId: computer.instance_id, keptLane: laneKept, saved: choice.push, resting });
     return { kind: "freed", name: nameOf(computer), branch: lane.branch, laneKept };

@@ -34,7 +34,7 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
-import { COMPUTER_ALREADY_DELETING_MESSAGE, COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, NOT_HELD_SQL, claimComputerDelete, computerJobBusy, computersInJobs, deleteClaimCutoff, notDeletingSql, notInJobSql, notMovingSql, notUpdatingSql, serverJobHolds, unclaimComputerDelete } from "./jobs";
+import { COMPUTER_ALREADY_DELETING_MESSAGE, COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, NOT_HELD_SQL, claimComputerDelete, computerJobBusy, computersInJobs, deleteClaimCutoff, jobStartRefusal, notDeletingSql, notInJobSql, notMovingSql, notUpdatingSql, serverJobHolds, unclaimComputerDelete } from "./jobs";
 import { moveFitRefusal } from "./moveFit";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
@@ -2120,6 +2120,9 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   };
   const jobbed = await inJob();
   if (jobbed) return jobbed;
+  // An update waits for its computer's boot report, which this restart would cut: the update would then be rolled back.
+  const updating = () => fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (isUpdateOrRollbackInFlight(computer)) return updating();
   const legacy = legacyRefusal(computer, size);
   if (legacy) return legacy;
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
@@ -2163,9 +2166,10 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     const tooBig = shapeChanges ? holdRefusal(computer, size, currentDisk) : null;
     if (tooBig) return refuse(tooBig);
   }
-  // Taken in one write, as the claim of a grow and of a size change alike: a move or a delete that began since the read
-  // above refuses it, and one that begins from here on is refused by it. One resize runs at a time: another waits for
-  // this one's end, or tries again over it once it ended with no answer. A request that died is settled by `cron.ts`.
+  // Taken in one write, as the claim of a grow and of a size change alike: a move, an update or a delete that began since
+  // the read above refuses it, and one that begins from here on is refused by it (a person's own delete goes over it).
+  // One resize runs at a time: another waits for this one's end, or tries again over it once it ended with no answer. A
+  // request that died is settled by `cron.ts`.
   const before = { diskGb: computer.disk_gb, reservedAt: computer.disk_reserved_at ?? null, confirmedGb: computer.disk_confirmed_gb ?? null };
   // Not under a bigger unanswered grow this one follows: a refusal gives that one's disk back (`releaseReservation`).
   const claimedDisk = nextDisk === currentDisk ? before.diskGb : Math.max(nextDisk, before.diskGb);
@@ -2174,7 +2178,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   const diskGuard = addsDisk ? planDiskGuard(account, nextDisk, computer.instance_id) : { sql: "", binds: [] };
   const claimed = await env.DB.prepare(`
     update cloud_computers set disk_gb = ?, disk_reserved_at = ?, disk_confirmed_gb = coalesce(disk_confirmed_gb, disk_gb)
-    where instance_id = ? and deleted_at is null and disk_gb = ? and disk_reserved_at is ? and ${notDeletingSql("cloud_computers")} and ${freeOfJobs}
+    where instance_id = ? and deleted_at is null and disk_gb = ? and disk_reserved_at is ? and ${notDeletingSql("cloud_computers")} and ${notUpdatingSql("cloud_computers")} and ${freeOfJobs}
       and (disk_reserved_at is null or exists (select 1 from cloud_power_log pl
         where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}' and pl.created_at = cloud_computers.disk_reserved_at))
       ${diskGuard.sql}
@@ -2185,6 +2189,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     if ((since.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return computerDeleting(since);
     const busy = await inJob();
     if (busy) return busy;
+    if (isUpdateOrRollbackInFlight(since)) return updating();
     // Before the resize on its way: waiting for that one makes no room.
     const overDisk = addsDisk ? await planDiskRefusal(env, account, nextDisk, computer.instance_id) : null;
     if (overDisk) return refuse(overDisk);
@@ -2606,15 +2611,24 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
   if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
-  // It restarts the computer, as a resize does. Its own write asks again (`startCloudUpdate`).
-  const busy = await computerJobBusy(env, computer.instance_id);
-  if (busy) return fail("computer_busy", busy, 409);
+  // It restarts the computer, as a resize does: never while a move, a job, a resize or a delete works on it. Its own write asks again (`startCloudUpdate`).
+  const heldRefusal = async (): Promise<Response | null> => {
+    const held = await jobStartRefusal(env, computer.instance_id, now);
+    if (!held) return null;
+    return held.code === "computer_deleting" ? computerDeleting(computer) : fail(held.code, held.message, 409);
+  };
+  const held = await heldRefusal();
+  if (held) return held;
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.
   const capped = await awakeRoom(env, computer, now);
   if (capped) return capped.response;
-  if (reason === "manual") await noteUsed(env, computer.instance_id);
+  if (reason === "manual") {
+    // As every wake: it is use, and it takes a resting computer out of the saved rest a delete needs.
+    const refused = await idleUseRefusal(env, computer, now);
+    if (refused) return refused;
+  }
   try {
     // Saved with the update: whether this image sends a boot report decides its rollback, whatever the channel says later.
     const expectsReport = automaticTemplate(targets, channel) === templateVersion;
@@ -2664,9 +2678,8 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     return json({ ...started, started: true });
   } catch (error) {
     if (!(error instanceof CloudUpdateInProgressError)) throw error;
-    // Another update got in first, or a move or a job did.
-    const since = await computerJobBusy(env, computer.instance_id);
-    return since ? fail("computer_busy", since, 409) : fail("update_in_progress", error.message, 409);
+    // Another update got in first, or something else that works on the computer did.
+    return await heldRefusal() ?? fail("update_in_progress", error.message, 409);
   }
 }
 
@@ -2725,8 +2738,8 @@ async function refuseUnlessRestsSaved(env: CloudEnv, provider: CloudProvider, co
 /**
  * The delete claim of a move from the saved copy (`idle_deleting_at`, the
  * claim the idle cleanup holds for its own delete). One conditional write:
- * it holds only while the row still rests with current backups and no
- * other delete holds the computer. While it holds, every wake path (a
+ * it holds only while the row still rests with current backups, and no
+ * update (which boots it) nor other delete holds the computer. While it holds, every wake path (a
  * start, a command, a sign-in, a sent message, the computer's own use
  * report) is refused (`recordIdleUse` answers `deleting`, and
  * `takeFromDeletes` refuses a wake of a resting computer in the same write
@@ -2739,16 +2752,16 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
       and backup_rest_at is not null and backup_report_state = 'current' and status in ('sleeping', 'stopped')
-      and (? is null or backup_rest_at = ?) and ${NOT_HELD_SQL}
+      and (? is null or backup_rest_at = ?) and ${NOT_HELD_SQL} and ${notUpdatingSql("cloud_computers")}
   `).bind(now, computer.instance_id, now - SAVED_DELETE_CLAIM_STALE_MS, restedAt, restedAt).run();
   if ((claimed.meta?.changes ?? 0) === 1) return null;
   const busy = await serverJobHolds(env, computer.instance_id);
   if (busy) return fail("computer_busy", busy, 409);
   const saved = await restingBackupState(env, computer.instance_id);
   if (!saved.ok) return fail(saved.code, saved.reason, 409);
-  const rest = restedAt == null ? null : await env.DB.prepare("select backup_rest_at from cloud_computers where instance_id = ?")
-    .bind(computer.instance_id).first<{ backup_rest_at: number | null }>();
-  return rest && rest.backup_rest_at !== restedAt ? fail("work_changed", WORK_CHANGED_MESSAGE, 409) : fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
+  const since = await ownedComputer(env, computer.user_id, computer.instance_id);
+  if (since && isUpdateOrRollbackInFlight(since)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  return since && restedAt != null && since.backup_rest_at !== restedAt ? fail("work_changed", WORK_CHANGED_MESSAGE, 409) : fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
 }
 
 /** A delete whose work check read a rest that has ended since: someone used the computer after the check. */
