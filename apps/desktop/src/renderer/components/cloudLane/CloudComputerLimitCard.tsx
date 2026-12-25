@@ -161,8 +161,8 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   const freeLane = lanes.find((lane) => lane.instanceId === (freeId ?? withLane[0]?.instanceId)) ?? null;
   const deleteLane = lanes.find((lane) => lane.instanceId === (deleteId ?? lanes[0]?.instanceId)) ?? null;
   const deleteRunnerWarning = useBorrowedWarning([], () => borrowedRunnersWarningForCloudInstances([deleteLane?.instanceId]), [deleteLane?.instanceId]);
-  // A computer with no lane keeps no chats, whatever another one's box said.
-  const keepLaneChats = keepChats && deleteLane?.hasLane !== false;
+  // A borrowed computer has no chats to keep, whatever another one's box said.
+  const keepLaneChats = keepChats && deleteLane?.borrowed !== true;
 
   const run = (work: () => Promise<unknown>) => {
     onClose();
@@ -202,13 +202,13 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
               {deleteLane.borrowed ? BORROWED_COMPUTER_GOES : borrowedLead(
                 keepLaneChats ? null : deleteRunnerWarning,
                 deleteLane.hasLane === false
-                  ? "This computer has no lane. It goes with any chats on it."
+                  ? `This computer has no lane. ${keepLaneChats ? "It is deleted; any chats on it stay in Work." : "It is deleted with any chats on it."}`
                   : keepLaneChats
                     ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
                     : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`,
               )}
             </p>
-            {deleteLane.hasLane !== false ? <KeepChatsCheckbox checked={keepChats} borrowed={deleteRunnerWarning !== null} onChange={setKeepChats} /> : null}
+            {deleteLane.borrowed ? null : <KeepChatsCheckbox checked={keepChats} borrowed={deleteRunnerWarning !== null} onChange={setKeepChats} />}
           </>
         ) : null}
       </>

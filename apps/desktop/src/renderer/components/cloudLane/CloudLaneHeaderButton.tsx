@@ -330,7 +330,7 @@ function CloudComputerHeaderPill({
         alert={alert}
         label={isRunner
           ? `Borrowed ${noun} for this ${ownerWord(runningKind)}: ${stateWord}${alert ? ". Needs a look" : ""}`
-          : `${noun} of ${subject.displayName}${multi ? " (this ${ownerWord(runningKind)}'s computer)" : ""}: ${stateWord}${alert ? ". Needs a look" : ""}`}
+          : `${noun} of ${subject.displayName}${multi ? ` (this ${ownerWord(runningKind)}'s computer)` : ""}: ${stateWord}${alert ? ". Needs a look" : ""}`}
         title={title}
       />
       {menu.open ? (

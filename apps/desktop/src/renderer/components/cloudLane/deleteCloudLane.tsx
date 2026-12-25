@@ -164,13 +164,13 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
           : borrowedLead(
             choices.keepChats ? null : runnerWarning,
             noLane
-              ? `${BRAND.NAME} deletes the computer and its chats. If any work on it isn't on GitHub, ${BRAND.NAME} asks again first.`
+              ? `${BRAND.NAME} deletes the computer${choices.keepChats ? ". Its chats stay in Work." : " and its chats."} If any work on it isn't on GitHub, ${BRAND.NAME} asks again first.`
               : `${BRAND.NAME} deletes the lane${choices.keepChats ? " and its computer. Its chats stay in Work." : ", its computer and its chats."} If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
           )),
         icon: <CloudMark size={16} brand />,
         confirmLabel: noLane ? "Delete computer" : "Delete lane",
         destructive: true,
-        checkboxes: noLane ? [] : [{ key: "keepChats", label: <KeepChatsWords borrowed={runnerWarning !== null} />, defaultChecked: keepChats }],
+        checkboxes: borrowed ? [] : [{ key: "keepChats", label: <KeepChatsWords borrowed={runnerWarning !== null} />, defaultChecked: keepChats }],
       });
       if (!confirmed) return false;
       keepChats = checked.keepChats === true;
@@ -289,9 +289,9 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       tone: chatsKept && !keepChats ? "warning" : "success",
       title: `Deleted ${laneName}`,
       message: keepChats
-        ? "The lane and its computer are gone. Its chats stay in Work to read."
+        ? `${noLane ? "The computer is" : "The lane and its computer are"} gone. Its chats stay in Work to read.`
         : chatsKept
-          ? `The lane and its computer are gone. ${BRAND.NAME} couldn't delete all its chats; remove the rest in Work.`
+          ? `${noLane ? "The computer is" : "The lane and its computer are"} gone. ${BRAND.NAME} couldn't delete all its chats; remove the rest in Work.`
         : input.onlyChats
           ? `Its computer is gone. The chats that moved are off ${BRAND.CLOUD_NAME}; any others stay in Work to read.`
           : borrowed
