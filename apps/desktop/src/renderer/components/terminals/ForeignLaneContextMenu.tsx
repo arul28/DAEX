@@ -31,6 +31,7 @@ export function ForeignLaneContextMenu({
       point={{ x, y }}
       remeasureKey={`${menu.machineId}:${menu.lane.id}:${status}:${remeasureKey}`}
       testId="foreign-lane-context-menu"
+      label={`${laneName} actions`}
       minWidth={200}
       maxHeight="calc(100vh - 20px)"
       onClose={menu.onClose}

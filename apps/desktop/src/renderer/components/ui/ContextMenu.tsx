@@ -3,11 +3,13 @@ import type { Icon } from "@phosphor-icons/react";
 
 import type { OpenPathInEditorRemote } from "../../../shared/editorTargets";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { isImeComposing } from "../../lib/imeComposition";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { OpenLinkInSubmenu } from "./OpenLinkInSubmenu";
 import { ViewportOverlayPortal } from "./ViewportOverlayHost";
 import {
   DESTRUCTIVE_ITEM_CLASS,
+  focusHoveredMenuItem,
   MENU_ITEM_CLASS,
   MenuRowIcon,
   MenuSectionLabel,
@@ -213,7 +215,7 @@ export function ContextMenu({
   useEffect(() => {
     if (!menu) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
       event.preventDefault();
       onClose();
     };
@@ -374,6 +376,7 @@ export function ContextMenuSurface({
         } as React.CSSProperties}
         tabIndex={-1}
         onPointerDown={(event) => event.stopPropagation()}
+        onPointerOver={role === "menu" ? focusHoveredMenuItem : undefined}
         onKeyDown={moveMenuFocus}
       >
         {children}

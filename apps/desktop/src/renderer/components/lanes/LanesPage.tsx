@@ -2782,6 +2782,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           onStartChatInLane={(realLaneId) => startChatInLane(realLaneId, { machineId: contextMenuForeignRow.machineId })}
           onOpenHistory={(realLaneId) => navigate(historyCommitsPath(realLaneId, contextMenuForeignRow.machineId))}
           runtimePin={contextMenuForeignRow.pin}
+          online={contextMenuForeignRow.online}
         />
       ) : null}
 

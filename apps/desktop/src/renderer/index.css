@@ -3481,7 +3481,12 @@ button, [role="button"] {
   color: var(--ade-find-current-fg);
 }
 
+.ade-liquid-glass-menu :is(button, [role="menuitem"]):focus-visible {
+  outline-offset: -2px;
+}
+
 .ade-liquid-glass-menu {
+  --menu-danger: color-mix(in srgb, var(--color-error) 74%, var(--color-fg));
   border-radius: var(--radius-xl);
   border: 1px solid var(--work-popover-border, var(--chat-panel-border));
   background: linear-gradient(

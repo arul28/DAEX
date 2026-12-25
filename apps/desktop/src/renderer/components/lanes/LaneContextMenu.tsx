@@ -1,11 +1,13 @@
 import React from "react";
 import { usePageKeydown } from "../app/usePageKeydown";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneSummary } from "../../../shared/types";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { ContextMenuSurface } from "../ui/ContextMenu";
 import { useAppStore } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { MenuSubmenu } from "../ui/MenuSubmenu";
+import { isImeComposing } from "../../lib/imeComposition";
+import { MenuRowIcon, MenuSubmenu } from "../ui/MenuSubmenu";
 import { COLORS, SANS_FONT } from "./laneDesignTokens";
 import {
   buildLaneMenuGroups,
@@ -112,13 +114,13 @@ function LaneMenuEntryView({
     case "action":
       return (
         <HoverButton
-          style={entry.danger ? { ...menuItemStyle, color: COLORS.danger } : menuItemStyle}
+          style={entry.danger ? { ...menuItemStyle, color: "var(--menu-danger, var(--color-error))" } : menuItemStyle}
           dataTour={entry.dataTour}
           onClick={entry.onSelect}
           disabled={entry.disabledReason != null}
           title={entry.disabledReason?.detail}
         >
-          {entry.icon ? <LaneMenuGlyph icon={entry.icon} /> : null}
+          {entry.icon ? <MenuRowIcon icon={entry.icon} danger={entry.danger} /> : null}
           {entry.label}
           {entry.disabledReason ? <span style={{ marginLeft: "auto", paddingLeft: 12, fontSize: 11 }}>{entry.disabledReason.short}</span> : null}
         </HoverButton>
@@ -148,6 +150,7 @@ export function LaneMenuGroups({
             <MenuSubmenu
               role="menuitem"
               label={group.label ?? ""}
+              remeasureKey={String(group.entries.length)}
               icon={group.icon ? <LaneMenuGlyph icon={group.icon} /> : undefined}
               style={submenuTriggerStyle}
               hoverBackground={COLORS.hoverBg}
@@ -253,26 +256,17 @@ export function LaneContextMenu({
     `${laneContextMenu.laneId}:${laneMenuLayoutKey(groups)}`,
   );
 
-  usePageKeydown((e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
+  usePageKeydown((event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+    event.preventDefault();
+    onClose();
   }, { target: "document" });
-
-  // Keyboard users start on the first item, once the panel is placed (a
-  // hidden panel cannot take focus).
-  const menuPlaced = menuPosition != null;
-  React.useEffect(() => {
-    if (!menuPlaced) return;
-    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled]), button:not([disabled])')?.focus();
-  }, [menuPlaced, menuRef]);
 
   return (
     <ContextMenuSurface
       menuRef={menuRef}
       role="menu"
-      label={ctxLane ? `${ctxLane.name} actions` : "Lane actions"}
+      label={ctxLane ? `${laneDisplayName(ctxLane)} actions` : "Lane actions"}
       left={menuPosition?.left ?? laneContextMenu.x}
       top={menuPosition?.top ?? laneContextMenu.y}
       positioned={menuPosition != null}

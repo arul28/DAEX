@@ -1,4 +1,5 @@
 import React from "react";
+import { isImeComposing } from "../../../lib/imeComposition";
 import { useClampedFixedPosition } from "../../../hooks/useClampedFixedPosition";
 import { ContextMenuSurface } from "../../ui/ContextMenu";
 import { usePageKeydown } from "../../app/usePageKeydown";
@@ -13,6 +14,7 @@ export function PointMenu({
   point,
   remeasureKey,
   testId,
+  label,
   minWidth,
   maxHeight,
   onClose,
@@ -21,6 +23,7 @@ export function PointMenu({
   point: { x: number; y: number };
   remeasureKey: string;
   testId: string;
+  label?: string;
   /** The panel's least width: the lane menus use 200, the group menu 180. */
   minWidth: 180 | 200;
   /** Set to keep a long menu inside the window (it scrolls then). */
@@ -30,7 +33,7 @@ export function PointMenu({
 }) {
   const { ref: menuRef, position } = useClampedFixedPosition(point, remeasureKey);
   usePageKeydown((event) => {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
     event.preventDefault();
     onClose();
   }, { target: "document" });
@@ -39,6 +42,7 @@ export function PointMenu({
     <ContextMenuSurface
       menuRef={menuRef}
       role="menu"
+      label={label}
       left={position?.left ?? point.x}
       top={position?.top ?? point.y}
       positioned={Boolean(position)}
