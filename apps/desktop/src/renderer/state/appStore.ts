@@ -3331,6 +3331,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         previous
         && previous.machineName === next.machineName
         && previous.targetId === next.targetId
+        && (previous.accountMachineKey ?? null) === (next.accountMachineKey ?? null)
         && previous.projectId === next.projectId
         && previous.binding === next.binding
         && previous.online === next.online

@@ -21,7 +21,8 @@ import {
 } from "./cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editRestingWorkGroup, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
-import { replaceCloudConnectionTargets, replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
+import { replaceCloudConnectionTargets, replaceSavedChatLocations, savedChatLocation, savedChatLocationForSession, savedChatSession } from "./cloudSavedChats";
+import { waitForSavedCopyListing } from "../lib/otherMachineNavigation";
 import { SAVED_TERMINAL_PREFIX, savedTerminalSession } from "./cloudSavedTerminals";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
@@ -886,6 +887,195 @@ describe("settling a saved cloud chat with no live computer", () => {
     const movedSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-new-box`];
     expect(movedSlice?.computerGone).not.toBe(true);
     expect(movedSlice?.sessions.some((s) => s.id === "chat-moved-1")).toBe(true);
+    noteCloudLaneMachines([]);
+  });
+
+  it("handles Wave 70 saved-chat hydration contracts: moved-lane wait, replay computerGone/no-dup, lagging cloudBoxes, and non-cloud guard", async () => {
+    const repo = "github.com/acme/wave70";
+    const mkRow = (overrides: Record<string, unknown> = {}) => ({
+      machineKey: "key-w70-old",
+      chatId: "chat-w70-1",
+      instanceId: "inst-w70-old",
+      lastSeq: 2,
+      updatedAt: Date.parse("2026-12-25T12:00:00Z"),
+      title: "Wave 70 Chat",
+      laneId: "lane-w70-1",
+      laneName: "Wave 70 Lane",
+      status: "waiting",
+      toolType: "claude-chat",
+      provider: "claude",
+      model: null,
+      projectKey: repo,
+      projectId: "proj-w70",
+      projectRoot: "/repo",
+      lastActivityAt: "2026-12-25T12:00:00Z",
+      computer: { state: "exists" as const },
+      ...overrides,
+    });
+
+    // 1. Non-cloud rows (`computer: null`, no box/laneComputer) are NEVER hydrated as deleted DAEX Cloud computers.
+    window.ade = {
+      ...originalAde,
+      cloud: {
+        ...originalAde?.cloud,
+        listMachines: vi.fn().mockResolvedValue({ state: "ok", machines: [] }),
+        savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+      },
+    } as unknown as Window["ade"];
+    const { unmount } = renderHook(() => useCloudMachines(true));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(watchedCloudMachines()?.state).toBe("ok");
+
+    const nonCloud = hydrateSavedChatRowInUnion(mkRow({
+      machineKey: "key-laptop-own",
+      chatId: "chat-own-laptop",
+      instanceId: null,
+      computer: null,
+    }));
+    expect(nonCloud).toBeNull();
+    expect(useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-laptop-own`]).toBeUndefined();
+
+    // 2. When `watchedCloudMachines()` lags `adeCloudLaneIndex` (cloudBoxes is [] while lane index already has the newly moved live box),
+    //    `hydrateSavedChatRowInUnion` does NOT mark the moved box `computerGone: true` and stores the routed `effectiveRow` in `location.row`.
+    noteCloudLaneMachines([{
+      instanceId: "inst-w70-new",
+      machineKey: "key-w70-new",
+      state: "stopped",
+      formerMachineKeys: ["key-w70-old"],
+      lane: { laneId: "lane-w70-moved", laneName: "Moved W70", projectOrigin: repo },
+    } as never]);
+    const hydratedLagging = hydrateSavedChatRowInUnion(mkRow({
+      machineKey: "key-w70-old",
+      chatId: "chat-w70-moved",
+      laneId: "lane-w70-moved",
+      computer: { state: "deleted" as const, deletedAt: Date.parse("2026-12-25T12:01:00Z"), reason: "you" as const },
+    }));
+    expect(hydratedLagging?.status).toBe("completed");
+    expect(useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-w70-new`]?.computerGone).not.toBe(true);
+    const movedLoc = savedChatLocationForSession("chat-w70-moved");
+    expect(movedLoc?.machineKey).toBe("key-w70-new");
+    expect(movedLoc?.readMachineKey).toBe("key-w70-old");
+    expect(movedLoc?.row.instanceId).toBe("inst-w70-new");
+    expect(movedLoc?.row.machineKey).toBe("key-w70-new");
+
+    // 3. `waitForSavedCopyListing` wakes immediately on `subscribeSavedChatLocations`, matches `formerMachineKeys`,
+    //    and matches paired-connection resting slices populated with `accountMachineKey` by `refreshCloudSavedChats`.
+    useAppStore.setState({ crossMachineLanesByMachineId: {} });
+    replaceSavedChatLocations([]);
+    const pairedConn = {
+      target: { id: "env-paired-w70", name: "DAEX Cloud Paired", pairedMachine: { machineKey: "key-w70-new" } },
+      state: "disconnected",
+      projects: [{ projectId: "proj-w70", rootPath: "/repo", displayName: "wave70" }],
+    };
+    window.ade = {
+      ...originalAde,
+      cloud: {
+        ...originalAde?.cloud,
+        listMachines: vi.fn().mockResolvedValue({ state: "ok", machines: [] }),
+        savedChats: {
+          list: vi.fn().mockResolvedValue({
+            chats: [mkRow({
+              machineKey: "key-w70-new",
+              chatId: "chat-w70-paired-wait",
+              laneId: "lane-w70-moved",
+              instanceId: "inst-w70-new",
+            })],
+            nextCursor: null,
+          }),
+        },
+      },
+    } as unknown as Window["ade"];
+    const waitPromise = waitForSavedCopyListing(
+      "chat-w70-paired-wait",
+      () => {
+        void refreshCloudSavedChats({
+          projectKey: repo,
+          isActive: () => true,
+          connections: [pairedConn as never],
+        });
+      },
+      () => {},
+      "key-w70-old",
+    );
+    await expect(waitPromise).resolves.toBe(true);
+    expect(useAppStore.getState().crossMachineLanesByMachineId["env-paired-w70"]?.accountMachineKey).toBe("key-w70-new");
+
+    // 4. `refreshCloudSavedChats` preserves `computerGone: true` on replayed hydrated rows after a project switch
+    //    (when `crossMachineLanesByMachineId` was wiped to `{}`), merges onto paired resting slices without creating a
+    //    duplicate `cloud-saved:` slice, and skips synthetic replay when `liveHere(connection)` already owns the session.
+    const goneRow = mkRow({
+      machineKey: "key-w70-gone",
+      chatId: "chat-w70-gone",
+      laneId: "lane-w70-gone",
+      projectKey: null,
+      projectId: "proj-w70",
+      computer: { state: "deleted" as const, deletedAt: Date.parse("2026-12-25T12:01:00Z"), reason: "you" as const },
+    });
+    expect(hydrateSavedChatRowInUnion(goneRow)?.status).toBe("disposed");
+
+    const pairedRestRow = mkRow({
+      machineKey: "key-w70-paired-rest",
+      chatId: "chat-w70-paired-rest",
+      laneId: "lane-w70-paired-rest",
+    });
+    expect(hydrateSavedChatRowInUnion(pairedRestRow)).not.toBeNull();
+
+    const liveRow = mkRow({
+      machineKey: "key-w70-live",
+      chatId: "chat-w70-live",
+      laneId: "lane-w70-live",
+    });
+    expect(hydrateSavedChatRowInUnion(liveRow)).not.toBeNull();
+
+    // Simulate switching away and back (wipes crossMachineLanesByMachineId) while `env-live` owns `chat-w70-live` live.
+    useAppStore.setState({ crossMachineLanesByMachineId: {} });
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "env-live-w70",
+      machineName: "Live Cloud",
+      targetId: "env-live-w70",
+      accountMachineKey: "key-w70-live",
+      projectId: "proj-w70",
+      binding: bindingOf("env-live-w70"),
+      online: true,
+      lanes: [],
+      sessions: [{ id: "chat-w70-live", laneId: "lane-w70-live", toolType: "claude-chat", status: "running" } as TerminalSessionSummary],
+    });
+    window.ade = {
+      ...originalAde,
+      cloud: {
+        ...originalAde?.cloud,
+        listMachines: vi.fn().mockResolvedValue({ state: "ok", machines: [] }),
+        savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+      },
+    } as unknown as Window["ade"];
+    await refreshCloudSavedChats({
+      projectKey: repo,
+      projectId: "proj-w70",
+      isActive: () => true,
+      connections: [
+        { target: { id: "env-paired-rest", name: "Paired Rest", pairedMachine: { machineKey: "key-w70-paired-rest" } }, state: "disconnected", projects: [{ projectId: "proj-w70", rootPath: "/repo", displayName: "wave70" }] } as never,
+        { target: { id: "env-live-w70", name: "Live Cloud", pairedMachine: { machineKey: "key-w70-live" } }, state: "connected", projects: [{ projectId: "proj-w70", rootPath: "/repo", displayName: "wave70" }] } as never,
+      ],
+    });
+
+    const afterReplay = useAppStore.getState().crossMachineLanesByMachineId;
+    // Gone row replayed with `computerGone: true` preserved AND matched despite `!projectKey` via `projectId`.
+    expect(afterReplay[`${SAVED_CHATS_MACHINE_PREFIX}key-w70-gone`]?.computerGone).toBe(true);
+    expect(afterReplay[`${SAVED_CHATS_MACHINE_PREFIX}key-w70-gone`]?.sessions.some((s) => s.id === "chat-w70-gone")).toBe(true);
+    // Paired resting computer received the replayed chat on its paired slice — no duplicate synthetic slice!
+    expect(afterReplay["env-paired-rest"]?.sessions.some((s) => s.id === "chat-w70-paired-rest")).toBe(true);
+    expect(afterReplay[`${SAVED_CHATS_MACHINE_PREFIX}key-w70-paired-rest`]).toBeUndefined();
+    // Live connected machine owns `chat-w70-live` — no duplicate synthetic slice!
+    expect(afterReplay[`${SAVED_CHATS_MACHINE_PREFIX}key-w70-live`]).toBeUndefined();
+
+    // Also verify `savedChatLocation` is wired for the gone slice after replay.
+    const goneBinding = afterReplay[`${SAVED_CHATS_MACHINE_PREFIX}key-w70-gone`]?.binding ?? null;
+    expect(savedChatLocation(goneBinding, "chat-w70-gone", () => false)?.computerGone).toBe(true);
+
+    unmount();
     noteCloudLaneMachines([]);
   });
 });

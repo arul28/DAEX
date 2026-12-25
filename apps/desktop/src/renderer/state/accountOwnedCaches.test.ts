@@ -58,6 +58,92 @@ describe("caches of another machine's data", () => {
     for (const step of after) publishAccountStatus(step);
     expect(isReadStillOwned(copy, stamp)).toBe(owned);
   });
+
+  it("bumps saved-chat hydration generation and isolates activeSavedReadTicks on first sign-out after ADE Web fresh sign-in", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    const { accountScope } = await import("./accountScopedStorage");
+    accountScope();
+    // Simulate ADE Web fresh sign-in: User A signs in BEFORE `cloudSavedChatsSync` is lazily imported.
+    publishAccountStatus(status("user-a"));
+
+    const sync = await import("./cloudSavedChatsSync");
+    const { useAppStore } = await import("./appStore");
+    const { SAVED_CHATS_MACHINE_PREFIX } = await import("../../shared/cloudSavedChats");
+    useAppStore.setState({ projectBinding: null, crossMachineLanesByMachineId: {} });
+
+    const genA = sync.currentSavedChatsAccountGeneration();
+    const readA = sync.beginSavedChatRead();
+
+    // First sign-out / switch to Account B must bump `hydratedAccountGeneration` AND isolate `activeSavedReadTicks`.
+    publishAccountStatus(status("user-b"));
+    expect(sync.currentSavedChatsAccountGeneration()).toBeGreaterThan(genA);
+
+    // Account A's late hydration reply is rejected by the bumped accountGeneration.
+    const leaked = sync.hydrateSavedChatRowInUnion({
+      machineKey: "mk-account-a",
+      chatId: "chat-account-a",
+      instanceId: "inst-a",
+      lastSeq: 1,
+      updatedAt: Date.parse("2026-12-25T10:00:00Z"),
+      title: "Account A Secret",
+      laneId: "lane-a",
+      laneName: "Lane A",
+      status: "completed",
+      toolType: "claude-chat",
+      provider: "claude",
+      model: null,
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      projectRoot: "/repo",
+      lastActivityAt: "2026-12-25T10:00:00Z",
+      computer: { state: "exists" },
+    }, { accountGeneration: genA });
+    expect(leaked).toBeNull();
+    expect(useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}mk-account-a`]).toBeUndefined();
+
+    // Under Account B, start a read, delete a chat, then let Account A's abandoned `readA.end()` run.
+    // `readA.end()` MUST NOT release Account B's active read tick!
+    const readB = sync.beginSavedChatRead();
+    sync.noteCloudSavedChatsDeleted({ chatIds: ["chat-b-deleted"] });
+    readA.end();
+
+    const prevAde = window.ade;
+    window.ade = {
+      ...prevAde,
+      cloud: {
+        ...prevAde?.cloud,
+        savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+      },
+    } as unknown as Window["ade"];
+    try {
+      await sync.refreshCloudSavedChats({ projectKey: "github.com/acme/repo", isActive: () => true, connections: [] as never });
+      // Because `readB` is still pinned (untouched by `readA.end()`), `chat-b-deleted` cannot be revived.
+      const revived = sync.hydrateSavedChatRowInUnion({
+        machineKey: "mk-account-b",
+        chatId: "chat-b-deleted",
+        instanceId: "inst-b",
+        lastSeq: 1,
+        updatedAt: Date.parse("2026-12-25T10:00:00Z"),
+        title: "Deleted under B",
+        laneId: "lane-b",
+        laneName: "Lane B",
+        status: "completed",
+        toolType: "claude-chat",
+        provider: "claude",
+        model: null,
+        projectKey: "github.com/acme/repo",
+        projectId: "proj-1",
+        projectRoot: "/repo",
+        lastActivityAt: "2026-12-25T10:00:00Z",
+        computer: { state: "exists" },
+      }, { accountGeneration: sync.currentSavedChatsAccountGeneration(), startDeleteTick: readB.tick });
+      expect(revived).toBeNull();
+    } finally {
+      readB.end();
+      window.ade = prevAde;
+    }
+  });
 });
 
 describe("persisted lane cache of another machine's copy", () => {

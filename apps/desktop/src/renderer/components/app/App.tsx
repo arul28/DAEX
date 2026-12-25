@@ -337,7 +337,8 @@ import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplas
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { scoutsByChatId } from "../../state/botsStore";
 import { scoutRoute } from "../bots/useMainScout";
-import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion, routedSavedChatMachineKey } from "../../state/cloudSavedChatsSync";
+import { beginSavedChatRead, currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion, routedSavedChatMachineKey } from "../../state/cloudSavedChatsSync";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
@@ -1965,63 +1966,86 @@ function AppNavigationBridge() {
         offset?: string | number | null;
         ownerMachineKey?: string | null;
         savedRow?: CloudSavedChatRow | null;
+        startDeleteTick?: number;
       } = {},
     ): Promise<boolean> => {
       const initialProjectKey = useAppStore.getState().projectBinding?.key ?? null;
+      const requestedAccount = accountReadStamp();
       const accountGeneration = currentSavedChatsAccountGeneration();
-      const isAbandoned = openOptions.isAbandoned ?? (() =>
+      const callerAbandoned = openOptions.isAbandoned ?? (() =>
         superseded()
-        || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
-      // A scout's saved chat is no Work row: its own page shows it.
-      const scoutId = (await scoutsByChatId()).get(sessionId);
-      if (isAbandoned()) return true;
-      if (scoutId) {
-        dismissToast(`saved-chat-open-failed:${sessionId}`);
-        // Its page holds the call until the scout's home answers.
-        const freshCall = wantsCall && callStillFresh();
-        if (wantsCall && !freshCall) showCallNotStarted("slow");
-        navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
-        return true;
-      }
-      let waitOwnerMachineKey = openOptions.ownerMachineKey ?? ownerMachineKey;
-      if (openOptions.savedRow) {
-        waitOwnerMachineKey = routedSavedChatMachineKey(openOptions.savedRow) ?? waitOwnerMachineKey;
-        hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
-      } else {
-        // Trigger a paginated single-session lookup in parallel with sidebar sync
-        // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
-        void lookupSavedCopyForSession({
+      const isAbandoned = () =>
+        callerAbandoned()
+        || !isAccountReadCurrent(requestedAccount)
+        || currentSavedChatsAccountGeneration() !== accountGeneration;
+      const savedRead = beginSavedChatRead();
+      const effectiveDeleteTick = openOptions.startDeleteTick !== undefined
+        ? Math.min(openOptions.startDeleteTick, savedRead.tick)
+        : savedRead.tick;
+      const lookupAbort = new AbortController();
+      try {
+        // A scout's saved chat is no Work row: its own page shows it.
+        const scoutId = (await scoutsByChatId()).get(sessionId);
+        if (isAbandoned()) return true;
+        if (scoutId) {
+          dismissToast(`saved-chat-open-failed:${sessionId}`);
+          // Its page holds the call until the scout's home answers.
+          const freshCall = wantsCall && callStillFresh();
+          if (wantsCall && !freshCall) showCallNotStarted("slow");
+          navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
+          return true;
+        }
+        let waitOwnerMachineKey = openOptions.ownerMachineKey ?? ownerMachineKey;
+        if (openOptions.savedRow) {
+          waitOwnerMachineKey = routedSavedChatMachineKey(openOptions.savedRow) ?? waitOwnerMachineKey;
+          hydrateSavedChatRowInUnion(openOptions.savedRow, {
+            accountGeneration,
+            startDeleteTick: effectiveDeleteTick,
+          });
+        } else {
+          // Trigger a paginated single-session lookup in parallel with sidebar sync
+          // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
+          void lookupSavedCopyForSession({
+            sessionId,
+            accountMachineKey: waitOwnerMachineKey,
+            signal: lookupAbort.signal,
+          }).then((found) => {
+            if (found?.row && !lookupAbort.signal.aborted && !isAbandoned()) {
+              waitOwnerMachineKey = routedSavedChatMachineKey(found.row) ?? waitOwnerMachineKey;
+              hydrateSavedChatRowInUnion(found.row, {
+                accountGeneration,
+                startDeleteTick: effectiveDeleteTick,
+              });
+            }
+          }).catch(() => undefined);
+        }
+        const listed = await waitForSavedCopyListing(
           sessionId,
-          accountMachineKey: waitOwnerMachineKey,
-        }).then((found) => {
-          if (found?.row && !isAbandoned()) {
-            waitOwnerMachineKey = routedSavedChatMachineKey(found.row) ?? waitOwnerMachineKey;
-            hydrateSavedChatRowInUnion(found.row, { accountGeneration });
-          }
-        }).catch(() => undefined);
-      }
-      const listed = await waitForSavedCopyListing(
-        sessionId,
-        requestCloudSavedChatsRead,
-        onOtherMachineWait,
-        () => waitOwnerMachineKey,
-      );
-      if (isAbandoned()) return true;
-      if (!listed) {
-        if (openOptions.toastOnFailure === false) return false;
-        showSavedCopyFailure(sessionId);
+          requestCloudSavedChatsRead,
+          onOtherMachineWait,
+          () => waitOwnerMachineKey,
+          isAbandoned,
+        );
+        if (isAbandoned()) return true;
+        if (!listed) {
+          if (openOptions.toastOnFailure === false) return false;
+          showSavedCopyFailure(sessionId);
+          return true;
+        }
+        dismissToast(`saved-chat-open-failed:${sessionId}`);
+        const params = new URLSearchParams({ sessionId });
+        if (laneId) params.set("laneId", laneId);
+        if (openOptions.event != null) params.set("event", String(openOptions.event));
+        if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
+        navigate(`/work?${params.toString()}`);
+        // A saved copy has no computer to run a call on, and opening it wakes none.
+        if (wantsCall) showCallNotStarted("computer_away");
         return true;
+      } finally {
+        lookupAbort.abort();
+        savedRead.end();
       }
-      dismissToast(`saved-chat-open-failed:${sessionId}`);
-      const params = new URLSearchParams({ sessionId });
-      if (laneId) params.set("laneId", laneId);
-      if (openOptions.event != null) params.set("event", String(openOptions.event));
-      if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
-      navigate(`/work?${params.toString()}`);
-      // A saved copy has no computer to run a call on, and opening it wakes none.
-      if (wantsCall) showCallNotStarted("computer_away");
-      return true;
     };
 
     const currentSessionPin = (): OpenProjectBinding | null => {
@@ -2197,20 +2221,26 @@ function AppNavigationBridge() {
             } else {
               // The machine connected, but no longer lists the session live (e.g. archived/deleted);
               // check its saved copy before falling through to the "cannot find" modal.
-              const saved = await lookupSavedCopyForSession({
-                sessionId,
-                accountMachineKey: ownerMachineKey ?? autoConnect.machineKeys[0] ?? null,
-                repoOrigin: activeOrigin,
-              });
-              if (abandoned()) return true;
-              if (saved) {
-                return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
-                  isAbandoned: abandoned,
-                  event: target.event,
-                  offset: target.offset,
-                  ownerMachineKey: saved.machineKey ?? ownerMachineKey,
-                  savedRow: saved.row,
+              const preLookupRead = beginSavedChatRead();
+              try {
+                const saved = await lookupSavedCopyForSession({
+                  sessionId,
+                  accountMachineKey: ownerMachineKey ?? autoConnect.machineKeys[0] ?? null,
+                  repoOrigin: activeOrigin,
                 });
+                if (abandoned()) return true;
+                if (saved) {
+                  return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
+                    isAbandoned: abandoned,
+                    event: target.event,
+                    offset: target.offset,
+                    ownerMachineKey: saved.machineKey ?? ownerMachineKey,
+                    savedRow: saved.row,
+                    startDeleteTick: preLookupRead.tick,
+                  });
+                }
+              } finally {
+                preLookupRead.end();
               }
             }
           }

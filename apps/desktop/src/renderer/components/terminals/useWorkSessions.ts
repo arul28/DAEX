@@ -154,7 +154,7 @@ import {
   hydrateSavedChatRowInUnion,
   machineOnline,
 } from "../../state/cloudSavedChatsSync";
-import { savedChatLocation } from "../../state/cloudSavedChats";
+import { cloudConnectionMachineKey, savedChatLocation } from "../../state/cloudSavedChats";
 import { scoutsByChatId } from "../../state/botsStore";
 import { adeCloudAccountProjectId, isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { isNativeSubagentCopy, savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
@@ -1330,6 +1330,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const foreignSettledPaging = useForeignSettledPagingState();
   /** Deduplicated in-flight on-demand `sessions.get` hydrations, keyed by session id. */
   const inFlightHydrationRef = useRef<Map<string, Promise<TerminalSessionSummary | null>>>(new Map());
+  const inFlightHydrationCancelsRef = useRef<Set<() => void>>(new Set());
+  const clearInFlightHydrations = useCallback(() => {
+    for (const cancel of inFlightHydrationCancelsRef.current) {
+      cancel();
+    }
+    inFlightHydrationCancelsRef.current.clear();
+    inFlightHydrationRef.current.clear();
+  }, []);
   /** Per-session invalidation generation bumped on delete/remove/change so stale `sessions.get` reads never resurrect deleted rows. */
   const sessionHydrationGenRef = useRef<Map<string, number>>(new Map());
   const bumpSessionHydrationGen = useCallback((sessionId: string): number => {
@@ -3092,6 +3100,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       | { kind: "redirect-scout"; scoutId: string; ownerPin: OpenProjectBinding };
 
     const savedLookupAbort = new AbortController();
+    let cancelHydrationRace: (() => void) | null = null;
+    const cancelHydration = () => {
+      savedLookupAbort.abort();
+      cancelHydrationRace?.();
+      cancelHydrationRace = null;
+    };
+    inFlightHydrationCancelsRef.current.add(cancelHydration);
     const requestStartedAtMs = Date.now();
     let targetPinUnsupported = false;
     let resolveTargetUnsupported: ((unsupported: boolean) => void) | null = null;
@@ -3145,7 +3160,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         saved = { row: existing.row, computerGone: existing.computerGone };
       } else {
         const accountMachineKey = targetCloudKeyAtRest
-          ?? (targetPin.kind === "remote" ? savedChatsMachineKey(targetPin.targetId) : null);
+          ?? (targetPin.kind === "remote"
+            ? (savedChatsMachineKey(targetPin.targetId) ?? cloudConnectionMachineKey(targetPin.targetId))
+            : null);
         let hit: Awaited<ReturnType<typeof lookupSavedCopyForSession>> = null;
         let searchedByProjectOrigin = false;
         if (accountMachineKey) {
@@ -3256,6 +3273,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return raced.hit;
       })(),
       new Promise<null>((resolve) => {
+        cancelHydrationRace = () => resolve(null);
         timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);
       }),
     ])
@@ -3297,6 +3315,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return found.detail;
       })
       .finally(() => {
+        inFlightHydrationCancelsRef.current.delete(cancelHydration);
+        cancelHydrationRace = null;
         savedRead.end();
         savedLookupAbort.abort();
         resolveTargetUnsupported?.(false);
@@ -3403,12 +3423,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
     setLoadingMoreLocalSettled(false);
-    inFlightHydrationRef.current.clear();
+    clearInFlightHydrations();
     sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
-  }, [appStore, projectStateKey]);
+  }, [appStore, clearInFlightHydrations, projectStateKey]);
+
+  useEffect(() => () => clearInFlightHydrations(), [clearInFlightHydrations]);
 
   // After the reset above, which drops the last project's holds.
   useEffect(() => workGroupWriter.attach(), [workGroupWriter, projectStateKey]);
@@ -3483,7 +3505,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
     setLoadingMoreLocalSettled(false);
-    inFlightHydrationRef.current.clear();
+    clearInFlightHydrations();
     sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
