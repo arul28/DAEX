@@ -32,14 +32,18 @@ Each machine has its own rate in credits. With **ads on**, DAEX Cloud costs 20% 
 
 | Machine | Ads off | Ads on | 500 credits last |
 |---|---|---|---|
-| **Small Linux** (2 CPUs, 4 GB) | Free on paid plans, 5 an hour on Free | Free | 100 hours on Free / no limit |
-| **Medium Linux** (4 CPUs, 8 GB) | 10 an hour | 8 an hour | 50 hours / 62 hours |
+| **Small Linux** (standard, 2 CPUs, 4 GB) | Free on paid plans, 5 an hour on Free | Free | 100 hours on Free / no limit |
+| **Medium Linux** (standard, 4 CPUs, 8 GB) | 10 an hour | 8 an hour | 50 hours / 62 hours |
+| **Standard Linux** (4 CPUs, 16 GB) | 16 an hour | 12 an hour | 31 hours / 41 hours |
+| **Standard Linux** (4 CPUs, 32 GB) | 29 an hour | 23 an hour | 17 hours / 21 hours |
+| **Full Linux** (full computer, 2 CPUs, 8 GB) | 20 an hour | 16 an hour | 25 hours / 31 hours |
 | **Large Linux** (full computer, 4 CPUs, 8 GB) | 25 an hour | 20 an hour | 20 hours / 25 hours |
 | **X-Large Linux** (full computer, 4 CPUs, 16 GB) | 40 an hour | 32 an hour | 12 hours / 15 hours |
+| **Full Linux** (full computer, 8 CPUs, 32 GB) | 80 an hour | 64 an hour | 6 hours / 7 hours |
 | **Cloud Mac** (6 CPUs, 8 GB, Xcode) | 5 a minute | 4 a minute | 100 minutes / 125 minutes |
 | **Cloud iPhone** | 5 a minute | 4 a minute | 100 minutes / 125 minutes |
 
-Plus has twice these totals, Pro 12 times and Max 40 times. The Cloud iPhone is charged by the second, a Cloud Mac by the whole minute. Large and X-Large are for Docker and the Android emulator. See [Cloud Mac and iPhone](/cloud/mac-and-iphone).
+Plus has twice these totals, Pro 12 times and Max 40 times. The Cloud iPhone is charged by the second, a Cloud Mac by the whole minute. Full computers add Docker and the Android emulator (plus Windows VMs from Large). See [Cloud Mac and iPhone](/cloud/mac-and-iphone).
 
 ![Settings, DAEX Cloud page with the credits bar, the Ads switch and the four plan cards](/media/current/settings-daex-cloud.jpg)
 
@@ -85,7 +89,7 @@ You can always read every chat while work is paused.
 - **The free plan.** You need a GitHub account at least 30 days old. With a newer one, add a card to start now. It isn't charged. You get one free plan for each GitHub account.
 - **Computers at a time.** Free allows 2 cloud computers, Plus 3, Pro 10 and Max 20, asleep or not. Lanes and chats are unlimited: free a lane's computer and it keeps its chats.
 - **Outside agents.** Agents outside DAEX can use DAEX Cloud through DAEX MCP on paid plans only.
-- **Disk.** There's no disk to buy. Each size has its own limit: 12 GB on Small, 20 GB on Medium, 50 GB on Large and 100 GB on X-Large.
+- **Disk.** There's no disk to buy. Each size has its own limit: on Standard, 12 GB (Small), 20 GB (Medium), 40 GB (16 GB) and 60 GB (32 GB); on Full, 40 GB (2 CPUs, 8 GB), 48 GB (Large), 60 GB (X-Large) and 80 GB (8 CPUs, 32 GB). On Free, all of your computers share a 60 GB total disk limit.
 
 <CardGroup cols={2}>
   <Card title="Cloud computers" icon="cloud" href="/cloud/computers">
