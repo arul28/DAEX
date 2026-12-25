@@ -348,6 +348,51 @@ export function summarizeLaneFocus(args: {
 }
 
 /**
+ * Count top-level finished/done agent chats (clean finishes, stopped, ended)
+ * in `visibleSessions`, using `rosterSessions` to recognize resting
+ * `awaitingOwnWorkAt` coordinators that are Waiting on a busy launched chat.
+ * Excludes running, waiting, needs_you, failed, stale/stalled, snoozed,
+ * settled, nested rows, and plain shells.
+ */
+export function countDoneAgentSessions(args: {
+  visibleSessions: readonly TerminalSessionSummary[];
+  rosterSessions: readonly TerminalSessionSummary[];
+  filingBuckets: ReadonlyMap<string, SessionFilingBucket>;
+  laneWaiting: boolean;
+  seenAtBySessionId: Readonly<Record<string, string>>;
+  nestedSessionIds: ReadonlySet<string>;
+  busySubagentParentIds?: ReadonlySet<string>;
+  nowMs?: number;
+}): number {
+  if (args.visibleSessions.length === 0) return 0;
+  const lane = laneFocusRows(
+    args.rosterSessions,
+    (session) => isWorkRowSeen(session, args.seenAtBySessionId[session.id]),
+    {
+      filingBuckets: args.filingBuckets,
+      laneWaiting: args.laneWaiting,
+      nestedSessionIds: args.nestedSessionIds,
+      busySubagentParentIds: args.busySubagentParentIds,
+      nowMs: args.nowMs,
+    },
+  );
+  let count = 0;
+  for (const session of args.visibleSessions) {
+    if (!isAgentSession(session) || args.nestedSessionIds.has(session.id)) continue;
+    const row = lane.rowBySessionId.get(session.id)
+      ?? laneRowFocus(session, isWorkRowSeen(session, args.seenAtBySessionId[session.id]), {
+        filingBuckets: args.filingBuckets,
+        laneWaiting: args.laneWaiting,
+        nestedSessionIds: args.nestedSessionIds,
+        busySubagentParentIds: args.busySubagentParentIds,
+        nowMs: args.nowMs,
+      });
+    if (row && row.status === "done" && !row.failed && !row.missedWake) count += 1;
+  }
+  return count;
+}
+
+/**
  * Lanes that came back out of the Working shelf, newest return first.
  *
  * The first observation only records which lanes are folded, so opening the

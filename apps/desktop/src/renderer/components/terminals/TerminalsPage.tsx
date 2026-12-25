@@ -404,9 +404,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       ...work.runningFiltered,
       ...work.awaitingInputFiltered,
       ...work.endedFiltered,
+      ...work.snoozedFiltered,
       ...work.settledFiltered,
     ],
-    [work.awaitingInputFiltered, work.endedFiltered, work.runningFiltered, work.settledFiltered],
+    [work.awaitingInputFiltered, work.endedFiltered, work.runningFiltered, work.settledFiltered, work.snoozedFiltered],
   );
 
   // Rows the sidebar renders from another machine's slice. Bulk actions used to

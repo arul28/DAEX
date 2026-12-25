@@ -50,7 +50,9 @@ export function useWorkFocusQueueReport({
   seenAtBySessionId,
   busySubagentParentIds,
   excludedSessionIds,
+  excludedFromUngroupedLaneIds,
   unfoldedGroupSessionIds,
+  activeLeadSessionIds,
   nowMs,
   onChange,
 }: {
@@ -75,8 +77,12 @@ export function useWorkFocusQueueReport({
   busySubagentParentIds?: ReadonlySet<string>;
   /** Sessions folded intact inside a Working Workstream Group (never shown in the Focus queue). */
   excludedSessionIds?: ReadonlySet<string>;
+  /** Sessions owned by a Workstream Group or the Leads shelf (never evaluated in ungrouped lane Focus passes). */
+  excludedFromUngroupedLaneIds?: ReadonlySet<string>;
   /** Sessions anchored upstairs inside an unfolded Workstream Group (keep in Focus even if their lane folded). */
   unfoldedGroupSessionIds?: ReadonlySet<string>;
+  /** Active Leads anchored on the top Leads shelf (keep in Focus even if an unrelated chat in their origin lane folded). */
+  activeLeadSessionIds?: ReadonlySet<string>;
   nowMs: number;
   onChange?: (items: readonly WorkFocusQueueItem[], workingCount: number) => void;
 }): number {
@@ -95,30 +101,48 @@ export function useWorkFocusQueueReport({
       if (!row.binding) continue;
       const compositeLaneId = `${row.machineId}:${row.lane.id}`;
       const laneFolded = foldedForeignLaneIds.has(compositeLaneId);
-      const sessionsToEvaluate = laneFolded
-        ? (unfoldedGroupSessionIds && unfoldedGroupSessionIds.size > 0
-            ? row.sessions.filter((s) => unfoldedGroupSessionIds.has(s.id))
-            : [])
-        : row.sessions;
-      if (sessionsToEvaluate.length === 0) continue;
-      const buckets = workFocusQueueBuckets({
-        sessions: sessionsToEvaluate,
-        filingBuckets: filingBucketsFor(row.sessions),
-        foldedLaneIds: EMPTY_ID_SET,
-        laneWaiting: () => false,
-        seenAtBySessionId,
-        nestedSessionIds: foreignNesting.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_ID_SET,
-        busySubagentParentIds: busyParents,
-        nowMs,
-      });
+      const filingBuckets = filingBucketsFor(row.sessions);
+      const nestedSessionIds = foreignNesting.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_ID_SET;
       const byId = new Map(row.sessions.map((session) => [session.id, session] as const));
-      pushQueueItems(buckets.urgent, byId, row.binding, true, urgent);
-      pushQueueItems(buckets.done, byId, row.binding, false, done);
+      const seenRowIds = new Set<string>();
+      const evaluateSlice = (slice: readonly TerminalSessionSummary[]) => {
+        if (slice.length === 0) return;
+        const buckets = workFocusQueueBuckets({
+          sessions: slice,
+          filingBuckets,
+          foldedLaneIds: EMPTY_ID_SET,
+          laneWaiting: () => false,
+          seenAtBySessionId,
+          nestedSessionIds,
+          busySubagentParentIds: busyParents,
+          nowMs,
+        });
+        const freshUrgent = buckets.urgent.filter((id) => !seenRowIds.has(id));
+        for (const id of freshUrgent) seenRowIds.add(id);
+        const freshDone = buckets.done.filter((id) => !seenRowIds.has(id));
+        for (const id of freshDone) seenRowIds.add(id);
+        pushQueueItems(freshUrgent, byId, row.binding ?? null, true, urgent);
+        pushQueueItems(freshDone, byId, row.binding ?? null, false, done);
+      };
+      if (!laneFolded) {
+        const ungroupedSessions = excludedFromUngroupedLaneIds && excludedFromUngroupedLaneIds.size > 0
+          ? row.sessions.filter((s) => !excludedFromUngroupedLaneIds.has(s.id))
+          : row.sessions;
+        evaluateSlice(ungroupedSessions);
+      }
+      if (unfoldedGroupSessionIds && unfoldedGroupSessionIds.size > 0) {
+        const unfoldedGroupSessions = row.sessions.filter((s) => unfoldedGroupSessionIds.has(s.id));
+        evaluateSlice(unfoldedGroupSessions);
+      }
+      if (activeLeadSessionIds && activeLeadSessionIds.size > 0) {
+        const leadSessions = row.sessions.filter((s) => activeLeadSessionIds.has(s.id));
+        evaluateSlice(leadSessions);
+      }
     }
     const combined = [...urgent, ...done];
     if (!excludedSessionIds || excludedSessionIds.size === 0) return combined;
     return combined.filter((item) => !excludedSessionIds.has(item.session.id));
-  }, [active, busySubagentParentIds, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId, unfoldedGroupSessionIds]);
+  }, [active, activeLeadSessionIds, busySubagentParentIds, excludedFromUngroupedLaneIds, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId, unfoldedGroupSessionIds]);
   // Every field a tile's header reads, plus the machine it routes to and its urgency tier.
   const key = items
     .map(({ session, binding, urgent }) => [

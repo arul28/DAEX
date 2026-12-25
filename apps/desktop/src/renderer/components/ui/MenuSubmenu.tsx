@@ -32,6 +32,8 @@ export const SUBMENU_CLOSE_DELAY_MS = 300;
 const VIEWPORT_MARGIN = 8;
 /** Panel overlaps its trigger row slightly so the pointer never crosses a gap. */
 const PANEL_OVERLAP = 3;
+/** Selector matching both `role="menu"` submenu panels and bespoke `ContextMenuSurface` menus. */
+const MENU_SURFACE_SELECTOR = "[role='menu'], [data-menu-surface], .ade-liquid-glass-menu";
 
 export type MenuSubmenuProps = {
   /** Row label. */
@@ -150,11 +152,11 @@ export function MenuSubmenu({
     if (disabled || open) return;
     // Don't open a sibling submenu over an inline text field (e.g. Rename or
     // Set tag) while the user is typing inside the same menu.
-    if (hasFocusedEditableFieldIn(triggerRef.current?.closest("[role='menu']") ?? null)) return;
+    if (hasFocusedEditableFieldIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
     clearTimers();
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
-      if (hasFocusedEditableFieldIn(triggerRef.current?.closest("[role='menu']") ?? null)) return;
+      if (hasFocusedEditableFieldIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
       openNow();
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);

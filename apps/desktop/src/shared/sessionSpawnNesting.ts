@@ -458,14 +458,15 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
  * Does this subagent keep its parent's work open? True while it is mid-turn or
  * parked on a scheduled wake that has not come due (`scheduledWakeState`): it
  * reports back and wakes its parent when that turn ends, so the parent's real
- * Done is still to come. An archived, snoozed, settled, finished or failed
- * child does not.
+ * Done is still to come. An archived, snoozed, settled, stale/stalled, finished,
+ * or failed child does not — a stalled cross-lane or cross-machine subagent must
+ * not lift a resting parent into Waiting and bury the parent/group in Working.
  */
 export function subagentKeepsParentBusy(child: SpawnNestingSession, nowMs: number = Date.now()): boolean {
   if (child.archivedAt) return false;
   const phase = spawnNestingPhase(child, nowMs);
   if (isSessionFiledAsSnoozed(child, phase, nowMs)) return false;
-  if (phase === "starting" || phase === "running" || phase === "stale") return true;
+  if (phase === "starting" || phase === "running") return true;
   return (phase === "ready" || phase === "idle") && scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
 }
 

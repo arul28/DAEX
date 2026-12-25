@@ -42,6 +42,7 @@ function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
 type LeadShelfTileProps = {
   item: WorkLeadShelfItem;
   selected: boolean;
+  multiSelected?: boolean;
   onSelect: (item: WorkLeadShelfItem, event: React.MouseEvent) => void;
   onContextMenu: (item: WorkLeadShelfItem, event: React.MouseEvent) => void;
 };
@@ -49,12 +50,14 @@ type LeadShelfTileProps = {
 const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadShelfTile({
   item,
   selected,
+  multiSelected = false,
   onSelect,
   onContextMenu,
 }: LeadShelfTileProps) {
   const title = primarySessionLabel(item.session);
   const freshlyDone = useFreshlyDone(item.isDone, item.session.lastActivityAt);
   const { state, mood } = deriveLeadAvatarState({ ...item, isDone: freshlyDone });
+  const highlighted = selected || multiSelected;
   const statusLine = item.machineName
     ? `${leadPreviewStatusLine(item)} · on ${item.machineName}`
     : leadPreviewStatusLine(item);
@@ -75,11 +78,15 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
         data-session-id={item.session.id}
         data-session-row-action=""
         data-lead-tile={item.session.id}
-        data-selected={selected ? "true" : undefined}
-        aria-pressed={selected}
+        data-selected={highlighted ? "true" : undefined}
+        data-multi-selected={multiSelected ? "true" : undefined}
+        aria-pressed={highlighted}
         onClick={(event) => onSelect(item, event)}
         onContextMenu={(event) => onContextMenu(item, event)}
-        className="group relative flex w-full min-w-0 flex-col items-center gap-1.5 rounded-xl bg-transparent pb-0.5 pt-1 text-center outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
+        className={cn(
+          "group relative flex w-full min-w-0 flex-col items-center gap-1.5 rounded-xl bg-transparent pb-0.5 pt-1 text-center outline-none transition-colors focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]",
+          multiSelected && "bg-fg/[0.06] ring-1 ring-accent/45",
+        )}
       >
         <div className="relative flex items-center justify-center">
           <LeadAvatar
@@ -116,7 +123,7 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
         <span
           className={cn(
             "line-clamp-2 max-w-full break-words rounded-md px-1.5 py-0.5 text-center text-[11px] font-medium leading-[1.25] transition-colors",
-            selected ? "bg-fg/[0.10] text-fg" : "text-fg/80 group-hover:text-fg",
+            highlighted ? "bg-fg/[0.10] text-fg" : "text-fg/80 group-hover:text-fg",
           )}
         >
           {title}
@@ -129,6 +136,7 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
 type WorkLeadsShelfProps = {
   items: readonly WorkLeadShelfItem[];
   selectedSessionId: string | null;
+  selectedSessionIds?: ReadonlySet<string>;
   onSelectLead: (item: WorkLeadShelfItem, event: React.MouseEvent) => void;
   onContextMenuLead: (item: WorkLeadShelfItem, event: React.MouseEvent) => void;
   onNewLead?: () => void;
@@ -141,6 +149,7 @@ type WorkLeadsShelfProps = {
 export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
   items,
   selectedSessionId,
+  selectedSessionIds,
   onSelectLead,
   onContextMenuLead,
   onNewLead,
@@ -207,6 +216,7 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
             key={item.session.id}
             item={item}
             selected={selectedSessionId === item.session.id}
+            multiSelected={Boolean(selectedSessionIds?.has(item.session.id))}
             onSelect={onSelectLead}
             onContextMenu={onContextMenuLead}
           />

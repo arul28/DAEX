@@ -80,10 +80,30 @@ describe("workGroups cross-machine identity and Focus folding", () => {
       runtimeState: "running",
     });
 
+    const staleCrossLaneChild = makeSession({
+      id: "child-stale-local",
+      laneId: "lane-child-3",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "coord-1",
+      runtimeState: "running",
+      lastActivityAt: "2026-12-09T10:00:00.000Z",
+    });
+    const staleRemoteChild = makeSession({
+      id: "child-stale-remote",
+      laneId: "lane-child-4",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:device-win-1:coord-1",
+      runtimeState: "running",
+      lastActivityAt: "2026-12-09T10:00:00.000Z",
+    });
+
     const sessions = [coordinator, crossLaneChild, remoteChild];
     expect(indexNestedSubagents(sessions, { nowMs }).nestedChildIds.size).toBe(0);
     expect(parentsWithAnyBusySubagents(sessions, nowMs).has("coord-1")).toBe(true);
     expect(parentsWithAnyBusySubagents([coordinator, remoteChild], nowMs).has("coord-1")).toBe(true);
+    // Stale cross-lane/cross-machine subagents must NOT lift a resting coordinator into Waiting/Working.
+    expect(parentsWithAnyBusySubagents([coordinator, staleCrossLaneChild], nowMs).has("coord-1")).toBe(false);
+    expect(parentsWithAnyBusySubagents([coordinator, staleRemoteChild], nowMs).has("coord-1")).toBe(false);
   });
 
   it("matches normal-lane Focus folding: folds when busy with no hold-outs, stays upstairs when idle or held out", () => {
