@@ -780,6 +780,39 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   /** The chat that took `parentSessionId`'s place at or after `since` (a Lead made a scout), or null. */
   const parentReboundSince = (parentSessionId: string, since: number): { to: string; toScope: ExternalChatScope | null } | null =>
     resolveReboundParent(parentSessionId, "", true, since);
+  /** Parents recently deleted WITH subagent cascade (`deleteSubagentsElsewhere`), distinct from keep-subagent / Scout deletes. */
+  const CASCADE_DELETED_PARENTS_TTL_MS = 10 * 60_000;
+  const MAX_CASCADE_DELETED_PARENTS = 256;
+  const cascadeDeletedParents = new Map<string, number>();
+  const recordCascadeDeletedParents = (parents: Iterable<string>): void => {
+    const at = now();
+    for (const [id, recordedAt] of cascadeDeletedParents) {
+      if (at - recordedAt > CASCADE_DELETED_PARENTS_TTL_MS) cascadeDeletedParents.delete(id);
+    }
+    for (const id of parents) {
+      const trimmed = id.trim();
+      if (!trimmed) continue;
+      cascadeDeletedParents.delete(trimmed);
+      cascadeDeletedParents.set(trimmed, at);
+    }
+    while (cascadeDeletedParents.size > MAX_CASCADE_DELETED_PARENTS) {
+      const oldest = cascadeDeletedParents.keys().next().value;
+      if (oldest === undefined) break;
+      cascadeDeletedParents.delete(oldest);
+    }
+  };
+  /** Whether `parentSessionId` was deleted with a subagent cascade at or after `since`. */
+  const parentCascadeDeletedSince = (parentSessionId: string, since: number): boolean => {
+    const trimmed = parentSessionId.trim();
+    if (!trimmed) return false;
+    const at = cascadeDeletedParents.get(trimmed);
+    if (at === undefined) return false;
+    if (now() - at > CASCADE_DELETED_PARENTS_TTL_MS) {
+      cascadeDeletedParents.delete(trimmed);
+      return false;
+    }
+    return at >= since;
+  };
   const cardSender = deps.deliverRemoteCard
     ? createRemoteCardSender({
         send: deps.deliverRemoteCard,
@@ -2314,6 +2347,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     deleteSubagentsElsewhere(parentSessionIds) {
       const parents = parentSetOf(parentSessionIds);
       if (!parents.size) return;
+      recordCascadeDeletedParents(parents);
       prunePartsForParents(parents);
       const remote = remoteChildren.filter((entry) => parents.has(entry.parentChatSessionId));
       const warn = (step: string) => (error: unknown): void => {
@@ -2746,6 +2780,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     countActiveRemoteChildren,
     rebindRemoteChildrenParent,
     parentReboundSince,
+    parentCascadeDeletedSince,
     reportForRemoteChild,
     deleteOrphanedRemoteSubagent,
     recordMovedParentGrant,
@@ -2783,6 +2818,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       activeMirroredCards.clear();
       pendingAnsweredMirroredCards.clear();
       reboundParents.clear();
+      cascadeDeletedParents.clear();
       cardSender?.clear();
     },
   };

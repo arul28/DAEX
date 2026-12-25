@@ -1131,19 +1131,15 @@ it("routes cross-machine spawn subagent_started onto the rebound Scout when call
     expect(scoutChat.notifyRemoteChildSpawned).toHaveBeenCalledWith(expect.objectContaining({ parentSessionId: "scout-rpc", childSessionId: "remote-child-1" }));
     expect(oldLeadChat.notifyRemoteChildSpawned).not.toHaveBeenCalled();
 
-    // Parent deleted (not graduated) mid-call: skips persisting working: true and schedules remote subagent cleanup.
-    let delLeadExists = true;
-    const delLeadChat = {
-      permissionLevelOf: (id: string) => (delLeadExists && id === "lead-del" ? "auto-edit" : null),
-      remoteTurnIdOf: () => null,
-      notifyRemoteChildSpawned: vi.fn(),
-    };
+    // Parent deleted mid-call: cascade delete cleans up remote subagent; keepSubagents / Scout delete preserves it; peers always stay.
+    let aliveParents = new Set(["lead-del", "scout-keep-del"]);
+    const delLeadChat = { permissionLevelOf: (id: string) => (aliveParents.has(id) ? "auto-edit" : null), remoteTurnIdOf: () => null, notifyRemoteChildSpawned: vi.fn() };
     const cleanupCalls: Array<{ method: string; action?: string; args?: Record<string, unknown> }> = [];
     const delService = createCrossScopeChats({
       projectRegistry: { list: () => [{ projectId: "proj-del", rootPath: "/projects/proj-del" }] },
       scopeRegistry: {
-        get: async () => ({ runtime: { agentChatService: delLeadChat, sessionService: { get: (id: string) => (delLeadExists && id === "lead-del" ? {} : null) } } as never }),
-        getIfBooted: () => Promise.resolve({ runtime: { agentChatService: delLeadChat, sessionService: { get: (id: string) => (delLeadExists && id === "lead-del" ? {} : null) } } as never }),
+        get: async () => ({ runtime: { agentChatService: delLeadChat, sessionService: { get: (id: string) => (aliveParents.has(id) ? {} : null) } } as never }),
+        getIfBooted: () => Promise.resolve({ runtime: { agentChatService: delLeadChat, sessionService: { get: (id: string) => (aliveParents.has(id) ? {} : null) } } as never }),
         isOpenBlocked: () => false,
       },
       personalChatScope: null,
@@ -1151,16 +1147,18 @@ it("routes cross-machine spawn subagent_started onto the rebound Scout when call
         const argsObj = (input.params as { arguments?: { action?: string; args?: Record<string, unknown> } }).arguments;
         cleanupCalls.push({ method: input.method, action: argsObj?.action, args: argsObj?.args });
         if (input.method === "chats.locate") return { scope: { kind: "project", projectId: "p-remote" } };
-        if (argsObj?.action === "getSessionSummary") {
-          return { structuredContent: { orchestrationParentSessionId: "remote:device-here:lead-del", spawnKind: "subagent" } };
-        }
+        if (argsObj?.action === "getSessionSummary") return { structuredContent: { orchestrationParentSessionId: "remote:device-here:lead-del", spawnKind: "subagent" } };
         return { structuredContent: { deleted: true } };
       },
       stateDir: path.join(dir, "rpc-del-orphan"),
     });
     let nextRemoteChildId = "remote-child-orphan";
+    let onBridgeCall = () => {
+      aliveParents.delete("lead-del");
+      delService.router.deleteSubagentsElsewhere?.(["lead-del"]);
+    };
     const delBridgeCall = vi.fn(async () => {
-      delLeadExists = false;
+      onBridgeCall();
       return {
         machine: { machineKey: "mk-remote", name: "Mac mini" },
         project: { projectId: "p-remote", rootPath: "/remote/app" },
@@ -1168,24 +1166,12 @@ it("routes cross-machine spawn subagent_started onto the rebound Scout when call
       };
     });
     const delHandler = createMultiProjectRpcRequestHandler({
-      serverVersion: "test",
-      projectRegistry: { list: () => [] } as never,
-      agentMachineBridge: { call: delBridgeCall as never, listMachines: vi.fn() },
-      crossScopeChats: delService,
-      getAccountUserId: () => "user-1",
+      serverVersion: "test", projectRegistry: { list: () => [] } as never,
+      agentMachineBridge: { call: delBridgeCall as never, listMachines: vi.fn() }, crossScopeChats: delService, getAccountUserId: () => "user-1",
     });
     const sendSpawn = (rpc: typeof delHandler, id: number, parentId: string, spawnKind: "subagent" | "peer") => rpc({
-      jsonrpc: "2.0",
-      id,
-      method: "machines.call",
-      params: {
-        machine: "Mac mini",
-        scope: { kind: "anyProject" },
-        request: {
-          method: "ade/actions/call",
-          params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: { provider: "codex", orchestrationParentSessionId: parentId, spawnKind, title: "Worker" } } },
-        },
-      },
+      jsonrpc: "2.0", id, method: "machines.call",
+      params: { machine: "Mac mini", scope: { kind: "anyProject" }, request: { method: "ade/actions/call", params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: { provider: "codex", orchestrationParentSessionId: parentId, spawnKind, title: "Worker" } } } } },
     });
     try {
       await delHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: "lead-del" } } });
@@ -1196,12 +1182,31 @@ it("routes cross-machine spawn subagent_started onto the rebound Scout when call
       await vi.waitFor(() => expect(cleanupCalls.some((c) => c.action === "deleteSession")).toBe(true));
       expect(cleanupCalls.find((c) => c.action === "deleteSession")?.args).toEqual({ sessionId: "remote-child-orphan", onlyIfSubagentOf: "remote:device-here:lead-del" });
 
-      // Peer whose parent died mid-call still records its wake token and is NEVER deleted.
+      // Peer whose parent was cascade-deleted still records its wake token and is NEVER deleted.
       cleanupCalls.length = 0;
       nextRemoteChildId = "remote-peer-kept";
       await sendSpawn(delHandler, 3, "lead-del", "peer");
       expect(delService.remoteChild("remote-peer-kept")).toMatchObject({ parentChatSessionId: "lead-del", peer: true });
       expect(cleanupCalls).toEqual([]);
+
+      // Parent deleted with keep semantics (keepSubagents: true or individual Scout delete -> no deleteSubagentsElsewhere): preserves remote subagent!
+      const keepHandler = createMultiProjectRpcRequestHandler({
+        serverVersion: "test", projectRegistry: { list: () => [] } as never,
+        agentMachineBridge: { call: delBridgeCall as never, listMachines: vi.fn() }, crossScopeChats: delService, getAccountUserId: () => "user-1",
+      });
+      try {
+        nextRemoteChildId = "remote-child-preserved";
+        onBridgeCall = () => {
+          aliveParents.delete("scout-keep-del");
+          delService.router.cancelProvisioningForDeletedParents?.(["scout-keep-del"]);
+        };
+        await keepHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: "scout-keep-del" } } });
+        await sendSpawn(keepHandler, 2, "scout-keep-del", "subagent");
+        expect(delService.remoteChild("remote-child-preserved")).toMatchObject({ parentChatSessionId: "scout-keep-del" });
+        expect(cleanupCalls).toEqual([]);
+      } finally {
+        keepHandler.dispose();
+      }
     } finally {
       delHandler.dispose();
     }
@@ -1263,36 +1268,21 @@ it("routes cross-machine spawn subagent_started onto the rebound Scout when call
     for (const mode of ["open-blocked", "boot-error"] as const) {
       let midCallBooted = true;
       const failOpenCallRemote = vi.fn();
-      const failOpenChat = { permissionLevelOf: () => "auto-edit", remoteTurnIdOf: () => null, notifyRemoteChildSpawned: vi.fn() };
+      const failOpenRuntime = { agentChatService: { permissionLevelOf: () => "auto-edit", remoteTurnIdOf: () => null, notifyRemoteChildSpawned: vi.fn() }, sessionService: { get: (id: string) => (id === `lead-${mode}` ? {} : null) } };
       const failOpenService = createCrossScopeChats({
         projectRegistry: { list: () => [{ projectId: `proj-${mode}`, rootPath: `/projects/${mode}` }] },
-        scopeRegistry: {
-          get: async () => { throw new Error("SQLite busy"); },
-          getIfBooted: () => (midCallBooted
-            ? Promise.resolve({ runtime: { agentChatService: failOpenChat, sessionService: { get: (id: string) => (id === `lead-${mode}` ? {} : null) } } as never })
-            : null),
-          isOpenBlocked: () => mode === "open-blocked" && !midCallBooted,
-        },
-        personalChatScope: null,
-        callRemote: failOpenCallRemote,
-        stateDir: path.join(dir, `rpc-${mode}`),
+        scopeRegistry: { get: async () => { throw new Error("SQLite busy"); }, getIfBooted: () => (midCallBooted ? Promise.resolve({ runtime: failOpenRuntime as never }) : null), isOpenBlocked: () => mode === "open-blocked" && !midCallBooted },
+        personalChatScope: null, callRemote: failOpenCallRemote, stateDir: path.join(dir, `rpc-${mode}`),
       });
       const failOpenHandler = createMultiProjectRpcRequestHandler({
-        serverVersion: "test",
-        projectRegistry: { list: () => [] } as never,
+        serverVersion: "test", projectRegistry: { list: () => [] } as never, crossScopeChats: failOpenService, getAccountUserId: () => "user-1",
         agentMachineBridge: {
           call: vi.fn(async () => {
             midCallBooted = false;
-            return {
-              machine: { machineKey: "mk-remote", name: "Mac mini" },
-              project: { projectId: "p-remote", rootPath: "/remote/app" },
-              result: { structuredContent: { domain: "chat", action: "createSession", result: { id: `child-${mode}`, laneId: "lane-r4", provider: "codex" } } },
-            };
+            return { machine: { machineKey: "mk-remote", name: "Mac mini" }, project: { projectId: "p-remote", rootPath: "/remote/app" }, result: { structuredContent: { domain: "chat", action: "createSession", result: { id: `child-${mode}`, laneId: "lane-r4", provider: "codex" } } } };
           }) as never,
           listMachines: vi.fn(),
         },
-        crossScopeChats: failOpenService,
-        getAccountUserId: () => "user-1",
       });
       try {
         await failOpenHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: `lead-${mode}` } } });

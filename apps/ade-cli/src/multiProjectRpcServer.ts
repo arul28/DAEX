@@ -465,7 +465,7 @@ export type MultiProjectRpcHandlerOptions = {
   crossScopeChats?: Pick<
     CrossScopeChats,
     "rememberLocalCaller" | "recordRemoteChild" | "acceptRemoteWake" | "locateChat"
-  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince" | "deleteOrphanedRemoteSubagent">> | null;
+  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince" | "parentCascadeDeletedSince" | "deleteOrphanedRemoteSubagent">> | null;
   projectRegistry?: ProjectRegistry;
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
@@ -5870,7 +5870,9 @@ export function createMultiProjectRpcRequestHandler(
           const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
           const { rebound, parentConfirmedGone, locatedParent } = await resolveParentAfterCall(callerChat, requestedAt, located);
           const parentLogger = locatedParent?.runtime.logger ?? located?.runtime.logger ?? machineProjectLogger;
-          if (parentConfirmedGone && spawned.spawnKind !== "peer") {
+          const cascadeDeleted = parentConfirmedGone
+            && options.crossScopeChats?.parentCascadeDeletedSince?.(callerChat, located ? requestedAt : 0) === true;
+          if (parentConfirmedGone && cascadeDeleted && spawned.spawnKind !== "peer") {
             void options.crossScopeChats
               ?.deleteOrphanedRemoteSubagent?.({
                 parentChatSessionId: callerChat,
@@ -5887,11 +5889,14 @@ export function createMultiProjectRpcRequestHandler(
               });
           } else {
             if (parentConfirmedGone) {
-              parentLogger.warn("remote_child.peer_parent_gone", {
-                childSessionId,
-                parentChatSessionId: callerChat,
-                machineKey: answer.machine.machineKey,
-              });
+              parentLogger.info(
+                spawned.spawnKind === "peer" ? "remote_child.peer_parent_gone" : "remote_child.parent_deleted_keep_subagent",
+                {
+                  childSessionId,
+                  parentChatSessionId: callerChat,
+                  machineKey: answer.machine.machineKey,
+                },
+              );
             }
             options.crossScopeChats?.recordRemoteChild({
               parentChatSessionId: callerChat,
