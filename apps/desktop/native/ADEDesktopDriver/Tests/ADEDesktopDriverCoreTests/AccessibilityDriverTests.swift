@@ -163,6 +163,16 @@ final class AccessibilityDriverTests: XCTestCase {
         deaf.page.focused = true
         XCTAssertTrue(deaf.driver.hasEditingFocus(pid: getpid()))
 
+        // The app names a button of another window: the field that a click gave
+        // the keyboard keeps its page's focus, and gets no key.
+        let first = try WebKitWindow()
+        try first.driver.click(first.element, record: first.record) {}
+        let second = try WebKitWindow(role: .button)
+        second.page.focused = true
+        NSApplication.shared.setAccessibilityApplicationFocusedUIElement(second.field)
+        XCTAssertFalse(first.driver.hasEditingFocus(pid: getpid()))
+        NSApplication.shared.setAccessibilityApplicationFocusedUIElement(nil)
+
         // The user works in another window of the app, so the page shows no
         // focus, and text is refused.
         let behind = try WebKitWindow()
@@ -172,27 +182,48 @@ final class AccessibilityDriverTests: XCTestCase {
         assertKeyboardRefused { try behind.driver.type(behind.element, record: behind.record, text: "secret", clear: true) }
         XCTAssertEqual(behind.field.focusWrites, 0)
 
-        // A field that takes no focus, in that window or in the key one. When
-        // the pointer cannot reach it, the page still hears a press: something
-        // covers the field, and a click there pressed its "Delete all", or the
-        // user works in the app.
+        // A field that takes no focus, in the key window or in another one,
+        // where a pointer click would only make that window key.
         for isKey in [true, false] {
             let plain = try WebKitWindow()
             plain.field.takesFocus = false
+            plain.field.setAccessibilityEnabled(true)
+            var madeKey = 0
             if !isKey { NSApplication.shared.setAccessibilityFocusedWindow(WebKitWindow.Node()) }
-            assertLeftToThePointer(plain)
+            assertLeftToThePointer(plain) {
+                madeKey += 1
+                NSApplication.shared.setAccessibilityFocusedWindow(plain.window)
+            }
+            XCTAssertEqual(madeKey, isKey ? 0 : 1)
+
+            // When something covers the field, a click there pressed its
+            // "Delete all". The page still hears a press, also when the user
+            // works in the app, but not on a disabled field or a box.
             try plain.driver.click(plain.element, record: plain.record)
             plain.front = plain.windowElement
             try plain.driver.click(plain.element, record: plain.record) {}
             XCTAssertEqual(plain.field.presses, 2)
+            let input = WebKitWindow.Node()
+            input.setAccessibilityRole(.textField)
+            plain.field.setAccessibilityChildren([input])
+            assertKeyboardRefused { try plain.driver.click(plain.element, record: plain.record) {} }
+            plain.field.setAccessibilityChildren([])
+            plain.field.setAccessibilityEnabled(false)
+            assertKeyboardRefused { try plain.driver.click(plain.element, record: plain.record) {} }
+            XCTAssertEqual(plain.field.presses, 2)
         }
 
-        // The page moves the focus on, to a date picker: the click is done.
-        let picker = try WebKitWindow()
-        picker.field.onFocus = { [unowned picker] in (picker.field.focused, picker.page.focused) = (false, true) }
-        XCTAssertNoThrow(try picker.driver.click(picker.element, record: picker.record) {})
-        XCTAssertEqual(picker.field.focusWrites, 1)
-        XCTAssertEqual(picker.field.presses, 0, "a press would close the picker")
+        // The page moves the focus on, to a date picker: the click is done. The
+        // lane can have seen the page alone with the focus.
+        for isObserved in [false, true] {
+            let picker = try WebKitWindow()
+            picker.page.focused = isObserved
+            XCTAssertEqual(picker.observe(), isObserved ? NSAccessibility.Role(rawValue: "AXWebArea") : nil)
+            picker.field.onFocus = { [unowned picker] in (picker.field.focused, picker.page.focused) = (false, true) }
+            XCTAssertNoThrow(try picker.driver.click(picker.element, record: picker.record) {})
+            XCTAssertEqual(picker.field.focusWrites, 1)
+            XCTAssertEqual(picker.field.presses, 0, "a press would close the picker")
+        }
 
         // The field moves it to its own input: the page has heard no click yet.
         let box = try WebKitWindow(), input = WebKitWindow.Node()
@@ -266,8 +297,10 @@ final class AccessibilityDriverTests: XCTestCase {
         XCTAssertFalse(web.driver.hasEditingFocus(pid: getpid()))
     }
 
-    private func assertLeftToThePointer(_ web: WebKitWindow, line: UInt = #line) {
-        XCTAssertThrowsError(try web.driver.click(web.element, record: web.record) {}, line: line) {
+    private func assertLeftToThePointer(
+        _ web: WebKitWindow, line: UInt = #line, makeKeyWindow: @escaping () -> Void = {}
+    ) {
+        XCTAssertThrowsError(try web.driver.click(web.element, record: web.record, makeKeyWindow: makeKeyWindow), line: line) {
             XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.invalidArgument, line: line)
         }
         XCTAssertEqual(web.field.presses, 0, line: line)
@@ -415,7 +448,7 @@ private final class WebKitWindow {
 
         // AppKit asks both whether the focus is settable.
         override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
-            selector != #selector(setAccessibilityFocused(_:)) || takesFocus
+            selector == #selector(setAccessibilityFocused(_:)) ? takesFocus : selector != #selector(setAccessibilitySelectedText(_:))
         }
 
         override func accessibilityPerformPress() -> Bool {
@@ -440,7 +473,7 @@ private final class WebKitWindow {
         }
     }
 
-    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _ in front })
+    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _, _ in front })
     let window = Node(), page = Node(), field = Node()
     /// What a pointer click at the centre of the field hits.
     lazy var front = element
