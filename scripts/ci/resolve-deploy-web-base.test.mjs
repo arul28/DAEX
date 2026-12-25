@@ -573,8 +573,9 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
   const headSha = git(["rev-parse", "HEAD"]);
 
   const outputPath = path.join(dir, "github_output");
-  const symlinkPath = path.join(dir, "resolve-link.mjs");
-  fs.symlinkSync(SCRIPT_PATH, symlinkPath);
+  // Windows makes a link to a folder (a junction) without administrator rights, but not one to a file.
+  fs.symlinkSync(path.dirname(SCRIPT_PATH), path.join(dir, "linked"), "junction");
+  const symlinkPath = path.join(dir, "linked", path.basename(SCRIPT_PATH));
 
   const server = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
