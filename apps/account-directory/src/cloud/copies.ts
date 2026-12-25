@@ -22,7 +22,7 @@ import {
   tryExecIfRunning,
 } from "./jobs";
 import { bindCopyLaunchStatement, launchCodeStillJoins, machineLaunchMinVersion, openCopyLaunchJoin, prepareCopyLaunch, readLaunch } from "./launches";
-import { cloudSizeFor, cloudSizeForTier, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, sizeFactsOf, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { deleteComputer, isPendingId, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
@@ -151,7 +151,7 @@ export function copyRecordOf(job: JobRow, signedIn = false): CloudCopyRecord {
     sourceName: sourceNameOf(job),
     name: params.name,
     targetInstanceId: job.target_instance_id,
-    sizeId: cloudSizeFor(params.type, params.cpu, params.memoryGb)?.tier ?? null,
+    ...sizeFactsOf(cloudSizeFor(params.type, params.cpu, params.memoryGb)),
     state: job.state as CloudCopyState,
     message: job.message ?? "",
     approvalUrl: job.state === "needs_approval" ? job.approval_url : null,
@@ -213,7 +213,7 @@ async function fork(env: CloudEnv, job: JobRow, ctx: JobContext, params: CopyPar
   if (!launchId) return { kind: "fail", error: "DAEX Cloud lost track of this copy." };
   const size = cloudSizeFor(params.type, params.cpu, params.memoryGb);
   const ready = await prepareCopyLaunch(env, job.user_id, launchId, {
-    sizeId: size?.tier ?? null, type: params.type, name: params.name, copiedFrom: source.instance_id,
+    size, type: params.type, name: params.name, copiedFrom: source.instance_id,
   }, ctx.now);
   if (!ready) return { kind: "fail", error: "DAEX Cloud can't sign a copy in right now. Try again soon." };
   const instance = await ctx.provider.getInstance(source.instance_id);
@@ -492,11 +492,11 @@ export function adeVersionAtLeast(have: string, need: string): boolean {
 }
 
 /** The copy's size: the one asked for (of the original's kind), else the original's CPU and memory. */
-function copySizeOf(source: ComputerRow, sizeId: unknown, resources: unknown): CloudSize | string {
+function copySizeOf(source: ComputerRow, { shapeId, sizeId, resources }: Record<string, unknown>): CloudSize | string {
   const type = source.type === "vm" ? "vm" : "default";
   const kind = type === "vm" ? "full computer" : "standard computer";
-  if (sizeId != null) {
-    const asked = cloudSizeForTier(sizeId as CloudTierId);
+  if (shapeId != null || sizeId != null) {
+    const asked = shapeId != null ? askedSize({ shapeId }) : cloudSizeForTier(sizeId);
     if (!asked) return "That size isn't one DAEX Cloud offers.";
     if (asked.type !== type) return `A copy is a ${kind}, like the original. Use Move to change its kind.`;
     return asked;
@@ -536,7 +536,7 @@ export async function handleCopyStart(request: Request, env: CloudEnv, source: C
   if (source.ade_version && !adeVersionAtLeast(source.ade_version, minVersion)) {
     return fail(COPY_NEEDS_UPDATE, `${sourceName} runs an older DAEX than a copy from here needs. Update it, then copy it again.`, 409);
   }
-  const size = copySizeOf(source, body.sizeId, body.resources);
+  const size = copySizeOf(source, body);
   if (typeof size === "string") return badRequest(size);
   const madeByAgent: AgentMaker | null = origin === "person" ? null : origin === "agent" ? "chat" : origin as AgentMaker;
   const madeBy: Record<string, string> = {

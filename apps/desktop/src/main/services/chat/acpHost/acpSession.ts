@@ -71,6 +71,7 @@ import {
   type AcpUsageSample,
 } from "./acpHostTypes";
 import { createAcpEventTranslator, usageSampleToEvents, type AcpEventTranslator } from "./acpEventTranslator";
+import { isAntigravityChildToolCallUpdate } from "./antigravityChildToolFilter";
 import { createAcpTurnTelemetry, type AcpDoneTelemetry } from "./acpTurnTelemetry";
 import { createAcpMidTurnDelivery, type AcpMidTurnArgs, type AcpMidTurnResult } from "./acpMidTurn";
 import {
@@ -778,6 +779,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection.onSessionUpdate((notification) => {
       if (suppressUpdates) return;
       if (sessionId && notification.sessionId && notification.sessionId !== sessionId) return;
+      // Antigravity leaks swarm-worker/subagent tool calls (`<childUuid>:<callId>`)
+      // onto the parent `session/update` stream while keeping approval cards on the
+      // independent `session/request_permission` RPC. Drop them before translation
+      // so child commands never bloat or fragment the parent's streaming reply.
+      if (dialect.providerId === "antigravity" && isAntigravityChildToolCallUpdate(notification.update, sessionId || rejoiningSessionId)) {
+        return;
+      }
       if (turnPhase === "prompting") notePromptTaken?.();
       if (stoppedTaskIds.size && dialect.backgroundReportTurn?.methods.includes(ACP_METHOD.sessionUpdate)) {
         cancelReportTurn(ACP_METHOD.sessionUpdate, notification.update);

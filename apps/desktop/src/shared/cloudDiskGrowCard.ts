@@ -32,12 +32,16 @@ export function buildCloudDiskGrowCard(input: {
   freeGb?: number | null;
   /** `failed`: why it didn't grow. */
   detail?: string | null;
+  /** `growing`, `grew`: how much sooner the idle cleanup comes with the bigger disk (`idleDaysAfterGrowSentence`), when it does. */
+  idleNote?: string | null;
 }): AdeCardPayload {
   const sizes = input.fromGb != null ? `${input.fromGb} GB → ${input.toGb} GB` : `To ${input.toGb} GB`;
   const clampedNote = input.askedToGb != null && input.toGb < input.askedToGb
     ? `${input.toGb} GB is the most this size's disk grows to (it grows in whole steps), not the ${input.askedToGb} GB asked for.`
     : null;
   const clampedTag = clampedNote ? `max for this size (${input.askedToGb} GB asked)` : null;
+  const idleRows: AdeCardRow[] = input.idleNote ? [{ key: "idle", icon: "info", text: input.idleNote }] : [];
+  const idleText = input.idleNote ? ` ${input.idleNote}` : "";
   const ask: AdeCardRow = { key: "ask", icon: "pass", text: `Asked ${BRAND.CLOUD_NAME} for a ${input.toGb} GB disk`, detail: input.reason };
   if (input.phase === "growing") {
     return {
@@ -52,8 +56,9 @@ export function buildCloudDiskGrowCard(input: {
         ask,
         { key: "restart", icon: "running", text: `Restarting, usually for a few minutes — your files, chats, and agents are safe` },
         { key: "continue", icon: "queued", text: "Continue this chat automatically" },
+        ...idleRows,
       ],
-      fallbackText: `${BRAND.NAME} is growing this computer's disk (${sizes}).${clampedNote ? ` ${clampedNote}` : ""} Your files, chats, and agents are safe — the computer restarts, usually for a few minutes, then ${BRAND.NAME} continues this chat automatically.`,
+      fallbackText: `${BRAND.NAME} is growing this computer's disk (${sizes}).${clampedNote ? ` ${clampedNote}` : ""} Your files, chats, and agents are safe — the computer restarts, usually for a few minutes, then ${BRAND.NAME} continues this chat automatically.${idleText}`,
     };
   }
   if (input.phase === "grew") {
@@ -68,8 +73,9 @@ export function buildCloudDiskGrowCard(input: {
         ask,
         { key: "restart", icon: "pass", text: `Restarted the computer and started ${BRAND.NAME} again` },
         { key: "continue", icon: "pass", text: "Continued this chat" },
+        ...idleRows,
       ],
-      fallbackText: `This computer's disk grew (${sizes})${free ? `; ${free}` : ""}.${clampedNote ? ` ${clampedNote}` : ""} ${BRAND.NAME} started again and continued this chat.`,
+      fallbackText: `This computer's disk grew (${sizes})${free ? `; ${free}` : ""}.${clampedNote ? ` ${clampedNote}` : ""} ${BRAND.NAME} started again and continued this chat.${idleText}`,
     };
   }
   if (input.phase === "failed") {

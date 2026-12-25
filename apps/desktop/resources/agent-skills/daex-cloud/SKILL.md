@@ -161,10 +161,14 @@ The cleanup, in order (reads wake nothing):
 <lane>` makes a new computer for a lane whose computer was deleted.
 
 DAEX Cloud deletes unused computers on its own: on Free after 3 days unused
-(warned at 2), on a paid plan after 10 (warned at 7). It commits and pushes
-each lane's work to the lane's branch first and keeps the lane; a push that
-doesn't go through keeps the computer. Files git ignores (`.env`, a local
-database) are never pushed. `dueForDeletion` in the account lists the
+(warned at 2), on a paid plan after 10 (warned at 7). A bigger disk goes
+sooner: over 20 GB after 4 days on a paid plan (warned at 2), over 40 GB after
+2 on any plan (warned at 1). A computer that a saved automation or a waiting
+chat's event can wake keeps its plan's days. Each lane's unpushed work is saved
+in DAEX Cloud first (nothing is committed or pushed) and the lane stays; a
+computer whose work isn't saved is kept. Files git ignores (`.env`, a local
+database) and anything outside the lane's folder (Docker volumes, virtual
+machines) are not saved. `dueForDeletion` in the account lists the
 warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 
 ## 6. The DAEX Cloud iPhone

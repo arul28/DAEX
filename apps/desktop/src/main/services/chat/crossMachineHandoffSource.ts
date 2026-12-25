@@ -569,6 +569,8 @@ export type CrossMachineComputerWorkRead = () => Promise<{
   failed: number;
   /** `setAside`: files Archive & Reclaim kept aside in the repository, which no push and no move carries. */
   lanes: ReadonlyArray<{ laneId: string; laneName: string; state: "clean" | "pushed" | "failed" | "unpushed"; setAside?: boolean }>;
+  /** The stashes of its projects: no push and no move carries one. */
+  stashes?: readonly string[];
   /** An agent works here now, so nothing was read: its files may still change. */
   working?: boolean;
   /** A DAEX Cloud computer refuses new work from before the read until its delete; this ends that. */
@@ -782,6 +784,10 @@ export function createCrossMachineBatchSource(deps: {
     const unsaved = others.find((lane) => lane.state === "unpushed");
     if (unsaved) {
       return { changed: true, elsewhere: true, reason: `Lane '${unsaved.laneName}' has work that isn't on GitHub.` };
+    }
+    const stashes = work.stashes?.length ?? 0;
+    if (stashes > 0) {
+      return { changed: true, elsewhere: true, reason: `It has ${stashes === 1 ? "a stash" : `${stashes} stashes`} the move did not carry.` };
     }
     // A moved lane that couldn't be read counts too: what is above is not all it can hold.
     if (work.failed > 0) throw new Error(`${BRAND.NAME} couldn't read all the work on this computer.`);

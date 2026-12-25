@@ -154,10 +154,16 @@ function bindingKey(targetId: string, projectId: string): string {
 function gitOriginUrl(project: {
   repoOwner?: string | null;
   repoName?: string | null;
+  repoScopeKey?: string | null;
 }): string | null {
-  return project.repoOwner && project.repoName
-    ? `https://github.com/${project.repoOwner}/${project.repoName}`
-    : null;
+  if (project.repoOwner && project.repoName) {
+    return `https://github.com/${project.repoOwner}/${project.repoName}`;
+  }
+  const scope = project.repoScopeKey?.trim();
+  if (scope?.startsWith("repo:") && scope.length > "repo:".length) {
+    return `https://${scope.slice("repo:".length)}`;
+  }
+  return null;
 }
 
 function emptyWorkspaceState(): WebWorkspaceState {
@@ -617,7 +623,7 @@ export function createFederatedWebAdapter({
   };
 
   const adapterForChats = (targetId: string): AdeWebAdapter => {
-    const client = manager.getClient(targetId);
+    const client = routableClientFor(targetId);
     if (!client) throw markExpected(new Error("The machine is not connected."), "network");
     const key = `chats:${targetId}`;
     const existing = adaptersByBinding.get(key);
@@ -1749,14 +1755,45 @@ export function createFederatedWebAdapter({
       // A computer that just joined isn't in the list this page read yet.
       if (!accountMachineFor(machineKey)) await accountClient.loadMachines().catch(() => undefined);
       const result = await machinesOverrides.connect(machineKey, options);
-      return result.ok && result.address.kind === "remote" ? result.address.targetId : null;
+      if (result.ok && result.address.kind === "remote") return result.address.targetId;
+      if (!result.ok && !options.background) {
+        throw markExpected(new Error(result.message), "network");
+      }
+      return null;
     },
     projectOn: async (targetId, projectOrigin) => {
-      const find = (projects: readonly SyncMobileProjectSummary[] | undefined) => projects?.find((project) =>
-        project.isAvailable && sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
-      const project = find(manager.getSession(targetId)?.projects)
-        ?? find((await manager.getClient(targetId)?.refreshProjectCatalog())?.projects);
-      return project ? bindingOfProject(targetId, project) : null;
+      const accountProjects = readAccountProjectList().projects;
+      const accountProjectMatchesOrigin = (accountProjectId: string | null | undefined): boolean => {
+        if (!accountProjectId) return false;
+        const entry = accountProjects.find((item) => item.id === accountProjectId);
+        return entry ? accountProjectOrigins(entry).some((origin) => sameRepositoryNow(origin, projectOrigin)) : false;
+      };
+      const find = (projects: readonly SyncMobileProjectSummary[] | undefined) => {
+        const available = (projects ?? []).filter((project) => project.isAvailable);
+        const byOrigin = available.find((project) =>
+          sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
+        if (byOrigin) return byOrigin;
+        const byAccountProject = available.find((project) => accountProjectMatchesOrigin(project.accountProjectId));
+        if (byAccountProject) return byAccountProject;
+        // Dedicated cloud computer with a single hosted/unindexed checkout:
+        // match it only when its origin isn't known to conflict with `projectOrigin`.
+        if (available.length === 1) {
+          const only = available[0]!;
+          const onlyOrigin = normalizeGitRemoteIdentity(gitOriginUrl(only));
+          if (!onlyOrigin && !only.accountProjectId) return only;
+        }
+        return undefined;
+      };
+      const cached = find(manager.getSession(targetId)?.projects);
+      if (cached) return bindingOfProject(targetId, cached);
+      const client = routableClientFor(targetId);
+      if (!client) {
+        // Throw so `cloudChatLaunchHost.bind()` clears the stale `targetId` and
+        // reconnects instead of silently stalling until the 10-minute timeout.
+        throw markExpected(new Error("Cloud computer disconnected before project catalog refreshed."), "network");
+      }
+      const refreshed = find((await client.refreshProjectCatalog()).projects);
+      return refreshed ? bindingOfProject(targetId, refreshed) : null;
     },
     brain: machineNamespace<Window["ade"]["chatLaunch"]>("chatLaunch"),
     readImage: (path, pin) => machineMember<Window["ade"]["agentChat"]["getImageDataUrl"]>("agentChat", "getImageDataUrl")(path, pin),

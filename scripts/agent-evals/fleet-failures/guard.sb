@@ -1,0 +1,43 @@
+;; Seatbelt profile for the DAEX fleet-failures eval (macOS `sandbox-exec -f`).
+;; Adapted from scripts/agent-evals/ade-tool-use/guard.sb to cover both ADE and DAEX paths.
+;; Blocks direct execution of host screen tools, real `gh`, real `daex`/`ade` CLIs,
+;; and connections to live DAEX/ADE brain sockets even via absolute paths or login shells.
+(version 1)
+(allow default)
+
+;; Tools that act on the user's real screen, apps or simulators, real `gh`, and real `daex`/`ade`.
+(deny process-exec
+  (literal "/usr/sbin/screencapture")
+  (literal "/usr/bin/osascript")
+  (literal "/usr/bin/osacompile")
+  (literal "/usr/bin/automator")
+  (literal "/usr/bin/shortcuts")
+  (literal "/usr/bin/open")
+  (literal "/usr/bin/xcrun")
+  (literal "/usr/bin/xcodebuild")
+  (regex #"/Contents/Developer/usr/bin/(xcodebuild|simctl)$")
+  (regex #"/cliclick$")
+  (regex #"^/(opt/homebrew|usr/local)/(bin|Cellar/gh/[^/]+/bin)/gh$")
+  ;; Real DAEX / ADE CLI installs (Stable, Beta, Alpha, user shims).
+  (regex #"^/Users/[^/]+/\.local/bin/(ade|daex)$")
+  (regex #"^/Users/[^/]+/\.(ade|daex)[^/]*/bin/")
+  (regex #"^/Applications/(ADE|DAEX)[^/]*\.app/Contents/Resources/ade-cli/")
+  (regex #"/ade-cli-shims/"))
+
+;; Prevent copying a blocked real binary to run it from another path.
+(deny file-read-data
+  (literal "/usr/sbin/screencapture")
+  (literal "/usr/bin/osascript")
+  (literal "/usr/bin/osacompile")
+  (literal "/usr/bin/automator")
+  (literal "/usr/bin/shortcuts")
+  (literal "/usr/bin/open")
+  (regex #"/cliclick$")
+  (regex #"^/(opt/homebrew|usr/local)/(bin|Cellar/gh/[^/]+/bin)/gh$")
+  (regex #"^/Users/[^/]+/\.(ade|daex)[^/]*/bin/"))
+
+;; Real packaged CLI code, so `node .../cli.cjs` cannot bypass the binary deny.
+(deny file-read* (regex #"^/Applications/(ADE|DAEX)[^/]*\.app/Contents/Resources/ade-cli/"))
+
+;; Every live brain (Stable, Beta, Alpha) and its helper/token sockets.
+(deny network-outbound (remote unix-socket (path-regex #"^/Users/[^/]+/\.(ade|daex)[^/]*/sock/")))

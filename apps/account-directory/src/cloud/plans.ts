@@ -13,35 +13,48 @@ export type { CloudPaidPlanId };
 export type CloudComputerType = "default" | "vm" | "mac";
 
 export type CloudSize = {
+  /** The shape's own name, never shown: `c` (container) or `vm` (full computer), then CPUs x GB of memory. Requests may name a size by it (`askedSize`). */
   id: string;
   type: CloudComputerType;
   cpu: number;
   memoryGb: number;
   /** Thousandths of a Medium-hour each hour awake uses: 0 for Small, which never uses hours. */
   multiplierMilli: number;
-  /** One of the four sizes the main list offers, or null for the other four. */
+  /** One of the four sizes the main list offers, or null for the others. */
   tier: CloudTierId | null;
   label: string;
-  /** How far the disk may grow at this size. */
+  /** How far the disk may grow at this size. A computer from before a cap came down keeps the disk it has (`keepsItsDisk`). */
   diskMaxGb: number;
+  /** Whether apps list it. False: apps don't show it yet, or any more; a request that names it is still read. */
+  offered: boolean;
+  /** Only for computers that already run at it: nothing is resized into it (`isLegacySize`). */
+  legacy?: true;
 };
 
 /**
- * The main list is Small, Medium, Large and X-Large. The other four stay valid
- * for computers that exist and for an advanced choice; their disk limit is the
- * provider's own for that shape. Rates are in Medium-hours (owner, 2026-11-21):
- * Medium 1, Large 2.5, X-Large 4, the other four in proportion to their cost
- * against Medium (half their old Small-hour rates); Small uses none.
+ * Two kinds in four steps each. The main list (`tier`) is Small, Medium,
+ * Large and X-Large: every app in use reads those four rows by `tier`, so
+ * they never change. The four new shapes (`c-4x16`, `c-4x32`, `vm-2x8`,
+ * `vm-8x32`) stay `offered: false` until the apps list sizes by `offered`.
+ * The two `legacy` shapes stay for the computers that run at them: without
+ * a row here, the meter, a disk grow, a copy and a resize out would all
+ * lose the computer's size. Their disks grow no further than Large's and
+ * X-Large's, so nobody moves to one for a bigger disk. Rates are in Medium-hours (owner, 2026-11-21):
+ * Medium 1, Large 2.5, X-Large 4, the others about in proportion to what
+ * they cost (`computeCostMicrosFor`); Small uses none.
  */
 const CLOUD_SIZES: readonly CloudSize[] = [
-  { id: "small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, tier: "small", label: "Small", diskMaxGb: 12 },
-  { id: "medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, tier: "medium", label: "Medium", diskMaxGb: 20 },
-  { id: "large", type: "default", cpu: 4, memoryGb: 16, multiplierMilli: 1650, tier: null, label: "Standard 4 CPU, 16 GB", diskMaxGb: 40 },
-  { id: "xlarge", type: "default", cpu: 4, memoryGb: 32, multiplierMilli: 2900, tier: null, label: "Standard 4 CPU, 32 GB", diskMaxGb: 80 },
-  { id: "vm-small", type: "vm", cpu: 2, memoryGb: 4, multiplierMilli: 1250, tier: null, label: "Full 2 CPU, 4 GB", diskMaxGb: 100 },
-  { id: "vm-medium", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, tier: "large", label: "Large", diskMaxGb: 50 },
-  { id: "vm-large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, tier: "xlarge", label: "X-Large", diskMaxGb: 100 },
-  { id: "vm-xlarge", type: "vm", cpu: 4, memoryGb: 32, multiplierMilli: 7250, tier: null, label: "Full 4 CPU, 32 GB", diskMaxGb: 100 },
+  { id: "c-2x4", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, tier: "small", label: "Small", diskMaxGb: 12, offered: true },
+  { id: "c-4x8", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, tier: "medium", label: "Medium", diskMaxGb: 20, offered: true },
+  { id: "c-4x16", type: "default", cpu: 4, memoryGb: 16, multiplierMilli: 1650, tier: null, label: "Standard 4 CPU, 16 GB", diskMaxGb: 40, offered: false },
+  { id: "c-4x32", type: "default", cpu: 4, memoryGb: 32, multiplierMilli: 2900, tier: null, label: "Standard 4 CPU, 32 GB", diskMaxGb: 60, offered: false },
+  { id: "vm-2x8", type: "vm", cpu: 2, memoryGb: 8, multiplierMilli: 2000, tier: null, label: "Full 2 CPU, 8 GB", diskMaxGb: 40, offered: false },
+  // At least 48 GB: the Windows VM needs it (`daex-cloud` skill, `windows-vm.md`).
+  { id: "vm-4x8", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, tier: "large", label: "Large", diskMaxGb: 48, offered: true },
+  { id: "vm-4x16", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, tier: "xlarge", label: "X-Large", diskMaxGb: 60, offered: true },
+  { id: "vm-8x32", type: "vm", cpu: 8, memoryGb: 32, multiplierMilli: 8000, tier: null, label: "Full 8 CPU, 32 GB", diskMaxGb: 80, offered: false },
+  { id: "vm-2x4", type: "vm", cpu: 2, memoryGb: 4, multiplierMilli: 1250, tier: null, label: "Full 2 CPU, 4 GB", diskMaxGb: 48, offered: false, legacy: true },
+  { id: "vm-4x32", type: "vm", cpu: 4, memoryGb: 32, multiplierMilli: 7250, tier: null, label: "Full 4 CPU, 32 GB", diskMaxGb: 60, offered: false, legacy: true },
 ];
 
 /** Small's CPU and memory (`default` type): the one size Free may run without hours. */
@@ -86,8 +99,8 @@ export function adRateMilli(fullMilli: number, discountPct: number): number {
 
 /**
  * Pure: a size's full rate under Pricing v3, a whole shown credit, rounded
- * down so nobody pays more than before (the four unlisted shapes: 1650 ->
- * 1600, 1250 -> 1200, 7250 -> 7200). The main four are already whole.
+ * down so nobody pays more than before (1650 -> 1600, and
+ * the legacy 1250 -> 1200, 7250 -> 7200). Every other rate is already whole.
  */
 export const v3FullRateMilli = (multiplierMilli: number): number => Math.floor(multiplierMilli / SHOWN_CREDIT_MILLI) * SHOWN_CREDIT_MILLI;
 
@@ -126,6 +139,9 @@ export const usesHours = (multiplierMilli: number): boolean => multiplierMilli >
 /** The most disk any size grows to: what an older build's plan disk is built from (`catalogPlan`). */
 const LARGEST_DISK_MAX_GB = Math.max(...CLOUD_SIZES.map((size) => size.diskMaxGb));
 
+/** The most disk a size apps list grows to: a computer at it has no bigger size to pick for more. */
+export const MOST_OFFERED_DISK_GB = Math.max(...CLOUD_SIZES.filter((size) => size.offered).map((size) => size.diskMaxGb));
+
 /** What a Mac minute costs ADE: $0.60 an hour, by the whole minute. */
 export const MAC_COST_MICROS_PER_MINUTE = 10_000;
 
@@ -133,13 +149,12 @@ export const MAC_COST_MICROS_PER_MINUTE = 10_000;
  * The Mac's one size: valid for a computer (the create path, the meter), never
  * listed (an app learns of a Mac from the catalog's `mac`, `cloudMacOffer`).
  */
-const MAC_CLOUD_SIZE: CloudSize = { id: "mac", type: "mac", cpu: CLOUD_MAC_SHAPE.cpu, memoryGb: CLOUD_MAC_SHAPE.memoryGb, multiplierMilli: MAC_MILLI_PER_MINUTE * 60, tier: null, label: "Mac", diskMaxGb: CLOUD_MAC_SHAPE.driveGb };
+const MAC_CLOUD_SIZE: CloudSize = { id: "mac", type: "mac", cpu: CLOUD_MAC_SHAPE.cpu, memoryGb: CLOUD_MAC_SHAPE.memoryGb, multiplierMilli: MAC_MILLI_PER_MINUTE * 60, tier: null, label: "Mac", diskMaxGb: CLOUD_MAC_SHAPE.driveGb, offered: false };
 
 export function cloudSizeFor(type: unknown, cpu: unknown, memoryGb: unknown): CloudSize | null {
   if (type === "mac") return cpu === MAC_CLOUD_SIZE.cpu && memoryGb === MAC_CLOUD_SIZE.memoryGb ? MAC_CLOUD_SIZE : null;
   return CLOUD_SIZES.find((size) => size.type === type && size.cpu === cpu && size.memoryGb === memoryGb) ?? null;
 }
-
 
 /**
  * `CloudCatalog.mac`: sent only while the `mac_computers` switch reaches the
@@ -162,10 +177,76 @@ export function cloudMacOffer(stopAfterIdleMinutes: number, adDiscountPct: numbe
   };
 }
 
+/** The smallest size of a kind with at least this much memory, never a legacy one; null when it has none. */
+export const smallestSizeWith = (type: CloudComputerType, memoryGb: number): CloudSize | null =>
+  CLOUD_SIZES.filter((size) => size.type === type && size.memoryGb >= memoryGb && !isLegacySize(size))
+    .sort((a, b) => a.memoryGb - b.memoryGb || a.cpu - b.cpu)[0] ?? null;
+
 /** One of the four sizes of the main list by its id (`small`…`xlarge`), or null. */
 export function cloudSizeForTier(tier: unknown): CloudSize | null {
   return typeof tier === "string" ? CLOUD_SIZES.find((size) => size.tier === tier) ?? null : null;
 }
+
+/** A Linux size by its own id (`c-4x16`), or null. */
+const cloudSizeById = (id: unknown): CloudSize | null => CLOUD_SIZES.find((size) => size.id === id) ?? null;
+
+/** What a request may name a size by (`CloudShapeAsk` in the contract). */
+type SizeAsk = { shapeId?: unknown; type?: unknown; cpu?: unknown; memoryGb?: unknown; sizeId?: unknown };
+
+/**
+ * The size a request names: its `shapeId`, else its `type` with `cpu` and
+ * `memoryGb`, else its tier (`sizeId`). The exact one wins, so an app may send
+ * the nearest tier beside it for a server that knows only tiers. Undefined: it names
+ * none. Null: it names one DAEX Cloud doesn't have.
+ */
+export function askedSize(ask: SizeAsk): CloudSize | null | undefined {
+  if (ask.shapeId != null) return cloudSizeById(ask.shapeId);
+  if (ask.cpu != null || ask.memoryGb != null) return cloudSizeFor(ask.type, ask.cpu, ask.memoryGb);
+  if (ask.sizeId != null) return cloudSizeForTier(ask.sizeId);
+  return undefined;
+}
+
+/** A shape kept only for the computers that already run at it. */
+export const isLegacySize = (size: Pick<CloudSize, "legacy">): boolean => size.legacy === true;
+
+/** The refusal of a request that would put a computer on a legacy size it doesn't run at. */
+export const LEGACY_SIZE_MESSAGE = "DAEX Cloud no longer offers that size. Pick another one.";
+
+/** A Linux size as one word for a `size_id` column: its tier, or its own id when it has none. Read back with `sizeOfKey`. */
+export const sizeKeyOf = (size: Pick<CloudSize, "id" | "tier">): string => size.tier ?? size.id;
+export const sizeOfKey = (key: unknown): CloudSize | null => cloudSizeForTier(key) ?? cloudSizeById(key);
+
+/**
+ * The tier nearest to a size, for a field that must hold one of the four (a
+ * launch's `request.sizeId`, which a computer on an older image reads): its
+ * own, else the biggest of its kind with no more memory, else that kind's smallest.
+ */
+function nearestTier(size: CloudSize): CloudTierId {
+  if (size.tier) return size.tier;
+  const kind = CLOUD_SIZES.filter((entry) => entry.type === size.type && entry.tier !== null);
+  return (kind.filter((entry) => entry.memoryGb <= size.memoryGb).at(-1) ?? kind[0])!.tier!;
+}
+
+/**
+ * Whether a computer keeps a disk bigger than `to` allows: it grew under an
+ * older, higher cap, a disk never shrinks, and the size is of its own kind with no less
+ * memory. The legacy 4 CPU, 32 GB one may also go down to X-Large: no size apps
+ * list has its memory, so it would otherwise have nowhere to go. It never grows
+ * further past the cap.
+ */
+export const keepsItsDisk = (from: { type: string; cpu: number; memory_gb: number }, to: Pick<CloudSize, "type" | "memoryGb" | "tier">): boolean =>
+  from.type === to.type && (to.memoryGb >= from.memory_gb || (to.tier === "xlarge" && cloudSizeFor(from.type, from.cpu, from.memory_gb)?.legacy === true));
+
+/** A size as a record names it: its tier, and its own id when it has none (`sizeId` is null then). */
+export const sizeFactsOf = (size: Pick<CloudSize, "id" | "tier" | "type"> | null): { sizeId: CloudTierId | null; shapeId?: string } =>
+  !size || size.type === "mac" || size.tier ? { sizeId: size?.tier ?? null } : { sizeId: null, shapeId: size.id };
+
+/** The size of a server launch's request: its `shapeId`, else its tier (`parseLaunchRequest` checked both). */
+export const launchSizeOf = (request: { sizeId: CloudTierId; shapeId?: string }): CloudSize =>
+  (request.shapeId ? cloudSizeById(request.shapeId) : null) ?? cloudSizeForTier(request.sizeId)!;
+/** The same, written: the nearest tier always, for a computer that reads only tiers. */
+export const launchSizeFields = (size: CloudSize): { sizeId: CloudTierId; shapeId?: string } =>
+  ({ sizeId: nearestTier(size), ...(size.tier ? {} : { shapeId: size.id }) });
 
 /** A size's tier for analytics: one of the main four, or `other`. */
 export const tierOf = (size: Pick<CloudSize, "tier"> | null): CloudTierId | "other" => size?.tier ?? "other";
@@ -314,16 +395,16 @@ export function cloudCatalog(
 ): CloudCatalog {
   return {
     // Linux sizes only (the Mac is never in the catalog's `sizes`; it has its own `mac` entry).
-    sizes: CLOUD_SIZES.flatMap(({ type, cpu, memoryGb, multiplierMilli, tier, label, diskMaxGb }) => {
+    sizes: CLOUD_SIZES.flatMap(({ id, type, cpu, memoryGb, multiplierMilli, tier, label, diskMaxGb, offered }) => {
       if (type === "mac") return [];
       if (v3) {
         // Pricing v3 (`adPrice.ts`): the full price, and the ad price beside it. Small: 500 on Free
         // while the ad switch reaches the account, free with ads; free on paid plans.
         const full = tier === "small" ? v3.smallFullMilli : v3FullRateMilli(multiplierMilli);
-        return [{ type, cpu, memoryGb, tier, label, diskMaxGb, multiplierMilli: full, adMultiplierMilli: tier === "small" ? 0 : adRateMilli(full, v3.discountPct) }];
+        return [{ id, type, cpu, memoryGb, tier, label, diskMaxGb, offered, multiplierMilli: full, adMultiplierMilli: tier === "small" ? 0 : adRateMilli(full, v3.discountPct) }];
       }
       // Free's Small with no sponsored cards uses hours (`gravity.ts` `smallUsesNoHours`): clients show and count it so.
-      return [{ type, cpu, memoryGb, tier, label, diskMaxGb, multiplierMilli: tier === "small" && smallUsesHours ? SMALL_NO_CARDS_RATE_MILLI : multiplierMilli }];
+      return [{ id, type, cpu, memoryGb, tier, label, diskMaxGb, offered, multiplierMilli: tier === "small" && smallUsesHours ? SMALL_NO_CARDS_RATE_MILLI : multiplierMilli }];
     }),
     plans: {
       free: catalogPlan(CLOUD_PLANS.free),
@@ -344,15 +425,16 @@ export function cloudCatalog(
   };
 }
 
-/* ---- What ADE Cloud costs the owner (provider's public prices, 2026-11-10) ---- */
+/* ---- What ADE Cloud costs the owner (provider's public prices, 2026-12-25) ---- */
 
 /** Per month: each vCPU and each GB of memory, while awake. A full computer bills both at 2.5x. */
 const CPU_MICROS_PER_MONTH = 800_000;
 const MEMORY_MICROS_PER_GB_MONTH = 700_000;
 const FULL_COMPUTER_FACTOR = 2.5;
 const HOURS_PER_MONTH = 730;
-/** Disk bills always, asleep too: $0.09 per reserved GB a month. */
-export const DISK_COST_MICROS_PER_GB_DAY = Math.round(90_000 / 30);
+/** Disk bills always, asleep too: $0.08 per reserved GB a month. A stored snapshot's bytes bill the same. */
+export const DISK_COST_MICROS_PER_GB_MONTH = 80_000;
+export const DISK_COST_MICROS_PER_GB_DAY = Math.round((DISK_COST_MICROS_PER_GB_MONTH * 24) / HOURS_PER_MONTH);
 
 /** What `ms` awake at this shape costs the owner, in micros. */
 export function computeCostMicrosFor(ms: number, shape: { type: string; cpu: number; memoryGb: number }): number {

@@ -11,6 +11,7 @@ import {
   webSourceRefsFromValue,
 } from "./chatSources";
 import {
+  collapseChatTranscriptEvents,
   collapseChatTranscriptEventsIncrementalWithContext,
   filterVisibleTranscriptRows,
   groupChatTranscriptRows,
@@ -489,5 +490,64 @@ describe("deriveChatSources", () => {
     expect(deriveStaleInterruptReceiptsIncremental(events, receiptIdentity).has("t1:rec-1")).toBe(true);
     expect(deriveSentSubagentAnswersIncremental(events, "unsent_subagent_answer", emptySet).has("answer-1")).toBe(true);
     expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
+  });
+
+  it("stitches same-messageId fragments across leaked Antigravity child rows without merging across completed parent tool splits", () => {
+    const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
+    const swarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),
+      envelope({ type: "text", turnId: "t-swarm", messageId: "step-7", text: "Swarm **ro" }, 2),
+      envelope({ type: "command", turnId: "t-swarm", itemId: childToolId, command: "rg foo", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm", messageId: "step-7", text: "uted/delegated** cleanly." }, 4),
+      envelope({ type: "done", turnId: "t-swarm", status: "completed" }, 5),
+    ]);
+    const swarmTexts = swarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text);
+    expect(swarmTexts).toEqual(["Swarm **routed/delegated** cleanly."]);
+
+    // A normal parent tool call keeps pre- and post-tool text distinct even
+    // when the pre-tool line lacks terminal punctuation and the post-tool
+    // reply begins with a lowercase word.
+    const parentRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-parent", text: "search docs" }, 1),
+      envelope({ type: "text", turnId: "t-parent", messageId: "msg-1", text: "Checking the config" }, 2),
+      envelope({ type: "web_search", turnId: "t-parent", itemId: "search-1", query: "daex", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-parent", messageId: "msg-1", text: "found the issue." }, 4),
+      envelope({ type: "done", turnId: "t-parent", status: "completed" }, 5),
+    ]);
+    const parentTexts = parentRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text);
+    expect(parentTexts).toEqual(["Checking the config", "found the issue."]);
+
+    // Separate sentences around an approval prompt stay below the prompt rather
+    // than merging above it, while leaked child splits between finished
+    // sentences preserve a paragraph break.
+    const approvalRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-approval", text: "deploy" }, 1),
+      envelope({ type: "text", turnId: "t-approval", messageId: "msg-2", text: "Please approve the deploy." }, 2),
+      envelope({ type: "approval_request", turnId: "t-approval", itemId: "apr-1", kind: "command", description: "Run deploy" }, 3),
+      envelope({ type: "text", turnId: "t-approval", messageId: "msg-2", text: "All done." }, 4),
+      envelope({ type: "done", turnId: "t-approval", status: "completed" }, 5),
+    ]);
+    expect(approvalRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["Please approve the deploy.", "All done."]);
+
+    const sentenceSwarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm-2", text: "/swarm" }, 1),
+      envelope({ type: "text", turnId: "t-swarm-2", messageId: "step-8", text: "First step done." }, 2),
+      envelope({ type: "command", turnId: "t-swarm-2", itemId: childToolId, command: "ls", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm-2", messageId: "step-8", text: "Next step ready." }, 4),
+      envelope({ type: "done", turnId: "t-swarm-2", status: "completed" }, 5),
+    ]);
+    expect(sentenceSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["First step done.\n\nNext step ready."]);
+
+    const codeSwarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm-3", text: "/swarm" }, 1),
+      envelope({ type: "text", turnId: "t-swarm-3", messageId: "step-9", text: "Use `obj." }, 2),
+      envelope({ type: "command", turnId: "t-swarm-3", itemId: childToolId, command: "ls", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm-3", messageId: "step-9", text: "method()` next." }, 4),
+      envelope({ type: "done", turnId: "t-swarm-3", status: "completed" }, 5),
+    ]);
+    expect(codeSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["Use `obj.method()` next."]);
   });
 });

@@ -1151,7 +1151,8 @@ describe("handoff git bundle", () => {
     // The delete takes the whole computer, so work the move never carried keeps it too.
     { label: "files the lane set aside", change: () => {}, setAside: true, changed: true },
     { label: "work off GitHub in another project", change: () => {}, elsewhere: "unpushed" as const, changed: true },
-  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, elsewhere, setAside }) => {
+    { label: "a stash", change: () => {}, stashes: ["stash@{0}"], changed: true },
+  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, elsewhere, setAside, stashes }) => {
     const { source, clone } = makeRepos();
     git(source, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", path.join(clone("library"), ".git"), "lib");
     git(source, "commit", "--quiet", "-m", "a library");
@@ -1173,9 +1174,7 @@ describe("handoff git bundle", () => {
       laneService,
       db: {
         getJson: <T>(key: string) => (kv.has(key) ? structuredClone(kv.get(key)) as T : null),
-        setJson: (key: string, value: unknown) => {
-          kv.set(key, structuredClone(value));
-        },
+        setJson: (key: string, value: unknown) => { kv.set(key, structuredClone(value)); },
       } as never,
       outboxDir: makeTempDir("ade-cm-outbox-"),
     });
@@ -1183,7 +1182,7 @@ describe("handoff git bundle", () => {
       store,
       runGit,
       laneService,
-      readComputerWork: async () => ({ ...others, keepComputer: () => { kept += 1; } }),
+      readComputerWork: async () => ({ ...others, stashes, keepComputer: () => { kept += 1; } }),
       listChatSessions: () => [],
       readLaneOrigin: () => null,
       localMachineKey: () => "source-machine",

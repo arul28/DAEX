@@ -259,7 +259,7 @@ describe("a wake update whose computer went to rest", () => {
         listInstances: async () => [{ id: ID, status: "running", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
         getInstance: async () => ({ id: ID, status: "running" }),
         billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
-        usage: async ({ from }: { from: string }) => ({ instances: from === "2026-12-22" ? [{ id: ID, awakeMinutes: 13 * 60, costMicros: 10_000 }] : [] }),
+        usage: async ({ from }: { from: string }) => ({ instances: from === "2026-12-22" ? [{ id: ID, awakeMinutes: 13 * 60, costMicros: 10_000, computeMicros: null, diskMicros: null }] : [] }),
       } as unknown as CloudProvider,
     });
     const day = () => env.DB.prepare("select metered_ms, free_ms, provider_minutes, corrected_milli from cloud_computer_days where day = '2026-12-22'").first();

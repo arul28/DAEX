@@ -4200,8 +4200,29 @@ export function getAppDefaultModelDescriptor(): ModelDescriptor | undefined {
  */
 export const FREE_MODEL_FALLBACK_DEFAULT_ID = "opencode/opencode/big-pickle";
 
+/**
+ * Live OpenCode Zen free model ids currently registered in the dynamic catalog,
+ * preferring active `*-free` models before legacy hardcoded aliases.
+ */
+export function getLiveOpenCodeZenFreeModelIds(): string[] {
+  const live = getDynamicOpenCodeModelDescriptors()
+    .filter((descriptor) => (
+      descriptor.openCodeProviderId === "opencode"
+      && typeof descriptor.openCodeModelId === "string"
+      && (descriptor.openCodeModelId.endsWith("-free") || descriptor.openCodeModelId === "big-pickle")
+    ))
+    .map((descriptor) => descriptor.id);
+  const suffixFree = live.filter((id) => id.endsWith("-free"));
+  const rest = live.filter((id) => !id.endsWith("-free"));
+  return [...new Set([...suffixFree, ...rest])];
+}
+
 export function getFreeModelDefaultIds(): string[] {
-  return activeFreeDefaults.length ? [...activeFreeDefaults] : [FREE_MODEL_FALLBACK_DEFAULT_ID];
+  const live = getLiveOpenCodeZenFreeModelIds();
+  if (activeFreeDefaults.length) {
+    return [...new Set([...activeFreeDefaults, ...live])];
+  }
+  return live.length ? [...new Set([...live, FREE_MODEL_FALLBACK_DEFAULT_ID])] : [FREE_MODEL_FALLBACK_DEFAULT_ID];
 }
 
 /**

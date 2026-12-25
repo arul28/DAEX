@@ -11,7 +11,9 @@ import { logCloud, type CloudEnv } from "./store";
  * so it records them, not the apps.
  *
  * Closed names and values only: no instance id, name, size in numbers, price,
- * message or Stripe id. The distinct id is the same account hash the apps
+ * message or Stripe id. A disk's size and what a day cost DAEX go as closed
+ * buckets (`cloudDiskBucket`, `cloudCostBucket`); the owner's exact numbers are
+ * in `cloud_account_days` (`costReport.ts`). The distinct id is the same account hash the apps
  * identify with, and `is_internal` marks DAEX's own accounts
  * (`sendAccountEvent`). The uuid comes from the account, the action, a key and a
  * time bucket, so a retry or a repeat inside the bucket stays one event.
@@ -43,7 +45,7 @@ export type CloudActionEvent = {
   comp?: boolean;
   /** Explicit person-property update (`cloud_comp`) on comp transitions (gift granted, revoked, expired, or replaced by Stripe). */
   setCompPerson?: boolean;
-  /** The computer's size in the main list; `other` for the other four. */
+  /** The computer's size in the main list; `other` for a size with no tier. */
   tier?: CloudTierId | "other" | null;
   refusal?: CloudRefusal;
   /** What was refused. */
@@ -207,9 +209,34 @@ export function cloudActionTracker(args: {
 /** Counts a day's power changes can reach; more reads as this many. */
 const DAY_COUNT_CAP = 1000;
 
-export type CloudDayCounts = { wakes: number; sleeps: number; stops: number; starts: number; computers: number };
+/** A disk's size, in the steps the idle cleanup treats alike (`CLOUD_IDLE_DISK_DAYS`; disks are multiples of 4 GB). */
+export type CloudDiskBucket = "none" | "0-20" | "24-40" | "44+";
+export const cloudDiskBucket = (gb: number): CloudDiskBucket => (gb > 40 ? "44+" : gb > 20 ? "24-40" : gb > 0 ? "0-20" : "none");
 
-/** One `ade_cloud_day` per account and UTC day, from the daily run: how often its computers woke and slept. */
+/** What a day cost DAEX, in dollars. */
+export type CloudCostBucket = "0" | "under_0.01" | "0.01-0.10" | "0.10-1" | "1+";
+export const cloudCostBucket = (micros: number): CloudCostBucket =>
+  (micros <= 0 ? "0" : micros < 10_000 ? "under_0.01" : micros < 100_000 ? "0.01-0.10" : micros < 1_000_000 ? "0.10-1" : "1+");
+
+/** The part of a day's cost that was the biggest. */
+type CloudCostDriver = "compute" | "disk" | "snapshots" | "phone" | "none";
+
+/** What the day's report found for the account (`cloud_account_days`); absent when the report didn't run. */
+export type CloudDayCost = { computeMicros: number; diskMicros: number; snapshotMicros: number; phoneMicros: number; unknownSnapshots: number; containers: number; vms: number };
+
+export type CloudDayCounts = { wakes: number; sleeps: number; stops: number; starts: number; computers: number; largestDiskGb: number; cost: CloudDayCost | null };
+
+function costDriverOf(cost: CloudDayCost): CloudCostDriver {
+  const parts: Array<[CloudCostDriver, number]> = [["compute", cost.computeMicros], ["disk", cost.diskMicros], ["snapshots", cost.snapshotMicros], ["phone", cost.phoneMicros]];
+  const [driver, micros] = parts.reduce((most, part) => (part[1] > most[1] ? part : most));
+  return micros > 0 ? driver : "none";
+}
+
+/**
+ * One `ade_cloud_day` per account and UTC day, from the daily run: how often
+ * its computers woke and slept, and what the day cost by kind. An account
+ * whose computers slept all day has one too: its disks cost all the same.
+ */
 export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, day: string, plan: CloudPlanId, counts: CloudDayCounts, comp = false): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const cap = (value: number) => Math.min(DAY_COUNT_CAP, Math.max(0, Math.floor(value)));
@@ -227,6 +254,17 @@ export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId
         stops: cap(counts.stops),
         starts: cap(counts.starts),
         computers: cap(counts.computers),
+        largest_disk: cloudDiskBucket(counts.largestDiskGb),
+        ...(counts.cost ? {
+          containers: cap(counts.cost.containers),
+          full_computers: cap(counts.cost.vms),
+          compute_cost: cloudCostBucket(counts.cost.computeMicros),
+          disk_cost: cloudCostBucket(counts.cost.diskMicros),
+          snapshot_cost: cloudCostBucket(counts.cost.snapshotMicros),
+          phone_cost: cloudCostBucket(counts.cost.phoneMicros),
+          cost_driver: costDriverOf(counts.cost),
+          unsized_snapshots: cap(counts.cost.unknownSnapshots),
+        } : {}),
         $geoip_disable: true,
       },
     });
@@ -472,6 +510,8 @@ export type CloudIdleCleanupEvent = {
   reason?: string;
   /** `kept`: how. */
   how?: "button" | "used" | "hours_back" | "scheduled";
+  /** `warned` and `deleted`: the computer's disk, which sets how many days it had. */
+  disk?: CloudDiskBucket;
 };
 
 /** One `ade_cloud_idle_cleanup` per account, step, computer (hashed into the uuid, never sent) and hour. */
@@ -490,6 +530,7 @@ export function captureCloudIdleCleanup(env: CloudEnv, waitUntil: CloudWaitUntil
         ...(event.comp ? { comp: true } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.how ? { how: event.how } : {}),
+        ...(event.disk ? { disk: event.disk } : {}),
         $geoip_disable: true,
       },
     });
