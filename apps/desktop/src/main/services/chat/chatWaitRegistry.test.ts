@@ -147,7 +147,8 @@ describe("chatWaitRegistry", () => {
     // The target starts its next turn before the caller reaches a boundary.
     summaries.set("worker", { status: "active" });
     callerMidTurn = false;
-    registry.signal("worker");
+    // The caller's own next event (its question answered, its turn over) is enough: no wait for the backstop.
+    registry.signal("caller");
     await vi.advanceTimersByTimeAsync(400);
 
     expect(sent).toHaveLength(1);
