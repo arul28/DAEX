@@ -31,6 +31,7 @@ import {
 } from "./customWebhookService";
 import { lowerCaseHeaders, queryRecord } from "./webhookRequest";
 import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
+import { workflowRunWaitFact } from "../../../shared/routineEventFilter";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -1444,17 +1445,43 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           : [name];
       };
       const signalWaits = (
+        githubEvent: string,
         mapped: ReturnType<typeof mapGithubWebhookToTrigger>,
         rawPayload: Record<string, unknown>,
         at: string,
       ): void => {
-        if (!mapped || !waits) return;
-        for (const name of waitRepoNames(mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined)) {
-          waits.signal({
-            event: mapped.triggerType, at, repo: name,
-            number: mapped.pr?.number ?? mapped.issue?.number,
-            targetBranch: mapped.targetBranch ?? undefined,
-          });
+        if (!waits) return;
+        if (mapped) {
+          for (const name of waitRepoNames(mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined)) {
+            waits.signal({
+              event: mapped.triggerType, at, repo: name,
+              number: mapped.pr?.number ?? mapped.issue?.number,
+              targetBranch: mapped.targetBranch ?? undefined,
+            });
+          }
+          return;
+        }
+        // `workflow_run` stays unmapped in `mapGithubWebhookToTrigger` so saved
+        // `github-webhook` rules keep firing; signal one-shot chat waits directly.
+        if (githubEvent === "workflow_run") {
+          const fact = workflowRunWaitFact(rawPayload);
+          if (!fact) return;
+          for (const name of waitRepoNames(fact.repo ?? readRepoName(rawPayload) ?? undefined)) {
+            waits.signal({
+              event: fact.type,
+              at,
+              repo: name,
+              runId: fact.runId,
+              runAttempt: fact.runAttempt,
+              workflowName: fact.workflowName ?? undefined,
+              workflowPath: fact.workflowPath ?? undefined,
+              branch: fact.branch ?? null,
+              sha: fact.sha ?? undefined,
+              conclusion: fact.conclusion ?? undefined,
+              headRepo: fact.headRepo ?? null,
+              htmlUrl: fact.htmlUrl,
+            });
+          }
         }
       };
       // A wait armed before the first drain may already have its event in the
@@ -1481,7 +1508,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           for (const event of page.events ?? []) {
             if (isRecord(event.payload)) {
               const githubEvent = typeof event.githubEvent === "string" ? event.githubEvent : "pull_request";
-              signalWaits(mapRelayEvent(githubEvent, event.payload), event.payload, String(event.createdAt));
+              signalWaits(githubEvent, mapRelayEvent(githubEvent, event.payload), event.payload, String(event.createdAt));
             }
             reachedHead ||= event.cursor === headCursor;
           }
@@ -1670,7 +1697,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
             ? mapRelayEvent(githubEvent, rawPayload)
             : null;
           try {
-            signalWaits(mapped, rawPayload, lastDeliveryAt);
+            if (isRecord(rawPayload)) signalWaits(githubEvent, mapped, rawPayload, lastDeliveryAt);
           } catch (error) {
             // Let saved rules see the page. Their event keys deduplicate
             // retries. Keep the cursor until the wait inbox accepts it too.

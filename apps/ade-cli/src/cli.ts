@@ -3830,7 +3830,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
-    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--run-id <id>] [--workflow <name|file>]
+                                   [--branch <branch>] [--sha <sha>] [--issue ENG-1] [--state Done]
                                    [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
                                                     Wake once via relay. webhook returns a private, single-use URL.
     $ daex chat events-list                         Supported one-time events
@@ -12517,7 +12518,19 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
   return trimmed;
 }
 
-const WAIT_VALUE_FLAGS = new Set(["--base", "--issue", "--state", "--prompt", "--title", "--timeout", "--numbers"]);
+const WAIT_VALUE_FLAGS = new Set([
+  "--base",
+  "--run-id",
+  "--workflow",
+  "--branch",
+  "--sha",
+  "--issue",
+  "--state",
+  "--prompt",
+  "--title",
+  "--timeout",
+  "--numbers",
+]);
 
 // Bind values before any readValue search. In particular a prompt equal to
 // "--base" or "--session" is data even when that flag is read first.
@@ -12538,13 +12551,26 @@ function eventWaitStep(args: string[], sessionId: string, event: string, targets
     if (!/^#?[1-9]\d*(,#?[1-9]\d*)*$/.test(numbers)) throw new CliUsageError("Use PR or issue numbers, e.g. 12,13.");
     input.numbers = numbers.split(",").map(n => Number(n.replace("#", "")));
   }
-  for (const [flag, key] of [["--base", "targetBranch"], ["--issue", "issue"], ["--state", "state"], ["--prompt", "prompt"], ["--title", "title"]] as const) {
+  for (const [flag, key] of [
+    ["--base", "targetBranch"],
+    ["--run-id", "runId"],
+    ["--workflow", "workflow"],
+    ["--branch", "branch"],
+    ["--sha", "sha"],
+    ["--issue", "issue"],
+    ["--state", "state"],
+    ["--prompt", "prompt"],
+    ["--title", "title"],
+  ] as const) {
     const value = readValue(args, [flag]);
     if (value != null) input[key] = value;
   }
   const timeout = readValue(args, ["--timeout"]);
   if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout, "--timeout");
   input.match = readFlag(args, ["--any"]) ? "any" : "all";
+  if (args.length > 0) {
+    throw new CliUsageError(`Unexpected argument for wait-event: ${args[0]}`);
+  }
   return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
 }
 
@@ -29568,6 +29594,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--until-iso",
   "--value",
   "--window-title",
+  "--workflow",
   "--workspace",
   "--workspace-id",
   "--workspace-root",

@@ -1,13 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { createEventWaitSchema } from "./eventWaitInput";
-import type { ChatEventWait, CreateEventWaitArgs } from "../../../shared/chatEventWait";
-import { routineEventType, type RoutineEventFilter } from "../../../shared/routineEventFilter";
+import type { ChatEventWait, CreateEventWaitArgs, MatchedWorkflowRun } from "../../../shared/chatEventWait";
+import {
+  normalizeWorkflowRunId,
+  normalizeWorkflowSha,
+  routineEventType,
+  workflowRunFilterHasSelector,
+  workflowRunMatchesFilter,
+  type RoutineEventFilter,
+} from "../../../shared/routineEventFilter";
 import type { AutomationWebhookEndpoint } from "../../../shared/types/automations";
 import { linearWaitFacts, type LinearAutomationDispatch } from "../automations/linearAutomationDispatch";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 
 const day = 86_400_000;
+const CLOCK_SKEW_SLACK_MS = 5_000;
 const active = "('waiting','ready','delivering')";
 export type WaitSignal = {
   event: string;
@@ -15,10 +23,42 @@ export type WaitSignal = {
   repo?: string;
   number?: number;
   targetBranch?: string;
+  runId?: string;
+  runAttempt?: number;
+  workflowName?: string;
+  workflowPath?: string;
+  branch?: string | null;
+  sha?: string;
+  conclusion?: string;
+  headRepo?: string | null;
+  htmlUrl?: string;
+  /** True when synthesized from a GitHub REST snapshot rather than a live relay webhook. */
+  fromRest?: boolean;
   issue?: string;
   identifier?: string;
   state?: string;
   hookId?: string;
+};
+
+export type WorkflowRunSnapshot = {
+  runId: string;
+  runAttempt: number;
+  status: string;
+  conclusion?: string | null;
+  workflowName?: string | null;
+  workflowPath?: string | null;
+  branch?: string | null;
+  sha?: string | null;
+  repo?: string | null;
+  headRepo?: string | null;
+  htmlUrl?: string;
+  updatedAt?: string | null;
+};
+
+export type WorkflowRunQuery = {
+  runId?: string;
+  sha?: string;
+  branch?: string;
 };
 
 type EndpointService = {
@@ -34,11 +74,17 @@ type WaitOwner = {
   assertActive?: () => void;
   // One initial read per PR closes the subscribe vs already-merged race.
   readPr?: (number: number) => Promise<{ merged: boolean; closed: boolean; targetBranch?: string }>;
+  /** Resolve a 7-39 character commit SHA prefix to a full 40-character lowercase SHA. */
+  resolveCommitSha?: (sha: string) => Promise<string>;
+  /** One initial REST read for workflow runs closes the subscribe vs already-completed race. */
+  readWorkflowRuns?: (query: WorkflowRunQuery) => Promise<WorkflowRunSnapshot[]>;
 };
 
 type Row = { payload: string };
 const decode = (row: Row) => JSON.parse(row.payload) as ChatEventWait;
 const same = (a?: string, b?: string) => Boolean(a && b && a.toLowerCase() === b.toLowerCase());
+const isHttpNotFound = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 404;
 
 /**
  * A durable inbox for one-shot conditions. Only the chat owner delivers. The
@@ -50,6 +96,7 @@ export function createChatEventWaitRegistry(deps: {
   projectId: string;
   logger: Logger;
   recoverPr?: (repo: string, number: number) => ReturnType<NonNullable<WaitOwner["readPr"]>>;
+  recoverWorkflowRuns?: (repo: string, query: WorkflowRunQuery) => Promise<WorkflowRunSnapshot[]>;
   changed: (sessionId: string) => void;
   deliver: (wait: ChatEventWait, recovering: boolean) => Promise<"delivered" | "deferred" | "cancelled" | "pending">;
 }) {
@@ -90,8 +137,13 @@ export function createChatEventWaitRegistry(deps: {
   const filters = (): RoutineEventFilter[] => rows("status='waiting'").flatMap((wait) => {
     const type = routineEventType(wait.event);
     if (!type || Date.parse(wait.expiresAt) <= Date.now()) return [];
+    if (type === "github.workflow_run_completed" && !workflowRunFilterHasSelector(wait)) return [];
     return [{
       type, repo: wait.repo, targetBranch: wait.targetBranch,
+      ...(wait.runId ? { runId: wait.runId } : {}),
+      ...(wait.workflow ? { workflow: wait.workflow } : {}),
+      ...(wait.branch ? { branch: wait.branch } : {}),
+      ...(wait.sha ? { sha: wait.sha } : {}),
       waitUntil: wait.expiresAt, linearIssue: wait.linearIssueId ?? wait.issue, linearState: wait.state,
       numbers: wait.numbers?.filter((n) => !wait.matched.includes(n)),
       ...(wait.hookId ? { webhook: { hookId: wait.hookId } } : {}),
@@ -264,13 +316,52 @@ export function createChatEventWaitRegistry(deps: {
     }
   };
 
+  const wasWorkflowRunAttemptDelivered = (
+    sessionId: string,
+    repo: string | undefined,
+    runId: string,
+    runAttempt: number,
+  ): boolean => {
+    const prior = rows(
+      "session_id=? and event='github.workflow_run_completed' and status in ('ready','delivering','delivered') and updated_at>=?",
+      [sessionId, String(Date.now() - 7 * day)],
+    );
+    return prior.some(w =>
+      (!repo || same(w.repo, repo))
+      && w.matchedRun?.runId === runId
+      && (w.matchedRun.runAttempt ?? 1) === runAttempt);
+  };
+
+  const snapshotToWorkflowSignal = (snapshot: WorkflowRunSnapshot, repo: string | undefined, fallbackAt: string): WaitSignal => {
+    const parsedUpdated = snapshot.updatedAt ? Date.parse(snapshot.updatedAt) : NaN;
+    return {
+      event: "github.workflow_run_completed",
+      at: Number.isFinite(parsedUpdated) ? new Date(parsedUpdated).toISOString() : fallbackAt,
+      repo: snapshot.repo ?? repo,
+      runId: snapshot.runId,
+      runAttempt: snapshot.runAttempt,
+      workflowName: snapshot.workflowName ?? undefined,
+      workflowPath: snapshot.workflowPath ?? undefined,
+      branch: snapshot.branch ?? null,
+      sha: snapshot.sha ?? undefined,
+      conclusion: snapshot.conclusion ?? undefined,
+      headRepo: snapshot.headRepo ?? null,
+      htmlUrl: snapshot.htmlUrl,
+      fromRest: true,
+    };
+  };
+
   function apply(wait: ChatEventWait, signal: WaitSignal, retryCoverage = true): boolean {
-    // A private URL cannot predate its wait. A numbered merge is
-    // permanent and would also satisfy the initial repository read.
-    const stateful = wait.event === "github.pr_merged" && wait.numbers?.length;
+    const isWorkflowRun = wait.event === "github.workflow_run_completed";
+    // A private URL cannot predate its wait. A numbered merge or a runId/sha
+    // workflow wait is stateful and would also satisfy an initial repository read.
+    const stateful = (wait.event === "github.pr_merged" && Boolean(wait.numbers?.length))
+      || (isWorkflowRun && Boolean(wait.runId || wait.sha));
     const occurred = Date.parse(signal.at);
+    const createdMs = Date.parse(wait.createdAt);
+    const minOccurred = signal.fromRest ? createdMs : createdMs - CLOCK_SKEW_SLACK_MS;
     if (wait.status !== "waiting" || wait.event !== signal.event
-      || (!wait.hookId && !stateful && occurred < Date.parse(wait.createdAt))
+      || (!wait.hookId && !stateful && occurred < minOccurred)
       || occurred >= Date.parse(wait.expiresAt)
       || (wait.repo && !same(wait.repo, signal.repo))
       || (wait.targetBranch && wait.targetBranch !== signal.targetBranch)
@@ -279,6 +370,45 @@ export function createChatEventWaitRegistry(deps: {
         : wait.issue && !same(wait.issue, signal.issue) && !same(wait.issue, signal.identifier))
       || (wait.state && !same(wait.state, signal.state))
       || (wait.hookId && wait.hookId !== signal.hookId)) return false;
+
+    if (isWorkflowRun) {
+      const normalizedRunId = normalizeWorkflowRunId(signal.runId);
+      if (!normalizedRunId) return false;
+      const runAttempt = typeof signal.runAttempt === "number" && Number.isSafeInteger(signal.runAttempt) && signal.runAttempt > 0
+        ? signal.runAttempt
+        : 1;
+      if (!workflowRunMatchesFilter(
+        { runId: wait.runId, workflow: wait.workflow, branch: wait.branch, sha: wait.sha, repo: wait.repo },
+        {
+          repo: signal.repo ?? wait.repo ?? null,
+          headRepo: signal.headRepo,
+          runId: normalizedRunId,
+          workflowName: signal.workflowName ?? null,
+          workflowPath: signal.workflowPath ?? null,
+          branch: signal.branch,
+          sha: signal.sha ?? null,
+          conclusion: signal.conclusion ?? null,
+        },
+      )) return false;
+      // Reject (runId, runAttempt) pairs already delivered to this chat (from either REST or relay),
+      // while allowing re-runs whose `run_attempt` increments.
+      if (wasWorkflowRunAttemptDelivered(wait.sessionId, wait.repo, normalizedRunId, runAttempt)) return false;
+      const matchedRun: MatchedWorkflowRun = {
+        runId: normalizedRunId,
+        runAttempt,
+        ...(signal.workflowName ? { workflowName: signal.workflowName } : {}),
+        ...(signal.workflowPath ? { workflowPath: signal.workflowPath } : {}),
+        ...(signal.branch ? { branch: signal.branch } : {}),
+        ...(signal.sha ? { sha: signal.sha } : {}),
+        ...(signal.conclusion ? { conclusion: signal.conclusion } : {}),
+        ...(signal.htmlUrl ? { htmlUrl: signal.htmlUrl } : {}),
+      };
+      if (change(wait, { ...wait, matchedRun, status: "ready", error: undefined })) return true;
+      const current = read(wait.id);
+      if (!current) return false;
+      return retryCoverage && current.error !== wait.error && apply(current, signal, false);
+    }
+
     const matched = [...wait.matched];
     if (wait.numbers && (!signal.number || !wait.numbers.includes(signal.number))) return false;
     if (signal.number) {
@@ -323,24 +453,60 @@ export function createChatEventWaitRegistry(deps: {
     const args = createEventWaitSchema.parse(input);
     const github = args.event.startsWith("github.");
     const pr = args.event.startsWith("github.pr_");
+    const workflowRun = args.event === "github.workflow_run_completed";
     const webhook = args.event === "webhook";
     if (stopped) throw new Error("This project is closing.");
     if (github && !owner.repo) throw new Error("This chat needs a connected GitHub repository.");
-    if (args.numbers && !github) throw new Error("Only GitHub events take numbers.");
+    if (args.numbers && (!github || workflowRun)) {
+      throw new Error(workflowRun ? "Use --run-id (not --numbers) with github.workflow_run_completed." : "Only GitHub events take numbers.");
+    }
     if (args.targetBranch && (!pr || args.event === "github.pr_commented")) throw new Error("This event has no target branch.");
+    if ((args.runId || args.workflow || args.branch || args.sha) && !workflowRun) {
+      throw new Error("Use --run-id, --workflow, --branch, or --sha with github.workflow_run_completed.");
+    }
+    if (workflowRun && !workflowRunFilterHasSelector(args)) {
+      throw new Error("github.workflow_run_completed requires at least one of --run-id, --workflow, --branch, or --sha.");
+    }
     if (args.issue && !/^linear\.(issue_|comment_created)/.test(args.event)) throw new Error("Use issue with Linear issue or comment events.");
     if (args.state && args.event !== "linear.issue_status_changed") throw new Error("Use state with linear.issue_status_changed.");
     if (webhook && !endpoints) throw new Error("Webhook endpoints are unavailable here.");
     const numbers = args.numbers && [...new Set(args.numbers)].sort((a, b) => a - b);
+    const runId = args.runId ? (normalizeWorkflowRunId(args.runId) ?? undefined) : undefined;
+    const workflow = args.workflow?.trim() || undefined;
+    const branch = args.branch?.trim() || undefined;
+    let sha: string | undefined;
+    if (args.sha) {
+      const normalizedFull = normalizeWorkflowSha(args.sha);
+      if (normalizedFull) {
+        sha = normalizedFull;
+      } else if (owner.resolveCommitSha) {
+        const resolved = await owner.resolveCommitSha(args.sha);
+        const checked = normalizeWorkflowSha(resolved);
+        if (!checked) throw new Error(`Could not resolve commit SHA '${args.sha}' to a full 40-character SHA.`);
+        sha = checked;
+      } else {
+        throw new Error("Pass a full 40-character commit SHA when commit resolution is unavailable.");
+      }
+    }
     const repo = github ? owner.repo : undefined;
     const summary = args.event.replace(/^github\./, "").replace(/^linear\./, "Linear ").replace(/^pr_/, "PR ").replaceAll("_", " ");
-    const title = args.title ?? [summary, numbers?.map(n => "#" + n).join(", "), args.issue, args.state, args.targetBranch].filter(Boolean).join(" · ");
-    const key = JSON.stringify([args.sessionId, args.event, repo, numbers, args.match, args.issue, args.state, args.targetBranch, args.prompt, title]);
+    const title = args.title ?? [
+      summary,
+      numbers?.map(n => "#" + n).join(", "),
+      runId ? `run #${runId}` : undefined,
+      workflow,
+      branch,
+      sha ? sha.slice(0, 7) : undefined,
+      args.issue,
+      args.state,
+      args.targetBranch,
+    ].filter(Boolean).join(" · ");
+    const key = JSON.stringify([args.sessionId, args.event, repo, numbers, args.match, args.issue, args.state, args.targetBranch, runId, workflow, branch, sha, args.prompt, title]);
     const creating = pending.get(key);
     if (creating) return creating;
     const create = async (): Promise<ChatEventWait & { webhookUrl?: string }> => {
       const existing = list({ sessionId: args.sessionId });
-      const duplicate = existing.find(w => JSON.stringify([w.sessionId, w.event, w.repo, w.numbers, w.match, w.issue, w.state, w.targetBranch, w.prompt, w.title]) === key);
+      const duplicate = existing.find(w => JSON.stringify([w.sessionId, w.event, w.repo, w.numbers, w.match, w.issue, w.state, w.targetBranch, w.runId, w.workflow, w.branch, w.sha, w.prompt, w.title]) === key);
       if (duplicate) {
         if (duplicate.hookId && duplicate.status === "waiting") {
           const endpoint = await endpoints?.getEndpoint?.(duplicate.hookId);
@@ -390,7 +556,7 @@ export function createChatEventWaitRegistry(deps: {
         throw error;
       }
       const wait: ChatEventWait = {
-        ...args, numbers, id: randomUUID(), title, sessionTitle: owner.title, repo,
+        ...args, numbers, runId, workflow, branch, sha, id: randomUUID(), title, sessionTitle: owner.title, repo,
         linearIssueId, hookId: endpoint?.hookId, status: "waiting", matched: [],
         createdAt: new Date(now).toISOString(), expiresAt: new Date(now + args.timeoutSeconds * 1000).toISOString(),
       };
@@ -444,6 +610,56 @@ export function createChatEventWaitRegistry(deps: {
           schedule(true);
         }
       }
+      if (workflowRun && owner.readWorkflowRuns && (runId || sha)) {
+        // Subscribe before the REST check so a concurrent webhook is never missed.
+        try {
+          const snapshots = await owner.readWorkflowRuns({ runId, sha, branch });
+          const latest = read(wait.id);
+          if (latest && latest.status === "waiting") {
+            let duplicateRunAttempt: { runId: string; runAttempt: number } | null = null;
+            for (const snapshot of snapshots) {
+              if (snapshot.status.toLowerCase() !== "completed") continue;
+              const sig = snapshotToWorkflowSignal(snapshot, repo, wait.createdAt);
+              const applied = apply(latest, sig);
+              if (applied) break;
+              if (
+                runId
+                && snapshot.runId === runId
+                && wasWorkflowRunAttemptDelivered(wait.sessionId, repo, snapshot.runId, snapshot.runAttempt)
+              ) {
+                duplicateRunAttempt = { runId: snapshot.runId, runAttempt: snapshot.runAttempt };
+              }
+            }
+            if (duplicateRunAttempt && read(wait.id)?.status === "waiting") {
+              const current = read(wait.id)!;
+              const msg = `Workflow run #${duplicateRunAttempt.runId} (attempt ${duplicateRunAttempt.runAttempt}) already woke this chat. Do not re-arm it until a new attempt starts.`;
+              change(current, { ...current, status: "failed", error: msg });
+              throw new Error(msg);
+            }
+          }
+        } catch (error) {
+          // A 404 for an explicit run ID or a duplicate-attempt guard fails fast;
+          // transient GitHub 403/429/5xx errors keep the healthy relay wait armed.
+          const current = read(wait.id);
+          if (current?.status === "failed") throw error;
+          if (runId && isHttpNotFound(error)) {
+            const msg = `Workflow run #${runId} was not found in ${repo}.`;
+            if (current?.status === "waiting") {
+              change(current, { ...current, status: "failed", error: msg });
+            }
+            throw new Error(msg);
+          }
+          deps.logger.warn("chat.event_wait_workflow_initial_read_failed", {
+            waitId: wait.id,
+            repo,
+            runId,
+            sha,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          schedule(true);
+        }
+      }
       return { ...(read(wait.id) ?? wait), ...(endpoint?.url ? { webhookUrl: endpoint.url } : {}) };
     };
     const task = create();
@@ -492,56 +708,107 @@ export function createChatEventWaitRegistry(deps: {
       }
     },
     hasActive: () => Boolean(db.get(`select 1 from chat_event_waits where project_id=? and status in ${active} limit 1`, [projectId])),
-    // Only on a relay retention gap. Share one snapshot per distinct PR.
+    // Only on a relay retention gap. Share one snapshot per distinct PR / workflow query.
     async reconcile(repo: string, cursor: string | null = null, createdBefore = Infinity) {
-      if (!deps.recoverPr || stopped) return;
-      const pending = rows("status='waiting' and event in ('github.pr_merged','github.pr_closed')")
-        // A current snapshot cannot prove the merge preceded a past
-        // deadline. Only timestamped relay deliveries can do that.
-        .filter(wait => same(wait.repo, repo) && Date.parse(wait.createdAt) < createdBefore && Date.parse(wait.expiresAt) > Date.now());
-      const numbers = new Set(pending.flatMap(wait => wait.numbers?.filter(n => !wait.matched.includes(n)) ?? []));
-      // Retry only unresolved reads for this gap. Never fail an "any"
-      // condition before checking its other candidates.
-      const pass = repair?.repo === repo && repair.cursor === cursor
-        ? repair
-        : { repo, cursor, attempts: 0, pending: numbers };
-      const failed = new Set<number>();
-      let cause: unknown;
-      for (const number of pass.pending) {
-        if (!numbers.has(number)) continue;
-        if (stopped) throw new Error("Event waits stopped during relay recovery.");
-        let snapshot;
-        try {
-          snapshot = await deps.recoverPr(repo, number);
-        } catch (error) {
-          failed.add(number);
-          cause = error;
-          continue;
+      if (stopped) return;
+      if (deps.recoverPr) {
+        const pending = rows("status='waiting' and event in ('github.pr_merged','github.pr_closed')")
+          // A current snapshot cannot prove the merge preceded a past
+          // deadline. Only timestamped relay deliveries can do that.
+          .filter(wait => same(wait.repo, repo) && Date.parse(wait.createdAt) < createdBefore && Date.parse(wait.expiresAt) > Date.now());
+        const numbers = new Set(pending.flatMap(wait => wait.numbers?.filter(n => !wait.matched.includes(n)) ?? []));
+        // Retry only unresolved reads for this gap. Never fail an "any"
+        // condition before checking its other candidates.
+        const pass = repair?.repo === repo && repair.cursor === cursor
+          ? repair
+          : { repo, cursor, attempts: 0, pending: numbers };
+        const failed = new Set<number>();
+        let cause: unknown;
+        for (const number of pass.pending) {
+          if (!numbers.has(number)) continue;
+          if (stopped) throw new Error("Event waits stopped during relay recovery.");
+          let snapshot;
+          try {
+            snapshot = await deps.recoverPr(repo, number);
+          } catch (error) {
+            failed.add(number);
+            cause = error;
+            continue;
+          }
+          if (!snapshot.closed && !snapshot.merged) continue;
+          const event = snapshot.merged ? "github.pr_merged" : "github.pr_closed";
+          for (const wait of pending) {
+            if (!wait.numbers?.includes(number)) continue;
+            const current = read(wait.id);
+            if (current && apply(current, { event, number, repo, targetBranch: snapshot.targetBranch, at: current.createdAt })) schedule(true);
+          }
         }
-        if (!snapshot.closed && !snapshot.merged) continue;
-        const event = snapshot.merged ? "github.pr_merged" : "github.pr_closed";
-        for (const wait of pending) {
-          if (!wait.numbers?.includes(number)) continue;
+        const retry = new Set<number>();
+        for (const wait of failed.size ? pending : []) {
           const current = read(wait.id);
-          if (current && apply(current, { event, number, repo, targetBranch: snapshot.targetBranch, at: current.createdAt })) schedule(true);
+          if (current?.status !== "waiting") continue;
+          const missing = current.numbers?.filter(n => failed.has(n) && !current.matched.includes(n));
+          if (!missing?.length) continue;
+          if (pass.attempts < 2) {
+            for (const n of missing) retry.add(n);
+          } else {
+            change(current, { ...current, status: "failed", error: `Could not verify PR #${missing[0]} after a relay gap. Check GitHub access and retry.` });
+          }
+        }
+        repair = undefined;
+        if (retry.size) {
+          repair = { repo, cursor, attempts: pass.attempts + 1, pending: retry };
+          throw cause;
         }
       }
-      const retry = new Set<number>();
-      for (const wait of failed.size ? pending : []) {
-        const current = read(wait.id);
-        if (current?.status !== "waiting") continue;
-        const missing = current.numbers?.filter(n => failed.has(n) && !current.matched.includes(n));
-        if (!missing?.length) continue;
-        if (pass.attempts < 2) {
-          for (const n of missing) retry.add(n);
-        } else {
-          change(current, { ...current, status: "failed", error: `Could not verify PR #${missing[0]} after a relay gap. Check GitHub access and retry.` });
+      if (deps.recoverWorkflowRuns) {
+        const pendingRuns = rows("status='waiting' and event='github.workflow_run_completed'")
+          .filter(wait => same(wait.repo, repo) && Date.parse(wait.createdAt) < createdBefore && Date.parse(wait.expiresAt) > Date.now());
+        if (pendingRuns.length > 0) {
+          // Deduplicate queries by (runId | sha | branch) so multiple waits share one REST read.
+          const queryGroups = new Map<string, { query: WorkflowRunQuery; waits: ChatEventWait[] }>();
+          for (const wait of pendingRuns) {
+            const query: WorkflowRunQuery = wait.runId
+              ? { runId: wait.runId }
+              : wait.sha
+                ? { sha: wait.sha, ...(wait.branch ? { branch: wait.branch } : {}) }
+                : wait.branch
+                  ? { branch: wait.branch }
+                  : {};
+            const groupKey = JSON.stringify(query);
+            const group = queryGroups.get(groupKey);
+            if (group) group.waits.push(wait);
+            else queryGroups.set(groupKey, { query, waits: [wait] });
+          }
+          for (const { query, waits: groupWaits } of queryGroups.values()) {
+            if (stopped) throw new Error("Event waits stopped during relay recovery.");
+            let snapshots: WorkflowRunSnapshot[];
+            try {
+              snapshots = await deps.recoverWorkflowRuns(repo, query);
+            } catch (error) {
+              deps.logger.warn("chat.event_wait_workflow_reconcile_failed", {
+                repo,
+                query,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              continue;
+            }
+            for (const wait of groupWaits) {
+              const current = read(wait.id);
+              if (!current || current.status !== "waiting") continue;
+              for (const snapshot of snapshots) {
+                if (snapshot.status.toLowerCase() !== "completed") continue;
+                // A REST snapshot without a parseable timestamp cannot prove it completed before expiry.
+                if (!snapshot.updatedAt || !Number.isFinite(Date.parse(snapshot.updatedAt))) continue;
+                const sig = snapshotToWorkflowSignal(snapshot, repo, snapshot.updatedAt);
+                if (apply(current, sig)) {
+                  schedule(true);
+                  break;
+                }
+              }
+            }
+          }
         }
-      }
-      repair = undefined;
-      if (retry.size) {
-        repair = { repo, cursor, attempts: pass.attempts + 1, pending: retry };
-        throw cause;
       }
     },
     signalLinear(dispatches: readonly LinearAutomationDispatch[], at: string) {

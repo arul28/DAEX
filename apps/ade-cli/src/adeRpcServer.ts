@@ -585,14 +585,19 @@ const EVENT_WAIT_ACTIONS = new Map([
 const TOOL_SPECS: ToolSpec[] = [
   {
     name: "waitForEvent",
-    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
+    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. For a GitHub Actions workflow run, use github.workflow_run_completed with runId or workflow/branch/sha. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
     inputSchema: {
       type: "object", required: ["event"], additionalProperties: false,
       properties: {
         event: { type: "string", enum: CHAT_WAIT_EVENTS },
         numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
         match: { type: "string", enum: ["all", "any"], default: "all" },
-        targetBranch: { type: "string" }, issue: { type: "string" }, state: { type: "string" },
+        targetBranch: { type: "string" },
+        runId: { type: "string" },
+        workflow: { type: "string" },
+        branch: { type: "string" },
+        sha: { type: "string" },
+        issue: { type: "string" }, state: { type: "string" },
         title: { type: "string" }, prompt: { type: "string" },
         timeoutSeconds: { type: "integer", minimum: 1, maximum: 604800 },
       },

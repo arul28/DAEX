@@ -207,4 +207,122 @@ describe("one-shot chat event delivery", () => {
     expect(registry.list()).toEqual([]);
     expect(deliver).not.toHaveBeenCalled();
   });
+
+  it("matches github.workflow_run_completed by runId/workflow/branch/sha, blocks fork/skipped/duplicate attempts, and reconciles gaps", async () => {
+    const fullSha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    const bigRunId = "51820141613";
+    // Validation contracts: requires >=1 selector and forbids PR numbers.
+    await expect(registry.arm({ sessionId: "chat", event: "github.workflow_run_completed" }, { repo })).rejects.toThrow(/requires at least one/i);
+    await expect(registry.arm({ sessionId: "chat", event: "github.workflow_run_completed", numbers: [12] }, { repo })).rejects.toThrow(/--run-id/i);
+
+    // 404 on explicit runId fails fast; transient 503 keeps the healthy relay wait armed.
+    await expect(registry.arm(
+      { sessionId: "chat", event: "github.workflow_run_completed", runId: bigRunId },
+      { repo, readWorkflowRuns: async () => { throw Object.assign(new Error("Not Found"), { status: 404 }); } },
+    )).rejects.toThrow(/not found/i);
+
+    const transientWait = await registry.arm(
+      { sessionId: "chat", event: "github.workflow_run_completed", runId: bigRunId },
+      { repo, readWorkflowRuns: async () => { throw Object.assign(new Error("Service Unavailable"), { status: 503 }); } },
+    );
+    expect(transientWait.status).toBe("waiting");
+    expect(registry.filters()).toEqual([expect.objectContaining({ type: "github.workflow_run_completed", runId: bigRunId })]);
+
+    // Wrong runId does not match; matching runId (even skipped when explicitly targeted) wakes once.
+    const nowIso = new Date().toISOString();
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: "99999999999", runAttempt: 1, workflowName: "CI", workflowPath: ".github/workflows/ci.yml",
+      branch: "main", sha: fullSha, conclusion: "success",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: bigRunId, runAttempt: 1, workflowName: "CI", workflowPath: ".github/workflows/ci.yml",
+      branch: "main", sha: fullSha, conclusion: "skipped", htmlUrl: "https://github.com/example/project/actions/runs/51820141613",
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(1);
+
+    // Re-arming the exact same already-delivered (runId, attempt 1) fails fast, whereas a rerun (attempt 2) wakes cleanly.
+    await expect(registry.arm(
+      { sessionId: "chat", event: "github.workflow_run_completed", runId: bigRunId },
+      {
+        repo,
+        readWorkflowRuns: async () => [{
+          runId: bigRunId, runAttempt: 1, status: "completed", conclusion: "skipped",
+          workflowName: "CI", workflowPath: ".github/workflows/ci.yml", branch: "main", sha: fullSha,
+          repo, headRepo: repo, updatedAt: nowIso,
+        }],
+      },
+    )).rejects.toThrow(/already woke this chat/i);
+
+    const rerunWait = await registry.arm(
+      { sessionId: "chat", event: "github.workflow_run_completed", runId: bigRunId },
+      {
+        repo,
+        readWorkflowRuns: async () => [{
+          runId: bigRunId, runAttempt: 2, status: "in_progress", conclusion: null,
+          workflowName: "CI", workflowPath: ".github/workflows/ci.yml", branch: "main", sha: fullSha,
+          repo, headRepo: repo, updatedAt: nowIso,
+        }],
+      },
+    );
+    expect(rerunWait.status).toBe("waiting");
+    // Stale relay duplicate of attempt 1 is rejected; attempt 2 wakes.
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: bigRunId, runAttempt: 1, workflowName: "CI", conclusion: "skipped",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: bigRunId, runAttempt: 2, workflowName: "CI", conclusion: "success",
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(2);
+
+    // Short SHA resolves to full 40-char SHA; workflow selector matches Windows paths & @ref; blocks fork/skipped/wrong-case branch.
+    const wfWait = await registry.arm(
+      { sessionId: "chat", event: "github.workflow_run_completed", workflow: ".github\\workflows\\ci.yml", branch: "main", sha: "A1B2C3D" },
+      { repo, resolveCommitSha: async () => fullSha },
+    );
+    expect(wfWait.sha).toBe(fullSha);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: "fork/project",
+      runId: "51820141614", runAttempt: 1, workflowName: "CI", workflowPath: ".github/workflows/ci.yml@refs/heads/main",
+      branch: "main", sha: fullSha, conclusion: "success",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: "51820141615", runAttempt: 1, workflowName: "CI", workflowPath: ".github/workflows/ci.yml",
+      branch: "Main", sha: fullSha, conclusion: "success",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: "51820141616", runAttempt: 1, workflowName: "CI", workflowPath: ".github/workflows/ci.yml",
+      branch: "main", sha: fullSha, conclusion: "skipped",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: nowIso, repo, headRepo: repo,
+      runId: "51820141617", runAttempt: 1, workflowName: "CI", workflowPath: ".github/workflows/ci.yml@refs/heads/main",
+      branch: "main", sha: fullSha, conclusion: "failure",
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(3);
+
+    // Relay gap reconciliation recovers missed completed workflow runs within deadline.
+    registry.dispose();
+    const recoverWorkflowRuns = vi.fn(async () => [{
+      runId: "51820141699", runAttempt: 1, status: "completed", conclusion: "success",
+      workflowName: "Release", workflowPath: ".github/workflows/release.yml",
+      branch: "main", sha: fullSha, repo, headRepo: repo,
+      updatedAt: new Date(Date.now() + 5_000).toISOString(),
+    }]);
+    registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver, recoverWorkflowRuns });
+    registry.start(null);
+    await registry.arm({ sessionId: "chat", event: "github.workflow_run_completed", workflow: "release.yml", branch: "main" }, { repo });
+    await registry.reconcile(repo);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoverWorkflowRuns).toHaveBeenCalledWith(repo, { branch: "main" });
+    expect(deliver).toHaveBeenCalledTimes(4);
+  });
 });

@@ -208,6 +208,25 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
       <dl>
         {wait.repo ? <Fact label="Repository">{wait.repo}</Fact> : null}
         {wait.targetBranch ? <Fact label="Target branch">{wait.targetBranch}</Fact> : null}
+        {wait.workflow ? <Fact label="Workflow">{wait.workflow}</Fact> : null}
+        {wait.runId ? <Fact label="Run ID">#{wait.runId}</Fact> : null}
+        {wait.branch ? <Fact label="Branch">{wait.branch}</Fact> : null}
+        {wait.sha ? <Fact label="Commit">{wait.sha.slice(0, 12)}</Fact> : null}
+        {wait.matchedRun ? (
+          <Fact label="Matched run">
+            {wait.matchedRun.htmlUrl && /^https:\/\/github\.com\//i.test(wait.matchedRun.htmlUrl) ? (
+              <button
+                type="button"
+                onClick={() => openExternalUrl(wait.matchedRun!.htmlUrl!)}
+                className="underline decoration-fg/30 underline-offset-2 hover:decoration-fg"
+              >
+                #{wait.matchedRun.runId}{wait.matchedRun.conclusion ? ` (${wait.matchedRun.conclusion})` : ""}
+              </button>
+            ) : (
+              `#${wait.matchedRun.runId}${wait.matchedRun.conclusion ? ` (${wait.matchedRun.conclusion})` : ""}`
+            )}
+          </Fact>
+        ) : null}
         {wait.issue ? <Fact label="Linear issue">{wait.issue}</Fact> : null}
         {wait.state ? <Fact label="New status">{wait.state}</Fact> : null}
         <Fact label="Set up">{formatDate(wait.createdAt)}</Fact>

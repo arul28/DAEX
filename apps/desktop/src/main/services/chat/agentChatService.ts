@@ -49,6 +49,8 @@ import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { restsOnRecoveredHistory, withImportedTurnBoundaries, withRecoveredHistoryEnd } from "../../../shared/importedTurnBoundaries";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
+import { normalizeWorkflowRunId, normalizeWorkflowSha } from "../../../shared/routineEventFilter";
+import type { WorkflowRunQuery, WorkflowRunSnapshot } from "./chatEventWaitRegistry";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import { compareTextInsensitive } from "../../../shared/formatting";
@@ -96313,6 +96315,122 @@ export function createAgentChatService(args: {
     return { merged: data.merged, closed: data.state === "closed", targetBranch: data.base.ref };
   };
 
+  type RestWorkflowRunPayload = {
+    id?: unknown;
+    run_attempt?: unknown;
+    status?: unknown;
+    conclusion?: unknown;
+    name?: unknown;
+    path?: unknown;
+    head_branch?: unknown;
+    head_sha?: unknown;
+    html_url?: unknown;
+    updated_at?: unknown;
+    repository?: { full_name?: unknown } | null;
+    head_repository?: { full_name?: unknown } | null;
+  };
+  const mapRestWorkflowRun = (run: RestWorkflowRunPayload, fallbackRepo: string): WorkflowRunSnapshot | null => {
+    const runId = normalizeWorkflowRunId(run.id);
+    if (!runId) return null;
+    const attemptRaw = run.run_attempt;
+    const runAttempt = typeof attemptRaw === "number" && Number.isSafeInteger(attemptRaw) && attemptRaw > 0 ? attemptRaw : 1;
+    return {
+      runId,
+      runAttempt,
+      status: typeof run.status === "string" ? run.status : "",
+      conclusion: typeof run.conclusion === "string" ? run.conclusion.toLowerCase() : null,
+      workflowName: typeof run.name === "string" && run.name.trim() ? run.name.trim() : null,
+      workflowPath: typeof run.path === "string" && run.path.trim() ? run.path.trim() : null,
+      branch: typeof run.head_branch === "string" && run.head_branch.trim() ? run.head_branch.trim() : null,
+      sha: normalizeWorkflowSha(run.head_sha),
+      repo: typeof run.repository?.full_name === "string" && run.repository.full_name.trim() ? run.repository.full_name.trim() : fallbackRepo,
+      headRepo: typeof run.head_repository?.full_name === "string" && run.head_repository.full_name.trim() ? run.head_repository.full_name.trim() : null,
+      htmlUrl: typeof run.html_url === "string" && /^https:\/\/github\.com\//i.test(run.html_url.trim()) ? run.html_url.trim() : undefined,
+      updatedAt: typeof run.updated_at === "string" ? run.updated_at : null,
+    };
+  };
+
+  const readEventWaitWorkflowRuns = async (fullName: string, query: WorkflowRunQuery): Promise<WorkflowRunSnapshot[]> => {
+    const repo = await githubService?.detectRepo?.();
+    if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
+      throw new Error("Connect this chat's GitHub repository.");
+    }
+    const repoFull = `${repo.owner}/${repo.name}`;
+    const base = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions/runs`;
+    if (query.runId) {
+      const { data } = await githubService.apiRequest<RestWorkflowRunPayload>({
+        method: "GET",
+        path: `${base}/${encodeURIComponent(query.runId)}`,
+        repo,
+      });
+      const mapped = mapRestWorkflowRun(data, repoFull);
+      return mapped ? [mapped] : [];
+    }
+    const { data } = await githubService.apiRequest<{ workflow_runs?: RestWorkflowRunPayload[] }>({
+      method: "GET",
+      path: base,
+      query: {
+        status: "completed",
+        per_page: 100,
+        ...(query.sha ? { head_sha: query.sha } : {}),
+        ...(query.branch ? { branch: query.branch } : {}),
+      },
+      repo,
+    });
+    const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+    return runs.map(run => mapRestWorkflowRun(run, repoFull)).filter((run): run is WorkflowRunSnapshot => run !== null);
+  };
+
+  const resolveLocalCommitSha = (cwd: string, shortSha: string): Promise<string | null> => new Promise((resolve) => {
+    const child = spawn("git", ["rev-parse", "--verify", "--end-of-options", `${shortSha}^{commit}`], {
+      cwd,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve(null);
+    }, 3_000);
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stdout.length < 128) stdout += chunk.toString();
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 ? normalizeWorkflowSha(stdout.trim()) : null);
+    });
+  });
+
+  const resolveEventWaitCommitSha = async (fullName: string, sha: string, cwd?: string): Promise<string> => {
+    const direct = normalizeWorkflowSha(sha);
+    if (direct) return direct;
+    const local = await resolveLocalCommitSha(cwd || projectRoot, sha);
+    if (local) return local;
+    const repo = await githubService?.detectRepo?.();
+    if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
+      throw new Error(`Could not resolve commit SHA '${sha}' to a full 40-character SHA.`);
+    }
+    try {
+      const { data } = await githubService.apiRequest<{ sha?: unknown }>({
+        method: "GET",
+        path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/commits/${encodeURIComponent(sha)}`,
+        repo,
+      });
+      const resolved = normalizeWorkflowSha(data?.sha);
+      if (resolved) return resolved;
+    } catch {
+      // Throw a crisp user-facing message below.
+    }
+    throw new Error(`Could not resolve commit SHA '${sha}' to an unambiguous 40-character commit in ${fullName}.`);
+  };
+
+  const formatWakeField = (value: string, maxChars = 120): string =>
+    JSON.stringify(value.replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars));
+
   const eventWaitApi: EventWaitApi = {
     async createEventWait(input) {
       const assertActive = () => {
@@ -96330,11 +96448,15 @@ export function createAgentChatService(args: {
       const github = input.event.startsWith("github.");
       if (github && delivery?.github.via !== "github-relay") throw new Error("Connect the GitHub relay for this project before waiting.");
       const repo = github ? await githubService?.detectRepo?.() : null;
+      const repoFull = repo ? `${repo.owner}/${repo.name}` : undefined;
+      const laneWorktree = row.laneId ? laneService.getLaneWorktreePath?.(row.laneId) : undefined;
       return automation.eventWaits.arm(input, {
         assertActive,
         title: row.title ?? undefined,
-        repo: repo ? `${repo.owner}/${repo.name}` : undefined,
-        readPr: repo ? number => readEventWaitPr(`${repo.owner}/${repo.name}`, number) : undefined,
+        repo: repoFull,
+        readPr: repoFull ? number => readEventWaitPr(repoFull, number) : undefined,
+        resolveCommitSha: repoFull ? sha => resolveEventWaitCommitSha(repoFull, sha, laneWorktree ?? undefined) : undefined,
+        readWorkflowRuns: repoFull ? query => readEventWaitWorkflowRuns(repoFull, query) : undefined,
       });
     },
     listEventWaits: (input) => getAutomationService?.()?.eventWaits?.list(input) ?? [],
@@ -96414,7 +96536,18 @@ export function createAgentChatService(args: {
       if (!current || current.archivedAt) return "cancelled";
       if (deferEventWait(sessionId)) return "deferred";
     }
-    const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
+    const workflowFacts = wait.matchedRun
+      ? [
+          `run #${wait.matchedRun.runId}`,
+          wait.matchedRun.runAttempt > 1 ? `attempt ${wait.matchedRun.runAttempt}` : null,
+          wait.matchedRun.workflowName ? `workflow=${formatWakeField(wait.matchedRun.workflowName)}` : null,
+          wait.matchedRun.conclusion ? `conclusion=${formatWakeField(wait.matchedRun.conclusion, 40)}` : null,
+          wait.matchedRun.branch ? `branch=${formatWakeField(wait.matchedRun.branch)}` : null,
+          wait.matchedRun.sha ? `sha=${wait.matchedRun.sha.slice(0, 12)}` : null,
+          wait.matchedRun.htmlUrl && /^https:\/\/github\.com\//i.test(wait.matchedRun.htmlUrl) ? wait.matchedRun.htmlUrl : null,
+        ]
+      : [];
+    const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), ...workflowFacts, wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
     const text = `Event wait satisfied: ${facts}. ${wait.prompt ?? wait.title}`;
     try {
       const result = await deliverWakeToSession({
@@ -104836,6 +104969,7 @@ export function createAgentChatService(args: {
         await cliCardInputs.respond({ sessionId: trimmedSessionId, itemId: card.itemId ?? card.requestId, decision: "cancel" }).catch(() => false);
       }
       cliLifecycle.archiveCli(existing);
+      getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
       releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");
       if (!movedAway) releaseCloudRunnersOfEndedChat(trimmedSessionId, "archived");
       return;
@@ -114629,6 +114763,7 @@ ${schedule.prompt}`
     ...eventWaitApi,
     notifyEventWaitChange: (sessionId: string) => emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", eventWaitsChanged: true }),
     readEventWaitPr,
+    readEventWaitWorkflowRuns,
     deliverEventWait,
     eventWaitFilters: () => getAutomationService?.()?.eventWaits?.filters() ?? [],
     armWait: chatWaitRegistry.arm,

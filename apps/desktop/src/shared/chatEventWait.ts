@@ -11,11 +11,26 @@ export type CreateEventWaitArgs = {
   numbers?: number[];
   match?: "all" | "any";
   targetBranch?: string;
+  runId?: string;
+  workflow?: string;
+  branch?: string;
+  sha?: string;
   issue?: string;
   state?: string;
   title?: string;
   prompt?: string;
   timeoutSeconds?: number;
+};
+
+export type MatchedWorkflowRun = {
+  runId: string;
+  runAttempt: number;
+  workflowName?: string;
+  workflowPath?: string;
+  branch?: string;
+  sha?: string;
+  conclusion?: string;
+  htmlUrl?: string;
 };
 
 export type ChatEventWait = CreateEventWaitArgs & {
@@ -27,6 +42,7 @@ export type ChatEventWait = CreateEventWaitArgs & {
   repo?: string;
   title: string;
   matched: number[];
+  matchedRun?: MatchedWorkflowRun;
   match: "all" | "any";
   status: "waiting" | "ready" | "delivering" | "delivered" | "expired" | "cancelled" | "failed";
   createdAt: string;
