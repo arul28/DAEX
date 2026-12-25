@@ -345,6 +345,7 @@ struct CtoFallbackChainEditor: View {
       }
       .listStyle(.insetGrouped)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Fallback chain")
       .navigationBarTitleDisplayMode(.inline)

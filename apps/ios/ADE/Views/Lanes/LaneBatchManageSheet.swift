@@ -231,6 +231,7 @@ struct LaneBatchManageSheet: View {
         }
         .padding(16)
       }
+      .scrollIndicators(.hidden)
       .adeScreenBackground()
       .adeNavigationGlass()
       .navigationTitle("Manage lanes")

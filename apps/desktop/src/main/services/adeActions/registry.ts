@@ -41,6 +41,7 @@ import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPart
 import { createHash } from "node:crypto";
 import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
 export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
+import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import { ingestSceneSnapshot } from "../scenes/sceneSnapshotIngest";
 import {
@@ -401,6 +402,7 @@ import { isCloudRunnerChatEnded } from "../adeCloud/cloudRunnerRelease";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
+import { ADE_CLOUD_HOME_DEVICE_ID, AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
 import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
 import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
@@ -566,6 +568,48 @@ async function requireAdeCloudHome(runtime: AdeRuntime): Promise<void> {
   if (!(await cloudAccessEnabled(cloudAccessDeps(runtime)))) throw new AdeExpectedError(ADE_CLOUD_HOME_UNAVAILABLE, "user");
 }
 
+async function saveAutomationDraftGuarded(
+  runtime: AdeRuntime,
+  plannerService: NonNullable<AdeRuntime["automationPlannerService"]>,
+  args: AutomationSaveDraftRequest,
+): Promise<AutomationSaveDraftResult> {
+  const draftHome = args?.draft?.home;
+  const toCloud = isAdeCloudHome(draftHome);
+  const existingId = typeof args?.draft?.id === "string" ? args.draft.id.trim() : "";
+  const snapshot = existingId ? runtime.projectConfigService?.get() : null;
+  const existingAutomations = snapshot?.effective?.automations ?? snapshot?.local?.automations ?? [];
+  const existing = existingId
+    ? existingAutomations.find((rule) => rule?.id === existingId) ?? null
+    : null;
+  const staysOnCloud = !draftHome && isAdeCloudHome(existing?.home);
+  if (toCloud || staysOnCloud) {
+    if (args?.savedBy === "agent") {
+      throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+    }
+    await requireAdeCloudHome(runtime);
+  }
+  return plannerService.saveDraft(args);
+}
+
+function buildAutomationPlannerDomainService(runtime: AdeRuntime): OpaqueService | null {
+  const plannerService = runtime.automationPlannerService;
+  if (!plannerService) return null;
+  return toService({
+    ...(typeof plannerService.parseNaturalLanguage === "function"
+      ? { parseNaturalLanguage: (req: Parameters<typeof plannerService.parseNaturalLanguage>[0]) => plannerService.parseNaturalLanguage(req) }
+      : {}),
+    ...(typeof plannerService.validateDraft === "function"
+      ? { validateDraft: (req: Parameters<typeof plannerService.validateDraft>[0]) => plannerService.validateDraft(req) }
+      : {}),
+    ...(typeof plannerService.simulate === "function"
+      ? { simulate: (req: Parameters<typeof plannerService.simulate>[0]) => plannerService.simulate(req) }
+      : {}),
+    ...(typeof plannerService.saveDraft === "function"
+      ? { saveDraft: (req: AutomationSaveDraftRequest) => saveAutomationDraftGuarded(runtime, plannerService, req) }
+      : {}),
+  });
+}
+
 function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainService | null {
   const automationService = runtime.automationService;
   const plannerService = runtime.automationPlannerService;
@@ -578,21 +622,14 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       if (!trimmed) return null;
       return projectConfigService.get().effective.automations.find((r) => r.id === trimmed) ?? null;
     },
-    saveRule: async (args) => {
-      if (args?.draft?.home === "ade-cloud") {
-        if (args.savedBy === "agent") {
-          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
-        }
-        await requireAdeCloudHome(runtime);
-      }
-      return plannerService.saveDraft(args);
-    },
+    saveRule: (args) => saveAutomationDraftGuarded(runtime, plannerService, args),
     deleteRule: ({ id }) => automationService.deleteRule({ id }),
     toggleRule: ({ id, enabled }) => automationService.toggle({ id, enabled }),
     setRunOn: async (args) => {
-      if (args?.cloud) {
+      const toCloud = Boolean(args?.cloud) || args?.deviceId?.trim() === ADE_CLOUD_HOME_DEVICE_ID;
+      if (toCloud) {
         if (args.savedBy === "agent") {
-          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
+          throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
         }
         await requireAdeCloudHome(runtime);
       }
@@ -6040,10 +6077,11 @@ function normalizeChatTarget(
   return "chat" in value && value.chat ? value : { chat: value as CloudCardChatService };
 }
 
-function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
+function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "sessionService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
   return runtime.agentChatService
     ? {
         chat: runtime.agentChatService,
+        sessions: runtime.sessionService ?? null,
         projectRoot: runtime.projectRoot ?? null,
         projectScoutId: runtime.projectScoutId ?? null,
         projectId: runtime.projectId ?? null,
@@ -6084,7 +6122,7 @@ async function requireChatHolding(
   return holder;
 }
 
-function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
+export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
   const local = localChatHolding(runtime);
   const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
   if (!localHasCards && !cloudCardChatLocator) return null;
@@ -6143,6 +6181,45 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
       return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
+    },
+    planWorkGroup: async (chatSessionId, { originUrl }) => {
+      const holder = await chatHolding(chatSessionId);
+      // Skip scopes with no project root; personal chat runtimes use a non-git
+      // state root and are excluded by the origin / same-project check below.
+      if (!holder?.projectRoot) return null;
+      const launchOrigin = originUrl ? normalizeGitRemoteIdentity(originUrl) : null;
+      const holderOriginRaw = readGitOriginUrl(holder.projectRoot);
+      const holderOrigin = holderOriginRaw ? normalizeGitRemoteIdentity(holderOriginRaw) : null;
+      if (launchOrigin && holderOrigin) {
+        if (holderOrigin !== launchOrigin) {
+          const userId = runtime.accountAuthService?.getStatus().userId ?? null;
+          const aliases = repositoryKeysOnThisComputer(`repo:${launchOrigin}`, userId)
+            .read.map((key) => key.replace(/^repo:/, ""));
+          if (!aliases.includes(holderOrigin)) return null;
+        }
+      } else if (launchOrigin && !holderOrigin) {
+        const sameId = Boolean(holder.projectId && runtime.projectId && holder.projectId === runtime.projectId);
+        const sameRoot = Boolean(runtime.projectRoot && (
+          process.platform === "win32"
+            ? path.resolve(holder.projectRoot).toLowerCase() === path.resolve(runtime.projectRoot).toLowerCase()
+            : path.resolve(holder.projectRoot) === path.resolve(runtime.projectRoot)
+        ));
+        if (!sameId && !sameRoot) return null;
+      }
+      if (typeof holder.chat.planWorkGroupForRemoteChild === "function") {
+        return holder.chat.planWorkGroupForRemoteChild(chatSessionId);
+      }
+      const existingGroup = holder.sessions?.get(chatSessionId)?.workGroup ?? null;
+      return existingGroup ? { group: existingGroup, createdForParent: false } : null;
+    },
+    setParentWorkGroup: async (chatSessionId, group) => {
+      const holder = await chatHolding(chatSessionId);
+      const sessions = holder?.sessions ?? null;
+      if (!sessions) return;
+      const row = sessions.get(chatSessionId);
+      if (row && !row.workGroup && !sessions.isManuallyUngrouped?.(chatSessionId)) {
+        sessions.setWorkGroup(chatSessionId, group);
+      }
     },
     ...(typeof local?.chat.emitAdeCard === "function" || cloudCardChatLocator
       ? {
@@ -7362,7 +7439,7 @@ export function getAdeActionDomainServices(
     keybindings: () => toService(runtime.keybindingsService),
     ai: () => toService(buildAiDomainService(runtime)),
     onboarding: () => toService(runtime.onboardingService),
-    automation_planner: () => automationsEnabled ? toService(runtime.automationPlannerService) : null,
+    automation_planner: () => automationsEnabled ? buildAutomationPlannerDomainService(runtime) : null,
     cto_state: () => toService(buildCtoStateDomainService(runtime)),
     cto_memory: () => toService(buildCtoMemoryDomainService(runtime)),
     bots: () => buildBotsDomainService(runtime),

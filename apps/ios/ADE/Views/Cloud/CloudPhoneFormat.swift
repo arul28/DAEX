@@ -160,29 +160,48 @@ func cloudIdleCleanupWhen(_ deletesAt: Double, now: Double) -> String {
   "deleted \(cloudInHowLong(deletesAt, now: now))"
 }
 
-/// One idle cleanup notice on the phone, in the desktop's words, with how to
-/// keep it: a message in the lane, or "Keep it" on the computer's page.
-func cloudIdleCleanupMessage(_ entry: CloudPhoneAccount.IdleCleanup, now: Double) -> String {
-  let subject = entry.laneName.map { $0.isEmpty ? entry.displayName : "\($0)'s computer" } ?? entry.displayName
-  // A kept computer has its own card (`CloudIdleHeldWords`); as one line, its two sentences.
-  if let held = CloudIdleHeldWords(entry, now: now) { return "\(held.title) \(held.action)" }
-  let save = entry.laneName != nil
-    ? "Its work that isn't on GitHub is saved in \(Brand.cloudName), and the lane and its chats stay."
-    : "Its work that isn't on GitHub is saved in \(Brand.cloudName) first."
-  let ignored = cloudIgnoredFilesShort(entry.ignoredFiles)
-  return "\(subject) will be \(cloudIdleCleanupWhen(entry.deletesAt, now: now)), on \(cloudDate(entry.deletesAt)), because it isn't used. \(save)\(ignored) To keep it, send a message in the lane, or choose Keep it on its computer's page."
-}
+/// A computer the idle cleanup is about to delete, in the desktop's words
+/// (`CloudIdleDeletingBanner`): what goes and when, why, and what is kept and
+/// what isn't. Nil for a computer it kept (`CloudIdleHeldWords`).
+struct CloudIdleDeletingWords: Equatable {
+  /// "pricing-page's computer", or the computer's name with no lane.
+  let subject: String
+  /// "in 1 day": the part of the title to see.
+  let time: String
+  let why: String
+  let kept: String
+  /// What the delete loses, a line each. Empty once every lane was read and none held an ignored file.
+  let lost: [String]
 
-/// The ignored files a delete loses, in one short sentence (with a leading space), or "" when none were found.
-func cloudIgnoredFilesShort(_ ignored: CloudPhoneAccount.IdleCleanup.IgnoredFiles?) -> String {
-  guard let ignored else { return " Files git ignores, such as .env, aren't saved." }
-  let list = cloudIgnoredFilesList(ignored)
-  if ignored.incomplete == true {
-    guard let list else { return " \(Brand.name) couldn't read every lane to see which files git ignores, such as .env; those aren't saved." }
-    return " Files git ignores aren't saved, so these won't be kept: \(list). \(Brand.name) couldn't read every lane, so there may be more."
+  init?(_ entry: CloudPhoneAccount.IdleCleanup, now: Double) {
+    guard entry.held == nil else { return nil }
+    let laneName = entry.laneName.flatMap { nonEmptyTrimmed($0) }
+    subject = laneName.map { "\($0)'s computer" } ?? entry.displayName
+    time = cloudInHowLong(entry.deletesAt, now: now)
+    let date = cloudDate(entry.deletesAt)
+    let rule = entry.idleDays.map {
+      "Computers\(entry.usualDays != nil ? " with a disk this size" : "") go after \($0) days unused, so this one goes on \(date)."
+    } ?? "It isn't used, so it goes on \(date)."
+    why = entry.timersDontCount == true ? "\(rule) On Free, schedules don't count as use." : rule
+    kept = laneName != nil
+      ? "The lane, its chats, and its work that isn't on GitHub"
+      : "Its work that isn't on GitHub"
+    var lost: [String] = []
+    if let ignored = entry.ignoredFiles {
+      if let list = cloudIgnoredFilesList(ignored) {
+        lost.append("\(list) (git ignores \(ignored.paths.count + ignored.more == 1 ? "it" : "them"))")
+      } else if ignored.incomplete == true {
+        lost.append("Files git ignores, such as .env")
+      }
+      if ignored.incomplete == true { lost.append("There may be more: \(Brand.name) couldn't read every lane.") }
+    } else {
+      lost.append("Files git ignores, such as .env")
+    }
+    if laneName != nil, entry.bigDiskGb != nil {
+      lost.append("Anything outside the lane's folder, such as Docker volumes and virtual machines")
+    }
+    self.lost = lost
   }
-  guard let list else { return "" }
-  return " Files git ignores aren't saved, so these won't be kept: \(list)."
 }
 
 /// The files git ignores as a list (`ignoredFilesList`): ".env, data.db and 3

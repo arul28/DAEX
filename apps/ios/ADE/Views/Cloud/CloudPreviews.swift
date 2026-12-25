@@ -14,6 +14,7 @@ import SwiftUI
 /// - `duo-providers-cloud`: Settings › Providers with ADE Cloud as the place;
 /// - `duo-provider-signin`: the sign-in sheet at its approve step;
 /// - `duo-cloud-tier-request`: an agent's size request in its chat, with its buttons;
+/// - `duo-cloud-idle`: a computer that is deleted soon because nobody uses it.
 /// - `duo-cloud-held-<kind>[-why|-nolane|-machine|-old]`: a computer the idle
 ///   cleanup kept (ADE-223), see `idleHeldView`.
 /// - `duo-cloud-mac`: the page with the DAEX Cloud Mac offered and a Mac lane in
@@ -53,6 +54,7 @@ enum CloudPreviews {
     if name.hasPrefix("duo-cloud-cards-") { return AnyView(WorkPromptCardsFixture(set: String(name.dropFirst("duo-cloud-cards-".count)))) }
     if name.hasPrefix("duo-cloud-v3-") { return pricingV3View(name) }
     if name.hasPrefix("duo-cloud-held-") { return idleHeldView(name) }
+    if name == "duo-cloud-idle" { return idleDeletingView() }
     if name.hasPrefix("duo-cloud-promo-") { return promoView(name) }
     guard names.contains(name) else { return nil }
     let sync = SyncService.shared ?? SyncService()
@@ -456,6 +458,26 @@ enum CloudPreviews {
     default:
       return AnyView(NavigationStack { CloudDashboardScreen(store: store, onClose: nil, pushes: true) })
     }
+  }
+
+  /// The DAEX Cloud page with one Free computer the idle cleanup deletes tomorrow.
+  @MainActor private static func idleDeletingView() -> AnyView? {
+    let entry: [String: Any] = [
+      "instanceId": "a9x7c6v5b4", "name": "\(Brand.cloudName) computer", "laneName": "perf-pass-lanes-tab",
+      "deletesAt": nowMs + 23 * 3_600_000, "idleDays": 3, "timersDontCount": true,
+      "ignoredFiles": ["paths": [".env", ".env.local", "prisma/dev.db"], "more": 2, "rebuildable": 1, "incomplete": false] as [String: Any],
+    ]
+    guard let entryData = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]),
+          let entryJSON = String(data: entryData, encoding: .utf8) else { return nil }
+    let json = listJSON().replacingOccurrences(of: #""dueForDeletion":[]"#, with: #""dueForDeletion":[\#(entryJSON)]"#)
+    guard let list = try? JSONDecoder().decode(CloudPhoneList.self, from: Data(json.utf8)) else { return nil }
+    let store = CloudPaneStore(syncService: SyncService.shared ?? SyncService(), fixtureList: list, alwaysAllow: [], signIns: signInsFixture(), now: fixtureNow)
+    return AnyView(NavigationStack {
+      ScrollView { CloudNotices(store: store).padding(16) }
+        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .navigationTitle(Brand.cloudName)
+        .navigationBarTitleDisplayMode(.inline)
+    })
   }
 
   // MARK: A computer the idle cleanup kept (ADE-223)

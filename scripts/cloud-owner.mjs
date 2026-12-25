@@ -77,6 +77,7 @@ Switches:
                                          gravity_inference off|testers|all (ADE Free Models),
                                          free_models_fallback off|on|only (their paid fallback; only: it first),
                                          free_models_fallback_daily_usd 20|5|10|40|80 (emails you past it a UTC day, stops nobody),
+                                         free_models_fallback_hard_daily_usd 40|20|50|80|100|200|500 (the most DAEX's own key spends a UTC day, every account together),
                                          free_models_fallback_account_daily_usd 3|1|2|5|10|20 (100% of one account's daily bar),
                                          free_models_gravity_weight_pct 10|0|5|20 (how much of a Gravity call's cost the bar takes),
                                          free_models_own_key off|testers|all (GPT-6.1 Terra and GPT-6.2 Sol),
@@ -245,7 +246,7 @@ function printAccount({ account, warnings = [] }) {
   // An older server answers no `freeModels`.
   if (account.freeModels) {
     const fm = account.freeModels;
-    lines.push(`  Free models: switch ${fm.mode} · ${fm.locked ? `locked (${fm.locked})` : "unlocked"} · ${fm.throttle ?? "running"} · ${fm.callsSinceCard} calls, ${fm.inputTokensSinceCard} input tokens since the last card request`);
+    lines.push(`  Free models: switch ${fm.mode} · ${fm.locked ? `locked (${fm.locked})` : "unlocked"} · ${fm.throttle ?? "running"} · ${fm.callsSinceCard} calls, ${fm.inputTokensSinceCard} input tokens since the last card request · $${((fm.ownKeyMicrosNoCard ?? 0) / 1e6).toFixed(2)} on DAEX's own key with no ad asked for · ${fm.noAdTurns ?? 0} turns in a row with no ad`);
   }
   if (account.log.length) {
     lines.push("  Changes:");

@@ -281,6 +281,7 @@ struct CloudComputerLimitSheet: View {
         .padding(16)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
       }
+      .scrollIndicators(.hidden)
       // A picked way's step opens below the tiles: bring it up so its button shows.
       .onChange(of: way) { _, picked in
         guard picked != nil else { return }

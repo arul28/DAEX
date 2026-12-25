@@ -5029,106 +5029,11 @@ button, [role="button"] {
 }
 
 .ade-settings-section-action:focus-visible,
-.ade-theme-mode-option:focus-visible,
 .ade-swatch-half:focus-visible,
 .ade-swatch-single:focus-visible,
 .ade-swatch-name:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 2px;
-}
-
-/* The theme stage: the active theme large on the left, its spec sheet on the
-   right. */
-.ade-theme-stage {
-  display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  border-radius: var(--radius-xl);
-  border: 1px solid color-mix(in srgb, var(--color-border) 70%, transparent);
-  background: color-mix(in srgb, var(--color-card) 55%, var(--color-bg) 45%);
-  overflow: hidden;
-}
-
-.ade-theme-stage-canvas {
-  padding: 22px;
-  border-right: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
-  transition: background 300ms ease;
-}
-
-.ade-theme-stage-preview {
-  border-radius: 10px;
-  box-shadow: 0 24px 48px -28px rgba(0, 0, 0, 0.7);
-  animation: ade-theme-stage-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-@keyframes ade-theme-stage-in {
-  from { opacity: 0; transform: translateY(4px) scale(0.99); }
-  to { opacity: 1; transform: none; }
-}
-
-.ade-theme-stage-spec {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 18px;
-  padding: 22px 22px 20px;
-}
-
-.ade-theme-chip {
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 14%, transparent);
-}
-
-.ade-theme-mode {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
-}
-
-.ade-theme-mode-option {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 28px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-muted-fg);
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
-}
-
-.ade-theme-mode-option:hover {
-  color: var(--color-fg);
-}
-
-.ade-theme-mode-option[aria-checked="true"] {
-  background: var(--color-card);
-  color: var(--color-fg);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 0 0 1px color-mix(in srgb, var(--color-border) 80%, transparent);
-}
-
-/* A short label for one non-colour part of a theme (corners, depth, type). */
-.ade-theme-tag {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: var(--radius-full);
-  font-family: var(--font-sans);
-  font-size: 10.5px;
-  letter-spacing: 0.01em;
-  color: var(--color-muted-fg);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-border) 80%, transparent);
 }
 
 /* The theme search field above the gallery. */
@@ -5285,23 +5190,11 @@ button, [role="button"] {
 @media (prefers-reduced-motion: reduce) {
   .ade-swatch,
   .ade-swatch-tile:hover .ade-swatch,
-  .ade-theme-stage-canvas,
-  .ade-theme-stage-preview,
   .ade-settings-slider::-webkit-slider-thumb,
   .ade-settings-slider:hover::-webkit-slider-thumb {
     transition: none;
     transform: none;
     animation: none;
-  }
-}
-
-@media (max-width: 900px) {
-  .ade-theme-stage {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .ade-theme-stage-canvas {
-    border-right: none;
-    border-bottom: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
   }
 }
 
@@ -5464,14 +5357,6 @@ button, [role="button"] {
 .ade-settings-slider:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 4px;
-}
-
-@container settings-column (min-width: 1000px) {
-  /* The gallery is long, so the stage stays in view while you browse it. */
-  .ade-theme-stage {
-    position: sticky;
-    top: 8px;
-  }
 }
 
 .ade-settings-time {

@@ -9,6 +9,7 @@ import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFr
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
 import { noteFreeModelLaunch } from "./freeModels";
+import { noteUsed } from "./timerIdle";
 import { captureCloudSignInStep, type CloudSignInStep, type CloudWaitUntil } from "./analytics";
 import { chargeSignInWait, openSignInFreeWait, signInChargeOf, signInChargedEndNoteOf, signInClientOf, signInEndNoteOf } from "./signInWait";
 import { trustedHttpsOrigin } from "../trustedOrigin";
@@ -1848,6 +1849,8 @@ async function liveBotLaunchAnswer(
       }
       const refused = await deps.wakeComputer(computer, wakeOptions);
       if (refused) return refused;
+    } else {
+      await noteUsed(env, computer.instance_id);
     }
     const made = await env.DB.prepare("select * from cloud_launches where user_id = ? and instance_id = ? and kind = 'bot' order by created_at desc limit 1")
       .bind(userId, computer.instance_id).first<LaunchRow>();

@@ -112,6 +112,7 @@ struct LinearIssueListScreen: View {
     .listSectionSpacing(.compact)
     .environment(\.defaultMinListRowHeight, 0)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .refreshable { await store.reload() }
   }

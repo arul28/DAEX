@@ -667,6 +667,7 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
         branch: box?.lane ? `ade/${box.lane.laneName}` : null,
         warnedAt: now - DAY,
         idleDays: entry.days,
+        timersDontCount: fix.planId === "free",
         ignoredFiles: entry.ignored,
         held: entry.held ? { at: now - 2 * HOUR, reason: entry.held, kind: idleHeldKindOf(entry.held) } : null,
       };
