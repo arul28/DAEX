@@ -150,12 +150,13 @@ export async function parkHold(env: GravityEnv, hold: AllowanceHold, alias: stri
     .bind(Math.max(0, Math.ceil(guessMicros)), alias, generationId, now, hold.id).run();
 }
 
-/** The parked holds, oldest first, those stopped before `lateBefore` last (the upstream can't say what they cost): one indexed read when there are none. */
-export async function parkedHolds(env: GravityEnv, lateBefore: number, limit: number): Promise<ParkedHold[]> {
+/** The next parked holds to look up, the longest unchecked first, so ones the upstream can't answer for never hold up the rest: one indexed read when there are none. */
+export async function takeParkedHolds(env: GravityEnv, now: number, limit: number): Promise<ParkedHold[]> {
   return (await env.DB.prepare(`
-    select id, day, user_id as userId, micros, alias, generation_id as generationId, stopped_at as stoppedAt
-    from cloud_free_model_holds where stopped_at is not null order by stopped_at < ?, stopped_at limit ?
-  `).bind(lateBefore, limit).all<ParkedHold>()).results ?? [];
+    update cloud_free_model_holds set checked_at = ?
+    where id in (select id from cloud_free_model_holds where stopped_at is not null order by coalesce(checked_at, 0), stopped_at limit ?)
+    returning id, day, user_id as userId, micros, alias, generation_id as generationId, stopped_at as stoppedAt
+  `).bind(now, limit).all<ParkedHold>()).results ?? [];
 }
 
 /** SQL: the account a charge goes to (?2, or for every account `ALL`). With a hold, whose it is now: an account deleted while its call ran left it under its hash. */
@@ -190,7 +191,7 @@ export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: st
     spendStatement(env, hold.day, ALL, micros, 0, 1, hold.id),
     modelStatement(env, hold.day, hold.userId, alias, micros, hold.id),
     modelStatement(env, hold.day, ALL, alias, micros, hold.id),
-    meterOwnKeyStatement(env, hold.userId, micros, hold.id, now),
+    meterOwnKeyStatement(env, hold.userId, micros, hold.id),
     ...spendStatements(env, hold.userId, "free_models", micros, now, undefined,
       { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, hold.userId] }),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),

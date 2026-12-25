@@ -386,11 +386,10 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   if (!chatId || !isChatId(chatId) || !device) return badRequest("Name the chat and the device.");
   const ip = clientIp(request);
   if (!ip || !(await inferenceReaches(env, userId, await inferenceSwitch(env)))) return json({ ok: false });
-  if (await fromOwnComputer(env, userId, request, now)) return json({ ok: false });
   const who = sponsoredRequester(request);
-  // A browser's Global Privacy Control from the US opts the whole account out (and clears every record).
+  // A browser's Global Privacy Control from the US opts the whole account out (and clears every record), from any network: an opt-out is taken from anywhere.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  if (!freeYesHolds(consent, who)) return json({ ok: false });
+  if (!freeYesHolds(consent, who) || await fromOwnComputer(env, userId, request, now)) return json({ ok: false });
   // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
   await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at)

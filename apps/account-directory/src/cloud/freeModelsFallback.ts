@@ -1,7 +1,7 @@
 import type { AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
-import { barReportLine, holdAllowance, isHold, parkHold, parkedHolds, releaseHold, settleHold, usdMicros, type AllowanceHold, type HoldCost, type HoldRefusal } from "./freeModelsBar";
+import { barReportLine, holdAllowance, isHold, parkHold, releaseHold, settleHold, takeParkedHolds, usdMicros, type AllowanceHold, type HoldCost, type HoldRefusal } from "./freeModelsBar";
 import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
 import { fallbackMode } from "./sponsoredSwitch";
@@ -230,7 +230,7 @@ async function billedMicros(env: GravityEnv, generationId: string | null): Promi
  */
 export async function settleStoppedCalls(env: GravityEnv, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   if (!keySet(env)) return;
-  const parked = await parkedHolds(env, now - RECORD_WAIT_MS, RECORDS_PER_TICK);
+  const parked = await takeParkedHolds(env, now, RECORDS_PER_TICK);
   if (!parked.length) return;
   const settings = await readCloudSettings(env);
   let unread = 0;

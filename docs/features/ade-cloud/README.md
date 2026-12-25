@@ -1559,7 +1559,8 @@ the only caller of `inference.trygravity.ai`.
   country, only while the yes holds). A yes (403 `free_models_consent`) and an
   open chat (`ok: false`) are not taken from the network of the account's own
   cloud computers (`cloudNetworkOf`), which would make every computer a viewer
-  in the US; a no is, and the server's own `launch:` record is not a request.
+  in the US; a no is, a browser's Global Privacy Control too, and the server's
+  own `launch:` record is not a request.
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
@@ -1652,9 +1653,9 @@ the only caller of `inference.trygravity.ai`.
   asks for an ad with every turn. DAEX's own money has its own, lower lines:
   $0.50 on DAEX's key with no card request slows the account, $1.00 pauses it
   (`own_key_micros`, the settled cost of each call), and both hold Terra and
-  Sol like every other model. A card request covers what the key spends in the
-  half hour after it (`card_at`, `CARD_COVERS_MS`): one long reply can cost more
-  than a dollar, and it did ask for its ad. The account state's `freeModels.throttle`
+  Sol like every other model. A card request covers the key's calls that start in
+  the half hour after it (`card_at`, `CARD_COVERS_MS`), whenever their cost comes:
+  one long reply can cost more than a dollar, and it did ask for its ad. The account state's `freeModels.throttle`
   says `slowed` or `paused`. The daily report counts accounts slowed and
   paused (`fm_slowed`, `fm_paused`, once a stretch).
 - **No ad to show, no own-key model** (`no_fill_streak`, `noAdsHere`). Terra
@@ -1844,9 +1845,11 @@ the only caller of `inference.trygravity.ai`.
   later (measured 2026-12-15), and one still missing after 10 minutes was never
   billed and costs nothing. With no id of the answer, or no reply about it for
   10 minutes, the bill is unknown: the hold keeps its whole room in that day of
-  every account, is read again each minute, and only once the day is over counts
+  every account, and only once the day is over counts
   as its estimated input and the text streamed back (content, reasoning, tool
-  calls). A call OpenRouter
+  calls). Each minute reads 50, the longest unread first (`checked_at`), so ones
+  OpenRouter can't answer for never hold up the rest. A cost that comes after the
+  day's report goes into that day at the next one (`runDailyCostReport`). A call OpenRouter
   refused, or a stream that broke before its answer began, gives its hold
   back; a plain call whose answer was lost (the connection broke, or its
   body couldn't be read) keeps it, since its work may have been done,

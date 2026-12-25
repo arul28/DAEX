@@ -18,7 +18,7 @@ import { clientPrefixHash } from "./unverifiedBackstop";
  * strangers, and blocking one would cut off all of them.
  */
 
-/** A network already noted this recently isn't written again. */
+/** The network the account was last on, noted this recently, isn't written again. */
 const REWRITE_AFTER_MS = 60 * 60_000;
 
 /** Never fails the request it is read from. */
@@ -30,6 +30,7 @@ export async function noteFreeNetwork(env: GravityEnv, request: Request, account
     await env.DB.prepare(`
       insert into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at) values (?, ?, ?)
       on conflict (ip_prefix_hash, user_id) do update set seen_at = excluded.seen_at where seen_at < ?
+        or exists (select 1 from cloud_free_ip_accounts other where other.user_id = excluded.user_id and other.seen_at > cloud_free_ip_accounts.seen_at)
     `).bind(hash, account.user_id, now, now - REWRITE_AFTER_MS).run();
   } catch (error) {
     reportCloudFailure("cloud.free_network_note_failed", { message: error instanceof Error ? error.message : "unknown" });

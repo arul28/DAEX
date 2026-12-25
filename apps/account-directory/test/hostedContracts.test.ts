@@ -319,9 +319,9 @@ it("more than three Free accounts on one network in a week share the small bar, 
   const { env, exec, rows } = await setup();
   const now = Date.now();
   const from = (ip: string) => new Request(site, { headers: { "cf-connecting-ip": ip } });
-  const seen = async (id: string, ip = "203.0.113.50") => {
+  const seen = async (id: string, ip = "203.0.113.50", at = now) => {
     const account = await loadAccount(env, id, now);
-    await noteFreeNetwork(env as GravityEnv, from(ip), account, now);
+    await noteFreeNetwork(env as GravityEnv, from(ip), account, at);
   };
   const tight = async (id: string) => (await freeAccountLimits(env, id, now)).tight;
   await loadAccount(env, "paid_1", now);
@@ -338,7 +338,10 @@ it("more than three Free accounts on one network in a week share the small bar, 
   expect(await Promise.all(["free_1", "free_3", "free_4", "elsewhere", "paid_1"].map(tight))).toEqual([true, true, false, false, false]);
   // New computers keep their usual rules for an account with GitHub.
   expect(await tightUnverifiedCreates(env, "free_1", now)).toBe(false);
-  await blockAccount(env, null, "free_1", "test", now, undefined, { blockIp: true });
+  // Away for ten minutes and back: the block is for the network it is on, not the one it left.
+  await seen("free_1", "192.0.2.10", now + 600_000);
+  await seen("free_1", "203.0.113.50", now + 1_200_000);
+  await blockAccount(env, null, "free_1", "test", now + 1_200_000, undefined, { blockIp: true });
   expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
 });
 

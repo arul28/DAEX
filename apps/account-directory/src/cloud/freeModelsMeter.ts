@@ -68,7 +68,7 @@ const PAUSE_AFTER_INPUT_TOKENS = 32_000_000;
 /** DAEX's own money, in micros, spent with no card request before the account is slowed ($0.50), then paused ($1.00). */
 const SLOW_AFTER_OWN_KEY_MICROS = 500_000;
 const PAUSE_AFTER_OWN_KEY_MICROS = 1_000_000;
-/** What DAEX's own key spends this long after a card request is that request's: a long reply runs on. */
+/** A call on DAEX's own key that starts within this time of a card request is that request's: a long reply runs on. */
 const CARD_COVERS_MS = 30 * 60_000;
 /** Turns in a row with no ad to show that pause the models only DAEX's own key runs (`free_models_no_ads`). */
 const NO_FILL_PAUSE_STREAK = 10;
@@ -112,12 +112,16 @@ export async function noteRealFill(env: CloudDb, userId: string): Promise<void> 
   await env.DB.prepare("update cloud_free_model_meters set no_fill_streak = 0 where user_id = ? and no_fill_streak > 0").bind(userId).run();
 }
 
-/** What a call on DAEX's own key cost, once settled, where no card request covers it: only while its hold is there, so a second settle adds nothing. */
-export function meterOwnKeyStatement(env: CloudDb, userId: string, micros: number, holdId: string, now: number): D1PreparedStatement {
+/**
+ * What a call on DAEX's own key cost, once settled, where no card request covers it: none in the half hour before the
+ * call started, and none since (which started the meter over). By the call's own time, never the settle's: a stopped
+ * answer's cost can come hours later. Only while its hold is there, so a second settle adds nothing.
+ */
+export function meterOwnKeyStatement(env: CloudDb, userId: string, micros: number, holdId: string): D1PreparedStatement {
   return env.DB.prepare(`
     update cloud_free_model_meters set own_key_micros = own_key_micros + ?
-    where user_id = ? and (card_at is null or card_at < ?) and exists (select 1 from cloud_free_model_holds where id = ?)
-  `).bind(micros, userId, now - CARD_COVERS_MS, holdId);
+    where user_id = ? and exists (select 1 from cloud_free_model_holds h where h.id = ? and (card_at is null or card_at < h.created_at - ?))
+  `).bind(micros, userId, holdId, CARD_COVERS_MS);
 }
 
 /** One model call, whoever answers it; after a quiet day, the first of a new stretch. */

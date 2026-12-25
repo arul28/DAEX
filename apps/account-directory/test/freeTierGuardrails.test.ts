@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION } from "../src/cloud/contract";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
-import { refreshCostEstimate } from "../src/cloud/costReport";
+import { refreshCostEstimate, runDailyCostReport } from "../src/cloud/costReport";
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
@@ -138,7 +138,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
   /** The calls DAEX's own key paid for, and OpenRouter's answer. */
   let ownKeyCalls: number;
   let ownKeyBody: Row;
-  let ownKeyAnswer: () => Response | Promise<Response>;
+  let ownKeyAnswer: (url: string) => Response | Promise<Response>;
   const setting = (key: string, value: string) => harness.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
   const spent = (micros: number) => harness.exec("insert or replace into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) values (?, ?, ?, 1, 0)", day, OWNER, micros);
   const code = async (response: Response) => ((await response.json()) as { error: Row }).error.code;
@@ -146,9 +146,9 @@ describe("DAEX Free Models on DAEX's own key", () => {
     model: "ade-free/deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], stream: true, ...body,
   }, { "x-ade-chat-id": "chat-1", "cf-connecting-ip": "198.51.100.9" });
   /** A request from the person's own device, at home in the US unless `cf` says otherwise. */
-  const fromPerson = (method: string, path: string, body: Row, cf: Row = { country: "US", regionCode: "TX" }) => {
+  const fromPerson = (method: string, path: string, body: Row, cf: Row = { country: "US", regionCode: "TX" }, headers: Record<string, string> = {}) => {
     const request = new Request(`https://directory.test${path}`, {
-      method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": PERSON_IP }, body: JSON.stringify(body),
+      method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": PERSON_IP, ...headers }, body: JSON.stringify(body),
     });
     Object.defineProperty(request, "cf", { value: cf });
     return handleCloudRequest(request, harness.env);
@@ -165,7 +165,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
       if (url.startsWith("https://openrouter.ai/")) {
         ownKeyCalls += 1;
         if (init?.body) ownKeyBody = JSON.parse(String(init.body)) as Row;
-        return ownKeyAnswer();
+        return ownKeyAnswer(url);
       }
       if (/trygravity\./.test(url)) {
         if (ads === "down") return new Response("{}", { status: 503 });
@@ -196,7 +196,9 @@ describe("DAEX Free Models on DAEX's own key", () => {
     expect((await yes(7922)).status).toBe(200);
     expect([await seen(CLOUD_NET), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ ok: false }, []]);
     expect([await seen(7922), harness.rows("select country from cloud_free_model_viewers")]).toEqual([{ ok: true }, [{ country: "US" }]]);
-    // Turning them off is taken from anywhere.
+    // Turning them off is taken from anywhere, a browser's Global Privacy Control too.
+    expect(await (await fromPerson("POST", "/cloud/free-models/seen", { chatId: "chat-1", device: DEVICE }, { country: "US", regionCode: "TX", asn: CLOUD_NET }, { "sec-gpc": "1" })).json()).toEqual({ ok: false });
+    expect([harness.row("select consent, email_hash from cloud_free_model_consent"), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ consent: "declined", email_hash: null }, []]);
     expect((await fromPerson("PUT", "/cloud/free-models/consent", { consent: "declined" }, { country: "US", regionCode: "TX", asn: CLOUD_NET })).status).toBe(200);
   });
 
@@ -252,9 +254,24 @@ describe("DAEX Free Models on DAEX's own key", () => {
     await settleStoppedCalls(harness.env, clock, undefined);
     expect((await chat(SOL)).status).toBe(403);
     expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBe(19_500_000);
-    await settleStoppedCalls(harness.env, clock + DAY, undefined);
+    // Fifty more nobody can answer for, stopped earlier, never keep a later one's cost from being read.
+    for (let index = 0; index < 50; index += 1) harness.insert("cloud_free_model_holds", { id: `lost-${index}`, day, user_id: "other", micros: 100, created_at: NOW, stopped_at: NOW, alias: "gpt-6.2-sol" });
+    harness.insert("cloud_free_model_holds", { id: "known", day, user_id: "third", micros: 100, created_at: NOW, stopped_at: NOW + MINUTE, alias: "gpt-6.2-sol", generation_id: "gen-2" });
+    ownKeyAnswer = (url) => url.endsWith("id=gen-2") ? Response.json({ data: { total_cost: 0.002 } }) : new Response("{}", { status: 503 });
+    for (const minute of [1, 2]) await settleStoppedCalls(harness.env, clock + minute * MINUTE, undefined);
+    expect(harness.rows("select micros from cloud_free_model_spend where user_id = 'third'")).toEqual([{ micros: 2_000 }]);
+    // The day's report runs before the rest come in; the next one puts them in that day, for an account with no row yet too.
+    const modelDays = () => harness.rows("select user_id, cost_micros, model_cost_micros from cloud_account_days where day = ? and model_cost_micros > 0", day);
+    await runDailyCostReport(harness.env, day);
+    const reported = modelDays();
+    for (const minute of [1, 2]) await settleStoppedCalls(harness.env, clock + DAY + minute * MINUTE, undefined);
     expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]);
     expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBeGreaterThan(19_500_000);
+    await runDailyCostReport(harness.env, new Date(NOW + DAY).toISOString().slice(0, 10));
+    const settled = harness.rows("select user_id, micros from cloud_free_model_spend where day = ? and user_id not in ('*', 'third') order by user_id", day);
+    expect(settled.map((row) => row.user_id)).toEqual(["other", OWNER].sort());
+    expect(modelDays().filter((row) => settled.some((entry) => entry.user_id === row.user_id)).map((row) => ({ user_id: row.user_id, micros: row.model_cost_micros })).sort((a, b) => String(a.user_id).localeCompare(String(b.user_id)))).toEqual(settled);
+    expect([reported.length, modelDays().every((row) => Number(row.cost_micros) >= Number(row.model_cost_micros))]).toEqual([2, true]);
   });
 
   it("DAEX's own money spent with no card asked for slows the account at 50 cents and pauses it at a dollar, long before the calls would; a card request covers the half hour after it", async () => {
@@ -281,7 +298,12 @@ describe("DAEX Free Models on DAEX's own key", () => {
       return codes;
     };
     expect(await reply(5)).toEqual([null, null, null, null, null]);
+    // One more of that reply, stopped; its cost comes when the half hour is over, and is still that ad's.
+    harness.insert("cloud_free_model_holds", { id: "late", day, user_id: OWNER, micros: 100, created_at: clock, stopped_at: clock, alias: "gpt-6.2-sol", generation_id: "gen-1" });
     clock += 31 * MINUTE;
+    ownKeyAnswer = () => Response.json({ data: { total_cost: 0.9 } });
+    await settleStoppedCalls(harness.env, clock, undefined);
+    ownKeyAnswer = answer(0.3);
     harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
     expect(await reply(5)).toEqual([null, null, null, null, "free_models_no_cards"]);
   });
