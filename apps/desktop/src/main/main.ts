@@ -93,9 +93,13 @@ if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && !app.isPa
   // Read once: nothing this app starts, a brain above all, may inherit it.
   delete process.env.ADE_DEV_HARNESS;
   // Before this file writes, claims or moves anything, its first log line included.
-  // The boot shim has already noted the launch under ADE_HOME, so the launcher checks the same rule first.
+  // The boot shim asks the same before it writes; this covers a main started without it.
   try {
-    const folders = assertHarnessIsolationPaths({ env: process.env, appDataPath: app.getPath("appData") });
+    const folders = assertHarnessIsolationPaths({
+      env: process.env,
+      appDataPath: app.getPath("appData"),
+      checkoutRoot: path.resolve(__dirname, "..", "..", "..", ".."),
+    });
     devHarnessActive = true;
     logDevHarness("active", folders);
   } catch (error) {

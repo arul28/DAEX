@@ -19,11 +19,13 @@
 // throws directly.
 //
 // Run by itself after `npm run build`, it checks the built `dist` instead: that
-// the harness mode is gone from it (`node scripts/validate-packaged-tree.mjs`).
+// the harness mode is gone from it (`node scripts/validate-packaged-tree.mjs`,
+// or with another `dist` folder as its argument).
 
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import asar from "@electron/asar";
 
 import {
@@ -65,11 +67,12 @@ function collectAsarEmbeddedFiles(node, prefix, out) {
 }
 
 /**
- * In every piece of `dev:desktop --harness` code. That mode skips the sign-in
- * screen, so no shipped bundle may hold it. Twin: DEV_HARNESS_ARGV in
- * src/shared/packageChannel.ts, which keeps the pieces and this in step.
+ * One of these is in every piece of `dev:desktop --harness` code. That mode
+ * skips the sign-in screen, so no shipped bundle may hold it. Twins:
+ * DEV_HARNESS_ARGV in src/shared/packageChannel.ts, which main, the preload and
+ * the renderer use, and the file src/main/bootShimEntry.ts loads.
  */
-const DEV_HARNESS_MARKER = "__ADE_DEV_HARNESS_ACTIVE__";
+const DEV_HARNESS_MARKERS = ["__ADE_DEV_HARNESS_ACTIVE__", "harnessIsolation.cjs"];
 /** The app's own bundles, in `dist` and in app.asar. */
 const APP_BUNDLE_DIRS = ["main", "preload", "renderer"];
 
@@ -215,25 +218,31 @@ export function createPackagedTreeAssertions({ fail }) {
     }
     const offenders = [];
     for (const [name, read] of bundles) {
-      if ((await read()).includes(DEV_HARNESS_MARKER)) offenders.push(name);
+      const code = await read();
+      if (DEV_HARNESS_MARKERS.some((marker) => name.endsWith(`/${marker}`) || code.includes(marker))) offenders.push(name);
     }
     if (offenders.length === 0) return;
     fail(
-      `${description} holds dev harness code (${DEV_HARNESS_MARKER}) in ${offenders.slice(0, 5).join(", ")}. `
+      `${description} holds dev harness code (${DEV_HARNESS_MARKERS.join(" or ")}) in ${offenders.slice(0, 5).join(", ")}. `
       + "That mode skips the sign-in screen, so the bundler must drop it: see __ADE_DEV_HARNESS__ in src/main/main.ts.",
     );
   }
 
-  /** A universal macOS app has one archive per arch, so it passes several. */
+  /** A universal macOS app has one archive per arch, with the same file names in each, so each is checked by itself. */
   async function assertAsarHasNoDevHarnessCode(asarPaths) {
-    const bundles = new Map();
+    let checked = 0;
     for (const asarPath of asarPaths) {
+      const bundles = new Map();
       for (const entry of asar.listPackage(asarPath)) {
         const file = /^[\\/]dist[\\/](.+\.(?:[cm]?js|html))$/.exec(entry)?.[1];
         if (file) bundles.set(file.replaceAll("\\", "/"), () => asar.extractFile(asarPath, path.join("dist", file)));
       }
+      // Beside per-arch archives, `app.asar` can be a stub that only picks one.
+      if (bundles.size === 0) continue;
+      await assertNoDevHarnessCode(bundles, path.basename(asarPath));
+      checked += 1;
     }
-    await assertNoDevHarnessCode(bundles, path.basename(path.dirname(asarPaths[0])));
+    if (checked === 0) fail(`No app archive with dist bundles to check for harness code (${asarPaths.length} found)`);
   }
 
   async function assertDistHasNoDevHarnessCode(distPath) {
@@ -378,10 +387,23 @@ export async function findNodePtyAddon(moduleRootPath, { prebuildDirNames = null
   return null;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** The file itself, whichever link, junction or letter case the path to it goes through. */
+function realFile(file) {
+  let real = path.resolve(file);
+  try {
+    real = fs.realpathSync.native(real);
+  } catch {
+    // Compare the path as it was given.
+  }
+  return process.platform === "win32" || process.platform === "darwin" ? real.toLowerCase() : real;
+}
+
+if (process.argv[1] && realFile(fileURLToPath(import.meta.url)) === realFile(process.argv[1])) {
   const { assertDistHasNoDevHarnessCode } = createPackagedTreeAssertions({
     fail: (message) => { throw new Error(`[validate-packaged-tree] ${message}`); },
   });
-  const checked = await assertDistHasNoDevHarnessCode(fileURLToPath(new URL("../dist", import.meta.url)));
+  const checked = await assertDistHasNoDevHarnessCode(
+    path.resolve(process.argv[2] ?? fileURLToPath(new URL("../dist", import.meta.url))),
+  );
   console.log(`[validate-packaged-tree] No dev harness code in ${checked} built files.`);
 }

@@ -51,10 +51,13 @@ describe("check-repo-invariants", () => {
       const turnsOn = `if (${guard} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1") {\n  delete process.env.ADE_DEV_HARNESS;\n  devHarnessActive = true;\n}`;
       write("tsup.config.ts", "x = {\n  __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild),\n};\n");
       mainWith(`${turnsOn}\nif (${guard} && devHarnessActive) skip();`);
+      const inShim = `if (${guard} && !app.isPackaged\n  && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")) check();`;
+      write("src/main/bootShimEntry.ts", `declare const __ADE_DEV_HARNESS__: boolean | undefined;\n${inShim}\n`);
       assert.deepEqual(checkDevHarnessGuards(dir), []);
 
       for (const broken of [
         turnsOn.replace(" && !app.isPackaged", ""),
+        inShim.replace(" && !app.isPackaged", ""),
         "if (devHarnessActive) skip();",
         "if (__ADE_DEV_HARNESS__) skip();",
         `const harness = ${guard};`,

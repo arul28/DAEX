@@ -958,6 +958,8 @@ export function checkDevHarnessGuards(root = DEFAULT_ROOT, { cache = null } = {}
       const unguarded = code
         .replaceAll("declare const __ADE_DEV_HARNESS__: boolean | undefined;", "")
         .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1"`, "")
+        // The boot shim asks before `DAEX_*` names are folded into `ADE_*`.
+        .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")`, "")
         .replaceAll("delete process.env.ADE_DEV_HARNESS;", "")
         .replaceAll(`${DEV_HARNESS_GUARD} && devHarnessActive`, "")
         .replaceAll(DEV_HARNESS_GUARD, "")

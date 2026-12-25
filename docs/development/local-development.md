@@ -273,23 +273,39 @@ drive. It does not sign in: the account reads signed out, so sync, Cloud and the
 Lead refuse as they do for anyone signed out. The computer's own agent and
 GitHub CLI sign-ins still work, as in `--first-run`.
 
-- Its DAEX home, app data, agent tools and empty project are in a new temp
-  folder, which goes when the app closes and stays, with its path printed, when
-  the launch fails.
-- It has its own brain and socket, with sync off, and refuses `--attach` and a
-  socket already in use. It drops the shell's `ADE_*` and `DAEX_*` variables.
-- It refuses any folder that is, holds or links into `~/.ade*`, `~/.daex*` or
-  Electron's app data folder, and any project DAEX already has a database for. A
-  project inside `--harness-root` can be opened again.
-- It takes the first free CDP port from 9222 and prints it.
+- Its DAEX home, app data, agent tools, compile cache and empty project are in a
+  new temp folder, which goes when the app closes and stays, with its path
+  printed, when the launch fails.
+- It has its own brain and socket, with sync off, and refuses `--attach`. It
+  neither uses nor stops a brain already on its socket, or one that takes the
+  socket while the CLI builds: the launch fails instead.
+- It drops the shell's `DAEX_*` variables, and every `ADE_*` one that is not
+  about how the app is built, watched or drawn. It keeps `ADE_APP_CONTROL_*`,
+  `ADE_VITE_*`, `ADE_ELECTRON_REMOTE_DEBUGGING_PORT`, `ADE_DEV_NO_WATCH`,
+  `ADE_DEV_FAKE_MEDIA`, `ADE_DEV_RUNTIME_IDLE_EXIT_MS`,
+  `ADE_DISABLE_HARDWARE_ACCEL`, `ADE_CLI_VERSION` and `ADE_LOG_LEVEL`, and
+  `ADE_OPEN_DEVTOOLS` is read before the rest go.
+- It refuses any folder that is, holds or links into `~/.ade*`, `~/.daex*`,
+  Electron's app data folder or the DAEX checkout, and a `--socket` file in one
+  of the first three. It refuses a project when DAEX has a database for it, for a
+  folder above it, or for the checkout its Git worktree belongs to, and when Git
+  cannot say which that is. A project inside `--harness-root` can be opened again.
+- Its CDP port is, in this order, `ADE_APP_CONTROL_CDP_PORT`,
+  `ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT`, then `--remote-debugging-port` or
+  `ADE_ELECTRON_REMOTE_DEBUGGING_PORT` (the flag wins). A port named there and
+  already in use fails the launch. With none, it takes the first free one from
+  9222. It prints the one it uses.
 - No setup, tour or "What's new" opens by itself, and it closes without asking.
   Unsaved edits or a lane being deleted keep it open instead; the log says so
   (`desktop.dev_harness.*`).
 
-`apps/desktop/src/main/harnessIsolation.ts` owns the folder rule; the launcher
-(`scripts/dev-harness.mjs`) and `main.ts` both check it. No shipped build has the
-mode: `__ADE_DEV_HARNESS__` is false in every build but the dev launcher's, and
-`check-repo-invariants.mjs` and `validate-packaged-tree.mjs` check that.
+`apps/desktop/src/main/harnessIsolation.ts` owns these refusals. The launcher
+(`scripts/dev-harness.mjs`), the boot shim and `main.ts` each ask it, so an app
+started without the launcher needs `ADE_HOME`, `ADE_DESKTOP_USER_DATA_PATH`,
+`ADE_TOOLS_ROOT` and `ADE_COMPILE_CACHE_DIR` set to scratch folders. No shipped
+build has the mode: `__ADE_DEV_HARNESS__` is false in every build but the dev
+launcher's, and `check-repo-invariants.mjs` and `validate-packaged-tree.mjs` (run
+on each pull request's build and on each release package) check that.
 
 ### Browser preview of the renderer
 

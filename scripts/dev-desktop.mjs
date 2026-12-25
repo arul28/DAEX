@@ -9,9 +9,9 @@ import {
   printDevIsolationReport,
   assertRuntimeFresh,
   canConnectToSocket,
-  defaultDevSocketPath,
   devRuntimeEnv,
   ensureRuntime,
+  resolveDefaultFirstRunSocketPath,
   resolveDevAdeHome,
   resolveDevSocketPath,
   resolveProjectRoot,
@@ -106,12 +106,13 @@ function parseArgs(argv) {
       continue;
     }
     if (arg === "--harness-root") {
-      options.harnessRoot = argv[++i] ?? null;
-      if (!options.harnessRoot) throw new Error("--harness-root requires a path.");
+      options.harnessRoot = argv[++i] ?? "";
+      if (!options.harnessRoot.trim()) throw new Error("--harness-root requires a path.");
       continue;
     }
     if (arg.startsWith("--harness-root=")) {
       options.harnessRoot = arg.slice("--harness-root=".length);
+      if (!options.harnessRoot.trim()) throw new Error("--harness-root requires a path.");
       continue;
     }
     if (arg === "--clean") {
@@ -181,12 +182,10 @@ function parseArgs(argv) {
   return {
     ...options,
     projectRoot: resolveProjectRoot(options.projectRoot),
-    socketPath: resolveDevSocketPath(options.socketPath ?? (options.firstRun ? FIRST_RUN_SOCKET : null)),
+    socketPath: resolveDevSocketPath(options.socketPath ?? (options.firstRun ? resolveDefaultFirstRunSocketPath() : null)),
   };
 }
 
-/** The default dev socket's first-run twin (a named pipe on Windows). */
-const FIRST_RUN_SOCKET = defaultDevSocketPath.replace("ade-runtime-dev", "ade-runtime-first-run");
 /** What a --first-run launch keeps: the home's account sign-in, nothing else. */
 const FIRST_RUN_KEPT = new Set(["secrets", "account-settings.json", "account-vault.json.enc", "account-migration.json"]);
 
@@ -374,9 +373,12 @@ async function launch(options, harness, devTools) {
     if (options.mode === "attach") {
       await assertRuntimeFresh(options.socketPath, options.projectRoot);
     } else {
-      runtimeStartedByLauncher = await ensureRuntime(options.socketPath, options.projectRoot, { exitWithLauncher: true });
+      runtimeStartedByLauncher = await ensureRuntime(options.socketPath, options.projectRoot, {
+        exitWithLauncher: true,
+        // A harness runs on a brain it started, and stops no other.
+        exclusive: harness != null,
+      });
     }
-    if (harness && !runtimeStartedByLauncher) throw new Error(`Another brain took ${options.socketPath} first. Start the harness again.`);
     printDevIsolationReport(options.socketPath, options.projectRoot, {
       ownsRuntime: runtimeStartedByLauncher,
     });

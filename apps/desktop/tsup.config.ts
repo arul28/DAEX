@@ -39,6 +39,8 @@ export default defineConfig({
   entry: {
     "main/bootShim": "src/main/bootShimEntry.ts",
     "main/main": "src/main/main.ts",
+    // The boot shim of a `dev:desktop --harness` build loads it by path. Built only there, so no package has it.
+    ...(devMainReadyMarker && !releaseBuild ? { "main/harnessIsolation": "src/main/harnessIsolation.ts" } : {}),
     "main/cursorSdkWorker": "src/main/services/chat/cursorSdkWorker.ts",
     "main/droidSdkWorker": "src/main/services/chat/droidSdkWorker.ts",
     "main/copilotSdkWorker": "src/main/services/chat/copilotSdkWorker.ts",

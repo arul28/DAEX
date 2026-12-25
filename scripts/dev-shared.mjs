@@ -23,15 +23,21 @@ function windowsUserHash(env) {
   return shortHash(userIdentity || "unknown-user", 12);
 }
 
-export function resolveDefaultDevSocketPath(
-  platform = process.platform,
-  env = process.env,
-) {
-  if (platform !== "win32") return "/tmp/ade-runtime-dev.sock";
-  return `\\\\.\\pipe\\ade-runtime-dev-${windowsUserHash(env)}`;
+/** Where a dev launch listens without `--socket`: `/tmp/ade-runtime-<name>.sock`, and on Windows this account's pipe of that name. */
+function standardSocketPath(name, platform, env) {
+  if (platform !== "win32") return `/tmp/ade-runtime-${name}.sock`;
+  return `\\\\.\\pipe\\ade-runtime-${name}-${windowsUserHash(env)}`;
 }
 
-export const defaultDevSocketPath = resolveDefaultDevSocketPath();
+export function resolveDefaultDevSocketPath(platform = process.platform, env = process.env) {
+  return standardSocketPath("dev", platform, env);
+}
+
+/** The default dev socket's `--first-run` twin. */
+export function resolveDefaultFirstRunSocketPath(platform = process.platform, env = process.env) {
+  return standardSocketPath("first-run", platform, env);
+}
+
 const validDefaultRoles = new Set(["cto", "orchestrator", "agent", "external", "evaluator"]);
 
 export function resolveDevRuntimeStartupTimeoutMs(
@@ -55,9 +61,27 @@ function normalizeDefaultRole(value, fallback = null) {
  * `current` folder), and only in front of a folder of theirs, so a checkout
  * kept under `C:/git` is not mistaken for one.
  */
-const MSYS_ROOT = /^[a-z]:\/(?:.*\/)?(?:(?:portable|min)?git|msys(?:2|32|64)?|cygwin(?:64)?)(?:-[^/]+)?\/(?:current\/|v?\d[^/]*\/)?(?=(?:usr\/)?(?:[.?]\/)?(?:pipe|tmp|var|run|home|opt)\/)/i;
+const MSYS_FOLDER = String.raw`/(?=(?:usr/)?(?:[.?]/)?(?:pipe|tmp|var|run|home|opt)/)`;
+const MSYS_ROOT = new RegExp(String.raw`^[a-z]:/(?:.*/)?(?:(?:portable|min)?git|msys(?:2|32|64)?|cygwin(?:64)?)(?:-[^/]+)?(?:/current|/v?\d[^/]*)?${MSYS_FOLDER}`, "i");
+const STARTS_IN_MSYS_FOLDER = new RegExp(`^${MSYS_FOLDER}`, "i");
 /** What is left of `\\\\.\\pipe\\x` once a shell has eaten or swapped its slashes. */
 const MANGLED_PIPE = /^(?:[a-z]:\/(?:(?:.*\/)?usr\/)?|\/+(?:usr\/)?)(?:([.?])\/+)?pipe\/+(.+)$/i;
+
+/** `value` without the install folder in front: the one the shell itself names, or one that goes by a known name. */
+function withoutMsysRoot(value, env) {
+  const named = [
+    // `<root>`, `<root>/bin` or `<root>/usr/bin`, by which `bash.exe` was started.
+    env.EXEPATH?.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/(?:\/usr)?\/(?:bin|cmd)$/i, ""),
+    // `<root>/mingw64` and its like.
+    env.MSYSTEM_PREFIX?.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/(?:usr|(?:mingw|ucrt|clang|clangarm)(?:32|64))$/i, ""),
+  ];
+  for (const root of named) {
+    if (!root || !/^[a-z]:\/./i.test(root) || !value.toLowerCase().startsWith(`${root.toLowerCase()}/`)) continue;
+    const rest = value.slice(root.length);
+    if (STARTS_IN_MSYS_FOLDER.test(rest)) return rest;
+  }
+  return value.replace(MSYS_ROOT, "/");
+}
 
 /** `value` as the `/tmp/…` path it was typed as, when it is in a folder Git Bash or Node maps `/tmp` to. */
 function withUnixTempFolder(value, env) {
@@ -73,13 +97,16 @@ function withUnixTempFolder(value, env) {
  * file path (`EACCES`), so a Unix-style one, like the documented
  * `/tmp/ade-runtime-<lane>.sock`, becomes a pipe named after it: the same one
  * for every dev command and every shell, whatever that shell did to the path.
+ * A standard socket spelled out is the one a launch without `--socket` uses.
  */
 function resolveWindowsDevPipe(candidate, env) {
-  const typed = candidate.replace(/\\/g, "/").replace(MSYS_ROOT, "/");
+  const typed = withoutMsysRoot(candidate.replace(/\\/g, "/"), env);
   const pipe = MANGLED_PIPE.exec(typed);
   if (pipe) return `\\\\${pipe[1] ?? "."}\\pipe\\${pipe[2].replace(/\//g, "\\")}`;
   const absolute = typed.startsWith("/") ? typed : path.win32.resolve(typed).replace(/\\/g, "/");
   const socketFile = withUnixTempFolder(path.posix.normalize(absolute).toLowerCase(), env);
+  const standard = /^\/tmp\/ade-runtime-(dev|first-run)\.sock$/.exec(socketFile)?.[1];
+  if (standard) return standardSocketPath(standard, "win32", env);
   const slug = path.posix.basename(socketFile, ".sock")
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^ade-runtime-/, "")
@@ -285,14 +312,15 @@ export function resolveDetachedDevInvocation(command, args, options = {}) {
  * dropped when it is null). A plain `detached: true` spawn leaves the process
  * with no console, and every console program under it then opens a visible
  * Windows Terminal window. The returned child is the host: its pid roots the
- * command's tree and it exits with the command's exit code.
+ * command's tree and it exits with the command's exit code. With `reportPid` it
+ * also sends one message, `{ pid }`, naming the command itself.
  */
-export function spawnWithHiddenConsole(command, args, { logPath = null, cwd = undefined, env = process.env } = {}) {
+export function spawnWithHiddenConsole(command, args, { logPath = null, cwd = undefined, env = process.env, reportPid = false } = {}) {
   return spawn(process.execPath, [path.join(repoRoot, "scripts", "dev-console-host.mjs"), logPath ?? "-", command, ...args], {
     cwd,
     env,
     detached: true,
-    stdio: "ignore",
+    stdio: reportPid ? ["ignore", "ignore", "ignore", "ipc"] : "ignore",
     windowsHide: true,
   });
 }
@@ -430,7 +458,7 @@ function readRuntimeInfo(value) {
       ? value.runtimeInfo
       : null;
   if (!runtimeInfo || typeof runtimeInfo !== "object" || Array.isArray(runtimeInfo)) {
-    return { version: null, buildHash: null };
+    return { version: null, buildHash: null, pid: null };
   }
   const version = typeof runtimeInfo.version === "string" && runtimeInfo.version.trim()
     ? runtimeInfo.version.trim()
@@ -444,7 +472,8 @@ function readRuntimeInfo(value) {
   const projectRoot = typeof runtimeInfo.projectRoot === "string" && runtimeInfo.projectRoot.trim()
     ? path.resolve(runtimeInfo.projectRoot.trim())
     : null;
-  return { version, buildHash, defaultRole, projectRoot };
+  const pid = Number.isInteger(runtimeInfo.pid) ? runtimeInfo.pid : null;
+  return { version, buildHash, defaultRole, projectRoot, pid };
 }
 
 export function jsonRpcRequestSequence(socketPath, requests, options = {}) {
@@ -556,13 +585,21 @@ function launcherInitializeParams(clientName) {
   };
 }
 
-async function getRuntimeInfo(socketPath) {
+async function getRuntimeInfo(socketPath, options = {}) {
   const result = await jsonRpcRequest(
     socketPath,
     "ade/initialize",
     launcherInitializeParams("ade-dev-launcher"),
+    options,
   );
   return readRuntimeInfo(result);
+}
+
+/** Throws unless the brain on `socketPath` is process `pid`. Only asks: a brain that is not ours keeps running. */
+export async function assertRuntimeProcess(socketPath, pid, options = {}) {
+  const info = await getRuntimeInfo(socketPath, options);
+  if (pid && info.pid === pid) return;
+  throw new Error(`Another brain (pid ${info.pid ?? "unknown"}) took ${socketPath} first. It was left alone; start again.`);
 }
 
 export function runtimeMismatchReason(info, expected = {}) {
@@ -796,20 +833,12 @@ export function isPidAlive(pid) {
   }
 }
 
-/**
- * Start (or reuse) the dev brain on `socketPath`.
- *
- * `exitWithLauncher` ties a brain this call starts to the calling process: the
- * brain exits when it is gone. `dev:desktop` passes it — its launcher lives for
- * the whole session, Electron restarts included — so an app stopped without a
- * clean signal (App Control closing its terminal) no longer leaves a brain on
- * the shared home. `dev:runtime` does not: that brain is meant to outlive it.
- */
-export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLauncher = false } = {}) {
+/** Whether the brain already on `socketPath` can serve this launch. One that cannot (an older build, another project) is stopped. */
+async function reuseRuntime(socketPath, projectRoot) {
   try {
     const info = await getRuntimeInfo(socketPath);
     const mismatch = runtimeMismatchReason(info, { projectRoot });
-    if (!mismatch) return false;
+    if (!mismatch) return true;
     if (!canAutoStartRuntime(socketPath)) {
       throw new Error(`ADE dev runtime at ${socketPath} is stale (${mismatch}), and only local TCP or Unix-socket runtimes can be auto-started.`);
     }
@@ -819,6 +848,29 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
     if (await canConnectToSocket(socketPath)) {
       throw error;
     }
+  }
+  return false;
+}
+
+/**
+ * Start (or reuse) the dev brain on `socketPath`.
+ *
+ * `exitWithLauncher` ties a brain this call starts to the calling process: the
+ * brain exits when it is gone. `dev:desktop` passes it — its launcher lives for
+ * the whole session, Electron restarts included — so an app stopped without a
+ * clean signal (App Control closing its terminal) no longer leaves a brain on
+ * the shared home. `dev:runtime` does not: that brain is meant to outlive it.
+ *
+ * `exclusive` reuses and stops nothing: a brain already on the socket, or one
+ * that takes it while this call starts its own, is an error and keeps running.
+ */
+export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLauncher = false, exclusive = false } = {}) {
+  if (exclusive) {
+    if (await canConnectToSocket(socketPath)) {
+      throw new Error(`Another brain is already listening at ${socketPath}. It was left alone; this launch needs a socket of its own.`);
+    }
+  } else if (await reuseRuntime(socketPath, projectRoot)) {
+    return false;
   }
   if (!canAutoStartRuntime(socketPath)) {
     throw new Error(`Cannot auto-start ADE dev runtime on remote TCP socket ${socketPath}. Start it with npm run dev:runtime, or use a local TCP/Unix socket for auto mode.`);
@@ -845,6 +897,7 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
       logPath: logFd === null ? null : logPath,
       cwd: repoRoot,
       env: runtimeEnv,
+      reportPid: exclusive,
     })
     : spawn(process.execPath, runtimeArgs, {
       cwd: repoRoot,
@@ -874,12 +927,21 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
       ));
     });
   });
+  // On Windows `child` is the console host, which names the brain under it.
+  const brainPid = exclusive && process.platform === "win32"
+    ? new Promise((resolve) => {
+      child.once("message", (message) => resolve(message?.pid ?? null));
+      child.once("disconnect", () => resolve(null));
+    })
+    : child.pid;
   child.unref();
+  const timeoutMs = resolveDevRuntimeStartupTimeoutMs();
+  const ready = async () => {
+    await waitForSocket(socketPath, timeoutMs);
+    if (exclusive) await assertRuntimeProcess(socketPath, await brainPid, { timeoutMs });
+  };
   try {
-    await Promise.race([
-      waitForSocket(socketPath, resolveDevRuntimeStartupTimeoutMs()),
-      runtimeExitedBeforeReady,
-    ]);
+    await Promise.race([ready(), runtimeExitedBeforeReady]);
   } catch (error) {
     // The child is detached and unref'd, so a launcher that gives up here used
     // to walk away and leave an immortal brain behind — one per failed dev
@@ -937,8 +999,16 @@ async function terminateSpawnedRuntime(child) {
  */
 export function devDesktopBridgeSocketPath(socketPath, platform = process.platform, env = process.env) {
   if (isTcpSocketPath(socketPath)) {
-    const address = socketPath.slice("tcp://".length).replace(/[^A-Za-z0-9.]+/g, "-").replace(/^-+|-+$/g, "");
-    return resolveDevSocketPath(`/tmp/ade-runtime-tcp-${address}-bridge.sock`, platform, env);
+    let endpoint = socketPath.toLowerCase();
+    try {
+      const { host } = new URL(endpoint);
+      if (host) endpoint = host;
+    } catch {
+      // Not an address Node can dial; its own text still names it.
+    }
+    // The hash tells apart what the readable part cannot (`a-b` and `a--b`). macOS allows a socket path 103 bytes.
+    const address = endpoint.replace(/[^a-z0-9.]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+    return resolveDevSocketPath(`/tmp/ade-runtime-tcp-${address}-${shortHash(endpoint, 8)}-bridge.sock`, platform, env);
   }
   if (/^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socketPath)) return `${socketPath.replace(/\//g, "\\")}-bridge`;
   return `${socketPath.replace(/\.sock$/u, "")}-bridge.sock`;

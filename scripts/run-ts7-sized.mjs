@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -30,8 +31,8 @@ if (!process.env.GOMEMLIMIT) {
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const NATIVE_TSC = path.join("node_modules", "typescript-native", "bin", "tsc");
-/** The options this wrapper reads. tsc itself rejects `--flag=value`, so these are split into two arguments. */
-const SPLIT_FLAGS = new Set(["--incremental", "-i", "--tsbuildinfofile", "--project", "-p"]);
+/** `--flag=value`, which tsc takes for no option at all: it wants two arguments. */
+const FLAG_WITH_VALUE = /^(--?[a-z]+)=(.*)$/is;
 
 /** `from` and its parents, stopping at the repo root: a lane worktree sits inside another checkout. */
 function* ancestors(from) {
@@ -75,15 +76,13 @@ function buildInfoName(cwd, project) {
   const resolved = path.resolve(cwd, project ?? ".");
   const config = resolved.toLowerCase().endsWith(".json") ? resolved : path.join(resolved, "tsconfig.json");
   const configKey = path.relative(cwd, config).replace(/\.json$/i, "");
-  return `${slug(path.relative(repoRoot, cwd)) || "root"}__${slug(configKey)}.tsbuildinfo`;
+  const packageKey = path.relative(repoRoot, cwd);
+  // `api/tsconfig.json` and `api-tsconfig.json` read the same once their slashes are gone.
+  const hash = createHash("sha256").update(JSON.stringify([packageKey, configKey])).digest("hex").slice(0, 8);
+  return `${slug(packageKey) || "root"}__${slug(configKey)}-${hash}.tsbuildinfo`;
 }
 
-const args = process.argv.slice(2).flatMap((arg) => {
-  const equals = arg.indexOf("=");
-  return equals > 0 && SPLIT_FLAGS.has(arg.slice(0, equals).toLowerCase())
-    ? [arg.slice(0, equals), arg.slice(equals + 1)]
-    : [arg];
-});
+const args = process.argv.slice(2).flatMap((arg) => FLAG_WITH_VALUE.exec(arg)?.slice(1) ?? [arg]);
 const flags = args.map((arg) => arg.toLowerCase());
 const lastFlag = (...names) => flags.findLastIndex((flag) => names.includes(flag));
 
