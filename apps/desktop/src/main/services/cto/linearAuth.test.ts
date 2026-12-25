@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { openLocalProjectHome } from "../projects/projectHome";
 import { createLinearClient } from "./linearClient";
 import { createLinearCredentialService } from "./linearCredentialService";
-import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
+import { ElectronSafeStorageCredentialStore, EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createLinearOAuthService,
   LINEAR_MOBILE_OAUTH_REDIRECT_URI,
@@ -1026,11 +1026,11 @@ describe("linearCredentialService OAuth token refresh", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  /** A project whose connection came from the account, with a refresh token that is due, over the file store as the desktop makes it. */
+  /** A project whose connection came from the account, with a refresh token that is due, over the Electron store of the desktop. */
   async function signedInFromAccount(fetchImpl: () => Promise<unknown>) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-signed-out-"));
     withGitRemote(root);
-    const store = new EncryptedFileCredentialStore({ secretsDir: path.join(root, ".ade", "secrets") });
+    const store = new ElectronSafeStorageCredentialStore({ secretsDir: path.join(root, ".ade", "secrets"), projectRoot: root, safeStorage: safeStorageMock });
     const connection = {
       ok: true,
       value: linearVaultConnection({ token: "at_1", authMode: "oauth", refreshToken: "rt_1", expiresAt: new Date(Date.now() - 60_000).toISOString() }),
@@ -1065,7 +1065,7 @@ describe("linearCredentialService OAuth token refresh", () => {
     { how: "purgeAccountCredentials", fault: "the disk is full" },
     { how: "purgeAccountCredentials", fault: "the drive is away" },
   ] as const)("stays signed out after $how while $fault", async ({ how, fault }) => {
-    const { root, store, linear, start, service, signOut } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", expires_in: 86399 }));
+    const { root, store, vault, linear, start, service, signOut } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", expires_in: 86399 }));
     let repair = () => fs.renameSync(`${root}-away`, root);
     if (fault === "the drive is away") fs.renameSync(root, `${root}-away`);
     else {
@@ -1079,6 +1079,10 @@ describe("linearCredentialService OAuth token refresh", () => {
     else expect(() => signOut(how)).toThrow(fault === "the disk is full" ? "ENOSPC" : "isn't there");
     await service.ensureFreshToken();
     expect([service.getToken(), service.getRefreshToken(), service.getStatus().tokenStored]).toEqual([null, null, false]);
+    expect(() => service.setToken("lin_early")).toThrow(fault === "the disk is full" ? "ENOSPC" : "isn't there");
+    // Nothing made the folder of the missing drive again, and a disconnect reaches the account.
+    expect(fs.existsSync(root)).toBe(fault === "the disk is full");
+    expect(vault.remove).toHaveBeenCalledTimes(how === "clearToken" ? 1 : 0);
 
     repair();
     // A plain read saves it: a signed-out project sends Linear no request.
@@ -1137,6 +1141,32 @@ describe("linearCredentialService OAuth token refresh", () => {
     expect(linear).toHaveBeenCalledTimes(during.startsWith("the exchange") || during === "the publish" ? 1 : 0);
     // No second try after the sign-out, and nothing for the next account.
     expect(vault.set).toHaveBeenCalledTimes(during === "the publish" ? 1 : 0);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("a moment without an account ends no removal and spends no shared grant", async () => {
+    const { root, vault, account, linear, connection, service } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 }));
+    vault.get.mockImplementationOnce(async () => {
+      account.userId = null;
+      return connection as never;
+    });
+    await service.ensureFreshToken();
+    expect(linear).not.toHaveBeenCalled();
+    account.userId = "account-a";
+    await service.ensureFreshToken();
+    expect([service.getToken(), linear.mock.calls.length, vault.set.mock.calls.length]).toEqual(["at_2", 1, 1]);
+
+    vi.useFakeTimers();
+    vault.remove.mockResolvedValueOnce({ ok: false, message: "offline" } as never);
+    service.clearToken();
+    await service.hydrateFromVault();
+    expect(service.getToken()).toBeNull();
+    account.userId = null;
+    await vi.advanceTimersByTimeAsync(5_000);
+    account.userId = "account-a";
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(vault.remove).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
     fs.rmSync(root, { recursive: true, force: true });
   });
 

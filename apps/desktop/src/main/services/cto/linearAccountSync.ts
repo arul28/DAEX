@@ -17,6 +17,8 @@
  * this through a small adapter over their own local store.
  */
 
+import fs from "node:fs";
+import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { readAccountVaultItemAcross, safeVault } from "../account/accountVaultRead";
 import { describeVaultFailure, fireAndForgetVaultWrite } from "../account/vaultWrite";
@@ -125,9 +127,14 @@ function vaultIsNewerOAuth(local: LinearAccountCredential, remote: LinearAccount
   return localExpiry === null || remoteExpiry > localExpiry;
 }
 
+/** The account, and its keys for this repository, that a write belongs to from the moment the work for it starts. */
+export type LinearAccountTarget = { userId: string; scopes: readonly string[] };
+
 export type LinearRefreshPlan = {
   /** May this machine exchange the refresh token now? */
   renew: boolean;
+  /** Nobody could say who renews. Ask again at the next read. */
+  undecided?: boolean;
   /** Should a renewed (or cleared) connection be published for other machines? */
   publish: boolean;
 };
@@ -136,7 +143,15 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   const deviceId = (): string | null => args.getDeviceId?.()?.trim() || null;
   const accountUserId = (): string | null => args.getAccountUserId?.()?.trim() || null;
   /** The repository's keys: written to the current address, read from every proved one. */
-  const keys = () => projectCredentialAccountKeys(args.projectRoot, accountUserId());
+  const keys = (): RepositoryKeys | null => {
+    const userId = accountUserId();
+    const current = projectCredentialAccountKeys(args.projectRoot, userId);
+    if (current || projectIsThere()) lastKeys = { userId, keys: current };
+    // A folder that is away names no repository, and a sign-out must still reach the account.
+    return lastKeys?.userId === userId ? lastKeys.keys : null;
+  };
+  const projectIsThere = (): boolean => fs.existsSync(args.projectRoot);
+  let lastKeys: { userId: string | null; keys: RepositoryKeys | null } | null = null;
   const scope = (): string | null => keys()?.write ?? null;
   const logFailure = (operation: string, detail: unknown): void => {
     args.logger?.warn?.("linear_sync.account_vault_sync_failed", { operation, error: describeVaultFailure(detail) });
@@ -174,56 +189,67 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     const turn = connectionTurn;
     return () => turn === connectionTurn;
   };
-  /** A check that stays true until this machine leaves the account. */
-  const watchAccount = (): (() => boolean) => {
-    const userId = accountUserId();
-    return () => accountUserId() === userId;
-  };
-
-  let publishTurn = 0;
-  /** True while a publish is the latest one, for its account: one that waits or tries again never undoes a later sign-out. */
-  const startPublish = (): (() => boolean) => {
-    publishTurn += 1;
-    const turn = publishTurn;
-    const isSameAccount = watchAccount();
-    return () => turn === publishTurn && isSameAccount();
-  };
   /** What the vault answered is adopted only when no sign-in or sign-out, of Linear or of the account, came during the read. */
   const watchAdoption = (): (() => boolean) => {
     const isSameConnection = watchConnection();
-    const isSameAccount = watchAccount();
-    return () => isSameConnection() && isSameAccount();
+    const userId = accountUserId();
+    return () => isSameConnection() && accountUserId() === userId;
   };
-  const SUPERSEDED = { ok: true, value: null } as const;
+
+  const accountTarget = (): LinearAccountTarget | null => {
+    const accountScope = scope();
+    const userId = accountUserId();
+    return accountScope && userId ? { userId, scopes: publishScopes(accountScope) } : null;
+  };
+
+  let publishTurn = 0;
+  /** Removals from the account that still run or wait for another try. */
+  let removalsPending = 0;
+  type VaultWrite = () => Promise<{ ok: boolean; message?: string }>;
+  /**
+   * Guards the writes of one publish. A later publish or a different account
+   * ends it, so a write that waits or tries again never undoes a later
+   * sign-out. No account is only a failed try: an account store that cannot be
+   * read for a moment also reads as signed out.
+   */
+  const startPublish = (target: LinearAccountTarget): ((write: VaultWrite) => ReturnType<VaultWrite>) => {
+    publishTurn += 1;
+    const turn = publishTurn;
+    return async (write) => {
+      const userId = accountUserId();
+      if (turn !== publishTurn || (userId && userId !== target.userId)) return { ok: true };
+      return userId ? await write() : { ok: false, message: "The account can't be read now." };
+    };
+  };
 
   /**
    * Put this machine's connection in the vault (or remove it). An OAuth
    * connection names this machine as the one that renews it: it is published
    * only on a sign-in here or by the owner after it renews.
    */
-  const publish = (record: LinearAccountCredential | null): void => {
-    const accountScope = scope();
-    if (!accountScope || !accountUserId()) return;
+  const publish = (record: LinearAccountCredential | null, target = accountTarget()): void => {
+    if (!target) return;
     const options = { getAccountVault: args.getAccountVault, logger: args.logger, logEvent: "linear_sync.account_vault_sync_failed" };
-    const isLatest = startPublish();
-    if (!record) {
-      // Under every proved address, or an older copy would come back.
-      for (const proved of keys()?.read ?? [accountScope]) {
-        fireAndForgetVaultWrite(options, "remove", async (vault) => (
-          isLatest() ? await vault.remove(proved, LINEAR_ACCOUNT_VAULT_KIND, LINEAR_ACCOUNT_VAULT_KEY) : SUPERSEDED
-        ));
+    const guarded = startPublish(target);
+    const owner = record?.authMode === "oauth" ? deviceId() : null;
+    // A removal goes under every proved address too, or an older copy would come back.
+    for (const address of target.scopes) {
+      if (record) {
+        void fireAndForgetVaultWrite(options, "set", (vault) => guarded(() => vault.set(
+          address,
+          LINEAR_ACCOUNT_VAULT_KIND,
+          LINEAR_ACCOUNT_VAULT_KEY,
+          encodeLinearAccountCredential(record),
+          { refreshOwner: owner },
+        )));
+        continue;
       }
-      return;
-    }
-    const owner = record.authMode === "oauth" ? deviceId() : null;
-    for (const target of publishScopes(accountScope)) {
-      fireAndForgetVaultWrite(options, "set", async (vault) => (isLatest() ? await vault.set(
-        target,
-        LINEAR_ACCOUNT_VAULT_KIND,
-        LINEAR_ACCOUNT_VAULT_KEY,
-        encodeLinearAccountCredential(record),
-        owner ? { refreshOwner: owner } : { refreshOwner: null },
-      ) : SUPERSEDED));
+      removalsPending += 1;
+      void fireAndForgetVaultWrite(options, "remove", (vault) => guarded(
+        () => vault.remove(address, LINEAR_ACCOUNT_VAULT_KIND, LINEAR_ACCOUNT_VAULT_KEY),
+      )).finally(() => {
+        removalsPending -= 1;
+      });
     }
   };
 
@@ -266,7 +292,9 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   const hydrate = async (): Promise<void> => {
     const userId = accountUserId();
     const accountScope = scope();
-    if (!userId || !accountScope) return;
+    if (!userId || !accountScope || !projectIsThere()) return;
+    // The vault still has the connection that was removed here.
+    if (removalsPending > 0) return;
     const vault = resolveVault();
     if (!vault) return;
     const mayAdopt = watchAdoption();
@@ -286,6 +314,8 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     try {
       if (remote.item?.deleted === true) {
         if (local && fromAccount) {
+          // A publish that still tries must not bring it back.
+          publishTurn += 1;
           args.clearFromAccount();
           args.logger?.info?.("linear_sync.account_vault_removed_elsewhere", {});
         }
@@ -350,9 +380,15 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     const userId = accountUserId();
     const vault = resolveVault();
     if (!accountScope || !userId || !vault) return { renew: true, publish: false };
+    const isSameConnection = watchConnection();
     const mayAdopt = watchAdoption();
+    /** The account changed during the plan. While it can't be read, an exchange could spend a grant that it shares. */
+    const planWithoutAccount = (): LinearRefreshPlan => (accountUserId() === null && isSameConnection()
+      ? { renew: false, publish: false, undecided: true }
+      : { renew: true, publish: false });
     const remote = await readRemote(vault, accountScope);
-    if (!mayAdopt() || !remote || remote.item?.deleted === true || !remote.value || !remote.raw) {
+    if (!mayAdopt()) return planWithoutAccount();
+    if (!remote || remote.item?.deleted === true || !remote.value || !remote.raw) {
       // Nothing shared: renew here; publishing would also start sharing a
       // connection this machine has, which hydrate does on its own schedule.
       return { renew: true, publish: false };
@@ -374,7 +410,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
       logger: args.logger,
       logContext: { source: "linear_oauth" },
     });
-    if (!mayAdopt()) return { renew: true, publish: false };
+    if (!mayAdopt()) return planWithoutAccount();
     if (verdict.renew) return { renew: true, publish: true };
     // The vault may have moved while deciding; pick up the owner's turn.
     const after = await readRemote(vault, accountScope);
@@ -405,32 +441,32 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
    * process waiting on the refresh lock finds it. Falls back to the retried
    * fire-and-forget write.
    */
-  const publishNow = async (record: LinearAccountCredential): Promise<void> => {
-    const accountScope = scope();
-    const vault = resolveVault();
+  const publishNow = async (record: LinearAccountCredential, target: LinearAccountTarget): Promise<void> => {
     const owner = deviceId();
-    const isLatest = startPublish();
-    if (accountScope && accountUserId() && vault) {
+    const vault = resolveVault();
+    if (vault) {
+      const guarded = startPublish(target);
+      const turn = publishTurn;
       try {
         // The renewed turn, under every proved address (`publishScopes`).
         let allWritten = true;
-        for (const target of publishScopes(accountScope)) {
-          if (!isLatest()) return;
-          const written = await vault.set(
-            target,
+        for (const address of target.scopes) {
+          const written = await guarded(() => vault.set(
+            address,
             LINEAR_ACCOUNT_VAULT_KIND,
             LINEAR_ACCOUNT_VAULT_KEY,
             encodeLinearAccountCredential(record),
             { refreshOwner: owner },
-          );
+          ));
           allWritten = allWritten && written.ok;
         }
         if (allWritten) return;
       } catch {
         // Retried below.
       }
+      if (turn !== publishTurn) return;
     }
-    if (isLatest()) publish(record);
+    publish(record, target);
   };
 
   const storage = (): IntegrationCredentialStorage => describeIntegrationCredentialStorage({
@@ -448,7 +484,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     adoptNewerTurn,
     storage,
     watchConnection,
-    watchAccount,
+    accountTarget,
     /** A sign-in or a sign-out here. A vault read or a renewal of the connection before it, still running, must not bring that one back. */
     connectionReplaced(): void {
       connectionTurn += 1;

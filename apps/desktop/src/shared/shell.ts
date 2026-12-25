@@ -215,27 +215,29 @@ const POWERSHELL_OUTPUT_COMMAND = /^(?:echo|write|write-output)$/iu;
 
 /**
  * The aliases that Windows PowerShell 5.1 and PowerShell 7 both have on Windows.
- * PowerShell reads an alias before it looks for a program. `curl` and `sc` are
- * not here: they are programs in 7.
+ * PowerShell reads an alias before it looks for a program.
  */
 const POWERSHELL_ALIAS = new RegExp(
   "^(?:ac|cat|cd|chdir|clc|clear|clhy|cli|clp|clv|compare|copy|cp|cpi|cpp|cvpa|del|diff|dir|epal|epcsv|erase|fc|fhx|fl|foreach|ft|fw|gal|gc|gci"
   + "|gcm|gdr|gi|gl|gm|gmo|gp|gps|gpv|group|gsv|gu|gv|help|history|icm|iex|ii|ipal|ipcsv|ipmo|irm|iwr|kill|ls|man|md|measure|mi|mkdir|mount|move"
-  + "|mp|mv|nal|ndr|ni|nmo|nv|ogv|oh|popd|ps|pushd|pwd|rd|rdr|ren|ri|rm|rmdir|rmo|rni|rnp|rp|rv|rvpa|sajb|sal|saps|sasv|select|set|si|sl|sleep"
+  + "|mp|mv|nal|ndr|ni|nmo|nv|ogv|oh|popd|ps|pushd|pwd|rd|rdr|ren|ri|rm|rmdir|rmo|rni|rnp|rp|rv|rvpa|sajb|sal|saps|sasv|scb|select|set|si|sl|sleep"
   + "|sls|sort|sp|spps|spsv|start|sv|tee|type|where)$",
   "iu",
 );
 
+/** The aliases that only 5.1 has. In 7, `curl`, `sc` and `wget` are programs. */
+const POWERSHELL_FIVE_ALIAS = /^(?:curl|gwmi|iwmi|rwmi|sc|swmi|wget)$/iu;
+
 /** `Verb-Noun` without its capitals, for the cmdlets that Windows has from the start. */
 const POWERSHELL_BUILT_IN_CMDLET = new RegExp(
-  "^(?:(?:convertfrom|convertto)-[a-z]+|(?:out|unblock)-file|read-host|select-(?:string|xml)|format-(?:custom|hex|list|table|wide)"
+  "^(?:(?:convertfrom|convertto)-[a-z]+|(?:out|unblock)-file|read-host|send-mailmessage|select-(?:string|xml)|format-(?:custom|hex|list|table|wide)"
   + "|write-(?:debug|error|eventlog|host|information|progress|verbose|warning)"
   + "|(?:add|checkpoint|clear|compare|compress|copy|debug|disable|enable|enter|exit|expand|export|foreach|get|group|import|install|invoke|join"
   + "|measure|move|new|out|pop|push|receive|register|remove|rename|resolve|restart|resume|save|select|set|sort|split|start|stop|suspend|tee|test"
   + "|uninstall|unregister|update|wait|where)-(?:acl|alias|archive|childitem|cimclass|ciminstance|cimmethod|clipboard|clixml|command|computer"
-  + "|computerinfo|connection|content|counter|credential|csv|culture|date|event|eventlog|executionpolicy|expression|filehash|formatdata|guid|help"
-  + "|history|host|item|itemproperty|itempropertyvalue|job|localuser|location|member|module|null|object|path|printer|process|psdrive"
-  + "|pssession|random|restmethod|scheduledtask|service|sleep|string|timespan|timezone|transcript|type|typedata|unique|uptime|variable"
+  + "|computerinfo|connection|content|counter|credential|csv|culture|date|(?:engine|object)?event|eventlog|executionpolicy|expression|filehash|formatdata|guid|help"
+  + "|history|host|item|itemproperty|itempropertyvalue|job|local(?:group|groupmember|user)|location|member|module|net(?:adapter|connection|firewall|ip|nat|route|tcp|udp)[a-z]*|null|object|path|printer|process|psdrive"
+  + "|pssession|random|restmethod|scheduledtask[a-z]*|service|sleep|string|timespan|timezone|transcript|type|typedata|unique|uptime|variable"
   + "|webrequest|winevent|wmiobject))$",
   "iu",
 );
@@ -256,10 +258,11 @@ const POWERSHELL_VERB_NAME = new RegExp(
  * its capitals counts. Without them only a cmdlet of Windows itself does:
  * `docker-compose` and npm's `test-storybook` are programs.
  */
-function isPowerShellOwnCommand(command: string): boolean {
+function isPowerShellOwnCommand(command: string, isFive: boolean): boolean {
   return /\.ps1$/iu.test(command)
     || POWERSHELL_OUTPUT_COMMAND.test(command)
     || POWERSHELL_ALIAS.test(command)
+    || (isFive && POWERSHELL_FIVE_ALIAS.test(command))
     || POWERSHELL_BUILT_IN_CMDLET.test(command)
     || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
 }
@@ -279,13 +282,13 @@ const POWERSHELL_PARAMETER = /^-([A-Za-z][A-Za-z0-9_-]*)(?::(?:(\$(?:true|false)
  * - The other parameters are for each command, because a user can give each
  *   cmdlet an alias. A program gets the same text with or without the quotes.
  */
-function isPowerShellParameter(command: string, arg: string): boolean {
+function isPowerShellParameter(command: string, isOwnCommand: boolean, arg: string): boolean {
   const [, name, switchValue] = POWERSHELL_PARAMETER.exec(arg) ?? [];
   if (!name) return false;
   if (POWERSHELL_OUTPUT_COMMAND.test(command)) {
     return /^write-output$/iu.test(command) && /^(?:InputObject|NoEnumerate)$/iu.test(name);
   }
-  return !switchValue || isPowerShellOwnCommand(command) || POWERSHELL_VERB_NAME.test(command);
+  return !switchValue || isOwnCommand || POWERSHELL_VERB_NAME.test(command);
 }
 
 /**
@@ -300,9 +303,11 @@ const POWERSHELL_FIVE_NATIVE_ARGS_ENV = "ADE_NATIVE_ARGS";
 function commandArrayToPowerShellLine(command: readonly string[], shellPath: string | null | undefined): string {
   const [executable, ...rest] = command;
   if (executable == null) return "";
-  const mode: PowerShellNativeArgMode = isPowerShellOwnCommand(executable)
+  const isFive = isWindowsPowerShellFive(shellPath);
+  const isOwnCommand = isPowerShellOwnCommand(executable, isFive);
+  const mode: PowerShellNativeArgMode = isOwnCommand
     ? "standard"
-    : isWindowsPowerShellFive(shellPath)
+    : isFive
     ? "legacy-five"
     : /\.(?:cmd|bat)$/iu.test(executable) ? "legacy-pwsh" : "standard";
   const head = needsPowerShellCallOperator(executable)
@@ -312,7 +317,7 @@ function commandArrayToPowerShellLine(command: readonly string[], shellPath: str
     const nativeArgs = rest.map(quoteCrtCommandLineArg).join(" ");
     return `$env:${POWERSHELL_FIVE_NATIVE_ARGS_ENV} = ${quotePowerShellArg(nativeArgs, "standard")}; ${head} --% %${POWERSHELL_FIVE_NATIVE_ARGS_ENV}%`;
   }
-  return [head, ...rest.map((arg) => isPowerShellParameter(executable, arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
+  return [head, ...rest.map((arg) => isPowerShellParameter(executable, isOwnCommand, arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
 }
 
 /**

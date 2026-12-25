@@ -96,6 +96,7 @@ describe("shell helpers", () => {
     ["a cmdlet has no case", ["remove-item", "-confirm:$false"], "remove-item -confirm:$false"],
     ["a cmdlet of another module gets its switches", ["remove-vm", "-confirm:$false"], "remove-vm -confirm:$false"],
     ["a cmdlet without capitals gets its text as typed", ["set-content", "a.txt", 'say "hi there"', "", "$(calc)"], 'set-content "a.txt" "say `"hi there`"" "" "`$(calc)"'],
+    ["an alias of 5.1 gets its text as typed", ["sc", "a.txt", 'say "hi"'], 'sc "a.txt" "say `"hi`""'],
     ["an alias gets its text as typed", ["sls", "-SimpleMatch", '"a b"', "C:\\my logs\\"], 'sls -SimpleMatch "`"a b`"" "C:\\my logs\\"'],
     ["a program gets the value as typed", ["docker-compose", "-Confirm:$false"], 'docker-compose "-Confirm:`$false"'],
     ["a switch value runs nothing", ["Remove-Item", "-Confirm:$(calc)", "-Confirm:$false;calc", "-Confirm:$env:X", "-Force\ncalc"], 'Remove-Item "-Confirm:`$(calc)" "-Confirm:`$false;calc" "-Confirm:`$env:X" "-Force`ncalc"'],

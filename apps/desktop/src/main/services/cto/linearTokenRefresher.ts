@@ -1,6 +1,6 @@
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
-import type { LinearAccountCredential, LinearAccountSync } from "./linearAccountSync";
+import type { LinearAccountCredential, LinearAccountSync, LinearAccountTarget } from "./linearAccountSync";
 import {
   LinearOAuthRefreshLockTimeoutError,
   withLinearOAuthRefreshLock,
@@ -51,7 +51,8 @@ export function createLinearTokenRefresher(args: {
   const exchange = async (
     refreshToken: string,
     client: { clientId: string; clientSecret?: string | null },
-    options: { publish: boolean; force: boolean; isCurrent: () => boolean; isSameAccount: () => boolean },
+    /** `shared`: the account that shares this grant, when this machine renews it for the account. */
+    options: { shared: LinearAccountTarget | null; force: boolean; isCurrent: () => boolean },
   ): Promise<void> => {
     /** The answer for a connection that is gone must not bring it back, here or in the account. */
     const isReplaced = (): boolean => {
@@ -92,7 +93,7 @@ export function createLinearTokenRefresher(args: {
         // process here (or another machine) reads it instead of exchanging.
         // Also when the store refused it: the spent refresh token must not stay
         // the shared one, or the next process to send it ends the connection everywhere.
-        if (options.publish && options.isSameAccount()) await accountSync.publishNow(renewed);
+        if (options.shared) await accountSync.publishNow(renewed, options.shared);
       }
       args.logger?.info("linear_sync.oauth_token_refreshed", { expiresAt: result.expiresAt });
       return;
@@ -116,7 +117,7 @@ export function createLinearTokenRefresher(args: {
       return;
     }
     // Only the owner of a shared grant may say it is dead everywhere.
-    store.saveRevoked({ publish: options.publish });
+    store.saveRevoked({ publish: options.shared !== null && accountSync.accountTarget()?.userId === options.shared.userId });
     args.logger?.warn("linear_sync.oauth_refresh_invalid_grant", failure);
   };
 
@@ -126,19 +127,21 @@ export function createLinearTokenRefresher(args: {
     force: boolean,
   ): Promise<void> => {
     const isCurrent = accountSync.watchConnection();
-    const isSameAccount = accountSync.watchAccount();
+    const target = accountSync.accountTarget();
     const plan = await accountSync.planRefresh(current);
     if (!plan.renew) {
-      ownedElsewhereUntilMs = Date.now() + LINEAR_REFRESH_OWNER_RECHECK_MS;
+      if (!plan.undecided) ownedElsewhereUntilMs = Date.now() + LINEAR_REFRESH_OWNER_RECHECK_MS;
       store.reload();
-      args.logger?.info("linear_sync.oauth_refresh_skipped_other_owner", {});
+      args.logger?.info(plan.undecided ? "linear_sync.oauth_refresh_skipped_account_unreadable" : "linear_sync.oauth_refresh_skipped_other_owner", {});
       return;
     }
-    const options = { publish: plan.publish, force, isCurrent, isSameAccount };
+    const options = { shared: plan.publish ? target : null, force, isCurrent };
     if (!store.lockDir) {
       await exchange(current.refreshToken, client, options);
       return;
     }
+    // The connection or the project folder can go while the vault answers, and the lock makes a missing folder again.
+    if (!store.read()) return;
     try {
       await withLinearOAuthRefreshLock(store.lockDir, async () => {
         const latest = store.reload();
