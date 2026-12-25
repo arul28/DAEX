@@ -13,7 +13,8 @@ import {
   THIS_MACHINE_ID as LOCAL_MACHINE_ID,
   THIS_MACHINE_NAME as LOCAL_MACHINE_NAME,
 } from "../../../shared/machineIdentity";
-import { localPathKey } from "../../lib/pathUtils";
+import { arePathsEqual, localPathKey } from "../../lib/pathUtils";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import type { AccountProjectView } from "../../../shared/accountProject";
 export { LOCAL_MACHINE_ID, LOCAL_MACHINE_NAME };
@@ -727,8 +728,10 @@ export function accountProjectGroups(args: {
       }
       const connection = connections.find((entry) => connectionKeyOf(entry) === copy.machineKey) ?? null;
       const row = connection?.projects?.find((entry) => entry.projectId === copy.checkoutId)
-        ?? connection?.projects?.find((entry) => entry.rootPath === copy.rootPath)
+        ?? connection?.projects?.find((entry) => arePathsEqual(entry.rootPath, copy.rootPath))
         ?? null;
+      // A computer with an older app still lists its Git worktrees as copies.
+      if (row && isLinkedWorktree(row)) continue;
       const targetId = connection ? connection.target.id : `${ACCOUNT_MACHINE_TARGET_PREFIX}${copy.machineKey}`;
       const runtimeName = connection
         ? connection.target.name?.trim() || connection.target.hostname || connection.target.id

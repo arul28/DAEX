@@ -32,6 +32,7 @@ import { Banner } from "../ui/notice";
 import { confirmDialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPanel";
 import { LaneShareRiskWord, LaneShareState } from "./laneShareUi";
@@ -132,7 +133,7 @@ function errorText(error: unknown): string {
 function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
   const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
   const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
-  const tabActive = Boolean(boundKey) && boundKey === activeKey;
+  const tabActive = sameBindingKey(boundKey, activeKey);
   const pin = useActiveRepositoryReader(tabActive);
   return { boundKey, active: tabActive && pin != null, pin };
 }
@@ -233,6 +234,13 @@ type ReceivedSummary = {
 
 const NO_OWNERS: OwnedShares["owners"] = new Map();
 
+/** The checkouts that hold a share, other than `pinKey`'s own, each once. */
+function otherOwners(owners: OwnedShares["owners"], pinKey: string | null): BindingKeyMap<OpenProjectBinding> {
+  const others = new BindingKeyMap<OpenProjectBinding>();
+  for (const owner of owners.values()) if (!sameBindingKey(owner.key, pinKey)) others.set(owner.key, owner);
+  return others;
+}
+
 // ── Lanes you shared ─────────────────────────────────────────────────────
 
 function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: GivenSummary) => void; reloadNonce?: number }) {
@@ -330,10 +338,10 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
   }, [active, boundKey, load, reloadNonce]);
 
   // The other checkouts' shares change there: a guest who joins one is this list's news too.
-  const siblingOwnersKey = [...new Set([...owners.values()].map((owner) => owner.key))].filter((key) => key !== pinKey).sort().join("\n");
+  const siblingOwnersKey = [...otherOwners(owners, pinKey).keys()].sort().join("\n");
   React.useEffect(() => {
     if (!active || !siblingOwnersKey) return undefined;
-    const pins = new Map([...owners.values()].filter((owner) => owner.key !== pinKey).map((owner) => [owner.key, owner] as const));
+    const pins = otherOwners(owners, pinKey);
     let timer: ReturnType<typeof setTimeout> | null = null;
     const stops = [...pins.values()].map((owner) => window.ade.laneShare.onEvent((event) => {
       if (event.type === "lane_share_guest_turn_running" || timer) return;
@@ -413,7 +421,7 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
     try {
       // A share stops on the checkout that holds it, which drops the guest at
       // once; one this window can't reach stops at the account (`revokeGivenShares`).
-      const byOwner = new Map<string, { owner: OpenProjectBinding; entries: LaneShareGivenEntry[] }>();
+      const byOwner = new BindingKeyMap<{ owner: OpenProjectBinding; entries: LaneShareGivenEntry[] }>();
       const elsewhere: LaneShareGivenEntry[] = [];
       for (const entry of entries) {
         const owner = ownerOf(entry);

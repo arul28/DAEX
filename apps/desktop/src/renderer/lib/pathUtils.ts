@@ -1,3 +1,4 @@
+import { withoutExtendedLengthPrefix } from "../../shared/pathCase";
 import { isWindowsAbsolutePath, normalizePath, normalizePathForComparison, normalizeSeparators } from "../../shared/pathNormalize";
 import { rendererHostPlatform } from "./platform";
 
@@ -70,10 +71,15 @@ export function sameBindingKey(left: string | null | undefined, right: string | 
     && bindingComparisonKey(left) === bindingComparisonKey(right);
 }
 
+/** `normalizePath`, with a Windows folder written with its extended-length prefix (`\\?\C:\x`) read as the plain one. */
+function normalizePlainPath(value: string): string {
+  return normalizePath(withoutExtendedLengthPrefix(value));
+}
+
 export function normalizePathForWorkspaceComparison(value: string, workspaceRoot?: string | null): string {
-  const normalized = normalizePath(value);
+  const normalized = normalizePlainPath(value);
   if (!normalized.length) return "";
-  const normalizedWorkspaceRoot = normalizePath(workspaceRoot ?? "");
+  const normalizedWorkspaceRoot = normalizePlainPath(workspaceRoot ?? "");
   return isWindowsAbsolutePath(normalizedWorkspaceRoot) || isWindowsAbsolutePath(normalized)
     ? normalized.toLowerCase()
     : normalized;
@@ -103,9 +109,9 @@ export function isPathEqualOrDescendant(filePath: string, rootPath: string, work
 }
 
 export function remapPathForRename(filePath: string, oldPath: string, newPath: string, workspaceRoot?: string | null): string {
-  const normalizedPath = normalizePath(filePath);
-  const normalizedOld = normalizePath(oldPath);
-  const normalizedNew = normalizePath(newPath);
+  const normalizedPath = normalizePlainPath(filePath);
+  const normalizedOld = normalizePlainPath(oldPath);
+  const normalizedNew = normalizePlainPath(newPath);
   if (!normalizedOld || !normalizedNew) return normalizedPath;
 
   const normalizedPathComparable = normalizePathForWorkspaceComparison(normalizedPath, workspaceRoot ?? oldPath);

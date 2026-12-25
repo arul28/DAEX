@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
-import { ownSharesAcrossCheckouts, type LaneShareTopology } from "./laneShareRoutes";
+import { ownSharesAcrossCheckouts, pinsForRequest, type LaneShareTopology } from "./laneShareRoutes";
 
 /**
  * Which checkout an edit or a revoke is sent to. A wrong owner is refused by
@@ -32,6 +32,7 @@ const topology = {
   }],
   projects: null,
   machineNames: {},
+  localProjects: [],
 } as unknown as LaneShareTopology;
 const share = (grantId: string, over: Partial<LaneShareGivenEntry>) =>
   ({ grantId, laneId: grantId, state: "active", local: false, machineKey: "box-key", repoKey: "repo:github.com/example/repo", ...over }) as LaneShareGivenEntry;
@@ -51,4 +52,49 @@ it.each<[string, Partial<LaneShareGivenEntry>, () => Promise<unknown>, { owner: 
   expect(owners.get("mine")?.key).toBe(tab.key);
   expect({ owner: owners.get("theirs")?.key, asked, local: shares.find((entry) => entry.grantId === "theirs")?.local }).toEqual(expected);
   expect(shares.map((entry) => entry.grantId)).toEqual(["mine", "theirs"]);
+});
+
+/**
+ * Which folders a request's answer is sent to, main first. A Git worktree holds
+ * no lane of its own; a clone this window never opened can hold the lane.
+ */
+const here = "this-key";
+const repoKey = "repo:github.com/example/repo";
+const worktreeOf = { rootPath: "/work/main", displayName: "main" };
+const folder = (rootPath: string, over: Record<string, unknown> = {}) =>
+  ({ rootPath, displayName: "repo", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...over });
+const accountCopy = (rootPath: string, over: Record<string, unknown> = {}) =>
+  ({ checkoutId: rootPath, machineKey: here, rootPath, isMain: false, ...over });
+const localTopology = {
+  ...topology,
+  activePin: null,
+  thisMachineKey: here,
+  projects: [{ id: "ap_1", name: "repo", repoKey, aliases: [], copies: [accountCopy("/work/published-worktree", { isMain: true }), accountCopy("/work/second"), accountCopy("/work/main", { isMain: true })] }],
+  localProjects: [
+    folder("/work/published-worktree", { worktreeOf }),
+    folder("/work/worktree", { worktreeOf }),
+    folder("/work/main/"),
+    folder("/work/cli-only"),
+    folder("/work/unplugged", { exists: false }),
+    folder("/work/other", { gitOriginUrl: "https://github.com/example/other.git" }),
+  ],
+} as unknown as LaneShareTopology;
+
+it("reaches every clone on this computer, also one only its brain knows, and no worktree", () => {
+  expect(pinsForRequest({ machineKey: here, repoKey }, localTopology).map((route) => route.pin.rootPath))
+    .toEqual(["/work/main", "/work/second", "/work/cli-only"]);
+});
+
+it("reaches no worktree on another computer", () => {
+  const [box] = topology.connections;
+  const connections = [{ ...box!, projects: [...box!.projects, { ...box!.projects[0]!, projectId: "worktree", rootPath: "/box/worktree", isMain: true, worktreeOf }] }];
+  expect(pinsForRequest({ machineKey: "box-key", repoKey }, { ...topology, connections }).map((route) => route.pin.rootPath).sort())
+    .toEqual(["/box/sibling", "/box/tab"]);
+});
+
+it("finds the clone that holds a share before this tab's own origin is known", async () => {
+  const tabHere: OpenProjectBinding = { kind: "local", key: "local:/work/second", rootPath: "/work/second", displayName: "repo" };
+  vi.stubGlobal("window", { ade: { laneShare: { list: async (_args: unknown, pin: OpenProjectBinding) => ({ shares: [share("theirs", { local: pin.rootPath === "/work/cli-only", machineKey: here })] }) } } });
+  const { owners } = await ownSharesAcrossCheckouts(tabHere, [share("theirs", { machineKey: here })], { ...localTopology, activePin: tabHere });
+  expect(owners.get("theirs")?.rootPath).toBe("/work/cli-only");
 });

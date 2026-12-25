@@ -253,6 +253,45 @@ describe("account project sync", () => {
     ]);
   });
 
+  // Published, it would be a copy other computers open and send new lanes to,
+  // and main when it was opened last.
+  it("never publishes a Git worktree of a repository as a copy, wherever its folder is", async () => {
+    vi.spyOn(folderPolicy, "isInsideTempFolder").mockReturnValue(false);
+    const clone = path.join(adeDir, "app");
+    const worktree = path.join(adeDir, "app-wt");
+    const git = (...args: string[]) => execFileSync("git", ["-C", clone, "-c", "user.email=test@example.com", "-c", "user.name=Test", ...args]);
+    fs.mkdirSync(clone);
+    git("init", "-q");
+    git("commit", "--no-gpg-sign", "--allow-empty", "-qm", "initial");
+    git("worktree", "add", "-q", worktree);
+    const record = (projectId: string, rootPath: string, lastOpenedAt: number) => ({
+      projectId, rootPath, lastOpenedAt, gitOriginUrl: "https://github.com/octo/app.git", catalogVisibility: "recent", registrationSource: "desktop",
+    }) as unknown as ProjectRecord;
+    const published: Array<{ checkoutId: string; isMain: boolean }> = [];
+    const sync = createAccountProjectSync({
+      adeDir,
+      registry: {
+        path: path.join(adeDir, "projects.json"),
+        list: () => [record("worktree", worktree, 2), record("clone", clone, 1)],
+        setAccountLinks: () => 0,
+        resolveMovedProjectId: () => null,
+      } as unknown as Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">,
+      getAccountUserId: () => "account-a",
+      lookupRepo: async () => ({ kind: "not_found" }),
+      readFolderStates: async (list) => list.map(() => "present" as const),
+      isDevTestMachine: () => false,
+      fetchImpl: async (_url, init) => {
+        if (init?.method === "PUT") published.push(...JSON.parse(String(init.body)).copies);
+        return Response.json({ projects: [], cursor: 0, reset: true, copies: [] });
+      },
+    });
+    sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "machine-1", accountOwnerId: null, accountProjectsCursor: 0 });
+    await sync.idle();
+
+    expect(published.map((copy) => [copy.checkoutId, copy.isMain])).toEqual([["clone", true]]);
+    await expect(sync.setMainCheckout("worktree")).resolves.toMatchObject({ ok: false, code: "not_a_copy" });
+  });
+
   // What a phone or another computer receives for a linked folder: the link
   // only for the account it was made for, and never the account id.
   it.each<[string, string | null, boolean]>([

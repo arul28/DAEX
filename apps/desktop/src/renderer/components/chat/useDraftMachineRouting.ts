@@ -11,7 +11,7 @@ import type {
 import type { CrossMachineLaneCatalogEntry, CrossMachineMachineLanes } from "../../state/appStore";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { useLiveThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
-import { arePathsEqual } from "../../lib/pathUtils";
+import { sameLocalPath } from "../../lib/pathUtils";
 import { isAdeCloudLaneComputerMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import {
   AUTO_CREATE_LANE_OPTION_ID,
@@ -255,7 +255,7 @@ export function useDraftMachineRouting({
           (candidate) => candidate.projectId === projectBinding.projectId,
         )?.gitOriginUrl
         : knownLocalProjects.find(
-          (candidate) => projectBinding != null && arePathsEqual(candidate.rootPath, projectBinding.rootPath),
+          (candidate) => projectBinding != null && sameLocalPath(candidate.rootPath, projectBinding.rootPath),
         )?.gitOriginUrl)
       ?? null;
     const options = deriveLaneMachineOptions({

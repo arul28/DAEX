@@ -2,6 +2,7 @@ import type { OpenProjectBinding, RemoteRuntimeConnectionStatus, TerminalSession
 import { isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { isSameLiveConnection } from "../../shared/remoteConnectionPhase";
 import { isAdeAvailable } from "../lib/adeAvailability";
+import { BindingKeyMap } from "../lib/pathUtils";
 import { shouldRefreshSessionListForChatEvent } from "../lib/chatSessionEvents";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
 import type { CrossMachineMachineLanes } from "./appStore";
@@ -376,7 +377,8 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
 
   /* ---- Feeds and event reads ---- */
 
-  const feeds = new Map<string, { slotId: string; dispose: () => void }>();
+  // By checkout: the same folder spelled another way keeps its one feed.
+  const feeds = new BindingKeyMap<{ slotId: string; dispose: () => void }>();
   const slotReadIds = new Set<string>();
   const sessionChangesByMachineId = new Map<string, Map<string, TerminalSessionChangedEvent["reason"]>>();
   let eventReadTimer: ReturnType<typeof setTimeout> | null = null;

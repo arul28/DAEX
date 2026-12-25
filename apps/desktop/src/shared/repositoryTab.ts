@@ -365,12 +365,15 @@ export function buildRepositoryCopies(
   };
 
   // 1. The account's copies. A copy whose machine is this computer is local;
-  //    on the web there is no this computer, so it is "another computer".
+  //    on the web there is no this computer, so it is "another computer". A
+  //    computer with an older DAEX still publishes its Git worktrees: a folder
+  //    a live source knows as one is no copy.
   if (tab.kind === "account") {
     for (const entry of inputs.accountCopies ?? []) {
       if (entry.projectId !== tab.id) continue;
       if (thisMachine && thisKey && entry.machineKey === thisKey) {
         const recent = thisMachine.localProjects.find((project) => project.kind !== "remote" && samePath(project.rootPath, entry.rootPath, thisPlatform));
+        if (recent && isLinkedWorktree(recent)) continue;
         if (has(THIS_MACHINE_ID, entry.rootPath, entry.checkoutId)) continue;
         const copy = localCopy({
           rootPath: entry.rootPath,
@@ -390,6 +393,7 @@ export function buildRepositoryCopies(
       const connection = connectionByKey.get(entry.machineKey) ?? null;
       const row = connection?.projects?.find((project) => project.projectId === entry.checkoutId)
         ?? connection?.projects?.find((project) => samePath(project.rootPath, entry.rootPath));
+      if (row && isLinkedWorktree(row)) continue;
       const copy = remoteCopy(connection, {
         machineKey: entry.machineKey,
         rootPath: entry.rootPath,

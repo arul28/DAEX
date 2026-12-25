@@ -15,6 +15,7 @@ import { accountMachineForTarget, unconnectedAwakeAccountMachines } from "../rem
 import { accountMachineDisplayName } from "../../../shared/accountDirectory";
 import type { AdeCloudIndexState } from "../../state/adeCloudLaneIndex";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
+import { localPathKey } from "../../lib/pathUtils";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
 import { pathFlavorOf } from "../../../shared/pathCase";
@@ -329,20 +330,23 @@ type CopySources = {
  * are removed, of any repository. Every copy counts, not one per machine: a
  * second copy on the same machine, a copy whose folder is missing, a copy on a
  * machine that is offline or runs an older ADE. `unknown`: a machine that is
- * not connected and whose project list ADE does not know may hold more.
+ * not connected and whose project list ADE does not know may hold more. A Git
+ * worktree is no copy: it goes with its main checkout.
  */
 export function remainingCopyOrigins(sources: CopySources, gone: ReadonlySet<string>): { origins: string[]; unknown: boolean } {
   const origins: string[] = [];
   let unknown = false;
+  // The removal and the list can spell one folder here in two ways.
+  const goneHere = new Set([...gone].map(localPathKey));
   for (const recent of sources.recents) {
-    if (recent.kind === "remote" || recent.worktreeOf) continue;
-    if (recent.gitOriginUrl && !gone.has(recent.rootPath)) origins.push(recent.gitOriginUrl);
+    if (recent.kind === "remote" || isLinkedWorktree(recent)) continue;
+    if (recent.gitOriginUrl && !goneHere.has(localPathKey(recent.rootPath))) origins.push(recent.gitOriginUrl);
   }
   for (const connection of sources.snapshot?.connections ?? []) {
     const projects = connection.projects ?? [];
     if (connection.state !== "connected" && projects.length === 0) unknown = true;
     for (const project of projects) {
-      if (project.gitOriginUrl && !gone.has(`remote:${connection.target.id}:${project.projectId}`)) origins.push(project.gitOriginUrl);
+      if (project.gitOriginUrl && !isLinkedWorktree(project) && !gone.has(`remote:${connection.target.id}:${project.projectId}`)) origins.push(project.gitOriginUrl);
     }
   }
   return { origins, unknown };

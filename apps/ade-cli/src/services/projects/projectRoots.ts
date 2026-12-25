@@ -3,6 +3,7 @@ import path from "node:path";
 import { hasTable, openReadOnlyDatabase } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { resolveMachineAdeDir } from "./machineLayout";
+import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
 import { ADE_DIR_NAMES, hasAdeDirIn, isAdeDirName, onForgetResolvedAdeDirs, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 
 export type ProjectRootResolution = {
@@ -297,14 +298,24 @@ export function linkedWorktreeParentRoot(worktreeRoot: string): string | null {
 /**
  * `linkedWorktreeParentRoot` without a synchronous read, for a caller on an
  * event loop that must not wait on a slow disk. Null when the folder is a
- * checkout of its own; undefined when its files don't say: they can't be read,
- * it holds no `.git`, or it is a worktree with no main checkout to name (gone,
- * or a bare repository).
+ * checkout of its own, or is there and holds no `.git` (a lane's folder still
+ * names its project by its path); undefined when its files don't say: they
+ * can't be read, or it is a worktree with no main checkout to name (gone, or a
+ * bare repository).
  */
 export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null | undefined> {
   try {
     const gitPath = path.join(worktreeRoot, ".git");
-    if (!(await fs.promises.stat(gitPath)).isFile()) return null;
+    const gitStat = await fs.promises.stat(gitPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (!gitStat) {
+      // A drive unplugged just now reads the same: only a folder that is there answers.
+      await fs.promises.stat(worktreeRoot);
+      return worktreeParentFromPath(worktreeRoot)?.rootPath ?? null;
+    }
+    if (!gitStat.isFile()) return null;
     const adminDir = parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), worktreeRoot);
     // A submodule, or a checkout with its Git data in another folder.
     if (!adminDir || !nameEquals(path.basename(path.dirname(adminDir)), "worktrees")) return null;

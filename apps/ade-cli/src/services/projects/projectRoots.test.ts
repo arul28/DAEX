@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
-import { findLinkedLaneWorktreeRoot, isRegisteredLinkedLanePath } from "./projectRoots";
+import { findLinkedLaneWorktreeRoot, isRegisteredLinkedLanePath, readLinkedWorktreeParentRoot } from "./projectRoots";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as {
@@ -90,6 +90,17 @@ describe("linked lane project roots", () => {
 
     expect(findLinkedLaneWorktreeRoot(fixture.nested)).toBeNull();
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
+  });
+
+  it("says a worktree replaced by a plain folder is none, and nothing of a folder that is gone", async () => {
+    const { parent, worktree } = makeLinkedWorktree();
+    expect(await readLinkedWorktreeParentRoot(worktree)).toBe(fs.realpathSync.native(parent));
+
+    fs.rmSync(path.join(worktree, ".git"));
+    expect(await readLinkedWorktreeParentRoot(worktree)).toBeNull();
+    // An unplugged drive reads the same, and must not clear what is known of it.
+    fs.rmSync(worktree, { recursive: true });
+    expect(await readLinkedWorktreeParentRoot(worktree)).toBeUndefined();
   });
 
   it("sees newly registered lanes immediately when ade.db changes within the same tick", () => {

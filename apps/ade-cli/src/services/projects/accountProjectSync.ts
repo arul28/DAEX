@@ -20,9 +20,10 @@ import { ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE } from "../../../../account-dire
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isInsideTempFolder } from "../../../../desktop/src/main/services/shared/pathCompare";
 import type { ProjectAccountLink, ProjectRecord, ProjectRegistry } from "./projectRegistry";
-import type { ProjectFolderState } from "./projectFolderPresence";
+import { readProjectFolderMarks, type ProjectFolderState } from "./projectFolderPresence";
 import type { GithubRepoLookup, GithubRepoLookupResult } from "./githubRepoLookup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
 import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
 
 /**
@@ -35,8 +36,9 @@ import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
  * 1. The heartbeat answer carries the list's cursor. When it differs from the
  *    one held here, read what changed (`GET /account/projects?since=`).
  * 2. Build this machine's copies from the registry: projects the person
- *    opened, with a GitHub origin, not a test registration, not gone, and
- *    not inside a folder a tool owns (`.git`, `node_modules`, `.ade/worktrees`,
+ *    opened, with a GitHub origin, not a test registration, not gone, not a
+ *    Git worktree of another checkout (wherever it is), and not inside a
+ *    folder a tool owns (`.git`, `node_modules`, `.ade/worktrees`,
  *    `.claude/worktrees`, the OS temp folders). A project opened on purpose
  *    (desktop, phone, `ade` with a path) counts anywhere else, a hidden
  *    folder such as `~/.config/nvim` too; any other one only in a real folder
@@ -689,8 +691,10 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
     // A folder that is gone is not a copy. A drive that is not plugged in, or
     // a check that ran out of time, keeps the copy: it is still the person's.
-    const states = await options.readFolderStates(withIdentity.map((candidate) => candidate.record));
-    return withIdentity.filter((_candidate, index) => states[index] !== "gone");
+    // Nor is a Git worktree: its repository's copy is its main checkout.
+    const folders = withIdentity.map((candidate) => candidate.record);
+    const [states, marks] = await Promise.all([options.readFolderStates(folders), readProjectFolderMarks(folders)]);
+    return withIdentity.filter((_candidate, index) => states[index] !== "gone" && !isLinkedWorktree(marks[index]!));
   };
 
   const runLookups = async (candidates: Candidate[], state: AccountProjectSyncState, limit: number): Promise<void> => {

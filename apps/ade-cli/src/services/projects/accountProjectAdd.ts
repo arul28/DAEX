@@ -17,6 +17,7 @@ import {
 } from "../sync/laneShareGrantService";
 import { isAccountProjectCopyFolder } from "./accountProjectSync";
 import type { ProjectRecord } from "./projectRegistry";
+import { linkedWorktreeParentRoot } from "./projectRoots";
 
 /**
  * Puts one of this computer's projects on the signed-in account
@@ -43,7 +44,7 @@ export type AccountProjectAddAnswer =
     /**
      * `linked`: the account lists this folder as a copy now. `pending`: the
      * next heartbeat links it. `not_a_copy`: the folder is one the copy sync
-     * leaves out (a lane worktree, a tool's or temp folder), so the project
+     * leaves out (a Git worktree, a tool's or temp folder), so the project
      * is on the account without this folder as its copy.
      */
     copy: "linked" | "pending" | "not_a_copy";
@@ -123,7 +124,7 @@ export async function addProjectToAccount(args: {
   if (!project) return { ok: false, code: "bad_answer", message: `Your account sent an answer ${BRAND.NAME} can't read.` };
 
   const linked = (): boolean => args.reread(record.projectId)?.accountProjectId === project.id;
-  let copy: "linked" | "pending" | "not_a_copy" = !isAccountProjectCopyFolder(record)
+  let copy: "linked" | "pending" | "not_a_copy" = !isAccountProjectCopyFolder(record) || linkedWorktreeParentRoot(record.rootPath) !== null
     ? "not_a_copy"
     : linked() ? "linked" : "pending";
   if (copy === "pending") {

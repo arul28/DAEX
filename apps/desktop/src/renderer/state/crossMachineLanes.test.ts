@@ -3,7 +3,8 @@
 import { createElement, type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, RecentProjectSummary, TerminalSessionSummary } from "../../shared/types";
+import { buildRepositoryCopies, type RepositoryTab } from "../../shared/repositoryTab";
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
@@ -24,6 +25,7 @@ import {
   unionSlotIdForBinding,
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
+  resolveThisMachineBindingForOrigin,
 } from "./crossMachineLanes";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { publishAccountStatus } from "../lib/account";
@@ -254,6 +256,33 @@ function pinnedMachineReads(read: (request: MachineReadRequest, binding: unknown
 }
 
 describe("this computer's other checkouts of the tab's repository", () => {
+  it("never answers with a Git worktree for the repository, also one marked main or listed by the account", () => {
+    const origin = "git@github.com:acme/repo-a.git";
+    const folder = (rootPath: string, extra: Partial<RecentProjectSummary> = {}): RecentProjectSummary =>
+      ({ rootPath, displayName: "Repo A", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...extra });
+    const worktree = folder("/work/wt", { isMain: true, worktreeOf: { rootPath: "/work/repo-a", displayName: "repo-a" } });
+    const clone = folder("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree, clone], origin)?.rootPath).toBe("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree], origin, new Set([worktree.rootPath]))).toBeNull();
+
+    const tab: RepositoryTab = { kind: "account", id: "ap_1", displayName: "repo-a", iconDataUrl: null, host: "github.com", repoKeys: ["repo:github.com/acme/repo-a"] };
+    const accountCopy = (machineKey: string, checkoutId: string, rootPath: string) =>
+      ({ projectId: "ap_1", machineKey, checkoutId, rootPath, isMain: true, displayName: "repo-a", lastSeenAt: 1 });
+    const copies = buildRepositoryCopies(tab, {
+      accountCopies: [accountCopy("here", "wt", "/work/wt"), accountCopy("box", "box-wt", "/box/wt")],
+      connections: [{
+        state: "connected",
+        target: { id: "box-target", name: "Box", hostname: "box", pairedMachine: { machineKey: "box" } },
+        projects: [
+          { projectId: "box-wt", rootPath: "/box/wt", displayName: "wt", gitOriginUrl: origin, exists: true, worktreeOf: { rootPath: "/box/repo-a", displayName: "repo-a" } },
+          { projectId: "box-clone", rootPath: "/box/repo-a", displayName: "repo-a", gitOriginUrl: origin, exists: true },
+        ],
+      }],
+      thisMachine: { machineKey: "here", localProjects: [worktree, clone] },
+    } as unknown as Parameters<typeof buildRepositoryCopies>[1]);
+    expect(copies.map((copy) => copy.rootPath).sort()).toEqual(["/box/repo-a", "/work/repo-a"]);
+  });
+
   it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {
     const origin = "git@github.com:acme/repo-a.git";
     const folder = (rootPath: string, extra: Record<string, unknown> = {}) => ({

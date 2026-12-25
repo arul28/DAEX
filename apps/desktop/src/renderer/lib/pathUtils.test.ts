@@ -50,6 +50,8 @@ describe("pathUtils", () => {
     expect(normalizePathForWorkspaceComparison("src\\Main.ts", "C:\\Repo")).toBe("src/main.ts");
     expect(arePathsEqual("src/Main.ts", "SRC\\main.ts", "C:\\Repo")).toBe(true);
     expect(isPathEqualOrDescendant("src/main.ts", "SRC", "C:\\Repo")).toBe(true);
+    // Windows can answer with the extended-length form of the workspace's own path.
+    expect(isPathEqualOrDescendant("\\\\?\\C:\\Repo\\src\\main.ts", "C:\\repo", "C:\\Repo")).toBe(true);
   });
 
   it("remaps renamed Windows descendants without dropping the drive root", () => {

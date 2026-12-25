@@ -9,6 +9,7 @@ import {
 import type { RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
@@ -373,7 +374,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
     for (const connection of input.remoteSnapshot?.connections ?? []) {
       if (connection.state !== "connected") continue;
       for (const record of connection.projects ?? []) {
-        if (record.exists === false || record.catalogVisibility === "system") continue;
+        if (record.exists === false || record.catalogVisibility === "system" || isLinkedWorktree(record)) continue;
         if (isSystemTempPath(record.rootPath)) continue;
         if (record.accountProjectId && projectIds.has(record.accountProjectId)) continue;
         const origin = cachedGitRemoteIdentity(record.gitOriginUrl ?? null);

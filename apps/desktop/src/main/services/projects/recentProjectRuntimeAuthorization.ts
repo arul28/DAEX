@@ -5,8 +5,8 @@ import { findSameFolder, sameFolder } from "../shared/sameFolder";
 import { readGitOriginUrlFromConfigOrGit } from "./recentProjectSummary";
 import type { RecentProjectSummary } from "../../../shared/types";
 
-/** A local checkout a window may reach: its root and the origin something recorded for it. */
-type RuntimeRootCandidate = { rootPath: string; gitOriginUrl?: string | null };
+/** A local checkout a window may reach. An origin recorded for it proves nothing, so none is kept here. */
+type RuntimeRootCandidate = { rootPath: string };
 
 /**
  * This machine's registered project at a root, with the repository links the
@@ -14,6 +14,7 @@ type RuntimeRootCandidate = { rootPath: string; gitOriginUrl?: string | null };
  * and its account project, so these join its old and new addresses.
  */
 export type RegisteredRuntimeRoot = RuntimeRootCandidate & {
+  gitOriginUrl?: string | null;
   githubRepoId?: number;
   accountProjectId?: string;
   accountProjectUserId?: string;
@@ -61,10 +62,10 @@ export function authorizeRecentProjectRuntimeRoot(args: {
     ?? registeredCandidate(args.requestedRootPath, args.findRegisteredProject, args.logger)
     ?? findSameFolder(recents, (entry) => entry.rootPath, args.requestedRootPath);
   if (!candidate) return null;
-  // The origin on disk now, over the one recorded: a checkout whose origin
-  // changed since must not pass as the old repository. An origin that comes
-  // through `[include]` or `[includeIf]` is git's to answer. While git gives no
-  // answer, nothing says that the recorded origin still holds, so refuse.
+  // The origin on disk now, never the one recorded: a checkout whose origin
+  // changed or was removed since must not pass as the old repository. An
+  // origin that comes through `[include]` or `[includeIf]` is git's to answer.
+  // While git gives no answer, nothing says what the origin is, so refuse.
   let originOnDisk: string | null;
   try {
     originOnDisk = readGitOriginUrlFromConfigOrGit(candidate.rootPath, { throwOnTransient: true });
@@ -74,18 +75,15 @@ export function authorizeRecentProjectRuntimeRoot(args: {
     });
     return null;
   }
-  const candidateOrigin = originOnDisk ?? candidate.gitOriginUrl ?? null;
-  const requestedIdentity = gitRemoteIdentity(candidateOrigin);
+  const requestedIdentity = gitRemoteIdentity(originOnDisk);
   if (!requestedIdentity) return null;
   const sameOrigin = args.activeOriginIsPeer
     // Another machine's alias belongs to its ssh config, so it never resolves
     // here. The raw origin on disk still matches an older peer that sends the
     // same alias as written.
-    ? isSameGitRepository(candidateOrigin, args.activeGitOriginUrl)
+    ? isSameGitRepository(originOnDisk, args.activeGitOriginUrl)
     : requestedIdentity === gitRemoteIdentity(args.activeGitOriginUrl);
   if (sameOrigin) return candidate.rootPath;
-  // The registry links join only a folder whose origin is read from disk: a
-  // recorded origin would vouch for its own link.
   return sameRegisteredRepository(candidate.rootPath, originOnDisk, args) ? candidate.rootPath : null;
 }
 

@@ -67,6 +67,8 @@ daex usage limits --all-machines --text
   its own id, path or name. When a machine has the repository only as a worktree,
   the command is refused with the worktree's path and id, and `--clone` makes a
   real copy there.
+  `--project-root <project id|owner/name>` on this computer follows the same
+  rule, and a worktree is never published as the account's copy.
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets
