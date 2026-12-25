@@ -656,6 +656,9 @@ describe("texting a scout from its home computer", () => {
     scout.line.failSend = false;
     update();
     scout.restart();
+    // The account comes and goes meanwhile: the second connect finds what the first one is still sending.
+    scout.off();
+    scout.back();
     await quiet();
     expect(scout.words()).toEqual(["One."]);
 

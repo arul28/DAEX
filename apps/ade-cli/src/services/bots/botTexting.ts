@@ -251,6 +251,9 @@ export function createBotTexting(deps: BotTextingDeps) {
   let currentKey = "";
   let hookId: string | null = null;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The newest try at the line, and whether it still runs. An older one's late answer counts for nothing. */
+  let lineTry = 0;
+  let connecting = false;
   let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
   let retryHeldTimer: ReturnType<typeof setTimeout> | null = null;
   let nextHeldRetryAt: number | null = null;
@@ -642,7 +645,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       if (wait !== undefined) return releaseHeldSoon(wait);
       for (const { id } of others) markSeen(id);
       // No text brings the chat up any more, and a turn from before a restart may still owe an answer.
-      if (currentKey && owesAnswer()) connectLater(currentKey, botId, CONNECT_RETRY_MS.length - 1, CONNECT_RETRY_MS.at(-1)!);
+      if (currentKey && owesAnswer()) connectLater(botId, CONNECT_RETRY_MS.length - 1, CONNECT_RETRY_MS.at(-1)!);
       await giveUpOn(botId, first.id);
       return;
     }
@@ -1117,38 +1120,42 @@ export function createBotTexting(deps: BotTextingDeps) {
   function stopLine(): void {
     if (connectTimer) clearTimeout(connectTimer);
     connectTimer = null;
+    lineTry += 1;
+    connecting = false;
     hookId = null;
     drain.stop();
     stopTyping();
   }
 
-  const connectLater = (key: string, botId: BotId, attempt: number, wait: number): void => {
+  const connectLater = (botId: BotId, attempt: number, wait: number): void => {
     if (connectTimer) clearTimeout(connectTimer);
-    connectTimer = setTimeout(() => void connect(key, botId, attempt), wait);
+    connectTimer = setTimeout(() => void connect(botId, attempt), wait);
     connectTimer.unref?.();
   };
   /** Lets go of the line and asks for it again, while the row still names a scout here. */
   function reconnect(wait: number): void {
     stopLine();
-    if (currentKey && state.botId) connectLater(currentKey, state.botId, 1, wait);
+    if (currentKey && state.botId) connectLater(state.botId, 1, wait);
   }
 
-  async function connect(key: string, botId: BotId, attempt = 0): Promise<void> {
+  async function connect(botId: BotId, attempt = 0): Promise<void> {
+    const own = (lineTry += 1);
+    connecting = true;
     try {
       const api = await deps.api();
       if (!api) throw new Error("signed out");
       const answer = await api.connectScoutTexts(botId);
-      if (key !== currentKey) return;
+      if (own !== lineTry) return;
       // The server says this scout isn't the one texted. True for good, or a setup still being saved there.
       if (!answer?.hookId || !answer.phone) {
         const wait = CONNECT_RETRY_MS[attempt];
-        if (wait !== undefined) connectLater(key, botId, attempt + 1, wait);
+        if (wait !== undefined) connectLater(botId, attempt + 1, wait);
         return;
       }
       if (answer.phone !== state.phone) {
         // Maybe set up with another phone while this computer slept or was signed out. What is kept here is for the last one then.
         const heard = await hear();
-        if (key !== currentKey) return;
+        if (own !== lineTry) return;
         if (!heard) throw new Error("texting may have another phone now, and the account's scouts couldn't be read");
         if (state.phone) startFresh(botId, state.at);
         state.phone = answer.phone;
@@ -1166,7 +1173,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       const timer = connectTimer;
       await releaseHeld(botId);
       // (Another connect is on its way when the last of those tries failed, or the line was let go meanwhile.)
-      if (key !== currentKey || connectTimer !== timer) return;
+      if (own !== lineTry || connectTimer !== timer) return;
       // The chat this scout has now: its turns may already owe an answer from before a restart.
       // (While texts wait for a chat that doesn't open, their own tries bring it up.)
       if (owesAnswer() && !(state.held.length && state.hostTries)) {
@@ -1174,9 +1181,11 @@ export function createBotTexting(deps: BotTextingDeps) {
         if (state.botId === botId) state.sessionId = sessionId;
       }
     } catch (error) {
-      if (key !== currentKey) return;
+      if (own !== lineTry) return;
       logger.warn("bots.texting_connect_failed", { botId, attempt, error: errorText(error) });
-      connectLater(key, botId, attempt + 1, CONNECT_RETRY_MS[Math.min(attempt, CONNECT_RETRY_MS.length - 1)]!);
+      connectLater(botId, attempt + 1, CONNECT_RETRY_MS[Math.min(attempt, CONNECT_RETRY_MS.length - 1)]!);
+    } finally {
+      if (own === lineTry) connecting = false;
     }
   }
 
@@ -1252,7 +1261,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       state.at = here.at;
       save();
     }
-    void connect(key, here.botId);
+    void connect(here.botId);
   }
 
   /* ── What the scout itself can do about it ── */
@@ -1266,7 +1275,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       // On, but not picked up here: hear the newest row and ask for the line now, not at the next retry.
       void deps.pull().catch(() => false).then(() => {
         refresh();
-        if (currentKey && !hookId) reconnect(0);
+        if (currentKey && !hookId && !connecting) reconnect(0);
       });
     }
     return scoutTextingReport({
