@@ -43,9 +43,6 @@ Paths are under `apps/desktop/src/`.
 - **Cursor discovery is per surface** (`cursorSource`: `"sdk" | "cli" | "all"`).
   Chat uses the SDK (fast); Work CLI drafts use `cursor-agent` (slow). The other
   source is served from last-known-good (`runtimeCatalogCache.ts`).
-- **Claude runtime probe** (`claudeRuntimeProbe.ts`) is fully isolated
-  (`settingSources: []`, no MCP, `persistSession: false`); a new probe option
-  must not be able to fail the health answer.
 - **Claude account skills download first.** A claude.ai account syncs skills and
   plugins into `<config>/skills/synced` on its first session, which changes the
   skill list (and prompt cache) of a chat started meanwhile.

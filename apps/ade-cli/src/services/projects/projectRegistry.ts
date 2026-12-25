@@ -526,8 +526,7 @@ export class ProjectRegistry {
    * away, on a mount that does not answer) keeps its saved origin.
    */
   async listForRpc(): Promise<ProjectRecord[]> {
-    await this.askSavedFolders();
-    const records = this.read().projects;
+    const records = (await this.readAskingFolders()).projects;
     const states = await readProjectFolderStates(records);
     const now = Date.now();
     return Promise.all(records.map(async (record, index) => {
@@ -1301,21 +1300,34 @@ export class ProjectRegistry {
     );
   }
 
-  /** Ask the saved folders whether they answer, before `read()` looks at each on the event loop. */
-  private async askSavedFolders(): Promise<void> {
+  /**
+   * `read()` for a caller that can wait. When it would look at each folder on
+   * the event loop, the folders are asked first whether they answer: again,
+   * since an answer kept from before can be older than the disk's failure.
+   */
+  private async readAskingFolders(): Promise<ProjectRegistryFile> {
     let saved: unknown;
     try {
       // On this thread, as `read()`: a pool whose threads all wait on hung folders would never get to it.
-      const known = this.readCache;
-      const raw = known?.raw != null && known.identity === statIdentity(fs.statSync(this.layout.projectsPath))
-        ? known.raw
-        : fs.readFileSync(this.layout.projectsPath, "utf8");
-      saved = (JSON.parse(raw) as { projects?: unknown } | null)?.projects;
+      const identity = statIdentity(fs.statSync(this.layout.projectsPath));
+      const current = this.currentRead(identity);
+      if (current) return current;
+      const raw = this.readCache?.identity === identity ? this.readCache.raw : null;
+      saved = (JSON.parse(raw ?? fs.readFileSync(this.layout.projectsPath, "utf8")) as { projects?: unknown } | null)?.projects;
     } catch {
-      return; // `read()` reports a file it can't use.
+      return this.read(); // It reports a file it can't use.
     }
-    if (!Array.isArray(saved)) return;
-    await readProjectFolderStates(saved.filter((record): record is { rootPath: string } => typeof record?.rootPath === "string"));
+    if (Array.isArray(saved)) {
+      const folders = saved.filter((record): record is { rootPath: string } => typeof record?.rootPath === "string");
+      await readProjectFolderStates(folders, { fresh: true });
+    }
+    return this.read();
+  }
+
+  /** The last read while it still stands for the unchanged file: no folder is looked at. */
+  private currentRead(identity: string): ProjectRegistryFile | null {
+    const cached = this.readCache;
+    return cached?.identity === identity && Date.now() - cached.at < REGISTRY_READ_CACHE_MS ? cloneRegistryFile(cached.file) : null;
   }
 
   private read(): ProjectRegistryFile {
@@ -1332,11 +1344,10 @@ export class ProjectRegistry {
       }
       throw error;
     }
+    const current = this.currentRead(identity);
+    if (current) return current;
     const now = Date.now();
     const cached = this.readCache?.identity === identity ? this.readCache : null;
-    if (cached && now - cached.at < REGISTRY_READ_CACHE_MS) {
-      return cloneRegistryFile(cached.file);
-    }
     // An unchanged file holds the same text, so only the roots are normalized
     // again. Reading it again on the event loop held a Windows brain 2.7 s
     // while its disk stalled (2026-11-04).

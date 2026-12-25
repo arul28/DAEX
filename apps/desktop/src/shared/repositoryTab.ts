@@ -29,7 +29,7 @@ export type RepositoryTabId = AccountProjectId | ThisComputerOnlyTabId;
 
 export type RepositoryTab =
   | {
-      /** A GitHub repository on the account (`AccountProject`). */
+      /** A GitHub repository on the account (`AccountProjectView`). */
       kind: "account";
       id: AccountProjectId;
       /** The repository's name on the account, never a machine name. */

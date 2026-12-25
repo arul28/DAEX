@@ -695,10 +695,10 @@ Medium-hour; the person sees credits.
 - **Sizes** (`catalog.sizes`, `plans.ts`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
   GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 48 GB), X-Large (4/16
   full, 4x, 60 GB). Those four rows are frozen: every app in use reads them by
-  `tier`. Four more are read but not listed yet (`offered: false`): `c-4x16`
+  `tier`. Four more shapes are offered (`offered: true`) beside them: `c-4x16`
   (1.65x, 40 GB), `c-4x32` (2.9x, 60 GB), `vm-2x8` (2x, 40 GB) and `vm-8x32`
   (8x, 80 GB). A request names a size by `shapeId` (the row's `id`), by `type`,
-  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`) stay only
+  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`, `offered: false`) stay only
   for the computers that run at them (their disks grow to 48 and 60 GB):
   nothing new starts at one or resizes into one, but a lane kept without its
   computer may come back at the one it had. A message that restores a kept
@@ -723,8 +723,9 @@ Medium-hour; the person sees credits.
     still shows its real CPU, memory and rate, and is never offered again.
   - A borrowed computer (runner), `@DAEX Cloud` in a message and a device source
     stay on the four tiers.
-  - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
-    `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
+  - All eight active shapes (`c-2x4`, `c-4x8`, `c-4x16`, `c-4x32`, `vm-2x8`,
+    `vm-4x8`, `vm-4x16`, `vm-8x32`) are offered in `plans.ts`; `cloudTiers.test.ts`
+    and the website's `pricingView.test.ts` test all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. **On Free**, all of the account's
   computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a

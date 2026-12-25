@@ -4,6 +4,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AccountVaultBridge } from "../../../../desktop/src/main/services/account/accountVaultBridge";
 import {
   createLinearAccountSync,
+  LINEAR_SHARED_WITH_KEY,
   type LinearAccountCredential,
 } from "../../../../desktop/src/main/services/cto/linearAccountSync";
 import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "../../../../desktop/src/main/services/cto/linearAppClient";
@@ -58,6 +59,8 @@ export function createHeadlessLinearCredentialService(args: {
   logger?: Logger;
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
+  /** See `LinearAccountSyncArgs`. */
+  getAbsentAccountUserId?: () => string | null | undefined;
   getDeviceId?: () => string | null;
 }): HeadlessLinearCredentialService {
   const secretsDir = path.join(args.adeDir, "secrets");
@@ -183,6 +186,7 @@ export function createHeadlessLinearCredentialService(args: {
     projectRoot: path.dirname(args.adeDir),
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
+    getAbsentAccountUserId: args.getAbsentAccountUserId,
     getDeviceId: args.getDeviceId,
     logger: args.logger,
     readLocal: () => {
@@ -190,7 +194,11 @@ export function createHeadlessLinearCredentialService(args: {
       unsavedChange.assertSaved();
       return readStoredCredential();
     },
-    localIsFromAccount: () => getCredentialProvenance(tokenKey).source === "account",
+    localAccountUserId: () => getCredentialProvenance(tokenKey).accountUserId,
+    sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
+    setSharedWith: (accountUserId) => accountUserId
+      ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))
+      : deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY),
     hasEnvToken: () => envToken("ADE_LINEAR_API", "LINEAR_API_KEY", "ADE_LINEAR_TOKEN", "LINEAR_TOKEN") !== null,
     writeFromAccount: (record, accountUserId) => {
       // Ownership first, so a failed value write cannot leave an account
@@ -314,14 +322,7 @@ export function createHeadlessLinearCredentialService(args: {
     };
   };
 
-  /** The account's copy goes also when the store refuses, or the next sync would connect this computer again. */
-  const clearEverywhere = (): void => {
-    try {
-      clearStoredCredential();
-    } finally {
-      accountSync.publish(null);
-    }
-  };
+  const clearEverywhere = (): void => accountSync.disconnect(clearStoredCredential);
 
   const disconnect = (): void => {
     tokenRefresher.forgetOtherOwner();
@@ -446,7 +447,10 @@ export function createHeadlessLinearCredentialService(args: {
     clearOAuthClientCredentials() {
       writeCredential(oauthClientKey, null);
     },
-    purgeAccountCredentials,
+    purgeAccountCredentials() {
+      accountSync.accountLeft();
+      purgeAccountCredentials();
+    },
     getOAuthClientCredentials() {
       // Resolution order lives in readOAuthClientCredentials: user-configured
       // client, then the bundled ADE Linear app (PKCE — no secret ships).

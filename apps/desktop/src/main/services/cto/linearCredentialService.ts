@@ -5,7 +5,7 @@ import { safeStorage } from "electron";
 import { isSecureStorageAvailable, isSecureStorageCheckPending } from "../shared/secureStorage";
 import type { Logger } from "../logging/logger";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
-import { createLinearAccountSync, type LinearAccountCredential } from "./linearAccountSync";
+import { createLinearAccountSync, LINEAR_SHARED_WITH_KEY, type LinearAccountCredential } from "./linearAccountSync";
 import type { IntegrationCredentialStorage } from "../account/integrationCredentialStorage";
 import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "./linearAppClient";
 import {
@@ -55,6 +55,8 @@ type LinearCredentialServiceArgs = {
   credentialStore?: SyncCredentialStore | null;
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
+  /** See `LinearAccountSyncArgs`. */
+  getAbsentAccountUserId?: () => string | null | undefined;
   getDeviceId?: () => string | null;
   fetchImpl?: typeof fetch;
 };
@@ -532,7 +534,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   ): void {
     persistTokenLocally(record, source, refreshSource);
     // The project's connection follows it to the account's other machines.
-    if (options.publish !== false) accountSync.publish(toAccountCredential(record));
+    const credential = options.publish === false ? null : toAccountCredential(record);
+    if (credential) accountSync.publish(credential);
   }
 
   const persistOAuthClientCredentials = (
@@ -679,14 +682,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
   const clearConnection = (): void => replaceConnection(null, () => persistTokenLocally(null));
 
-  /** The account's copy goes also when the store refuses, or the next sync would connect this computer again. */
-  const clearEverywhere = (): void => {
-    try {
-      clearConnection();
-    } finally {
-      accountSync.publish(null);
-    }
-  };
+  const clearEverywhere = (): void => accountSync.disconnect(clearConnection);
 
   /** Removes what came from the account, and keeps what is this device's own. `purgeOwed` stays true until all of it is gone. */
   const purge = (): void => {
@@ -725,6 +721,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     projectRoot,
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
+    getAbsentAccountUserId: args.getAbsentAccountUserId,
     getDeviceId: args.getDeviceId,
     logger: args.logger,
     readLocal: () => {
@@ -733,7 +730,11 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       unsavedChange.assertSaved();
       return toAccountCredential(readLocalStoredToken());
     },
-    localIsFromAccount: () => getCredentialProvenance(MACHINE_TOKEN_KEY).source === "account",
+    localAccountUserId: () => getCredentialProvenance(MACHINE_TOKEN_KEY).accountUserId,
+    sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
+    setSharedWith: (accountUserId) => accountUserId
+      ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))
+      : deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY),
     hasEnvToken: () => readEnvToken() !== null,
     writeFromAccount: (record, accountUserId) => {
       const provenance = accountProvenance(accountUserId);
@@ -887,6 +888,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
     /** Remove account-hydrated Linear values while retaining device values. */
     purgeAccountCredentials(): void {
+      accountSync.accountLeft();
       purge();
       if (purgeOwed) args.logger?.warn("linear_sync.account_purge_deferred", {});
     },

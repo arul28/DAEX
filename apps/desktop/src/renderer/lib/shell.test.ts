@@ -117,7 +117,7 @@ describe("shell helpers", () => {
   });
 
   // cmd.exe and PowerShell act on these with no space near them, and the command is pasted at one of the two.
-  it.each(["C:\\Dev\\r&d\\app", "a|b", "a(b)", "a;b", "a,b", "--name=x", "=foo", "@app", "100%", "it's", "C:\\my app\\"])(
+  it.each(["C:\\Dev\\r&d\\app", "a|b", "a(b)", "a;b", "a,b", "--name=x", "=foo", "@app", "100%", "it's", "C:\\my app\\", "-foo.bar", "-foo:"])(
     "quotes %s in a printed Windows command",
     (word) => {
       const printed = quotePrintedWord(word, "win32");
@@ -134,14 +134,18 @@ describe("shell helpers", () => {
     ["win32", "a $(calc) $env:X", '"a `$(calc) `$env:X"'],
     ["win32", "a`b", '"a``b"'],
     ["win32", "x” ; calc ; “y", '"x`” ; calc ; `“y"'],
-    // A backtick before the quote would end the quotes in cmd.exe, and run calc there.
-    ["win32", 'a"&calc $x', '"a""&calc `$x"'],
+    // No spelling of a double quote is one word everywhere: a doubled one splits in PowerShell 5.1, and any other runs calc in cmd.exe.
+    ["win32", 'a"&calc $x', `"a'&calc \`$x"`],
+    ["win32", 'a " --project-root evil', `"a ' --project-root evil"`],
     ["win32", "a\r\ncalc", '"a  calc"'],
-    ["win32", "", "'\"\"'"],
+    // PowerShell can drop an empty word, and the next flag becomes the value.
+    ["win32", "", '" "'],
     ["win32", "--", '"--"'],
     ["darwin", "/apps/hey!1", "'/apps/hey!1'"],
     ["linux", "it's $x!", "'it'\\''s $x!'"],
     ["linux", "a\n!b", "$'a\\n\\x21b'"],
+    // A terminal acts on Ctrl+C or Escape inside quotes too.
+    ["linux", "a\x03'\x1b[2J\x85", "$'a\\x03\\'\\x1b[2J\\xc2\\x85'"],
     ["linux", "/apps/x", "/apps/x"],
   ] as const)("prints for %s the word %j", (platform, word, printed) => {
     expect(quotePrintedWord(word, platform)).toBe(printed);
