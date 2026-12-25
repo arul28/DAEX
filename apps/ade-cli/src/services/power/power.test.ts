@@ -2195,8 +2195,8 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
 
   // An X-Large computer with an 8 GB disk and 2.7 GB free asks for 7.2 GB free: a 16 GB disk. No plan limits disk:
   // up to the size's disk maximum it grows with nothing to ask, however much the account's computers use.
-  // The computer (memory GB, disk GB, free GB), the ask, and what grows: X-Large (4/16) holds 100 GB, Large (4/8) 50,
-  // which a 4 GB start in 4 GB steps can't land on, so its last whole step is 48. Last: what the next boot (a new
+  // The computer (memory GB, disk GB, free GB), the ask, and what grows: X-Large (4/16) holds 60 GB, Large (4/8)
+  // 48. An older server's Large held 50, which a 4 GB start in 4 GB steps can't land on, so its last whole step is 48. Last: what the next boot (a new
   // grower on the same state file, as after the grow's restart) tells the chat: the size grown to, and the `--disk`
   // asked for when it stopped short of it, so its card can say why.
   it.each<[string, number, number, number, { needFreeBytes: number } | { toGb: number }, string, number[], RegExp | null, { toGb: number; askedToGb: number | null } | null]>([
@@ -2209,6 +2209,7 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
     try {
       const statfs = vi.spyOn(fs, "statfsSync").mockReturnValue(disk(freeGb, diskGb));
       const resized: number[] = [];
+      const catalog = cloudCatalogOf(null);
       const client = {
         getInstance: async () => ({ id: "i-1", type: "vm", resources: { cpu: 4, memory: memoryGb, disk: diskGb }, metadata: {} }),
         getAccount: async () => ({
@@ -2216,7 +2217,7 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
           rules: "paid",
           planId: "plus",
           disk: { usedGb: 78, limitGb: null },
-          catalog: cloudCatalogOf(null),
+          catalog: { ...catalog, sizes: catalog.sizes.map((size) => (size.tier === "large" ? { ...size, diskMaxGb: 50 } : size)) },
         }),
         resizeInstance: async (_id: string, resources: { disk?: number }) => {
           resized.push(resources.disk ?? 0);

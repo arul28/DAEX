@@ -189,4 +189,45 @@ describe("cloud launches in a browser tab", () => {
     expect(launchStatus).not.toHaveBeenCalled();
     launches.dispose();
   });
+
+  it("opens directly via server.sessionId fallback when brain.get stays null after the server reports done", async () => {
+    let server = serverRecord({ state: "running", sessionId: null });
+    const onChatOpened = vi.fn();
+    const brain = {
+      get: vi.fn(async () => null),
+      queueMessage: vi.fn(),
+      list: vi.fn(async () => []),
+      onEvent: vi.fn(() => () => {}),
+    };
+    const launches = createCloudChatLaunches({
+      cloud: () => ({
+        startLaunch: vi.fn(async () => server),
+        launchStatus: vi.fn(async () => server),
+        activeLaunches: async () => ({ launches: [] }),
+        launchMessages: vi.fn(async () => ({ messages: [] })),
+      }) as unknown as CloudApiClient,
+      computers: async () => computers,
+      connect: async () => COMPUTER.targetId,
+      projectOn: async () => COMPUTER,
+      brain,
+      readImage: vi.fn(),
+      stageFile: vi.fn(),
+      onChatOpened,
+    } as unknown as CloudChatLaunchDeps);
+    const seen: ChatLaunchSnapshot[] = [];
+    launches.chatLaunch.onEvent((event: ChatLaunchEvent) => { if (event.type === "launch-updated") seen.push(event.launch); }, TAB);
+
+    await launches.chatLaunch.start(START, TAB);
+    server = serverRecord({ state: "done", sessionId: "chat-direct-1", updatedAt: 2 });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(seen.at(-1)).toMatchObject({
+      phase: "completed",
+      sessionCreated: true,
+      sessionId: "chat-direct-1",
+      cloud: { binding: { key: COMPUTER.key } },
+    });
+    expect(onChatOpened).toHaveBeenCalledWith(expect.objectContaining({ outcome: "opened" }));
+    launches.dispose();
+  });
 });

@@ -70,14 +70,17 @@ export function createProjectChangeWatch(options: {
     let live = true;
     let requestVersion = stateVersion;
     const end = watchAccountProjects({
-      credentials: async () => {
-        if (failures > 0 && !suspended) {
+      credentials: async (opts) => {
+        let oneShotForceRefresh = opts?.forceRefresh === true;
+        if (failures > 0 && !suspended && !oneShotForceRefresh) {
           await pause(Math.min(MAX_EXTRA_WAIT_MS, FIRST_EXTRA_WAIT_MS * 2 ** (failures - 1)));
         }
         while (live) {
           if (!suspended) {
             requestVersion = stateVersion;
-            const credentials = await options.credentials(refusedToken).catch((error: unknown) => {
+            const forceRefresh = oneShotForceRefresh || refusedToken;
+            oneShotForceRefresh = false;
+            const credentials = await options.credentials(forceRefresh).catch((error: unknown) => {
               if (live && requestVersion === stateVersion) failures += 1;
               throw error;
             });

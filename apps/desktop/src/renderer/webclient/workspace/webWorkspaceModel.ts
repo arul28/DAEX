@@ -255,9 +255,14 @@ function reachabilityCopy(status: WebMachineStatus, lastSeenAt: string | number 
 }
 
 function gitOriginUrl(project: SyncMobileProjectSummary): string | null {
-  return project.repoOwner && project.repoName
-    ? `https://github.com/${project.repoOwner}/${project.repoName}`
-    : null;
+  if (project.repoOwner && project.repoName) {
+    return `https://github.com/${project.repoOwner}/${project.repoName}`;
+  }
+  const scope = project.repoScopeKey?.trim();
+  if (scope?.startsWith("repo:") && scope.length > "repo:".length) {
+    return `https://${scope.slice("repo:".length)}`;
+  }
+  return null;
 }
 
 /** Extracts the relay machine key from a saved `machineKeyUrl` (`…/connect/<key>`), or null. */

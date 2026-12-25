@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../../shared/types";
+import type { BrowserAccountClient, BrowserAccountSnapshot } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
+import { createAttentionNamespace } from "../attention";
 import type { CommandCaller } from "../infra/commandCaller";
 import { EventBus } from "../infra/eventBus";
 import { TerminalRegistry } from "../infra/registries";
@@ -338,5 +340,58 @@ describe("macDesktop namespace pin guard", () => {
     // A pin restating this adapter's own binding still reaches the host.
     await macDesktop.screenshot({ laneId: "lane-1", caption: "the fix" }, remotePin(OWN_ENV, OWN_PROJECT));
     expect(call.mock.calls.map((entry) => entry[0])).toEqual(["macDesktop.screenshot"]);
+  });
+});
+
+describe("attention namespace on DAEX Cloud stand-in client", () => {
+  it("opens owned Activity items in a new /open tab without pairing or switching project", async () => {
+    const pairWithAccountMachine = vi.fn();
+    const switchProject = vi.fn();
+    const infra = {
+      client: {
+        getStatus: () => ({ envId: "ade-cloud:proj-1", selectedEnvId: "ade-cloud:proj-1", state: "connected", hostDeviceId: "ade-cloud" }),
+        pairWithAccountMachine,
+        switchProject,
+      } as unknown as AdeSyncClient,
+      state: { getProjectId: () => null, getProject: () => null },
+      commands: { call: vi.fn(), hasAction: () => false } as unknown as CommandCaller,
+      events: new EventBus<AdapterEvents>(),
+      addDispose: () => {},
+    } as unknown as AdapterInfra;
+    const snapshot: BrowserAccountSnapshot = {
+      state: "signed_in",
+      userId: "user-1",
+      email: "dev@example.com",
+      name: "Dev",
+      imageUrl: null,
+      expiresAt: null,
+      machines: [{ machineKey: "mk-owner", deviceId: "dev-owner", name: "Mac Studio", online: true, hostId: "host-owner", projects: [] } as never],
+      relayBaseUrls: [],
+      message: null,
+    };
+    const accountClient = {
+      getSnapshot: () => snapshot,
+      cloudApiTransport: () => null,
+      readAccountProjects: vi.fn(async () => ({ state: "ready", projects: [] })),
+    } as unknown as BrowserAccountClient;
+    const openedTab = { opener: {} as unknown, location: { href: "" }, close: vi.fn() };
+    const openSpy = vi.fn((_url?: string, _target?: string, _features?: string) => openedTab as unknown as Window);
+    vi.stubGlobal("window", { location: { origin: "https://app.ade-app.dev" }, open: openSpy });
+    try {
+      const attention = createAttentionNamespace(infra, accountClient);
+      await attention.openItem({
+        id: "att-1",
+        machine: { machineId: "dev-owner", deviceId: "dev-owner", accountMachineKey: "mk-owner", name: "Mac Studio" },
+        project: { projectId: "proj-owner", rootPath: "/repo", name: "Repo" },
+        destination: { kind: "session", laneId: "lane-1", sessionId: "chat-1" },
+      } as never);
+      expect(openSpy).toHaveBeenCalledOnce();
+      expect(openedTab.opener).toBeNull();
+      expect(openedTab.location.href).toContain("https://app.ade-app.dev/open?");
+      expect(pairWithAccountMachine).not.toHaveBeenCalled();
+      expect(switchProject).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

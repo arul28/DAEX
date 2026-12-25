@@ -654,17 +654,18 @@ export async function claimForClerkSignIn(
   ])}`;
 }
 
-const OTHER_ACCOUNTS_COMPUTER = "This cloud computer belongs to another DAEX account. Use that account to approve it.";
+export const OTHER_ACCOUNTS_COMPUTER = "This cloud computer belongs to another DAEX account. Use that account to approve it.";
+
+type DeviceApproval = "allowed" | "other_account" | "unknown";
 
 /**
- * Whether the account of `accessToken` may approve the sign-in with this code.
- * The code of a DAEX Cloud computer's join (a launch, a move, a copy, or "Sign
- * in again") is for the account that owns the computer, which its own row
- * names. No row: a sign-in on a person's own computer, for any account. The
- * token came straight from Clerk's token endpoint, so its account is read as
- * it is. `unknown`: that can't be told now, and nothing is approved.
+ * Whether this account may approve the sign-in with this code. The code of a
+ * DAEX Cloud computer's join (a launch, a move, a copy, or "Sign in again") is
+ * for the account that owns the computer, which its own row names. No row: a
+ * sign-in on a person's own computer, for any account. `unknown`: that can't
+ * be told now, and nothing is approved.
  */
-async function approvalOf(env: DeviceAuthorizationEnv, userCode: string, accessToken: string): Promise<"allowed" | "other_account" | "unknown"> {
+export async function approvalOfAccount(env: DeviceAuthorizationEnv, userCode: string, account: string | null): Promise<DeviceApproval> {
   let owners: string[];
   try {
     owners = ((await env.DB.prepare(`
@@ -675,14 +676,19 @@ async function approvalOf(env: DeviceAuthorizationEnv, userCode: string, accessT
     return "unknown";
   }
   if (!owners.length) return "allowed";
+  if (!account) return "unknown";
+  return owners.every((owner) => owner === account) ? "allowed" : "other_account";
+}
+
+/** The same for the account of a token that came straight from Clerk's token endpoint, so it is read as it is. */
+async function approvalOf(env: DeviceAuthorizationEnv, userCode: string, accessToken: string): Promise<DeviceApproval> {
   let account: string | null;
   try {
     account = nonEmptyString(decodeJwt(accessToken).sub);
   } catch {
     account = null;
   }
-  if (!account) return "unknown";
-  return owners.every((owner) => owner === account) ? "allowed" : "other_account";
+  return await approvalOfAccount(env, userCode, account);
 }
 
 async function handleDeviceCallback(

@@ -1522,6 +1522,7 @@ import {
   getAppDefaultModelDescriptor,
   getDefaultModelDescriptor,
   getDynamicOpenCodeModelDescriptors,
+  getLiveOpenCodeZenFreeModelIds,
   getDynamicPiModelDescriptors,
   replaceDynamicPiModelDescriptors,
   getModelById,
@@ -1562,6 +1563,15 @@ import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneForNewWork, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
 import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
+import {
+  isOpenCodeZenModelUnavailableError,
+  isOpenCodeZenModelUnhealthy,
+  markOpenCodeZenModelUnhealthy,
+  OPENCODE_ZEN_MAX_AUTO_FALLBACKS_PER_TURN,
+  openCodeZenFallbackReason,
+  pickHealthyOpenCodeZenReplacement,
+  type OpenCodeZenFallbackReason,
+} from "./openCodeZenFallback";
 import {
   claudeCodeRefusesBypassHere,
   claudeRootRuleApplies,
@@ -2256,7 +2266,13 @@ import {
   normalizeLaneBranchVarValues,
   renderConfiguredLaneBranch,
 } from "../../../shared/laneBranchName";
-import { freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import {
+  freeModelEntry,
+  isFreeModelId,
+  OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL,
+  OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL,
+  OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL,
+} from "../../../shared/freeModels";
 import type { ResolveLaneBranchVarsArgs, ResolveLaneBranchVarsResult } from "../../../shared/types/lanes";
 import { createStatusLineStaleRegen } from "./statusLineStaleCheck";
 import {
@@ -5173,8 +5189,6 @@ async function replyToOpenCodePendingApproval(
 const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES = 3;
 const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS = 75_000;
 const OPENCODE_ZEN_FREE_INTERRUPT_TIMEOUT_MS = 5_000;
-const OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL = "opencode_zen_free_rate_limited";
-const OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL = "opencode_zen_free_allowance";
 
 class OpenCodeZenFreeRateLimitCappedError extends Error {
   readonly modelDisplayName: string;
@@ -5222,6 +5236,12 @@ type OpenCodeActiveTurn = {
   zenFreeRateLimitCount?: number;
   /** Cap timer that stops multi-hour 429 retry loops on `opencode_zen_free`. */
   zenFreeRateLimitTimer?: ReturnType<typeof setTimeout> | null;
+  /** OpenCode Zen free models already attempted on this turn. */
+  triedZenModelIds?: Set<string>;
+  /** Triggered instead of terminal error when a live Zen sibling can immediately retry this turn. */
+  zenFallbackRetry?: ((nextDescriptor: ModelDescriptor, reason: OpenCodeZenFallbackReason) => void) | null;
+  /** True once `zenFallbackRetry` took ownership of retrying this turn on the live runtime. */
+  zenFallbackTriggered?: boolean;
   /** True while the rate-limit cap is stopping the OpenCode execution before settling the turn. */
   zenFreeRateLimitCapping?: boolean;
   /** Resolves when the turn has been settled (done emitted). */
@@ -42487,6 +42507,7 @@ export function createAgentChatService(args: {
     error: unknown,
     providerFamily: string,
     modelDisplayName: string,
+    isZenFree = false,
   ): {
     message: string;
     /** The account server's refusal code of an ADE Free Model (`free_models_*`), for the renderer to read. */
@@ -42614,8 +42635,28 @@ export function createAgentChatService(args: {
 
     if (statusCode === 429 || lower.includes("rate limit") || lower.includes("429") || lower.includes("too many requests")) {
       return {
-        message: `Rate limited by ${providerFamily}. The middleware will retry automatically. If this persists, try a different model.`,
+        message: isZenFree
+          ? `${modelDisplayName} is rate-limited right now. Try another free model or sign in with your own provider.`
+          : `Rate limited by ${providerFamily}. The middleware will retry automatically. If this persists, try a different model.`,
+        ...(isZenFree ? { detail: OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL } : {}),
         errorInfo: { category: "rate_limit", provider: providerFamily, model: modelDisplayName },
+      };
+    }
+
+    if (isZenFree && isOpenCodeZenModelUnavailableError(error)) {
+      return {
+        message: `${modelDisplayName} isn't available right now. Try another free model or sign in with your own provider.`,
+        detail: OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL,
+        errorInfo: {
+          category: "unknown",
+          provider: providerFamily,
+          model: modelDisplayName,
+          presentation: {
+            title: `${modelDisplayName} isn't available right now`,
+            body: "OpenCode Zen rotates its free models from time to time.",
+            nextAction: "Try another free model or sign in with your own provider.",
+          },
+        },
       };
     }
 
@@ -51739,6 +51780,8 @@ export function createAgentChatService(args: {
 
   /** Chat, model, and effort triples already warned that Fast did not apply. */
   const loggedOpenCodeFastFallbacks = new Set<string>();
+  /** Zen free models already attempted per turnId during automatic sibling fallback. */
+  const activeZenRetriesByTurnId = new Map<string, Set<string>>();
 
   const openCodeMapperDeps = {
     activityForToolName,
@@ -51805,6 +51848,8 @@ export function createAgentChatService(args: {
       turnId?: string;
       requestedModel?: { providerID: string; modelID: string };
       laneDirectiveKey?: string | null;
+      triedZenModelIds?: Set<string>;
+      zenFallbackRetry?: ((nextDescriptor: ModelDescriptor, reason: OpenCodeZenFallbackReason) => void) | null;
     },
   ): OpenCodeActiveTurn => {
     const turnId = args.turnId ?? randomUUID();
@@ -51828,6 +51873,8 @@ export function createAgentChatService(args: {
       directiveEpochGeneration: managed.directiveDispatchGeneration ?? managed.directiveEpochGeneration ?? 0,
       executionStarted: args.origin === "opencode",
       admittedAt: args.origin === "opencode" ? Date.now() : null,
+      ...(args.triedZenModelIds ? { triedZenModelIds: args.triedZenModelIds } : {}),
+      ...(args.zenFallbackRetry ? { zenFallbackRetry: args.zenFallbackRetry } : {}),
       settled,
       settle,
     };
@@ -51998,8 +52045,12 @@ export function createAgentChatService(args: {
           if (graceTimer) clearTimeout(graceTimer);
         }
         if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
-        // Stop never produced a terminal SSE event: finish the turn and detach
-        // this runtime so a late `session.execution.interrupted` cannot end a new turn.
+        // Stop never produced a terminal SSE event: do not reuse this hung
+        // OpenCode session for an automatic Zen fallback retry (a late
+        // `session.execution.interrupted` from the old execution could end the
+        // replacement turn). Emit a clean capped error (with inline recovery
+        // UI) and detach this runtime unconditionally.
+        turn.zenFallbackRetry = null;
         finishCapped();
         if (managed.runtime === runtime) {
           teardownRuntime(managed, "handle_close");
@@ -52025,7 +52076,6 @@ export function createAgentChatService(args: {
     runtime.busy = false;
     const { turnId } = turn;
     void emitTurnDiffSummaryIfChanged(managed, turnId);
-    markSessionIdleWithFreshCache(managed);
 
     // Every ending bills what it spent, subagents included: a failed or
     // stopped turn still paid for the steps it ran.
@@ -52034,6 +52084,7 @@ export function createAgentChatService(args: {
     const doneCost = turnCostUsd !== undefined ? { costUsd: turnCostUsd, costSource: "provider" as const } : {};
 
     if (outcome.status === "completed") {
+      markSessionIdleWithFreshCache(managed);
       persistDeliveredLaneDirectiveKey(managed, turn.laneDirectiveKey, turn.directiveEpochGeneration);
       emitChatEvent(managed, { type: "status", turnStatus: "completed", turnId });
       const served = turn.mapper.servedModel();
@@ -52066,12 +52117,39 @@ export function createAgentChatService(args: {
     const settles = (request: PendingInputRequest): boolean => !subagentCardIsLive(managed, request);
     settleOpenCodePendingApprovals(managed, runtime, (pending) => settles(pending.request));
     settleOpenCodePendingForms(managed, runtime, settles);
+    const isZenFree = freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen";
+    const rawTurnError = outcome.status === "failed" ? (outcome.error ?? turn.mapper.lastStepError()) : null;
+    if (outcome.status === "failed" && isZenFree && rawTurnError) {
+      const zenReason = openCodeZenFallbackReason(rawTurnError, {
+        isRateLimitCapped: rawTurnError instanceof OpenCodeZenFreeRateLimitCappedError,
+      });
+      if (zenReason) {
+        markOpenCodeZenModelUnhealthy(runtime.modelDescriptor.id, zenReason);
+        if (turn.zenFallbackRetry && turn.mapper.finalText().length === 0 && !turn.mapper.hasToolWork()) {
+          const replacementId = pickHealthyOpenCodeZenReplacement({
+            currentModelId: runtime.modelDescriptor.id,
+            triedModelIds: turn.triedZenModelIds,
+          });
+          const nextDescriptor = replacementId
+            ? getModelById(replacementId) ?? resolveModelDescriptorForProvider(replacementId, "opencode")
+            : null;
+          if (nextDescriptor && nextDescriptor.id !== runtime.modelDescriptor.id) {
+            turn.zenFallbackTriggered = true;
+            turn.zenFallbackRetry(nextDescriptor, zenReason);
+            turn.settle();
+            return;
+          }
+        }
+      }
+    }
+    markSessionIdleWithFreshCache(managed);
     const failure = outcome.status === "interrupted"
       ? null
       : classifyOpenCodeError(
           outcome.error ?? turn.mapper.lastStepError() ?? new Error("OpenCode turn failed."),
           runtime.modelDescriptor.family,
           runtime.modelDescriptor.displayName,
+          isZenFree,
         );
     if (failure) holdQueueIfUsageLimitFailure(managed, failure);
     // A typed limit that says when it lifts arms auto-continue at that time
@@ -53174,208 +53252,322 @@ export function createAgentChatService(args: {
     }));
     const displayText = args.displayText !== undefined ? args.displayText.trim() : args.promptText;
     const userText = args.userText?.trim().length ? args.userText.trim() : displayText;
-    const model = openCodeModelRefFor(managed, runtime.modelDescriptor);
-    // Registered before the prompt goes out: OpenCode can report the execution
-    // started (and even finished) before the prompt request returns.
-    const turn = beginOpenCodeTurn(managed, runtime, {
-      origin: "ade",
-      turnId,
-      requestedModel: { providerID: model.providerID, modelID: model.id },
-      laneDirectiveKey: args.laneDirectiveKey ?? null,
-    });
-    if (!args.shownTurnId) {
-      emitPreparedUserMessage(managed, {
-        text: userText,
-        displayText,
-        attachments,
-        contextAttachments,
-        metadata: args.metadata,
-        turnId,
-        ...(args.steerId ? { steerId: args.steerId } : {}),
-        laneDirectiveKey: args.laneDirectiveKey,
-        onDispatched: args.onDispatched,
-      });
-      emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
-      captureTurnBeforeSha(managed);
+    const applyZenModelSwitch = (nextDescriptor: ModelDescriptor, noticeMessage: string): void => {
+      runtime.modelDescriptor = nextDescriptor;
+      managed.session.modelId = nextDescriptor.id;
+      managed.session.model = nextDescriptor.displayName;
       emitChatEvent(managed, {
-        type: "activity",
-        ...initialTurnActivity(managed.session),
+        type: "session_meta_updated",
+        model: managed.session.model,
+        modelId: managed.session.modelId,
+      });
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "info",
+        severity: "info",
+        message: noticeMessage,
         turnId,
       });
-    } else {
-      restoreUsageLimitHeldSteers(managed);
-    }
-
-    const client = runtime.handle.client;
-    const sessionID = runtime.handle.sessionId;
-    let startWatchdog: ReturnType<typeof setTimeout> | null = null;
-    /** The command ran entirely on the server and starts no execution. */
-    let settlesWithCommand = false;
-    /** What this turn consumed; OpenCode refusing the prompt restages it. */
-    let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
-    try {
-      // Agent (permissions), session rules, and model (with the effort/Fast
-      // variant) live on the OpenCode session. They are checked against the
-      // server each turn, not a cache: another surface may have changed them.
-      const agent = openCodeAgentFor(runtime.permissionMode);
-      const current = await client.session.get({ sessionID });
-      await applyOpenCodeSessionMode(client, current, {
-        agent,
-        model,
-        rules: openCodeSessionRulesFor(runtime.permissionMode, { images: providerMakesImages("opencode") }),
-      });
-      runtime.model = model;
-      const instructions = buildOpenCodeSessionInstructions(managed, runtime.permissionMode);
-      if (instructions !== runtime.instructions) {
-        await applyOpenCodeSessionContext(runtime.handle, { instructions });
-        runtime.instructions = instructions;
-      }
-
-      const providerSlashCommand = args.providerSlashCommand === true;
-      // The resolved path, like every other attachment hint: a relative path
-      // means nothing once it reaches the model. Each line opens with the
-      // attachment's `[Image #k]` / `[File #k: name]` label, so it matches the
-      // token the user's prompt text uses.
-      const attachmentLabels = labelAttachments(resolvedAttachments);
-      // OpenCode reads every file it is handed, so a reference-only
-      // attachment, and media the model cannot take, is left to the path hint.
-      const openCodeFiles = openCodeFilesFor(managed, resolvedAttachments);
-      const attachmentHint = formatAttachedContextHint(
-        resolvedAttachments.map((attachment, index) => ({
-          type: attachment.type,
-          path: attachmentAgentPath(attachment),
-          label: attachmentLabels[index]?.token,
-        })),
-      ) + (openCodeFiles.hints.length ? `\n${openCodeFiles.hints.join("\n")}` : "");
-      consumedTurnContext = consumePendingTurnContextPrefix(managed, providerSlashCommand);
-      const pendingContext = consumedTurnContext?.composed;
-      const files = openCodeFiles.files;
-      // Parsed from what the user sent, not from `promptText`: an ADE skill
-      // of the same name has already been expanded into `promptText`, and
-      // OpenCode's own command must still win over it. The cached list is
-      // empty on a chat's first turn, so the server is asked here, after the
-      // runtime exists, before the expansion is used.
-      const slash = providerSlashCommand
-        ? /^\/(\S+)\s*([\s\S]*)$/.exec((args.userText ?? args.promptText).trim())
-        : null;
-      // `/compact` (the meter's Compact, Compact first, or typed) is
-      // OpenCode's compaction call, not a command: 2.4 lists none, and its
-      // own app compacts this way. The compaction runs as the session's next
-      // execution, so the turn settles on it as on any other.
-      const compactCall = slash != null && slashCommandKey(slash[1]!) === "compact";
-      // Only a command OpenCode lists goes to its command endpoint. ADE's own
-      // commands and skills go as their expansion; anything else
-      // (`/nonexistent hello`, a path) is the user's text.
-      let commandNames = slash && !compactCall ? await listOpenCodeCommandNames(managed, runtime) : null;
-      // A command DAEX's controls rely on (Set goal) that a fresh server has
-      // not listed yet: wait for its plugins, and refuse rather than send it
-      // to the model as text.
-      const reliedName = slash ? slashCommandKey(slash[1]!) : "";
-      if (slash && !compactCall && OPENCODE_RELIED_COMMANDS.has(reliedName) && !commandNames?.has(openCodeCommandKey(slash[1]!))) {
-        if (!(await ensureOpenCodeCommand(managed, runtime, reliedName))) {
-          throw new Error(openCodeCommandMissingMessage(reliedName));
-        }
-        commandNames = runtime.commandNames;
-      }
-      if (compactCall) {
-        // The API takes no instructions; the compaction summarizes as it does.
-        if (slash?.[2]?.trim()) {
-          logger.info("agent_chat.opencode_compact_instructions_ignored", { sessionId: managed.session.id });
-        }
-        await client.session.compact({ sessionID });
-      } else if (slash && commandNames?.has(openCodeCommandKey(slash[1]!))) {
-        // OpenCode 2.4's goal plugin runs `/goal pause`, `/goal clear` and a
-        // bare `/goal` inside the command and starts no execution (a set or a
-        // resume posts the goal's prompt, which does), so the turn ends here.
-        const goalArgument = slashCommandKey(slash[2] ?? "");
-        settlesWithCommand = slashCommandKey(slash[1]!) === "goal"
-          && (goalArgument === "" || goalArgument === "pause" || goalArgument === "clear");
-        const commandContextPrompt = buildChatContextAttachmentPrompt(contextAttachments);
-        const commandSuffix = [commandContextPrompt, attachmentHint.trim()].filter(Boolean).join("\n\n");
-        const commandBaseText = slash[2] ?? "";
-        const commandText = settlesWithCommand
-          ? commandBaseText
-          : commandSuffix
-            ? (commandBaseText.trim() ? `${commandBaseText}\n\n${commandSuffix}` : commandSuffix)
-            : commandBaseText;
-        await client.session.command({
-          sessionID,
-          name: slash[1]!,
-          text: commandText,
-          ...(files.length ? { files } : {}),
+      persistChatState(managed);
+    };
+    const isZenFreeTurn = freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen";
+    const triedZenModelIds = isZenFreeTurn
+      ? (activeZenRetriesByTurnId.get(turnId) ?? new Set<string>())
+      : undefined;
+    if (isZenFreeTurn && !args.shownTurnId) {
+      const liveZenIds = getLiveOpenCodeZenFreeModelIds();
+      const currentUnhealthy = isOpenCodeZenModelUnhealthy(runtime.modelDescriptor.id)
+        || (liveZenIds.length > 0 && !liveZenIds.includes(runtime.modelDescriptor.id));
+      if (currentUnhealthy) {
+        const replacementId = pickHealthyOpenCodeZenReplacement({
+          currentModelId: runtime.modelDescriptor.id,
+          listedModelIds: liveZenIds,
+          triedModelIds: triedZenModelIds,
         });
-      } else {
-        // A skill OpenCode lists (its `.opencode/skills`, a config-dir or
-        // MCP server's skill) is attached the way OpenCode's own composer
-        // attaches one, with what the person typed, so OpenCode loads it
-        // itself rather than read DAEX's expansion of the file.
-        // A name OpenCode lists as a command never attaches a skill of the
-        // same name (the command wins everywhere, menu included).
-        const nativeSkillId = slash && !compactCall && !runtime.commandNames?.has(openCodeCommandKey(slash[1]!))
-          ? openCodeListedSkillId(await readOpenCodeSlashCatalog(managed, runtime), slash[1]!)
+        const nextDescriptor = replacementId
+          ? getModelById(replacementId) ?? resolveModelDescriptorForProvider(replacementId, "opencode")
           : null;
-        // The reverse of the clash above: a cached list named this an OpenCode
-        // command, so the send was left unexpanded, and the server no longer
-        // lists it. Expand it now rather than send the bare `/name`.
-        const sentRaw = slash != null && args.promptText.trim() === slash[0].trim();
-        const body = nativeSkillId && slash
-          ? slash[0].trim()
-          : (sentRaw ? expandAdeSlashCommand(managed, slash[0].trim()) : null) ?? args.promptText;
-        const text = [pendingContext, `${body}${attachmentHint}`]
-          .filter((section): section is string => Boolean(section))
-          .join("\n\n");
-        const admitted = await client.session.prompt({
-          sessionID,
-          text,
-          ...(files.length ? { files } : {}),
-          ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
-        });
-        // The prompt's message id, the point a file rewind restores to
-        // (`session.revert.stage`).
-        if (typeof admitted?.id === "string" && admitted.id) {
-          managed.rewindPointIds = { ...rewindPointIdsOf(managed), [turn.turnId]: admitted.id };
+        if (nextDescriptor && nextDescriptor.id !== runtime.modelDescriptor.id) {
+          triedZenModelIds?.add(runtime.modelDescriptor.id);
+          const previousName = runtime.modelDescriptor.displayName;
+          applyZenModelSwitch(
+            nextDescriptor,
+            `${previousName} isn't available right now — switched to ${nextDescriptor.displayName}.`,
+          );
         }
       }
-      turn.admittedAt = Date.now();
-      consumedTurnContext = null;
-      args.onBackendDispatched?.();
-      // OpenCode has the prompt: messages a limit held join its inbox behind it.
-      restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
-      if (settlesWithCommand) {
-        if (runtime.activeTurn === turn && !turn.executionStarted) finishOpenCodeTurn(managed, runtime, { status: "completed" });
-      } else {
-        // A prompt OpenCode admitted but never ran would otherwise hold the chat
-        // on "Working": after a bound, ask the server what happened.
-        startWatchdog = setTimeout(() => {
-          if (runtime.activeTurn === turn && !turn.executionStarted) void reconcileOpenCodeRuntime(managed, runtime);
-        }, OPENCODE_EXECUTION_START_TIMEOUT_MS);
-        startWatchdog.unref?.();
-      }
-    } catch (error) {
-      if (error instanceof OpenCodeSessionInPersonalStoreError || isOpenCodeNotFoundError(error)) {
-        managed.runtimeInvalidated = true;
-      }
-      // OpenCode never admitted the prompt, so the next send carries it again.
-      if (consumedTurnContext) restoreConsumedTurnContext(managed, consumedTurnContext);
-      // The compaction call refused with "Nothing to compact yet": a note.
-      if (isOpenCodeNothingToCompact(error)) {
-        emitChatEvent(managed, {
-          type: "context_compact", trigger: "manual", state: "failed", failReason: "nothing_to_compact", provider: "opencode", turnId: turn.turnId,
+    }
+    if (triedZenModelIds) {
+      triedZenModelIds.add(runtime.modelDescriptor.id);
+      activeZenRetriesByTurnId.set(turnId, triedZenModelIds);
+    }
+    let handingOffZenRetry = false;
+    const emitZenRetryAborted = (reason: OpenCodeZenFallbackReason): void => {
+      markSessionIdleWithFreshCache(managed);
+      const detail = reason === "rate_limit"
+        ? OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL
+        : OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL;
+      const message = `${runtime.modelDescriptor.displayName} is ${reason === "rate_limit" ? "busy" : "unavailable"} right now. Try another free model or retry.`;
+      emitChatEvent(managed, { type: "error", message, detail, turnId });
+      emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
+      emitChatEvent(managed, {
+        type: "done",
+        turnId,
+        status: "failed",
+        model: managed.session.model,
+        ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+      });
+      persistChatState(managed);
+    };
+    try {
+      let pendingZenRetry: { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason } | null = null;
+      const canZenRetry = Boolean(triedZenModelIds && triedZenModelIds.size <= OPENCODE_ZEN_MAX_AUTO_FALLBACKS_PER_TURN);
+      const model = openCodeModelRefFor(managed, runtime.modelDescriptor);
+      // Registered before the prompt goes out: OpenCode can report the execution
+      // started (and even finished) before the prompt request returns.
+      const turn = beginOpenCodeTurn(managed, runtime, {
+        origin: "ade",
+        turnId,
+        requestedModel: { providerID: model.providerID, modelID: model.id },
+        laneDirectiveKey: args.laneDirectiveKey ?? null,
+        triedZenModelIds,
+        zenFallbackRetry: canZenRetry
+          ? (nextDescriptor, reason) => {
+              pendingZenRetry = { nextDescriptor, reason };
+            }
+          : null,
+      });
+      if (!args.shownTurnId) {
+        emitPreparedUserMessage(managed, {
+          text: userText,
+          displayText,
+          attachments,
+          contextAttachments,
+          metadata: args.metadata,
+          turnId,
+          ...(args.steerId ? { steerId: args.steerId } : {}),
+          laneDirectiveKey: args.laneDirectiveKey,
+          onDispatched: args.onDispatched,
         });
-        finishOpenCodeTurn(managed, runtime, { status: "completed" });
+        emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
+        captureTurnBeforeSha(managed);
+        emitChatEvent(managed, {
+          type: "activity",
+          ...initialTurnActivity(managed.session),
+          turnId,
+        });
+      } else {
+        restoreUsageLimitHeldSteers(managed);
+      }
+
+      const client = runtime.handle.client;
+      const sessionID = runtime.handle.sessionId;
+      let startWatchdog: ReturnType<typeof setTimeout> | null = null;
+      /** The command ran entirely on the server and starts no execution. */
+      let settlesWithCommand = false;
+      /** What this turn consumed; OpenCode refusing the prompt restages it. */
+      let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
+      try {
+        // Agent (permissions), session rules, and model (with the effort/Fast
+        // variant) live on the OpenCode session. They are checked against the
+        // server each turn, not a cache: another surface may have changed them.
+        const agent = openCodeAgentFor(runtime.permissionMode);
+        const current = await client.session.get({ sessionID });
+        await applyOpenCodeSessionMode(client, current, {
+          agent,
+          model,
+          rules: openCodeSessionRulesFor(runtime.permissionMode, { images: providerMakesImages("opencode") }),
+        });
+        runtime.model = model;
+        const instructions = buildOpenCodeSessionInstructions(managed, runtime.permissionMode);
+        if (instructions !== runtime.instructions) {
+          await applyOpenCodeSessionContext(runtime.handle, { instructions });
+          runtime.instructions = instructions;
+        }
+
+        const providerSlashCommand = args.providerSlashCommand === true;
+        // The resolved path, like every other attachment hint: a relative path
+        // means nothing once it reaches the model. Each line opens with the
+        // attachment's `[Image #k]` / `[File #k: name]` label, so it matches the
+        // token the user's prompt text uses.
+        const attachmentLabels = labelAttachments(resolvedAttachments);
+        // OpenCode reads every file it is handed, so a reference-only
+        // attachment, and media the model cannot take, is left to the path hint.
+        const openCodeFiles = openCodeFilesFor(managed, resolvedAttachments);
+        const attachmentHint = formatAttachedContextHint(
+          resolvedAttachments.map((attachment, index) => ({
+            type: attachment.type,
+            path: attachmentAgentPath(attachment),
+            label: attachmentLabels[index]?.token,
+          })),
+        ) + (openCodeFiles.hints.length ? `\n${openCodeFiles.hints.join("\n")}` : "");
+        consumedTurnContext = consumePendingTurnContextPrefix(managed, providerSlashCommand);
+        const pendingContext = consumedTurnContext?.composed;
+        const files = openCodeFiles.files;
+        // Parsed from what the user sent, not from `promptText`: an ADE skill
+        // of the same name has already been expanded into `promptText`, and
+        // OpenCode's own command must still win over it. The cached list is
+        // empty on a chat's first turn, so the server is asked here, after the
+        // runtime exists, before the expansion is used.
+        const slash = providerSlashCommand
+          ? /^\/(\S+)\s*([\s\S]*)$/.exec((args.userText ?? args.promptText).trim())
+          : null;
+        // `/compact` (the meter's Compact, Compact first, or typed) is
+        // OpenCode's compaction call, not a command: 2.4 lists none, and its
+        // own app compacts this way. The compaction runs as the session's next
+        // execution, so the turn settles on it as on any other.
+        const compactCall = slash != null && slashCommandKey(slash[1]!) === "compact";
+        // Only a command OpenCode lists goes to its command endpoint. ADE's own
+        // commands and skills go as their expansion; anything else
+        // (`/nonexistent hello`, a path) is the user's text.
+        let commandNames = slash && !compactCall ? await listOpenCodeCommandNames(managed, runtime) : null;
+        // A command DAEX's controls rely on (Set goal) that a fresh server has
+        // not listed yet: wait for its plugins, and refuse rather than send it
+        // to the model as text.
+        const reliedName = slash ? slashCommandKey(slash[1]!) : "";
+        if (slash && !compactCall && OPENCODE_RELIED_COMMANDS.has(reliedName) && !commandNames?.has(openCodeCommandKey(slash[1]!))) {
+          if (!(await ensureOpenCodeCommand(managed, runtime, reliedName))) {
+            throw new Error(openCodeCommandMissingMessage(reliedName));
+          }
+          commandNames = runtime.commandNames;
+        }
+        if (compactCall) {
+          // The API takes no instructions; the compaction summarizes as it does.
+          if (slash?.[2]?.trim()) {
+            logger.info("agent_chat.opencode_compact_instructions_ignored", { sessionId: managed.session.id });
+          }
+          await client.session.compact({ sessionID });
+        } else if (slash && commandNames?.has(openCodeCommandKey(slash[1]!))) {
+          // OpenCode 2.4's goal plugin runs `/goal pause`, `/goal clear` and a
+          // bare `/goal` inside the command and starts no execution (a set or a
+          // resume posts the goal's prompt, which does), so the turn ends here.
+          const goalArgument = slashCommandKey(slash[2] ?? "");
+          settlesWithCommand = slashCommandKey(slash[1]!) === "goal"
+            && (goalArgument === "" || goalArgument === "pause" || goalArgument === "clear");
+          const commandContextPrompt = buildChatContextAttachmentPrompt(contextAttachments);
+          const commandSuffix = [commandContextPrompt, attachmentHint.trim()].filter(Boolean).join("\n\n");
+          const commandBaseText = slash[2] ?? "";
+          const commandText = settlesWithCommand
+            ? commandBaseText
+            : commandSuffix
+              ? (commandBaseText.trim() ? `${commandBaseText}\n\n${commandSuffix}` : commandSuffix)
+              : commandBaseText;
+          await client.session.command({
+            sessionID,
+            name: slash[1]!,
+            text: commandText,
+            ...(files.length ? { files } : {}),
+          });
+        } else {
+          // A skill OpenCode lists (its `.opencode/skills`, a config-dir or
+          // MCP server's skill) is attached the way OpenCode's own composer
+          // attaches one, with what the person typed, so OpenCode loads it
+          // itself rather than read DAEX's expansion of the file.
+          // A name OpenCode lists as a command never attaches a skill of the
+          // same name (the command wins everywhere, menu included).
+          const nativeSkillId = slash && !compactCall && !runtime.commandNames?.has(openCodeCommandKey(slash[1]!))
+            ? openCodeListedSkillId(await readOpenCodeSlashCatalog(managed, runtime), slash[1]!)
+            : null;
+          // The reverse of the clash above: a cached list named this an OpenCode
+          // command, so the send was left unexpanded, and the server no longer
+          // lists it. Expand it now rather than send the bare `/name`.
+          const sentRaw = slash != null && args.promptText.trim() === slash[0].trim();
+          const body = nativeSkillId && slash
+            ? slash[0].trim()
+            : (sentRaw ? expandAdeSlashCommand(managed, slash[0].trim()) : null) ?? args.promptText;
+          const text = [pendingContext, `${body}${attachmentHint}`]
+            .filter((section): section is string => Boolean(section))
+            .join("\n\n");
+          const admitted = await client.session.prompt({
+            sessionID,
+            text,
+            ...(files.length ? { files } : {}),
+            ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
+          });
+          // The prompt's message id, the point a file rewind restores to
+          // (`session.revert.stage`). Preserve the original admission point if
+          // a retry runs under the same user turn id.
+          if (typeof admitted?.id === "string" && admitted.id) {
+            const existingRewind = rewindPointIdsOf(managed);
+            if (!existingRewind[turn.turnId]) {
+              managed.rewindPointIds = { ...existingRewind, [turn.turnId]: admitted.id };
+            }
+          }
+        }
+        turn.admittedAt = Date.now();
+        consumedTurnContext = null;
+        args.onBackendDispatched?.();
+        // OpenCode has the prompt: messages a limit held join its inbox behind it.
+        restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+        if (settlesWithCommand) {
+          if (runtime.activeTurn === turn && !turn.executionStarted) finishOpenCodeTurn(managed, runtime, { status: "completed" });
+        } else {
+          // A prompt OpenCode admitted but never ran would otherwise hold the chat
+          // on "Working": after a bound, ask the server what happened.
+          startWatchdog = setTimeout(() => {
+            if (runtime.activeTurn === turn && !turn.executionStarted) void reconcileOpenCodeRuntime(managed, runtime);
+          }, OPENCODE_EXECUTION_START_TIMEOUT_MS);
+          startWatchdog.unref?.();
+        }
+      } catch (error) {
+        if (error instanceof OpenCodeSessionInPersonalStoreError || isOpenCodeNotFoundError(error)) {
+          managed.runtimeInvalidated = true;
+        }
+        // OpenCode never admitted the prompt, so the next send carries it again.
+        if (consumedTurnContext) restoreConsumedTurnContext(managed, consumedTurnContext);
+        // The compaction call refused with "Nothing to compact yet": a note.
+        if (isOpenCodeNothingToCompact(error)) {
+          emitChatEvent(managed, {
+            type: "context_compact", trigger: "manual", state: "failed", failReason: "nothing_to_compact", provider: "opencode", turnId: turn.turnId,
+          });
+          finishOpenCodeTurn(managed, runtime, { status: "completed" });
+          restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+          return;
+        }
+        finishOpenCodeTurn(managed, runtime, { status: "failed", error });
+        if (pendingZenRetry) {
+          const retry = pendingZenRetry as { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason };
+          if (managed.runtime === runtime) {
+            const previousName = runtime.modelDescriptor.displayName;
+            applyZenModelSwitch(
+              retry.nextDescriptor,
+              `${previousName} is ${retry.reason === "rate_limit" ? "busy" : "unavailable"} right now — trying ${retry.nextDescriptor.displayName} instead.`,
+            );
+            handingOffZenRetry = true;
+            await runTurn(managed, { ...args, shownTurnId: turnId });
+            return;
+          }
+          emitZenRetryAborted(retry.reason);
+          return;
+        }
+        // Held messages this turn never sent go next, as turns of their own.
         restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
         return;
       }
-      finishOpenCodeTurn(managed, runtime, { status: "failed", error });
-      // Held messages this turn never sent go next, as turns of their own.
-      restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
-      return;
-    }
-    try {
-      await turn.settled;
+      try {
+        await turn.settled;
+      } finally {
+        if (startWatchdog) clearTimeout(startWatchdog);
+        restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+      }
+      if (pendingZenRetry) {
+        const retry = pendingZenRetry as { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason };
+        if (managed.runtime === runtime) {
+          const previousName = runtime.modelDescriptor.displayName;
+          applyZenModelSwitch(
+            retry.nextDescriptor,
+            `${previousName} is ${retry.reason === "rate_limit" ? "busy" : "unavailable"} right now — trying ${retry.nextDescriptor.displayName} instead.`,
+          );
+          handingOffZenRetry = true;
+          await runTurn(managed, { ...args, shownTurnId: turnId });
+          return;
+        }
+        emitZenRetryAborted(retry.reason);
+      }
     } finally {
-      if (startWatchdog) clearTimeout(startWatchdog);
-      restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+      if (!handingOffZenRetry) {
+        activeZenRetriesByTurnId.delete(turnId);
+      }
     }
   };
 

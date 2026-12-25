@@ -1743,8 +1743,9 @@ export async function createAdeRuntime(args: {
     const laneFoldersElsewhere = process.platform === "win32"
       ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
       : [];
+    const elsewhere = laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path)).filter((dir) => !pathsEqual(dir, paths.worktreesDir));
     teardown.push(sweepLaneTrashLeftBefore(
-      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      [...(isAtOwnPlace(projectRoot, paths.worktreesDir) ? [paths.worktreesDir] : []), ...elsewhere],
       LANE_TRASH_SWEEP_DELAY_MS,
       logger,
     ));

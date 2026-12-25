@@ -38,9 +38,9 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
-import { cloudSizeForTier, type CloudSize } from "./plans";
+import { LEGACY_SIZE_MESSAGE, askedSize, cloudSizeForTier, isLegacySize, launchSizeFields, sizeOfKey, type CloudSize } from "./plans";
 import { macReaches } from "./macSwitch";
-import { laneSizeIdOf } from "./lanesWithoutComputer";
+import { laneSizeOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
 import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
@@ -858,7 +858,7 @@ type SendInput = {
   modelId: string | null;
   settings: CloudChatMessageSettings | null;
   /** The new computer's size, when the person picked one; used only by a launch. */
-  sizeId?: CloudTierId | null;
+  size?: CloudSize | null;
   /** Sent by an outside agent (`origin: "mcp"`). Left out: a person. */
   outsideAgent?: boolean;
   /** A bot ask (`origin: "bot"`): never a person's act (no proof, no Free Models meter start over). */
@@ -965,8 +965,8 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   // Known keys and short values only; anything else is left out.
   const settings = cloudChatMessageSettingsOf(body.settings);
   // The size of a new computer, when this message makes one: a size ADE Cloud offers, or left out.
-  const sizeId = body.sizeId == null ? null : cloudSizeForTier(body.sizeId) ? body.sizeId as CloudTierId : undefined;
-  if (sizeId === undefined) return badRequest("That size isn't one DAEX Cloud offers.");
+  const size = askedSize(body);
+  if (size === null || size?.type === "mac") return badRequest("That size isn't one DAEX Cloud offers.");
   // `origin: "bot"`: a chat or another bot asking a cloud bot. Its envelope is required and read strictly.
   const botAsk = body.origin === "bot" ? parseBotAsk(body.botAsk) : null;
   if (body.origin === "bot" && !botAsk) return badRequest(`A ${BRAND.BOT_NOUN}'s ask needs who asked.`);
@@ -1029,7 +1029,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
 
   // `origin: "mcp"`: an outside agent (ADE MCP) sending; on the free plan it can't wake or start a computer.
   const input: SendInput = {
-    messageId, text, attachments, provider, modelId, settings, sizeId, outsideAgent: body.origin === "mcp",
+    messageId, text, attachments, provider, modelId, settings, size: size ?? null, outsideAgent: body.origin === "mcp",
     restoresLastSize: knowsPricingV3(request), botAsk,
   };
   // The chat's computer, or the one a move took its lane to; `held` while a move of it runs.
@@ -1233,19 +1233,23 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   // An app that knows Pricing v3 shows the lane's last size before the send and gets it: a named size wins,
   // also over a Mac, and one that can't start now is refused as a new start of it is (never another size).
   // An older app gets today's: Small, or bigger if the project needed it, and a Mac lane its Mac.
-  const last = input.restoresLastSize && !input.sizeId && lane.size ? laneSizeIdOf(lane.size, macShown) : null;
-  const onMac = input.restoresLastSize ? last === "mac" : macShown;
+  const last = input.restoresLastSize && !input.size && lane.size ? laneSizeOf(lane.size, macShown) : null;
+  const onMac = input.restoresLastSize ? last?.type === "mac" : macShown;
   // The new computer applies the controls before the message only on an image that can (`chat_controls`).
   if (controlsRequired && !await launchImageAppliesControls(env, onMac)) {
     return fail("controls_need_computer", CONTROLS_NEW_COMPUTER_MESSAGE, 409);
   }
-  const sizeId = input.sizeId ?? (last && last !== "mac" ? last : "small");
+  // One with no tier (`sizeId` null) comes back only when the app names it: the apps in use show such a lane as Small.
+  const lastSize = last?.sizeId ? sizeOfKey(last.shapeId) : null;
+  // A legacy size is made again only for the lane that ran at it.
+  if (input.size && isLegacySize(input.size) && input.size !== (lane.size && sizeOfKey(laneSizeOf(lane.size, macShown).shapeId))) return badRequest(LEGACY_SIZE_MESSAGE);
+  const size = input.size ?? lastSize ?? cloudSizeForTier("small")!;
   const parsed: ParsedLaunchRequest = {
     launchId: crypto.randomUUID(),
     kind: "chat",
     // A picked or restored size stays; Small left to DAEX may move up once (`startSizeOf`). A Mac has one size.
-    sizeId,
-    sizeChoice: input.sizeId || onMac || sizeId !== "small" ? "picked" : "default",
+    ...launchSizeFields(size),
+    sizeChoice: input.size || onMac || size.tier !== "small" ? "picked" : "default",
     ...(onMac ? { os: "mac" as const } : {}),
     project: { origin },
     lane: {

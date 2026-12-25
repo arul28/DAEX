@@ -908,7 +908,8 @@ export function createChatScheduledWorkScheduler(
     status: Extract<ChatScheduledWorkStatus, "done" | "cancelled">,
   ): void => {
     schedule.status = status;
-    schedule.terminalAt = now();
+    // Never before the arm that it ends: a merge keeps the later of the two.
+    schedule.terminalAt = Math.max(now(), schedule.armedAt ?? 0);
   };
 
   const quarantineInactiveProviderSchedule = (
@@ -1755,7 +1756,7 @@ export function createChatScheduledWorkScheduler(
       } else if (!isTerminal(schedule)) {
         delete schedule.terminalAt;
       } else if (schedule.terminalAt == null) {
-        schedule.terminalAt = now();
+        schedule.terminalAt = Math.max(now(), schedule.armedAt ?? 0);
       }
       schedules.set(schedule.id, schedule);
       try {
@@ -1834,6 +1835,14 @@ export function createChatScheduledWorkScheduler(
     async runNow(scheduleId, runOptions): Promise<{ fired: boolean; reason?: string }> {
       const byPerson = runOptions?.byPerson === true;
       await start();
+      // Another brain can have finished or cancelled it since this one last looked (as before a timer's own fire).
+      if (options.claimFire) {
+        try {
+          adoptSharedChanges(normalizeState(await options.loadState()));
+        } catch {
+          // Unreadable shared state: this brain's own copy is the best there is.
+        }
+      }
       const schedule = schedules.get(scheduleId);
       if (!schedule) return { fired: false, reason: "That scheduled item no longer exists." };
       if (isTerminal(schedule)) return { fired: false, reason: "That scheduled item has already finished." };

@@ -246,6 +246,8 @@ export type ModelPickerProps = {
   accountModels?: AccountModelsSource | null;
   className?: string;
   triggerClassName?: string;
+  /** Optional custom trigger element rendered inside Radix `Popover.Trigger asChild`. */
+  trigger?: React.ReactElement;
   openRequestKey?: number;
   onOpenRequestHandled?: () => void;
 };
@@ -315,6 +317,7 @@ export const ModelPicker = memo(function ModelPicker({
   accountModels = null,
   className,
   triggerClassName,
+  trigger,
   openRequestKey,
   onOpenRequestHandled,
   catalogScopeKey: catalogScopeKeyOverride,
@@ -775,20 +778,22 @@ export const ModelPicker = memo(function ModelPicker({
         }}
       >
         <Popover.Trigger asChild>
-          <ModelPickerTrigger
-            model={selectedModel}
-            value={value}
-            emptyLabel={emptyLabel}
-            {...(activePreset ? { activePreset } : {})}
-            compact={compact}
-            disabled={disabled}
-            open={open}
-            fastMode={fastModeOn && !legacyFastChip}
-            fastTier={fastTier ?? null}
-            {...(typeof fastModeSupported === "boolean" ? { fastModeSupported } : {})}
-            {...(serviceTierMode ? { serviceTier: serviceTierForDisplay, serviceTierSupported } : {})}
-            className={triggerClassName}
-          />
+          {trigger ?? (
+            <ModelPickerTrigger
+              model={selectedModel}
+              value={value}
+              emptyLabel={emptyLabel}
+              {...(activePreset ? { activePreset } : {})}
+              compact={compact}
+              disabled={disabled}
+              open={open}
+              fastMode={fastModeOn && !legacyFastChip}
+              fastTier={fastTier ?? null}
+              {...(typeof fastModeSupported === "boolean" ? { fastModeSupported } : {})}
+              {...(serviceTierMode ? { serviceTier: serviceTierForDisplay, serviceTierSupported } : {})}
+              className={triggerClassName}
+            />
+          )}
         </Popover.Trigger>
         {/* Inside a dialog, portal into it: a modal dialog blocks pointer
             events and focus everywhere outside its content. */}
