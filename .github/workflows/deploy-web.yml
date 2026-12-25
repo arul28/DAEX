@@ -34,6 +34,7 @@ on:
       # The Workers' one workspace lockfile (root package.json "workspaces").
       - "package-lock.json"
       - ".github/workflows/deploy-web.yml"
+      - "scripts/ci/resolve-deploy-web-base.mjs"
   workflow_dispatch:
 
 permissions:
@@ -50,14 +51,19 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    # Needs `actions: read` to query the last successful deploy-web run on main
+    # so intermediate concurrency-cancelled or failed pushes are never skipped.
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      website: ${{ steps.filter.outputs.website }}
-      webclient: ${{ steps.filter.outputs.webclient }}
-      account-directory: ${{ steps.filter.outputs.account-directory }}
-      webhook-relay: ${{ steps.filter.outputs.webhook-relay }}
-      tunnel-relay: ${{ steps.filter.outputs.tunnel-relay }}
-      push-relay: ${{ steps.filter.outputs.push-relay }}
-      password-key-service: ${{ steps.filter.outputs.password-key-service }}
+      website: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.website == 'true' }}
+      webclient: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.webclient == 'true' }}
+      account-directory: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.account-directory == 'true' }}
+      webhook-relay: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.webhook-relay == 'true' }}
+      tunnel-relay: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.tunnel-relay == 'true' }}
+      push-relay: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.push-relay == 'true' }}
+      password-key-service: ${{ steps.base.outputs.deploy_all == 'true' || steps.filter.outputs.password-key-service == 'true' }}
       # The Sentry release every deploy in this run reports under.
       sentry-release: ${{ steps.release.outputs.release }}
       sentry-version: ${{ steps.release.outputs.version }}
@@ -80,9 +86,17 @@ jobs:
           [ -n "$version" ] || version="$(node -p "require('./apps/desktop/package.json').version")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=ade@$version" >> "$GITHUB_OUTPUT"
+      - name: Resolve diff base from last successful deploy
+        id: base
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci/resolve-deploy-web-base.mjs
       - uses: dorny/paths-filter@v4
         id: filter
+        if: github.event_name != 'workflow_dispatch' && steps.base.outputs.deploy_all != 'true'
         with:
+          base: ${{ steps.base.outputs.sha }}
+          ref: ${{ github.sha }}
           filters: |
             # The site and its worker import shared code from both apps (plans, plan cards, promo codes,
             # the free-model list, Gravity attribution, legal links, …) and those import further files,
