@@ -207,6 +207,7 @@ struct CloudLaneAtRestScreen: View {
       .frame(maxWidth: 760, alignment: .leading)
       .frame(maxWidth: .infinity)
     }
+    .scrollIndicators(.hidden)
     .refreshable { await load(force: true) }
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .navigationTitle(subject.laneName)
@@ -846,6 +847,7 @@ struct CloudLaneFolderScreen: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .navigationTitle(folder.isEmpty ? "Files" : (folder as NSString).lastPathComponent)
     .navigationBarTitleDisplayMode(.inline)

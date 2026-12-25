@@ -281,6 +281,7 @@ struct SettingsUsagePage: View {
       .padding(.horizontal, 16)
       .padding(.bottom, 36)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle)
     .adeSettingsPageTitle(SettingsRoute.usage.title)
     .toolbar {
@@ -1195,6 +1196,7 @@ struct SettingsUsageModelDetailScreen: View {
       .frame(maxWidth: .infinity)
       .padding(16)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle)
     .navigationTitle(model)
     .navigationBarTitleDisplayMode(.inline)

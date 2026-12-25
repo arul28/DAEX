@@ -1371,6 +1371,7 @@ struct WorkTrackingOffRecoverySheet: View {
             SettingsCloudAccountProviders(syncService: sync)
               .padding(16)
           }
+          .scrollIndicators(.hidden)
           .adeScreenBackground()
           .navigationTitle("Providers")
           .navigationBarTitleDisplayMode(.inline)

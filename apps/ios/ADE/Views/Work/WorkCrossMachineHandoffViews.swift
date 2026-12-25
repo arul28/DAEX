@@ -465,6 +465,7 @@ struct WorkCrossMachineBatchMoveApprovalBanner: View {
         ScrollView(.vertical) {
           chatList
         }
+        .scrollIndicators(.hidden)
         .frame(maxHeight: 180)
       } else {
         chatList

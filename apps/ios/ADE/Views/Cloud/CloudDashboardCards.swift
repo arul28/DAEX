@@ -127,6 +127,7 @@ struct CloudDashboardScreen: View {
         .padding(.top, 8)
         .padding(.bottom, 36)
       }
+      .scrollIndicators(.hidden)
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: store.syncService.settingsRequestedAnchor) { _, _ in scrollIfRequested(proxy) }
       .onChange(of: store.phase) { _, _ in scrollIfRequested(proxy) }
