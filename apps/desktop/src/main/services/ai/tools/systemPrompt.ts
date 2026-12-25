@@ -62,7 +62,7 @@ export type AdeRuntimeKind =
  * MCP-server lines live in the shared `## ADE` block, which every one of these
  * prompts carries.
  */
-const adeScheduledWorkGuidance = "**Waking this chat:** for a merge use `daex prs watch 12,13 --on merge --base main` (both), for GitHub, Linear or a private callback use `daex chat wait-event <event>` (see `daex chat events-list`). End the turn after arming. For a time, run `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. Details: **daex-cli-control-plane**.";
+const adeScheduledWorkGuidance = "**Waking this chat:** for PR CI/reviews use `daex prs watch <pr>` (or `daex prs watch 12,13 --on merge --base main`), for multi-minute commands use `daex terminal watch --command \"<cmd>\"`, for GitHub/Linear/callbacks use `daex chat wait-event <event>` (see `daex chat events-list`), and for a timer use `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. End the turn after arming — never poll with `sleep` or background `.output` loops. Details: **daex-cli-control-plane**.";
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
 
@@ -112,7 +112,7 @@ function describeRuntime(runtime: AdeRuntimeKind): string[] {
       return [
         "**Runtime:** DAEX Work chat on the Claude Agent SDK.",
         describeSubagentRouting(runtime),
-        "**Wake-ups:** `ScheduleWakeup`, `CronCreate` and `/loop` use DAEX's durable scheduler. Details: **daex-cli-control-plane**.",
+        "**Wake-ups:** `ScheduleWakeup`, `CronCreate` and `/loop` use DAEX's durable scheduler. For PR CI/reviews use `daex prs watch <pr>`, for multi-minute builds/tests prefer `daex terminal watch --command \"<cmd>\"` (not background `Bash` + `.output` polling), and end the turn after arming — never run `sleep` loops. Details: **daex-cli-control-plane**.",
       ];
     case "claude-code-cli":
       return [

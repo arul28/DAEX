@@ -380,35 +380,31 @@ instead; fix agents edit, the lead commits.
 
 ---
 
-## Scheduling wake-ups (harness-dependent — pick one, stick with it)
+## Scheduling wake-ups (NEVER sleep-poll in a DAEX Work chat)
 
-**Claude Code CLI (interactive terminal):** `ScheduleWakeup` is honored — the
-scheduler re-invokes `/ship $ARGUMENTS` later. Use it at the end of each
-iteration with the playbook cadence (270s just-pushed / 720s CI or bots running /
-1800s waiting on human review).
+**DAEX Work chat (Claude Agent SDK, Codex, Antigravity, Cursor, etc.):**
+Never run a foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`,
+`gh run watch`, `gh pr checks --watch`, or `tool:sleep` loop while waiting on
+CI, review bots, or rate-limit resets — mid-turn sleeps waste wall time AND
+hold DAEX PR-watch wakes until the turn ends. Poll ONCE with
+`node scripts/ship-poll.mjs --pr <n> --text` (bare `<n>` and `--json` also
+work), then when `next` is `wait`:
 
-**DAEX Work chat (Claude Agent SDK):** Work confidently inside the current turn,
-but treat `ScheduleWakeup` as unavailable in this harness. It does not start a
-later turn by itself, and `run_in_background` notifications are not a reliable
-self-resume signal. Poll synchronously inside the current turn (one bounded
-foreground `until ... ; do sleep N; done`), then fix/merge/exit. If the turn
-must end while CI or review is still in flight, arm `daex chat scheduled-work
-create` as in the next section before ending. Asking the user to re-ping is
-only for a harness that is not a DAEX Work chat and has no scheduler.
+- **CI or review bots still running:** arm DAEX's PR watch OR durable timer and
+  **end the turn immediately**:
+  - `daex prs watch <pr>` (or `daex prs ship <pr>`) — event-driven wake on CI/review changes; OR
+  - `daex chat scheduled-work create --in 12m --prompt "/ship <pr>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler).
+  Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
+  running, and `--in 30m` when only a person is left. Pass the same `/ship`
+  arguments this run was given.
+- **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
+  NEVER sleep until the reset timestamp and NEVER merge with unread threads.
+  Schedule one wake past reset with `daex chat scheduled-work create --in <mins-until-reset+1>m --prompt "/ship <pr>" --text`
+  (or `ScheduleWakeup`) and **end the turn immediately**.
 
-**No native wake in this harness:** Claude Code has `ScheduleWakeup`. Codex in
-a terminal can `sleep`. Any other DAEX Work chat has no scheduler of its own
-that starts a later turn. Before ending the turn while CI or review is still
-in flight, arm DAEX's scheduler:
-
-```
-daex chat scheduled-work create --in 12m --prompt "/ship"
-```
-
-Use `--in 4m` just after a push, `--in 12m` while CI or review is running, and
-`--in 30m` when only a person is left. Pass the same `/ship` arguments this
-run was given. Ending the turn without that command, or without an in-turn
-sleep, leaves the lane idle.
+**Standalone terminal outside DAEX (no DAEX runtime):** Use `ScheduleWakeup`
+when available (Claude Code CLI); otherwise write the state file and stop with
+the next intended wake time rather than running an infinite shell sleep loop.
 
 ---
 

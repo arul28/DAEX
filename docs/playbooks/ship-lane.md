@@ -1459,12 +1459,12 @@ On a diff of 250 files or fewer, Phase 4 posts nothing and falls straight throug
 
 ### 5.3 Self-pace the next wake
 
-Agent-CLI-agnostic guidance. Pick the right primitive for the harness:
+Agent-CLI-agnostic guidance. Never sleep-poll inside a DAEX Work chat:
 
-- **Claude Code CLI** maps this to `ScheduleWakeup` (CLI scheduler re-invokes the command later).
-- **Claude Agent SDK in DAEX Work chats** runs through the SDK `query()` stream and advances when DAEX feeds a fresh user turn into its async input pump. Background task notifications are surfaced in the stream, but they are still not a durable scheduler by themselves. In an SDK chat, either poll synchronously inside the current turn (foreground bash with one bounded `until ... ; do sleep N; done`) or stop with `status: running` written to the state file and ask the user or an external runner to re-invoke the playbook.
-- **Codex in a terminal** should usually use shell `sleep ... && <one-shot checks>`.
-- **Any other DAEX Work chat** has no scheduler of its own that starts a later turn. Before ending the turn while CI or review is still in flight, arm DAEX's scheduler: `daex chat scheduled-work create --in 12m --prompt "/ship"` (4m just after a push, 12m while CI or review is running, 30m when only a person is left). Pass the same `/ship` arguments this run was given. Ending the turn without that command, or without an in-turn sleep, leaves the lane idle.
+- **Any DAEX Work chat (Claude Agent SDK, Codex, Antigravity, Cursor, etc.):** Do **not** run foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`, `gh run watch`, `gh pr checks --watch`, or `tool:sleep` loops — mid-turn sleeps waste wall time and hold DAEX PR-watch wakes until the turn finishes. Poll once with `node scripts/ship-poll.mjs --pr <n> --text`, then arm an async wake and **end the turn immediately**:
+  - For pending CI or review bots: `daex prs watch <pr>` (event-driven) OR `daex chat scheduled-work create --in 12m --prompt "/ship <pr>" --text` (4m just after push, 12m while CI/bots run, 30m waiting on a human). In Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler.
+  - For an exhausted GitHub GraphQL rate limit (`threadsUnavailable` / `resets <ISO>`): schedule one wake past reset (`daex chat scheduled-work create --in <mins+1>m --prompt "/ship <pr>" --text` or `ScheduleWakeup`) and **end the turn** — never sleep until reset or merge with unread threads.
+- **Standalone terminal outside DAEX:** Use `ScheduleWakeup` in Claude Code CLI; if no scheduler exists, write the state file and stop with the next intended wake time rather than running a foreground sleep loop.
 
 Cadence (applies once you've picked a primitive):
 
@@ -1475,7 +1475,7 @@ Cadence (applies once you've picked a primitive):
 
 **Do not re-wake at 270s after the initial push-settled poll.** 270s is only useful to confirm CI started; after that, bump to 720s so review bots can post. Re-entering every 270s before Greptile finishes is exactly how you end up pushing a CI-only fix and wasting the next review cycle.
 
-The cadence is a hint, not a live polling budget. Prefer longer sleeps over frequent checks. Each model or CLI may expose a different way to sleep, checkpoint, or resume; use the native one when it exists. If no native scheduler exists but shell commands can run, start a shell sleep followed by one bounded poll command, then let the shell wait without model activity. If the harness has no native scheduler and is not a DAEX Work chat, write the updated state file and stop with a summary that names the next intended wake time; an external runner or human can re-invoke the playbook later. A DAEX Work chat uses `daex chat scheduled-work` instead of stopping. Do not emulate scheduling with an active model loop.
+The cadence is a hint, not a live polling budget. Never emulate scheduling with an active model loop or foreground shell `sleep`. Arm a DAEX watch or scheduled wake and end the turn.
 
 ---
 
@@ -1514,6 +1514,6 @@ The cadence is a hint, not a live polling budget. Prefer longer sleeps over freq
 ## Notes for non-Claude agent CLIs
 
 - Replace `TeamCreate` with your native team/task spawning primitive. If none exists, run phases serially and compact aggressively between phases.
-- Replace `ScheduleWakeup` with your native resume mechanism (cron, setTimeout-equivalent, agent checkpoint). If you are operating like Codex in a terminal and have no native scheduler, use shell sleep plus one-shot checks, for example `sleep 720 && gh pr checks <PR> && gh run list --branch <branch> --limit 5`.
+- Replace `ScheduleWakeup` with `daex prs watch <pr>` or `daex chat scheduled-work create --in 12m --prompt "/ship <pr>" --text` and end the turn. Never run `sleep 720` or `until ... sleep` inside a DAEX Work chat.
 - Everything else — `gh`, `git`, `npx vitest`, `eslint`, `tsc` — is shell, and should work identically.
 - CI runs the desktop tests in **8** shards and the ade-cli tests in 2 (`.github/workflows/ci.yml`). Never run them all locally inside the loop (Fix discipline §2).

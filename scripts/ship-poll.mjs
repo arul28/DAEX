@@ -9,7 +9,7 @@
  * any thread. This script reads every surface on every run, so a poll cannot
  * be partial. `next` says what the loop does now.
  *
- *   node scripts/ship-poll.mjs [--pr <n>] [--state <path>] [--text]
+ *   node scripts/ship-poll.mjs [<pr>] [--pr <n>] [--state <path>] [--text | --json] [--help]
  *
  * The state file (`.ade/shipLane/<branch>.json`) supplies `addressedCommentIds`
  * and `addressedReviewFindings`; handled work does not come back.
@@ -139,6 +139,49 @@ export function parseOutsideDiffFindings(reviewBody, reviewId) {
   return findings;
 }
 
+/**
+ * Findings Greptile posts outside the diff hunk in a sticky PR issue comment
+ * (`<!-- greptile_outside_diff -->` / `<h3>Comments Outside Diff</h3>`).
+ * Greptile edits this comment in place to "No findings outside the diff remain."
+ * once all outside-diff findings are resolved.
+ */
+export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
+  const body = String(commentBody ?? "").replace(/\r\n/g, "\n");
+  if (!/<!--\s*greptile_outside_diff\s*-->/i.test(body) && !/<h3>\s*Comments Outside Diff\s*<\/h3>/i.test(body)) {
+    return [];
+  }
+  if (/No findings outside the diff remain/i.test(body)) return [];
+  const findings = [];
+  const bullets = [...body.matchAll(/^- ([^\n]+(?:\n(?!- ).*)*)/gm)];
+  for (const match of bullets) {
+    const block = match[1] ?? "";
+    const firstLine = block.split("\n")[0] ?? "";
+    const severity = /<img\b[^>]*\balt=["'](P\d+|critical|major|minor|trivial|high|medium|low)["']/i.exec(firstLine)?.[1]?.toLowerCase() ?? null;
+    const rawTitle = /\*\*([\s\S]+?)\*\*/.exec(firstLine)?.[1] ?? "";
+    const title = rawTitle.replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1").trim()
+      || cleanReviewHtmlText(firstLine).slice(0, 160);
+    if (!title) continue;
+    const backtickLoc = /`([^`\s]+):(\d+)(?:-\d+)?`/.exec(firstLine);
+    const hrefLoc = /href=["']https?:\/\/github\.com\/[^/]+\/[^/]+\/blob\/[0-9a-f]+\/([^"'#]+)#L(\d+)/i.exec(firstLine);
+    const filePath = backtickLoc?.[1] ?? hrefLoc?.[1] ?? null;
+    const line = backtickLoc ? Number(backtickLoc[2]) : hrefLoc ? Number(hrefLoc[2]) : null;
+    const digest = createHash("sha256")
+      .update(`${filePath ?? ""}|${line ?? ""}|${title.toLowerCase()}`)
+      .digest("hex")
+      .slice(0, 12);
+    findings.push({
+      key: `greptile-out:${digest}`,
+      commentId: sourceId,
+      kind: "outside-diff",
+      ...(severity ? { severity } : {}),
+      title,
+      path: filePath,
+      line,
+    });
+  }
+  return findings;
+}
+
 const isBot = (login) => /\[bot\]$/.test(login ?? "");
 
 /**
@@ -227,14 +270,26 @@ export function summarizePoll({
       };
     });
 
-  const reviewFindings = reviews
-    .filter((review) => isBot(review.user?.login))
-    .flatMap((review) => parseOutsideDiffFindings(review.body, review.id).map((finding) => ({
-      ...finding,
-      author: review.user.login,
-      submittedAt: review.submitted_at,
-      ...(review.commit_id ? { commitId: review.commit_id } : {}),
-    })))
+  const reviewFindings = [
+    ...reviews
+      .filter((review) => isBot(review.user?.login))
+      .flatMap((review) => [
+        ...parseOutsideDiffFindings(review.body, review.id),
+        ...parseGreptileOutsideDiffFindings(review.body, review.id),
+      ].map((finding) => ({
+        ...finding,
+        author: review.user.login,
+        submittedAt: review.submitted_at,
+        ...(review.commit_id ? { commitId: review.commit_id } : {}),
+      }))),
+    ...issueComments
+      .filter((comment) => isBot(comment.user?.login))
+      .flatMap((comment) => parseGreptileOutsideDiffFindings(comment.body, comment.id).map((finding) => ({
+        ...finding,
+        author: comment.user.login,
+        submittedAt: comment.updated_at ?? comment.created_at ?? null,
+      }))),
+  ]
     .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index)
     .filter((finding) => !addressedFindings.has(finding.key));
 
@@ -254,7 +309,7 @@ export function summarizePoll({
   // nothing. A notice the same bot has since followed with a review is history.
   const newestByBot = new Map();
   const botEntries = [
-    ...issueComments.map((item) => ({ kind: "issue", at: item.created_at ?? "", item })),
+    ...issueComments.map((item) => ({ kind: "issue", at: item.updated_at ?? item.created_at ?? "", item })),
     ...reviews.map((item) => ({ kind: "review", at: item.submitted_at ?? item.created_at ?? "", item })),
   ];
   for (const entry of botEntries) {
@@ -293,6 +348,25 @@ export function summarizePoll({
       notice: line.slice(0, 200),
       currentHead,
       ...(commitId ? { commitId } : {}),
+    });
+  }
+  // Surface skipped/rate-limited review-bot check descriptions independently of
+  // GitHub's status color (e.g. CodeRabbit reports state: "success" with
+  // description: "Review rate limited" or "Review skipped: ...").
+  for (const check of botChecks) {
+    const desc = String(check.description ?? "").trim();
+    if (!desc || !BOT_NOTICE.test(desc)) continue;
+    const checkBrand = REVIEW_BOT_CHECK.exec(check.name)?.[0]?.toLowerCase() ?? check.name.toLowerCase();
+    const alreadyCurrentNotice = [...noticeByBot.values()].some((existing) =>
+      existing.currentHead && existing.bot.toLowerCase().includes(checkBrand));
+    if (alreadyCurrentNotice) continue;
+    noticeByBot.set(`check:${check.name}`, {
+      bot: check.name,
+      at: pr.headRefOid ?? "",
+      notice: desc.slice(0, 200),
+      currentHead: true,
+      source: "check",
+      checkState: String(check.state ?? "").toUpperCase(),
     });
   }
   const botNotices = [...noticeByBot.values()];
@@ -424,20 +498,30 @@ function restChecks(owner, repo, sha) {
   const fromRuns = [...newestRun.values()].map((checkRun) => {
     const done = checkRun.status === "completed";
     const conclusion = String(checkRun.conclusion ?? "");
+    const description = [checkRun.output?.title, checkRun.output?.summary]
+      .map((part) => String(part ?? "").trim())
+      .filter(Boolean)
+      .join(" — ")
+      .slice(0, 300) || null;
     return {
       name: checkRun.name,
       state: (done ? conclusion : checkRun.status).toUpperCase(),
       bucket: checkBucket(done, conclusion),
       link: checkRun.html_url ?? checkRun.details_url ?? null,
+      ...(description ? { description } : {}),
     };
   });
   const statuses = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/commits/${sha}/status`])).statuses ?? [];
-  const fromStatuses = statuses.map((status) => ({
-    name: status.context,
-    state: String(status.state).toUpperCase(),
-    bucket: status.state === "pending" ? "pending" : status.state === "success" ? "pass" : "fail",
-    link: status.target_url ?? null,
-  }));
+  const fromStatuses = statuses.map((status) => {
+    const description = String(status.description ?? "").trim() || null;
+    return {
+      name: status.context,
+      state: String(status.state).toUpperCase(),
+      bucket: status.state === "pending" ? "pending" : status.state === "success" ? "pass" : "fail",
+      link: status.target_url ?? null,
+      ...(description ? { description } : {}),
+    };
+  });
   return [...fromRuns, ...fromStatuses];
 }
 
@@ -462,14 +546,20 @@ function readState(statePath) {
   }
 }
 
-function parseArgs(argv) {
-  const options = { pr: null, statePath: null, text: false };
+const USAGE = "Usage: node scripts/ship-poll.mjs [<pr-number-or-url>] [--pr <n>] [--state <path>] [--text | --json] [--help]\n";
+
+export function parseArgs(argv) {
+  const options = { pr: null, statePath: null, text: false, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--pr") options.pr = argv[++index];
     else if (arg === "--state") options.statePath = argv[++index];
     else if (arg === "--text") options.text = true;
-    else throw new Error(`Unknown option: ${arg}`);
+    else if (arg === "--json") options.text = false;
+    else if (arg === "--help" || arg === "-h") options.help = true;
+    else if (!arg.startsWith("-") && !options.pr && /^(?:#?\d+|https?:\/\/\S+\/pull\/\d+\/?)$/i.test(arg)) {
+      options.pr = arg.replace(/^#/, "");
+    } else throw new Error(`Unknown option: ${arg}`);
   }
   return options;
 }
@@ -502,11 +592,14 @@ export function formatText(summary) {
 
 function main() {
   const options = parseArgs(process.argv.slice(2));
+  if (options.help) {
+    process.stdout.write(USAGE);
+    return;
+  }
   const root = run("git", ["rev-parse", "--show-toplevel"]);
   const branch = run("git", ["branch", "--show-current"]);
-  // `gh pr view`, `gh pr checks` and the thread query spend GraphQL; the rest
-  // is REST. A spent GraphQL bucket reads the PR and its checks over REST and
-  // says when it resets, rather than failing the whole poll.
+  // Read PR metadata and checks over REST first to conserve the shared
+  // 5,000-pt/hr GraphQL bucket for review-thread resolution (GraphQL-only).
   const rateLimitNotes = [];
   let graphqlSpent = false;
   const noteGraphqlSpent = (what) => {
@@ -518,24 +611,33 @@ function main() {
     rateLimitNotes.push(what);
   };
   let pr;
+  let owner;
+  let repo;
+  let usedRestPr = false;
   try {
-    pr = JSON.parse(run("gh", [
-      "pr", "view", ...(options.pr ? [options.pr] : []),
-      "--json", "number,state,isDraft,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
-    ]));
-  } catch (error) {
-    if (!isRateLimited(error)) throw error;
-    noteGraphqlSpent("PR read over REST");
-    const [restOwner, restRepo] = originRepo(root);
-    pr = restPr(restOwner, restRepo, options.pr, branch);
+    [owner, repo] = originRepo(root);
+    pr = restPr(owner, repo, options.pr, branch);
+    usedRestPr = true;
+  } catch (restError) {
+    try {
+      pr = JSON.parse(run("gh", [
+        "pr", "view", ...(options.pr ? [options.pr] : []),
+        "--json", "number,state,isDraft,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
+      ]));
+      [owner, repo] = new URL(pr.url).pathname.split("/").filter(Boolean);
+    } catch (error) {
+      if (!isRateLimited(error)) throw restError;
+      noteGraphqlSpent("PR read over REST");
+      throw restError;
+    }
   }
-  const [owner, repo] = new URL(pr.url).pathname.split("/").filter(Boolean);
+  if (!owner || !repo) {
+    [owner, repo] = new URL(pr.url).pathname.split("/").filter(Boolean);
+  }
   const statePath = options.statePath
     ?? path.join(root, ".ade", "shipLane", `${pr.headRefName.replaceAll("/", "__")}.json`);
-  // `gh pr checks` exits non-zero while a check is pending or has failed; its
-  // JSON is still the answer.
   let checks;
-  if (graphqlSpent) {
+  if (usedRestPr || graphqlSpent) {
     checks = restChecks(owner, repo, pr.headRefOid);
   } else {
     let checksJson;
@@ -543,7 +645,6 @@ function main() {
       checksJson = run("gh", ["pr", "checks", String(pr.number), "--json", "name,state,bucket,link"]);
     } catch (error) {
       checksJson = String(error.stdout ?? "").trim();
-      // A PR whose CI run is still queued has no check yet: an empty list, not an error.
       if (!checksJson && /no checks reported/i.test(String(error.stderr ?? ""))) checksJson = "[]";
       if (!checksJson && isRateLimited(error)) noteGraphqlSpent("checks read over REST");
       else if (!checksJson) throw error;

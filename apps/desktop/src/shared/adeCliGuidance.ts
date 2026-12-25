@@ -416,7 +416,7 @@ export function buildAdeBootstrapGuidance(
     // Naming the case ("an existing image file") matters: without it agents
     // opened the browser skill for "put this screenshot in your answer". Do
     // not add "a chart" here; it pulls chart requests away from scenes.
-    "Images in answers: to show an existing image file, such as a screenshot, run `daex proof attach <file>` and paste its `cite:` line; a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (copy files outside this worktree into `.ade/tmp/` first); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
     // Agents opened about two thirds of recent PRs with `gh`, and rewrote the
     // text of the rest with `gh pr edit`, which drops ADE's footer and leaves
     // cited proof as links GitHub cannot show. For non-GitHub projects, replace

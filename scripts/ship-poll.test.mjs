@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { formatText, parseOutsideDiffFindings, summarizePoll } from "./ship-poll.mjs";
+import { formatText, parseArgs, parseGreptileOutsideDiffFindings, parseOutsideDiffFindings, summarizePoll } from "./ship-poll.mjs";
 
 // A CodeRabbit review body as GitHub returns it, cut to the finding it carries.
 const CODERABBIT_REVIEW_BODY = [
@@ -368,4 +368,85 @@ test("separates current-head bot notices from historical notices in JSON and tex
   assert.match(text, /bot notices \(current head\): 2/);
   assert.match(text, /bot notices \(historical\): 2/);
   assert.match(text, /coderabbitai\[bot\] \(old0000\)/);
+});
+
+test("parseArgs accepts --json, positional PR refs, and --help while rejecting unknown flags", () => {
+  assert.deepEqual(parseArgs(["3497", "--json"]), { pr: "3497", statePath: null, text: false, help: false });
+  assert.deepEqual(parseArgs(["#3497", "--text"]), { pr: "3497", statePath: null, text: true, help: false });
+  assert.deepEqual(parseArgs(["https://github.com/arul28/ADE/pull/3497"]), {
+    pr: "https://github.com/arul28/ADE/pull/3497",
+    statePath: null,
+    text: false,
+    help: false,
+  });
+  assert.equal(parseArgs(["--help"]).help, true);
+  assert.throws(() => parseArgs(["--bogus"]), /Unknown option: --bogus/);
+});
+
+const GREPTILE_OUTSIDE_DIFF_COMMENT = [
+  "<!-- greptile_outside_diff -->",
+  "",
+  "<h3>Comments Outside Diff</h3>",
+  "",
+  "These findings could not be posted inline.",
+  "",
+  '- <img alt="P2" src="https://greptile-static-assets.s3.amazonaws.com/badges/p2.svg?v=9" align="top">&nbsp;**Cross\\-project writes lose coverage** `apps/desktop/src/renderer/state/appStore.test.ts:1358` <a href="https://github.com/arul28/ade/blob/1496ed3c/apps/desktop/src/renderer/state/appStore.test.ts#L1355-L1358">▶</a>',
+  "",
+  "  Deleting this test removes coverage.",
+].join("\n");
+
+test("parses Greptile outside-diff issue comments as fix work and clears when resolved", () => {
+  const findings = parseGreptileOutsideDiffFindings(GREPTILE_OUTSIDE_DIFF_COMMENT, 6902865353);
+  assert.equal(findings.length, 1);
+  assert.match(findings[0].key, /^greptile-out:[0-9a-f]{12}$/);
+  assert.equal(findings[0].severity, "p2");
+  assert.equal(findings[0].title, "Cross-project writes lose coverage");
+  assert.equal(findings[0].path, "apps/desktop/src/renderer/state/appStore.test.ts");
+  assert.equal(findings[0].line, 1358);
+
+  const open = poll({
+    issueComments: [{
+      id: 6902865353,
+      user: { login: "greptile-apps[bot]" },
+      created_at: "2026-10-05T17:00:00Z",
+      updated_at: "2026-10-05T17:40:00Z",
+      body: GREPTILE_OUTSIDE_DIFF_COMMENT,
+    }],
+  });
+  assert.equal(open.next, "fix");
+  assert.equal(open.reviewFindings.length, 1);
+
+  const handled = poll({
+    issueComments: [{
+      id: 6902865353,
+      user: { login: "greptile-apps[bot]" },
+      created_at: "2026-10-05T17:00:00Z",
+      body: GREPTILE_OUTSIDE_DIFF_COMMENT,
+    }],
+    state: { lastPushAt: PUSHED_AT, addressedReviewFindings: [findings[0].key] },
+  });
+  assert.equal(handled.reviewFindings.length, 0);
+  assert.equal(handled.next, "merge");
+
+  const cleared = parseGreptileOutsideDiffFindings(
+    "<!-- greptile_outside_diff -->\n\n<h3>Comments Outside Diff</h3>\n\nNo findings outside the diff remain.",
+    6902865353,
+  );
+  assert.deepEqual(cleared, []);
+});
+
+test("surfaces green review-bot check statuses whose description says rate limited or skipped", () => {
+  const summary = poll({
+    checks: [
+      CI_PASS,
+      { name: "CodeRabbit", state: "SUCCESS", bucket: "pass", description: "Review rate limited" },
+      { name: "Greptile Review", state: "SUCCESS", bucket: "pass", description: "Base review — 12 files reviewed, 0 comments added." },
+    ],
+  });
+  assert.equal(summary.next, "merge");
+  assert.equal(summary.currentHeadBotNotices.length, 1);
+  assert.equal(summary.currentHeadBotNotices[0].bot, "CodeRabbit");
+  assert.equal(summary.currentHeadBotNotices[0].source, "check");
+  assert.match(summary.currentHeadBotNotices[0].notice, /Review rate limited/);
+  assert.match(formatText(summary), /bot notices \(current head\): 1[\s\S]*CodeRabbit: Review rate limited/);
 });
