@@ -15435,6 +15435,8 @@ export function createAgentChatService(args: {
     outcome: "enabled" | "disabled" | "completed" | "failed";
     provider: AgentChatProvider;
   }) => void;
+  /** Content-free hook: a chat became a DAEX Lead (`enabled`) or a normal chat again (`disabled`). */
+  onLeadModeSet?: (event: { provider: AgentChatProvider; outcome: "enabled" | "disabled" }) => void;
   /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
   onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
   /** Content-free hook: Claude answered on its fallback model; the chat moved to it or kept its own. */
@@ -15573,6 +15575,7 @@ export function createAgentChatService(args: {
     onPendingInputDismissed,
     onAccountSwitched,
     onFallbackChainOutcome,
+    onLeadModeSet,
     onTurnResumed,
     onModelFallback,
     onTurnRecovered,
@@ -67716,6 +67719,9 @@ export function createAgentChatService(args: {
       : args.lead);
     if (!updated) return null;
     const parent = managedSessions.get(sessionId) ?? null;
+    if (parent && Boolean(previousLead) !== Boolean(args.lead)) {
+      onLeadModeSet?.({ provider: parent.session.provider, outcome: args.lead ? "enabled" : "disabled" });
+    }
     if (!args.lead) {
       leadAvatars.demoted(sessionId);
       if (!parent) return updated;
@@ -69921,7 +69927,10 @@ export function createAgentChatService(args: {
         }
       }
       // With the row, before any turn can start: the first one then has the Lead's instructions.
-      if (initialLead) leadAvatars.createAs(sessionId, initialLead);
+      if (initialLead) {
+        leadAvatars.createAs(sessionId, initialLead);
+        onLeadModeSet?.({ provider: effectiveProvider, outcome: "enabled" });
+      }
       const childReportMode = readLeadChildReportMode(requestedChildReportMode);
       const externalParent = childReportMode && normalizedParentSessionId ? externalChatContext(normalizedParentSessionId) : null;
       if (externalParent && normalizedParentSessionId) {
