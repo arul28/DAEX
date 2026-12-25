@@ -61,9 +61,11 @@ import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
 import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
+import { hasPendingEdits } from "./sessionEditRows";
 import {
   deleteComputer,
   endFreeWindow,
+  handOverEditsSql,
   handOverQueuedMessagesStatements,
   logCloud,
   moveFreeStatement,
@@ -395,8 +397,9 @@ async function handOverHeldMessages(env: CloudEnv, job: JobRow, ctx: JobContext)
   const count = moved?.meta?.changes ?? 0;
   const cutCount = cut?.meta?.changes ?? 0;
   if (count || cutCount) logCloud("cloud.move_messages_handed_over", { jobId: job.job_id, count, cut: cutCount });
-  // Asked whenever some wait, so a run that died between the hand-over and the ask asks on its next try.
-  if (count || await hasQueuedMessages(env, job.user_id, to)) await tryExec(ctx, to, DRAIN_MESSAGES_DETACHED_COMMAND, SHORT_EXEC_MS);
+  // Asked whenever some wait, so a run that died between the hand-over and the ask asks on its next try. The same ask
+  // does what clients changed on its sessions meanwhile.
+  if (count || await hasQueuedMessages(env, job.user_id, to) || (job.target_machine_key && await hasPendingEdits(env, job.user_id, job.target_machine_key))) await tryExec(ctx, to, DRAIN_MESSAGES_DETACHED_COMMAND, SHORT_EXEC_MS);
 }
 
 /**
@@ -817,6 +820,11 @@ async function register(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<St
 
 /** The old computer is kept (its delete failed): its ADE starts again, and the move is done without it gone. */
 async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult> {
+  // What clients changed during the move: the old computer does it to its own files, and never tells the new one.
+  if (job.source_machine_key && job.target_machine_key && job.source_machine_key !== job.target_machine_key) {
+    await env.DB.prepare(handOverEditsSql("?", "cloud_session_edits e where e.user_id = ? and e.machine_key = ?"))
+      .bind(job.target_machine_key, job.user_id, job.source_machine_key).run();
+  }
   // First, so the old computer's ADE, starting again, finds none of the lane's messages left to send.
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, job.source_instance_id!, `${MOVE_UNPAUSE_COMMAND}\n${releaseSourceCommand()}`, SHORT_EXEC_MS);

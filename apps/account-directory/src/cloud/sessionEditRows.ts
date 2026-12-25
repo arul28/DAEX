@@ -1,7 +1,7 @@
 import type { SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import { cloudWorkGroupOf, type CloudComputerFeature } from "./contract";
 import { openJson, sealJson, type UserKeys } from "./seal";
-import { logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
+import { handOverEditsSql, logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * The rows of `cloud_session_edits` as the saved copies read them: a session a
@@ -61,6 +61,11 @@ export async function editValues(keys: UserKeys, row: EditRow): Promise<SummaryP
     ...(row.snoozed_until != null ? { snoozedUntil: isoOrNull(row.snoozed_until) } : {}),
     ...(row.settled_at != null ? { settledAt: isoOrNull(row.settled_at) } : {}),
   };
+}
+
+/** Whether a computer has edits yet to do. */
+export async function hasPendingEdits(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string): Promise<boolean> {
+  return await env.DB.prepare("select 1 from cloud_session_edits where user_id = ? and machine_key = ? limit 1").bind(userId, machineKey).first() != null;
 }
 
 async function pendingEdit(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, sessionId: string): Promise<EditRow | null> {
@@ -145,14 +150,16 @@ export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: stri
  * under the old key it would hide the session everywhere while the new
  * computer kept running it.
  */
-export function movePendingEditsStatement(
+export function movePendingEditsStatements(
   env: Pick<CloudEnv, "DB">,
   args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId: string; onlyIf: { sql: string; binds: Array<string | number> } },
-): D1PreparedStatement {
-  return env.DB.prepare(`
-    update or ignore cloud_session_edits set machine_key = ?
-    where user_id = ? and machine_key = ? and (session_id = ? or deleted_with = ?) and ${args.onlyIf.sql}
-  `).bind(args.toMachineKey, args.userId, args.fromMachineKey, args.sessionId, args.sessionId, ...args.onlyIf.binds);
+): D1PreparedStatement[] {
+  const which = `e.user_id = ? and e.machine_key = ? and (e.session_id = ? or e.deleted_with = ?) and ${args.onlyIf.sql}`;
+  const binds = [args.userId, args.fromMachineKey, args.sessionId, args.sessionId, ...args.onlyIf.binds];
+  return [
+    env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}`)).bind(args.toMachineKey, ...binds),
+    env.DB.prepare(`delete from cloud_session_edits as e where ${which}`).bind(...binds),
+  ];
 }
 
 /** Takes back a delete the computer has not read yet, the chat's subagents with it. False when there is none, or it is too late. */

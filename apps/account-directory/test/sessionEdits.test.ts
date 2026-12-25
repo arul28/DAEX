@@ -197,6 +197,8 @@ describe("changes to a chat whose cloud computer is not awake", () => {
        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       "inst2", "user-1", "mk-2", "New box", "container", 2, 4, 20, 1000, "running", NOW, NOW,
     );
+    // The new computer has a change of its own yet to do.
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-2', 'main', 1, ?)", NOW + 2000);
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
     const url = new URL("https://dir.test/cloud/chats/mk-1/main/move");
     const moved = await routeSavedChats(new Request(url, {
@@ -382,19 +384,26 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
   it("deletes the saved copy itself when the computer is gone, and finishes a delete it never got to", async () => {
     const box = await sleepingComputer();
+    // A subagent on a second computer, which stays: its saved copy says where it lives, also for what it borrowed.
+    await box.save("helper", { parentChatId: "peer", spawnKind: "subagent" });
+    box.exec(
+      `insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+       values ('inst2', 'user-1', 'mk-2', 'Other box', 'container', 2, 4, 20, 1000, 'sleeping', ?, ?)`, NOW, NOW,
+    );
+    box.exec("update cloud_chat_copies set machine_key = 'mk-2', instance_id = 'inst2' where chat_id = 'helper'");
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
     box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst1'", NOW + 2 * DAY_MS);
     // A computer being replaced has its key back within a day of its deletion: nothing is final before that, however old the edit.
     expect(await finishOrphanedSessionEdits(box.env, NOW + 2 * DAY_MS + 1000)).toBe(0);
     expect(await finishOrphanedSessionEdits(box.env, NOW + 4 * DAY_MS)).toBe(1);
-    expect(await box.ids()).toEqual(["peer", "stray"]);
+    expect(await box.ids()).toEqual(["helper", "peer", "stray"]);
 
     // Nothing could bring this one back, so a client that didn't say so is refused.
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
-    expect(await box.ids()).toEqual(["peer", "stray"]);
+    expect(await box.ids()).toEqual(["helper", "peer", "stray"]);
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true, permanent: true } })).toMatchObject({ sessionIds: ["peer"] });
-    expect(await box.ids()).toEqual(["stray"]);
-    expect(box.r2.store.size).toBe(1);
+    expect(await box.ids()).toEqual(["helper", "stray"]);
+    expect(box.r2.store.size).toBe(2);
   });
 
   it("lists a chat from the main checkout under the computer's one lane, for that lane's filter too", async () => {

@@ -520,7 +520,7 @@ describe("one thing at a time on a computer", () => {
   });
 
   it.each<["deleted" | "freed" | "lost", string]>([
-    ["deleted", TARGET], ["freed", TARGET], ["lost", TARGET], ["deleted", "later123"],
+    ["deleted", TARGET], ["freed", TARGET], ["lost", TARGET], ["deleted", "later123"], ["deleted", "none, its lane is kept"],
   ])("after a size change that left both computers, each chat goes with the one it works on (the old one is %s, the new one is %s)", async (end, holder) => {
     seedMedium({ machine_key: "mk_source", lane_id: "lane-1", lane_name: "Widgets", lane_project_origin: "github.com/acme/widgets", lane_branch: "widgets", created_at: NOW - DAY });
     seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", lane_id: "lane-1", moving_from: INSTANCE, created_at: NOW - 3 * HOUR });
@@ -537,10 +537,17 @@ describe("one thing at a time on a computer", () => {
     await harness.tick();
     // The server writes a settle on the saved copy: that is no work on the old computer.
     expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);
-    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "went-along", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "went-along", pinned: 1, settled_at: NOW, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
-    if (holder !== TARGET) {
+    const kept = holder.startsWith("none");
+    if (kept) {
+      harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", clock, TARGET);
+      harness.net.instances.delete(TARGET);
+      harness.insert("cloud_lanes_without_computer", { user_id: OWNER, lane_id: "lane-1", lane_name: "Widgets", reason: "freed", type: "default", cpu: 4, memory_gb: 8, former_instance_id: TARGET, former_machine_key: "mk_target", created_at: clock });
+      // One more change of size that only reserved its computer: nothing took the old one's place there.
+      other({ instance_id: "pending:next", machine_key: null, moving_from: INSTANCE, created_at: clock });
+    } else if (holder !== TARGET) {
       // The new computer changed its size too, and went.
       other({ instance_id: holder, machine_key: "mk_later", lane_id: "lane-1", created_at: NOW });
       provide(harness, holder);
@@ -548,6 +555,8 @@ describe("one thing at a time on a computer", () => {
       harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, TARGET);
       harness.net.instances.delete(TARGET);
     }
+    // A later change waits on the new computer, for the same chat.
+    if (!kept) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: computer(harness, holder).machine_key, session_id: "went-along", pinned: 0, snoozed_until: 0, updated_at: NOW + 1 });
 
     if (end === "lost") {
       harness.net.instances.delete(INSTANCE);
@@ -558,10 +567,16 @@ describe("one thing at a time on a computer", () => {
     const stays = end === "deleted" ? [] : ["stayed"];
     expect(harness.rows("select session_id, machine_key from cloud_session_edits order by session_id")).toEqual([
       ...stays.flatMap((id) => [{ session_id: id, machine_key: "mk_source" }, { session_id: `${id}-agent`, machine_key: "mk_source" }]),
-      { session_id: "went-along", machine_key: computer(harness, holder).machine_key },
+      { session_id: "went-along", machine_key: kept ? "mk_source" : computer(harness, holder).machine_key },
     ]);
+    // Of each word the newer one, and what only one of them says.
+    expect(harness.row("select pinned, snoozed_until, settled_at from cloud_session_edits where session_id = 'went-along'")).toEqual(kept ? { pinned: 1, snoozed_until: null, settled_at: NOW } : { pinned: 0, snoozed_until: 0, settled_at: NOW });
     expect(harness.rows<{ chat_id: string }>("select chat_id from cloud_chat_copies order by chat_id").map((row) => row.chat_id)).toEqual([...stays, "went-along"]);
     expect(borrowedLeft()).toEqual(end === "deleted" ? ["borrowed1"] : ["borrowed1", "borrowed2"]);
+    if (kept) {
+      expect(harness.rows("select target_instance_id from cloud_computer_moves where source_instance_id = ?", INSTANCE)).toEqual([{ target_instance_id: TARGET }]);
+      return;
+    }
     // Only what the new computer took along goes on there.
     expect([(await edits("went-along", true) as { ok: boolean }).ok, (await edits("stayed", true) as { error?: { code: string } }).error?.code]).toEqual([true, "computer_gone"]);
     await edits("went-along", false);
@@ -588,10 +603,14 @@ describe("one thing at a time on a computer", () => {
     await drive("join");
     await signIn();
     await drive("copy");
+    // Changed while its files are copied: the new computer has the chat from here on, whether the old one goes or not.
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-1", pinned: 1, updated_at: NOW });
     shell.copy = "0";
     if (!deleted) for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: deleted });
+    expect(harness.rows("select machine_key from cloud_session_edits where pinned = 1 order by machine_key")).toEqual([...(deleted ? [] : [{ machine_key: "mk_source" }]), { machine_key: "mk_target" }]);
+    expect(ran.filter((entry) => entry.id === TARGET && entry.command.includes("ade cloud messages drain"))).not.toEqual([]);
 
     expect((await ask("resize", { shapeId: "c-4x16" }, TARGET)).status).toBe(200);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${TARGET}/move`, { moveId: MOVE.replace(/^./, "7"), to: "full", sizeId: "large" })).status).toBe(201);

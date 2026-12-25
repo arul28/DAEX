@@ -3,7 +3,7 @@ import { deleteBackupsWithComputer } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
 import { releaseBorrowedComputersForDeletedComputer, type RunnerReleaseRuntime } from "./runnerComputers";
 import type { CloudProvider } from "./provider";
-import { REPLACED_BY_SQL, parseJsonColumn, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { parseJsonColumn, replacedAt, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /** Another live, unmarked computer of the same account holding this `machine_key` or `lane_id`. */
 function liveOtherComputerStatement(
@@ -15,11 +15,6 @@ function liveOtherComputerStatement(
   return env.DB.prepare(
     `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1`,
   ).bind(computer.user_id, value, computer.instance_id);
-}
-
-/** When a live computer took this one's place in a size change, if any did: it has the chats at rest by then, and may have saved none of them yet. */
-async function replacedAt(env: CloudEnv, computer: Pick<ComputerRow, "user_id" | "instance_id">): Promise<number | null> {
-  return (await env.DB.prepare(`select max(moved_at) as at from ${REPLACED_BY_SQL}`).bind(computer.user_id, computer.instance_id).first<{ at: number | null }>())?.at ?? null;
 }
 
 export type AfterDeleteOptions = { keepChats?: boolean; keepBackups?: boolean; botDeleted?: boolean };

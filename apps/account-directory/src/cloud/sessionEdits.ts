@@ -305,7 +305,9 @@ async function editDelete(
       notReleased = true;
       continue;
     }
-    for (const member of [...members].reverse()) {
+    // A subagent on a computer that is still there goes on: its copy says where it lives, and what it borrowed is its own.
+    const elsewhere = await movedTo(env, userId, members.filter((member) => member !== id));
+    for (const member of members.filter((entry) => !elsewhere.has(entry)).reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;
       }
