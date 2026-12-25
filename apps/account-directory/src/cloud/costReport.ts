@@ -1,4 +1,4 @@
-import { pruneSignupIps, signupBurstAlarms, sustainedCpuAlarms } from "./abuseSignals";
+import { signupBurstAlarms, sustainedCpuAlarms } from "./abuseSignals";
 import { smallCloudLookAlarms } from "./sponsoredSmall";
 import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
@@ -702,9 +702,6 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
   alarms.push(...await abuse("cpu", () => sustainedCpuAlarms(env, day)), ...await abuse("signups", () => signupBurstAlarms(env, day)));
   // Free Small's tripwire (`sponsoredSmall.ts`): kept free by views from its own cloud computer's network.
   alarms.push(...await abuse("small_cloud_look", () => smallCloudLookAlarms(env, Date.now())));
-  await pruneSignupIps(env, dayStart + 86_400_000).catch((error: unknown) => {
-    reportCloudFailure("cloud.signup_ip_prune_failed", { message: error instanceof Error ? error.message : "unknown" });
-  });
   if (owner.limitUsd == null) logCloud("cloud.owner_limit_unset", { costMtdMicros: owner.costMtdMicros });
   // A line that can't be read never costs the report.
   const idleLine = await idleCleanupReportLine(env, day).catch((error: unknown) => {

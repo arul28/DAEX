@@ -1865,11 +1865,16 @@ the account (`accountErasure.ts`: lane shares, the getting-started email,
 projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
-`deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
-codes (with the hashes of the computers the account was seen on), and the
-computers' usage and cost rows for the cost report. The `cloud_accounts` row
-stays under the account ID, marked deleted, so the minute cron deletes a
-computer whose create was still running.
+`deleted:<sha256>`: the anti-abuse claims, blocks (with their email and
+network hashes), abuse events, owner alerts, referrals, survey rewards and
+paid promo codes (with the hashes of the computers the account was seen on),
+and the computers', iPhones' and DAEX Free Models' usage and cost rows for the
+cost report. Its network rows (`cloud_free_ip_accounts`,
+`cloud_unverified_ip_accounts`) and its sign-up address (`cloud_signup_ips`)
+stay under that hash too, but only for the rest of their seven days
+(`pruneUnverifiedSpend`, hourly), so deleting an account doesn't empty its
+network's counts. The `cloud_accounts` row stays under the account ID, marked
+deleted, so the minute cron deletes a computer whose create was still running.
 
 Tokens are checked offline, so a computer still signed in can write again
 until its token expires (about an hour for a device sign-in). The webhook

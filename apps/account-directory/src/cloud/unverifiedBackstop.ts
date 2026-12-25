@@ -1,3 +1,4 @@
+import { pruneSignupIps } from "./abuseSignals";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
 import { NETWORK_COUNTS, noteFreeNetwork } from "./freeNetworks";
@@ -180,4 +181,5 @@ export async function pruneUnverifiedSpend(env: CloudDb, now: number) {
     env.DB.prepare("delete from cloud_unverified_ip_accounts where created_at < ?").bind(now - 7 * DAY),
     env.DB.prepare("delete from cloud_free_ip_accounts where seen_at < ?").bind(now - 7 * DAY),
   ]);
+  await pruneSignupIps(env, now);
 }
