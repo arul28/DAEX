@@ -429,10 +429,11 @@ describe("folders on disk", () => {
 
   // A project can hold a folder that git takes for a repository, with a `config` that names a program to run.
   const project = path.join(cwd, "project");
-  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git", "nested/deep", "e\u0301lan"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
+  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git", "nested/deep", "far/in/leaf", "leaf", "e\u0301lan"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
   execFileSync("git", ["init", "-q", project]);
   for (const file of ["nested/.git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir", "src/words"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
   fs.symlinkSync(path.join(project, "bare", "src"), path.join(project, "link"), "junction");
+  fs.symlinkSync(path.join(project, "far", "in"), path.join(project, "near"), "junction");
   // A link of the project can also lead into DAEX's data.
   for (const folder of [".ade/secrets", ".ade/worktrees/other"]) {
     fs.mkdirSync(path.join(cwd, folder), { recursive: true });
@@ -518,6 +519,9 @@ describe("folders on disk", () => {
     [":bare", "cd src; ls", true],
     ["nested", "cd src; ls", true],
     ["bare", "cd ./src; ls", true],
+    // From a link, `..` is the folder that holds the link or the one where the link leads.
+    ["..", "cd near; cd leaf; ls", false],
+    [".:..", "cd near; cd leaf; ls", true],
   ])("with CDPATH=%s, %j is read-only: %s", (value, command, readOnly) => {
     vi.stubEnv("CDPATH", value);
     expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);

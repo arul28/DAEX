@@ -691,7 +691,8 @@ function foundElsewhere(folder: string, place: string, disk: ShellFolders): bool
   if (/^\.{0,2}(\/|$)/.test(place)) return false;
   const entries = (process.env.CDPATH ?? "").split(":");
   const here = entries.findIndex((entry) => /^(\.\/*)?$/.test(entry));
-  return entries.slice(0, here < 0 ? undefined : here).some((entry) => disk.isFolder(folder, `${entry}/${place}`));
+  const before = entries.slice(0, here < 0 ? undefined : here);
+  return before.some((entry) => disk.from([folder], `${entry}/${place}`)?.some((found) => disk.isFolder(found, ".")) ?? true);
 }
 
 /**
