@@ -1003,8 +1003,8 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let childStale = chat("c-stale", runtimeState: "running") {
       $0.spawnKind = .subagent
       $0.orchestrationParentSessionId = parentStale.id
-      $0.startedAt = "2026-12-09T09:50:00.000Z"
-      $0.lastActivityAt = "2026-12-09T10:00:00.000Z" // > 45m stale
+      $0.startedAt = "2026-12-09T07:50:00.000Z"
+      $0.lastActivityAt = "2026-12-09T08:00:00.000Z" // > 3h stale (`sessionStaleAfterSeconds`)
     }
     let parentStalled = chat("p-stalled")
     let childStalled = chat("c-stalled", runtimeState: "running") {

@@ -69,10 +69,10 @@ final class LanesRootModel: ObservableObject {
   /// The roster revision the badge counts were last taken from.
   private var countedRoster: Int?
   private var searchText = ""
-  private var pinnedLaneIds: Set<String> = []
+  private var pinnedLaneIds: LanePins
   private var subscriptions: Set<AnyCancellable> = []
 
-  init(sync: SyncService, fleet: MachineFleet, pinnedLaneIds: Set<String>) {
+  init(sync: SyncService, fleet: MachineFleet, pinnedLaneIds: LanePins) {
     self.sync = sync
     self.fleet = fleet
     self.pinnedLaneIds = pinnedLaneIds
@@ -316,13 +316,12 @@ final class LanesRootModel: ObservableObject {
   }
 
   func knowsLane(_ laneId: String) -> Bool {
-    laneSnapshots.contains { $0.lane.id == laneId }
-      || remoteLanes.machines.contains { machine in machine.snapshots.contains { $0.lane.id == laneId } }
+    laneSnapshots.contains { $0.lane.id == laneId } || remoteLanes.listedId(laneId) != nil
   }
 
   // MARK: The list
 
-  func rebuildPresentation(searchText: String, pinnedLaneIds: Set<String>) {
+  func rebuildPresentation(searchText: String, pinnedLaneIds: LanePins) {
     self.searchText = searchText
     self.pinnedLaneIds = pinnedLaneIds
     rebuildPresentation()

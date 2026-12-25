@@ -1701,34 +1701,25 @@ final class MachineConnection {
   /// delta lands. When `ifStill` is supplied, only updates rows whose current
   /// `lead` still matches that expected value so a failed write's rollback never
   /// clobbers a fresher avatar or roster delta. Returns true when any row changed.
-  @discardableResult
   func applyLocalSessionLeadUpdate(
     sessionId: String,
     lead: SessionLeadConfig?,
+    projectId: String,
     ifStill expectedLead: SessionLeadConfig?? = nil
   ) -> Bool {
-    var changed = false
-    for pIndex in rosterProjects.indices {
-      if let cIndex = rosterProjects[pIndex].chats.firstIndex(where: { $0.id == sessionId }) {
-        let current = rosterProjects[pIndex].chats[cIndex].lead
-        if let expectedLead, current != expectedLead { continue }
-        if current != lead {
-          rosterProjects[pIndex].chats[cIndex].lead = lead
-          changed = true
-        }
-      }
+    func changes(_ chat: RemoteRosterChat) -> Bool {
+      chat.id == sessionId && chat.lead != lead && (expectedLead.map { $0 == chat.lead } ?? true)
     }
-    for projectId in rosterOlderChats.keys {
-      if var state = rosterOlderChats[projectId],
-         let cIndex = state.chats.firstIndex(where: { $0.id == sessionId }) {
-        let current = state.chats[cIndex].lead
-        if let expectedLead, current != expectedLead { continue }
-        if current != lead {
-          state.chats[cIndex].lead = lead
-          rosterOlderChats[projectId] = state
-          changed = true
-        }
-      }
+    var changed = false
+    if let pIndex = rosterProjects.firstIndex(where: { $0.projectId == projectId }),
+       let cIndex = rosterProjects[pIndex].chats.firstIndex(where: changes) {
+      rosterProjects[pIndex].chats[cIndex].lead = lead
+      changed = true
+    }
+    if var older = rosterOlderChats[projectId], let cIndex = older.chats.firstIndex(where: changes) {
+      older.chats[cIndex].lead = lead
+      rosterOlderChats[projectId] = older
+      changed = true
     }
     guard changed else { return false }
     rosterRevision &+= 1

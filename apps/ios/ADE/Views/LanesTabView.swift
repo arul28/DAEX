@@ -159,7 +159,7 @@ struct LanesTabView: View, Equatable {
     _model = StateObject(wrappedValue: LanesRootModel(
       sync: syncService,
       fleet: machineFleet,
-      pinnedLaneIds: Self.pinnedLaneIds(UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
+      pinnedLaneIds: LanePins(storage: UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
     ))
   }
 
@@ -212,17 +212,9 @@ struct LanesTabView: View, Equatable {
 
   var scope: LaneListScope { quickFilter.scope }
 
-  var pinnedLaneIds: Set<String> {
-    get {
-      Self.pinnedLaneIds(pinnedLaneIdsStorage)
-    }
-    nonmutating set {
-      pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
-    }
-  }
-
-  private static func pinnedLaneIds(_ storage: String) -> Set<String> {
-    Set(storage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+  var pinnedLaneIds: LanePins {
+    get { LanePins(storage: pinnedLaneIdsStorage) }
+    nonmutating set { pinnedLaneIdsStorage = newValue.storage }
   }
 
   var laneGroupBy: LaneListGroupBy {
@@ -560,11 +552,14 @@ struct LanesTabView: View, Equatable {
     // A cloud lane's computer holds that one lane: no place to start another
     // (as `startOnCandidates`). A new cloud lane starts from Work's new chat.
     for machine in remoteLanes.otherMachines where machine.isLive && !syncService.isCloudFleetKey(machine.machineKey) {
+      // The new lane goes to the machine's main copy: only its lanes can be a
+      // base or a parent there, not those of its other copies.
+      let lanes = machine.snapshots.filter { $0.checkoutProjectId == machine.projectId }.map(\.lane)
       machines.append(LaneCreateMachine(
         id: machine.machineKey,
         name: machine.name,
-        primaryLane: machine.snapshots.first { $0.lane.laneType == "primary" }?.lane,
-        lanes: machine.snapshots.map(\.lane),
+        primaryLane: lanes.first { $0.laneType == "primary" },
+        lanes: lanes,
         target: LaneCreateTarget(projectId: machine.markedProjectId, rootPath: machine.rootPath),
         runningCount: machine.snapshots.reduce(0) { $0 + $1.runtime.runningCount }
       ))

@@ -387,10 +387,30 @@ func resolveFilesWorkspace(for request: FilesNavigationRequest, in workspaces: [
   if let exact = workspaces.first(where: { $0.id == request.workspaceId }) {
     return exact
   }
-  if let laneId = request.laneId {
-    return workspaces.first(where: { $0.laneId == laneId })
+  return request.laneId.flatMap { filesWorkspace(ofLane: $0, in: workspaces) }
+}
+
+/// The lane's workspace. A lane's id names its copy of the project only while
+/// another copy on its machine has a lane with that id (`SyncCopyLaneIds`), so
+/// one from before a copy came or went is matched by its machine, its plain id
+/// and its copy: the one `checkoutProjectId` or the id names. Named by neither,
+/// it is found only when one copy has it.
+func filesWorkspace(
+  ofLane laneId: String,
+  checkoutProjectId: String? = nil,
+  in workspaces: [FilesWorkspace]
+) -> FilesWorkspace? {
+  guard let lane = workParseRemoteLaneId(laneId) else { return workspaces.first { $0.laneId == laneId } }
+  let matches = workspaces.filter { workspace in
+    guard let other = workspace.laneId.flatMap(workParseRemoteLaneId) else { return false }
+    return other.machineKey == lane.machineKey && other.laneId == lane.laneId
   }
-  return nil
+  if let checkout = checkoutProjectId ?? lane.checkoutProjectId {
+    // A lane saved by an older version does not say its copy; its id can.
+    return matches.first { $0.checkoutProjectId == checkout }
+      ?? matches.first { $0.checkoutProjectId == nil && $0.laneId == laneId }
+  }
+  return matches.first { $0.laneId == laneId } ?? (matches.count == 1 ? matches.first : nil)
 }
 
 /// Copy for the unified file-search prompt / unavailable states. The new search

@@ -31,7 +31,8 @@ struct FilesRootInputs: Equatable {
   /// `SyncService.isReachingFocusedComputer`.
   var isReachingComputer = false
   /// Another computer's workspace is usable while that computer is live
-  /// (`canUseLiveFileActions`).
+  /// (`canUseLiveFileActions`). With the open computer's other folders of the
+  /// repository while it is connected: they are read as the others are.
   var liveMachineKeys: [String] = []
   /// Whether another computer can be asked (`SyncService.laneComputerLink`).
   var machineLinks: [String: LaneComputerLink] = [:]
@@ -39,6 +40,7 @@ struct FilesRootInputs: Equatable {
   var offlineMachineKeys: [String] = []
   /// The open project's own computer. A DAEX Cloud computer is never off.
   var focusedMachineIsOffline = false
+  var focusedMachineKey: String?
   var focusedMachineName = ""
   /// Why that computer is not reached, while it is not.
   var connectionError: String?
@@ -65,6 +67,7 @@ struct FilesRootInputs: Equatable {
     needsRelayAuthorization = sync.relayAuthorizationRequirement != nil
     isReachingComputer = sync.isReachingFocusedComputer
     liveMachineKeys = sync.machineFleet?.liveMachineKeys ?? []
+    if isConnected { liveMachineKeys += sync.focusedMachineOtherCheckouts().map(\.id) }
     let machineKeys = (sync.machineFleet?.machines ?? []).map(\.machineKey)
     machineLinks = Dictionary(
       machineKeys.map { ($0, sync.laneComputerLink(workRemoteLaneId(machineKey: $0, laneId: "any"))) },
@@ -72,6 +75,7 @@ struct FilesRootInputs: Equatable {
     )
     offlineMachineKeys = (sync.machineFleet?.machines ?? []).filter(\.showsOffline).map(\.machineKey).sorted()
     focusedMachineIsOffline = sync.focusedMachineShowsOffline
+    focusedMachineKey = sync.focusedMachineKey
     focusedMachineName = sync.focusedMachineDisplayName
     if focusedMachineIsOffline || connectionState != .connected || needsRelayAuthorization {
       // Kept from the drop on, so the notice has its reason when it comes.
@@ -264,8 +268,17 @@ struct FilesRootContent: View, Equatable {
 
   /// The workspace is on another computer, and that one is off.
   func isOnOfflineMachine(_ workspace: FilesWorkspace) -> Bool {
-    guard workspace.machineName != nil, let remote = workParseRemoteLaneId(workspace.id) else { return false }
+    guard !isOnFocusedMachine(workspace), let remote = workParseRemoteLaneId(workspace.id) else { return false }
     return inputs.offlineMachineKeys.contains(remote.machineKey)
+  }
+
+  /// The project's own computer has it: in the open folder, or in another
+  /// folder of the repository there, which the same link reads.
+  private func isOnFocusedMachine(_ workspace: FilesWorkspace) -> Bool {
+    guard workspace.machineName != nil, let remote = workParseRemoteLaneId(workspace.id) else {
+      return workspace.machineName == nil
+    }
+    return remote.machineKey == inputs.focusedMachineKey
   }
 
   /// Why the workspace of an open file is not listed. Nil while it may come.
@@ -286,7 +299,7 @@ struct FilesRootContent: View, Equatable {
   /// The saved list stays, and says why it is not the computer's own. Not over
   /// a tree of another computer, which works.
   private var refreshFailure: String? {
-    guard inputs.focusedMachineIsOffline, let workspace = selectedWorkspace, workspace.machineName == nil else { return nil }
+    guard inputs.focusedMachineIsOffline, let workspace = selectedWorkspace, isOnFocusedMachine(workspace) else { return nil }
     return "Couldn’t refresh workspaces: \(focusedMachineFailure)"
   }
 
@@ -465,7 +478,7 @@ struct FilesRootContent: View, Equatable {
   }
 
   private func filesTreeStateCard(_ workspace: FilesWorkspace, failure: String?) -> some View {
-    let offline = failure != nil && workspace.machineName == nil
+    let offline = failure != nil && isOnFocusedMachine(workspace)
       && (inputs.connectionState.isHostUnreachable || inputs.focusedMachineIsOffline)
     return ADEEmptyStateView(
       symbol: failure == nil ? "folder" : "exclamationmark.triangle.fill",
@@ -495,7 +508,7 @@ struct FilesRootContent: View, Equatable {
   /// off, no skeleton stands for rows that cannot come.
   private func treePhase(_ workspace: FilesWorkspace) -> FilesTreeModel.RootPhase {
     let phase = treeModel.rootPhase
-    let isOffline = workspace.machineName == nil ? inputs.focusedMachineIsOffline : isOnOfflineMachine(workspace)
+    let isOffline = isOnFocusedMachine(workspace) ? inputs.focusedMachineIsOffline : isOnOfflineMachine(workspace)
     return phase == .loading && isOffline ? .failed("") : phase
   }
 
