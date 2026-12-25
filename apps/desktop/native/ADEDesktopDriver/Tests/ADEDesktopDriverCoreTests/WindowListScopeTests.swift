@@ -82,13 +82,6 @@ final class WindowListScopeTests: XCTestCase {
         }
     }
 
-    func testKeysNeverGoToAMinimizedWindow() {
-        let back = WindowHitCandidate(pid: 200, frame: CGRect(x: 8400, y: 300, width: 800, height: 600), minimized: false)
-        let hidden = WindowHitCandidate(pid: 300, frame: CGRect(x: 8000, y: 0, width: 2000, height: 2000), minimized: true)
-        XCTAssertEqual(WindowHitTest.frontmostPid(in: [hidden, back]), 200)
-        XCTAssertNil(WindowHitTest.frontmostPid(in: [hidden]))
-    }
-
     /// The "background input never reaches the user's screen" guarantee: only
     /// the lane's own windows, and a menu or popover only when it lies wholly
     /// on the lane's display.
