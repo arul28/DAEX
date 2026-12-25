@@ -19,7 +19,9 @@ const REPO = {
   "apps/ade-cli/src/cli.ts": 'import { a } from "../../desktop/src/a";',
   "apps/ade-cli/src/cli.test.ts": 'import "./cli";',
   "apps/account-directory/src/index.ts": 'import type { Wire } from "../../desktop/src/shared/wire";',
+  "apps/account-directory/package.json": '{"scripts":{"typecheck":"node ../../scripts/run-sized.mjs tsc"}}',
   "apps/ios/ADE/App.swift": "",
+  "scripts/run-sized.mjs": "",
   "docs/guide.md": "",
 };
 const planFor = (...changed) =>
@@ -63,4 +65,15 @@ test("whatever all checks stand on, and whatever is unknown, runs everything", (
   }
   assert.ok(everythingReason([]));
   assert.equal(everythingReason(["docs/guide.md", "apps/desktop/src/a.ts"]), null);
+});
+
+test("a helper that a package.json script runs reaches the jobs of that package", () => {
+  assert.ok(!planFor("scripts/run-sized.mjs").skip.includes("services"));
+});
+
+test("the runtime-binaries label keeps the runtime build, whatever changed", () => {
+  const repo = { files: Object.keys(REPO), read: (file) => REPO[file], durationsOf: () => new Map() };
+  const { skip } = plan(["docs/guide.md"], repo, ["runtime-binaries"]);
+  assert.ok(!skip.includes("runtime-binaries-gate") && !skip.includes("build-runtime-binaries"));
+  assert.ok(skip.includes("build"));
 });

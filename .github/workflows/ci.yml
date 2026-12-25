@@ -58,6 +58,7 @@ jobs:
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node scripts/ci/ci-scope.mjs
 
   install:

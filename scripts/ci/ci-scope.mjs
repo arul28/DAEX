@@ -7,7 +7,8 @@
 // How: it reads the imports of every tracked source file, then walks them
 // backwards from the changed files. A test runs when it can reach a changed
 // file; a job runs when a file it checks can. A repo file or folder that a test
-// or a script names in a string counts like an import.
+// or a script names in a string counts like an import, and so does a file that
+// a package.json script runs.
 //
 // The map can miss a link that only exists at run time. So a push to main
 // always runs everything, as does any change to what all the checks stand on
@@ -65,7 +66,8 @@ export const JOBS = {
   packages: { types: true, checks: under("packages/", "apps/web/", "scripts/posthog/", "scripts/check-package-licenses.mjs") },
   build: { checks: shipped("apps/desktop/", "apps/ade-cli/", "apps/web/", "scripts/check-brain-start.mjs") },
   "build-webclient": { checks: shipped("apps/desktop/") },
-  "runtime-binaries-gate": { checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/") },
+  // The label asks for every target, whatever the pull request changes.
+  "runtime-binaries-gate": { label: "runtime-binaries", checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/") },
   "build-runtime-binaries": { sameAs: "runtime-binaries-gate" },
   // These two read the diff themselves; this only spares their no-op runs.
   "linux-desktop-driver": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
@@ -144,6 +146,16 @@ export function buildGraph(files, read) {
   };
 
   for (const file of files) {
+    if (posix.basename(file) === "package.json") {
+      for (const command of Object.values(JSON.parse(read(file) || "{}").scripts ?? {})) {
+        for (const word of command.split(/[\s"'=;&|()]+/)) {
+          const target = posix.join(posix.dirname(file), word);
+          if (!known.has(target)) continue;
+          add(users, target, file);
+          add(typeUsers, target, file);
+        }
+      }
+    }
     if (!CODE.test(file)) continue;
     const source = read(file);
     const runtime = source.replace(COMMENT_LINE, "").replace(TYPE_ONLY, "");
@@ -204,16 +216,18 @@ export function fullPlan() {
 /**
  * @param {string[]} changed
  * @param {{ files: string[], read: (file: string) => string, durationsOf: (dir: string) => Map<string, number> }} repo
+ * @param {string[]} labels the pull request's labels
  */
-export function plan(changed, { files, read, durationsOf }) {
+export function plan(changed, { files, read, durationsOf }, labels = []) {
   const all = [...new Set([...files, ...changed])];
   const present = new Set(files);
   const graph = buildGraph(all, (file) => (present.has(file) ? read(file) : ""));
   const reached = { run: graph.reach(changed), types: graph.reach(changed, { types: true }) };
 
   const needed = (job) => {
-    const { sameAs, checks, types, typed, direct } = JOBS[job];
+    const { sameAs, checks, types, typed, direct, label } = JOBS[job];
     if (sameAs) return needed(sameAs);
+    if (labels.includes(label)) return true;
     if (typed && !changed.some((file) => CODE.test(file) || file.endsWith(".json"))) return false;
     return [...(direct ? changed : types ? reached.types : reached.run)].some(checks);
   };
@@ -262,7 +276,7 @@ function main() {
     else reason = "there is no diff to read";
   }
   reason ??= everythingReason(changed);
-  const result = reason ? fullPlan() : plan(changed, repoAt(root));
+  const result = reason ? fullPlan() : plan(changed, repoAt(root), JSON.parse(process.env.LABELS || "[]"));
 
   console.log(reason ? `Running every check: ${reason}.` : `${changed.length} changed files.`);
   console.log(`Skipped jobs: ${result.skip.join(", ") || "none"}`);
