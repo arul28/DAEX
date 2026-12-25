@@ -14,8 +14,6 @@ import type { NowPlayingService } from "../home/nowPlayingService";
 export function createMusicNowPlayingBridge(args: {
   nowPlaying: () => NowPlayingService | null;
   command: (command: MusicCommand) => Promise<unknown>;
-  /** A browser tab started to play sound. */
-  otherSound: () => void;
 }): (state: MusicState) => void {
   let latest: HomeNowPlayingState = { available: true, session: null, source: "ade-music" };
   let push: ((state: HomeNowPlayingState) => void) | null = null;
@@ -60,7 +58,6 @@ export function createMusicNowPlayingBridge(args: {
         command: async (command) => {
           await args.command({ type: command });
         },
-        otherSound: args.otherSound,
       });
     }
     push(latest);

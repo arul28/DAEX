@@ -13,7 +13,8 @@
     "binding": "ASSETS",
     "html_handling": "none",
     // Images bypass compute. Videos need byte ranges and only hashed bundles are immutable.
-    "run_worker_first": ["/pair/*", "/assets/*", "/demo/assets/*", "/film/*"]
+    // Pages run it too: www must redirect them, or their scripts are blocked as cross-origin.
+    "run_worker_first": ["/*.html", "/pair/*", "/assets/*", "/demo/assets/*", "/film/*"]
   },
   "env": {
     "production": {
