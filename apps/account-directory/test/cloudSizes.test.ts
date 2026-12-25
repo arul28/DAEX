@@ -255,17 +255,6 @@ describe("DAEX Cloud big disks, asleep", () => {
     expect([claims, deletes()]).toEqual([1, deleted]);
   });
 
-  it("a resize the provider refuses leaves a stopped computer's saved work marked as saved", async () => {
-    seedAccount(harness, OWNER, PRO);
-    seedIdle(HOUR, { type: "vm", cpu: 4, memory_gb: 16, disk_gb: 20, status: "stopped" });
-    Object.assign(provide(harness, INSTANCE, "stopped"), { type: "vm", resources: { cpu: 4, memory: 16, disk: 20 } });
-    const saved = () => harness.row("select backup_rest_at, backup_report_state, backup_report_id, last_awake_at, disk_gb from cloud_computers where instance_id = ?", INSTANCE);
-    const before = saved();
-    harness.net.once.push({ match: /POST .*\/resize$/, reply: new Response(JSON.stringify({ error: { code: "quota_exceeded", message: "No room." } }), { status: 422 }) });
-    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { cpu: 4, memory: 16, disk: 24 })).ok).toBe(false);
-    expect(saved()).toEqual(before);
-  });
-
   it("an account whose big disk slept all day has its day in analytics, with its cost split as the provider billed it", async () => {
     const day = new Date(NOW).toISOString().slice(0, 10);
     Object.assign(harness.env, { POSTHOG_PROJECT_TOKEN: "phc_test" });

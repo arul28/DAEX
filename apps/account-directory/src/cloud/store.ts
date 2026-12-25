@@ -1357,23 +1357,6 @@ export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: nu
 }
 
 /**
- * Undoes `takeFromDeletes` for a computer that never started: the provider
- * refused the request, so the backups it rests with still stand. `computer` as
- * read before it was taken; nothing is written once anything used it since.
- */
-export async function giveBackToDeletes(env: CloudEnv, computer: ComputerRow): Promise<void> {
-  if (computer.backup_rest_at == null) return;
-  await env.DB.prepare(`
-    update cloud_computers set backup_rest_at = ?, backup_report_state = ?, backup_report_id = ?
-    where instance_id = ? and deleted_at is null and awake_since is null and status = ? and last_awake_at is ?
-      and backup_rest_at is null and backup_report_state is null and backup_report_id is null
-  `).bind(
-    computer.backup_rest_at, computer.backup_report_state ?? null, computer.backup_report_id ?? null,
-    computer.instance_id, computer.status, computer.last_awake_at ?? null,
-  ).run();
-}
-
-/**
  * The account's machine row for a cloud computer that just named its account
  * key takes the computer's name, unless a name was set on it already (the
  * person's, or a move's or copy's). A computer the server made (a launch from

@@ -198,7 +198,6 @@ import {
   statusChangeStatements,
   statusGuard,
   SAVED_DELETE_CLAIM_STALE_MS,
-  giveBackToDeletes,
   takeFromDeletes,
   takeRequest,
   isSignedOut,
@@ -1939,27 +1938,22 @@ async function resizeAwake(
     return null;
   };
   let woken = false;
-  let taken = false;
   if (computer.status === "sleeping") {
     const stopped = await wake();
     if (stopped) return stopped;
     woken = true;
   } else if (isRestingStatus(computer.status)) {
-    // A resize can start a stopped one: use, never while a delete holds it.
+    // A resize can start a stopped one: use, never while a delete holds it. Refused by the provider, its
+    // backup mark stays off until its next rest: put back, it could let a delete past a Start running beside this.
     const deleting = await idleUseRefusal(env, computer, now);
     if (deleting) return { refused: deleting };
-    taken = true;
   }
   try {
     return { status: await provider.resizeInstance(computer.instance_id, resize) };
   } catch (error) {
-    const live = !woken && error instanceof CloudProviderError && error.code === "invalid_request"
-      ? await provider.getInstance(computer.instance_id).catch(() => null) : null;
-    if (live?.status !== "sleeping") {
-      // Refused, so it never started: the backups it rests with still stand.
-      if (taken && providerMadeNothing(error)) await giveBackToDeletes(env, computer);
-      throw error;
-    }
+    if (woken || !(error instanceof CloudProviderError && error.code === "invalid_request")) throw error;
+    const live = await provider.getInstance(computer.instance_id).catch(() => null);
+    if (live?.status !== "sleeping") throw error;
     // The row said awake; the provider says asleep. Take its word for the meter too.
     // The provider gives no time it fell asleep, so the stretch up to now is
     // metered: at most the row's lag (about a minute), accepted.
