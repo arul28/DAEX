@@ -6,7 +6,6 @@ import { isSameProject } from "../../../shared/botRegistry";
 import type { AgentChatSendArgs } from "../../../shared/types";
 import type { BotSummary } from "../../../shared/types/bots";
 import { setMainScout, useProjectMainScout, writeBotPart } from "../../state/botsStore";
-import { rootAppStoreApi } from "../../state/appStore";
 import { ipcErrorMessage } from "../../lib/format";
 import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "../settings/primitives";
 import { confirmDialog } from "../ui/dialog/confirm";
@@ -15,7 +14,6 @@ import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "./botActions";
 import { useBotHome, useBotSignedOutComputer, useLocalDeviceId, type BotHomeView } from "./botHome";
 import { useBotProjectOptions } from "./botProjectOptions";
-import { readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { createBotAgentChatApi, getBotActiveLaunchId, subscribeBotActiveLaunch } from "./botAgentChatApi";
@@ -284,7 +282,6 @@ function DeleteSection({ bot, onDeleted }: { bot: BotSummary; onDeleted: () => v
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const remove = async () => {
-    await readBorrowers(rootAppStoreApi.getState().projectBinding);
     const confirmed = await confirmDialog({ ...deleteBotConfirmCopy(bot), destructive: true });
     if (!confirmed) return;
     setBusy(true);

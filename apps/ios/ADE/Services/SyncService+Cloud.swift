@@ -1341,6 +1341,8 @@ extension SyncService {
     cloudServerLastReadFailed = false
     cloudComputersKnown = false
     cloudServerInstances = []
+    unlistedBorrowers = [:]
+    unlistedBorrowersAsked = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
     cloudSavedChatChanges = []
@@ -1768,6 +1770,7 @@ extension SyncService {
       }
     }
     guard instances != nil || chats != nil else { return }
+    readUnlistedBorrowers()
     // Every computer that saves chats is an ADE Cloud computer: its work
     // always lists. A connected computer's cloud list says the same.
     // `resolveCloudMachineKeys` adds the computers named here to the list.
@@ -2890,8 +2893,8 @@ extension SyncService {
   /// The live DAEX Cloud computers that go when `chatIds` are deleted: a delete
   /// takes their side chats and subagents too, and what those borrowed.
   /// A thread released from its parent stays. `lanes`: the lanes that go; a
-  /// subagent in another lane stays.
-  /// `keepsSubagents`: a Lead whose threads stay takes only its side chat.
+  /// subagent in another lane stays. `keepsSubagents`: a Lead that keeps its
+  /// threads, or a scout, whose chats in projects stay: only its side chat goes.
   func cloudBorrowedInstances(
     deletingChats chatIds: Set<String>,
     inLanes lanes: Set<String>? = nil,
@@ -2928,6 +2931,8 @@ extension SyncService {
     for machine in machineFleet?.machines ?? [] {
       for project in machine.projects { project.chats.forEach(linkRow) }
     }
+    let listed = listedChatIds
+    for (id, summary) in unlistedBorrowers where !listed.contains(id) { linkSummary(summary) }
     chatSummaryCache.values.forEach(linkSummary)
     personalChatSessions.forEach(linkSummary)
     for row in cloudSavedChats {
@@ -2940,6 +2945,45 @@ extension SyncService {
       for child in children[id] ?? [] where family.insert(child).inserted { next.append(child) }
     }
     return family
+  }
+
+  /// Every chat a list on this phone holds.
+  private var listedChatIds: Set<String> {
+    var ids = Set(cloudSavedChats.map(\.chatId))
+    ids.formUnion(chatSummaryCache.keys)
+    ids.formUnion(personalChatSessions.map(\.sessionId))
+    for project in rosterProjectsIncludingOlderChats { ids.formUnion(project.chats.map(\.id)) }
+    for machine in machineFleet?.machines ?? [] {
+      for project in machine.projects { ids.formUnion(project.chats.map(\.id)) }
+    }
+    return ids
+  }
+
+  /// Reads, on the connected computer, the chats that own a borrowed computer
+  /// and that no list holds (the lists leave out finished subagents), with
+  /// their parents: a delete question then names that computer too.
+  private func readUnlistedBorrowers() {
+    let owners = Set(liveBorrowedInstances.compactMap { nonEmptyTrimmed($0.runnerChatId) })
+    guard !owners.isEmpty, canSendLiveRequests(), supportsRemoteAction("chat.getSummary") else { return }
+    let machine = focusedMachineKey ?? ""
+    for owner in owners.subtracting(listedChatIds) where !unlistedBorrowersAsked.contains("\(machine)|\(owner)") {
+      Task { @MainActor [weak self] in
+        var next: String? = owner
+        while let self, let id = next, self.unlistedBorrowersAsked.insert("\(machine)|\(id)").inserted {
+          do {
+            let summary = try await self.fetchChatSummary(sessionId: id)
+            guard self.focusedMachineKey ?? "" == machine else { return }
+            self.unlistedBorrowers[id] = summary
+            next = workParentChatRowId(summary.orchestrationParentSessionId).flatMap { self.listedChatIds.contains($0) ? nil : $0 }
+          } catch {
+            // Not on this computer, or the connection dropped: then the next list read asks again.
+            if !self.canSendLiveRequests() { self.unlistedBorrowersAsked.remove("\(machine)|\(id)") }
+            cloudServerLog.info("borrowed computer's chat not read error=\(String(describing: error), privacy: .public)")
+            return
+          }
+        }
+      }
+    }
   }
 
   /// After a chat or lane delete: the computer that ran it deletes what its
@@ -2973,8 +3017,10 @@ extension SyncService {
           chatIds.insert(chat.id)
         }
       }
-      for (id, summary) in chatSummaryCache where summary.laneId == plainLaneId || summary.laneId == laneId {
-        chatIds.insert(id)
+      for chats in [chatSummaryCache, unlistedBorrowers] {
+        for (id, summary) in chats where summary.laneId == plainLaneId || summary.laneId == laneId {
+          chatIds.insert(id)
+        }
       }
     }
     if let fleet = machineFleet {

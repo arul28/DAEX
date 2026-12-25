@@ -8,7 +8,7 @@ import { Dialog, confirmDialog } from "../../ui/dialog";
 import { cleanupOrder, lastRunText, type DashLane } from "./cloudDashboardModel";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
-import { borrowedRunnersWarningForCloudInstances } from "../../cloudLane/cloudRunnerDeleteNotice";
+import { bindingsOfCloudInstances, borrowedRunnersWarningForCloudInstances, readBorrowers } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../../shared/cloudRunnerDeleteWords";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { BRAND } from "../../../../shared/brand";
@@ -62,6 +62,7 @@ export function CloudFreeUpSpace({
       return { lane, unpushed: state?.unpushed ?? null };
     }));
     const risky = checks.filter((check) => check.unpushed !== false).map((check) => check.lane);
+    await readBorrowers(bindingsOfCloudInstances(deletes.map((lane) => lane.instanceId)));
     const runnerWarning = deletes.length
       ? borrowedRunnersWarningForCloudInstances(
         deletes.map((lane) => lane.instanceId),

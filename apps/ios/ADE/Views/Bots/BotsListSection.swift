@@ -699,7 +699,7 @@ extension View {
         Button("Keep it", role: .cancel) {}
       } message: { target in
         Text(cloudPrependingBorrowedDelete(
-          SyncMenuSafePublisher.shared.service.cloudBorrowedInstances(deletingChats: Set([target.status?.sessionId].compactMap { $0 })),
+          SyncMenuSafePublisher.shared.service.cloudBorrowedInstances(deletingChats: Set([target.status?.sessionId].compactMap { $0 }), keepsSubagents: true),
           subject: .scout,
           to: target.kind == .cto
             ? "Its chat, memory, routines and local triggers go for good on every computer."

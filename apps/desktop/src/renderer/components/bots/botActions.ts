@@ -12,7 +12,7 @@ export function deleteBotConfirmCopy(bot: BotSummary): {
   confirmLabel: string;
   cancelLabel: string;
 } {
-  const runnerWarning = borrowedRunnersWarningForChats([bot.status?.sessionId ?? null], "scout");
+  const runnerWarning = borrowedRunnersWarningForChats([], "scout", null, [bot.status?.sessionId]);
   const baseMessage = bot.kind === "cto"
     ? `Its chat, memory, routines and local triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
     : "Its chat, memory, routines and local triggers go for good, on every computer.";

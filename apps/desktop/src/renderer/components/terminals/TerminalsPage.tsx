@@ -146,7 +146,7 @@ import { writeClientLayout } from "../ui/clientLayoutStore";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
 import { PENDING_SELECTION_TTL_MS, takePendingWorkSessionSelection } from "../../lib/workSessionRequests";
 import { BRAND } from "../../../shared/brand";
-import { borrowedRunnersWarningForChats, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { noteTipMoment } from "../../onboarding/tipMoments";
@@ -1070,7 +1070,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
       // What the question says is what is agreed to: read once, for both.
       const permanent = cloudComputerGone(pin);
-      await readBorrowers(pin);
+      if (!(await readBorrowersOnce(pin))) return;
       const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
       const confirmed = await confirmDialog({
         title: "Delete chat?",
@@ -1117,7 +1117,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const agentCli = isTrackedAgentCliSession(session);
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
       const recoverable = agentCli && !cloudComputerGone(pin);
-      await readBorrowers(pin);
+      if (!(await readBorrowersOnce(pin))) return;
       const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
@@ -1176,7 +1176,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       void (async () => {
         const label = (session.goal ?? session.title).trim() || "this session";
         const agentCli = isTrackedAgentCliSession(session);
-        await readBorrowers(runtimePin ?? resolveSessionRuntimePin(session));
+        if (!(await readBorrowersOnce(runtimePin ?? resolveSessionRuntimePin(session)))) return;
         const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
         const confirmed = await confirmDialog({
           title: "Stop and delete session",
@@ -1324,7 +1324,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     }
     const lostIds = new Set(deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).map((session) => session.id));
     const lost = lostIds.size;
-    await readBorrowers(...deletable.map(resolveSessionRuntimePin));
+    if (!(await readBorrowersOnce(...deletable.map(resolveSessionRuntimePin)))) return;
     const runnerWarning = borrowedRunnersWarningForChats(
       deletable.map((session) => session.id),
       deletable.length === 1 ? "chat" : "chats",
@@ -1412,7 +1412,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const targets = selectedSessions;
       if (!targets.length) return;
       const runningCount = targets.filter(canBulkStopSession).length;
-      await readBorrowers(...targets.map(resolveSessionRuntimePin));
+      if (!(await readBorrowersOnce(...targets.map(resolveSessionRuntimePin)))) return;
       const runnerWarning = borrowedRunnersWarningForChats(
         targets.map((session) => session.id),
         targets.length === 1 ? "chat" : "chats",

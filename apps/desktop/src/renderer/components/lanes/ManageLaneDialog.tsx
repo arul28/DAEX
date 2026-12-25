@@ -443,7 +443,7 @@ export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">
 /** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. */
 function BorrowedRunnersNote({ laneIds, binding }: { laneIds: string[]; binding: OpenProjectBinding | null | undefined }) {
   const { runners } = useAdeCloudLaneComputers();
-  useReadBorrowers(binding);
+  useReadBorrowers([binding]);
   const warning = borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", null, runners);
   if (!warning) return null;
   return (

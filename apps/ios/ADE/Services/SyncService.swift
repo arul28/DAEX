@@ -6510,6 +6510,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   var cloudServerReadTask: Task<Void, Never>?
   /// The read a delete asked for (`refreshBorrowedAfterDelete`): several deletes share one.
   var borrowedDeleteRefreshTask: Task<Void, Never>?
+  /// Chats that own a borrowed computer and are in no list here, such as a finished subagent, with their parents
+  /// (`readUnlistedBorrowers`).
+  var unlistedBorrowers: [String: AgentChatSessionSummary] = [:]
+  /// `computer|chat` asked for already: each is read once.
+  var unlistedBorrowersAsked: Set<String> = []
   /// Fresh instances seeded by `GET /cloud/bootstrap` so `readCloudServer()`
   /// in the same cold-launch/foreground burst skips a duplicate `/cloud/instances`.
   var bootstrappedCloudInstances: [CloudServerInstance]?

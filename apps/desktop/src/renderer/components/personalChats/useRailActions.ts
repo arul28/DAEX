@@ -34,7 +34,7 @@ import { showToast } from "../app/toast/toastStore";
 import { renameBot } from "../bots/avatar/botLookRegistry";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "../bots/botActions";
 import { rootAppStoreApi } from "../../state/appStore";
-import { borrowedRunnersWarningForChats, readBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import type { PersonalChatRow } from "./personalChatMachines";
@@ -63,14 +63,12 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
   cancelLabel: string;
 } {
   if (scouts.length === 1 && chats.length === 0) return deleteBotConfirmCopy(scouts[0]!);
-  const runnerChatIds = [
-    ...scouts.map((bot) => bot.status?.sessionId ?? null),
-    ...chats.map((chat) => chat.sessionId),
-  ];
+  const borrowed = (subject: "chat" | "chats" | "items") => borrowedRunnersWarningForChats(
+    chats.map((chat) => chat.sessionId), subject, null, scouts.map((bot) => bot.status?.sessionId));
   if (chats.length === 1 && scouts.length === 0) {
     return {
       title: `Delete "${sessionTitle(chats[0]!)}"?`,
-      message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "chat"), "This permanently removes the chat and its history."),
+      message: withBorrowedLead(borrowed("chat"), "This permanently removes the chat and its history."),
       confirmLabel: "Delete",
       cancelLabel: "Keep it",
     };
@@ -83,7 +81,7 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
     ].filter(Boolean).join(" and ");
     return {
       title: `Delete ${parts}?`,
-      message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "items"), "Their chats and history go for good on every computer."),
+      message: withBorrowedLead(borrowed("items"), "Their chats and history go for good on every computer."),
       confirmLabel: `Delete ${total}`,
       cancelLabel: "Keep them",
     };
@@ -91,14 +89,14 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
   if (scouts.length > 0) {
     return {
       title: `Delete ${scouts.length} ${BRAND.BOTS_NOUN}?`,
-      message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "items"), "Their chats, memory, routines and local triggers go for good on every computer."),
+      message: withBorrowedLead(borrowed("items"), "Their chats, memory, routines and local triggers go for good on every computer."),
       confirmLabel: `Delete ${scouts.length}`,
       cancelLabel: "Keep them",
     };
   }
   return {
     title: `Delete ${chats.length} chats?`,
-    message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "chats"), "This permanently removes the selected chats and their history."),
+    message: withBorrowedLead(borrowed("chats"), "This permanently removes the selected chats and their history."),
     confirmLabel: `Delete ${chats.length}`,
     cancelLabel: "Keep them",
   };
@@ -207,7 +205,7 @@ export function useRailActions({
     const scoutItemsToDelete = items.filter((item): item is ScoutItem => item.kind === "scout");
     const chatItemsToDelete = items.filter((item): item is ChatItem => item.kind === "chat");
     if (scoutItemsToDelete.length === 0 && chatItemsToDelete.length === 0) return;
-    await readBorrowers(rootAppStoreApi.getState().projectBinding);
+    if (chatItemsToDelete.length > 0 && !(await readBorrowersOnce(rootAppStoreApi.getState().projectBinding))) return;
     const copy = deleteConfirmCopy(scoutItemsToDelete.map((item) => item.bot), chatItemsToDelete.map((item) => item.session));
     const confirmed = await confirmDialog({ ...copy, destructive: true });
     if (!confirmed) return;

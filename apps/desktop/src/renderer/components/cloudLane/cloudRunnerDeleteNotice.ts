@@ -37,12 +37,14 @@ function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): Session
   return [...byId.values()];
 }
 
+type Bindings = readonly (OpenProjectBinding | null | undefined)[];
+
 /**
  * Reads, on these machines, the chats that own a borrowed computer and that no list holds (the lists leave out
- * finished subagents), with their parents. Wait for it before a delete question. It reads nothing when every owner
- * is listed, wakes no computer and gives up after 2 seconds.
+ * finished subagents), with their parents. It reads nothing when every owner is listed, wakes no computer and
+ * gives up after 2 seconds.
  */
-export async function readBorrowers(...bindings: (OpenProjectBinding | null | undefined)[]): Promise<void> {
+export async function readBorrowers(bindings: Bindings): Promise<void> {
   const owners = new Set(adeCloudRunnersNow().map((runner) => runner.chatId));
   if (!owners.size) return;
   // A row read before may have changed since: only a listed one is known.
@@ -77,16 +79,45 @@ export async function readBorrowers(...bindings: (OpenProjectBinding | null | un
   window.clearTimeout(timer);
 }
 
-/** `readBorrowers` for a dialog that names the computers as it draws: draws again once they are read. */
-export function useReadBorrowers(binding: OpenProjectBinding | null | undefined): void {
+let reading = false;
+
+/**
+ * Wait for this before a delete question, so it can name what a finished subagent on these machines borrowed.
+ * False: another question is still waiting for its answer (a double click), so ask nothing.
+ */
+export async function readBorrowersOnce(...bindings: Bindings): Promise<boolean> {
+  if (reading) return false;
+  reading = true;
+  try {
+    await readBorrowers(bindings);
+    return true;
+  } finally {
+    reading = false;
+  }
+}
+
+/** The same read for a dialog that names the computers as it draws: draws again once they are read. */
+export function useReadBorrowers(bindings: Bindings): void {
   const [, redraw] = useReducer((count: number) => count + 1, 0);
-  const key = binding?.key ?? null;
+  const key = [...new Set(bindings.map((binding) => binding?.key ?? ""))].join("|");
   useEffect(() => {
     let open = true;
-    void readBorrowers(binding).then(() => { if (open) redraw(); });
+    void readBorrowers(bindings).then(() => { if (open) redraw(); });
     return () => { open = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
+}
+
+/** Where to read what the chats on these cloud computers borrowed: the computers themselves, and the tab's own. */
+export function bindingsOfCloudInstances(instanceIds: Iterable<string | null | undefined>): Bindings {
+  const ids = new Set(instanceIds);
+  const laneIds = new Set(adeCloudLaneComputersNow().filter((computer) => ids.has(computer.instanceId)).map((computer) => computer.laneId));
+  const { crossMachineLanesByMachineId, projectBinding } = rootAppStoreApi.getState();
+  const slices = laneIds.size ? Object.values(crossMachineLanesByMachineId) : [];
+  return [
+    ...slices.filter((slice) => slice.lanes.some((lane) => laneIds.has(lane.id))).map((slice) => slice.binding),
+    ...(laneIds.size ? [projectBinding] : []),
+  ];
 }
 
 /**
@@ -144,16 +175,19 @@ function normalizedLaneIdSet(laneIds: Iterable<string | null | undefined>): Set<
  * First-line warning for deleting one or more chats (or CLI sessions / scouts),
  * naming any live borrowed DAEX Cloud computers owned by them or their subagents.
  * Reads only the in-memory index; never blocks if the index hasn't loaded yet.
+ * `scoutChatIds`: the chats of scouts that go; what they started in projects stays.
  */
 export function borrowedRunnersWarningForChats(
   chatIds: Iterable<string | null | undefined>,
   subject: CloudRunnerDeleteSubject,
   extraSessions?: Iterable<SessionLike> | null,
+  scoutChatIds: readonly (string | null | undefined)[] = [],
 ): string | null {
   const runners = adeCloudRunnersNow();
   if (!runners.length) return null;
   const sessions = allKnownSessions(extraSessions);
   const expanded = expandWithDescendants(chatIds, sessions);
+  for (const id of scoutChatIds) if (id) expanded.add(id);
   if (expanded.size === 0) return null;
   return cloudRunnerDeleteSentence(cloudRunnersForChats(expanded, runners), subject);
 }

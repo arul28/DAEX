@@ -23,7 +23,7 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { bindingsOfCloudInstances, borrowedRunnersWarningForCloudInstances, useReadBorrowers } from "./cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
@@ -151,6 +151,7 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   // The first computer each step offers: the one used least lately.
   const freeLane = lanes.find((lane) => lane.instanceId === (freeId ?? withLane[0]?.instanceId)) ?? null;
   const deleteLane = lanes.find((lane) => lane.instanceId === (deleteId ?? lanes[0]?.instanceId)) ?? null;
+  useReadBorrowers(bindingsOfCloudInstances(way === "delete" ? [deleteLane?.instanceId] : []));
 
   const run = (work: () => Promise<unknown>) => {
     onClose();

@@ -12,7 +12,7 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
-import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { bindingsOfCloudInstances, borrowedRunnersWarningForCloudInstances, readBorrowers } from "./cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -146,9 +146,10 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     // rarely waits on it. On a resting computer it runs after the yes and reads
     // saved backups without waking unless the person clicks "Wake & check".
     const laneComputer = adeCloudLaneComputersNow().find((computer) => computer.instanceId === instanceId) ?? null;
-    const runnerWarning = borrowedRunnersWarningForCloudInstances([instanceId], "lane");
     const awake = laneComputer?.state === "running";
     let checking: Promise<CloudLaneWorkState> | null = awake || !input.askFirst ? readWork() : null;
+    await readBorrowers(bindingsOfCloudInstances([instanceId]));
+    const runnerWarning = borrowedRunnersWarningForCloudInstances([instanceId], "lane");
     if (input.askFirst) {
       const confirmed = await confirmDialog({
         title: `Delete ${laneName}?`,
