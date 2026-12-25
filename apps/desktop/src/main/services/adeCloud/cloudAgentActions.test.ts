@@ -1274,7 +1274,6 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
     const notices: string[] = [];
     const notes: string[] = [];
-    let noteFailed = false;
     const { actions } = buildCloudTierRequestActions({
       resolveMachine: async () => { throw new Error("unused"); },
       logger: {},
@@ -1283,18 +1282,9 @@ describe("ADE Cloud agent actions: approvals", () => {
         permissionLevel: () => null,
         isAutomationRun: async () => false,
         notice: (_id, message) => { notices.push(message); },
-        noteForNextTurn: async (_id, note) => {
-          if (notes.length === 0 && !noteFailed) {
-            noteFailed = true;
-            throw new Error("The chat can't be reached.");
-          }
-          notes.push(note);
-        },
+        noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
         readCards: async () => [{ card: storedCard, personWroteSince }],
-        postCard: async (_id, card) => {
-          storedCard = card;
-          personWroteSince = false;
-        },
+        postCard: async (_id, card) => { storedCard = card; personWroteSince = false; },
         tellAgent,
         chatResumedSince: async () => true,
       },
