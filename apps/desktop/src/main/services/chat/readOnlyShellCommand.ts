@@ -746,8 +746,8 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     const skipsFolders = GREP_PROGRAMS.has(program) && args.some((word) => word.startsWith(GREP_EXCLUDE_DIR));
     if (program === "rg" || skipsFolders) {
       const searched = new Set(folders.flatMap((folder) => ["", ...places].flatMap((place) => disk.realPlaces(folder, place))));
-      const known = [realRoot, ...disk.realPlaces(start, "")];
-      if ([...searched].some((folder) => disk.ignoreFilesShowData(folder, known))) return true;
+      const known = [realRoot, ...disk.realPlaces(start, ""), ...searched];
+      if ([...searched].some((folder) => disk.ignoreFilesShowData(folder, known, skipsFolders))) return true;
       if (program === "rg" && [...searched].some((folder) => disk.linkedIgnoreFiles(folder)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
     }
     if (!movesShell) continue;

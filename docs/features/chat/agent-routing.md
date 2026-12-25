@@ -747,8 +747,11 @@ archive. To find it, the check must read each folder, and the brain does not ans
 time. A `!` pattern in an ignore file shows a hidden folder to `rg`. It also cancels an
 `--exclude-dir` in `ugrep`, which is the `grep` of Claude's shell. So `rg` and a `grep` that skips
 folders are refused when one can match the data folder itself (`ignorePatterns.ts`): `!.ade`, but
-also `*` with `!*/`. The check reads the ignore files in and above the folder that has the data folder, and
-the ones of git (`info/exclude`, `core.excludesFile`). It looks for a data folder in the searched
+also `*` with `!*/`. For `rg` the check reads the ignore files in and above the folder that has the data
+folder, and the ones of git (`info/exclude`, `core.excludesFile`). `ugrep` reads only the
+`.gitignore` files from the searched folder down, but it compares a pattern with the path as the
+command line writes it. So only the last part of a pattern counts there (`ugrepPatternMayMatch`),
+and a line such as `!src/lib/**` refuses the `grep`. An ignore file in UTF-16 refuses both. It looks for a data folder in the searched
 folder, and from there down to the chat's folder, but not in other folders below the searched
 one. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
 refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links

@@ -10,7 +10,7 @@ import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_A
 import { readGitPathSettings, type GitPathSettings } from "../git/gitPathSettings";
 import { readGitIndexLinks } from "../git/gitIndexLinks";
 import { isPathInside } from "../shared/pathCompare";
-import { ignorePatternMayMatch, readShownPatterns } from "./ignorePatterns";
+import { ignorePatternMayMatch, readShownPatterns, ugrepPatternMayMatch } from "./ignorePatterns";
 
 /** Far more than a person's or an agent's read needs, and little enough that a look at each one takes no time. */
 const MAX_LOOKS = 2_000;
@@ -211,10 +211,12 @@ export class ShellFolders {
 
   /**
    * Whether an ignore file makes `rg` or `ugrep` enter a data folder in a search
-   * from this folder. `known` are the chat's folders, for a search that starts above them.
-   * A data folder in another folder below the searched one is not seen.
+   * from this folder. `known` are the chat's folders and the other searched ones,
+   * for a search that starts above them. A data folder in another folder below the
+   * searched one is not seen. `ugrep` reads only `.gitignore`, and none above the
+   * searched folder.
    */
-  ignoreFilesShowData(searched: string, known: string[]): boolean {
+  ignoreFilesShowData(searched: string, known: string[], byUgrep: boolean): boolean {
     const holders = new Set([searched]);
     for (const folder of known) {
       for (let place = folder; place !== searched && isPathInside(place, searched); place = path.dirname(place)) holders.add(place);
@@ -222,16 +224,16 @@ export class ShellFolders {
     const shows = (file: string, place: string): boolean => {
       let patterns = this.shownPatterns.get(file);
       if (patterns === undefined) this.shownPatterns.set(file, patterns = this.look(() => readShownPatterns(file)));
-      return patterns?.some((pattern) => ignorePatternMayMatch(pattern, place)) ?? true;
+      return patterns?.some((pattern) => (byUgrep ? ugrepPatternMayMatch(pattern, path.posix.basename(place)) : ignorePatternMayMatch(pattern, place))) ?? true;
     };
     return [...holders].some((holder) => DATA_FOLDER_NAMES.some((name) => {
       if (this.realPlaces(holder, name).length === 0) return false;
       const { top } = this.repository(holder);
-      const excludes = top ? this.settingsOf(top).excludes : [];
+      const excludes = top && !byUgrep ? this.settingsOf(top).excludes : [];
       for (let folder = holder; ; folder = path.dirname(folder)) {
         const place = path.relative(folder, path.join(holder, name)).replace(/\\/g, "/");
-        if ([...IGNORE_FILES.map((file) => path.join(folder, file)), ...excludes].some((file) => shows(file, place))) return true;
-        if (folder === path.dirname(folder)) return false;
+        if ([...(byUgrep ? [".gitignore"] : IGNORE_FILES).map((file) => path.join(folder, file)), ...excludes].some((file) => shows(file, place))) return true;
+        if (folder === path.dirname(folder) || (byUgrep && folder === searched)) return false;
       }
     }));
   }

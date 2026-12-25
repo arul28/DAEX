@@ -623,17 +623,22 @@ describe("folders on disk", () => {
   });
 
   // A `!` pattern shows a hidden folder to `rg`, and an excluded one to `ugrep`, which is Claude's `grep`. The data of the project is in `app`.
-  it.each([
-    ["app/.ignore", "!.ade", true],
-    ["app/.rgignore", "*\n!*/\n!*.json", true],
-    [".gitignore", "# all\n!/app/.[a-d]?{e,x}/ ", true],
-    [".git/info/exclude", "!**/.ADE\\/", true],
-    ["set", "!\\/", true],
-    [".gitignore", " !app[!x].ade", true],
-    ["app/.gitignore", "![\\].]ade", true],
-    ["app/src/.ignore", "!.ade", false],
-    ["app/.gitignore", "!.ade/skills/\n!*.png\n!/src/**\n!.env.example\n.ade", false],
-  ])("with %s of %j, a search can print DAEX's data: %s", (name, text, shown) => {
+  it.each<[string, string | Buffer, boolean, boolean]>([
+    ["app/.gitignore", "*\n!*/\n!*.json", true, true],
+    ["app/.gitignore", " !.ade", true, true],
+    ["app/.gitignore", "![\\].]ade", true, true],
+    ["app/.gitignore", Buffer.from("\ufeff!.ade/", "utf16le"), true, true],
+    ["app/.gitignore", "!**/app/**", false, true],
+    ["app/.gitignore", "![^]ad[e]", false, true],
+    ["app/.gitignore", "!.ade/skills/\n!*.png\n!/src/*.ts\n!.env.example\n!**/[Pp]ackages/build/\n.ade", false, false],
+    ["app/src/.gitignore", "!.ade", false, false],
+    // `ugrep` reads no ignore file above the searched folder, and only `.gitignore`.
+    [".gitignore", "# all\n!/app/.[a-d]?{e,x}/ ", true, false],
+    [".gitignore", "!app[!x].ade", true, false],
+    ["app/.rgignore", "!.ade", true, false],
+    [".git/info/exclude", "!**/.ADE\\/", true, false],
+    ["set", "!\\/", true, false],
+  ])("with %s of %j, `rg` can print DAEX's data: %s, and `ugrep`: %s", (name, text, byRg, byUgrep) => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     for (const folder of ["app/.ade", "app/src"]) fs.mkdirSync(path.join(checkout, folder), { recursive: true });
     execFileSync("git", ["init", "-q", checkout]);
@@ -642,8 +647,8 @@ describe("folders on disk", () => {
     const search = (folder: string, place: string): boolean[] => ["rg token", "grep -r --exclude-dir='.*' token"]
       .map((command) => shellCommandIsReadOnly(`${command} ${place}`, "bash", { cwd: path.join(checkout, folder), root: path.join(checkout, "app") }));
     expect(search("app", ".")).toEqual([true, true]);
-    fs.writeFileSync(path.join(checkout, name), `${text}\n`);
-    expect([search("app", "."), search("app/src", "../"), search("app/src", ".")]).toEqual([[!shown, !shown], [!shown, !shown], [true, true]]);
+    fs.writeFileSync(path.join(checkout, name), text);
+    expect([search("app", "."), search("app/src", "../"), search("app/src", ".")]).toEqual([[!byRg, !byUgrep], [!byRg, !byUgrep], [true, true]]);
   });
 
   // A lane can have the full path of a folder in the main checkout.

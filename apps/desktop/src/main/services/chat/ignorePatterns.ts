@@ -18,7 +18,10 @@ export function readShownPatterns(file: string): string[] | null {
     // A read of a pipe would never end.
     if (!stat.isFile()) return [];
     if (stat.size > MAX_BYTES) return null;
-    const shown = fs.readFileSync(file, "utf8").replace(/^\ufeff/, "").split(/\r?\n/).map((line) => line.trimStart()).filter((line) => line.startsWith("!"));
+    const text = fs.readFileSync(file, "utf8");
+    // `ugrep` also reads UTF-16, and ends a line at a NUL.
+    if (/[\0\ufffd]/.test(text)) return null;
+    const shown = text.replace(/^\ufeff/, "").split(/\r?\n/).map((line) => line.trimStart()).filter((line) => line.startsWith("!"));
     return shown.join("").length > MAX_SHOWN_LENGTH ? null : shown.map((line) => line.slice(1));
   } catch {
     return [];
@@ -26,8 +29,8 @@ export function readShownPatterns(file: string): string[] | null {
 }
 
 /**
- * Whether a pattern can match a path below the folder of its file, as `rg` or
- * `ugrep` reads it. Never says no when it may match: a class (`[a-z]`) is any
+ * Whether a pattern can match a path below the folder of its file, as `rg`
+ * reads it. Never says no when it may match: a class (`[a-z]`) is any
  * letter here, also a `/`, braces are any text, and a pattern can start at each
  * folder of the path. It follows all ways through the path at once, so no
  * pattern is slow.
@@ -46,7 +49,7 @@ export function ignorePatternMayMatch(line: string, place: string): boolean {
     for (const [part, escaped] of parts) {
       const next = new Set<number>();
       for (const end of ends) {
-        // Two programs read a `\` in a class in two ways, so what follows it is any text too.
+        // What follows a `\` in a class is any text too.
         if (/^(\*\*|\{.|\[.*\\)/s.test(part)) {
           // The lowest end reaches every later one, also with the `/` of a `**/`, which can stand for nothing.
           for (let at = end; at <= text.length; at += 1) next.add(at);
@@ -64,4 +67,16 @@ export function ignorePatternMayMatch(line: string, place: string): boolean {
     }
     return ends.includes(text.length);
   });
+}
+
+/**
+ * The same for `ugrep` and the name of a folder. It compares a pattern with the
+ * path as the command line writes it, so only the last part of a pattern counts.
+ * It also takes `[^]` and a `[` with no end for a class, so only a plain class
+ * (`[Pp]`) is judged.
+ */
+export function ugrepPatternMayMatch(line: string, name: string): boolean {
+  const plain = line.replace(/\[[\w.-]+\]/g, "?");
+  if (/[[{]/.test(plain)) return true;
+  return ignorePatternMayMatch(plain.replace(/[\s\\/\u0085]+$/, "").split("/").at(-1)!, name);
 }
