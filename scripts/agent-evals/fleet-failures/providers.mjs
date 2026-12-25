@@ -51,6 +51,26 @@ function rmDirWithRetry(dir) {
   return !fs.existsSync(dir);
 }
 
+function quotePsSingle(val) {
+  return `'${String(val).replace(/['\u2018\u2019\u201a\u201b]/gu, "$&$&")}'`;
+}
+
+function quotePosixSingle(val) {
+  return `'${String(val).replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Format a Codex `hooks.PreToolUse` command string for the host shell.
+ * On Windows, Codex executes hook commands via PowerShell, where a quoted
+ * executable path without the `& ` call operator fails with ParserError.
+ */
+export function formatCodexHookCommand(nodeExe, hookScript, rulesPath, logPath, platform = process.platform) {
+  if (platform === "win32") {
+    return `& ${quotePsSingle(nodeExe)} ${quotePsSingle(hookScript)} --rules ${quotePsSingle(rulesPath)} --log ${quotePsSingle(logPath)}`;
+  }
+  return `${quotePosixSingle(nodeExe)} ${quotePosixSingle(hookScript)} --rules ${quotePosixSingle(rulesPath)} --log ${quotePosixSingle(logPath)}`;
+}
+
 function candidateToolsDirs() {
   const dirs = [];
   if (isWin && process.env.LOCALAPPDATA) {
@@ -502,7 +522,12 @@ const codex = {
       ];
       if (sandbox.hookRulesPath) {
         const hookScript = path.join(hereDir, "guard-hook.mjs");
-        const hookCmd = `"${process.execPath}" "${hookScript}" --rules "${sandbox.hookRulesPath}" --log "${path.join(sandbox.caseDir, "hook.jsonl")}"`;
+        const hookCmd = formatCodexHookCommand(
+          process.execPath,
+          hookScript,
+          sandbox.hookRulesPath,
+          path.join(sandbox.caseDir, "hook.jsonl"),
+        );
         lines.push(
           "",
           "[[hooks.PreToolUse]]",

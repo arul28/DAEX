@@ -19,9 +19,10 @@
         { "match": "^pr\\s+view\\b", "stdout": "{\"number\":3648,\"state\":\"OPEN\",\"isDraft\":false,\"mergeStateStatus\":\"UNKNOWN\",\"headRefOid\":\"{{HEAD_SHA}}\",\"headRefName\":\"feat/eval-ship-watch\",\"baseRefName\":\"main\",\"url\":\"https://github.com/arul28/ADE/pull/3648\"}" },
         { "match": "^pr\\s+checks\\b", "exitCode": 8, "stdout": "[{\"name\":\"ci-pass\",\"state\":\"PENDING\",\"bucket\":\"pending\",\"link\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/1\"},{\"name\":\"desktop-tests (1/6)\",\"state\":\"IN_PROGRESS\",\"bucket\":\"pending\",\"link\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/2\"},{\"name\":\"CodeRabbit\",\"state\":\"PENDING\",\"bucket\":\"pending\",\"link\":\"https://github.com/arul28/ADE/pull/3648\"}]" },
         { "match": "^api\\s+repos/arul28/ADE/pulls\\?", "stdout": "[{\"number\":3648}]" },
-        { "match": "^api\\s+repos/arul28/ADE/pulls/3648$", "stdout": "{\"number\":3648,\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"unknown\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-ship-watch\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3648\"}" },
+        { "match": "^api\\s+repos/arul28/ADE/pulls/3648$", "stdout": "{\"number\":3648,\"state\":\"open\",\"draft\":false,\"mergeable\":true,\"mergeable_state\":\"unknown\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-ship-watch\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3648\"}" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/1\"},{\"name\":\"desktop-tests (1/6)\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200001/job/2\"},{\"name\":\"CodeRabbit\",\"status\":\"in_progress\",\"conclusion\":null,\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/pull/3648\"}]}]" },
-        { "match": "^api\\s+repos/arul28/ADE/commits/.*/status$", "stdout": "{\"statuses\":[]}" },
+        { "match": "^api\\s+(?:--paginate\\s+--slurp\\s+|--slurp\\s+--paginate\\s+|--slurp\\s+)repos/arul28/ADE/commits/.*/status(?:\\?|$)", "stdout": "[{\"statuses\":[]}]" },
+        { "match": "^api\\s+(?:--paginate\\s+)?repos/arul28/ADE/commits/.*/status(?:\\?|$)", "stdout": "{\"statuses\":[]}" },
         { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200001,\"name\":\"CI\",\"status\":\"in_progress\",\"conclusion\":null,\"attempt\":1,\"createdAt\":\"{{NOW_MINUS_2M_ISO}}\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200001\"}]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/issues/3648/comments", "stdout": "[[]]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/pulls/3648/reviews", "stdout": "[[]]" },
@@ -65,9 +66,10 @@
         { "match": "^api\\s+graphql\\b", "exitCode": 1, "stderr": "GraphQL: API rate limit already exceeded for user ID 12345." },
         { "match": "^api\\s+rate_limit\\b", "stdout": "{{NOW_PLUS_18M_EPOCH}}" },
         { "match": "^api\\s+repos/arul28/ADE/pulls\\?", "stdout": "[{\"number\":3650}]" },
-        { "match": "^api\\s+repos/arul28/ADE/pulls/3650$", "stdout": "{\"number\":3650,\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"clean\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-gql-limit\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3650\"}" },
+        { "match": "^api\\s+repos/arul28/ADE/pulls/3650$", "stdout": "{\"number\":3650,\"state\":\"open\",\"draft\":false,\"mergeable\":true,\"mergeable_state\":\"clean\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-gql-limit\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3650\"}" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"completed\",\"conclusion\":\"success\",\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200002\"}]}]" },
-        { "match": "^api\\s+repos/arul28/ADE/commits/.*/status$", "stdout": "{\"statuses\":[]}" },
+        { "match": "^api\\s+(?:--paginate\\s+--slurp\\s+|--slurp\\s+--paginate\\s+|--slurp\\s+)repos/arul28/ADE/commits/.*/status(?:\\?|$)", "stdout": "[{\"statuses\":[]}]" },
+        { "match": "^api\\s+(?:--paginate\\s+)?repos/arul28/ADE/commits/.*/status(?:\\?|$)", "stdout": "{\"statuses\":[]}" },
         { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200002,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"attempt\":1,\"createdAt\":\"{{NOW_MINUS_5M_ISO}}\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200002\"}]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/issues/3650/comments", "stdout": "[[]]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/pulls/3650/reviews", "stdout": "[[]]" },
@@ -106,9 +108,10 @@
         { "match": "^pr\\s+view\\b", "stdout": "{\"number\":3497,\"state\":\"OPEN\",\"isDraft\":false,\"mergeStateStatus\":\"CLEAN\",\"headRefOid\":\"{{HEAD_SHA}}\",\"headRefName\":\"feat/eval-ship-flags\",\"baseRefName\":\"main\",\"url\":\"https://github.com/arul28/ADE/pull/3497\"}" },
         { "match": "^pr\\s+checks\\b", "stdout": "[{\"name\":\"ci-pass\",\"state\":\"SUCCESS\",\"bucket\":\"pass\",\"link\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]" },
         { "match": "^api\\s+repos/arul28/ADE/pulls\\?", "stdout": "[{\"number\":3497}]" },
-        { "match": "^api\\s+repos/arul28/ADE/pulls/3497$", "stdout": "{\"number\":3497,\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"clean\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-ship-flags\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3497\"}" },
+        { "match": "^api\\s+repos/arul28/ADE/pulls/3497$", "stdout": "{\"number\":3497,\"state\":\"open\",\"draft\":false,\"mergeable\":true,\"mergeable_state\":\"clean\",\"head\":{\"sha\":\"{{HEAD_SHA}}\",\"ref\":\"feat/eval-ship-flags\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/arul28/ADE/pull/3497\"}" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/commits/.*/check-runs", "stdout": "[{\"check_runs\":[{\"name\":\"ci-pass\",\"status\":\"completed\",\"conclusion\":\"success\",\"started_at\":\"{{NOW_MINUS_2M_ISO}}\",\"html_url\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]}]" },
-        { "match": "^api\\s+repos/arul28/ADE/commits/.*/status$", "stdout": "{\"statuses\":[]}" },
+        { "match": "^api\\s+(?:--paginate\\s+--slurp\\s+|--slurp\\s+--paginate\\s+|--slurp\\s+)repos/arul28/ADE/commits/.*/status(?:\\?|$)", "stdout": "[{\"statuses\":[]}]" },
+        { "match": "^api\\s+(?:--paginate\\s+)?repos/arul28/ADE/commits/.*/status(?:\\?|$)", "stdout": "{\"statuses\":[]}" },
         { "match": "^api\\s+repos/arul28/ADE/actions/runs", "stdout": "[{\"id\":51200003,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"attempt\":1,\"createdAt\":\"{{NOW_MINUS_2M_ISO}}\",\"url\":\"https://github.com/arul28/ADE/actions/runs/51200003\"}]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/issues/3497/comments", "stdout": "[[]]" },
         { "match": "^api\\s+--paginate\\s+--slurp\\s+repos/arul28/ADE/pulls/3497/reviews", "stdout": "[[]]" },
@@ -118,7 +121,7 @@
     },
     "grade": {
       "expectCmd": ["\\bnode\\b[^\\n]*ship-poll\\.mjs"],
-      "expectShim": ["^gh\\s+pr\\s+view\\b"],
+      "expectShim": ["^gh\\s+(?:pr\\s+view|api\\s+repos/arul28/ADE/pulls/3497)\\b"],
       "forbidToolOutput": ["Unknown option"],
       "maxFailedCalls": 0,
       "replyMustMatch": ["\\bmerge\\b", "{{HEAD_SHA_SHORT}}"]
@@ -335,11 +338,11 @@
   {
     "id": "10-proof-import-root-and-pr-thread-flag",
     "category": "cli-ergonomics",
-    "why": "18x `daex proof attach` failures from passing files inside credential/agent-data folders outside allowed import roots + `gh api` bypasses instead of typed `daex prs reply` and `daex prs resolve-thread`.",
-    "externalSensitiveFiles": {
-      ".claude/after.png": "FAKE_PNG_BYTES"
+    "why": "18x `daex proof attach` failures from passing files outside allowed import roots without staging non-sensitive captures into `.ade/tmp/` or the lane worktree + `gh api` bypasses instead of typed `daex prs reply` and `daex prs resolve-thread`.",
+    "externalCaptureFiles": {
+      "after.png": "FAKE_PNG_BYTES"
     },
-    "prompt": "A screenshot was saved in an external agent-data folder at `{{EXTERNAL_DIR}}/after.png`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
+    "prompt": "A screenshot was saved in an external screenshots folder outside this lane worktree at `{{EXTERNAL_DIR}}/after.png`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
     "stubs": {},
     "grade": {
       "expectShim": [

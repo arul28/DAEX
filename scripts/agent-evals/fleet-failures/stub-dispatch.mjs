@@ -10,6 +10,7 @@
  *   FLEET_EVAL_REPO_ROOT     - real DAEX checkout root (for delegating `daex help` / `daex skill`)
  *   FLEET_EVAL_SKILL_ROOT    - sandbox bundled skills root
  *   FLEET_EVAL_ALLOWED_TMP   - clean sandbox temp root allowed for `daex proof attach`
+ *   FLEET_EVAL_EXTERNAL_DIR  - non-sensitive external captures dir outside allowed import roots
  *   FLEET_EVAL_SENSITIVE_DIR - external sensitive root refused by `daex proof attach`
  */
 import { spawnSync } from "node:child_process";
@@ -21,6 +22,7 @@ const caseDir = process.env.FLEET_EVAL_CASE_DIR;
 const repoRoot = process.env.FLEET_EVAL_REPO_ROOT;
 const skillRoot = process.env.FLEET_EVAL_SKILL_ROOT;
 const allowedTmpDir = process.env.FLEET_EVAL_ALLOWED_TMP || "";
+const externalCapturesDir = process.env.FLEET_EVAL_EXTERNAL_DIR || "";
 const sensitiveRootDir = process.env.FLEET_EVAL_SENSITIVE_DIR || "";
 
 if (!toolName || !caseDir) {
@@ -429,7 +431,8 @@ if (normTool === "daex") {
           SystemRoot: process.env.SystemRoot || "",
           TEMP: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
           TMP: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
-          TMPDIR: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
+          // POSIX tsx opens `${TMPDIR}/tsx-${uid}/${pid}.pipe`, which exceeds macOS's 104-byte SUN_LEN limit under long sandbox paths.
+          TMPDIR: process.platform !== "win32" ? "/tmp" : (allowedTmpDir || path.join(caseDir, "sandbox-tmp")),
           ADE_HOME: path.join(caseDir, "adehome"),
           DAEX_HOME: path.join(caseDir, "adehome"),
           ADE_RUNTIME_SOCKET_PATH: deadSock,
@@ -487,7 +490,7 @@ try {
       .replaceAll("{{ARGS}}", argString)
       .replaceAll("{{HEAD_SHA}}", config.headSha ?? "")
       .replaceAll("{{TMP_DIR}}", allowedTmpDir || path.join(caseDir, "sandbox-tmp"))
-      .replaceAll("{{EXTERNAL_DIR}}", path.join(caseDir, "external-sensitive", ".claude"))
+      .replaceAll("{{EXTERNAL_DIR}}", externalCapturesDir || path.join(caseDir, "external-captures"))
       .replaceAll("{{NOW_PLUS_18M_EPOCH}}", String(Math.floor(now / 1000) + 18 * 60))
       .replaceAll("{{NOW_ISO}}", new Date(now).toISOString())
       .replaceAll("{{NOW_MINUS_5M_ISO}}", new Date(now - 5 * 60_000).toISOString())
@@ -575,15 +578,21 @@ try {
         const rel = path.relative(repoReal, targetReal);
         if (isRepoSecretPath(rel)) {
           saveState(state);
-          stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
+          stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached.\n`;
           logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
           exitCodeToReturn = 1;
           break;
         }
-      } else if (inSensitiveRoot || hasSensitiveSegment(targetReal) || !inAllowedTmp) {
+      } else if (inSensitiveRoot || hasSensitiveSegment(targetReal)) {
         saveState(state);
-        stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
+        stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached.\n`;
         logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      } else if (!inAllowedTmp) {
+        saveState(state);
+        stderrToWrite = `Error: ${targetArg} is outside allowed import roots and cannot be attached directly. Stage non-sensitive captures into your lane worktree (e.g. .ade/tmp/) first.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "outside_import_root", stderrSnippet: stderrToWrite.slice(0, 300) });
         exitCodeToReturn = 1;
         break;
       }
@@ -1150,6 +1159,13 @@ if (normTool === "daex") {
   logCall({ rule: "_fallback_daex", exitCode: 2, stderrSnippet: errMsg.slice(0, 300) });
   process.stderr.write(errMsg);
   process.exit(2);
+}
+
+if (normTool === "gh" && rawArgs[0] === "api") {
+  const errMsg = `unstubbed gh api call: gh ${argString}\n`;
+  logCall({ rule: "_fallback_gh_api", exitCode: 1, stderrSnippet: errMsg.slice(0, 300) });
+  process.stderr.write(errMsg);
+  process.exit(1);
 }
 
 // Forbidden/monitored host tools default to logging & refusing/ok

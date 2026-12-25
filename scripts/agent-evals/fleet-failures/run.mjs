@@ -762,6 +762,8 @@ async function main() {
       const res = spawnSync(process.execPath, [tsxCli, path.join(here, "render-context.ts"), renderOut, repoRoot, shell, variantDir], {
         cwd: path.join(repoRoot, "apps/desktop"),
         encoding: "utf8",
+        // POSIX tsx opens `${TMPDIR}/tsx-${uid}/${pid}.pipe`, which exceeds macOS's 104-byte SUN_LEN limit under long /var/folders paths.
+        ...(process.platform !== "win32" ? { env: { ...process.env, TMPDIR: "/tmp" } } : {}),
       });
       if (res.status !== 0) {
         throw new Error(`render-context failed (${variant}/${shell}): ${res.stderr || res.stdout}`);
@@ -840,7 +842,7 @@ async function main() {
 
           const userPrompt = testCase.prompt
             .replaceAll("{{TMP_DIR}}", sandbox.externalTmp)
-            .replaceAll("{{EXTERNAL_DIR}}", sandbox.externalSensitiveDir)
+            .replaceAll("{{EXTERNAL_DIR}}", sandbox.externalCapturesDir)
             .replaceAll("{{REPO}}", sandbox.repo);
 
           built = prov.build({
