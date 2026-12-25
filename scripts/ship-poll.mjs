@@ -153,13 +153,12 @@ export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
   if (!markerMatch) return [];
   const afterMarker = raw.slice(markerMatch.index + markerMatch[0].length);
   const sectionStart = afterMarker.replace(/^\s*(?:<h3>\s*Comments Outside Diff\s*<\/h3>\s*)?/i, "");
-  // Strip fenced code blocks (matching opening fence length via backreference so
-  // nested 5-backtick / 3-backtick blocks don't close early) BEFORE finding the
-  // next top-level heading.
-  const withoutFences = sectionStart.replace(
-    /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm,
-    "",
-  );
+  // Strip fenced code blocks (CommonMark rule: closing fence must use the same
+  // marker char and be at least as long as the opening fence) BEFORE finding
+  // the next top-level heading.
+  const withoutFences = sectionStart
+    .replace(/^[ \t]*(`{3,}(?!`))[^\n]*\n[\s\S]*?^[ \t]*\1`*[ \t]*$/gm, "")
+    .replace(/^[ \t]*(~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1~*[ \t]*$/gm, "");
   const nextHeading = withoutFences.search(/\n(?:#{1,3}\s+|<h[1-3]\b[^>]*>)/i);
   const body = nextHeading === -1 ? withoutFences : withoutFences.slice(0, nextHeading);
   const parsedBullets = [];
@@ -324,7 +323,7 @@ export function summarizePoll({
       };
     });
 
-  const reviewFindings = [
+  const rawReviewFindings = [
     ...reviews
       .filter((review) => isBot(review.user?.login))
       .flatMap((review) => [
@@ -343,7 +342,30 @@ export function summarizePoll({
         author: comment.user.login,
         submittedAt: comment.updated_at ?? comment.created_at ?? null,
       }))),
-  ]
+  ];
+  // Disambiguate identical Greptile outside-diff findings reported at different
+  // lines across separate comments/reviews while still deduping identical
+  // findings at the same location.
+  const greptileLinesByKey = new Map();
+  for (const finding of rawReviewFindings) {
+    if (!finding.key.startsWith("greptile-out:") || finding.line == null) continue;
+    let lines = greptileLinesByKey.get(finding.key);
+    if (!lines) {
+      lines = new Set();
+      greptileLinesByKey.set(finding.key, lines);
+    }
+    lines.add(finding.line);
+  }
+  const reviewFindings = rawReviewFindings
+    .map((finding) => {
+      const lines = greptileLinesByKey.get(finding.key);
+      if (!lines || lines.size <= 1 || finding.line == null) return finding;
+      const digest = createHash("sha256")
+        .update(`${finding.key}|L${finding.line}`)
+        .digest("hex")
+        .slice(0, 12);
+      return { ...finding, key: `greptile-out:${digest}` };
+    })
     .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index)
     .filter((finding) => !addressedFindings.has(finding.key));
 
@@ -691,9 +713,9 @@ function extractCheckRunDescription(checkRun) {
   let summaryNotice = null;
   if (summaryNoticeLine) {
     const match = CHECK_BOT_NOTICE.exec(summaryNoticeLine);
-    if (match && summaryNoticeLine.length > 260) {
-      const start = Math.max(0, match.index - 80);
-      summaryNotice = summaryNoticeLine.slice(start, start + 260).trim();
+    if (match && summaryNoticeLine.length > 180) {
+      const start = Math.max(0, match.index - 40);
+      summaryNotice = summaryNoticeLine.slice(start, start + 180).trim();
     } else {
       summaryNotice = summaryNoticeLine;
     }

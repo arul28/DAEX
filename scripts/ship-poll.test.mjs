@@ -470,7 +470,7 @@ test("parses Greptile outside-diff issue comments as fix work and clears when re
     "  ```bash",
     "  # Validate the input",
     "  - const oldLine = true;",
-    "  ```",
+    "  ````",
     '- <img alt="P2" src="x">&nbsp;**UI logs `127.0.0.1:18765` and "No findings outside the diff remain." too early** `scripts/ship-poll.mjs:290` <a href="https://github.com/arul28/DAEX/blob/abcdef0/scripts/ship-poll.mjs#L290">▶</a>',
     "  Second distinct location drops retry.",
     "## Unrelated Footer",
@@ -500,6 +500,15 @@ test("parses Greptile outside-diff issue comments as fix work and clears when re
     reviews: [{ id: 58, user: { login: "greptile-apps[bot]" }, state: "COMMENTED", submitted_at: "2026-10-05T17:40:00Z", body: tricky }],
   });
   assert.equal(greptileReview.reviewFindings.length, 2);
+  // Identical findings at different lines across two separate Greptile comments stay distinct.
+  const crossComment = poll({
+    issueComments: [
+      { id: 59, user: { login: "greptile-apps[bot]" }, created_at: "2026-10-05T17:35:00Z", body: "<!-- greptile_outside_diff -->\n- **Missing guard** `src/a.ts:10`" },
+      { id: 60, user: { login: "greptile-apps[bot]" }, created_at: "2026-10-05T17:36:00Z", body: "<!-- greptile_outside_diff -->\n- **Missing guard** `src/a.ts:80`" },
+    ],
+  });
+  assert.equal(crossComment.reviewFindings.length, 2);
+  assert.notEqual(crossComment.reviewFindings[0].key, crossComment.reviewFindings[1].key);
   assert.match(formatText(open), /\[outside-diff\/p2\]/);
 });
 
@@ -659,7 +668,7 @@ test("normalizeRestChecks preserves independent same-named checks and queued rer
         conclusion: "success",
         app: { id: 88 },
         check_suite: { id: 601 },
-        output: { title: "A".repeat(310), summary: "Review rate limited on this head" },
+        output: { title: "A".repeat(310), summary: `${"x".repeat(210)} Review rate limited on this head` },
       },
     ],
     [],
