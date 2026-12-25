@@ -460,6 +460,9 @@ describe("Cursor SDK policy", () => {
         `make clean -C ${app}`, `ninja -- -C ${app}`, `tar -cf a.tar src -C ${app}`, `tar --remove-files -C ${app} -cf a.tar src`, `tar -C ${app} -cf a.tar src --remove-files`,
         // An operator in quotes or after a backslash starts no command.
         `rm -f ';' git -C ${app}`, `rm -f \\; git -C ${app}`, `tar -C ${app} -cf a.tar src ';' --remove-files`, `tar -C ${app} -cf a.tar src \\\n --remove-files`,
+        // The command can get another meaning first, and an option can be written in parts.
+        `git() { rm -f "$2"; }; git -C ${app}`, `alias git=rm\ngit -C ${app}`, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!rm' git -C ${app} x`,
+        `git -c al\\ias.x='!rm' -C ${app} x`, `git -C ${app} -c al\\ias.x='!rm' x`, `pnpm -C ${app} --color always exec rimraf x`, `tar -C ${app} -cf a.tar src --'remove-files'`,
       ];
       expect(answers(others)).toEqual(all(others, "deny"));
       const own = [
@@ -489,6 +492,13 @@ describe("Cursor SDK policy", () => {
         `cd -P ${sub} && rm -f $_`, `make -C ${app} && rm -f "\${_}"`, `cd ${sub} && rm -f "$(/bin/pwd)"`, `cd ${sub}; { pwd; } | xargs rm -f`,
         `pushd ${app} | xargs rm -f`, `cd ${app}; cd src; rm -f "$(cd -)"`, `cd ${sub} && rm -f $PWD/`,
         `xargs rm -f <<E\n\tE\ncd ${app}\nE`, `rm -f x >&| cd ${app}`, `a=(cd ${app}); rm -f "\${a[@]}"`, `env -S "rm -f" cd ${app}`,
+        `cd ${sub} && d=$(dirname "$PWD/a") && rm -f "$d"`, `cd ${sub} && p=$PWD:/a && rm -f "\${p%:/a}"`, `cd ${sub} && pwd > p && xargs rm -f < p`,
+        `cd ${sub} && pwd > p && read d < p && rm -f "$d"`, `cd ${sub} && { pwd; } > p`, `exec > p; cd ${sub}; pwd`,
+        `{ true; pushd ${app}; } | xargs rm -f`, `cd ${app}; { true; cd -; } | xargs rm -f`, `cd ${sub} && bash -c 'rm -f $(true; pwd)'`, `bash -c 'cd ${sub} && rm -f $(true; pwd)'`,
+        `env -Srm cd ${app}`, `env --split-string=rm cd ${app}`, `cd() { rm -f "$2"; }; cd -P ${sub}`,
+        // A here-document that the command around it reads.
+        `rm -f $(true; tee f <<'E'\ncd ${app}\nE\n)`, `rm -f $(true; cat <<'E'; : > f\ncd ${app}\nE\n)`, `cd ${sub} && rm -f $(true; bash <<'E'\npwd\nE\n)`,
+        `cat > f <<'E'\ncd ${app}\nE\nrm -f $(cat f)`, `cat > f <<'E'\ncd ${app}\nE\nx\\args rm -f < f`,
         `ls # x\\\n${app}/../notes`, `: # x\\\nrm -f ${app}`, `cd ${sub} # x\\\npwd | xargs rm -f`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
@@ -526,6 +536,29 @@ describe("Cursor SDK policy", () => {
     });
   });
 
+  // WINDOWS-GATE: a backslash joins lines and hides a letter in a POSIX shell only.
+  it.skipIf(process.platform === "win32")("judges the words that the programs get, however the command writes them", () => {
+    withLinkedLane(({ root, lane, shell }) => {
+      fs.mkdirSync(path.join(lane, ".daex", "secrets"), { recursive: true });
+      fs.symlinkSync(path.join(root, "new"), path.join(lane, "outside"));
+      const answers = (commands: string[]) => commands.map((command) => [command, shell(command)]);
+      const all = (commands: string[], answer: string) => commands.map((command) => [command, answer]);
+      const leaves = [
+        // A comment or a here-document somewhere does not stop the joining of the other lines.
+        ": #\ncat .\\\n./notes", ": #\ncat .daex/sec\\\nrets/key", ": #\necho x >\\\noutside", "cat <<E\nhi\nE\ncat .\\\n./notes",
+        "echo a\\ # .\\\n./notes", ": a\\\n# ;cat .\\\n./notes", "echo $(true)#\\\n ; cat .\\\n./notes", "bash <<'E'\ncat .\\\n./notes\nE",
+        "echo x > \\outside", 'echo x > "out"side', "echo x > o'utsid'e", "echo x > $'\\x6futside'", "bash -c 'echo x > out'side", "b\\ash -c 'cat ../notes'",
+        "cat <<'E' > f\nit's\nE\necho x > \\outside", 'cat .daex/"secrets"/key', 'cat ."./notes"',
+      ];
+      expect(answers(leaves)).toEqual(all(leaves, "deny"));
+      const stays = [
+        "ls # .\\\n", "echo done > new.txt", 'echo "a > outside"', "git commit -m \"it's\" && npm test", "cat <<'E' > notes.md\ncat .\\\n./notes don't\nE",
+        "grep -rn 'a\\|b' src", "find . -name \\*.ts -exec wc -l {} \\;",
+      ];
+      expect(answers(stays)).toEqual(all(stays, "ask"));
+    });
+  });
+
   it("lets a command name the lane from a folder that is a link to it", () => {
     withLinkedLane(({ root, app, shell }) => {
       const src = path.join(app, "src");
@@ -543,7 +576,7 @@ describe("Cursor SDK policy", () => {
     withLinkedLane(({ lane, app, sub, shell }) => {
       const commands = [`GIT -C ${app} status`, `git.exe -C ${app} status`, `pnpm.cmd -C ${app} install`, `cd /d ${app}`, `cmd /c cd /d ${app}`, `cmd /c "cd /d ${app}"`, `cd/d ${app} && npm test`, `cmd /c "cd/d ${app} && dir"`, `cmd /c "cd/d ${lane} && dir"`, `cd ${sub}; ls | % { $_.Name }`];
       expect(commands.map((command) => [command, shell(command)])).toEqual(commands.map((command) => [command, "ask"]));
-      const others = [`cmd /c cd /d ${sub} && cd ..`, `git.exe rm -- -C ${app}`, `cmd /c rmdir ${app}`, `cd ${sub} && cd.. && del notes`, "cd.. && del notes", "cd\\ && del notes", `cd ${sub} && del %cd%`, `cd ${sub}; rm (pwd)`];
+      const others = [`cd /d ${app} && cd > p`, `cd ${sub}\nRemove-Item -Force $$`, `cd ${sub}; { cd; } | xargs rm`, `cmd /c "echo&cd..&del,notes"`, `cmd /c cd /d ${sub} && cd ..`, `git.exe rm -- -C ${app}`, `cmd /c rmdir ${app}`, `cd ${sub} && cd.. && del notes`, "cd.. && del notes", "cd\\ && del notes", `cd ${sub} && del %cd%`, `cd ${sub}; rm (pwd)`];
       expect(others.map((command) => [command, shell(command)])).toEqual(others.map((command) => [command, "deny"]));
     });
   });
