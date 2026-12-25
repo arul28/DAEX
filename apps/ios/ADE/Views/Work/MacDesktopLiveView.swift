@@ -216,7 +216,9 @@ final class MacDesktopLiveSession: ObservableObject {
   private var sound: MacDesktopSound?
   private var wantsSound = true
   @Published var displayMode: String?
-  @Published var wantsVirtualDisplay = true
+  @Published var wantsVirtualDisplay: Bool
+  /// A Mac offers Virtual Display on a shared screen. Windows shares the monitor as it is.
+  private let defaultVirtualDisplay: Bool
   /// Available space before fitting the video. A new encoder config can
   /// change the picture's shape, never the room we ask the Mac to fill.
   @Published var displayViewport: CGSize = .zero
@@ -233,6 +235,17 @@ final class MacDesktopLiveSession: ObservableObject {
 
   var hasActiveDisplayChangeDeadline: Bool {
     fitDeadline > ProcessInfo.processInfo.systemUptime
+  }
+
+  /// Starts from the mode the host reports now. The player's saved snapshot, or
+  /// a choice from before a pause, must not undo another viewer's change on Take Control.
+  func joinHostDisplayMode(_ mode: String?) {
+    displayMode = mode
+    if mode == "virtual" {
+      wantsVirtualDisplay = true
+    } else if !defaultVirtualDisplay {
+      wantsVirtualDisplay = false
+    }
   }
 
   func syncHostDisplayMode(_ mode: String) {
@@ -364,13 +377,15 @@ final class MacDesktopLiveSession: ObservableObject {
   private static let firstFrameTimeout: TimeInterval = 10
   private var subscriptionRequested = false
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil) {
+  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil, defaultVirtualDisplay: Bool = true) {
     self.laneId = laneId
     self.subscriptionId = subscriptionId
     self.viewerLabel = viewerLabel
     self.hostName = hostName
     self.botScreen = botScreen
     self.machineDesktop = machineDesktop
+    self.defaultVirtualDisplay = defaultVirtualDisplay
+    wantsVirtualDisplay = defaultVirtualDisplay
     // The next keyframe is at most two seconds away: until then the last clean
     // picture is better than none.
     feeder.keepsPictureWhileRecovering = true
@@ -483,7 +498,7 @@ final class MacDesktopLiveSession: ObservableObject {
       }
       orderedInput = reply.orderedInput == true
       liveDrag = orderedInput && reply.liveDrag == true
-      displayMode = reply.displayMode
+      joinHostDisplayMode(reply.displayMode)
       displaySubscription = machineDesktop == nil ? nil : requestedId
       cursorSubscription = reply.canSetCursor == true ? requestedId : nil
       if machineDesktop != nil && reply.systemAudioAvailable == true { soundState = .muted }

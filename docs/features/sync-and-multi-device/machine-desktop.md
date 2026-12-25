@@ -226,7 +226,9 @@ With three records waiting, it resumes reading as soon as the oldest one
 finishes. Closing the viewer discards late results from that connection.
 If the computer locks, the host discards unsent pictures and suppresses
 audio. A Mac using Virtual Display ends the session and restores the
-original layout on lock. Start sharing again after unlocking. For an
+original layout on lock. Start sharing again after unlocking. A Windows PC
+using Virtual Display keeps the session, changes to **Share Screen**, and
+gets its original resolution back on unlock. For an
 ordinary share the host sends the screen dimensions and a fresh keyframe on unlock
 before sending incremental changes. If a busy connection refuses the
 dimensions, the host retries them before the next keyframe.

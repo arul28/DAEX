@@ -35,6 +35,7 @@ import {
 } from "../../../shared/adeCloud";
 import { cloudMadeByMetadata, normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
 import { CLOUD_LANE_METADATA_KEYS } from "../../../shared/cloudLaneLaunch";
+import { CLOUD_MOVE_UNDOING_DETAIL, cloudMoveStillUndoing } from "../../../shared/cloudLaneLife";
 import { cloudSizeRequestOfShape } from "../../../shared/cloudTiers";
 import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger } from "./cloudProvider";
@@ -224,8 +225,9 @@ async function moveOnServer(
   const first = await start(UUID.test(args.requestId) ? args.requestId : randomUUID());
   if (!first) return null;
   let record: CloudMoveRecord = first;
-  // A Retry of a move that ended without moving: a new one.
-  if (record.state === "failed" || record.state === "cancelled") {
+  // A Retry of a move that ended without moving: a new one. One still being undone, or that kept its new computer, is followed to its end below.
+  const moved = record.sourceDeleted === true && record.targetInstanceId != null;
+  if (record.state === "cancelled" || (record.state === "failed" && !moved && !cloudMoveStillUndoing(record))) {
     const again = await start(randomUUID());
     if (!again) return null;
     record = again;
@@ -289,7 +291,10 @@ async function moveOnServer(
     }
     lastLine = line;
     if (record.state === "done") break;
-    if (record.state === "failed") {
+    if (cloudMoveStillUndoing(record)) {
+      // `creating` only sets the running step's line. Past the copy no step of the caller's runs, so there is none to set.
+      if (!copied) progress("creating", CLOUD_MOVE_UNDOING_DETAIL);
+    } else if (record.state === "failed") {
       const message = record.error ?? record.message;
       if (record.sourceDeleted === true && record.targetInstanceId) {
         forgetSource(record);

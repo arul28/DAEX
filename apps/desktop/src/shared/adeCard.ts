@@ -171,6 +171,9 @@ export type AdeCardPayload = {
   devicePick?: AdeCardDevicePick | null;
 };
 
+/** A card read back from its chat's transcript: its newest emit, and whether the person wrote in the chat after it. */
+export type AdeCardRead = { card: AdeCardPayload; personWroteSince: boolean };
+
 /** A `device_pick` line's place. */
 export type AdeCardDevicePick = {
   kind: DevicePickKind;

@@ -1705,10 +1705,14 @@ final class MachineConnection {
     sessionId: String,
     lead: SessionLeadConfig?,
     projectId: String,
-    ifStill expectedLead: SessionLeadConfig?? = nil
+    ifStill expectedLead: SessionLeadConfig?? = nil,
+    ifNonNil: Bool = false
   ) -> Bool {
     func changes(_ chat: RemoteRosterChat) -> Bool {
-      chat.id == sessionId && chat.lead != lead && (expectedLead.map { $0 == chat.lead } ?? true)
+      chat.id == sessionId
+        && chat.lead != lead
+        && (!ifNonNil || chat.lead != nil)
+        && (expectedLead.map { $0 == chat.lead } ?? true)
     }
     var changed = false
     if let pIndex = rosterProjects.firstIndex(where: { $0.projectId == projectId }),

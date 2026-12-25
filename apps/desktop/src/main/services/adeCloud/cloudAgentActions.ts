@@ -106,7 +106,7 @@ import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateT
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE_STEPS } from "../../../../../account-directory/src/cloud/contract";
-import type { AdeCardPayload } from "../../../shared/adeCard";
+import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
 import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
@@ -205,8 +205,8 @@ export type CloudChatApprovals = {
   notice(chatSessionId: string, message: string): void;
   /** Posts a card in the chat (a tier change request). Unset where the chat service can't. */
   postCard?: (chatSessionId: string, card: AdeCardPayload) => Promise<void>;
-  /** One card of the chat as its transcript holds it now, by its id; null when it has none. Unset where the chat service can't. */
-  readCard?: (chatSessionId: string, cardId: string) => Promise<AdeCardPayload | null>;
+  /** The chat's cards of one variant as its transcript holds them now, oldest first. Unset where the chat service can't. */
+  readCards?: (chatSessionId: string, variant: AdeCardPayload["variant"]) => Promise<AdeCardRead[]>;
   /**
    * Tells the chat's agent something in ADE's words: a host-authored wake
    * (`hostContinuation`), never a message from the person. It waits for the

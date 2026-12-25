@@ -3,8 +3,10 @@ import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import {
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
+  CLOUD_MOVE_UNDOING_DETAIL,
   cloudLaneJobSizeFields,
   cloudLaneJobStageIds,
+  cloudMoveStillUndoing,
   type CloudLaneJobPhase,
   type CloudLaneJobSnapshot,
   type CloudLaneJobStage,
@@ -45,7 +47,8 @@ export type WebCloudResizeInPlace = (args: {
 }) => CloudLaneJobSnapshot;
 
 const iso = (ms: number) => new Date(ms).toISOString();
-const isLive = (record: CloudMoveRecord) => record.state !== "done" && record.state !== "failed" && record.state !== "cancelled";
+const isLive = (record: CloudMoveRecord) =>
+  cloudMoveStillUndoing(record) || (record.state !== "done" && record.state !== "failed" && record.state !== "cancelled");
 
 /** The size request a move answers, as the server keeps it on the move's record (none without one). */
 const moveRequestFields = (request: WebTierRequest | null) =>
@@ -105,12 +108,12 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
     }
     let status: CloudLaneJobStage["status"] = index < active ? "done" : index === active ? (waitingOnSave ? "pending" : "running") : "pending";
     if (finished) status = id === "remove" && record.sourceDeleted === false ? "warning" : "done";
-    if (!finished && index === active && record.state === "failed") status = "failed";
+    if (!finished && index === active && record.state === "failed" && !isLive(record)) status = "failed";
     if (!finished && index === active && record.state === "cancelled") status = "skipped";
     return {
       id,
       status,
-      detail: index === active && isLive(record) && !waitingOnSave ? record.message : id === "remove" && status === "warning" ? "The old computer is still there. Delete it from its card." : null,
+      detail: index === active && isLive(record) && !waitingOnSave ? (cloudMoveStillUndoing(record) ? CLOUD_MOVE_UNDOING_DETAIL : record.message) : id === "remove" && status === "warning" ? "The old computer is still there. Delete it from its card." : null,
       error: status === "failed" ? record.error ?? record.message : null,
       startedAt: status === "pending" ? null : index <= active ? iso(record.createdAt) : null,
       endedAt: status === "done" || status === "failed" || status === "warning" ? at : null,
@@ -120,7 +123,7 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
 
 function phaseOf(record: CloudMoveRecord): CloudLaneJobPhase {
   if (record.state === "done") return "online";
-  if (record.state === "failed") return "failed";
+  if (record.state === "failed" && !isLive(record)) return "failed";
   if (record.state === "cancelled") return "cancelled";
   if (isWaitingForIdle(record)) return "waiting";
   return "running";
@@ -128,7 +131,7 @@ function phaseOf(record: CloudMoveRecord): CloudLaneJobPhase {
 
 /** The new computer of a move that failed after the old one was gone: the server kept it, with the lane's files. */
 function moveKeptTarget(record: CloudMoveRecord): CloudLaneJobSnapshot["keptTarget"] {
-  if (record.state !== "failed" || record.sourceDeleted !== true || !record.targetInstanceId) return null;
+  if (record.state !== "failed" || isLive(record) || record.sourceDeleted !== true || !record.targetInstanceId) return null;
   return { instanceId: record.targetInstanceId, machineKey: record.targetMachineKey ?? null };
 }
 
@@ -153,7 +156,7 @@ export function laneJobOfMove(record: CloudMoveRecord): CloudLaneJobSnapshot {
     ...(kept ? { keptTarget: kept } : {}),
     phase: phaseOf(record),
     stages: stagesOf(record),
-    error: record.state === "failed" ? record.error ?? record.message : null,
+    error: phaseOf(record) === "failed" ? record.error ?? record.message : null,
     requestedByChat,
     requestId,
     startedAt: iso(record.createdAt),

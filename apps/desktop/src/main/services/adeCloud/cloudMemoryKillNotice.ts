@@ -89,8 +89,11 @@ export const isFullCloudComputer = (): boolean => fs.existsSync("/dev/kvm");
 export function cloudMemoryKillResizeHint(totalGb: number, type: CloudTier["type"] = isFullCloudComputer() ? "vm" : "default"): string {
   const ask = biggerSize(type, totalGb);
   if (!ask) return "There is no bigger size to ask for: use less memory (fewer parallel jobs) and tell the person.";
-  return `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --memory ${ask.memoryGb} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`
-    + (ask.type === type ? "" : " Its answer names the size. When that is a full computer, say so in your reply: it uses several times the credits of this standard one, and the lane moves to a new computer.");
+  const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --memory ${ask.memoryGb} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
+  const full = ask.type === type
+    ? ""
+    : " Its answer names the size. When that is a full computer, say so in your reply: it uses several times the credits of this standard one, and the lane moves to a new computer.";
+  return `${request}${full} If they already kept the size in this chat, don't ask again: tell them what you can't do at this size.`;
 }
 
 const SIGKILL_TEXT = [/\b(?:exit(?:ed with)? (?:code|status)|code)[\s:=]*137\b/i, /^Killed\s*$|\s\d+\s+Killed\s/m];

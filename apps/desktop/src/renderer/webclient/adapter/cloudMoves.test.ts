@@ -5,6 +5,7 @@ import {
   resolveCloudTierTiming,
   resolveCloudTierTurnState,
 } from "../../components/cloudLane/CloudTierChangeCard";
+import { moveCloudMachine, type CloudCopyDeps, type CloudMoveTargetKept } from "../../../main/services/adeCloud/cloudMachineCopy";
 import { createBotCallRouter, type BotQueueAnswer } from "../../../main/services/bots/botCallRouter";
 import { createBotAgentChatApi } from "../../components/bots/botAgentChatApi";
 import { adeCloudQueueHoldsMessage } from "../../state/adeCloudChatQueue";
@@ -84,6 +85,36 @@ describe("laneJobOfMove wait_idle mapping & smart idle tier timing", () => {
     // Active turn or background work on any visible session marks the box "busy" -> "idle" unless stopTurn is ticked.
     expect(resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, bgWorkChat], requestedSession: idleChat })).toBe("busy");
     expect(resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, busyChat], requestedSession: null })).toBe("busy");
+  });
+});
+
+// The server says `failed` first and undoes the move after; only the undo's end says which computer the lane is on.
+describe("a move that stopped, while the server still undoes it", () => {
+  const stopped = { state: "failed", targetInstanceId: "box-new", targetMachineKey: "machine-new", error: "The copy stopped.", message: "The copy stopped." } as const;
+  const undoing = makeMove({ ...stopped, step: "undo" });
+  it.each([
+    ["kept its new computer", true, { instanceId: "box-new", machineKey: "machine-new" }],
+    ["went back to the old one", null, undefined],
+  ])("has not ended for the card, the chat or a Retry until it %s", async (_name, sourceDeleted, keptTarget) => {
+    const ended = makeMove({ ...stopped, step: "end", sourceDeleted });
+    expect(laneJobOfMove(undoing)).toMatchObject({ phase: "running", error: null, endedAt: null });
+    expect(laneJobOfMove(ended)).toMatchObject({ phase: "failed", error: "The copy stopped." });
+    expect(laneJobOfMove(ended).keptTarget).toEqual(keptTarget);
+
+    // The desktop app follows the same records: an app restarted meanwhile finds the move so.
+    const reads = [undoing, ended];
+    const startMove = vi.fn(async () => undoing);
+    const error = await moveCloudMachine(
+      { client: async () => ({ startMove, readMove: async () => reads.shift()! }), sleep: async () => {} } as unknown as CloudCopyDeps,
+      { instanceId: "box-old", to: "vm" },
+      () => {},
+    ).then(() => null, (thrown: unknown) => thrown);
+    expect([startMove.mock.calls.length, reads.length]).toEqual([1, 0]);
+    expect((error as CloudMoveTargetKept).target).toEqual(keptTarget);
+  });
+
+  it("ends at once on an older server, which names no step", () => {
+    expect(laneJobOfMove(makeMove(stopped)).phase).toBe("failed");
   });
 });
 

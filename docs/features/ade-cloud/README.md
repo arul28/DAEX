@@ -3066,12 +3066,23 @@ never a pin.
 - **A failed move that kept its new computer** (`keepTarget`: the old one is
   gone) offers **Open the new computer** in place of Retry
   (`openKeptMoveTarget`): it connects that computer and opens the lane there, or
-  opens Settings › DAEX Cloud when this app doesn't know it.
+  opens Settings › DAEX Cloud when this app doesn't know it. The server says
+  `failed` before its undo ends, and only that end says which computer the lane is
+  on, so until then the change still runs for the card and the asking chat
+  (`cloudMoveStillUndoing`).
 - **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`
   (`--type`, `--shape` and `--size` work too; `cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
   user-only), and the outcome is told to the agent (`tellRequestingChat`,
   `createTierRequestTelling`). An unwatched agent cannot resize.
+  A chat keeps one open card per computer (`cloudTierRequestActions.ts`): asked
+  again for the same size, the open card takes the new reason; for another size, a
+  new card replaces it. The first answer closes the chat's other open cards about
+  that computer. A no, or a yes whose change hasn't ended, stands for a repeat of
+  that size for a day or until the person writes in the chat: the agent gets that
+  answer and no card is posted.
+  The card's size rows hold the exact size: a tier, or a size's own id
+  (`vm-2x8`), which an app that knows only the four tiers refuses.
 
 ### Lanes, chats and saved work from the CLI
 

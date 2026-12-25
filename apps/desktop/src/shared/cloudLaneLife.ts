@@ -339,6 +339,20 @@ export function cloudLaneJobIsLive(job: Pick<CloudLaneJobSnapshot, "phase">): bo
   return job.phase === "waiting" || job.phase === "running";
 }
 
+/**
+ * A move reads `failed` as soon as it stops, and its undo runs after that
+ * (seconds, or minutes when a computer doesn't answer). Only the undo's end
+ * says which computer the lane is on (`sourceDeleted`, `keptTarget`), so until
+ * then the move still runs: a card closed or a chat told now would miss it. An
+ * older server names no step, so its `failed` is the end.
+ */
+export function cloudMoveStillUndoing(record: { state: string; step?: string }): boolean {
+  return record.state === "failed" && record.step === "undo";
+}
+
+/** What the card says meanwhile. */
+export const CLOUD_MOVE_UNDOING_DETAIL = `The move stopped. ${BRAND.NAME} is cleaning up…`;
+
 /** One change of a computer at a time: a second one (a confirm, a Retry) is refused with this. */
 export const CLOUD_LANE_CHANGE_RUNNING_MESSAGE = "A change is already running for this lane.";
 
