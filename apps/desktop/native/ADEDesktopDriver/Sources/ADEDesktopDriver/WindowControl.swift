@@ -813,17 +813,17 @@ final class WindowControl {
         return WindowHitCandidate(pid: owner, frame: frame, minimized: false, windowId: id)
     }
 
-    /// Whether another lane with the same display holds a window of an app, or watches it
-    /// for its next one. Only then can a popover of the app on that display be of another
-    /// lane.
+    /// Whether another lane with the same display holds a window of an app, or launched it
+    /// and waits for the first one. Only then can a popover of the app on that display be
+    /// of another lane.
     func sharesApp(_ pid: pid_t, onDisplayOf laneId: String) -> Bool {
         lock.lock()
         let displays = displayIds
         lock.unlock()
-        if let watcher = newWindows.laneId(forPid: pid), watcher != laneId, displays[watcher] == displays[laneId] {
-            return true
-        }
-        let others = ownership.all.filter { $0.laneId != laneId && displays[$0.laneId] == displays[laneId] }
+        guard let display = displays[laneId] else { return false }
+        if newWindows.isLaunched(pid: pid), let launcher = newWindows.laneId(forPid: pid),
+           launcher != laneId, displays[launcher] == display { return true }
+        let others = ownership.all.filter { $0.laneId != laneId && displays[$0.laneId] == display }
         return !holds(others, ofApp: pid).isEmpty
     }
 
@@ -1208,7 +1208,7 @@ final class WindowControl {
         /// had already ended.
         var window: DesktopWindow?
         /// Every window that left the lane: the one asked for, and for a
-        /// launched app every other window of that instance.
+        /// launched app every other window of that instance that no other lane holds.
         var releasedWindowIds: [CGWindowID]
         /// The launched app instance the user now owns, if the release handed
         /// one over. The lane no longer watches it and `stop` never quits it.
@@ -1475,7 +1475,8 @@ final class WindowControl {
 
     /// Moves every window of `pid` that the lane holds, or that sits on the
     /// lane's display and no lane holds, to the user's main screen, and drops the
-    /// lane's hold on them. Returns the windows that left the lane.
+    /// lane's hold on them. Returns the windows that left the lane, without the sheets,
+    /// which go with their windows.
     @discardableResult
     func moveWindowsToMainScreen(pid: pid_t, laneId: String) -> [CGWindowID] {
         let main = Self.mainScreenPlacement()

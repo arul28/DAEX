@@ -430,6 +430,7 @@ final class AccessibilityDriver {
 
     private let handles: HandleRegistry
     private let log: (String) -> Void
+    /// The clock of `windowIds(around:at:rows:)`. The reads of an element use the real one.
     private let now: () -> Date
     /// What Accessibility finds at a point in an app.
     private let hitTest: (pid_t, CGPoint) -> AXUIElement?
@@ -728,11 +729,10 @@ final class AccessibilityDriver {
     /// The windows that a window belongs to, itself included. The window server does not
     /// tell whose popover or menu it is, so its app is asked what is in it. The app
     /// finds only its front window at a point: another one that covers the point leaves
-    /// a corner free, or hides the whole window. What is at the point also counts when
-    /// it does not name the window, because a menu can name only the window that it
-    /// belongs to. But the point can be in a round corner, which shows the window below:
-    /// then the corners inside name another window, and only what they agree on counts.
-    /// Empty when the app does not tell in time, and nil when it hangs.
+    /// a corner free, or hides the whole window. A menu can name only the window that it
+    /// belongs to, but the point can be in a round corner, which shows the window below.
+    /// So when nothing names the window itself, only what all its free corners agree on
+    /// counts. Empty when the app does not tell in time, and nil when it hangs.
     func windowIds(
         around window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
     ) -> [CGWindowID]? {
@@ -749,20 +749,19 @@ final class AccessibilityDriver {
         // Inside the round corners and the arrow of a popover, where its app finds nothing.
         let inner = window.frame.insetBy(dx: min(20, window.frame.width / 4), dy: min(20, window.frame.height / 4))
         let corners = [inner.minX, inner.maxX].flatMap { x in [inner.minY, inner.maxY].map { CGPoint(x: x, y: $0) } }
-        // What is in a window in front says nothing about this one.
-        var atPoint: [CGWindowID] = [], atCorners: [[CGWindowID]] = []
+        var atCorners: [[CGWindowID]] = []
         for (index, place) in ([point] + corners).enumerated() {
             switch ids(at: place) {
             case .timedOut: return nil
             case .outOfTime: return []
             case .ids(let ids) where ids.contains(window.windowId): return ids
-            case .ids where WindowHitTest.isBehindItsApp(window, at: place, in: rows): continue
-            case .ids(let ids) where index == 0: atPoint = ids
+            // What is in a window in front says nothing about this one.
+            case .ids where index == 0 || WindowHitTest.isBehindItsApp(window, at: place, in: rows): continue
             case .ids(let ids): atCorners.append(ids)
             }
         }
-        guard let inside = atCorners.first(where: { !$0.isEmpty && Set($0).isDisjoint(with: atPoint) }) else { return atPoint }
-        return atCorners.allSatisfy { Set($0) == Set(inside) } ? inside : []
+        guard let inside = atCorners.first, atCorners.allSatisfy({ Set($0) == Set(inside) }) else { return [] }
+        return inside
     }
 
     /// What an app tells about the windows that an element belongs to. One that had no

@@ -83,7 +83,8 @@ public enum WindowLayerPolicy {
     /// Whether an entry at `layer` may be listed.
     ///
     /// A panel layer (1 up to the menu band) is kept only for an app a lane
-    /// watches (it launched it or holds one of its windows), for a lookup that
+    /// watches (it launched it or holds one of its windows; in a lane's own
+    /// listing, only that lane counts), for a lookup that
     /// named the window by id, or for the system Open/Save panel service in a
     /// lane's own listing. Other apps' floating panels never fill the claim
     /// picker.
