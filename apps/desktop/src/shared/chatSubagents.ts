@@ -6,7 +6,6 @@ import {
   LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
   type AgentChatEvent,
   type AgentChatEventEnvelope,
-  type AgentChatSubagentTranscriptMessage,
   type AgentChatWorkflowProgress,
 } from "./types/chat";
 import { modelMentionEffortLabel } from "./modelMentions";

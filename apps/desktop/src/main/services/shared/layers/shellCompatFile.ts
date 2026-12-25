@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readRecord } from "../../../../shared/guards";
 
 /**
  * Reads the built-in `shell-compat.json` that the release build stamps inside
@@ -32,6 +31,12 @@ export type BuiltinShellCompat = {
   modulesAbi: string | null;
 };
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value != null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
 function boundedString(value: unknown, max = 256): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -46,7 +51,7 @@ function nonNegativeInteger(value: unknown): number | null {
 export function parseShellSyncProtocol(value: unknown): ShellSyncProtocol | null {
   const plain = nonNegativeInteger(value);
   if (plain !== null) return { version: plain, minSupported: plain };
-  const rec = readRecord(value);
+  const rec = asRecord(value);
   const version = nonNegativeInteger(rec?.version);
   const minSupported = nonNegativeInteger(rec?.minSupported);
   if (version === null || minSupported === null || minSupported > version) return null;
@@ -59,7 +64,7 @@ export function syncProtocolsCompatible(left: ShellSyncProtocol, right: ShellSyn
 }
 
 export function parseBuiltinShellCompat(raw: unknown): BuiltinShellCompat | null {
-  const rec = readRecord(raw);
+  const rec = asRecord(raw);
   if (!rec || rec.schema !== SHELL_COMPAT_SCHEMA_VERSION) return null;
   const shellVersion = boundedString(rec.shellVersion, 64);
   const shellNativeHash = boundedString(rec.shellNativeHash);
