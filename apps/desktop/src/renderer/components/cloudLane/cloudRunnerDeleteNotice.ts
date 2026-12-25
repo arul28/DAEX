@@ -317,8 +317,8 @@ export function borrowedRunnersWarningForLanesAndChats(
 const NO_COMPUTERS: ReadonlySet<string> = new Set();
 
 /**
- * The chats that go with these lanes, and all those on these cloud computers. One that also lives on a cloud computer
- * that stays keeps what it borrowed, so it is left out.
+ * The chats that go with these lanes, and all those on these cloud computers. One that lives on a cloud computer that
+ * stays keeps what it borrowed, so it is left out, whatever this window's lists say of it or of its parent.
  */
 function chatIdsOfLanes(lanes: ReadonlySet<string>, instanceIds: ReadonlySet<string>, sessions: readonly SessionLike[]): Set<string> {
   const rootIds = [...savedChatIdsForLanes(lanes), ...chatIdsOnComputers(instanceIds)];
@@ -326,8 +326,9 @@ function chatIdsOfLanes(lanes: ReadonlySet<string>, instanceIds: ReadonlySet<str
     if (session.laneId && lanes.has(session.laneId)) rootIds.push(session.id);
   }
   const chats = expandWithDescendants(rootIds, sessions, lanes);
+  if (!instanceIds.size) return chats;
   for (const { chatId, chatInstanceIds } of adeCloudRunnersNow()) {
-    if (chatInstanceIds?.some((id) => instanceIds.has(id)) && !chatInstanceIds.every((id) => instanceIds.has(id))) chats.delete(chatId);
+    if (chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
   }
   return chats;
 }
