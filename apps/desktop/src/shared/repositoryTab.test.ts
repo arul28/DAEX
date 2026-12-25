@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { pickCtoCheckout } from "./crossMachineHandoff";
-import { buildRepositoryCopies, resolveDefaultCopy, type RepositoryTab } from "./repositoryTab";
+import { buildRepositoryCopies, resolveDefaultCopy, resolveStartOn, startOnDefault, type RepositoryTab } from "./repositoryTab";
 
 /**
  * Which folders count as copies of the repository. A Git worktree is none, and
@@ -75,4 +75,15 @@ it.each<[string, "driveMissing" | "unknown", unknown[], string, string]>([
     expect(resolveDefaultCopy({ copies })?.rootPath).toBe(expected);
     expect(pickCtoCheckout(copies.filter((copy) => copy.address))?.rootPath).toBe(expected);
   }
+});
+
+it("never starts new work in a folder whose drive is not plugged in, also on the computer used last", () => {
+  const copies = build({
+    accountCopies: null,
+    connections: connected([there("main", { isMain: true, exists: undefined, folderState: "driveMissing" })]),
+    thisMachine: { machineKey: "here", localProjects: [here("/work/repo-a")] },
+  });
+  const choices = resolveStartOn(tab, { copies, machines: [], lastUsedMachineKey: "box" });
+  expect(startOnDefault(choices)).toMatchObject({ kind: "copy", copy: { rootPath: "/work/repo-a" } });
+  expect(choices.find((choice) => choice.kind === "copy" && choice.copy.rootPath === "/box/main")?.available).toBe(false);
 });

@@ -105,7 +105,7 @@ export type StartOnChoice =
       kind: "copy";
       copy: RepositoryCopy;
       why: "this-computer" | "last-used" | "other" | "unavailable";
-      /** False for a copy that cannot take work now (offline, or its machine does not list the folder): the picker shows it disabled. */
+      /** False for a copy that cannot take work now (offline, its drive is not plugged in, or its machine does not list the folder): the picker shows it disabled. */
       available: boolean;
     }
   | { kind: "clone"; machineKey: string | null; machineId: string; machineName: string; available: true }
@@ -651,8 +651,8 @@ export type StartOnInputs = {
  * 3. other online copies (main copies first);
  * 4. online computers with no copy ("clone first"); not for a this-computer-only project;
  * 5. ADE Cloud, for a github.com project;
- * 6. offline copies (and copies whose machine does not list the folder),
- *    listed but not available.
+ * 6. offline copies (and copies whose drive is not plugged in, or whose
+ *    machine does not list the folder), listed but not available.
  *
  * A lane's own ADE Cloud computer is never offered, with or without a copy:
  * it is not a place for new work, and it never counts as a machine that lacks
@@ -668,7 +668,7 @@ export function resolveStartOn(tab: RepositoryTab | null, inputs: StartOnInputs)
     listed.add(copy);
     choices.push({ kind: "copy", copy, why, available: true });
   };
-  const online = copies.filter(isRoutable).sort(compareCopies);
+  const online = copies.filter((copy): copy is RepositoryCopy & { address: MachineAddress } => isRoutable(copy) && folderMayBeThere(copy)).sort(compareCopies);
 
   const lastUsed = inputs.lastUsedMachineKey?.trim();
   if (lastUsed) {

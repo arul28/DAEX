@@ -253,7 +253,7 @@ function refreshWorktreeParent(rootPath: string, now: number): Promise<void> {
 
 /**
  * What a project list says of each folder, by index: whether it is there
- * (`exists`, or `folderState` when that can't be said), and the main checkout
+ * (`exists`, `folderState`), and the main checkout
  * when it is a Git worktree of one (`worktreeOf`, null for a folder that was
  * read and is none). Such a folder is not a checkout of its own, so a list of a
  * repository's checkouts leaves it out. A check that runs out of time is no
@@ -293,7 +293,8 @@ export async function readProjectFolderMarks(
       : parent === undefined ? worktreeParentFromPath(record.rootPath) ?? undefined : null;
     const presence: FolderPresence = state === "driveMissing" || state === "unknown"
       ? { folderState: state }
-      : { exists: state === "present" };
+      // Still ranked as there, and a caller that would read the folder itself hears that its disk is not answering.
+      : state === "present" ? { exists: true, ...(answered === "unknown" ? { folderState: answered } : {}) } : { exists: false };
     return { ...presence, ...(worktreeOf === undefined ? {} : { worktreeOf }) };
   });
 }

@@ -244,8 +244,8 @@ function remoteProject(project: SyncMobileProjectSummary): RemoteRuntimeProjectR
     // account id the web could not tell that two machines hold one project.
     ...(project.accountProjectId ? { accountProjectId: project.accountProjectId } : {}),
     ...(typeof project.githubRepoId === "number" ? { githubRepoId: project.githubRepoId } : {}),
-    // The host saw no folder there, and does not say why: after any copy that is there.
-    ...(project.isAvailable === false ? { folderState: "driveMissing" as const } : {}),
+    // A host that does not say the folder was deleted may still get it back with its drive.
+    ...(project.exists === false ? { exists: false } : project.isAvailable === false ? { folderState: "driveMissing" as const } : {}),
     ...(project.isMain ? { isMain: true } : {}),
     ...(project.holdsCto ? { holdsCto: true } : {}),
   };

@@ -7,9 +7,9 @@ export type FolderPresence = {
   /** True: the folder is there. False: it was deleted. Left out when neither is known. */
   exists?: boolean;
   /**
-   * Why `exists` is left out: the folder's drive is not plugged in, or the disk
-   * did not answer in time. Absent from an older brain, which leaves `exists`
-   * out for both.
+   * The folder's drive is not plugged in, or its disk did not answer in time
+   * just now. With `exists: true`, it was there when the disk last answered.
+   * Absent from an older brain, which leaves `exists` out for both.
    */
   folderState?: "driveMissing" | "unknown";
 };

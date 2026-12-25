@@ -37,7 +37,7 @@ import {
   WORK_GROUP_ICON_KEYS,
 } from "../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../desktop/src/shared/copilotAutoTier";
-import { stripAnsiWithOptions } from "../../desktop/src/shared/ansiStrip";
+import { oneLine, stripAnsiWithOptions } from "../../desktop/src/shared/ansiStrip";
 import {
   describeFallbackChain,
   FALLBACK_CHAIN_REMOVED_MESSAGE,
@@ -37819,18 +37819,21 @@ async function runServe(
     listProjects: async () => {
       const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
       const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
-      const projects = includeHostProjectInCatalog(
+      const records = includeHostProjectInCatalog(
         projectRegistry.listRecent(),
         catalogHostProjectId
           ? projectRegistry.get(catalogHostProjectId)
           : null,
-      )
-        .map((record) => {
+      );
+      const states = await readProjectFolderStates(records);
+      const projects = records
+        .map((record, index) => {
           // A refused project is there (it froze while opening): not stat'd again.
           const refused = scopeRegistry.isOpenBlocked(record.projectId);
           const isAvailable = refused || fs.existsSync(record.rootPath);
           return toMobileProjectSummary(record, {
             isAvailable,
+            ...(!isAvailable && states[index] === "gone" ? { exists: false } : {}),
             // Registry rows carry no lane data; read the count off disk so the
             // catalog does not advertise "0 lanes" for every project. A root
             // that isn't on this machine has nothing to read — skip the disk
@@ -43492,10 +43495,10 @@ export function formatUsageLimits(value: unknown): string {
   ];
   // The same login seen from two machines is one quota, not two.
   for (const login of sharedLoginsAcrossMachines(accounts.map((record) => ({ ...record, machine: record[MACHINE_ROW_KEY] })))) {
-    lines.push(`${usageProviderTextLabel(login.provider)} ${login.email} is one login on ${login.machines.join(", ")}: they share one quota.`);
+    lines.push(oneLine(`${usageProviderTextLabel(login.provider)} ${login.email} is one login on ${login.machines.join(", ")}: they share one quota.`));
   }
   const notes = Array.isArray(report.notes) ? report.notes.map((note) => asString(note)).filter(Boolean) : [];
-  if (notes.length) lines.push("", ...notes.map((note) => `note: ${note}`));
+  if (notes.length) lines.push("", ...notes.map((note) => oneLine(`note: ${note}`)));
   if (accounts.some((account) => asString(account.instanceId))) {
     lines.push("", "Start a chat on an account: daex chat create --provider <provider> --model <id> --instance <email>");
   }

@@ -119,12 +119,12 @@ async function serveBrain(answer: (method: string, params: Record<string, any>) 
 
 /**
  * A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here.
- * `slow`: the disk of the second clone here does not answer.
+ * `slow`: the disk of a clone here does not answer now. It did before for the main one, so that one still ranks first.
  * `unplugged`: a folder here is on a drive that is not there: the `main` one beside a live clone, or the
  * repository's `only` one, or `every` folder of this machine. Box then has one
  * clone, and Nas is online with no project list.
  */
-async function serveClones({ slow = false, unplugged = null }: { slow?: boolean; unplugged?: "main" | "only" | "every" | null } = {}) {
+async function serveClones({ slow = false, unplugged = null }: { slow?: "main" | "second" | false; unplugged?: "main" | "only" | "every" | null } = {}) {
   const origin = "https://github.com/example/repo.git";
   const main = path.join(dir, "main");
   const second = path.join(dir, "second");
@@ -167,10 +167,10 @@ async function serveClones({ slow = false, unplugged = null }: { slow?: boolean;
         ];
       }
       return [
-        project(secondId, second, { lastOpenedAt: 9, ...(slow ? { exists: undefined, folderState: "unknown" } : {}) }),
+        project(secondId, second, { lastOpenedAt: 9, ...(slow === "second" ? { exists: undefined, folderState: "unknown" } : {}) }),
         // An older brain says nothing of a lane's worktree but its path.
         project("p-lane", path.join(main, ".ade", "worktrees", "lane")),
-        project("p-main", main, { isMain: true }),
+        project("p-main", main, { isMain: true, ...(slow === "main" ? { folderState: "unknown" } : {}) }),
         project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
         project(goneId, path.join(dir, "gone"), { exists: false }),
         project(goneElsewhereId, path.join(dir, "gone-elsewhere"), { exists: false, gitOriginUrl: "https://github.com/example/unlisted.git" }),
@@ -224,13 +224,26 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   expect(new Set(registered)).toEqual(new Set([main]));
 });
 
-it("says that a clone here was not read while its disk does not answer", async () => {
-  const { main, second, list } = await serveClones({ slow: true });
-  expect((await list("--project-root", main)).filter(([machine]) => machine === "Here")).toEqual([
+it.each(["the other folder", "it"])("says that a clone here was not read while its disk does not answer, when the command names %s", async (named) => {
+  const { main, second, registered, list } = await serveClones({ slow: "second" });
+  expect((await list("--project-root", named === "it" ? secondId : main)).filter(([machine]) => machine === "Here")).toEqual([
     ["Here", "repo", "here-main"],
     ["Here", "repo", "shared"],
-    ["Here", `repo (${second})`, "its disk is not answering; try again"],
+    ["Here", `repo (${second})`, `the disk of ${second} is not answering; try again`],
   ]);
+  expect(registered).not.toContain(second);
+});
+
+it("reads every other clone while the disk of the main folder here does not answer", async () => {
+  const { main, registered, list } = await serveClones({ slow: "main" });
+  expect(await list("--project-root", "example/repo")).toEqual([
+    ["Here", "repo", "shared"],
+    ["Here", "repo", "here-second"],
+    ["Here", `repo (${main})`, `the disk of ${main} is not answering; try again`],
+    ["Box", "repo", "box-main"],
+    ["Box", "repo (/box/r-second)", "box-second"],
+  ]);
+  expect(registered).not.toContain(main);
 });
 
 // The shell stands in another repository (this one). A command that names a
