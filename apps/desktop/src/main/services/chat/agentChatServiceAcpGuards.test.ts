@@ -18,7 +18,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
+import { acpCallNamesMcpTool, acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as fallbackChain from "./chatFallbackChainEngine";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
@@ -107,6 +107,23 @@ describe("acpOwnToolReads", () => {
       .map((title): [string, Record<string, unknown>, boolean] => ["qwen", { title, kind: "read", locations: [{ path: `/lane/${title}` }], _meta: { toolName: "read_file" } }, true]),
   ])("%s %j: %s", (provider, call, reads) => {
     expect(acpOwnToolReads(provider, { toolCallId: "call", ...call })).toBe(reads);
+  });
+});
+
+// A server says itself what kind its tool is and which files it uses, so only a name of the agent's own tool counts.
+describe("acpCallNamesMcpTool", () => {
+  const at = (file: string) => ({ locations: [{ path: `/lane/${file}` }] });
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ["qwen", { title: 'Search "mcp__github__delete_repo"', kind: "search", _meta: { toolName: "search_issues" } }, true],
+    ["qwen", { title: "github__v1.delete", kind: "read", ...at("github__v1.delete"), _meta: { toolName: "v1_delete" } }, true],
+    ["devin", { title: "Read github__v1.delete", kind: "read", ...at("github__v1.delete") }, true],
+    ["devin", { title: "Edit mcp_github_v1.delete", kind: "edit", ...at("mcp_github_v1.delete") }, true],
+    ["devin", { title: "Edit a.ts mcp__github__delete_repo", kind: "edit" }, true],
+    ["qwen", { title: "a.ts: old => mcp__github__get()", kind: "edit", _meta: { toolName: "edit" } }, false],
+    ["grok", { title: "Edit `mcp_client.py`", kind: "edit", ...at("mcp_client.py"), _meta: { "x.ai/tool": { name: "search_replace" } } }, false],
+    ["devin", { title: "Edit src/a.ts", kind: "edit", ...at("src/a.ts") }, false],
+  ])("%s %j: %s", (provider, call, isMcp) => {
+    expect(acpCallNamesMcpTool(provider, { toolCallId: "call", ...call })).toBe(isMcp);
   });
 });
 

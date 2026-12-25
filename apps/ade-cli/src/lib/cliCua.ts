@@ -1,6 +1,7 @@
 import { proofCallerRootArgs } from "./cliRequest";
 import { parseCoordinatePair, parseDragPath } from "./cliDragPath";
 import type { DeviceKind } from "../../../desktop/src/shared/types/deviceSources";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../desktop/src/shared/types/appControl";
 
 import {
   asString, browserTargetLine, deviceNoticeLines, isRecord, formatAppControlAction, formatAppControlObservation,
@@ -28,8 +29,9 @@ const POS_NUM_RE = /^\d{1,6}(?:\.\d+)?$/;
 const SCROLL_DIRS = new Set(["up", "down", "left", "right"]);
 
 /** Verbs where `--text <val>` is a value-carrying flag rather than the `--text` output switch. */
-function takesValueTextFlag(surface: string, verb: string): boolean {
+function takesValueTextFlag(surface: string, verb: string, tokens: readonly string[], index: number): boolean {
   if (surface === "screen") return verb === "click" || verb === "watch" || verb === "wait";
+  if (surface === "apple" && verb === "tap") return !appleTapTextIsOutput(tokens, index);
   if (surface === "apple" || surface === "android") return verb === "tap-element" || verb === "fill-element" || verb === "scroll-to";
   if (surface === "app-control") return verb === "type";
   return false;
@@ -38,7 +40,8 @@ function takesValueTextFlag(surface: string, verb: string): boolean {
 /** Value-carrying flags across fast-path CUA verbs (used when stripping flexible `--text`/`--json`). */
 const VALUE_CARRIER_FLAGS = new Set([
   "--tab", "--tab-id", "--session", "--session-id", "--handle", "--ref", "--selector", "--css",
-  "--text-match", "--label", "--test-id", "--identifier", "--role", "--index", "--value", "--input-text",
+  "--text-match", "--contains", "--label", "--test-id", "--identifier", "--id", "--accessibility-id",
+  "--role", "--index", "--nth", "--value", "--input-text",
   "--key", "--x", "--y", "--dx", "--delta-x", "--dy", "--delta-y",
   "--direction", "--amount", "--distance", "--anchor-x", "--anchor-y", "--timeout-ms", "--timeout",
   "--network-idle-ms", "--url", "--load-state", "--state", "--button", "--click-count", "--count",
@@ -51,8 +54,89 @@ const VALUE_CARRIER_FLAGS = new Set([
   "--right-lines", "--dialog-prompt",
 ]);
 
+/**
+ * Every flag of `apple tap` and `tap-element` that takes a value, on a Mac's
+ * simulator and on the cloud iPhone: one row per thing it sets, every spelling.
+ */
+const APPLE_TAP_VALUE_FLAGS: readonly (readonly string[])[] = [
+  ["--x"], ["--y"], ["--count"], ["--hold-ms", "--hold", "--long-press-ms"],
+  ["--label"], ["--identifier", "--id", "--accessibility-id"], ["--text", "--text-match", "--contains"],
+  ["--ref", "--element-ref"], ["--role"], ["--index", "--nth"],
+  ["--device", "--udid", "--simulator"], ["--slot"], ["--machine"], ["--machine-project"], ["--socket"],
+  ["--lane", "--lane-id"], ["--session", "--session-id", "--chat-session", "--chat-session-id"], ["--chat"],
+  ["--project"], ["--project-root", "--root"], ["--workspace-root"], ["--timeout-ms", "--timeout"],
+];
+/** The generic arguments any `daex apple` call on a Mac takes; the only ones that repeat. */
+export const APPLE_TAP_GENERIC_FLAGS: readonly string[] = ["--arg", "--set", "--arg-json", "--set-json", "--input", "--input-json", "--json-input"];
+const APPLE_TAP_SWITCHES: ReadonlySet<string> = new Set(["--no-record", "--no-wake", "--json", "--compact", "--pretty"]);
+const APPLE_TAP_VALUE_FLAG_NAMES: ReadonlySet<string> = new Set([...APPLE_TAP_VALUE_FLAGS.flat(), ...APPLE_TAP_GENERIC_FLAGS]);
+
+/**
+ * Whether the bare `--text` at `index` of an `apple tap` is the output switch
+ * rather than an element's text. It is with no word after it, and before a
+ * number when the tap then has exactly the two numbers of a point
+ * (`tap --text 120 420`, `tap 120 --text 420`); one number alone is text
+ * (`tap --text 5`). `tokens` are the words after `tap`. The full CLI, the fast
+ * path and the cloud iPhone all ask here, so one command means one thing.
+ */
+export function appleTapTextIsOutput(tokens: readonly string[], index: number): boolean {
+  const isNumber = (token: string): boolean => /^\d+(?:\.\d+)?$/.test(token);
+  const next = tokens[index + 1];
+  if (!next?.trim() || next.startsWith("-")) return true;
+  if (!isNumber(next)) return false;
+  let numbers = 0;
+  for (let at = 0; at < tokens.length && tokens[at] !== "--"; at += 1) {
+    const token = tokens[at]!;
+    // Another `--text 6` keeps its own word: two texts are no point.
+    const takesNext = token === "--text"
+      ? at !== index && Boolean(tokens[at + 1]?.trim()) && !tokens[at + 1]!.startsWith("-")
+      : APPLE_TAP_VALUE_FLAG_NAMES.has(token);
+    if (takesNext) at += 1;
+    else if (isNumber(token)) numbers += 1;
+  }
+  return numbers === 2;
+}
+
+/**
+ * The words of an `apple tap` or `tap-element`, as the full CLI and the cloud
+ * iPhone both read them: each value flag joined to its value (`--x=5`), and a
+ * `--text` that is the output switch taken out. A flag the tap does not know,
+ * one with no value and one given twice are refused, so nothing typed is
+ * dropped in silence and a number after a flag is never a coordinate.
+ */
+export function readAppleTapTokens(verb: string, tokens: readonly string[], createUsageError: (message: string) => Error): string[] {
+  const refused = (why: string): Error => createUsageError(`daex apple ${verb}: ${why}`);
+  const kept: string[] = [];
+  const given = new Map<readonly string[], string>();
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token === "--") {
+      if (index + 1 < tokens.length) throw refused("nothing goes after --.");
+      break;
+    }
+    const eq = token.indexOf("=");
+    const name = eq > 0 ? token.slice(0, eq) : token;
+    if (!token.startsWith("--") || APPLE_TAP_SWITCHES.has(name)) {
+      kept.push(token);
+      continue;
+    }
+    if (!APPLE_TAP_VALUE_FLAG_NAMES.has(name)) throw refused(`unknown option ${name}. Run \`daex help apple ${verb}\` for its flags.`);
+    const value = eq > 0 ? token.slice(eq + 1) : tokens[index + 1];
+    if (token === "--text" && (verb === "tap" ? appleTapTextIsOutput(tokens, index) : !value?.trim() || value.startsWith("-"))) continue;
+    // A value that starts with `--` is the next flag, unless it was joined with `=`.
+    if (!value?.trim() || (eq <= 0 && value.startsWith("--"))) throw refused(`${name} needs a value.`);
+    const row = APPLE_TAP_VALUE_FLAGS.find((names) => names.includes(name));
+    const before = row && given.get(row);
+    if (before) throw refused(before === name ? `pass ${name} once.` : `pass ${before} or ${name}, not both.`);
+    if (row) given.set(row, name);
+    kept.push(`${name}=${value}`);
+    if (eq <= 0) index += 1;
+  }
+  return kept;
+}
+
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {
-  if (surface === "browser" && verb === "scroll" && (token === "--down" || token === "--up" || token === "--left" || token === "--right")) {
+  if ((surface === "browser" || surface === "app-control") && verb === "scroll" && (token === "--down" || token === "--up" || token === "--left" || token === "--right")) {
     return true;
   }
   return VALUE_CARRIER_FLAGS.has(token);
@@ -63,6 +147,7 @@ export function isFastPathCuaArgv(argv: readonly string[]): boolean {
   let i = 0;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   if (argv[i] === "--socket" && typeof argv[i + 1] === "string") i += 2;
+  else if (argv[i]?.startsWith("--socket=")) i += 1;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   const surface = argv[i] ?? "";
   const verbs = Object.hasOwn(FAST_CUA_VERBS, surface) ? FAST_CUA_VERBS[surface] : undefined;
@@ -201,8 +286,8 @@ function stripFlexibleOutputFlags(argv: readonly string[]): {
   }
   const verb = argv[i];
   if (!verb || !FAST_CUA_VERBS[surface]!.has(verb)) return null;
-  const textIsValue = takesValueTextFlag(surface, verb);
   const rest: string[] = [];
+  const own = argv.slice(i + 1);
   for (let k = i + 1; k < argv.length; k += 1) {
     const token = argv[k]!;
     if (token === "--json") {
@@ -211,7 +296,7 @@ function stripFlexibleOutputFlags(argv: readonly string[]): {
     }
     if (token === "--text") {
       const next = argv[k + 1];
-      if (textIsValue && next !== undefined && !next.startsWith("-")) {
+      if (next !== undefined && !next.startsWith("-") && takesValueTextFlag(surface, verb, own, k - (i + 1))) {
         rest.push(token, next);
         k += 1;
         continue;
@@ -247,13 +332,25 @@ function parseWebTarget(tokens: string[]): { ok: true; target: Record<string, un
   return { ok: true, target };
 }
 
-function parseMobileQuery(tokens: string[]): { ok: true; query: Record<string, unknown> } | { ok: false } {
-  const ref = parseFlagValue(tokens, ["--ref"]);
-  const label = parseFlagValue(tokens, ["--label"]);
-  const identifier = parseFlagValue(tokens, ["--identifier"]);
-  const text = parseFlagValue(tokens, ["--text", "--text-match"]);
-  const role = parseFlagValue(tokens, ["--role"]);
-  const index = parseIntFlag(tokens, ["--index"]);
+/** The element-query flags of `daex android`; `daex apple` takes a few more spellings. */
+const ANDROID_QUERY_FLAGS = {
+  ref: ["--ref"], identifier: ["--identifier"], label: ["--label"], text: ["--text", "--text-match"], role: ["--role"], index: ["--index"],
+};
+const APPLE_QUERY_FLAGS: typeof ANDROID_QUERY_FLAGS = {
+  ...ANDROID_QUERY_FLAGS,
+  identifier: ["--identifier", "--accessibility-id", "--id"],
+  text: ["--text", "--text-match", "--contains"],
+  index: ["--index", "--nth"],
+};
+
+function parseMobileQuery(tokens: string[], apple: boolean): { ok: true; query: Record<string, unknown> } | { ok: false } {
+  const flags = apple ? APPLE_QUERY_FLAGS : ANDROID_QUERY_FLAGS;
+  const ref = parseFlagValue(tokens, flags.ref);
+  const label = parseFlagValue(tokens, flags.label);
+  const identifier = parseFlagValue(tokens, flags.identifier);
+  const text = parseFlagValue(tokens, flags.text);
+  const role = parseFlagValue(tokens, flags.role);
+  const index = parseIntFlag(tokens, flags.index);
   if (ref === null || label === null || identifier === null || text === null || role === null || index === null) {
     return { ok: false };
   }
@@ -449,7 +546,10 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(pollMs != null ? { pollMs } : {}),
       }, { androidAsked: { laneId, action: "settle" }, failOnOkFalse: true });
     }
-    if (verb === "tap") {
+    // A tap naming an element is `tap-element`; one that also has a point is refused by the full CLI.
+    const tapsElement = verb === "tap-element"
+      || (apple && verb === "tap" && Object.values(APPLE_QUERY_FLAGS).flat().some((flag) => rest.includes(flag)));
+    if (verb === "tap" && !tapsElement) {
       const flagX = parseNumFlag(rest, ["--x"]);
       const flagY = parseNumFlag(rest, ["--y"]);
       const count = parseIntFlag(rest, ["--count"]);
@@ -471,13 +571,13 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(!apple ? { androidAsked: { laneId, action: "tap", x, y } } : {}),
       });
     }
-    if (verb === "tap-element") {
+    if (tapsElement) {
       const holdMs = parseIntFlag(rest, ["--hold-ms"]);
       const count = parseIntFlag(rest, ["--count"]);
       if (holdMs === null || count === null) return null;
       if (count != null && (count < 1 || count > 3)) return null;
       if (holdMs != null && count != null && count > 1) return null;
-      const q = parseMobileQuery(rest);
+      const q = parseMobileQuery(rest, apple);
       if (!q.ok || rest.length) return null;
       return mobile("tapElement", { query: q.query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) }, {
         appleActionVerb: "tap",
@@ -486,7 +586,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     }
     if (verb === "fill-element") {
       const noFocus = takeBoolFlag(rest, ["--no-focus"]);
-      const q = parseMobileQuery(rest);
+      const q = parseMobileQuery(rest, apple);
       if (!q.ok) return null;
       const explicitVal = parseFlagValue(rest, ["--value", "--input-text"], true);
       if (explicitVal === null) return null;
@@ -550,7 +650,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "scroll-to") {
       const maxSteps = parseIntFlag(rest, ["--max-scrolls", "--max-steps"]);
       if (maxSteps === null) return null;
-      const q = parseMobileQuery(rest);
+      const q = parseMobileQuery(rest, apple);
       if (!q.ok || rest.length) return null;
       return mobile("scrollToElement", {
         query: q.query,
@@ -614,6 +714,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (isBrowser && verb === "open") {
       const background = takeBoolFlag(rest, ["--background", "--bg"]);
       const newTab = takeBoolFlag(rest, ["--new-tab"]);
+      const keepRendering = takeBoolFlag(rest, ["--keep-rendering"]);
       const activeTab = takeBoolFlag(rest, ["--active-tab", "--current-tab", "--same-tab"]);
       const showPanel = takeBoolFlag(rest, ["--panel", "--show-panel", "--reveal-panel"]);
       const hidePanel = takeBoolFlag(rest, ["--no-panel", "--hidden"]);
@@ -628,6 +729,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(newTab ? { newTab: true } : {}),
         ...(background || (!activeTab && !showPanel) ? { activate: false } : {}),
         ...(background ? { background: true } : {}),
+        ...(keepRendering ? { keepRendering: true } : {}),
         ...(autoReuseOwnedTab ? { reuseOwnedTab: true } : {}),
         openPanel: background ? false : showPanel,
       });
@@ -739,21 +841,25 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       });
     }
     if (verb === "scroll") {
-      const target = isBrowser ? parseWebTarget(rest) : { ok: true as const, target: {} };
+      const target = parseWebTarget(rest);
       if (!target.ok) return null;
       const dy = parseNumFlag(rest, ["--dy", "--delta-y"]);
       const dx = parseNumFlag(rest, ["--dx", "--delta-x"]);
-      const down = isBrowser ? parseNumFlag(rest, ["--down"]) : undefined;
-      const up = isBrowser ? parseNumFlag(rest, ["--up"]) : undefined;
-      const right = isBrowser ? parseNumFlag(rest, ["--right"]) : undefined;
-      const left = isBrowser ? parseNumFlag(rest, ["--left"]) : undefined;
+      const down = parseNumFlag(rest, ["--down"]);
+      const up = parseNumFlag(rest, ["--up"]);
+      const right = parseNumFlag(rest, ["--right"]);
+      const left = parseNumFlag(rest, ["--left"]);
       const x = parseNumFlag(rest, ["--x"]);
       const y = parseNumFlag(rest, ["--y"]);
       if ([dy, dx, down, up, right, left, x, y].some((v) => v === null)) return null;
       if ((x == null) !== (y == null) || rest.length) return null;
+      // The full CLI words each refusal: two opposite directions, a point and an element, an endless scroll.
+      if ((down != null && up != null) || (right != null && left != null)) return null;
       const deltaX = dx ?? (right != null ? Math.abs(right) : left != null ? -Math.abs(left) : 0);
       const deltaY = dy ?? (down != null ? Math.abs(down) : up != null ? -Math.abs(up) : 0);
       if (deltaX === 0 && deltaY === 0) return null;
+      if (!isBrowser && ((x != null && Object.keys(target.target).length > 0)
+        || Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_SCROLL_MAX_PX)) return null;
       return emit(isBrowser ? "scroll" : "agentScroll", {
         ...commonAction,
         ...target.target,

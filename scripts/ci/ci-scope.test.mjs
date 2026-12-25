@@ -1,7 +1,6 @@
 // What a pull request may skip. A wrong answer here merges untested code, so
 // these pin the rules that make a skip safe, not today's file lists.
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { test } from "node:test";
 import { JOBS, SUITES, everythingReason, plan } from "./ci-scope.mjs";
 
@@ -64,11 +63,4 @@ test("whatever all checks stand on, and whatever is unknown, runs everything", (
   }
   assert.ok(everythingReason([]));
   assert.equal(everythingReason(["docs/guide.md", "apps/desktop/src/a.ts"]), null);
-});
-
-test("ci.yml gates exactly the jobs the script may skip, each by its own name", () => {
-  const workflow = fs.readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
-  const gated = [...workflow.matchAll(/^  ([\w-]+):\n    needs: (?:scope|\[scope, [\w-]+\])\n    if: \$\{\{ !contains\(fromJSON\(needs\.scope\.outputs\.skip\), '([\w-]+)'\) \}\}$/gm)];
-  for (const [, job, name] of gated) assert.equal(name, job);
-  assert.deepEqual(gated.map(([, job]) => job).sort(), [...Object.keys(JOBS), ...Object.keys(SUITES)].sort());
 });

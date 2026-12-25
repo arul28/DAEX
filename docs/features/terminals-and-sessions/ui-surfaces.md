@@ -21,7 +21,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `WorkKanbanBoard.tsx`, `sessionBoardMoveUi.ts` | The board view and board moves with undo. |
 | `workLaneOrder.ts`, `shared/workSort.ts`, `shared/workGroups.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers, Workstream Group folding/order (`workGroupFolds`, `compareWorkGroupOrder`), shared sort helpers, and chip filters. |
 | `workLaneBranchClusters.ts` | Same-branch lanes grouped in a dashed cluster. |
-| `useWorkLaneContextMenu.tsx`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, Manage lane, delete progress. |
+| `useWorkLaneContextMenu.tsx`, `useWorkLaneMenuGroups.ts`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, checkout routing, Manage lane, delete progress. |
 | `SessionContextMenu.tsx`, `SessionInfoPopover.tsx`, `LaneActionsSubmenu.tsx`, `AutoHandoffModal.tsx` | Row menu, info overlay, lane submenu, auto-handoff rules. |
 | `sessionLifecycleActions.ts`, `renderer/lib/sessionStatusChange.ts` | Snooze/settle actions and the Change status rules. |
 | `LaneMachineMarker.tsx`, `LanePrBadge.tsx`, `useLanePrs.ts` | Machine and cloud marks; PR badge; lane→PR map ([PRs](../pull-requests/README.md#which-machine-answers-a-pr-read)). |
@@ -400,6 +400,13 @@ Compact 8–10 top-level rows with at most two submenu levels.
   **Workstream group ▸**, **Lane ▸** (top-level), **Notifications ▸**,
   **Session ▸** (Hand off section, Fallback chain…, parent reporting, Pop out,
   Open in web, Copy ▸, Archive / Restart), then the destructive block.
+
+The **Lane ▸** submenu and foreign lane headers share the same actions for
+the selected checkout. **Pin lane** affects the lane, while **Pin** in the
+parent menu affects the thread. Color usage, emoji changes and branch renames
+follow the lane's machine and checkout, even when another computer owns the
+active tab. Cloud computer removal and lane deletion appear together at the
+bottom. A session on an offline machine keeps its web and copy actions.
 
 **Change status** offers Working, Needs you, Done, snooze presets and
 Unsettle / Keep active. Columns call `session.moveOnBoard` through

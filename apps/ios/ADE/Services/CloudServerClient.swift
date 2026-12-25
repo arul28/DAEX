@@ -381,11 +381,15 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// nothing of one (`saysWorkGroup`): an older computer or server.
   var workGroup: SessionWorkGroup?
   var saysWorkGroup: Bool
+  /// The chat's Lead role, so it stays a Lead at rest. Nil for none, and when
+  /// the row says nothing of one (`saysLead`): an older computer or server.
+  let lead: SessionLeadConfig?
+  let saysLead: Bool
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil, workGroup
+    case pinned, snoozedUntil, workGroup, lead
   }
 
   init(from decoder: Decoder) throws {
@@ -417,6 +421,9 @@ struct CloudSavedChatRow: Decodable, Equatable {
     snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
     workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
     saysWorkGroup = c.contains(.workGroup)
+    lead = c.lenient(SessionLeadConfig.self, forKey: .lead)
+    // A role this version can't read says nothing: it is not "no Lead".
+    saysLead = lead != nil || ((try? c.decodeNil(forKey: .lead)) ?? false)
   }
 }
 
@@ -1582,7 +1589,7 @@ struct CloudServerFree: Decodable, Equatable {
 
 /// The agent's size request a move answers, as the move's record keeps it:
 /// the card's id, the asking chat, and that chat's pin
-/// (`SyncService.cloudTierRequestChatPin`).
+/// (`SyncService.cloudTierRequestChat`).
 struct CloudMoveChatRequest {
   let requestId: String
   let chatSessionId: String
@@ -1608,11 +1615,17 @@ struct CloudServerMove: Decodable, Equatable, Identifiable {
   let step: String?
   let createdAt: Double?
   let updatedAt: Double?
+  /// The account machine keys of the old computer and the new one (nil until that one signed in).
+  let sourceMachineKey: String?
+  let targetMachineKey: String?
+  /// Whether the server still takes a cancel; nil when it didn't say.
+  let cancellable: Bool?
 
   var id: String { moveId }
 
   private enum CodingKeys: String, CodingKey {
     case moveId, sourceInstanceId, sourceName, targetInstanceId, to, sizeId, shapeId, state, message, approvalUrl, error, sourceDeleted, step, createdAt, updatedAt
+    case sourceMachineKey, targetMachineKey, cancellable
   }
 
   init(from decoder: Decoder) throws {
@@ -1632,6 +1645,9 @@ struct CloudServerMove: Decodable, Equatable, Identifiable {
     step = c.lenient(String.self, forKey: .step)
     createdAt = c.lenient(Double.self, forKey: .createdAt)
     updatedAt = c.lenient(Double.self, forKey: .updatedAt)
+    sourceMachineKey = c.lenient(String.self, forKey: .sourceMachineKey).flatMap { nonEmptyTrimmed($0) }
+    targetMachineKey = c.lenient(String.self, forKey: .targetMachineKey).flatMap { nonEmptyTrimmed($0) }
+    cancellable = c.lenient(Bool.self, forKey: .cancellable)
   }
 
   /// Done, failed or cancelled: nothing more happens to it.
@@ -1645,10 +1661,12 @@ struct CloudServerMove: Decodable, Equatable, Identifiable {
   var keptTargetId: String? { state == "failed" && isSettled && sourceDeleted == true ? targetInstanceId : nil }
   /// It failed with no new computer to go on to.
   var failedForGood: Bool { state == "failed" && isSettled && keptTargetId == nil }
+  /// It ended on the new computer: done, or failed with only that one left.
+  var landed: Bool { state == "done" || keptTargetId != nil }
   /// The key of the size it moves to (`cloudSizeKey`).
   var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
   /// The server still lets the person cancel it: its copy hasn't started.
-  var canCancel: Bool { state == "making" || state == "joining" || state == "needs_approval" }
+  var canCancel: Bool { cancellable ?? (state == "making" || state == "joining" || state == "needs_approval") }
   /// The approval page, when the new computer waits for the person.
   var approval: URL? {
     guard state == "needs_approval", let approvalUrl, let url = URL(string: approvalUrl),
@@ -1660,6 +1678,50 @@ struct CloudServerMove: Decodable, Equatable, Identifiable {
   var kindWords: String { toFull ? "a full computer" : "a standard computer" }
   /// Whether it moves this computer, from it or onto it.
   func involves(_ instanceId: String) -> Bool { sourceInstanceId == instanceId || targetInstanceId == instanceId }
+}
+
+/// The move a computer is part of (from it or onto it): one that isn't settled first, else the newest.
+func cloudMove(of instanceId: String, in moves: some Sequence<CloudServerMove>) -> CloudServerMove? {
+  let mine = moves.filter { $0.involves(instanceId) }
+    .sorted { ($0.createdAt ?? 0, $0.moveId) > ($1.createdAt ?? 0, $1.moveId) }
+  return mine.first { !$0.isSettled } ?? mine.first
+}
+
+/// Where the asking chat is before its computer changes (`SyncService.cloudTierRequestChat`).
+struct CloudTierRequestChat: Equatable {
+  /// Its DAEX Cloud computer's account machine key.
+  let machineKey: String
+  /// Empty for a personal chat: its machine finds it by its id alone.
+  let projectId: String
+  let rootPath: String
+  /// The chat as a move's record keeps it; nil where it can't be named so, like a personal chat.
+  let pin: [String: String]?
+}
+
+/// The asking chat once its own computer moved: it went along, so from the move's end on it is
+/// reached on the new computer, never the deleted one (desktop's `cloudTierRequestChatMachineKey`).
+struct CloudTierRequestMovedChat: Equatable {
+  private let targetMachineKey: String?
+  private let targetInstanceId: String?
+  let projectId: String
+  let rootPath: String
+
+  /// `sourceKey` is the old computer's own machine key, for a move's record without one. Nil while the
+  /// move runs or settles, when the old computer stays, and for a chat on another computer.
+  init?(_ move: CloudServerMove, sourceKey: String?, chat: CloudTierRequestChat?) {
+    guard move.landed, let chat else { return nil }
+    let chatKey = chat.machineKey.lowercased()
+    guard chatKey == (move.sourceMachineKey ?? sourceKey)?.lowercased() || chatKey == move.targetMachineKey?.lowercased() else { return nil }
+    targetMachineKey = move.targetMachineKey
+    targetInstanceId = move.targetInstanceId
+    projectId = chat.projectId
+    rootPath = chat.rootPath
+  }
+
+  /// The new computer's account machine key: the move's, else its row's in the account's computers.
+  func machineKey(in computers: [CloudServerInstance]) -> String? {
+    targetMachineKey ?? computers.first { $0.id == targetInstanceId }?.machineKey
+  }
 }
 
 /// How the change an agent asked for ended, as its chat is told
@@ -2018,8 +2080,9 @@ extension CloudServerClient {
   /// the computer restarts at the new CPU and memory. A computer that was
   /// awake and comes back asleep is woken, as the desktop's wait does. A
   /// change to the other kind (standard ↔ full) is a move to a new computer
-  /// (`startMove`), never this.
-  func changeSize(instanceId: String, to tier: CloudPhoneTier) async -> CloudComputerOutcome {
+  /// (`startMove`), never this. `fromKey` is the size a request says it has,
+  /// for a computer whose row names no kind (`cloudSizeKindNow`).
+  func changeSize(instanceId: String, to tier: CloudPhoneTier, fromKey: String? = nil) async -> CloudComputerOutcome {
     func fail(_ message: String) -> CloudComputerOutcome { CloudComputerOutcome(ok: false, message: message) }
     let box: CloudServerInstance
     do {
@@ -2029,9 +2092,10 @@ extension CloudServerClient {
     } catch {
       return fail(cloudServerFailureMessage(error))
     }
-    guard (box.type == "vm" ? "vm" : "default") == tier.type else {
-      return fail(cloudPhoneKindChangeReason(to: tier))
+    guard !box.isMac, let kind = cloudSizeKindNow(computerType: box.type, fromKey: fromKey) else {
+      return fail(box.isMac ? CloudMacWords.unsupportedSentence("resize") : cloudUnknownKindSentence)
     }
+    guard kind == tier.kind else { return fail(cloudPhoneKindChangeReason(to: tier)) }
     guard let current = box.resources, current.cpu > 0, current.memory > 0 else {
       return fail("\(Brand.cloudName) didn't say how big this computer is, so \(Brand.name) can't resize it.")
     }

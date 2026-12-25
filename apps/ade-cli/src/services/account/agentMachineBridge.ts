@@ -248,6 +248,12 @@ export function machineCallStartsComputer(method: string, params: Record<string,
     const action = text(toolArgs.action);
     // A person watching a tool keeps an awake computer awake; it never starts one.
     if (isStillWatchingCall(domain, action)) return false;
+    // Watching an existing terminal on another machine never starts a sleeping
+    // computer (if asleep, the shell is not running). Only `--command` starts work.
+    if (domain === "terminal" && action === "watch") {
+      const actionArgs = isRecord(toolArgs.args) ? toolArgs.args : {};
+      return typeof actionArgs.command === "string" && actionArgs.command.trim().length > 0;
+    }
     return cloudRemoteUseKind(domain, action, toolArgs.args) === "work";
   }
   if (name === "work_copy_file") return true;
@@ -835,7 +841,8 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       || domain === "android_emulator"
       || domain === "mac_desktop"
       || domain === "app_control"
-      || (domain === "pty" && args.action === "create");
+      || (domain === "pty" && args.action === "create")
+      || (domain === "terminal" && (args.action === "watch" || args.action === "unwatch" || args.action === "listWatches"));
   };
 
   /** `domain.action` for an action, else the method. */
@@ -884,6 +891,16 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     if (!acquired) throw new MachineOfflineError(machineName(selected), lastSeen(selected));
     attempt.asleep = false;
     const { machine, entry } = acquired;
+    if (
+      method === "ade/actions/call"
+      && params.name === "run_ade_action"
+      && isRecord(params.arguments)
+      && params.arguments.domain === "terminal"
+      && params.arguments.action === "watch"
+      && entry.capabilities?.remoteTerminalWatch !== true
+    ) {
+      throw new Error(`Update ${BRAND.NAME} on ${machineName(machine)} to watch its terminals from another computer.`);
+    }
     const setUpThere = async (url: string, cloneDir?: string, name?: string) => {
       const origin = peerGitRemoteIdentity(url);
       if (!origin) throw new Error("Choose a GitHub or DAEX private repository.");
@@ -1001,9 +1018,10 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     }
     params[REMOTE_CALLER_PARAM] = {
       ...callerClaim,
-      // Only on a request that starts the caller's own child: the target keeps
-      // it with that child and hands it back with every report.
+      // Only on a request that starts the caller's own child or remote terminal
+      // watch: the target keeps it and hands it back with every wake.
       ...(input.caller.wakeToken ? { wakeToken: input.caller.wakeToken } : {}),
+      ...(input.caller.grantId ? { grantId: input.caller.grantId } : {}),
     } satisfies RemoteCallerClaim;
 
     const { label } = attempt;
@@ -1147,9 +1165,13 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       throw error;
     }
     const wakePayload = isRecord(payload) && isRecord(payload.wake) ? payload.wake : null;
+    const terminalWatchPayload = isRecord(payload) && isRecord(payload.terminalWatch) ? payload.terminalWatch : null;
     // A peer, parent-stopped quiet completion, or awaiting-user notice never
     // wakes the parent chat, so it must not start a sleeping DAEX Cloud computer either.
-    const mayWake = !(wakePayload?.spawnKind === "peer" || wakePayload?.routeQuietly === true || wakePayload?.notice === "awaiting_user");
+    // For remote terminal watches, only final wakes and `--match` wakes may start a sleeping Cloud caller.
+    const mayWake = terminalWatchPayload
+      ? terminalWatchPayload.mayWakeCloud === true
+      : !(wakePayload?.spawnKind === "peer" || wakePayload?.routeQuietly === true || wakePayload?.notice === "awaiting_user");
     attempt.machine ??= selected;
     attempt.mayWake = mayWake;
     const acquired = await acquireWaking(selected, {

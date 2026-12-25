@@ -147,7 +147,7 @@ vi.mock("./pairedRemoteConnector", async () => {
               agentRemoteCallers: true,
               agentCloneDestination: true,
               ...(target.externalWakeNotices ? { externalWakeNotices: true } : {}),
-              ...(olderBrain ? {} : { expectedRepositoryCheck: true }),
+              ...(olderBrain ? {} : { expectedRepositoryCheck: true, remoteTerminalWatch: true }),
             },
           };
         }
@@ -711,5 +711,75 @@ describe("agent machine bridge", () => {
     })).toBe("failed");
     expect(wakeForUse).not.toHaveBeenCalled();
     expect(target.received.filter((entry) => entry.method === "machines.deliverWake")).toHaveLength(0);
+  });
+
+  it("gates remote terminal watches by capability, never wakes sleeping cloud targets for watch/unwatch/listWatches, and honors mayWakeCloud on wakes", async () => {
+    const { REMOTE_CALLER_PARAM } = await import("../../../../desktop/src/shared/runtimeClientNames");
+    const { createAgentMachineBridge, machineCallStartsComputer } = await import("./agentMachineBridge");
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "watch", args: { terminalId: "term-1" } },
+    })).toBe(false);
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "watch", args: { command: "npm test" } },
+    })).toBe(true);
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "unwatch", args: { watchId: "w-1" } },
+    })).toBe(false);
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "listWatches", args: {} },
+    })).toBe(false);
+
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    // Target without `remoteTerminalWatch` capability refuses with an upgrade hint.
+    await expect(bridge.call({
+      machine: "Old brain",
+      scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "terminal", action: "watch", args: { terminalId: "term-1" } } },
+      caller: { chatSessionId: "chat-1", wakeToken: "tok-1", grantId: "grant-1" },
+      wake: false,
+    })).rejects.toThrow(/Update DAEX on Old brain/);
+
+    // Target with `remoteTerminalWatch` receives grantId + wakeToken in the remote caller claim.
+    target.received.length = 0;
+    await bridge.call({
+      machine: "New brain",
+      scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "terminal", action: "watch", args: { terminalId: "term-1" } } },
+      caller: { chatSessionId: "chat-1", wakeToken: "tok-1", grantId: "grant-1" },
+      wake: false,
+    });
+    const sent = target.received.find((entry) => entry.method === "ade/actions/call" && entry.params.name === "run_ade_action");
+    expect(sent?.params[REMOTE_CALLER_PARAM]).toEqual(expect.objectContaining({
+      chatSessionId: "chat-1",
+      wakeToken: "tok-1",
+      grantId: "grant-1",
+    }));
+
+    // Cloud wake gating on remote terminal watch wakes: mayWakeCloud=false never wakes, mayWakeCloud=true wakes.
+    delete target.cloud.wokeAt["machine-cloud"];
+    target.cloud.upAfterMs["machine-cloud"] = 0;
+    const wakeForUse = vi.fn(async (machine: { machineKey: string }) => {
+      target.cloud.wokeAt[machine.machineKey] = Date.now();
+      return true;
+    });
+    const cloudBridge = createAgentMachineBridge({ appVersion: "test", wakeForUse });
+    target.received.length = 0;
+    expect(await cloudBridge.deliverWake("machine-cloud", {
+      wakeToken: "tok-1",
+      terminalWatch: { version: 1, grantId: "g1", watchId: "w1", seq: 1, terminalId: "t1", finalReason: null, mayWakeCloud: false },
+    })).toBe("failed");
+    expect(wakeForUse).not.toHaveBeenCalled();
+
+    expect(await cloudBridge.deliverWake("machine-cloud", {
+      wakeToken: "tok-1",
+      terminalWatch: { version: 1, grantId: "g1", watchId: "w1", seq: 2, terminalId: "t1", finalReason: "terminal_exited", mayWakeCloud: true },
+    })).toBe("delivered");
+    expect(wakeForUse).toHaveBeenCalledWith(expect.objectContaining({ machineKey: "machine-cloud" }));
   });
 });

@@ -64,7 +64,8 @@ here or memory):
   one credit an hour; Large and X-Large use more an hour
   (`sizes[].hoursRate`), Small none. Credits are spent only while a computer
   is awake.
-- No plan limits disk: each size has its own disk maximum.
+- Disk: each size has its own maximum. On Free, all the account's cloud
+  computers together hold up to 60 GB; paid plans have no such limit.
 - Outside agents (DAEX MCP apps) may use DAEX Cloud on paid plans only.
 - On some accounts, the DAEX Cloud iPhone: an iOS Simulator any machine uses,
   paid from the same credits (section 6). Only when `iphone` is in the status.
@@ -256,9 +257,10 @@ Recently deleted when it wakes. Each asks the person like a new lane when it use
 On a lane's Linux cloud computer that needs more disk (a build, an emulator, a
 big install), grow it yourself: `daex cloud resize --free <GB> --reason "<why>"`
 (or `--disk <GB>` for a size). It grows with no card, unattended chats too, up
-to its size's disk maximum; no plan limits disk and it costs nothing more. At
-the size's maximum the answer names it: ask for a bigger size with
-`daex cloud resize --request`. The grow restarts the computer: the
+to its size's disk maximum (and Free's 60 GB for the account), and it costs
+nothing more. At the size's maximum the answer names it: ask for a bigger size with
+`daex cloud resize --request`. At Free's limit a bigger size doesn't help: free
+space, or propose cleanup (`daex cloud lanes --stale`). The grow restarts the computer: the
 command waits, and DAEX continues your chat after the restart with a note that
 the disk grew. Never ask the person to grow it instead.
 On a lane's cloud computer with a full disk, `daex actions run cloud.clear_caches`

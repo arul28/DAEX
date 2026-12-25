@@ -149,6 +149,7 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, jsonWithEta
 import {
   AWAKE_COMPUTER_CAP,
   CLOUD_PLANS,
+  DISK_ON_CREATE_GB,
   DISK_STEP_GB,
   LEGACY_SIZE_MESSAGE,
   SMALL_NO_CARDS_RATE_MILLI,
@@ -178,6 +179,7 @@ import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
+  accountDiskLimitOf,
   boughtPlanIdOf,
   cloudOffers,
   computerLimitOf,
@@ -186,6 +188,8 @@ import {
   hasNoFreePlan,
   isCompAccount,
   limitsPlanIdOf,
+  planDiskGb,
+  planDiskSql,
   planIdOf,
   logCloud,
   nameMachineAfterComputerStatement,
@@ -542,6 +546,30 @@ function growRefusal(size: CloudSize, diskGb: number): Refused | null {
 function holdRefusal(source: Pick<ComputerRow, "type" | "cpu" | "memory_gb">, size: CloudSize, diskGb: number): Refused | null {
   if (diskGb <= size.diskMaxGb || keepsItsDisk(source, size)) return null;
   return diskRefusal("disk_limit", `This computer's disk is ${diskGb} GB, more than a ${size.label} computer holds (${size.diskMaxGb} GB). Pick a bigger size.`, "tier_limit", "tier_limit");
+}
+
+/**
+ * Past the disk the Free plan has for all of an account's computers together
+ * (`accountDiskLimitOf`). `diskGb` is what a new computer would hold, or what
+ * `computerId` would after its grow. A move is not asked: it replaces its
+ * computer's disk. Nor is a Mac: its drive is outside the plan's disk. The
+ * paid plans have their own sentence, which the iPhone leaves out (App Store
+ * 3.1.1, `cloudPhoneWords`).
+ */
+async function planDiskRefusal(env: CloudEnv, account: AccountRow, diskGb: number, computerId = ""): Promise<Refused | null> {
+  const limitGb = accountDiskLimitOf(account);
+  if (limitGb == null) return null;
+  const totalGb = await planDiskGb(env, account.user_id, computerId) + diskGb;
+  if (totalGb <= limitGb) return null;
+  logCloud("cloud.plan_disk_reached", { userId: account.user_id, limitGb, totalGb });
+  return diskRefusal("disk_limit", `The Free plan has ${limitGb} GB of disk for all your cloud computers together, and this would take ${totalGb} GB. Free up or delete a cloud computer you don't use. Paid plans have no such limit.`, "plan_disk", "plan_disk");
+}
+
+/** `planDiskRefusal`'s rule inside the write that takes the disk, so two requests at once can't both take the last of it. */
+function planDiskGuard(account: AccountRow, diskGb: number, computerId = ""): { sql: string; binds: unknown[] } {
+  const limitGb = accountDiskLimitOf(account);
+  return limitGb == null ? { sql: "", binds: [] }
+    : { sql: `and ${planDiskSql} + ? <= ?`, binds: [account.user_id, computerId, diskGb, limitGb] };
 }
 
 /** A shape kept only for the computers that run at it (`isLegacySize`): this one doesn't, so it can't change to it. */
@@ -1007,6 +1035,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   size: CloudSize;
   diskGb: number;
   moveFromInstanceId: string | null;
+  /** A move that replaces its source's disk, so it adds none (`planDiskRefusal`). A move off a Mac does: a Mac's drive isn't the plan's. */
+  replacesDisk?: boolean;
   /** The move is a server's own (`moves.ts`): the live job on the source is this move. */
   serverMove?: boolean;
   name: string | null;
@@ -1066,6 +1096,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       binds: [args.moveFromInstanceId, deleteClaimCutoff(args.now)],
     }
     : { sql: "", binds: [] };
+  const addsDisk = !args.replacesDisk && args.size.type !== "mac";
+  const diskGuard = addsDisk ? planDiskGuard(account, args.diskGb) : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -1079,6 +1111,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       ${botGuard.sql}
       ${runnerGuard.sql}
       ${proofGuard.sql}
+      ${diskGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
     args.templateVersion, args.name, args.now, args.now, args.now, args.moveFromInstanceId, args.channel,
@@ -1093,6 +1126,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     ...botGuard.binds,
     ...runnerGuard.binds,
     ...proofGuard.binds,
+    ...diskGuard.binds,
   );
   // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
   const batchStatements: D1PreparedStatement[] = [insert];
@@ -1150,6 +1184,10 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (await accountComputerCount(env, account.user_id, args.now, args.moveFromInstanceId, hideMacs) >= computerLimitOf(account)) {
     return { ok: false, ...await computerLimitRefusal(env, account, args.now) };
   }
+  const overDisk = addsDisk ? await planDiskRefusal(env, account, args.diskGb) : null;
+  if (overDisk) return { ok: false, ...overDisk };
+  // A create that lost a race for room somebody gave back since: the next try can take it.
+  if (args.moveFromInstanceId == null) return { ok: false, response: cantMakeComputer(), refusal: null };
   // What's left: the computer to move started a resize, an update, a delete or another move meanwhile.
   const source = args.moveFromInstanceId ? await ownedComputer(env, account.user_id, args.moveFromInstanceId) : null;
   const response = (source?.idle_deleting_at ?? 0) >= deleteClaimCutoff(args.now) ? computerDeleting(source!) : source && isUpdateOrRollbackInFlight(source) ? fail("update_in_progress", new CloudUpdateInProgressError().message, 409)
@@ -1162,6 +1200,12 @@ const FIRST_PROOF_TAKEN_SQL = `(exists (select 1 from cloud_ad_proofs where user
   or exists (select 1 from cloud_computers where user_id = ? and deleted_at is null and ad_first_proof is not null
     and case when json_valid(ad_first_proof) then json_extract(ad_first_proof, '$[1]') end = ?))`;
 const firstProofTakenBinds = (userId: string, messageId: string): string[] => [userId, ...messageTurnIds(messageId), userId, messageId];
+
+/** A create's env without what says it starts from a repository snapshot: the snapshot didn't fit or didn't work. */
+function withoutSnapshotEnv(env: Record<string, string>): Record<string, string> {
+  const { [CLOUD_SNAPSHOT_ENV.used]: _used, [CLOUD_SNAPSHOT_ENV.commitSha]: _commit, [CLOUD_SNAPSHOT_ENV.lockfileFingerprint]: _lockfile, ...rest } = env;
+  return rest;
+}
 
 async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
   await env.DB.batch([
@@ -1633,16 +1677,20 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
 
   // A move carries the old computer's disk; a plain create starts at the smallest, or at its repository's setup disk.
   // A Mac's drive is its own fixed size (`CLOUD_MAC_SHAPE`), outside the plan's disk.
-  let diskGb = size.type === "mac" ? size.diskMaxGb : setupStartDiskGb(size, extras.setupDiskGb);
-  const repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= size.diskMaxGb
+  // A head start (the setup disk, a snapshot) stays inside the room the Free plan has left, so it never refuses a create.
+  const planDiskLimitGb = isMove || size.type === "mac" ? null : accountDiskLimitOf(account);
+  const startsWithin = { diskMaxGb: planDiskLimitGb == null ? size.diskMaxGb : Math.min(size.diskMaxGb, planDiskLimitGb - await planDiskGb(env, userId)) };
+  let diskGb = size.type === "mac" ? size.diskMaxGb : setupStartDiskGb(startsWithin, extras.setupDiskGb);
+  let repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= startsWithin.diskMaxGb
     ? extras.repoSnapshot
     : null;
   if (repoSnapshot) {
-    const snapshotDiskGb = snapshotStartDiskGb(size, repoSnapshot);
+    const snapshotDiskGb = snapshotStartDiskGb(startsWithin, repoSnapshot);
     if (snapshotDiskGb > diskGb) diskGb = snapshotDiskGb;
   }
   let recordedTemplateVersion = repoSnapshot ? repoSnapshot.baseTemplateVersion : templateVersion;
   let moveFromInstanceId: string | null = null;
+  let replacesDisk = false;
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
@@ -1675,6 +1723,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // Smaller than the source's only for a server move, which checked that the files fit.
     diskGb = extras.moveDiskGb ?? source.disk_gb;
     moveFromInstanceId = source.instance_id;
+    replacesDisk = source.type !== "mac";
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
     if (source.bot_id) {
@@ -1694,7 +1743,15 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, serverMove: isMove && !extras.clientRequest, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
+  const reserve = () => reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, replacesDisk, serverMove: isMove && !extras.clientRequest, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
+  let reservation = await reserve();
+  if (!reservation.ok && "refusal" in reservation && reservation.refusal === "plan_disk" && !isMove && diskGb > DISK_ON_CREATE_GB) {
+    // Another request took some of the room since it was read: no head start, rather than no computer.
+    diskGb = DISK_ON_CREATE_GB;
+    repoSnapshot = null;
+    recordedTemplateVersion = templateVersion;
+    reservation = await reserve();
+  }
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now, waitUntil) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1712,7 +1769,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   try {
     let usedSnapshot = Boolean(repoSnapshot);
     let instance: CloudInstance | null = null;
-    let createEnv = clientEnv;
+    let createEnv = repoSnapshot ? clientEnv : withoutSnapshotEnv(clientEnv);
     if (repoSnapshot) {
       try {
         instance = await provider.createInstance({
@@ -1740,10 +1797,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
         }
         usedSnapshot = false;
         recordedTemplateVersion = templateVersion;
-        createEnv = { ...clientEnv };
-        delete createEnv[CLOUD_SNAPSHOT_ENV.used];
-        delete createEnv[CLOUD_SNAPSHOT_ENV.commitSha];
-        delete createEnv[CLOUD_SNAPSHOT_ENV.lockfileFingerprint];
+        createEnv = withoutSnapshotEnv(clientEnv);
         if (recordedTemplateVersion !== repoSnapshot.baseTemplateVersion) {
           await env.DB.prepare("update cloud_computers set template_version = ? where instance_id = ?")
             .bind(recordedTemplateVersion, reservation.pendingId).run().catch((err) => {
@@ -1888,7 +1942,8 @@ async function planFork(
   if (requestedDisk < computer.disk_gb) return no(badRequest("A copy's disk can't be smaller than the original's."));
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
   // A copy holds the whole disk of its original, one over today's cap too; it never starts any bigger than that.
-  const tooBig = requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk);
+  const tooBig = (requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk))
+    ?? (size.type === "mac" ? null : await planDiskRefusal(env, account, requestedDisk));
   if (tooBig) return no(refuse(tooBig));
   return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
@@ -2101,7 +2156,6 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     if (isMeteredStatus(computer.status) && body.computerIdle !== true) {
       return fail("computer_busy", "A disk can only grow while the computer is idle.", 409);
     }
-    // There is no account-wide disk (Pricing v2): only this size's own maximum, checked above.
     // Already this size on the row: a retry, whose room is already held.
     if (nextDisk !== computer.disk_gb && await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantGrowDisk(), refusal: "owner_limit" });
   } else {
@@ -2113,18 +2167,28 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   // above refuses it, and one that begins from here on is refused by it. One resize runs at a time: another waits for
   // this one's end, or tries again over it once it ended with no answer. A request that died is settled by `cron.ts`.
   const before = { diskGb: computer.disk_gb, reservedAt: computer.disk_reserved_at ?? null, confirmedGb: computer.disk_confirmed_gb ?? null };
-  const claimedDisk = nextDisk === currentDisk ? before.diskGb : nextDisk;
+  // Not under a bigger unanswered grow this one follows: a refusal gives that one's disk back (`releaseReservation`).
+  const claimedDisk = nextDisk === currentDisk ? before.diskGb : Math.max(nextDisk, before.diskGb);
+  // Not a retry of a grow already on the row: its room is held.
+  const addsDisk = nextDisk !== currentDisk && nextDisk > before.diskGb;
+  const diskGuard = addsDisk ? planDiskGuard(account, nextDisk, computer.instance_id) : { sql: "", binds: [] };
   const claimed = await env.DB.prepare(`
     update cloud_computers set disk_gb = ?, disk_reserved_at = ?, disk_confirmed_gb = coalesce(disk_confirmed_gb, disk_gb)
     where instance_id = ? and deleted_at is null and disk_gb = ? and disk_reserved_at is ? and ${notDeletingSql("cloud_computers")} and ${freeOfJobs}
       and (disk_reserved_at is null or exists (select 1 from cloud_power_log pl
         where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}' and pl.created_at = cloud_computers.disk_reserved_at))
-  `).bind(claimedDisk, now, computer.instance_id, before.diskGb, before.reservedAt, deleteClaimCutoff(now)).run();
+      ${diskGuard.sql}
+  `).bind(claimedDisk, now, computer.instance_id, before.diskGb, before.reservedAt, deleteClaimCutoff(now), ...diskGuard.binds).run();
   if (claimed.meta.changes !== 1) {
     const since = await ownedComputer(env, computer.user_id, computer.instance_id);
     if (!since) return notFound();
     if ((since.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return computerDeleting(since);
-    return await inJob() ?? (since.disk_reserved_at != null ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : diskChanged());
+    const busy = await inJob();
+    if (busy) return busy;
+    // Before the resize on its way: waiting for that one makes no room.
+    const overDisk = addsDisk ? await planDiskRefusal(env, account, nextDisk, computer.instance_id) : null;
+    if (overDisk) return refuse(overDisk);
+    return since.disk_reserved_at != null ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : diskChanged();
   }
 
   const resize: { cpu: number; memory: number; disk?: number } = { cpu: size.cpu, memory: size.memoryGb };
@@ -3639,7 +3703,10 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     gitCheck: (origin) => serverGitCheck(env, authorization, origin, userId),
     // A new launch makes a computer: the owner's kill switch and the hourly limit (never a replay of one).
     refuseNewLaunch: () => newWorkRefusal(env, userId, "launch", ctx.now, ctx.waitUntil),
-    computerLimitRefusal: async () => (await computerLimitCheck(env, await loadAccount(env, userId, ctx.now), ctx.now))?.response ?? null,
+    planLimitRefusal: async (isMac) => {
+      const account = await loadAccount(env, userId, ctx.now);
+      return (await computerLimitCheck(env, account, ctx.now) ?? (isMac ? null : await planDiskRefusal(env, account, DISK_ON_CREATE_GB)))?.response ?? null;
+    },
     onProgress: (record) => noteAutomationLaunchProgress(env, record, { now: ctx.now }),
     waitUntil: ctx.waitUntil,
     onSnapshotReadyToBuild: async (args) => {

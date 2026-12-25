@@ -64,6 +64,7 @@ import {
   compareMobileVersionBuild,
   parseMobileMinimum,
 } from "./release-tools/check-ios-minimum.mjs";
+import { JOBS, SUITES } from "./ci/ci-scope.mjs";
 import { readIntegerConstant } from "./release-tools/release-manifest.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1206,6 +1207,21 @@ export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/**
+ * ci.yml must gate exactly the jobs ci-scope.mjs may skip, each by its own
+ * name: a wrong name would skip a job for another job's reason.
+ */
+export function checkCiScopeGates(root = DEFAULT_ROOT) {
+  const file = path.join(root, ".github/workflows/ci.yml");
+  if (!fs.existsSync(file)) return [];
+  const gate = /^ {2}([\w-]+):\r?\n {4}needs: (?:scope|\[scope, [\w-]+\])\r?\n {4}if: \$\{\{ !contains\(fromJSON\(needs\.scope\.outputs\.skip\), '([\w-]+)'\) \}\}\r?$/gm;
+  const gated = new Map([...fs.readFileSync(file, "utf8").matchAll(gate)].map(([, job, name]) => [job, name]));
+  const skippable = new Set([...Object.keys(JOBS), ...Object.keys(SUITES)]);
+  return [...new Set([...gated.keys(), ...skippable])]
+    .filter((job) => !skippable.has(job) || gated.get(job) !== job)
+    .map((job) => `.github/workflows/ci.yml: job \`${job}\` must wait for scope and skip by its own name, and be listed in scripts/ci/ci-scope.mjs.`);
+}
+
 const DEVICE_KEY_REFUSAL_IOS_REL = "apps/ios/ADE/Services/SyncService.swift";
 const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts";
 // Fixed here, not read from the app: installed phones keep matching this text.
@@ -1839,6 +1855,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkStrictWorkerBundles(root, { cache }),
     ...checkRendererWorkerErrorHandlers(root, { cache }),
     ...checkSyncFileBlobFields(root),
+    ...checkCiScopeGates(root),
     ...checkDeviceKeyRefusalText(root),
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),

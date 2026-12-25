@@ -4,6 +4,13 @@ import {
   requireEditingFocus,
   viewportMetrics,
   webGeometry,
+  finishWheelScroll,
+  scrollEffect,
+  scrollProbeAnswer,
+  scrollProbeSource,
+  type ScrollProbeAnswer,
+  type ScrollProbeArgs,
+  type ScrollProbePhase,
 } from "./webInput";
 import { base64ImageDimensions } from "../shared/imageDimensions";
 import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
@@ -455,109 +462,6 @@ const EPHEMERAL_IMAGE_JPEG_QUALITY = 72;
 
 /** The isolated world `scroll` checks its container from (shares the DOM, not the page's globals). */
 const BUILT_IN_BROWSER_SCROLL_WORLD_ID = 1_071_151;
-/** How long a wheel gets to start moving its container before the script fallback scrolls it. */
-const SCROLL_WHEEL_SETTLE_MS = 400;
-const SCROLL_WHEEL_POLL_MS = 50;
-
-type ScrollProbeAnswer = {
-  /** A container under the point can scroll in the asked direction. */
-  found: boolean;
-  /** `div#feed.panel`, `document` — what the scroll moved, for the effect line. */
-  label: string | null;
-  /** Pixels the container moved since `begin`. */
-  movedX: number;
-  movedY: number;
-};
-
-/**
- * One step of `scroll`'s check, run in the top frame's isolated world.
- *
- * `begin` picks the container a wheel at the point would scroll, the way
- * Chromium chains it: the element under the point (inside open shadow roots),
- * then each ancestor in the flat tree (slots, shadow hosts), the first that
- * can still scroll in the asked direction, and the document last. `check`
- * reports how far it has moved since. `script` scrolls it directly: the
- * fallback for a wheel that cannot move it (a tab off screen). `end` forgets
- * it. Each scroll keys its container by its own `id`, so two scrolls of one
- * tab that overlap never move each other's container.
- */
-function scrollProbeSource(
-  phase: "begin" | "check" | "script" | "end",
-  args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
-): string {
-  return `(() => {
-  const a = ${JSON.stringify({ phase, ...args })};
-  const probes = globalThis.__daexScrollProbes || (globalThis.__daexScrollProbes = new Map());
-  if (a.phase === "end") { probes.delete(a.id); return null; }
-  const root = document.scrollingElement || document.documentElement;
-  const answer = (found, el) => {
-    const p = probes.get(a.id);
-    const label = !el ? null : el === root ? "document"
-      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
-    return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
-  };
-  if (a.phase === "begin") {
-    // A scroll whose 'end' never ran (its page call failed) must not pile up.
-    if (probes.size > 16) probes.clear();
-    const roomY = (el, h) => (a.dy > 0 && el.scrollTop + h < el.scrollHeight - 1) || (a.dy < 0 && el.scrollTop > 0);
-    const roomX = (el, w) => (a.dx > 0 && el.scrollLeft + w < el.scrollWidth - 1) || (a.dx < 0 && el.scrollLeft > 0);
-    const canScroll = (el) => {
-      if (el === root) return roomY(el, innerHeight) || roomX(el, innerWidth);
-      const s = getComputedStyle(el);
-      return (/(auto|scroll|overlay)/.test(s.overflowY) && roomY(el, el.clientHeight))
-        || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
-    };
-    let target = null;
-    const probeX = a.untargeted ? Math.round(innerWidth / 2) : a.x;
-    const probeY = a.untargeted ? Math.round(innerHeight / 2) : a.y;
-    let hit = document.elementFromPoint(probeX, probeY);
-    // The document answers with the shadow host; the panel under the point
-    // may be inside its (open) shadow root, or one nested in it.
-    for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
-      const inner = hit.shadowRoot.elementFromPoint(probeX, probeY);
-      if (!inner || inner === hit) break;
-      hit = inner;
-    }
-    // Over an embedded frame the wheel scrolls inside it, which this document
-    // cannot see: report nothing to scroll here, so no fallback moves the outer page.
-    if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
-      probes.delete(a.id);
-      return answer(false, null);
-    }
-    for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
-      if (canScroll(n)) { target = n; break; }
-      const rootNode = n.getRootNode && n.getRootNode();
-      n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
-    }
-    if (!target && canScroll(root)) target = root;
-    // Untargeted scroll when the outer document has no room (e.g. fixed-viewport
-    // apps, virtualized tables, split panes): pick the largest visible scrollable
-    // container in the viewport that has room in the requested direction.
-    if (!target && a.untargeted) {
-      let bestArea = 0;
-      const all = document.querySelectorAll("*");
-      const maxScan = Math.min(all.length, 1500);
-      for (let i = 0; i < maxScan; i += 1) {
-        const el = all[i];
-        if (el === root || el === document.body || !canScroll(el)) continue;
-        const st = getComputedStyle(el);
-        if (st.visibility === "hidden" || st.display === "none" || Number(st.opacity || "1") <= 0) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 40 || r.height < 40 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
-        const area = r.width * r.height;
-        if (area > bestArea) { bestArea = area; target = el; }
-      }
-    }
-    if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
-    else probes.delete(a.id);
-    return answer(Boolean(target), target);
-  }
-  const p = probes.get(a.id);
-  if (!p || !p.el.isConnected) return answer(false, null);
-  if (a.phase === "script") p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
-  return answer(true, p.el);
-})()`;
-}
 
 const DEFAULT_DOWNLOAD_WAIT_MS = 60_000;
 const MAX_DOWNLOAD_WAIT_MS = 120_000;
@@ -9440,7 +9344,7 @@ function createBuiltInBrowserWindowService(args: {
   const scrollWithProbe = async (
     tab: BrowserTabState,
     point: { x: number; y: number },
-    probeArgs: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
+    probeArgs: ScrollProbeArgs,
   ): Promise<void> => {
     const deltaX = probeArgs.dx;
     const deltaY = probeArgs.dy;
@@ -9467,18 +9371,10 @@ function createBuiltInBrowserWindowService(args: {
     if (probe?.found && !wheelCanScroll) {
       outcome = await runScrollProbe(tab, "script", probeArgs);
     } else if (probe?.found) {
-      // Give the wheel a moment to start moving (smooth scrolling
-      // animates), then scroll the same container directly.
-      const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
-      do {
-        outcome = await runScrollProbe(tab, "check", probeArgs);
-        if (!outcome?.found || outcome.movedX !== 0 || outcome.movedY !== 0) break;
-        await delay(SCROLL_WHEEL_POLL_MS);
-      } while (Date.now() < deadline);
-      if (outcome?.found && outcome.movedX === 0 && outcome.movedY === 0) {
-        logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: outcome.label });
-        outcome = await runScrollProbe(tab, "script", probeArgs);
-      }
+      outcome = await finishWheelScroll((phase) => {
+        if (phase === "script") logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: probe.label });
+        return runScrollProbe(tab, phase, probeArgs);
+      });
     }
     const effectEntry = actionEffectTrackers.get(tab);
     if (effectEntry && probe) effectEntry.scroll = { ...(outcome ?? probe), found: probe.found };
@@ -9487,8 +9383,8 @@ function createBuiltInBrowserWindowService(args: {
   /** One step of `scroll`'s container check; null when the page could not run it (mid-navigation, crashed). */
   const runScrollProbe = async (
     tab: BrowserTabState,
-    phase: "begin" | "check" | "script" | "end",
-    args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
+    phase: ScrollProbePhase,
+    args: ScrollProbeArgs,
   ): Promise<ScrollProbeAnswer | null> => {
     if (tab.webContents.isDestroyed()) return null;
     try {
@@ -9497,13 +9393,7 @@ function createBuiltInBrowserWindowService(args: {
         DEBUGGER_TIMEOUT_MS,
         `scroll ${phase} timed out after ${DEBUGGER_TIMEOUT_MS}ms`,
       ) as unknown;
-      if (!isRecord(value)) return null;
-      return {
-        found: value.found === true,
-        label: stringOrNull(value.label),
-        movedX: finiteNumber(value.movedX) ?? 0,
-        movedY: finiteNumber(value.movedY) ?? 0,
-      };
+      return scrollProbeAnswer(value);
     } catch (error) {
       logger()?.debug("built_in_browser.scroll_probe_failed", {
         tabId: tab.id,
@@ -12255,30 +12145,6 @@ function clipFrameToViewport(
     width: Math.max(0, right - x),
     height: Math.max(0, bottom - y),
   };
-}
-
-/**
- * `scroll`'s effect line from what its container did, over the DOM comparison:
- * the fingerprint lists elements, so a panel of plain text that scrolled read
- * as "nothing on screen changed", and a point over nothing scrollable gave no
- * reason at all.
- */
-function scrollEffect(scroll: ScrollProbeAnswer | null, effect: ComputerUseActionEffect): ComputerUseActionEffect {
-  if (!scroll || effect.status === "waiting_for_approval") return effect;
-  if (scroll.movedX !== 0 || scroll.movedY !== 0) {
-    if (effect.status === "observed") return effect;
-    const part = (px: number, plus: string, minus: string): string | null =>
-      px ? `${Math.abs(Math.round(px))} px ${px > 0 ? plus : minus}` : null;
-    const moved = [part(scroll.movedY, "down", "up"), part(scroll.movedX, "right", "left")].filter(Boolean).join(", ");
-    return { status: "observed", reason: `${scroll.label ?? "the page"} scrolled ${moved}` };
-  }
-  if (!scroll.found && effect.status === "unconfirmed") {
-    return {
-      ...effect,
-      reason: "nothing under that point can scroll further in that direction (it is at its end, or the point is over a frame or nothing scrollable)",
-    };
-  }
-  return effect;
 }
 
 function delay(ms: number): Promise<void> {

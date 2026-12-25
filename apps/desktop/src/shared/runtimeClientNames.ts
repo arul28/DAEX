@@ -134,11 +134,13 @@ export type RemoteCallerClaim = {
    */
   turnId?: string | null;
   /**
-   * Sent only with a request that starts the caller's own child. The target
-   * stores it with the child and returns it with every report, so the calling
-   * machine accepts the report from that machine and no other.
+   * Sent only with a request that starts the caller's own child or arms a
+   * remote terminal watch. The target stores it and returns it with every
+   * report/wake, so the calling machine accepts wakes only from that target.
    */
   wakeToken?: string | null;
+  /** Caller-minted provisional grant id for a remote terminal watch (`terminal.watch`). */
+  grantId?: string | null;
 };
 
 /**

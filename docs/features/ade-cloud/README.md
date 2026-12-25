@@ -724,7 +724,15 @@ Medium-hour; the person sees credits.
   - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
     `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
-  `tier_limit`); no extra disk is sold. A computer whose disk is over its
+  `tier_limit`); no extra disk is sold. **On Free**, all of the account's
+  computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
+  create, a copy or a disk grow past it is refused (`disk_limit`, `plan_disk`),
+  inside the same write that takes the disk. A launch's head start (the
+  repository's setup disk, a snapshot) shrinks to the room left instead.
+  Computers from before the limit, or from a paid plan, stay as they are; a move
+  goes, as it replaces its computer's disk, and counts at the larger of its two
+  disks until it ends; Macs don't count. Paid and gifted plans, `past_due` included, have no
+  such limit. The owner's daily report lists Free accounts over it. A computer whose disk is over its
   size's maximum (from before the maximum came down) keeps it: it can't grow
   further, a copy of it holds the same disk, and it can change to any size of
   its own kind with no less memory, or from `vm-4x32` down to X-Large
@@ -950,7 +958,8 @@ never deadlocks on a 100%-full disk. At `exhausted` pressure (`<= 5%` free),
 card (`shared/cloudDiskGrowCard.ts`) into active chats before restarting so people
 see the restart is expected and their work/agents are safe, and auto-resumes chats
 after the restart (cause `disk_grow`). Inside the size's maximum it needs no card
-approval; past it the server refuses (`tier_limit`). Disks grow in 4 GB steps from
+approval; past it the server refuses (`tier_limit`), as it does past Free's 60 GB
+for the whole account (`plan_disk`). Disks grow in 4 GB steps from
 a 4 GB start (warm snapshots also step up on launch via `snapshotStartDiskGb` when
 `size_bytes` would leave under 2 GB free), so a maximum off that ladder (50 GB, from an
 older server) tops out at the last whole step (48): a `--disk` at or under the maximum

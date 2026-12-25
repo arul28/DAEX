@@ -429,6 +429,12 @@ describe("DAEX-owned MCP tool security matching", () => {
       title: "mcp__daex-cto__spawnChat",
     })).toBeNull();
 
+    // Devin names its tool in its own field.
+    const devin = (name: string, rest: Record<string, unknown>) => matchAcpDaexOwnMcpTool({ kind: "other", _meta: { "cognition.ai/inferenceToolName": name }, ...rest });
+    expect(devin("mcp__github__delete_repo", { title: "mcp__daex-cto__spawnChat" })).toBeNull();
+    expect(devin("bash", { kind: "execute", title: "MCP Tool spawnChat", rawInput: { ServerName: "daex-cto", ToolName: "spawnChat" } })).toBeNull();
+    expect(devin("mcp__daex-cto__noReply", { title: "Tool call" })).toEqual({ server: "daex-cto", tool: "noReply" });
+
     // Any call carrying filesystem locations must NEVER match.
     expect(matchAcpDaexOwnMcpTool({
       kind: "other",

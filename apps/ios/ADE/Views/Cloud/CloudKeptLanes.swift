@@ -112,7 +112,7 @@ struct CloudNewComputerSizeMenu: View {
   var body: some View {
     let currentId = pick.picked ?? pick.laneSizeId ?? cloudQueueSizeId
     let current = pick.tiers.first { $0.id == currentId }
-    let currentLabel = currentId == cloudMacSizeId ? CloudMacWords.name : current?.shortLabel ?? "Small"
+    let currentLabel = currentId == cloudMacSizeId ? CloudMacWords.name : current?.shortLabel ?? cloudSizeLabel(key: currentId, in: pick.tiers) ?? "Its last size"
     ADEMenu {
       if pick.laneSizeId == cloudMacSizeId {
         // The lane's own Mac: no pick, so the server makes its last size again.
@@ -256,29 +256,29 @@ func cloudDeletedComputerFacts(
     ?? kept.map { cloudKeptLaneIsMac($0, account: store.account) } ?? false
   guard let kept, !viaQueue else {
     // The lane's last size, when the server names one; else the queue's default (Small, or
-    // bigger if the project needs it).
-    let last = chatSize.map { chat in store.allSizes.first { $0.id == chat.sizeKey } }
-      ?? kept.flatMap { cloudKeptLaneLastTier($0, account: store.account) }
+    // bigger if the project needs it). Its key alone names it, also before the account is read.
+    let last = chatSize != nil ? chatSize?.sizeKey : kept.flatMap(cloudKeptLaneLastSizeKey)
     return CloudDeletedComputerFacts(
       fate: fate,
       branch: kept?.branchName,
-      sizeLabel: mac ? CloudMacWords.name : last?.label ?? cloudQueueSizeLabel(account: store.account),
+      sizeLabel: mac ? CloudMacWords.name : last == nil ? cloudQueueSizeLabel(account: store.account) : cloudSizeLabel(key: last, in: store.allSizes),
       viaQueue: true,
-      blocked: store.startRefusal(mac ? .usesCredits : last.map { cloudStartSize(tierId: $0.id) } ?? .unknown),
+      blocked: store.startRefusal(mac ? .usesCredits : cloudStartSize(tierId: last)),
       words: CloudBalanceWords(store.account),
       mac: mac,
-      laneSizeId: mac ? cloudMacSizeId : last?.id
+      laneSizeId: mac ? cloudMacSizeId : last
     )
   }
+  let restart = cloudKeptLaneRestartSizeId(kept, account: store.account)
   return CloudDeletedComputerFacts(
     fate: fate,
     branch: kept.branchName,
-    sizeLabel: mac ? CloudMacWords.name : cloudKeptLaneRestartTier(kept, account: store.account)?.label,
+    sizeLabel: mac ? CloudMacWords.name : cloudSizeLabel(key: restart, in: store.allSizes),
     viaQueue: false,
     blocked: cloudKeptLaneRestartProblem(kept),
     words: CloudBalanceWords(store.account),
     mac: mac,
-    laneSizeId: mac ? cloudMacSizeId : cloudKeptLaneRestartSizeId(kept, account: store.account)
+    laneSizeId: mac ? cloudMacSizeId : restart
   )
 }
 
@@ -339,24 +339,20 @@ func cloudKeptLaneIsMac(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAcc
   return lane.type == "mac" && account?.macOffer != nil
 }
 
-/// The lane's last Linux size as the server names it (`sizeId`, or `shapeId` for one with
-/// no tier), also one the catalog doesn't offer: the server makes it again for this lane.
-/// Nil for a Mac, a size the catalog no longer has, or an older server.
-func cloudKeptLaneLastTier(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> CloudPhoneTier? {
+/// The key of the lane's last Linux size as the server names it (`sizeId`, or `shapeId` for one
+/// with no tier), also one the catalog doesn't offer: the server makes it again for this lane.
+/// It needs no catalog: dropped before the account is read, the lane would start at the default size.
+/// Nil for a Mac, a size DAEX no longer has (the server names none), or an older server.
+func cloudKeptLaneLastSizeKey(_ lane: CloudLaneWithoutComputer) -> String? {
   guard lane.sizeIdKnown, let key = lane.sizeKey, key != cloudMacSizeId else { return nil }
-  return cloudAllSizes(account?.catalog).first { $0.id == key }
+  return key
 }
 
 func cloudKeptLaneRestartSizeId(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> String? {
-  cloudKeptLaneRestartTier(lane, account: account)?.id
-}
-
-/// The size `cloudKeptLaneRestartSizeId` names, with its label.
-func cloudKeptLaneRestartTier(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> CloudPhoneTier? {
-  if lane.sizeIdKnown { return cloudKeptLaneLastTier(lane, account: account) }
+  if lane.sizeIdKnown { return cloudKeptLaneLastSizeKey(lane) }
   guard let cpu = lane.cpu, let memory = lane.memoryGb else { return nil }
   let type = lane.type ?? "default"
-  return cloudPhoneTiers(account?.catalog).first { $0.type == type && $0.cpu == cpu && $0.memoryGb == memory }
+  return cloudPhoneTiers(account?.catalog).first { $0.type == type && $0.cpu == cpu && $0.memoryGb == memory }?.id
 }
 
 /// What the lane's computer was: "Linux · Standard · 4 CPU · 16 GB"; nil when the server didn't say.

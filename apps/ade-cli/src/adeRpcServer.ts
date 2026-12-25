@@ -1,5 +1,10 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import {
+  attachVerifiedRemoteTerminalWatcher,
+  readVerifiedRemoteTerminalWatcher,
+  stripVerifiedRemoteTerminalWatcher,
+} from "../../desktop/src/shared/terminalWatch";
 import "../../desktop/src/shared/envAliasesInit";
 import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { runCuaAction } from "./services/cuaActions";
@@ -4879,9 +4884,33 @@ function scopeTerminalWatchArgs(
   method: string,
   terminalArgs: Record<string, unknown>,
 ): Record<string, unknown> {
-  // Watching is reading: any terminal may be the target. The watch itself
-  // belongs to the caller's chat (scopeTerminalChatArgs pins that).
-  const scopedArgs = scopeTerminalChatArgs(runtime, session, method, terminalArgs);
+  const verifiedRemote = readVerifiedRemoteTerminalWatcher(terminalArgs);
+  const cleanArgs = stripVerifiedRemoteTerminalWatcher(terminalArgs);
+  // Watching is reading: any terminal may be the target for local callers.
+  // The watch itself belongs to the caller's chat (scopeTerminalChatArgs pins that).
+  const scopedArgs = scopeTerminalChatArgs(runtime, session, method, cleanArgs);
+  const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  if (callerChatSessionId && parseForeignCallerSessionId(callerChatSessionId)) {
+    if (!verifiedRemote || verifiedRemote.foreignId !== callerChatSessionId) {
+      ptyAccessDenied(method, session);
+    }
+    if (asOptionalTrimmedString(scopedArgs.command)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Remote terminal watches do not accept --command. Start the shell there first with `daex shell start --machine <name> -- <command>`, then watch its terminal id.",
+      );
+    }
+    const terminalId = asOptionalTrimmedString(scopedArgs.terminalId);
+    const ptyId = asOptionalTrimmedString(scopedArgs.ptyId);
+    if (!terminalId && !ptyId) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote terminal watches require an explicit terminal id.");
+    }
+    ensurePtyTargetAuthorized(runtime, session, method, {
+      ...(terminalId ? { sessionId: terminalId } : {}),
+      ...(ptyId ? { ptyId } : {}),
+    });
+    return attachVerifiedRemoteTerminalWatcher({ ...scopedArgs, armedBy: "agent" }, verifiedRemote);
+  }
   // An agent's own watch is armed by the agent, whatever it claims.
   return { ...scopedArgs, armedBy: "agent" };
 }
@@ -8765,6 +8794,9 @@ async function runTool(args: {
       } else {
         authorizePtyAdeActionInvocation(runtime, session, action, scopedObjectArgs);
       }
+    } else if (callerIsCto && domain === "terminal" && action === "watch") {
+      // Even local CTO/person callers may never smuggle a remoteWatcher slot.
+      scopedObjectArgs = stripVerifiedRemoteTerminalWatcher(scopedObjectArgs);
     } else if (!callerIsCto && domain === "terminal") {
       // Base the scope on `scopedObjectArgs`, not `rawObjectArgs`: the
       // `terminal.write` `fromUser` strip above already removed a claim a

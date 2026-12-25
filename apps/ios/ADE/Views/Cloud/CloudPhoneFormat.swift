@@ -439,8 +439,10 @@ struct CloudPhoneTier: Identifiable, Equatable {
   var kind: CloudSizeKind { full ? .full : .standard }
   /// "Medium"; "4 CPU, 16 GB" for a size with no tier, where there is no room for its kind.
   var shortLabel: String { isTier ? label : "\(cpu) CPU, \(cloudGbText(memoryGb)) GB" }
-  /// Beside its CPU and memory: "Medium"; "Standard" for a size with no tier.
+  /// Beside its CPU and memory, where nothing else says its kind: "Medium"; "Standard" for a size with no tier.
   var nameBesideShape: String { isTier ? label : kind.label }
+  /// Beside its CPU and memory in a list that already says the kind: "Medium"; nil for a size with no tier.
+  var tierName: String? { isTier ? label : nil }
 
   /// The full and ad price, for `CloudAdPriceWords.rate`. Without an ad price both are the full one.
   var ratePair: CloudRatePair { CloudRatePair(fullMilli: multiplierMilli, adMilli: adMultiplierMilli ?? multiplierMilli) }
