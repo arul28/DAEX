@@ -1616,6 +1616,12 @@ export function closedComputerStatements(
     `).bind(computer.instance_id, computer.user_id, args.powerReason ?? args.reason, now, computer.instance_id),
     // Before the close below clears the lane's facts.
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
+    // A move that is done: which computer took its place (`chatsOnLiveComputers`). Not while it runs: until its files
+    // are copied, the new computer holds none of its chats, and may never.
+    ...(args.reason !== "moved" ? [] : [env.DB.prepare(`
+      insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
+      select moving_from, instance_id, user_id, ? from cloud_computers where user_id = ? and moving_from = ? and deleted_at is null
+    `).bind(now, computer.user_id, computer.instance_id)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
@@ -1804,11 +1810,6 @@ export function adoptionStatements(
         and not exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_chat_runners where instance_id = ?)
     `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
-    // A move's new computer: which one it took the place of, kept after the move ends (`chatsOnLiveComputers`).
-    env.DB.prepare(`
-      insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
-      select moving_from, instance_id, user_id, ? from cloud_computers where instance_id = ? and moving_from is not null
-    `).bind(now, instance.id),
     // An adoption that learns the machine key after the account's machine
     // row exists names that row here (the registration names a row made
     // later, and the tick only names on a key it hasn't seen).

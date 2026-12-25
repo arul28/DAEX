@@ -206,20 +206,21 @@ export const LAUNCHED_CHATS_SQL = `(
 )`;
 
 /**
- * Subset of `chatIds` that live on one of the account's live cloud computers
- * other than `exceptInstanceId`: a copy it saved, or a launch still standing for
- * a chat not saved yet. Either can name a computer that a size change replaced,
- * for a chat is saved again only after new work, so each is followed to the
- * computer that took its place (`cloud_computer_moves`). A lane that came back
- * after its computer was freed is no such move: it brings only its chats, and an
- * old copy there ends with that computer. A borrowed computer never saves its chat.
+ * The live cloud computers other than `exceptInstanceId` that each of
+ * `chatIds` lives on, with no entry for a chat on none: a copy it saved, or a
+ * launch still standing for a chat not saved yet. Either can name a computer that
+ * a size change replaced, for a chat is saved again only after new work, so each
+ * is followed to the computer that took its place (`cloud_computer_moves`). A
+ * lane that came back after its computer was freed is no such move: it brings
+ * only its chats, and an old copy there ends with that computer. A borrowed
+ * computer never saves its chat.
  */
-async function chatsOnLiveComputers(
+export async function chatsOnLiveComputers(
   env: CloudDb,
   userId: string,
   chatIds: readonly string[],
-  exceptInstanceId: string,
-): Promise<Set<string>> {
+  exceptInstanceId = "",
+): Promise<Map<string, string[]>> {
   const rows = (await env.DB.prepare(`
     with recursive lived(chat_id, instance_id, machine_key) as (
       select k.chat_id, k.instance_id, k.machine_key from ${SAVED_RUNNER_OWNERS_SQL} k
@@ -232,7 +233,7 @@ async function chatsOnLiveComputers(
       select lived.chat_id, m.target_instance_id, null from lived
       join cloud_computer_moves m on m.source_instance_id = lived.instance_id and m.user_id = ?2
     )
-    select distinct lived.chat_id from lived
+    select distinct lived.chat_id, o.instance_id from lived
     join cloud_computers o
       on o.user_id = ?2
      and o.deleted_at is null
@@ -242,8 +243,10 @@ async function chatsOnLiveComputers(
        o.instance_id = lived.instance_id
        or (o.machine_key is not null and lower(o.machine_key) = lower(lived.machine_key))
      )
-  `).bind(exceptInstanceId, userId, JSON.stringify(chatIds)).all<{ chat_id: string }>()).results ?? [];
-  return new Set(rows.map((row) => row.chat_id));
+  `).bind(exceptInstanceId, userId, JSON.stringify(chatIds)).all<{ chat_id: string; instance_id: string }>()).results ?? [];
+  const computers = new Map<string, string[]>();
+  for (const row of rows) computers.set(row.chat_id, [...(computers.get(row.chat_id) ?? []), row.instance_id]);
+  return computers;
 }
 
 /**
@@ -252,7 +255,7 @@ async function chatsOnLiveComputers(
  * full price. The server decides it here: no app's word names the computer.
  */
 export async function chatHasOwnCloudComputer(env: CloudDb, userId: string, chatId: string): Promise<boolean> {
-  return (await chatsOnLiveComputers(env, userId, [chatId], "")).size > 0;
+  return (await chatsOnLiveComputers(env, userId, [chatId])).size > 0;
 }
 
 /**
@@ -372,8 +375,7 @@ async function chatsLivingElsewhere(
         )
     `).bind(userId, JSON.stringify(chatIds), exclude?.machineKey ?? null).all<{ chat_id: string }>(),
   ]);
-  for (const row of moved.results ?? []) onComputers.add(row.chat_id);
-  return onComputers;
+  return new Set([...onComputers.keys(), ...(moved.results ?? []).map((row) => row.chat_id)]);
 }
 
 /** Whether this computer is still the one `chatId` borrowed: a chat that moved on took it along (`handleRunnerChatMove`). */
