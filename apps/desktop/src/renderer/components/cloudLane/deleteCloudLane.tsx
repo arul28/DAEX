@@ -12,6 +12,7 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
+import { borrowedComputerName, borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
 import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
 import { borrowedRunnersWarningForCloudInstances, readBorrowersOnComputers } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
@@ -153,11 +154,12 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     // The chats that moved took what they borrowed with them, and the others stay.
     if (!input.onlyChats) await readBorrowersOnComputers([instanceId]);
     const runnerWarning = input.onlyChats ? null : borrowedRunnersWarningForCloudInstances([instanceId]);
-    const isBorrowed = adeCloudRunnersNow().some((computer) => computer.instanceId === instanceId);
+    const borrowed = adeCloudRunnersNow().find((computer) => computer.instanceId === instanceId);
+    const unnamed = borrowed && laneName === borrowedComputerName(null, borrowed.os);
     if (input.askFirst) {
       const { confirmed, checked } = await checkboxConfirmDialog({
-        title: `Delete ${laneName}?`,
-        message: (choices) => (isBorrowed
+        title: `Delete ${unnamed ? `this ${borrowedComputerNoun(borrowed.os)}` : laneName}?`,
+        message: (choices) => (borrowed
           ? BORROWED_COMPUTER_GOES
           : borrowedLead(
             choices.keepChats ? null : runnerWarning,
@@ -292,7 +294,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
           ? `The lane and its computer are gone. ${BRAND.NAME} couldn't delete all its chats; remove the rest in Work.`
         : input.onlyChats
           ? `Its computer is gone. The chats that moved are off ${BRAND.CLOUD_NAME}; any others stay in Work to read.`
-          : isBorrowed
+          : borrowed
             ? "The chat that borrowed it stays."
             : noLane
               ? "The computer and its chats are gone."

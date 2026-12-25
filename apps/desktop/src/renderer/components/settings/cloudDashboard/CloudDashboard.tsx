@@ -94,6 +94,7 @@ import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
+import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
 import { BRAND } from "../../../../shared/brand";
 import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
@@ -784,7 +785,8 @@ function LaneTable({
                 <span className="adecd-name-text">{laneDisplayName(lane)}</span>
                 {/* One mark at most, so the name keeps its room: the idle cleanup's warning, no lane, then unused, then safe to delete. */}
                 {lane.idle ? <IdleTag lane={lane} now={now} />
-                  : lane.noLane ? <span className="kit-tag">{lane.machine?.runnerChatId ? "Borrowed" : "No lane"}</span>
+                  : lane.machine?.runnerChatId ? (laneDisplayName(lane) === borrowedComputerName(null, lane.machine.os) ? null : <span className="kit-tag">Borrowed</span>)
+                  : lane.noLane ? <span className="kit-tag">No lane</span>
                   : lane.old ? <span className="kit-tag" data-tone="warn" title={lane.safe ? "Not used for a long time. Its pull request is merged and nothing is unpushed." : "Not used for a long time"}>Unused</span>
                   : lane.safe ? <span className="kit-tag" data-tone="ok" title="Its pull request is merged and nothing is unpushed">Safe to delete</span>
                   : null}
