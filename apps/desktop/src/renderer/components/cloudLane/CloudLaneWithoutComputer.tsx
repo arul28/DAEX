@@ -136,7 +136,7 @@ export function CloudLaneWithoutComputerNotice({
   const problemId = `adecl-nocomp-why-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
 
   const onForget = async () => {
-    const runnerWarning = borrowedRunnersWarningForLanes([lane.laneId], "lane");
+    const runnerWarning = borrowedRunnersWarningForLanes([], "lane", null, [lane.laneId]);
     const ok = await confirmDialog({
       title: `Forget ${lane.laneName}?`,
       message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
