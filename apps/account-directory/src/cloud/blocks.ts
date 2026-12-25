@@ -1,4 +1,4 @@
-import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletedKeyOf, isDeletedAccountKey } from "./deletedAccount";
+import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletedKeyOf, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
@@ -150,7 +150,7 @@ export type NewWork = "create" | "move" | "copy" | "launch";
  * new computers. Null when the work may go on, else the refusal to answer.
  */
 export async function newWorkRefusal(env: CloudEnv, userId: string, what: NewWork, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
-  if (await deletedKeyOf(env, userId)) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+  if (await deletionRecorded(env, userId)) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
   if (what !== "move" && createsPaused(env)) {
     captureCloudSafety(env, waitUntil, userId, "creates_paused", what, now);
     return fail("creates_paused", CREATES_PAUSED_MESSAGE, 503);

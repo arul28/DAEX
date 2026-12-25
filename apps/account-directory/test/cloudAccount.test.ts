@@ -8948,6 +8948,10 @@ describe("ADE Cloud iPhone", () => {
     expect((await again.json() as { phone: { id: string } }).phone.id).toBe("ses_new");
     expect(calls).toEqual(["nomac"]);
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toHaveLength(1);
+    // The account is deleted, up to a minute before the tick runs that: no new phone.
+    harness.exec("delete from cloud_phones");
+    harness.insert("account_erasures", { user_id: OWNER, deleted_at: NOW });
+    expect([(await startPhone()).status, calls]).toEqual([404, ["nomac"]]);
   });
 
   it("a start whose answer was lost keeps the next starts on that provider until one finds its phone", async () => {

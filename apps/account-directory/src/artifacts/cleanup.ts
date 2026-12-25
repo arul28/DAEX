@@ -122,8 +122,8 @@ export async function eraseHosted(env: ArtifactsEnv & { DB: D1Database }, userId
   // needed to retry deletion, even if a later batch times out. The networks
   // of an unverified account stay for their week, under its hash: here, so that
   // a provider that fails later (`cloud/accountDeletion.ts`) never keeps its ID.
-  // What its computers and phones were already counted for goes with those
-  // (`forgetDeletedAccountComputers`): their last charge still reads it.
+  // What the spending backstop counted of its computers and phones moves with
+  // those there: their last charge still reads it.
   await db.batch([
     db.prepare(`
       insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)

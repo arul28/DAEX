@@ -24,7 +24,7 @@ import {
   type CloudPaidPlanId,
 } from "./plans";
 import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
-import { deletedAccountKey, isDeletedAccountKey } from "./deletedAccount";
+import { deletedAccountKey } from "./deletedAccount";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 import { usedStatement, wakeSeenStatements } from "./timerIdle";
@@ -2616,7 +2616,7 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
     await env.DB.prepare(`
       insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at, deleted_at)
       values (?1, 'free', ?2, ?3, ?4, ?5, ?5, coalesce((select deleted_at from account_erasures where user_id = ?1),
-        case when exists (select 1 from cloud_signup_ips where user_id = ?6) and not exists (select 1 from cloud_signup_ips where user_id = ?1) then ?5 end))
+        case when exists (select 1 from cloud_signup_ips where user_id = ?6) then ?5 end))
     `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now, await deletedAccountKey(userId)).run();
     const [retryAccountRes, retryUpstreamRes] = await env.DB.batch([
       env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
@@ -2627,7 +2627,7 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
     const retryUpstream = (retryUpstreamRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
     account.upstream_used_milli = retryUpstream && retryUpstream.period_start === account.period_start ? retryUpstream.used_milli : 0;
     // Only on the account's first appearance, and only while the owner has testers waiting.
-    if (account.created_at === now) await claimTesterInvites(env, userId, now);
+    if (account.created_at === now && account.deleted_at == null) await claimTesterInvites(env, userId, now);
   }
   return raiseFreeHours(env, await rollPeriodIfDue(env, account, now), now);
 }
@@ -3333,10 +3333,9 @@ export function unverifiedSql(deletedToo = false) {
  * the rollups and the high-water mark in the same batch as the provider charge: a stale tick, duplicate stop or
  * already-settled hold contributes zero.
  *
- * Deleting the account doesn't hide the money: the hourly total, which names nobody, still takes what comes after, and
- * only the account's own hours stop. `userId` can be the hash by then (`accountDeletion.ts`). Of what `unverifiedSql`
- * asks only the GitHub and card claims are left under it, so a deleted account that was exempt or on a gifted plan
- * counts too, which can only trip the backstop sooner.
+ * Deleting the account doesn't hide the rest of a charge that was on this count (`deletionMeterStatements`): `source`
+ * has its meter, under the account's ID or, once its rows moved (`accountDeletion.ts`), its hash. Only the hourly total,
+ * which names nobody, takes it then.
  */
 export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" | "compute" | "free_models" | "revyl" | "nomac", micros: number, now: number,
   source?: string, guard?: { sql: string; binds: unknown[] }): D1PreparedStatement[] {
@@ -3344,23 +3343,57 @@ export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" 
   const hour = Math.floor(now / 3_600_000);
   const delta = source ? "(? - coalesce((select micros from cloud_unverified_meters where user_id = ? and kind = ? and source = ?), 0))" : "?";
   const values = source ? [micros, userId, kind, source] : [micros];
-  const isHash = isDeletedAccountKey(userId);
-  const only = `exists (${isHash
-    ? `select 1 from (select ? as user_id) gone where not exists (select 1 from cloud_free_github_claims g where g.user_id = gone.user_id)
-      and not exists (select 1 from cloud_free_card_claims c where c.user_id = gone.user_id)`
-    : `select 1 from cloud_accounts where user_id = ? and ${unverifiedSql(true)}`}) and (${guard?.sql ?? "1"})`;
-  const binds = [userId, ...(guard?.binds ?? [])];
+  const guardSql = guard?.sql ?? "1";
+  const guardBinds = guard?.binds ?? [];
+  const onCount = `exists (select 1 from cloud_accounts where user_id = ? and ${unverifiedSql()}
+    and not exists (select 1 from account_erasures e where e.user_id = cloud_accounts.user_id))`;
+  const only = `(${onCount}${source ? ` or (not exists (select 1 from cloud_accounts a where a.user_id = ? and a.deleted_at is null
+      and not exists (select 1 from account_erasures e where e.user_id = a.user_id))
+    and exists (select 1 from cloud_unverified_meters where user_id = ? and kind = ? and source = ?))` : ""}) and (${guardSql})`;
+  const binds = [userId, ...(source ? [userId, userId, kind, source] : []), ...guardBinds];
   const update = "on conflict do update set micros = micros + excluded.micros";
   const statements = [
     env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,max(0,${delta}),? where ${only} ${update}, updated_at = excluded.updated_at`)
       .bind(hour, kind, ...values, now, ...binds),
+    env.DB.prepare(`insert into cloud_unverified_account_spend select ?,?,max(0,${delta}) where ${onCount} and (${guardSql}) ${update}`)
+      .bind(hour, userId, ...values, userId, ...guardBinds),
   ];
-  if (!isHash) statements.push(env.DB.prepare(`insert into cloud_unverified_account_spend select ?,?,max(0,${delta}) where ${only}
-    and exists (select 1 from cloud_accounts a where a.user_id = ? and a.deleted_at is null and not exists (select 1 from account_erasures e where e.user_id = a.user_id)) ${update}`)
-    .bind(hour, userId, ...values, ...binds, userId));
   if (source) statements.push(env.DB.prepare(`insert into cloud_unverified_meters select ?,?,?,?,? where ${only}
     on conflict do update set micros = max(micros,excluded.micros), updated_at = excluded.updated_at`)
     .bind(userId, kind, source, micros, now, ...binds));
   return statements;
 }
+
+/**
+ * In the batch that records an account's deletion: which of its open charges stay on `spendStatements`' count.
+ * What says so (a plan, a gift, the GitHub claim) goes while the deletion runs. An unverified account's running computers
+ * and iPhones, and its iPhone builds since yesterday (the daily job read the days before), get a meter if they have none
+ * yet; any other account's meters, from before it had a plan or GitHub, go, the first time it is recorded only.
+ */
+export function deletionMeterStatements(db: D1Database, userId: string, now: number): D1PreparedStatement[] {
+  const unverified = `exists (select 1 from cloud_accounts where user_id = ?1 and ${unverifiedSql()})`;
+  return [
+    db.prepare(`delete from cloud_unverified_meters where user_id = ?1 and not exists (select 1 from account_erasures where user_id = ?1) and not ${unverified}`).bind(userId),
+    db.prepare(`insert or ignore into cloud_unverified_meters (user_id, kind, source, micros, updated_at)
+      select ?1, kind, source, 0, ?2 from (
+        select 'compute' as kind, instance_id || ':' || awake_since as source from cloud_computers where user_id = ?1 and deleted_at is null and awake_since is not null
+        union all select provider, phone_id from cloud_phones where user_id = ?1 and state <> 'ended'
+        union all select 'revyl', 'workspace:' || date(?2 / 1000 - back.value * 86400, 'unixepoch') from cloud_phone_revyl, json_each('[0,1]') back where user_id = ?1
+      ) where ${unverified}`).bind(userId, now),
+  ];
+}
+
+/**
+ * The hourly total of `spendStatements` for a charge that comes after its account was deleted, so the delete doesn't
+ * hide the money from the backstop. The total names no account. `user` reads the charge's account id, by then a hash
+ * (`accountDeletion.ts`). Of what `unverifiedSql` asks only the GitHub and card claims are left under it: a deleted
+ * account that had paid or was exempt with neither still counts, which can only trip the backstop sooner.
+ */
+export const deletedSpendStatement = (env: CloudDb, kind: "free_models", micros: number, now: number, user: { sql: string; binds: unknown[] }): D1PreparedStatement =>
+  env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,?,? from (${user.sql}) charged where ? > 0
+    and not exists (select 1 from cloud_accounts a where a.user_id = charged.user_id and a.deleted_at is null and not exists (select 1 from account_erasures e where e.user_id = a.user_id))
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = charged.user_id)
+    and not exists (select 1 from cloud_free_card_claims c where c.user_id = charged.user_id)
+    on conflict do update set micros = micros + excluded.micros, updated_at = excluded.updated_at`)
+    .bind(Math.floor(now / 3_600_000), kind, micros, now, ...user.binds, micros);
 

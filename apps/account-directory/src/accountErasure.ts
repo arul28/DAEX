@@ -10,7 +10,7 @@ import { alertDeletedAccountBillingGaveUp, cancelDeletedAccountBilling } from ".
 import { CLOUD_EDGE_PATHS } from "./cloud/contract";
 import { presentsEventWakeSecret } from "./cloud/eventWakes";
 import { fail, json } from "./cloud/http";
-import { reportCloudFailure, type CloudEnv } from "./cloud/store";
+import { deletionMeterStatements, reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { deleteWelcomeEmailRows } from "./welcomeEmail";
 import { deleteGravityAdvertiserAccount } from "./cloud/gravityAdvertiser";
 import { deleteAccountUpdateState } from "./updates/rolloutRings";
@@ -119,8 +119,10 @@ export async function eraseAccountData(env: AccountErasureEnv, userId: string): 
  * own delete route (`accountSelfDelete.ts`) makes it due now, for the minute cron. A later record keeps the first.
  */
 export async function recordAccountErasure(db: D1Database, userId: string, now: number, firstRunAt = now + ACCOUNT_ERASURE_REPEATS_MS[0]): Promise<void> {
-  await db.prepare("insert or ignore into account_erasures (user_id, deleted_at, runs, next_run_at) values (?, ?, 0, ?)")
-    .bind(userId, now, firstRunAt).run();
+  await db.batch([
+    ...deletionMeterStatements(db, userId, now),
+    db.prepare("insert or ignore into account_erasures (user_id, deleted_at, runs, next_run_at) values (?, ?, 0, ?)").bind(userId, now, firstRunAt),
+  ]);
 }
 
 type ErasureRow = { user_id: string; deleted_at: number; runs: number; next_run_at: number; failures: number };

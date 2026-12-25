@@ -42,7 +42,7 @@ import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
 import { reportCloudFailure, type CloudEnv } from "./cloud/store";
-import { deletedKeyOf } from "./cloud/deletedAccount";
+import { deletedAccountKey, deletionRecorded } from "./cloud/deletedAccount";
 import { hasInternalFlag, lookupClerkUser } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
@@ -160,6 +160,7 @@ type ClerkUserData = {
   user_id?: unknown;
   revoked_session_id?: unknown;
   created_at?: unknown;
+  updated_at?: unknown;
   deleted?: unknown;
   external_accounts?: Array<{ provider?: unknown }>;
   password_enabled?: unknown;
@@ -303,21 +304,21 @@ function json(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-/** The list of deletions knows a deleted account for this long (`accountErasure.ts`), its last repeat. */
-const DELETIONS_KNOWN_MS = 24 * 3_600_000;
+/** The list of deletions surely knows a deleted account for this long: it goes after the last repeat, at 24 h (`accountErasure.ts`). */
+const DELETIONS_KNOWN_MS = 23 * 3_600_000;
 
 /**
  * Whether the account of a `user.created` or `user.updated` is deleted, so nothing may be written under its ID: Clerk
  * delivers a refused event again for days, and no repeat of the deletion would clean what a late one writes. An event is
- * never later than its account's deletion, so one up to a day old needs only the list. For an older one Clerk is asked,
- * and one Clerk doesn't confirm counts as deleted. Throws when Clerk can't answer, so that it delivers again.
+ * never later than its account's deletion, so a recent one needs only the list. For an older one Clerk is asked.
+ * Throws when Clerk can't answer (or no key is set to ask with), so that it delivers again.
  */
 async function accountIsGone(env: SignupAnalyticsEnv & { DB: D1Database }, userId: string, eventAt: number): Promise<boolean> {
-  if (await deletedKeyOf(env, userId)) return true;
+  if (await deletionRecorded(env, userId)) return true;
   if (Date.now() - eventAt <= DELETIONS_KNOWN_MS) return false;
   const { kind } = await lookupClerkUser(env, userId);
-  if (kind === "unavailable") throw new Error("Clerk refused the lookup");
-  return kind !== "found";
+  if (kind !== "found" && kind !== "missing") throw new Error(`Clerk lookup: ${kind}`);
+  return kind === "missing";
 }
 
 /** A late event whose account couldn't be checked, reported: Clerk delivers it again. */
@@ -427,7 +428,8 @@ export async function handleSignupAnalyticsRequest(
     if (!updatedUserId || updatedUserId.length > 512) return json(400, { error: "bad_user" });
     if (env.DB) {
       const account = parseClerkUserData(payload.data);
-      const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : Date.now();
+      const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp
+        : typeof payload.data?.updated_at === "number" ? payload.data.updated_at : Date.now();
       if (account) {
         try {
           if (await accountIsGone({ ...env, DB: env.DB }, updatedUserId, eventAt)) return json(200, { ignored: true });
@@ -467,8 +469,9 @@ export async function handleSignupAnalyticsRequest(
   }
   let gone = false;
   if (payload.type === "user.created" && env.DB) {
-    const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : Date.now();
-    const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : createdAtMs;
+    const sentAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : null;
+    const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : sentAt ?? Date.now();
+    const eventAt = sentAt ?? createdAtMs;
     try {
       gone = await accountIsGone({ ...env, DB: env.DB }, userId, eventAt);
     } catch (error) {
@@ -493,9 +496,10 @@ export async function handleSignupAnalyticsRequest(
     // Worker's own: its address and user agent are not the person's. That sign-in records the person's own
     // address itself (`githubApp/accountAuthRoutes.ts`): recorded here, every such account would share one.
     const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
-    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
+    const signedUpAs = gone ? await deletedAccountKey(userId) : userId;
+    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, signedUpAs, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
-    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
+    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, signedUpAs, ipHash, Date.now());
     // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
     // failed write asks Clerk to deliver again, after which every step above repeats safely.
     const signupCode = signupMetadata(payload.data).daex_signup_code;

@@ -1,5 +1,5 @@
 import { pruneSignupIps } from "./abuseSignals";
-import { ACCOUNT_DELETED_SQL, deletedAccountKey } from "./deletedAccount";
+import { deletedAccountKey, deletionRecorded, DELETION_RECORDED_SQL } from "./deletedAccount";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
 import { NETWORK_COUNTS, noteFreeNetwork } from "./freeNetworks";
@@ -78,11 +78,11 @@ export async function unverifiedLimit(
   const gone = await deletedAccountKey(account.user_id);
   const [, , , counts, window] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare(`insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
-      select ?3, case when ${ACCOUNT_DELETED_SQL} then ?2 else ?1 end, ?4 where true
+      select ?3, case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?4 where true
       on conflict(ip_prefix_hash,user_id) do update set created_at = excluded.created_at`).bind(account.user_id, gone, hash, now),
     // From the app's own delete to the tick that runs it (up to a minute) the row under its ID is still there: one account is one row.
-    env.DB.prepare(`delete from cloud_unverified_ip_accounts where ip_prefix_hash = ?3 and user_id = ?1 and ${ACCOUNT_DELETED_SQL}`)
-      .bind(account.user_id, gone, hash),
+    env.DB.prepare(`delete from cloud_unverified_ip_accounts where ip_prefix_hash = ?2 and user_id = ?1 and ${DELETION_RECORDED_SQL}`)
+      .bind(account.user_id, hash),
     env.DB.prepare(`insert into cloud_unverified_ip_windows values (?,?,?,1)
       on conflict(ip_prefix_hash,window_hour,kind) do update set count = count + 1`).bind(hash, hour, kind),
     env.DB.prepare(`select count(*) as week, sum(created_at >= ?) as day from cloud_unverified_ip_accounts
@@ -93,7 +93,7 @@ export async function unverifiedLimit(
   const hard = day >= 20 || Number(window.results[0].count) > HOURLY_CAP[kind];
   if (hard) {
     logCloud("cloud.unverified_ip_rate_limited", { kind });
-    captureCloudSafety(env, waitUntil, account.deleted_at == null ? account.user_id : gone, "unverified_ip_rate_limited", kind, now, { operation: kind });
+    captureCloudSafety(env, waitUntil, await deletionRecorded(env, account.user_id) ? gone : account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
   }
   // A fresh network cannot undo a prior restriction or a recent global trip.
   const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));

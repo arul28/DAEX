@@ -1912,9 +1912,11 @@ stay under that hash too, but only for the rest of their seven days
 (`pruneUnverifiedSpend`, hourly), so deleting an account doesn't empty its
 network's counts. How much of each charge the spending backstop has counted
 (`cloud_unverified_meters`) stays there for up to three days, so a late bill
-adds only the rest to the hourly total, which names nobody. The
-`cloud_accounts` row stays under the account ID, marked deleted, so the minute
-cron deletes a computer whose create was still running.
+adds only the rest to the hourly total, which names nobody. An account with a
+plan, a gift or GitHub is not on that count, and its deletion adds nothing to
+it (`deletionMeterStatements`). The `cloud_accounts` row stays under the
+account ID, marked deleted, so the minute cron deletes a computer whose create
+was still running.
 
 Tokens are checked offline, so a computer still signed in can write again
 until its token expires (about an hour for a device sign-in). Until then the
@@ -1928,7 +1930,7 @@ account's revocations, and the brain stops its heartbeat on that code. The webho
 /cloud/internal/deleted-accounts`, secret `CLOUD_EVENT_WAKE_SECRET`) on each
 cron run after the deletion and after each repeat, and purges its own rows
 for each account. Nothing cleans up after the last repeat, so a Clerk
-`user.created` or `user.updated` more than a day old writes only once Clerk
+`user.created` or `user.updated` about a day old or older writes only once Clerk
 confirms the account (`signupAnalytics.ts` `accountIsGone`). The privacy
 policy's Retention section lists what stays; change it with this code.
 
