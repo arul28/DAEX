@@ -151,9 +151,17 @@ final class AccessibilityDriverTests: XCTestCase {
         // Return is not for the field either.
         let deaf = try WebKitWindow()
         deaf.pageTakesFocus = false
+        deaf.front = deaf.windowElement
+        assertKeyboardRefused { try deaf.driver.click(deaf.element, record: deaf.record) {} }
+        deaf.front = deaf.element
         assertLeftToThePointer(deaf)
         XCTAssertTrue(deaf.field.focused)
         XCTAssertFalse(deaf.driver.hasEditingFocus(pid: getpid()))
+        XCTAssertEqual(deaf.observe(), .textField)
+        XCTAssertFalse(deaf.driver.hasEditingFocus(pid: getpid()), "the page showed no focus with the field")
+        // The pointer click that follows gives the page the keyboard.
+        deaf.page.focused = true
+        XCTAssertTrue(deaf.driver.hasEditingFocus(pid: getpid()))
 
         // The user works in another window of the app, so the page shows no
         // focus, and text is refused.
@@ -164,12 +172,19 @@ final class AccessibilityDriverTests: XCTestCase {
         assertKeyboardRefused { try behind.driver.type(behind.element, record: behind.record, text: "secret", clear: true) }
         XCTAssertEqual(behind.field.focusWrites, 0)
 
-        // A disabled field takes no focus, in that window or in the key one.
+        // A field that takes no focus, in that window or in the key one. When
+        // the pointer cannot reach it, the page still hears a press: something
+        // covers the field, and a click there pressed its "Delete all", or the
+        // user works in the app.
         for isKey in [true, false] {
-            let disabled = try WebKitWindow()
-            disabled.field.takesFocus = false
+            let plain = try WebKitWindow()
+            plain.field.takesFocus = false
             if !isKey { NSApplication.shared.setAccessibilityFocusedWindow(WebKitWindow.Node()) }
-            assertLeftToThePointer(disabled)
+            assertLeftToThePointer(plain)
+            try plain.driver.click(plain.element, record: plain.record)
+            plain.front = plain.windowElement
+            try plain.driver.click(plain.element, record: plain.record) {}
+            XCTAssertEqual(plain.field.presses, 2)
         }
 
         // The page moves the focus on, to a date picker: the click is done.
@@ -179,11 +194,21 @@ final class AccessibilityDriverTests: XCTestCase {
         XCTAssertEqual(picker.field.focusWrites, 1)
         XCTAssertEqual(picker.field.presses, 0, "a press would close the picker")
 
-        // Any other text field still gets its caret from the click.
+        // The field moves it to its own input: the page has heard no click yet.
+        let box = try WebKitWindow(), input = WebKitWindow.Node()
+        box.field.setAccessibilityChildren([input])
+        box.field.onFocus = { [unowned box] in (box.field.focused, input.focused, box.page.focused) = (false, true, true) }
+        try box.driver.click(box.element, record: box.record) {}
+        XCTAssertEqual(box.field.presses, 1)
+
+        // Any other text field gets its caret from the click, which does not submit it.
         let native = try WebKitWindow(isWebKit: false)
         native.field.focused = true
         try native.driver.click(native.element, record: native.record) {}
         XCTAssertEqual(native.field.focusWrites, 1)
+        native.field.takesFocus = false
+        assertLeftToThePointer(native)
+        XCTAssertEqual(native.field.confirms, 0)
     }
 
     /// The blur reaches a page below a dialog, but the keyboard does not.
@@ -199,7 +224,9 @@ final class AccessibilityDriverTests: XCTestCase {
 
         // A field in the dialog itself is not below it.
         web.pageTakesFocus = true
-        web.field.setAccessibilityTopLevelUIElement(web.window.accessibilityChildren()?.last)
+        let sheet = web.window.accessibilityChildren()?.last
+        web.field.setAccessibilityTopLevelUIElement(sheet)
+        NSApplication.shared.setAccessibilityFocusedWindow(sheet)
         try web.driver.type(web.element, record: web.record, text: "secret", clear: false)
         XCTAssertTrue(web.page.focused)
     }
@@ -210,15 +237,9 @@ final class AccessibilityDriverTests: XCTestCase {
         let app = NSApplication.shared
         let web = try WebKitWindow(role: .textArea)
         (web.field.focused, web.page.focused) = (true, true)
-        web.window.setAccessibilityTitle("Page")
-        app.setAccessibilityWindows([web.window])
-        let window = DesktopWindow(
-            id: 1, pid: getpid(), appName: "Demo", title: "Page", frame: .zero, origin: "ade_launched",
-            minimized: false, singleInstance: false
-        )
-        let windows = WindowControl(ownership: OwnershipRegistry(), log: { _ in }, emit: { _ in })
-        let seen = web.driver.observe(laneId: "lane", windows: [window], limit: 9, windowControl: windows, timeBudget: 5)
-        XCTAssertEqual(seen.elements.last { $0.focused }?.role, kAXTextAreaRole)
+        XCTAssertEqual(web.observe(), .textArea)
+        // The user can leave the app, and then the page shows no focus.
+        web.page.focused = false
         XCTAssertTrue(web.driver.hasEditingFocus(pid: getpid()))
 
         let alert = WebKitWindow.Node(), save = WebKitWindow.Node()
@@ -234,16 +255,19 @@ final class AccessibilityDriverTests: XCTestCase {
         XCTAssertEqual(web.driver.pressDialogButton(in: key, pid: getpid(), key: "return"), "Save")
         XCTAssertEqual(save.presses, 1)
 
-        // A native field in a sheet has the keys, and names the window below as its own.
+        // A field in a sheet names the window below as its own. It has the keys
+        // only while the sheet is the key window.
         let sheet = WebKitWindow.Node()
         sheet.setAccessibilityRole(.sheet)
         web.field.setAccessibilityTopLevelUIElement(sheet)
         app.setAccessibilityFocusedWindow(sheet)
         XCTAssertTrue(web.driver.hasEditingFocus(pid: getpid()))
+        app.setAccessibilityFocusedWindow(web.window)
+        XCTAssertFalse(web.driver.hasEditingFocus(pid: getpid()))
     }
 
     private func assertLeftToThePointer(_ web: WebKitWindow, line: UInt = #line) {
-        XCTAssertThrowsError(try web.driver.click(web.element, record: web.record), line: line) {
+        XCTAssertThrowsError(try web.driver.click(web.element, record: web.record) {}, line: line) {
             XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.invalidArgument, line: line)
         }
         XCTAssertEqual(web.field.presses, 0, line: line)
@@ -368,6 +392,7 @@ private final class WebKitWindow {
         var focusWrites = 0
         var takesFocus = true
         var presses = 0
+        var confirms = 0
         /// Counts down on each read, then the element has the focus.
         var readsUntilFocused = 0
         var onFocus: () -> Void = {}
@@ -398,6 +423,11 @@ private final class WebKitWindow {
             return true
         }
 
+        override func accessibilityPerformConfirm() -> Bool {
+            confirms += 1
+            return true
+        }
+
         @available(macOS, deprecated: 10.10)
         override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
             super.accessibilityAttributeNames()
@@ -410,11 +440,13 @@ private final class WebKitWindow {
         }
     }
 
-    let driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in })
+    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _ in front })
     let window = Node(), page = Node(), field = Node()
+    /// What a pointer click at the centre of the field hits.
+    lazy var front = element
     /// False while something else in the window keeps the keyboard.
     var pageTakesFocus = true
-    let element: AXUIElement
+    let windowElement: AXUIElement, element: AXUIElement
     let record: ObservedElement
 
     init(isWebKit: Bool = true, role: NSAccessibility.Role = .textField) throws {
@@ -439,16 +471,29 @@ private final class WebKitWindow {
             XCTAssertEqual(AXUIElementCopyAttributeValue(element, attribute as CFString, &value), .success)
             return try XCTUnwrap((value as? [AXUIElement])?.first ?? value.map { $0 as! AXUIElement })
         }
-        let axWindow = try first(kAXFocusedWindowAttribute, of: AXUIElementCreateApplication(getpid()))
-        element = try first(kAXChildrenAttribute, of: first(kAXChildrenAttribute, of: axWindow))
+        windowElement = try first(kAXFocusedWindowAttribute, of: AXUIElementCreateApplication(getpid()))
+        element = try first(kAXChildrenAttribute, of: first(kAXChildrenAttribute, of: windowElement))
         record = ObservedElement(
             index: 0, handle: "obs-1:e:0", role: role.rawValue, subrole: nil, title: nil, label: nil, value: nil,
             identifier: nil, help: nil, enabled: true, focused: false,
-            // Every field of a page lists a press, also a disabled one.
-            actions: (isWebKit ? ["AXPress"] : []) + ["AXShowMenu", "AXScrollToVisible"],
+            // Every field of a page lists a press, also a disabled one. A native one does not.
+            actions: isWebKit ? ["AXPress", "AXShowMenu", "AXScrollToVisible"] : ["AXShowMenu", "AXConfirm"],
             frame: .zero, windowId: nil, pid: getpid(), parentIndex: nil
         )
         field.onFocus = { [unowned self] in if pageTakesFocus { page.focused = true } }
+    }
+
+    /// Looks at the window as a lane does, and answers the role of the innermost focus.
+    func observe() -> NSAccessibility.Role? {
+        window.setAccessibilityTitle("Page")
+        NSApplication.shared.setAccessibilityWindows([window])
+        let listed = DesktopWindow(
+            id: 1, pid: getpid(), appName: "Demo", title: "Page", frame: .zero, origin: "ade_launched",
+            minimized: false, singleInstance: false
+        )
+        let windows = WindowControl(ownership: OwnershipRegistry(), log: { _ in }, emit: { _ in })
+        let seen = driver.observe(laneId: "lane", windows: [listed], limit: 9, windowControl: windows, timeBudget: 5)
+        return seen.elements.last { $0.focused }.map { NSAccessibility.Role(rawValue: $0.role) }
     }
 
     func showSheet() {
