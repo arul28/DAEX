@@ -340,6 +340,11 @@ export function adeCloudLaneIndexRead(): boolean {
   return state.readAtMs !== null;
 }
 
+/** Timestamp (ms) of the last live cloud-computers read in this window, or null if none yet. */
+export function adeCloudLaneIndexReadAtMs(): number | null {
+  return state.readAtMs;
+}
+
 /**
  * Whether a read (or this account's copy) filled the index. ADE Web keeps no
  * copy, so a page that just loaded knows no ADE Cloud computer yet: a miss

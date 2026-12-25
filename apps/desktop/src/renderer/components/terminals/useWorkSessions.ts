@@ -3154,10 +3154,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       let saved: { row: CloudSavedChatRow; computerGone?: boolean } | null = null;
       if (
         existing
-        && !isNativeSubagentCopy(existing.row)
+        && !isNativeSubagentCopy(existing.sourceRow ?? existing.row)
         && savedRowMatchesProjectScope(existing.row, { projectOrigin, projectId, searchedByProjectOrigin: false })
       ) {
-        saved = { row: existing.row, computerGone: existing.computerGone };
+        saved = { row: existing.sourceRow ?? existing.row, computerGone: existing.computerGone };
       } else {
         const accountMachineKey = targetCloudKeyAtRest
           ?? (targetPin.kind === "remote"

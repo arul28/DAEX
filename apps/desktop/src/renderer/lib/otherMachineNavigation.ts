@@ -8,7 +8,6 @@
 
 import type { LaneSummary, OpenProjectBinding } from "../../shared/types";
 import type { CloudMachinesResult } from "../../shared/adeCloud";
-import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
 import type { CloudSavedChatList, CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
 import type { AdeAccountMachinesResult } from "../../shared/types/account";
 import type { MachineConnectOptions, MachineConnectResult } from "../../shared/machineAddress";
@@ -20,10 +19,10 @@ import { navigateToAppTarget } from "./openExternal";
 import { isAdeAvailable } from "./adeAvailability";
 import { isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { savedChatLocationForSession, subscribeSavedChatLocations } from "../state/cloudSavedChats";
-import { onAccountScopeChange } from "../state/accountScopedStorage";
-import { watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
+import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange } from "../state/accountScopedStorage";
+import { subscribeCloudMachinesSnapshot, watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { sameMachineKey } from "../../shared/machineAddress";
-import { adeCloudLaneComputersNow, cloudLaneIndexFresh, noteCloudLaneMachines } from "../state/adeCloudLaneIndex";
+import { adeCloudLaneComputersNow, cloudLaneIndexFresh, noteCloudLaneMachines, subscribeAdeCloudLaneComputers } from "../state/adeCloudLaneIndex";
 import { sameRepositoryNow } from "../state/accountProjectListStore";
 import {
   buildAllMachineLanes,
@@ -69,6 +68,9 @@ async function findSavedChatById(
 /**
  * Look up a session's saved copy directly (paginated), used as a fallback when
  * live lookup on a connected machine still does not find an archived/resting chat.
+ * When `accountMachineKey` is provided and misses (e.g. a moved lane whose copy
+ * is saved under its new or former computer key), retries related moved/former
+ * keys and finally falls back to `repoOrigin` when available.
  */
 export async function lookupSavedCopyForSession(
   query: { sessionId: string; accountMachineKey?: string | null; repoOrigin?: string | null; signal?: AbortSignal },
@@ -78,11 +80,31 @@ export async function lookupSavedCopyForSession(
     ?? ((args: CloudSavedChatsListArgs) => window.ade?.cloud?.savedChats?.list?.(args).catch(() => null) ?? Promise.resolve(null));
   const explicitKey = query.accountMachineKey?.trim() || null;
   const repoKey = normalizeGitRemoteIdentity(query.repoOrigin ?? null);
-  const row = await findSavedChatById(fetcher, {
-    chatId: query.sessionId,
-    ...(explicitKey ? { machineKey: explicitKey } : repoKey ? { projectKey: repoKey } : {}),
-    signal: query.signal,
-  });
+  let row: CloudSavedChatRow | null = null;
+  if (explicitKey) {
+    for (const candidateKey of relatedMachineKeysFor(explicitKey)) {
+      if (query.signal?.aborted) return null;
+      row = await findSavedChatById(fetcher, {
+        chatId: query.sessionId,
+        machineKey: candidateKey,
+        signal: query.signal,
+      });
+      if (row) break;
+    }
+    if (!row && repoKey && !query.signal?.aborted) {
+      row = await findSavedChatById(fetcher, {
+        chatId: query.sessionId,
+        projectKey: repoKey,
+        signal: query.signal,
+      });
+    }
+  } else {
+    row = await findSavedChatById(fetcher, {
+      chatId: query.sessionId,
+      ...(repoKey ? { projectKey: repoKey } : {}),
+      signal: query.signal,
+    });
+  }
   if (!row) return null;
   return { sessionId: query.sessionId, laneId: row.laneId ?? null, machineKey: row.machineKey?.trim() || explicitKey, row };
 }
@@ -92,6 +114,7 @@ export type ConnectOnlineTargetArgs = {
   laneId?: string | null;
   accountMachineKey?: string | null;
   repoOrigin?: string | null;
+  signal?: AbortSignal;
 };
 
 export type ConnectOnlineTargetResult =
@@ -136,7 +159,12 @@ export async function connectOnlineUnconnectedMachinesForTarget(
     ?? ((args: CloudSavedChatsListArgs) => window.ade?.cloud?.savedChats?.list?.(args).catch(() => null) ?? Promise.resolve(null));
   const matchesRepo = deps.matchesRepo ?? sameRepositoryNow;
 
+  const readAccount = accountReadStamp();
+  const stale = (): boolean => Boolean(target.signal?.aborted || !isAccountReadCurrent(readAccount));
+  if (stale()) return { kind: "none" };
+
   const snapshot = await getSnapshot();
+  if (stale()) return { kind: "none" };
   const connectedKeys = new Set<string>();
   const connectedTargetIdByKey = new Map<string, string>();
   for (const conn of snapshot?.connections ?? []) {
@@ -184,6 +212,7 @@ export async function connectOnlineUnconnectedMachinesForTarget(
   );
   const needLiveCloudFetch = !seedFromIndex || cloudByKey.size === 0 || !hasExplicitInIndex || !hasLaneInIndex;
   const cloudResult = needLiveCloudFetch ? await listCloud() : null;
+  if (stale()) return { kind: "none" };
   if (cloudResult?.state === "ok") {
     // Guard against web responses with `computersUnread: true` returning `[]`, which must never overwrite a valid lane index.
     if (!deps.listCloudMachines && !cloudResult.computersUnread) {
@@ -237,7 +266,7 @@ export async function connectOnlineUnconnectedMachinesForTarget(
   let checkedSavedChats = false;
 
   const trySavedCopyRecovery = async (): Promise<ConnectOnlineTargetResult> => {
-    if (!targetSessionId) return { kind: "none" };
+    if (!targetSessionId || stale()) return { kind: "none" };
     if (savedMatch) {
       return {
         kind: "saved-copy",
@@ -248,12 +277,18 @@ export async function connectOnlineUnconnectedMachinesForTarget(
     }
     if (checkedSavedChats) return { kind: "none" };
     checkedSavedChats = true;
-    const row = await findSavedChatById(listSaved, {
-      chatId: targetSessionId,
-      ...(explicitKey ? { machineKey: explicitKey } : repoKey ? { projectKey: repoKey } : {}),
-    });
-    if (row) {
-      return { kind: "saved-copy", sessionId: targetSessionId, laneId: row.laneId ?? targetLaneId, savedRow: row };
+    const hit = await lookupSavedCopyForSession(
+      {
+        sessionId: targetSessionId,
+        accountMachineKey: explicitKey,
+        repoOrigin: repoKey,
+        signal: target.signal,
+      },
+      listSaved,
+    );
+    if (stale()) return { kind: "none" };
+    if (hit) {
+      return { kind: "saved-copy", sessionId: targetSessionId, laneId: hit.row.laneId ?? targetLaneId, savedRow: hit.row };
     }
     return { kind: "none" };
   };
@@ -294,7 +329,9 @@ export async function connectOnlineUnconnectedMachinesForTarget(
       const row = await findSavedChatById(listSaved, {
         chatId: targetSessionId,
         ...(repoKey ? { projectKey: repoKey } : {}),
+        signal: target.signal,
       });
+      if (stale()) return { kind: "none" };
       if (row?.machineKey?.trim()) {
         savedMatch = { machineKey: row.machineKey.trim(), laneId: row.laneId ?? null, row };
         const cloudBox = cloudByKey.get(savedMatch.machineKey.toLowerCase());
@@ -333,6 +370,7 @@ export async function connectOnlineUnconnectedMachinesForTarget(
   const isOnlineAccountMachine = async (key: string): Promise<boolean> => {
     if (onlineAccountKeys === null) {
       const listed = await listAccount();
+      if (stale()) return false;
       onlineAccountKeys = new Set(
         listed?.state === "ok"
           ? listed.machines.filter((m) => m.online).map((m) => m.machineKey.trim().toLowerCase())
@@ -344,6 +382,7 @@ export async function connectOnlineUnconnectedMachinesForTarget(
 
   const toConnect: string[] = [];
   for (const key of candidateKeys) {
+    if (stale()) return { kind: "none" };
     const cloudBox = cloudByKey.get(key.toLowerCase());
     if (cloudBox) {
       if (cloudBox.state === "running") toConnect.push(key);
@@ -354,6 +393,7 @@ export async function connectOnlineUnconnectedMachinesForTarget(
     }
   }
 
+  if (stale()) return { kind: "none" };
   if (toConnect.length === 0) {
     return await trySavedCopyRecovery();
   }
@@ -548,9 +588,37 @@ function movedMachineKeysFor(ownerKey: string): string[] {
   const cloud = watchedCloudMachines();
   if (cloud?.state === "ok" && !cloud.computersUnread) {
     for (const machine of cloud.machines) {
-      const formerKeys = (machine as CloudLaneMachine).formerMachineKeys;
-      if (machine.machineKey && formerKeys?.some((former) => sameMachineKey(former, ownerKey))) {
+      if (machine.machineKey && machine.formerMachineKeys?.some((former) => sameMachineKey(former, ownerKey))) {
         add(machine.machineKey);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns `[ownerKey]` followed by any moved-to computer keys (where `ownerKey`
+ * is a former key) and any former keys replaced by `ownerKey` (for links naming
+ * the new computer before it has saved its own copy).
+ */
+function relatedMachineKeysFor(ownerKey: string): string[] {
+  const out: string[] = [ownerKey];
+  const add = (candidate: string | null | undefined) => {
+    const trimmed = candidate?.trim();
+    if (!trimmed) return;
+    if (!out.some((existing) => sameMachineKey(existing, trimmed))) out.push(trimmed);
+  };
+  for (const moved of movedMachineKeysFor(ownerKey)) add(moved);
+  for (const computer of adeCloudLaneComputersNow()) {
+    if (computer.machineKey && sameMachineKey(computer.machineKey, ownerKey)) {
+      for (const former of computer.formerMachineKeys ?? []) add(former);
+    }
+  }
+  const cloud = watchedCloudMachines();
+  if (cloud?.state === "ok" && !cloud.computersUnread) {
+    for (const machine of cloud.machines) {
+      if (machine.machineKey && sameMachineKey(machine.machineKey, ownerKey)) {
+        for (const former of machine.formerMachineKeys ?? []) add(former);
       }
     }
   }
@@ -598,11 +666,11 @@ const SAVED_COPY_READ_NUDGE_MS = 750;
 /**
  * Resolves true once the union lists the chat (optionally constrained to
  * `ownerMachineKey`), false after {@link SAVED_COPY_LOOKUP_MS} (or immediately
- * if `shouldCancel` reports true). For a chat whose computer can't answer
- * (deleted, asleep or unreachable): only the account's saved copy lists it, so
- * the wait needs no online machine, and `requestRead` asks the account for its
- * saved chats again, past their 30 s wait. `onWaitChange` brackets the wait so
- * the caller keeps the union sync running for it.
+ * if `signal` aborts or `shouldCancel` reports true). For a chat whose computer
+ * can't answer (deleted, asleep or unreachable): only the account's saved copy
+ * lists it, so the wait needs no online machine, and `requestRead` asks the
+ * account for its saved chats again, past their 30 s wait. `onWaitChange`
+ * brackets the wait so the caller keeps the union sync running for it.
  */
 export async function waitForSavedCopyListing(
   sessionId: string,
@@ -610,8 +678,9 @@ export async function waitForSavedCopyListing(
   onWaitChange: (waiting: boolean) => void,
   ownerMachineKey?: string | null | (() => string | null | undefined),
   shouldCancel?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  if (shouldCancel?.()) return false;
+  if (signal?.aborted || shouldCancel?.()) return false;
   const resolveOwner = (): string | null | undefined =>
     typeof ownerMachineKey === "function" ? ownerMachineKey() : ownerMachineKey;
   if (unionListsSession(rootAppStoreApi.getState().crossMachineLanesByMachineId, sessionId, resolveOwner())) return true;
@@ -620,21 +689,18 @@ export async function waitForSavedCopyListing(
   try {
     return await new Promise<boolean>((resolve) => {
       let settled = false;
-      let unsubscribeStore: (() => void) | null = null;
-      let unsubscribeLocations: (() => void) | null = null;
-      let unsubscribeAccount: (() => void) | null = null;
+      const unsubscribes: Array<() => void> = [];
       const finish = (found: boolean) => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
         window.clearTimeout(nudge);
-        unsubscribeStore?.();
-        unsubscribeLocations?.();
-        unsubscribeAccount?.();
+        for (const unsub of unsubscribes) unsub();
         resolve(found);
       };
+      const onAbort = () => finish(false);
       const check = () => {
-        if (shouldCancel?.()) {
+        if (signal?.aborted || shouldCancel?.()) {
           finish(false);
           return;
         }
@@ -644,15 +710,23 @@ export async function waitForSavedCopyListing(
       };
       const timer = window.setTimeout(() => finish(false), SAVED_COPY_LOOKUP_MS);
       const nudge = window.setTimeout(() => {
-        if (shouldCancel?.()) {
+        if (signal?.aborted || shouldCancel?.()) {
           finish(false);
           return;
         }
         requestRead();
       }, SAVED_COPY_READ_NUDGE_MS);
-      unsubscribeStore = rootAppStoreApi.subscribe(check);
-      unsubscribeLocations = subscribeSavedChatLocations(check);
-      unsubscribeAccount = onAccountScopeChange(check);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        unsubscribes.push(() => signal.removeEventListener("abort", onAbort));
+      }
+      unsubscribes.push(
+        rootAppStoreApi.subscribe(check),
+        subscribeSavedChatLocations(check),
+        subscribeAdeCloudLaneComputers(check),
+        subscribeCloudMachinesSnapshot(check),
+        onAccountScopeChange(check),
+      );
       check();
     });
   } finally {

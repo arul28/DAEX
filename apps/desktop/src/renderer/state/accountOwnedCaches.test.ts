@@ -144,6 +144,71 @@ describe("caches of another machine's data", () => {
       window.ade = prevAde;
     }
   });
+
+  it("drops in-flight connectOnlineUnconnectedMachinesForTarget replies on account switch before writing lane index or connecting", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    const { accountScope } = await import("./accountScopedStorage");
+    accountScope();
+    publishAccountStatus(status("user-a"));
+
+    const { connectOnlineUnconnectedMachinesForTarget } = await import("../lib/otherMachineNavigation");
+    const { adeCloudLaneComputersNow } = await import("./adeCloudLaneIndex");
+
+    let resolveCloudList!: (value: unknown) => void;
+    const cloudListPromise = new Promise((resolve) => {
+      resolveCloudList = resolve;
+    });
+    const connectMachine = vi.fn().mockResolvedValue(undefined);
+    const prevAde = window.ade;
+    window.ade = {
+      ...prevAde,
+      cloud: {
+        ...prevAde?.cloud,
+        listMachines: vi.fn().mockReturnValue(cloudListPromise),
+        savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+      },
+      account: {
+        ...prevAde?.account,
+        listMachines: vi.fn().mockResolvedValue({
+          machines: [{ machineKey: "mk-account-a-box", status: "online" }],
+        }),
+      },
+    } as unknown as Window["ade"];
+
+    try {
+      const pending = connectOnlineUnconnectedMachinesForTarget(
+        {
+          accountMachineKey: "mk-account-a-box",
+          sessionId: "chat-account-a-1",
+          laneId: "lane-account-a-1",
+          repoOrigin: "github.com/acme/repo",
+        },
+        {
+          getConnectionSnapshot: vi.fn().mockResolvedValue({ connections: [] } as never),
+          connectMachine,
+        },
+      );
+
+      // Account switches from A to B while Account A's `cloud.listMachines` is still in flight.
+      publishAccountStatus(status("user-b"));
+      resolveCloudList({
+        state: "ok",
+        machines: [{
+          instanceId: "inst-account-a",
+          machineKey: "mk-account-a-box",
+          state: "running",
+          lane: { laneId: "lane-account-a-1", laneName: "Account A Lane", projectOrigin: "github.com/acme/repo" },
+        }],
+      });
+
+      await expect(pending).resolves.toEqual({ kind: "none" });
+      expect(adeCloudLaneComputersNow()).toEqual([]);
+      expect(connectMachine).not.toHaveBeenCalled();
+    } finally {
+      window.ade = prevAde;
+    }
+  });
 });
 
 describe("persisted lane cache of another machine's copy", () => {

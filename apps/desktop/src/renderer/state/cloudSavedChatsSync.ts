@@ -17,8 +17,8 @@ import { isRuntimeTransportTimeoutError } from "../../shared/runtimeErrors";
 import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { wokenMachineConnectWaitMs } from "../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../shared/cloudMac";
-import { rootAppStoreApi } from "./appStore";
-import { adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, cloudLaneIndexFresh } from "./adeCloudLaneIndex";
+import { projectStateKeyForBinding, rootAppStoreApi, surfaceStoresForProjectKey } from "./appStore";
+import { adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, adeCloudLaneIndexReadAtMs, cloudLaneIndexFresh } from "./adeCloudLaneIndex";
 import { getChatLaunchEntry } from "./chatLaunchStore";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
@@ -54,7 +54,6 @@ import { sendThroughAdeCloudQueue } from "./adeCloudChatQueue";
 import { startAdeCloudRestingReads } from "./adeCloudRestingReads";
 import { isSavedTerminalSession, savedTerminalAddress, savedTerminalSession } from "./cloudSavedTerminals";
 import { prRowKey, savedLanePrs } from "./savedPullRequests";
-import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { scoutsByChatId } from "./botsStore";
@@ -149,7 +148,7 @@ export type SavedChatsContext = {
   projectKey: string | null;
   /** Optional resting cloud computer key when `projectKey` is null (a repo-less sleeping cloud folder). */
   machineKey?: string | null;
-  /** The folder's project id on that computer when `projectKey` is null, to exclude chats from other projects. */
+  /** The tab's bound project id (used to scope repo-less folders and fallback-match rows without a `projectKey`). */
   projectId?: string | null;
   /** False once the window hid, or moved to another project or account: an answer for this read is then dropped. */
   isActive: () => boolean;
@@ -192,29 +191,15 @@ const deletedChatKey = (chatId: string) => `chat\u0000${chatId}`;
  * so refreshing page 1–10 never evicts an open hydrated saved chat or its read location.
  */
 const MAX_HYDRATED_SAVED_CHATS = 50;
-let hydratedAccountUserId: string | null | undefined = undefined;
 let hydratedAccountGeneration = 0;
 const hydratedSavedChatRows = new Map<string, {
-  pinKey: string;
-  machineId: string;
-  location: SavedChatLocation;
-  row: RoutedSavedChatRow;
   /** Un-routed row as received from the account (with any local patches applied), re-routed on replay. */
   sourceRow: CloudSavedChatRow;
+  /** When `sourceRow` was fetched from the account; stale `computer.state === "exists"` does not override newer cloud reads. */
+  hydratedAtMs: number;
   computerGoneHint?: boolean;
   accountGeneration: number;
 }>();
-
-// Clear explicitly hydrated saved chats on every account change or sign-out so
-// rows from a prior account can never reappear when another account opens the same repo.
-subscribeAccountStatus((status) => {
-  const nextUserId = status?.signedIn ? (status.userId ?? null) : null;
-  if (hydratedAccountUserId !== undefined && hydratedAccountUserId !== nextUserId) {
-    hydratedAccountGeneration += 1;
-    hydratedSavedChatRows.clear();
-  }
-  hydratedAccountUserId = nextUserId;
-});
 
 /** Current account generation for guarding async saved-chat hydration replies across account switches. */
 export function currentSavedChatsAccountGeneration(): number {
@@ -229,7 +214,7 @@ export function noteCloudSavedChatsDeleted(deleted: { laneIds?: readonly string[
   for (const laneId of deletedLanes) deletedSince.set(deletedLaneKey(laneId), tick);
   for (const chatId of deletedChats) deletedSince.set(deletedChatKey(chatId), tick);
   for (const [key, entry] of hydratedSavedChatRows) {
-    if (deletedChats.has(entry.row.chatId) || (entry.row.laneId && deletedLanes.has(entry.row.laneId))) {
+    if (deletedChats.has(entry.sourceRow.chatId) || (entry.sourceRow.laneId && deletedLanes.has(entry.sourceRow.laneId))) {
       hydratedSavedChatRows.delete(key);
     }
   }
@@ -263,10 +248,8 @@ export function patchCloudSavedChatRows(chatIds: ReadonlySet<string>, patch: Sav
   patchedSince.push({ tick: ++deleteTick, sessionIds: new Set(chatIds), patch });
   patchSavedChatLocations(chatIds, patch);
   for (const entry of hydratedSavedChatRows.values()) {
-    if (!chatIds.has(entry.row.chatId)) continue;
+    if (!chatIds.has(entry.sourceRow.chatId)) continue;
     entry.sourceRow = { ...entry.sourceRow, ...patch };
-    entry.row = { ...entry.row, ...patch };
-    entry.location = { ...entry.location, row: { ...entry.location.row, ...patch } };
   }
 }
 
@@ -397,7 +380,7 @@ const realBinding = (
 };
 
 /** A saved chat row, listed under the machine its lane is on now (`savedOnMachineKey`: where its copy was saved). */
-type RoutedSavedChatRow = CloudSavedChatRow & { savedOnMachineKey?: string };
+type RoutedSavedChatRow = CloudSavedChatRow & { savedOnMachineKey?: string; sourceRow?: CloudSavedChatRow };
 
 /**
  * Contract C3 for saved chats: a chat whose lane moved to a new computer is
@@ -415,7 +398,7 @@ function routeSavedChatsToLaneComputers(rows: readonly CloudSavedChatRow[]): Rou
       ? { machineKey: lane.machineKey, instanceId: lane.instanceId }
       : null;
     const routed: RoutedSavedChatRow = movedTo
-      ? { ...row, machineKey: movedTo.machineKey, instanceId: movedTo.instanceId, savedOnMachineKey: row.machineKey }
+      ? { ...row, machineKey: movedTo.machineKey, instanceId: movedTo.instanceId, savedOnMachineKey: row.machineKey, sourceRow: row }
       : row;
     const key = `${routed.machineKey.toLowerCase()}\u0000${routed.chatId}`;
     const current = kept.get(key);
@@ -477,11 +460,128 @@ export function routedSavedChatMachineKey(row: CloudSavedChatRow): string | null
 }
 
 /**
+ * Shared non-cloud row guard: rows the server says no DAEX Cloud computer ever
+ * saved (`computer: null`) belong to one of the user's own machines and must
+ * never hydrate or list as deleted DAEX Cloud computers.
+ */
+function isNonCloudSavedRow(
+  row: RoutedSavedChatRow,
+  box: ReturnType<typeof cloudBoxForMachine>,
+  laneComputer: ReturnType<typeof adeCloudLaneComputerForMachine>,
+): boolean {
+  return !box && !laneComputer && !row.savedOnMachineKey && row.computer === null;
+}
+
+/**
+ * Finds an already-live session owned by this computer — either in a foreign
+ * connected machine's cross-machine slice or in the active remote tab's own
+ * surface/root session cache (scoped strictly to the active binding's state key).
+ */
+function findLiveSessionForMachine(
+  store: ReturnType<typeof rootAppStoreApi.getState>,
+  machineKey: string,
+  targetId: string | null,
+  chatId: string,
+): TerminalSessionSummary | null {
+  for (const slice of Object.values(store.crossMachineLanesByMachineId)) {
+    if (isSavedChatsMachineId(slice.machineId) || slice.online !== true) continue;
+    const matchesMachine = (targetId != null && slice.machineId === targetId)
+      || sameMachineKey(slice.accountMachineKey ?? cloudConnectionMachineKey(slice.machineId), machineKey);
+    if (!matchesMachine) continue;
+    const live = slice.sessions.find((entry) => entry.id === chatId && !entry.cloudSavedCopy);
+    if (live) return live;
+  }
+  const activeBinding = store.projectBinding;
+  if (activeBinding?.kind === "remote") {
+    const activeMatches = (targetId != null && activeBinding.targetId === targetId)
+      || sameMachineKey(cloudConnectionMachineKey(activeBinding.targetId), machineKey);
+    if (activeMatches && machineOnline(activeBinding.targetId)) {
+      const stateKey = projectStateKeyForBinding(activeBinding);
+      if (stateKey) {
+        for (const surface of surfaceStoresForProjectKey(stateKey)) {
+          const hit = surface.getState().sessionsCacheByProject[stateKey]?.find((entry) => entry.id === chatId && !entry.cloudSavedCopy);
+          if (hit) return hit;
+        }
+        const rootHit = store.sessionsCacheByProject[stateKey]?.find((entry) => entry.id === chatId && !entry.cloudSavedCopy);
+        if (rootHit) return rootHit;
+      }
+    }
+  }
+  return null;
+}
+
+type SavedMachineFacts = {
+  connection: RemoteRuntimeConnectionStatus | null;
+  gone: boolean;
+  resting: boolean;
+  name: string | null;
+  laneComputer: boolean;
+};
+
+/**
+ * Resolves `{ computerGone, resting }` consistently across `hydrateSavedChatRowInUnion`
+ * and `refreshCloudSavedChats` replay so on-demand hydration and refreshes never drift.
+ */
+function resolveSavedChatComputerState(args: {
+  machineKey: string;
+  routed: RoutedSavedChatRow;
+  box: ReturnType<typeof cloudBoxForMachine>;
+  laneComputer: ReturnType<typeof adeCloudLaneComputerForMachine>;
+  cloudBoxes: readonly NonNullable<ReturnType<typeof watchedCloudMachines>>["machines"][number][] | null;
+  hasConnection: boolean;
+  facts?: SavedMachineFacts | null;
+  computerGoneHint?: boolean;
+  previousComputerGone?: boolean;
+  /** False when replaying a row older than the latest live cloud-computers read. */
+  allowToldExists: boolean;
+}): { computerGone: boolean; resting: boolean } {
+  const { machineKey, routed, box, laneComputer, cloudBoxes, hasConnection, facts, computerGoneHint, previousComputerGone, allowToldExists } = args;
+  const told = !routed.savedOnMachineKey ? (routed.computer ?? null) : null;
+  // When replaying a hydrated row older than the latest live cloud-computers
+  // read, discard its stale `exists` answer across EVERY branch so `cloudBoxes`
+  // and `cloudLaneIndexFresh()` can still detect that the computer was deleted.
+  const answer = told?.state === "exists" && !allowToldExists ? null : told;
+  const existsNow = answer?.state === "exists" || box != null || laneComputer != null;
+  const computerGone = facts
+    ? facts.gone
+    : (
+        goneMachineKeys.has(machineKey.toLowerCase())
+        || (!existsNow && (
+          (!routed.savedOnMachineKey && computerGoneHint === true)
+          || previousComputerGone === true
+          || answer?.state === "deleted"
+          || (cloudBoxes != null ? true : !answer && !hasConnection && cloudLaneIndexFresh())
+        ))
+      );
+  const knownState = box?.state ?? laneComputer?.state ?? null;
+  const resting = facts
+    ? facts.resting
+    : (computerGone || (knownState != null && knownState !== "running"));
+  return { computerGone, resting };
+}
+
+function resolveSavedMachineName(args: {
+  laneComputer: ReturnType<typeof adeCloudLaneComputerForMachine>;
+  connection: RemoteRuntimeConnectionStatus | null;
+  box: ReturnType<typeof cloudBoxForMachine>;
+  computerGone: boolean;
+  previousName?: string | null;
+}): string {
+  const { laneComputer, connection, box, computerGone, previousName } = args;
+  return (laneComputer ? ADE_CLOUD_NAME : null)
+    ?? connection?.target.name
+    ?? box?.name
+    ?? (computerGone ? null : previousName)
+    ?? ADE_CLOUD_NAME;
+}
+
+/**
  * Hydrate a single saved chat row discovered via on-demand paginated lookup
- * into the cross-machine union under its synthetic `cloud-saved:<machineKey>`
- * slice, and register its saved-copy read location so Work opens it cleanly
- * even if it sat past the sidebar's 10-page sync cap or belongs to an already-
- * connected machine whose live list does not include that archived session.
+ * into the cross-machine union under its resting paired slice or synthetic
+ * `cloud-saved:<machineKey>` slice, and register its saved-copy read location
+ * so Work opens it cleanly even if it sat past the sidebar's 10-page sync cap
+ * or belongs to an already-connected machine whose live list does not include
+ * that archived session.
  */
 export function hydrateSavedChatRowInUnion(
   row: CloudSavedChatRow,
@@ -500,24 +600,15 @@ export function hydrateSavedChatRowInUnion(
   const routed = routeSavedChatsToLaneComputers([sourceRow])[0];
   const machineKey = routed?.machineKey?.trim();
   if (!routed || !machineKey) return null;
-  const effectiveRow: RoutedSavedChatRow = routed;
   const cloud = watchedCloudMachines();
   const cloudBoxes = cloud?.state === "ok" && !cloud.computersUnread ? cloud.machines : null;
-  const box = cloudBoxes ? cloudBoxForMachine(cloudBoxes, { machineKey, hostname: effectiveRow.instanceId }) : null;
-  const laneComputer = adeCloudLaneComputerForMachine({ machineKey, hostname: effectiveRow.instanceId });
-  // Mirror `refreshCloudSavedChats`: rows the server says no DAEX Cloud
-  // computer ever saved (`computer: null`) belong to a non-cloud machine and
-  // must never be hydrated as deleted DAEX Cloud computers.
-  if (!box && !laneComputer && !effectiveRow.savedOnMachineKey && effectiveRow.computer === null) {
+  const box = cloudBoxes ? cloudBoxForMachine(cloudBoxes, { machineKey, hostname: routed.instanceId }) : null;
+  const laneComputer = adeCloudLaneComputerForMachine({ machineKey, hostname: routed.instanceId });
+  if (isNonCloudSavedRow(routed, box, laneComputer)) {
     return null;
   }
   const store = rootAppStoreApi.getState();
-  const existingLiveSession = Object.values(store.crossMachineLanesByMachineId).find((slice) =>
-    !isSavedChatsMachineId(slice.machineId)
-    && slice.online === true
-    && sameMachineKey(slice.accountMachineKey ?? cloudConnectionMachineKey(slice.machineId), machineKey)
-    && slice.sessions.some((entry) => entry.id === effectiveRow.chatId),
-  )?.sessions.find((entry) => entry.id === effectiveRow.chatId) ?? null;
+  const existingLiveSession = findLiveSessionForMachine(store, machineKey, null, routed.chatId);
   if (existingLiveSession) {
     return existingLiveSession;
   }
@@ -528,19 +619,27 @@ export function hydrateSavedChatRowInUnion(
   ) ?? null;
   const machineId = pairedRestingSlice?.machineId ?? `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
   const previous = pairedRestingSlice ?? store.crossMachineLanesByMachineId[machineId] ?? null;
-  const machineName = previous?.machineName ?? (laneComputer ? ADE_CLOUD_NAME : box?.name) ?? ADE_CLOUD_NAME;
-  const binding = previous?.binding ?? savedBinding(machineId, effectiveRow, machineName);
-  const told = !effectiveRow.savedOnMachineKey ? (effectiveRow.computer ?? null) : null;
-  const existsNow = told?.state === "exists" || box != null || laneComputer != null;
-  const computerGone = goneMachineKeys.has(machineKey.toLowerCase())
-    || (!existsNow && (
-      (!effectiveRow.savedOnMachineKey && options?.computerGone === true)
-      || previous?.computerGone === true
-      || told?.state === "deleted"
-      || cloudBoxes != null
-    ));
-  const session = savedChatSession(effectiveRow, computerGone, true);
-  const lane = savedChatLane(effectiveRow);
+  const { computerGone, resting } = resolveSavedChatComputerState({
+    machineKey,
+    routed,
+    box,
+    laneComputer,
+    cloudBoxes,
+    hasConnection: pairedRestingSlice != null,
+    computerGoneHint: options?.computerGone,
+    previousComputerGone: previous?.computerGone === true,
+    allowToldExists: true,
+  });
+  const machineName = resolveSavedMachineName({
+    laneComputer,
+    connection: null,
+    box,
+    computerGone,
+    previousName: previous?.machineName,
+  });
+  const binding = previous?.binding ?? savedBinding(machineId, routed, machineName);
+  const session = savedChatSession(routed, computerGone, resting);
+  const lane = savedChatLane(routed);
   const existingLanes = previous?.lanes ?? [];
   const nextLanes = existingLanes.some((entry) => entry.id === lane.id)
     ? existingLanes
@@ -551,20 +650,30 @@ export function hydrateSavedChatRowInUnion(
   ];
   const location: SavedChatLocation = {
     machineKey,
-    readMachineKey: effectiveRow.savedOnMachineKey ?? machineKey,
-    chatId: effectiveRow.chatId,
+    readMachineKey: routed.savedOnMachineKey ?? machineKey,
+    chatId: routed.chatId,
     machineId,
     computerGone,
-    row: effectiveRow,
+    row: routed,
+    sourceRow,
   };
-  const hydratedKey = `${sourceRow.machineKey.toLowerCase()}\u0000${effectiveRow.chatId}`;
+  const hydratedKey = `${sourceRow.machineKey.toLowerCase()}\u0000${routed.chatId}`;
+  // Drop any older hydrated entry for the same chat that routes onto this same
+  // machine (e.g. hydrated from old box A, then later hydrated from new box B)
+  // so replay never emits duplicate sessions or prefers the older copy.
+  for (const [existingKey, existingEntry] of hydratedSavedChatRows) {
+    if (existingKey === hydratedKey || existingEntry.sourceRow.chatId !== routed.chatId) continue;
+    const existingRouted = routeSavedChatsToLaneComputers([existingEntry.sourceRow])[0];
+    if (existingRouted && sameMachineKey(existingRouted.machineKey, machineKey)) {
+      if (existingEntry.sourceRow.updatedAt <= sourceRow.updatedAt) {
+        hydratedSavedChatRows.delete(existingKey);
+      }
+    }
+  }
   hydratedSavedChatRows.delete(hydratedKey);
   hydratedSavedChatRows.set(hydratedKey, {
-    pinKey: binding.key,
-    machineId,
-    location,
-    row: effectiveRow,
     sourceRow,
+    hydratedAtMs: Date.now(),
     ...(options?.computerGone === true ? { computerGoneHint: true } : {}),
     accountGeneration: hydratedAccountGeneration,
   });
@@ -731,11 +840,12 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     const cloud = watchedCloudMachines();
     // A list whose computers the server did not give (`computersUnread`) says nothing about them.
     const cloudBoxes = cloud?.state === "ok" && !cloud.computersUnread ? cloud.machines : null;
-    const machineFacts = new Map<string, { connection: RemoteRuntimeConnectionStatus | null; gone: boolean; resting: boolean; name: string | null; laneComputer: boolean }>();
+    const machineFacts = new Map<string, SavedMachineFacts>();
     // Machines whose copies moved there with their lane (lowercase keys): no
     // ADE Cloud computer, so their saved CLI copies list nowhere either.
     const notCloudMachineKeys = new Set<string>();
     for (const [machineKey, rows] of byMachine) {
+      const lowerKey = machineKey.toLowerCase();
       const connection = connectionFor(context.connections, machineKey, rows[0]!.instanceId);
       const box = cloudBoxes ? cloudBoxForMachine(cloudBoxes, { machineKey, hostname: rows[0]!.instanceId }) : null;
       const laneComputer = adeCloudLaneComputerForMachine({ machineKey, hostname: rows[0]!.instanceId });
@@ -744,35 +854,33 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       // That machine lists its own chats, and one removed from the account is
       // not a deleted ADE Cloud computer, so they list nowhere. An older
       // server sends no field (undefined) and decides nothing here.
-      if (!box && !laneComputer && rows.every((row) => !row.savedOnMachineKey && row.computer === null)) {
+      if (rows.every((row) => isNonCloudSavedRow(row, box, laneComputer))) {
         byMachine.delete(machineKey);
-        notCloudMachineKeys.add(machineKey.toLowerCase());
+        notCloudMachineKeys.add(lowerKey);
         continue;
       }
       // Gone only when the account says so: the list's own answer for the
       // computer that saved the chats (a row moved to its lane's new computer
       // speaks for the old one, so it doesn't count), the live computer list,
-      // or a reach that found it off the account. With no answer from the
-      // list (an older server), a lane index read in the last few minutes
-      // decides. No connection on THIS desktop is not gone: another desktop
-      // made it, and a send reaches it by its key. One row that says the
-      // computer exists, or a live entry in the computer list, outweighs a delete.
+      // the fresh lane index, or a reach that found it off the account.
       const answers = rows.flatMap((row) => (!row.savedOnMachineKey && row.computer ? [row.computer] : []));
       const told = answers.find((answer) => answer.state === "exists") ?? answers[0] ?? null;
+      const existsInCloud = box != null || laneComputer != null;
       // A row that says the computer exists outweighs a computer list that lacks it: one short or
       // kept list read must never send a stopped computer's next message to a new computer.
-      const gone = goneMachineKeys.has(machineKey.toLowerCase())
-        || (told?.state === "deleted" && !box)
-        || (told?.state !== "exists" && (cloudBoxes != null ? !box : !told && !connection && cloudLaneIndexFresh() && !laneComputer));
+      const gone = goneMachineKeys.has(lowerKey)
+        || (told?.state === "deleted" && !existsInCloud)
+        || (told?.state !== "exists" && (cloudBoxes != null ? !existsInCloud : !told && !connection && cloudLaneIndexFresh() && !laneComputer));
       const knownState = box?.state ?? laneComputer?.state ?? null;
       const resting = gone || (knownState != null && knownState !== "running");
       // A lane's own computer reads as ADE Cloud, asleep or awake, as the live
       // list names it; its connection keeps the lane name it was made with.
-      machineFacts.set(machineKey, { connection, gone, resting, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });
+      machineFacts.set(lowerKey, { connection, gone, resting, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });
     }
     const cloudTargets = new Map<string, string>();
     const deletedTargetIds = new Set<string>();
-    for (const [machineKey, facts] of machineFacts) {
+    for (const [machineKey] of byMachine) {
+      const facts = machineFacts.get(machineKey.toLowerCase())!;
       if (!facts.connection) continue;
       if (facts.gone) deletedTargetIds.add(facts.connection.target.id);
       else cloudTargets.set(facts.connection.target.id, machineKey);
@@ -786,7 +894,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     ];
     for (const computer of knownCloudComputers) {
       const machineKey = computer.machineKey;
-      if (!machineKey || machineFacts.has(machineKey) || goneMachineKeys.has(machineKey.toLowerCase())) continue;
+      if (!machineKey || machineFacts.has(machineKey.toLowerCase()) || goneMachineKeys.has(machineKey.toLowerCase())) continue;
       const connection = connectionFor(context.connections, machineKey, computer.instanceId);
       if (connection && !cloudTargets.has(connection.target.id)) cloudTargets.set(connection.target.id, machineKey);
     }
@@ -797,7 +905,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // newer copy. Object order never decides.
     const ownerByChatId = new Map<string, { machineKey: string; connected: boolean; updatedAt: number }>();
     for (const [machineKey, rows] of byMachine) {
-      const facts = machineFacts.get(machineKey)!;
+      const facts = machineFacts.get(machineKey.toLowerCase())!;
       if (facts.gone) continue;
       const connected = liveHere(facts.connection);
       for (const row of rows) {
@@ -813,8 +921,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     const showsSavedChats = new Set<string>();
     // Each slice's lane colors from its saved chats, for the terminal pass below.
     const chatLaneColorsByMachineId = new Map<string, Map<string, SavedLaneColor>>();
+    // Chats written by the fresh server list (`byMachine`), keyed by `lowerMachineKey\0chatId`,
+    // so hydrated replay refreshes its cached sourceRow instead of overwriting newer data.
+    const listedByMachineAndChat = new Map<string, { machineId: string; row: RoutedSavedChatRow }>();
     for (const [machineKey, machineRows] of byMachine) {
-      const { connection, gone, resting, name, laneComputer } = machineFacts.get(machineKey)!;
+      const { connection, gone, resting, name, laneComputer } = machineFacts.get(machineKey.toLowerCase())!;
       const rows = machineRows.filter((row) => {
         const owner = ownerByChatId.get(row.chatId);
         return owner ? owner.machineKey === machineKey : gone;
@@ -902,6 +1013,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         error: null,
       });
       for (const row of rows) {
+        listedByMachineAndChat.set(`${machineKey.toLowerCase()}\u0000${row.chatId}`, { machineId, row });
         nextLocations.push({
           pinKey: binding.key,
           location: {
@@ -911,6 +1023,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
             machineId,
             computerGone: gone,
             row,
+            sourceRow: row.sourceRow ?? row,
           },
         });
       }
@@ -1037,7 +1150,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     }
     for (const [machineKey, rows] of terminalsByMachine) {
       const lowerKey = machineKey.toLowerCase();
-      if (goneMachineKeys.has(lowerKey) || machineFacts.get(machineKey)?.gone) continue;
+      if (goneMachineKeys.has(lowerKey) || machineFacts.get(lowerKey)?.gone) continue;
       const instanceId = rows[0]!.instanceId;
       const connection = connectionFor(context.connections, machineKey, instanceId);
       if (liveHere(connection)) continue;
@@ -1109,6 +1222,25 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         error: null,
       });
     }
+    // Group surviving hydrated saved-chat entries by target slice and dedupe by
+    // chatId (keeping the newest copy) so replay never emits duplicates, never
+    // overwrites fresher rows from this refresh's list, and removes stale copies
+    // from prior slices when routing or live ownership changes.
+    type ReplayedHydratedItem = {
+      machineKey: string;
+      connection: RemoteRuntimeConnectionStatus | null;
+      box: ReturnType<typeof cloudBoxForMachine>;
+      laneComputer: ReturnType<typeof adeCloudLaneComputerForMachine>;
+      routed: RoutedSavedChatRow;
+      sourceRow: CloudSavedChatRow;
+      computerGone: boolean;
+      resting: boolean;
+    };
+    const bestReplayedByChatId = new Map<string, { targetMachineId: string; item: ReplayedHydratedItem }>();
+    const OWNED_ELSEWHERE = Symbol("owned-elsewhere");
+    const lockedOwnerByChatId = new Map<string, string | symbol>();
+    const latestCloudReadAtMs = adeCloudLaneIndexReadAtMs() ?? 0;
+    const storeBeforeReplay = rootAppStoreApi.getState();
     for (const [hydratedKey, entry] of hydratedSavedChatRows) {
       if (
         entry.accountGeneration !== hydratedAccountGeneration
@@ -1121,15 +1253,23 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const routed = routeSavedChatsToLaneComputers([entry.sourceRow])[0];
       const machineKey = routed?.machineKey?.trim();
       if (!routed || !machineKey) continue;
+      // Scope repo-less `laneId` fallbacks to the matching `machineKey` because
+      // lane ids are unique only per machine.
       const matchesContext = context.projectKey
         ? (routed.projectKey
             ? sameRepositoryNow(routed.projectKey, context.projectKey)
             : Boolean(
                 (context.projectId != null && routed.projectId === context.projectId)
                 || (routed.laneId != null && (
-                  overview?.lanes.some((lane) => lane.laneId === routed.laneId)
+                  overview?.lanes.some((lane) =>
+                    lane.laneId === routed.laneId
+                    && lane.machineKey != null
+                    && sameMachineKey(lane.machineKey, machineKey),
+                  )
                   || adeCloudLaneComputersNow().some((computer) =>
                     computer.laneId === routed.laneId
+                    && computer.machineKey != null
+                    && sameMachineKey(computer.machineKey, machineKey)
                     && computer.projectOrigin != null
                     && sameRepositoryNow(computer.projectOrigin, context.projectKey),
                   )
@@ -1144,110 +1284,191 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const connection = connectionFor(context.connections, machineKey, routed.instanceId);
       const box = cloudBoxes ? cloudBoxForMachine(cloudBoxes, { machineKey, hostname: routed.instanceId }) : null;
       const laneComputer = adeCloudLaneComputerForMachine({ machineKey, hostname: routed.instanceId });
-      if (!box && !laneComputer && !routed.savedOnMachineKey && routed.computer === null) {
+      if (isNonCloudSavedRow(routed, box, laneComputer)) {
         hydratedSavedChatRows.delete(hydratedKey);
         continue;
       }
-      const latestStore = rootAppStoreApi.getState();
       const owner = ownerByChatId.get(routed.chatId);
       if (owner && !sameMachineKey(owner.machineKey, machineKey)) {
+        const ownerListed = listedByMachineAndChat.get(`${owner.machineKey.toLowerCase()}\u0000${routed.chatId}`);
+        lockedOwnerByChatId.set(routed.chatId, ownerListed?.machineId ?? OWNED_ELSEWHERE);
         continue;
       }
       const connectionLive = liveHere(connection);
-      const liveOwnsSession = Boolean(
-        owner?.connected
-        || (
-          connection
-          && connectionLive
-          && (
-            latestStore.crossMachineLanesByMachineId[connection.target.id]?.sessions.some((s) => s.id === routed.chatId)
-            || (
-              latestStore.projectBinding?.kind === "remote"
-              && latestStore.projectBinding.targetId === connection.target.id
-              && Object.values(latestStore.sessionsCacheByProject).some((list) => list.some((s) => s.id === routed.chatId))
-            )
-          )
-        ),
-      );
-      if (liveOwnsSession) continue;
+      // Only skip replay when a live machine actually lists this session right
+      // now — never on `owner?.connected` alone, which would drop archived chats
+      // whose live machine no longer lists them.
+      const liveOwnsSession = findLiveSessionForMachine(
+        storeBeforeReplay,
+        machineKey,
+        connectionLive ? (connection?.target.id ?? null) : null,
+        routed.chatId,
+      ) != null;
+      if (liveOwnsSession) {
+        lockedOwnerByChatId.set(routed.chatId, OWNED_ELSEWHERE);
+        continue;
+      }
+      const facts = machineFacts.get(machineKey.toLowerCase()) ?? null;
+      // If this refresh's fresh list already wrote this chat on this machine,
+      // refresh the cached entry from the newer listed row and skip overwriting
+      // the freshly merged slice with stale hydrated fields.
+      const listed = listedByMachineAndChat.get(`${machineKey.toLowerCase()}\u0000${routed.chatId}`);
+      if (listed && listed.row.updatedAt >= routed.updatedAt) {
+        entry.sourceRow = listed.row.sourceRow ?? listed.row;
+        entry.hydratedAtMs = Date.now();
+        if (!facts?.gone) {
+          lockedOwnerByChatId.set(routed.chatId, listed.machineId);
+        }
+        continue;
+      }
       const targetMachineId = connection && !connectionLive
         ? connection.target.id
         : `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
-      const existingSlice = latestStore.crossMachineLanesByMachineId[targetMachineId] ?? null;
-      const facts = machineFacts.get(machineKey);
-      const told = !routed.savedOnMachineKey ? (routed.computer ?? null) : null;
-      const existsNow = told?.state === "exists" || box != null || laneComputer != null;
-      const computerGone = facts
-        ? facts.gone
-        : (
-            goneMachineKeys.has(machineKey.toLowerCase())
-            || (!existsNow && (
-              (!routed.savedOnMachineKey && entry.computerGoneHint === true)
-              || told?.state === "deleted"
-              || (cloudBoxes != null ? true : !told && !connection && cloudLaneIndexFresh())
-            ))
-          );
-      const knownState = box?.state ?? laneComputer?.state ?? null;
-      const resting = facts
-        ? facts.resting
-        : (computerGone || (knownState != null && knownState !== "running") || isSavedChatsMachineId(targetMachineId) || !connectionLive);
-      const machineName = (laneComputer ? ADE_CLOUD_NAME : null)
-        ?? connection?.target.name
-        ?? box?.name
-        ?? (computerGone ? null : existingSlice?.machineName)
-        ?? ADE_CLOUD_NAME;
-      const binding = existingSlice?.binding
-        ?? (connection && !isSavedChatsMachineId(targetMachineId) ? realBinding(connection, routed) : null)
-        ?? savedBinding(targetMachineId, routed, machineName);
-      const effectivePinKey = binding.key;
-      const nextLocation: SavedChatLocation = {
+      const { computerGone, resting } = resolveSavedChatComputerState({
         machineKey,
-        readMachineKey: routed.savedOnMachineKey ?? machineKey,
-        chatId: routed.chatId,
-        machineId: targetMachineId,
+        routed,
+        box,
+        laneComputer,
+        cloudBoxes,
+        hasConnection: connection != null,
+        facts,
+        computerGoneHint: entry.computerGoneHint,
+        allowToldExists: entry.hydratedAtMs >= latestCloudReadAtMs,
+      });
+      const item: ReplayedHydratedItem = {
+        machineKey,
+        connection,
+        box,
+        laneComputer,
+        routed,
+        sourceRow: entry.sourceRow,
         computerGone,
-        row: routed,
+        resting,
       };
-      entry.pinKey = effectivePinKey;
-      entry.machineId = targetMachineId;
-      entry.row = routed;
-      entry.location = nextLocation;
+      // One computer shows each hydrated chat across slices (matching
+      // `ownerByChatId`): an existing computer beats a deleted one, then newer
+      // `updatedAt`, then a native row over a routed copy.
+      const prevBest = bestReplayedByChatId.get(routed.chatId);
+      const itemWins = !prevBest
+        || (prevBest.item.computerGone && !computerGone)
+        || (prevBest.item.computerGone === computerGone && (
+          routed.updatedAt > prevBest.item.routed.updatedAt
+          || (routed.updatedAt === prevBest.item.routed.updatedAt && !routed.savedOnMachineKey && Boolean(prevBest.item.routed.savedOnMachineKey))
+        ));
+      if (itemWins) {
+        bestReplayedByChatId.set(routed.chatId, { targetMachineId, item });
+      }
+    }
+    const replayedBySlice = new Map<string, ReplayedHydratedItem[]>();
+    const replayedOwnerByChatId = new Map<string, string | symbol>(lockedOwnerByChatId);
+    for (const [chatId, { targetMachineId, item }] of bestReplayedByChatId) {
+      if (lockedOwnerByChatId.has(chatId)) continue;
+      replayedOwnerByChatId.set(chatId, targetMachineId);
+      const list = replayedBySlice.get(targetMachineId);
+      if (list) list.push(item);
+      else replayedBySlice.set(targetMachineId, [item]);
+    }
+    for (const [targetMachineId, items] of replayedBySlice) {
+      const primary = items[0]!;
+      const latestStore = rootAppStoreApi.getState();
+      const existingSlice = latestStore.crossMachineLanesByMachineId[targetMachineId] ?? null;
+      const computerGone = items.every((item) => item.computerGone);
+      const resting = items.every((item) => item.resting);
+      const machineName = resolveSavedMachineName({
+        laneComputer: primary.laneComputer,
+        connection: primary.connection,
+        box: primary.box,
+        computerGone,
+        previousName: existingSlice?.machineName,
+      });
+      const binding = existingSlice?.binding
+        ?? (primary.connection && !isSavedChatsMachineId(targetMachineId) ? realBinding(primary.connection, primary.routed) : null)
+        ?? savedBinding(targetMachineId, primary.routed, machineName);
+      const effectivePinKey = binding.key;
       if (isSavedChatsMachineId(targetMachineId)) keptSyntheticIds.add(targetMachineId);
       savedSliceIds.add(targetMachineId);
-      const alreadyLocated = nextLocations.some(
-        (candidate) => candidate.pinKey === effectivePinKey && candidate.location.chatId === nextLocation.chatId,
-      );
-      if (!alreadyLocated) {
-        nextLocations.push({ pinKey: effectivePinKey, location: nextLocation });
-      }
-      if (
-        !existingSlice
-        || !existingSlice.sessions.some((s) => s.id === routed.chatId)
+      const replayedIds = new Set(items.map((item) => item.routed.chatId));
+      const movedAwayFromThisSlice = (candidate: TerminalSessionSummary): boolean =>
+        candidate.cloudSavedCopy === true
+        && replayedOwnerByChatId.has(candidate.id)
+        && replayedOwnerByChatId.get(candidate.id) !== targetMachineId;
+      const nextLanes = [...(existingSlice?.lanes ?? [])];
+      const knownLaneIds = new Set(nextLanes.map((lane) => lane.id));
+      const replayedSessions: TerminalSessionSummary[] = [];
+      let needsMerge = !existingSlice
         || (existingSlice.computerGone === true) !== computerGone
-      ) {
-        const session = savedChatSession(routed, computerGone, resting);
-        const lane = savedChatLane(routed);
-        const existingLanes = existingSlice?.lanes ?? [];
-        const nextLanes = existingLanes.some((candidate) => candidate.id === lane.id)
-          ? existingLanes
-          : [...existingLanes, lane];
-        const nextSessions = [
-          ...(existingSlice?.sessions ?? []).filter((candidate) => candidate.id !== session.id),
-          session,
-        ];
+        || existingSlice.sessions.some(movedAwayFromThisSlice);
+      for (const item of items) {
+        const nextLocation: SavedChatLocation = {
+          machineKey: item.machineKey,
+          readMachineKey: item.routed.savedOnMachineKey ?? item.machineKey,
+          chatId: item.routed.chatId,
+          machineId: targetMachineId,
+          computerGone,
+          row: item.routed,
+          sourceRow: item.sourceRow,
+        };
+        const alreadyLocated = nextLocations.some(
+          (candidate) => candidate.pinKey === effectivePinKey && candidate.location.chatId === nextLocation.chatId,
+        );
+        if (!alreadyLocated) {
+          nextLocations.push({ pinKey: effectivePinKey, location: nextLocation });
+        }
+        const lane = savedChatLane(item.routed);
+        if (!knownLaneIds.has(lane.id)) {
+          knownLaneIds.add(lane.id);
+          nextLanes.push(lane);
+          needsMerge = true;
+        }
+        const session = savedChatSession(item.routed, computerGone, resting);
+        replayedSessions.push(session);
+        const priorSession = existingSlice?.sessions.find((s) => s.id === session.id);
+        if (!priorSession || priorSession.status !== session.status) {
+          needsMerge = true;
+        }
+      }
+      if (needsMerge) {
+        const keptSessions = (existingSlice?.sessions ?? []).filter(
+          (candidate) => !replayedIds.has(candidate.id) && !movedAwayFromThisSlice(candidate),
+        );
         latestStore.mergeCrossMachineLanes({
           machineId: targetMachineId,
           machineName,
-          targetId: isSavedChatsMachineId(targetMachineId) ? null : (connection?.target.id ?? existingSlice?.targetId ?? null),
-          accountMachineKey: machineKey,
+          targetId: isSavedChatsMachineId(targetMachineId) ? null : (primary.connection?.target.id ?? existingSlice?.targetId ?? null),
+          accountMachineKey: primary.machineKey,
           projectId: binding.kind === "remote" ? binding.projectId : null,
           binding,
           online: false,
           computerGone,
           lanes: nextLanes,
-          sessions: nextSessions,
+          sessions: [...keptSessions, ...replayedSessions],
           error: existingSlice?.error ?? null,
         });
+      }
+    }
+    // Prune stale saved copies left behind on another kept slice after a
+    // hydrated chat moved to a different machine or transitioned to live.
+    if (replayedOwnerByChatId.size > 0) {
+      const latestAfterReplay = rootAppStoreApi.getState();
+      for (const [sliceMachineId, slice] of Object.entries(latestAfterReplay.crossMachineLanesByMachineId)) {
+        if (replayedBySlice.has(sliceMachineId)) continue;
+        const filtered = slice.sessions.filter(
+          (candidate) =>
+            !(candidate.cloudSavedCopy && replayedOwnerByChatId.has(candidate.id) && replayedOwnerByChatId.get(candidate.id) !== sliceMachineId),
+        );
+        if (filtered.length !== slice.sessions.length) {
+          latestAfterReplay.mergeCrossMachineLanes({
+            machineId: slice.machineId,
+            machineName: slice.machineName,
+            targetId: slice.targetId,
+            projectId: slice.projectId,
+            binding: slice.binding,
+            online: slice.online,
+            lanes: slice.lanes,
+            sessions: filtered,
+            error: slice.error ?? null,
+          });
+        }
       }
     }
     // Last, over every slice above: the branch and the pull requests the

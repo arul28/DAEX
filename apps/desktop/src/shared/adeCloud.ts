@@ -737,6 +737,8 @@ export type CloudMachine = {
   runnerProjectOrigin?: string | null;
   /** The cloud computers the borrowing chat itself lives on (`CloudInstance.runnerChatInstanceIds`); absent when the server didn't say. */
   runnerChatInstanceIds?: readonly string[];
+  /** Previous machine keys replaced by this computer during a move/resize (contract C3). */
+  formerMachineKeys?: readonly string[];
 };
 
 /**
