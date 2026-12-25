@@ -28,6 +28,12 @@ function write(root: string, rel: string, content: unknown): void {
   fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
 }
 
+/** Puts a link to the same folder in `elsewhere` in the place of the pool's folder `dir`. */
+function redirect(poolRoot: string, dir: string, elsewhere: string): void {
+  fs.renameSync(path.join(poolRoot, dir), path.join(poolRoot, `old-${dir}`));
+  createTestDirectoryLink(path.join(elsewhere, dir), path.join(poolRoot, dir));
+}
+
 /** Runs `work` ten minutes from now. The files are old then: their `ctime` can't be set, so `utimes` doesn't make them old. */
 async function tenMinutesLater(work: () => Promise<unknown>): Promise<void> {
   const now = Date.now;
@@ -385,8 +391,8 @@ describe("the record of a lane whose setup copies packages itself", () => {
     expect(fs.readdirSync(manifestsDir)).toEqual(claimed);
   });
 
-  it("takes nothing out of a folder that a pool folder became a link to, in maintenance or when the lane is deleted", async () => {
-    const { hooks, pool, poolFor, recycle } = await claimedLane();
+  it("takes nothing out of a folder that a pool folder became a link to, nor puts anything there", async () => {
+    const { hooks, pool, poolFor, lane, recycle } = await claimedLane();
     const elsewhere = tempDir();
     const dirs = ["slots", "manifests", "lane-manifests", "recycle-index"];
     const temp = ".x.meta.json.tmp-1-0a0a";
@@ -398,19 +404,35 @@ describe("the record of a lane whose setup copies packages itself", () => {
     const before = files();
     // Only after maintenance looked whether the pool is in its place.
     hooks.freeDisk = async () => {
-      for (const dir of dirs) {
-        fs.renameSync(path.join(pool.poolRoot, dir), path.join(pool.poolRoot, `old-${dir}`));
-        createTestDirectoryLink(path.join(elsewhere, dir), path.join(pool.poolRoot, dir));
-      }
+      for (const dir of dirs) redirect(pool.poolRoot, dir, elsewhere);
       return null;
     };
     await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
     expect(fs.readdirSync(pool.poolRoot)).toContain("old-slots");
     expect(files()).toEqual(before);
+    // A lane that has no record yet, whose setup copied packages.
+    await pool.recordLaneDepManifest("other", lane, [WEB]);
+    expect(files()).toEqual(before);
     const fallbackRemove = vi.fn();
     expect(await recycle(fallbackRemove)).toEqual({ recycled: false, reason: "disabled" });
     expect(fallbackRemove).toHaveBeenCalledTimes(1);
     expect(files()).toEqual(before);
+  });
+
+  it("takes nothing out of a folder that a link leads to since maintenance last read the lanes", async () => {
+    const { pool, poolFor } = await claimedLane();
+    const elsewhere = tempDir();
+    const gone = [["lane-manifests", "gone.meta.json"], ["recycle-index", "gone.index"]] as const;
+    for (const [dir, name] of gone) for (const root of [pool.poolRoot, elsewhere]) write(root, `${dir}/${name}`, "{}");
+    let reads = 0;
+    await tenMinutesLater(() => poolFor(() => {
+      reads += 1;
+      // In each folder the lanes are read at the start, and again before its one file goes.
+      if (reads % 2 === 0) redirect(pool.poolRoot, gone[reads / 2 - 1]![0], elsewhere);
+      return [LANE_ID];
+    }).recoverAndMaintain());
+    expect(reads).toBe(4);
+    for (const [dir, name] of gone) expect(fs.readdirSync(path.join(elsewhere, dir))).toEqual([name]);
   });
 
   it("loses the marker of a finished manifest that a program held, while this process still runs", async () => {

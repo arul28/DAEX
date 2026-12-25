@@ -1577,7 +1577,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           return false;
         }
       });
-    if (validRoots.length === 0) return;
+    // Nor through a link: what is written there is never removed again.
+    if (validRoots.length === 0 || !isHotSparePoolInPlace(projectRoot, poolRoot)) return;
 
     ensurePoolDirs();
     const before = readProvenanceForCleanup(laneId);

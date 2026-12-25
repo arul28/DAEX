@@ -310,7 +310,10 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
           const goes = activeIds.has(laneId)
             ? dir === laneManifestsDir && isLeftBehind(laneId, name)
             : !isJustMade(file, sweepStartMs) && !listActiveLaneIds().has(laneId);
-          if (goes) fs.rmSync(file, { force: true });
+          if (!goes) continue;
+          // And its folder: a link can have taken its place while the lanes were read.
+          if (!isAtOwnPlace(projectRoot, dir)) break;
+          fs.rmSync(file, { force: true });
         } catch {
           // A program holds it: the next maintenance tries again.
         }
