@@ -275,6 +275,12 @@ final class AccessibilityDriverTests: XCTestCase {
         // The panel can ask "Replace?" in a sheet of its own.
         panel.showSheet()
         assertKeyboardRefused { try panel.click {} }
+        // A field of that sheet is not below it, whatever window it names.
+        let sheet = panel.window.accessibilityChildren()?.last
+        panel.field.setAccessibilityParent(sheet)
+        panel.field.setAccessibilityWindow(panel.window)
+        app.setAccessibilityFocusedWindow(sheet)
+        XCTAssertNoThrow(try panel.click {})
 
         // A field that lists a press answers it with success, also when it is
         // disabled or gives the focus back. The press comes after the keyboard.

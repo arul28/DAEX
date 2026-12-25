@@ -1014,21 +1014,20 @@ final class AccessibilityDriver {
         AXWindowBridge.windowId(of: element) ?? topLevel(of: element).flatMap(AXWindowBridge.windowId(of:))
     }
 
-    /// The window an element is in. A native field in a sheet names the window
-    /// below as its own, so its top level is asked first. A field in the Open or
-    /// Save panel of a sandboxed app names neither, but its parents lead to it.
+    /// The window or sheet an element is in. A field in the Open or Save panel
+    /// of a sandboxed app names none, but its parents lead to it. `AXWindow` comes
+    /// last: a native field in a sheet names the window below there.
     private static func topLevel(of element: AXUIElement) -> AXUIElement? {
-        if let named = elementAttribute(element, kAXTopLevelUIElementAttribute)
-            ?? elementAttribute(element, kAXWindowAttribute) { return named }
+        if let named = elementAttribute(element, kAXTopLevelUIElementAttribute) { return named }
         var current = elementAttribute(element, kAXParentAttribute)
         for _ in 0..<80 {
-            guard let node = current else { return nil }
+            guard let node = current else { break }
             AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
             let role = WindowControl.stringAttribute(node, kAXRoleAttribute)
             if role == kAXWindowRole || role == kAXSheetRole { return node }
             current = elementAttribute(node, kAXParentAttribute)
         }
-        return nil
+        return elementAttribute(element, kAXWindowAttribute)
     }
 
     private static func isInside(_ inner: AXUIElement, _ element: AXUIElement) -> Bool {
@@ -1380,8 +1379,7 @@ final class AccessibilityDriver {
         return window != keyWindow && Self.isTrue(keyWindow, kAXModalAttribute)
     }
 
-    /// Whether a sheet covers the element. Its top level is asked, not its
-    /// window: a native field in a sheet names the window below as its own.
+    /// Whether a sheet covers the element.
     private static func hasSheet(over element: AXUIElement) -> Bool {
         guard let top = topLevel(of: element) else { return false }
         AXUIElementSetMessagingTimeout(top, AXTimeouts.walkRead)
