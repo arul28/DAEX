@@ -96,6 +96,8 @@ type GrantRow = {
   machine_key: string;
   grant_id: string;
   sealed_refresh_token: string;
+  /** The OAuth client the sign-in was made with; "" when it wasn't known. */
+  oauth_client_id: string;
   revoke_attempts: number;
 };
 
@@ -514,12 +516,14 @@ async function misconfigured(env: MachineGrantRevokeEnv, status: number, code: "
  * What a 404 from the revoke endpoint means: Clerk's reference says "Resource
  * not found" and not whether that is the token or the OAuth application. So
  * Clerk is asked for the application itself. Only when it is there and is the
- * one DAEX computers sign in with (`CLERK_OAUTH_CLIENT_ID`) is the token the
- * part that is gone; under any other application a live token is not found
- * either. An answer that isn't Clerk's own error (a proxy's page) says
+ * one the grant was made with (`grantClientId`) is the token the part that is
+ * gone; under any other application a live token is not found either. When it
+ * is the one DAEX computers sign in with now (`CLERK_OAUTH_CLIENT_ID`), the
+ * settings are right and the grant is from an earlier application: an ordinary
+ * failure. An answer that isn't Clerk's own error (a proxy's page) says
  * nothing about the token.
  */
-async function readRevokeNotFound(env: MachineGrantRevokeEnv, answer: Response, applicationUrl: string, secretKey: string): Promise<RevokeOutcome> {
+async function readRevokeNotFound(env: MachineGrantRevokeEnv, answer: Response, applicationUrl: string, secretKey: string, grantClientId: string): Promise<RevokeOutcome> {
   const body = await answer.json().catch(() => null) as { errors?: Array<{ code?: unknown }> } | null;
   if (typeof body?.errors?.[0]?.code !== "string") return { ok: false, status: 404 };
   const application = await fetch(applicationUrl, {
@@ -528,12 +532,20 @@ async function readRevokeNotFound(env: MachineGrantRevokeEnv, answer: Response, 
   }).catch(() => null);
   if (application?.status === 404) return misconfigured(env, 404, "unknown_application");
   const clientId = application?.ok ? (await application.json().catch(() => null) as { client_id?: unknown } | null)?.client_id : null;
-  if (typeof clientId !== "string") return { ok: false, status: 404 };
-  return clientId === env.CLERK_OAUTH_CLIENT_ID?.trim() ? { ok: true } : misconfigured(env, 404, "other_application");
+  if (typeof clientId !== "string" || !clientId) return { ok: false, status: 404 };
+  if (clientId === grantClientId.trim()) {
+    logCloud("directory.grant_already_gone");
+    return { ok: true };
+  }
+  return clientId === env.CLERK_OAUTH_CLIENT_ID?.trim() ? { ok: false, status: 404 } : misconfigured(env, 404, "other_application");
 }
 
-/** Hand one refresh token to Clerk's revoke endpoint. True once Clerk says the grant is gone, now or already. */
-async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string): Promise<RevokeOutcome> {
+/**
+ * Hand one refresh token to Clerk's revoke endpoint. True once Clerk says the
+ * grant is gone, now or already. `grantClientId`: the OAuth client it was made
+ * with, today's for a sign-in still under way.
+ */
+async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string, grantClientId = env.CLERK_OAUTH_CLIENT_ID ?? ""): Promise<RevokeOutcome> {
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   const applicationId = env.CLERK_OAUTH_APPLICATION_ID?.trim();
   if (!secretKey || !applicationId) return misconfigured(env, 0, "not_set");
@@ -548,7 +560,7 @@ async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string): 
         signal: AbortSignal.timeout(CLERK_TIMEOUT_MS),
       });
       status = response.status;
-      if (status === 404) return await readRevokeNotFound(env, response, applicationUrl, secretKey);
+      if (status === 404) return await readRevokeNotFound(env, response, applicationUrl, secretKey, grantClientId);
       await response.body?.cancel().catch(() => {});
       if (response.ok) return { ok: true };
       // A refused request heals on no retry; a 5xx or a 429 may.
@@ -578,7 +590,7 @@ async function revokeClaimedGrant(env: MachineGrantRevokeEnv, row: GrantRow, now
     } catch {
       refreshToken = null;
     }
-    outcome = refreshToken ? await revokeAtClerk(env, refreshToken) : { ok: false, status: -1 };
+    outcome = refreshToken ? await revokeAtClerk(env, refreshToken, row.oauth_client_id) : { ok: false, status: -1 };
   }
   const where = "where user_id = ? and machine_key = ? and grant_id = ?";
   const binds = [row.user_id, row.machine_key, row.grant_id];
@@ -642,7 +654,7 @@ export async function revokeMachineGrants(
      where user_id = ?2 and machine_key = ?3
   `).bind(args.nowMs, args.userId, args.machineKey).run();
   const rows = (await env.DB.prepare(`
-    select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
+    select user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, revoke_attempts
       from machine_grants where user_id = ? and machine_key = ?
   `).bind(args.userId, args.machineKey).all<GrantRow>()).results ?? [];
   const revoked = await claimAndRevokeGrants(env, rows, args.nowMs);
@@ -734,7 +746,7 @@ export async function revokeSessionGrants(
   `).bind(args.nowMs, args.userId, args.sessionId).run();
 
   const rows = (await env.DB.prepare(`
-    select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
+    select user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, revoke_attempts
       from machine_grants
      where user_id = ? and clerk_session_id = ?
   `).bind(args.userId, args.sessionId).all<GrantRow>()).results ?? [];
@@ -799,7 +811,7 @@ export async function runMachineGrantRevokes(
   options?: { syncRelaySignOut?: (entry: PendingRelaySignOut) => Promise<boolean> },
 ): Promise<void> {
   const rows = (await env.DB.prepare(`
-    select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
+    select user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, revoke_attempts
       from machine_grants
      where revoke_next_at is not null and revoke_next_at <= ?
      order by revoke_next_at

@@ -394,6 +394,11 @@ export type AccountRow = {
   extra_owed_milli: number;
   past_due_used_milli: number | null;
   past_due_period_end: number | null;
+  /**
+   * The period's credits warnings (`hoursWarnings.ts`): null until the balance
+   * gets there, then when it did. Below zero (that time, negated) while its
+   * email failed and is still owed.
+   */
   warned_80_at: number | null;
   warned_95_at: number | null;
   warned_zero_at: number | null;
@@ -555,7 +560,7 @@ const REQUESTS_PER_HOUR = {
   upstream_joins: 1_000,
   /** The same from one account, in the app: a flood on the website never closes this way in. */
   upstream_joins_own: 30,
-  /** Credits emails tried for one account (`hoursWarnings.ts`): the 80%, 95% and out ones in one hour, and one more try. */
+  /** More tries at a credits email that failed (`hoursWarnings.ts`), for one account. */
   credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
@@ -690,9 +695,10 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
 /**
  * The Sentry event of a failure: its name, plus the closed codes that say
  * which failure it was. `meta` also carries account and instance ids and free
- * text, which stay in the log.
+ * text, which stay in the log. Not held to one an hour: for a caller that has
+ * its own claim on when to tell.
  */
-function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
+export function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
   Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
 }
 

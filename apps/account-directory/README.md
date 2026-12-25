@@ -126,11 +126,13 @@ Remove also signs the computer out: the revocation is written with
 `?signOut=1`, any forget marker is deleted, and the grants the server keeps
 for that key (`machine_grants`, `src/machineGrants.ts`) are handed to Clerk's
 revoke endpoint, with failures retried by the minute cron. Clerk's 404 there
-ends the grant only when Clerk also has the OAuth app and its client id is
-`CLERK_OAUTH_CLIENT_ID` (the token is what's gone). With the app unset, unknown
-or another one, the grant is kept and tried every 2 hours without running out of
-tries, and Sentry hears `directory.grant_revoke_misconfigured` at most once a
-day. The answer adds
+ends the grant only when Clerk also has the OAuth app and its client id is the
+one the grant was made with (the token is what's gone, logged as
+`directory.grant_already_gone`). A grant from an earlier app than
+`CLERK_OAUTH_CLIENT_ID` is an ordinary failure: it may still be live there. With
+the Clerk key or the app unset, or the app unknown or neither of those two, the
+grant is kept and tried every 2 hours without running out of tries, and Sentry
+hears `directory.grant_revoke_misconfigured` at most once a day. The answer adds
 `grantsRevoked` and `grantsUnknown`. A live DAEX Cloud computer answers `409
 cloud_computer`.
 
@@ -832,15 +834,19 @@ until the next UTC day once the count reaches the switch `resend_daily_soft_cap`
 used up. The wait spends no try (`welcome_email.waiting`,
 `lifecycle_email.waiting`, warn, with the reason); a row still ends as stale two
 days past due, and a campaign with a time window can miss it. The owner's
-campaign send answers 503 `emails_paused`, or stops on the way with `paused` and
-the same page as the next. Every other email (new device, credits, billing,
+campaign send answers 503 `emails_paused`, or stops on the way with `paused`: the
+same page is the next one, and a list's accounts it didn't reach are
+`retry_later`. Every other email (new device, credits, billing,
 deletion warnings, invites, owner alerts) is always tried. A used-up quota is one
 Sentry warning a UTC day, `cloud.email_quota_spent`, in place of each sender's
-own. A paid plan's answers have no daily count: the first one clears the row, so
-the cap holds nothing there.
+own. An email Resend takes later the same day ends that wait (its new day can
+start a moment after DAEX's). A paid plan's answers have no daily count: the
+first one clears the row, so the cap holds nothing there.
 
-A credits warning (80%, 95%, out) that failed is due again, at most 4 tries an
-hour for one account (`cloud.hours_warning_not_sent`); the owner's ten-minute
+A credits warning (80%, 95%, out) that failed is due again, at most 4 more tries
+an hour for one account (`cloud.hours_warning_not_sent`). Its `warned_*_at` stays
+set, negated, so credits that come back still restart the idle clock, and every
+try has that time in its idempotency key: one warning is one email. The owner's ten-minute
 alert is tried at the next check (`cloud.owner_alert_not_sent`).
 
 **The day-2 getting-started email** (`src/welcomeEmail.ts`, migration

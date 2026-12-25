@@ -478,9 +478,15 @@ async function listClerkUserIds(env: LifecycleEmailEnv, offset: number, limit: n
   }
 }
 
-const holdWords = (hold: LowPriorityHold): string => (hold.reason === "daily_quota_spent"
-  ? "Resend's email quota is used up."
-  : `Today's emails reached the soft cap of ${hold.cap} (${hold.used} sent), so the rest stay for security, credits, billing and deletion emails. \`set resend_daily_soft_cap\` changes it.`);
+function holdWords(hold: LowPriorityHold, campaign: LifecycleCampaign): string {
+  const later = "Send again after midnight UTC: nobody gets it twice.";
+  if (hold.reason === "daily_quota_spent") return `Resend's email quota is used up. ${later}`;
+  return [
+    `Today's emails reached the soft cap of ${hold.cap} (${hold.used} sent), so the rest stay for security, credits, billing and deletion emails. \`set resend_daily_soft_cap\` changes it.`,
+    later,
+    campaign.retryForMs ? `Don't wait with one that failed: it can be tried again for ${campaign.retryForMs / 3_600_000} hours only.` : "",
+  ].filter(Boolean).join(" ");
+}
 
 async function ownerLog(db: D1Database, action: string, detail: unknown): Promise<void> {
   await db.prepare("insert into cloud_owner_log (at, action, user_id, detail) values (?, ?, null, ?)")
@@ -507,7 +513,8 @@ async function ownerLog(db: D1Database, action: string, detail: unknown): Promis
  *
  * A real send with no room left in the day's emails is refused
  * (`emails_paused`). One that runs out of room on the way answers what it did
- * and why it stopped (`paused`), and names the same page as the next.
+ * and why it stopped (`paused`), and names the same page as the next; a list's
+ * accounts it didn't reach are `retry_later` with that reason.
  */
 export async function handleOwnerLifecycleRequest(request: Request, env: LifecycleEmailEnv): Promise<Response> {
   if (request.method !== "POST") return refuse("not_found", "No such route.", 404);
@@ -569,7 +576,7 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
     if (!enabled) return refuse("campaign_off", `${campaign.id} is off. Turn it on first (lifecycle-set ${campaign.id} on).`, 409);
     if (settings.kind === "blocked") return refuse("unavailable", `No email can go out yet: ${settings.reason}.`, 503);
     const hold = await lowPriorityHold(db, Date.now());
-    if (hold) return refuse("emails_paused", `${holdWords(hold)} Send again after midnight UTC: nobody gets it twice.`, 503);
+    if (hold) return refuse("emails_paused", holdWords(hold, campaign), 503);
   }
   let ids: string[];
   /** Where the next page starts, for a campaign that pages. */
@@ -592,11 +599,14 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   const recipients: RecipientResult[] = [];
   let paused: string | null = null;
   const pacer = dryRun ? undefined : createSendPacer();
-  for (const userId of ids) {
+  for (const [index, userId] of ids.entries()) {
     const outcome = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink, pacer });
     if (outcome.result === "held") {
-      paused = outcome.hold.reason;
+      const { reason } = outcome.hold;
+      paused = reason;
       if (next) next = campaign.trigger === "owner_all" ? { nextOffset: offset } : { nextAfter: after as string };
+      // A list has no next page to ask for: the accounts it didn't reach are named instead.
+      else recipients.push(...ids.slice(index).map((left): RecipientResult => ({ userId: left, result: "retry_later", reason })));
       break;
     }
     recipients.push(outcome);

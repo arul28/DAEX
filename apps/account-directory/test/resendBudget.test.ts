@@ -3,7 +3,8 @@ const sentry = vi.hoisted(() => vi.fn());
 vi.mock("@sentry/cloudflare", async (original) => ({ ...(await original<typeof import("@sentry/cloudflare")>()), captureMessage: sentry }));
 import { sendCloudEmail } from "../src/cloud/email";
 import { warnHours } from "../src/cloud/hoursWarnings";
-import { loadAccount, type CloudEnv } from "../src/cloud/store";
+import { lowPriorityHold, noteQuotaSpent, noteResendSent } from "../src/cloud/resendBudget";
+import { loadAccount, rollPeriodIfDue, type CloudEnv } from "../src/cloud/store";
 import { handleOwnerLifecycleRequest, isHeldOut, runLifecycleEmails } from "../src/lifecycleEmail/engine";
 import { handleClerkEmailCreated } from "../src/newDeviceEmail";
 import { runWelcomeEmails } from "../src/welcomeEmail";
@@ -25,6 +26,8 @@ const AFTERNOON = MIDNIGHT - 9 * HOUR + 4 * MINUTE;
 let resend: { day: string; used: number };
 /** Every email handed to Resend, by account, taken or not. */
 let asked: Array<{ to: string; key: string | null }>;
+/** Resend's name for the quota that is used up. */
+let quota: string;
 /** What Resend answers next instead, in order. */
 let answers: Array<() => Response>;
 
@@ -35,18 +38,20 @@ beforeEach(() => {
   sentry.mockReset();
   resend = { day: new Date(AFTERNOON).toISOString().slice(0, 10), used: 0 };
   asked = [];
+  quota = "daily_quota_exceeded";
   answers = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
     if (String(url).startsWith("https://api.clerk.com/v1/users/")) {
       return Response.json({ primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: `${String(url).split("/").pop()}@person.test` }] });
     }
+    if (String(url).startsWith("https://api.clerk.com/v1/users?")) return Response.json([{ id: "user_l1" }, { id: "user_l2" }]);
     if (String(url) !== "https://api.resend.com/emails") return Response.json({});
     asked.push({ to: String(JSON.parse(String(init.body)).to[0]).split("@")[0]!, key: new Headers(init.headers).get("idempotency-key") });
     const planned = answers.shift();
     if (planned) return planned();
     const today = new Date().toISOString().slice(0, 10);
     if (resend.day !== today) resend = { day: today, used: 0 };
-    if (resend.used >= 100) return Response.json({ name: "daily_quota_exceeded", message: "You have reached your daily email sending quota." }, { status: 429 });
+    if (resend.used >= 100) return Response.json({ name: quota, message: "You have reached your daily email sending quota." }, { status: 429 });
     resend.used += 1;
     return Response.json({ id: "email" }, { headers: { "x-resend-daily-quota": String(resend.used), "x-resend-monthly-quota": "900" } });
   }));
@@ -79,6 +84,7 @@ function setup() {
     owner: (body: unknown) => handleOwnerLifecycleRequest(new Request("https://account.ade-app.dev/cloud/owner/lifecycle", {
       method: "POST", headers: { authorization: "Bearer owner-token" }, body: JSON.stringify(body),
     }), env),
+    setCap: (value: string) => data.exec("insert or replace into cloud_settings (key, value, updated_at) values ('resend_daily_soft_cap', ?, 1)", value),
     welcomeRows: () => data.rows("select user_id, attempts, claimed_at, outcome from welcome_emails order by user_id"),
     critical: () => sendCloudEmail(env, { userId: "critical", subject: "Your computer is deleted tomorrow", text: "Open it to keep it.", failure: { event: "cloud.idle_cleanup_email_failed" } }),
   };
@@ -118,15 +124,48 @@ it("the soft cap counts every email of the UTC day, and past it only the emails 
   // The owner can lift the cap at once; a new day lifts it by itself.
   await t.welcomeAt(MIDNIGHT + 4 * MINUTE);
   expect(t.welcomeRows().map((row) => [row.user_id, row.attempts, row.outcome])).toEqual([["w1", 1, "sent"], ["w2", 1, "sent"], ["w3", 1, "sent"], ["w4", 1, "sent"]]);
+  // A list the cap stops on the way names the accounts it didn't reach.
+  resend.used = 48;
+  await t.critical();
+  const [first, second, third] = await sentTo("winback", 3);
+  const part = await (await t.owner({ action: "send", campaign: "winback", userIds: [first, second, third], confirm: true })).json();
+  expect(part).toMatchObject({ paused: "daily_soft_cap", summary: { sent: 1, "retry_later:daily_soft_cap": 2 }, recipients: [{ userId: first }, { userId: second }, { userId: third }] });
+  // A campaign that goes through every account asks for the same page again.
+  t.setCap("60");
+  resend.used = 58;
+  await t.critical();
+  await t.owner({ action: "set", campaign: "launch_live", enabled: true });
+  const page = await (await t.owner({ action: "send", campaign: "launch_live", phLink: "https://www.producthunt.com/posts/daex", confirm: true })).json();
+  expect(page).toMatchObject({ paused: "daily_soft_cap", nextOffset: 0, listed: 1, recipients: [{ userId: "user_l1", result: "sent" }] });
+  t.setCap("50");
   resend.used = 70;
   await t.critical();
   t.welcomeDue("w5", MIDNIGHT);
   await t.welcomeAt(MIDNIGHT + 14 * MINUTE);
   expect(t.welcomeRows()[4]).toEqual(waiting("w5"));
-  t.exec("insert into cloud_settings (key, value, updated_at) values ('resend_daily_soft_cap', 'off', 1)");
+  t.setCap("off");
   await t.welcomeAt(MIDNIGHT + 24 * MINUTE);
   expect(t.welcomeRows()[4]).toMatchObject({ outcome: "sent" });
   expect(reports()).toEqual([]);
+});
+
+it("the day's count takes answers in any order, and one email Resend takes ends a wait that its late reset started", async () => {
+  const { env } = setup();
+  const took = (at: number, count: number | null) => noteResendSent(env, new Headers(count == null ? {} : { "x-resend-daily-quota": String(count), "x-resend-monthly-quota": "900" }), at);
+  const hold = (at: number) => lowPriorityHold(env.DB, at);
+  await took(AFTERNOON + 2, 52);
+  await took(AFTERNOON + 1, 51); // Asked for first, answered last.
+  await took(AFTERNOON - DAY, 99); // Yesterday's.
+  expect(await hold(AFTERNOON)).toEqual({ reason: "daily_soft_cap", used: 52, cap: 50 });
+  await took(AFTERNOON + 3, null); // An answer without a count adds one.
+  expect(await hold(AFTERNOON)).toMatchObject({ used: 53 });
+
+  // Just after midnight Resend still answers for the day before, then starts its new one.
+  await noteQuotaSpent(env, { resendError: "daily_quota_exceeded", resendMessage: null }, MIDNIGHT + 1);
+  await took(MIDNIGHT, 100);
+  expect(await hold(MIDNIGHT + 2)).toEqual({ reason: "daily_quota_spent" });
+  await took(MIDNIGHT + MINUTE, 1);
+  expect(await hold(MIDNIGHT + MINUTE)).toBeNull();
 });
 
 it("a paid Resend plan has no daily quota, so the cap holds nothing on it", async () => {
@@ -157,15 +196,26 @@ it("Resend's used-up quota stops the emails that can wait at the first refusal, 
   expect(await t.critical()).toBe("failed");
   const signIn = { slug: "new_device_sign_in", id: "ema_1", user_id: "critical", to_email_address: "critical@person.test", delivered_by_clerk: false, data: { ip_address: "203.0.113.7" } };
   expect((await handleClerkEmailCreated(t.env, signIn, Date.now())).status).toBe(502);
-  expect(asked).toHaveLength(3);
+  vi.setSystemTime(AFTERNOON + 4 * HOUR);
+  expect(await t.critical()).toBe("failed");
+  expect(asked).toHaveLength(4);
   expect(reports()).toEqual(["cloud.email_quota_spent"]);
 
   await t.welcomeAt(MIDNIGHT + 4 * MINUTE);
   expect(t.welcomeRows().map((row) => [row.attempts, row.outcome])).toEqual([[1, "sent"], [1, "sent"], [1, "sent"]]);
+  // Used up again: the new day has its own report, also within an hour of the last one.
+  vi.setSystemTime(MIDNIGHT + DAY - MINUTE);
+  resend.used = 100;
+  await t.critical();
+  vi.setSystemTime(MIDNIGHT + DAY + MINUTE);
+  resend = { day: new Date().toISOString().slice(0, 10), used: 100 };
+  await t.critical();
+  await t.critical();
+  expect(reports()).toEqual(Array(3).fill("cloud.email_quota_spent"));
   // A failure of any other kind is each sender's own to report.
   answers.push(() => Response.json({ name: "internal_server_error" }, { status: 500 }));
   await t.critical();
-  expect(reports()).toEqual(["cloud.email_quota_spent", "cloud.idle_cleanup_email_failed"]);
+  expect(reports().slice(3)).toEqual(["cloud.idle_cleanup_email_failed"]);
 });
 
 it("a campaign email the quota refused leaves its account as it was, an earlier failed try included, and goes out the next day", async () => {
@@ -179,6 +229,7 @@ it("a campaign email the quota refused leaves its account as it was, an earlier 
   const before = log();
 
   resend.used = 100;
+  quota = "monthly_quota_exceeded";
   await t.campaignsAt(AFTERNOON + 3 * MINUTE);
   expect([asked.map((email) => email.to), log()]).toEqual([[failedBefore], before]);
   // The other account, first in line this time.
@@ -192,34 +243,48 @@ it("a campaign email the quota refused leaves its account as it was, an earlier 
   expect(log().map((row) => [row.user_id, row.outcome, row.attempts])).toEqual([[failedBefore, "sent", 3], [fresh, "sent", 1]].sort());
 });
 
-it("a credits warning that didn't go out is tried again until it does, a few times an hour, and is then sent once", async () => {
+it("a credits warning that didn't go out is tried again as the same email, a few times an hour, and credits coming back still count meanwhile", async () => {
   const t = setup();
   await loadAccount(t.env, "critical", AFTERNOON);
-  const warnAt = async (at: number) => {
+  const warnAt = async (at: number, state: "warn80" | "warn95" | "zero" = "zero") => {
     vi.setSystemTime(at);
-    await warnHours(t.env, await loadAccount(t.env, "critical", at), "zero", 0, at, false);
-    return t.row("select warned_zero_at from cloud_accounts where user_id = 'critical'").warned_zero_at;
+    await warnHours(t.env, await loadAccount(t.env, "critical", at), state, 0, at, false);
   };
   const busy = () => Response.json({ name: "internal_server_error" }, { status: 500 });
 
-  answers.push(busy);
-  expect(await warnAt(AFTERNOON)).toBeNull();
-  expect(await warnAt(AFTERNOON + MINUTE)).toBe(AFTERNOON + MINUTE);
-  await warnAt(AFTERNOON + 2 * MINUTE);
-  expect(asked).toHaveLength(2);
-  // One email to Resend, so a try whose answer was lost never makes a second.
+  // An address Resend always refuses: a few more tries an hour, not one a minute.
+  answers = Array.from({ length: 120 }, () => busy);
+  const hour = AFTERNOON - 4 * MINUTE;
+  for (let minute = 0; minute < 60; minute += 1) await warnAt(hour + minute * MINUTE);
+  expect(asked).toHaveLength(1 + 4);
+  // It goes out in a later hour, once, and to Resend it was one email throughout: a try whose answer was lost never makes a second.
+  answers = [];
+  await warnAt(hour + HOUR);
+  await warnAt(hour + HOUR + MINUTE);
+  expect(asked).toHaveLength(6);
   expect(new Set(asked.map((email) => email.key)).size).toBe(1);
   expect(asked[0]!.key).toMatch(/^credits-zero\/[0-9a-f]{32}$/);
 
-  // An address Resend always refuses: a few tries an hour, not one a minute.
-  t.exec("update cloud_accounts set warned_zero_at = null");
+  // Out again in the same hour, and credits come back before that email gets through: the idle clock still restarts.
+  const creditsBack = async (at: number) => {
+    t.exec("update cloud_accounts set included_milli = 1 where user_id = 'critical'"); // Fewer than the free plan's: raised at the next read.
+    const account = await rollPeriodIfDue(t.env, await loadAccount(t.env, "critical", at), at);
+    expect(account).toMatchObject({ warned_zero_at: null, hours_restored_at: at });
+  };
+  await creditsBack(hour + HOUR + 2 * MINUTE);
+  answers.push(busy);
+  await warnAt(hour + HOUR + 3 * MINUTE);
+  await creditsBack(hour + HOUR + 4 * MINUTE);
+  // Each time out of credits is its own email, however close together.
+  await warnAt(hour + HOUR + 5 * MINUTE);
+  expect(new Set(asked.map((email) => email.key)).size).toBe(3);
+
   asked = [];
-  answers = Array.from({ length: 120 }, () => busy);
-  const hour = AFTERNOON - 4 * MINUTE + HOUR;
-  for (let minute = 0; minute < 60; minute += 1) await warnAt(hour + minute * MINUTE);
-  expect(asked).toHaveLength(4);
-  await warnAt(hour + HOUR);
-  expect(asked).toHaveLength(5);
+  for (const state of ["warn80", "warn95"] as const) {
+    answers.push(busy);
+    for (const minute of [6, 7, 8]) await warnAt(hour + HOUR + minute * MINUTE, state);
+  }
+  expect(asked.map((email) => email.key?.split("/")[0])).toEqual(["credits-warn80", "credits-warn80", "credits-warn95", "credits-warn95"]);
 });
 
 it("an owner alert that didn't go out is sent at the next check, not a day later", async () => {

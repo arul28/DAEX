@@ -11,7 +11,10 @@
  *   (`settings.ts`), so the rest of the day's emails stay for the others, or
  * - Resend refused an email because the quota is used up.
  *
- * The day is one `cloud_settings` row, `resend_day`: `{ day, used, spent }`.
+ * An email Resend takes after that ends the second wait: its day can start a
+ * moment after DAEX's.
+ *
+ * The day is one `cloud_settings` row, `resend_day`: `{ day, used, spent, refusals }`.
  * `used` is Resend's own count when it gives one (`x-resend-daily-quota`, on
  * the free plan only), so an email sent from anywhere else counts too, or
  * DAEX's. A paid plan has no daily quota: its first answer drops the row, and
@@ -20,7 +23,7 @@
 
 import { utcDay } from "./plans";
 import { CLOUD_SETTINGS, isCloudSettingValue } from "./settings";
-import { logCloud, reportCloudFailure } from "./store";
+import { logCloud, reportCloudFailure, sendCloudFailure } from "./store";
 
 type BudgetDb = { DB?: D1Database };
 
@@ -40,14 +43,16 @@ export async function noteResendSent(env: BudgetDb, headers: Headers, at: number
       await env.DB.prepare("delete from cloud_settings where key = ?").bind(DAY_KEY).run();
       return;
     }
-    // Resend's count, or null to add one to DAEX's. Two answers can land out of order: the higher one holds.
+    // Resend's count, or null to add one to DAEX's. Of answers that land out of order the higher count holds; an email asked for after
+    // every other one replaces it, and shows that the quota isn't used up: around midnight Resend can still answer for its last day.
     const used = daily && /^\d{1,9}$/.test(daily) ? Number(daily) : null;
     await env.DB.prepare(`
       insert into cloud_settings (key, value, updated_at) values (?1, json_object('day', ?2, 'used', coalesce(?3, 1)), ?4)
-      on conflict (key) do update set updated_at = excluded.updated_at, value = case
-        when json_extract(cloud_settings.value, '$.day') = ?2
-          then json_set(cloud_settings.value, '$.used', max(json_extract(cloud_settings.value, '$.used'), coalesce(?3, json_extract(cloud_settings.value, '$.used') + 1)))
-        else excluded.value end
+      on conflict (key) do update set updated_at = max(cloud_settings.updated_at, excluded.updated_at), value = case
+        when json_extract(cloud_settings.value, '$.day') < ?2 then excluded.value
+        when ?4 > cloud_settings.updated_at
+          then json_set(cloud_settings.value, '$.spent', 0, '$.used', coalesce(?3, json_extract(cloud_settings.value, '$.used') + 1))
+        else json_set(cloud_settings.value, '$.used', max(json_extract(cloud_settings.value, '$.used'), coalesce(?3, json_extract(cloud_settings.value, '$.used') + 1))) end
       where json_extract(cloud_settings.value, '$.day') <= ?2
     `).bind(DAY_KEY, utcDay(at), used, at).run();
   } catch (error) {
@@ -61,24 +66,27 @@ export async function noteResendSent(env: BudgetDb, headers: Headers, at: number
  * was sending. The senders don't report it themselves. Never throws.
  */
 export async function noteQuotaSpent(env: BudgetDb, refusal: { resendError: string | null; resendMessage: string | null }, at: number): Promise<void> {
-  let first = true;
+  const event = "cloud.email_quota_spent";
+  const meta = { code: refusal.resendError ?? undefined };
   try {
     if (env.DB) {
       const marked = await env.DB.prepare(`
-        insert into cloud_settings (key, value, updated_at) values (?1, json_object('day', ?2, 'used', 0, 'spent', 1), ?3)
-        on conflict (key) do update set updated_at = excluded.updated_at, value = case
-          when json_extract(cloud_settings.value, '$.day') = ?2 then json_set(cloud_settings.value, '$.spent', 1)
-          else excluded.value end
-        where json_extract(cloud_settings.value, '$.day') < ?2
-          or (json_extract(cloud_settings.value, '$.day') = ?2 and json_extract(cloud_settings.value, '$.spent') is null)
-      `).bind(DAY_KEY, utcDay(at), at).run();
-      first = (marked.meta?.changes ?? 0) === 1;
+        insert into cloud_settings (key, value, updated_at) values (?1, json_object('day', ?2, 'used', 0, 'spent', 1, 'refusals', 1), ?3)
+        on conflict (key) do update set updated_at = max(cloud_settings.updated_at, excluded.updated_at), value = case
+          when json_extract(cloud_settings.value, '$.day') < ?2 then excluded.value
+          else json_set(cloud_settings.value, '$.spent', 1, '$.refusals', coalesce(json_extract(cloud_settings.value, '$.refusals'), 0) + 1) end
+        where json_extract(cloud_settings.value, '$.day') <= ?2
+        returning json_extract(value, '$.refusals') as refusals
+      `).bind(DAY_KEY, utcDay(at), at).first<{ refusals: number }>();
+      logCloud(event, { ...meta, ...refusal });
+      if (marked?.refusals === 1) sendCloudFailure(event, meta, "cloud", refusal);
+      return;
     }
   } catch (error) {
-    // A mark that can't be saved must not hide the refusal.
     logCloud("cloud.email_count_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
-  if (first) reportCloudFailure("cloud.email_quota_spent", { code: refusal.resendError ?? undefined }, "cloud", refusal);
+  // A mark that can't be saved must not hide the refusal.
+  reportCloudFailure(event, meta, "cloud", refusal);
 }
 
 export type LowPriorityHold = { reason: "daily_quota_spent" } | { reason: "daily_soft_cap"; used: number; cap: number };
