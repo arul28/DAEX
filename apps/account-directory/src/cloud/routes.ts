@@ -509,9 +509,9 @@ function growRefusal(size: CloudSize, diskGb: number): Refused | null {
 /**
  * A size that can't hold the disk `source` has now (a disk never shrinks).
  * Null too for a disk from before a cap came down that the size keeps
- * (`keepsItsDisk`): in its own kind, with no less memory.
+ * (`keepsItsDisk`).
  */
-function holdRefusal(source: Pick<ComputerRow, "type" | "memory_gb">, size: CloudSize, diskGb: number): Refused | null {
+function holdRefusal(source: Pick<ComputerRow, "type" | "cpu" | "memory_gb">, size: CloudSize, diskGb: number): Refused | null {
   if (diskGb <= size.diskMaxGb || keepsItsDisk(source, size)) return null;
   return diskRefusal("disk_limit", `This computer's disk is ${diskGb} GB, more than a ${size.label} computer holds (${size.diskMaxGb} GB). Pick a bigger size.`, "tier_limit", "tier_limit");
 }
@@ -1942,6 +1942,10 @@ async function resizeAwake(
     const stopped = await wake();
     if (stopped) return stopped;
     woken = true;
+  } else if (isRestingStatus(computer.status)) {
+    // A resize can start a stopped one: use, never while a delete holds it.
+    const deleting = await idleUseRefusal(env, computer, now);
+    if (deleting) return { refused: deleting };
   }
   try {
     return { status: await provider.resizeInstance(computer.instance_id, resize) };
@@ -2073,11 +2077,14 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       statements.push(...restartStretchStatements(env, computer, now));
     }
     computer.multiplier_milli = rate;
+    // A new size or a bigger disk is use, on a computer that rests too: its idle days count again from now
+    // (a warning from before no longer holds, `idleStateOf`), so a grow never makes it due at once.
+    computer.last_awake_at = now;
     statements.push(
       // A confirmed grow is no longer a reservation, so it counts as billed disk from here.
       // Off any ad price (`ad_full_milli`): Pricing v3 puts the new size on its price right after.
-      env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
-        .bind(size.cpu, size.memoryGb, nextDisk, rate, computer.instance_id),
+      env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
+        .bind(size.cpu, size.memoryGb, nextDisk, rate, now, computer.instance_id),
       ...statusChangeStatements(env, computer, status, now, "resize"),
       ...launchStatements,
     );

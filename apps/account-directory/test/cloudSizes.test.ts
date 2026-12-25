@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, type CloudAccountState } from "../src/cloud/contract";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 import { memoryBucket } from "./memoryBucket";
 
@@ -19,6 +19,11 @@ const PRO: Row = { plan: "paid", paid_plan: "pro", included_milli: 1_600_000, st
 type Shape = { type: string; cpu: number; memory: number };
 const XLARGE: Shape = { type: "vm", cpu: 4, memory: 16 };
 const LEGACY_2_4: Shape = { type: "vm", cpu: 2, memory: 4 };
+const LEGACY_4_32: Shape = { type: "vm", cpu: 4, memory: 32 };
+const LANE = "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21";
+const CLERK_USERS = "https://api.clerk.com/v1/users/";
+const RESEND = "https://api.resend.com";
+const address = () => new Response(JSON.stringify({ primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: "person@example.test" }] }));
 
 beforeEach(async () => {
   clock = NOW;
@@ -62,6 +67,9 @@ describe("DAEX Cloud sizes", () => {
     ["100 GB X-Large grows its disk", XLARGE, 100, "resize", { cpu: 4, memory: 16, disk: 104 }, 403],
     ["100 GB X-Large to 8 CPU, 32 GB with more disk", XLARGE, 100, "resize", { cpu: 8, memory: 32, disk: 104 }, 403],
     ["a legacy 2 CPU, 4 GB full computer grows its disk", LEGACY_2_4, 40, "resize", { cpu: 2, memory: 4, disk: 44 }, 200],
+    ["a legacy 2 CPU, 4 GB full computer grows past Large's disk", LEGACY_2_4, 48, "resize", { cpu: 2, memory: 4, disk: 52 }, 403],
+    ["a legacy 4 CPU, 32 GB computer with 100 GB leaves for X-Large", LEGACY_4_32, 100, "resize", { cpu: 4, memory: 16 }, 200],
+    ["a legacy 4 CPU, 32 GB computer with 100 GB to Large", LEGACY_4_32, 100, "resize", { cpu: 4, memory: 8 }, 403],
     ["a legacy full computer leaves for Large", LEGACY_2_4, 40, "resize", { cpu: 4, memory: 8 }, 200],
     ["X-Large to the legacy 4 CPU, 32 GB", XLARGE, 28, "resize", { cpu: 4, memory: 32 }, 400],
     ["X-Large to a standard size", XLARGE, 28, "resize", { shapeId: "c-4x32" }, 400],
@@ -87,8 +95,11 @@ describe("DAEX Cloud sizes", () => {
     expect(providerCalls(harness, /POST .*\/instances$/)).toEqual([]);
   });
 
-  it("a lane freed on a size with no tier comes back at that very size, never as Small", async () => {
-    const LANE = "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21";
+  // Apps in use show such a lane as Small and send no size: anything bigger would charge what they never said.
+  it.each<[string, Row, string]>([
+    ["the app names no size", {}, "small"],
+    ["the app names its size", { shapeId: "c-4x16" }, "c-4x16"],
+  ])("a lane freed on a size with no tier comes back at the size the person was shown: %s", async (_label, size, restored) => {
     const shape = { type: "default", cpu: 4, memory_gb: 16 };
     Object.assign(harness.env, { CLOUD_LAUNCH_JOIN_KEY: "join-key-test", CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64"), CLOUD_CHATS: memoryBucket() });
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
@@ -106,8 +117,25 @@ describe("DAEX Cloud sizes", () => {
 
     const { lanes } = (await (await harness.send(OWNER, "GET", "/cloud/lanes/without-computer", undefined, v3)).json()) as { lanes: Row[] };
     expect(lanes[0]).toMatchObject({ type: "default", cpu: 4, memoryGb: 16, shapeId: "c-4x16", sizeId: null });
-    expect((await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId: "m1", text: "Go on." }, v3)).status).toBe(201);
-    expect(harness.row("select size_id from cloud_launches where continue_chat_id = 'c1'").size_id).toBe("c-4x16");
+    expect((await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId: "m1", text: "Go on.", ...size }, v3)).status).toBe(201);
+    expect(harness.row("select size_id from cloud_launches where continue_chat_id = 'c1'").size_id).toBe(restored);
+  });
+
+  it("a launch may name a legacy size only for the lane that ran at it", async () => {
+    Object.assign(harness.env, { CLOUD_LAUNCH_JOIN_KEY: "join-key-test", WEB_CLIENT_ORIGIN: "https://app.ade.test" });
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER, PRO);
+    harness.insert("cloud_lanes_without_computer", {
+      user_id: OWNER, lane_id: LANE, lane_name: "Fix the login page", project_origin: "https://github.com/acme/widgets", branch_ref: "ade/fix-login",
+      reason: "freed", type: "vm", cpu: 4, memory_gb: 32, former_instance_id: "gone", former_machine_key: "key-gone", created_at: NOW,
+    });
+    const launch = async (launchId: string, laneId: string, shapeId: string) => (await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId, kind: "chat", shapeId, project: { origin: "https://github.com/acme/widgets" }, lane: { id: laneId, name: "Fix the login page" },
+      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Go on." },
+    })).status;
+    expect(await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a11", "7d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c22", "vm-4x32")).toBe(400);
+    expect(await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a12", LANE, "vm-2x4")).toBe(400);
+    expect(await launch("0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a13", LANE, "vm-4x32")).toBe(201);
   });
 });
 
@@ -130,12 +158,14 @@ describe("DAEX Cloud big disks, asleep", () => {
   it.each<[string, Row, number, number, number]>([
     ["paid, 44 GB", PRO, 44, DAY, 2],
     ["paid, 24 GB", PRO, 24, 2 * DAY, 4],
+    ["paid, 40 GB", PRO, 40, 2 * DAY, 4],
     ["free, 24 GB (never more than Free's 3 days)", {}, 24, DAY, 3],
+    ["free, 44 GB", {}, 44, DAY, 2],
   ])("9 days asleep when its rule got shorter, warned with the full lead before the delete: %s", async (_label, plan, diskGb, leadMs, days) => {
     seedAccount(harness, OWNER, plan);
     // The account's address, for every email the run sends.
     for (let index = 0; index < 3; index += 1) {
-      harness.net.once.push({ match: /GET https:\/\/api\.clerk\.com\/v1\/users\//, reply: harness.net.reply({ primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: "person@example.test" }] }) });
+      harness.net.once.push({ match: /GET https:\/\/api\.clerk\.com\/v1\/users\//, reply: address() });
     }
     seedIdle(9 * DAY, { disk_gb: diskGb });
     for (; clock < NOW + leadMs; clock += HOUR) {
@@ -149,17 +179,64 @@ describe("DAEX Cloud big disks, asleep", () => {
     expect(harness.rows("select reason from cloud_power_log where instance_id = ?", INSTANCE)).toEqual([{ reason: `idle_cleanup_day_${days}` }]);
   });
 
-  it.each<[string, number, Row, number | null]>([
+  // A delete never follows a warning that didn't arrive, however long the outage.
+  it.each<[string, string, number, number, number]>([
+    ["Resend refuses the first warning for 30 hours", RESEND, 429, 0, 30],
+    ["Clerk can't say the address for 30 hours", CLERK_USERS, 503, 0, 30],
+    ["Resend refuses the last warning until past the announced time", RESEND, 500, 12, 40],
+  ])("a delete waits until its warnings went out: %s", async (_label, broken, status, fromHour, toHour) => {
+    seedAccount(harness, OWNER, PRO);
+    seedIdle(9 * DAY, { disk_gb: 48 });
+    const network = harness.net.fetchStub;
+    const isDown = () => clock >= NOW + fromHour * HOUR && clock < NOW + toHour * HOUR;
+    const warnings: Array<{ at: number; key: string | null; arrived: boolean }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const refused = isDown() && url.startsWith(broken);
+      if (url.startsWith(RESEND) && String(init?.body).includes("will be deleted")) warnings.push({ at: clock, key: new Headers(init?.headers).get("idempotency-key"), arrived: !refused });
+      if (refused) return new Response("{}", { status });
+      return url.startsWith(CLERK_USERS) ? address() : network(input, init);
+    });
+
+    for (; deletes() === 0 && clock < NOW + 10 * DAY; clock += HOUR) await run();
+
+    const deletedAt = Number(computer(harness).deleted_at);
+    const arrived = warnings.filter((entry) => entry.arrived);
+    // Both went out, the first a full day before the delete and the last hours before it.
+    expect(arrived).toHaveLength(2);
+    expect(deletedAt - arrived[0]!.at).toBeGreaterThanOrEqual(DAY);
+    expect(deletedAt - arrived[1]!.at).toBeGreaterThanOrEqual(5 * HOUR);
+    expect(deletedAt).toBeLessThan(NOW + toHour * HOUR + 2 * DAY);
+    // Every try of one email carries one key, so a send whose answer was lost arrives once.
+    expect(new Set(warnings.map((entry) => entry.key)).size).toBe(2);
+  });
+
+  it.each<[string, Row, number]>([["goes through and counts as use", {}, 200], ["is refused while the cleanup deletes it", { idle_claimed_at: NOW, idle_deleting_at: NOW }, 409]])("a disk grow on a resting computer %s", async (_label, row, status) => {
+    seedAccount(harness, OWNER, PRO);
+    seedIdle(6 * DAY, { type: "vm", cpu: 4, memory_gb: 16, disk_gb: 20, status: "stopped", ...row });
+    const instance = provide(harness, INSTANCE, "stopped");
+    Object.assign(instance, { type: "vm", resources: { cpu: 4, memory: 16, disk: 20 } });
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { cpu: 4, memory: 16, disk: 44 })).status).toBe(status);
+    expect(computer(harness).disk_gb).toBe(status === 200 ? 44 : 20);
+    if (status !== 200) return;
+    // At 44 GB, 6 days unused would be 4 days too many.
+    await run();
+    expect([deletes(), computer(harness).idle_warned_at]).toEqual([0, null]);
+  });
+
+  it.each<[string, number, Row, number | null, Row?]>([
     ["a 20 GB disk keeps the paid 10 days", 20, {}, null],
+    ["a big disk an automation's event can wake keeps the paid 10 days", 100, {}, null, { topic: "linear-org:acme", updated_at: NOW - 9 * DAY, filter_json: null }],
     ["a big disk already announced for later keeps that time", 100, { idle_warned_at: NOW - HOUR, idle_deletes_at: NOW + 3 * DAY, idle_emailed_at: NOW - HOUR }, NOW + 3 * DAY],
-  ])("not hurried by the shorter rule, 6 days asleep on a paid plan: %s", async (_label, diskGb, row, deletesAt) => {
+  ])("not hurried by the shorter rule, 6 days asleep on a paid plan: %s", async (_label, diskGb, row, deletesAt, listener) => {
     seedAccount(harness, OWNER, PRO);
     seedIdle(6 * DAY, { disk_gb: diskGb, ...row });
+    if (listener) harness.insert("cloud_event_wakes", { instance_id: INSTANCE, user_id: OWNER, ...listener });
     await run();
     expect([deletes(), emails(), computer(harness).idle_deletes_at]).toEqual([0, 0, deletesAt]);
   });
 
-  it("an account whose big disk slept all day has its day in analytics, with its cost split by what it paid for", async () => {
+  it("an account whose big disk slept all day has its day in analytics, with its cost split as the provider billed it", async () => {
     const day = new Date(NOW).toISOString().slice(0, 10);
     Object.assign(harness.env, { POSTHOG_PROJECT_TOKEN: "phc_test" });
     seedAccount(harness, OWNER, PRO);
@@ -167,17 +244,33 @@ describe("DAEX Cloud big disks, asleep", () => {
     // Gone before the run that reports the day.
     harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW + HOUR, INSTANCE);
     harness.insert("cloud_disk_days", { user_id: OWNER, day, peak_gb: 100, plan_gb: 0, billable: 100, free: 0 });
-    for (const [id, bytes] of [["sized", 10 * 1024 ** 3], ["unsized", null]] as const) {
+    seedAccount(harness, OTHER);
+    // Every revision bills until its template is gone, a failed refresh's too; a first build that never stored one bills nothing.
+    const gb = (size: number | null, revision: number) => ({ revision, snapshot_id: `snap_${revision}`, size_bytes: size == null ? null : size * 1024 ** 3 });
+    const templates: Record<string, { user: string; status: string; revisions: ReturnType<typeof gb>[] | null }> = {
+      refreshed: { user: OWNER, status: "ready", revisions: [gb(5, 2), gb(10, 1)] },
+      failed: { user: OWNER, status: "failed", revisions: [gb(3, 1)] },
+      unsized: { user: OWNER, status: "saving", revisions: [gb(null, 1)] },
+      never: { user: OWNER, status: "deleting", revisions: null },
+      only: { user: OTHER, status: "ready", revisions: [gb(4, 1)] },
+      gone: { user: "user_gone", status: "deleting", revisions: [gb(2, 1)] },
+    };
+    for (const [id, { user, status }] of Object.entries(templates)) {
       harness.insert("cloud_repo_snapshots", {
-        id, user_id: OWNER, repo_key: id, instance_type: "vm", snapshot_name: id, base_template_version: "ade@3", disk_gb: 28, size_bytes: bytes,
-        status: "ready", last_used_at: NOW, created_at: NOW - DAY, updated_at: NOW,
+        id, user_id: user, repo_key: id, instance_type: "vm", snapshot_name: id, base_template_version: "ade@3", disk_gb: 28, size_bytes: null,
+        status, last_used_at: NOW, created_at: NOW - DAY, updated_at: NOW,
       });
     }
     harness.insert("cloud_settings", { key: "last_daily_day", value: day, updated_at: NOW });
     const events: Array<{ event: string; properties: Row }> = [];
     const network = harness.net.fetchStub;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (!String(input instanceof Request ? input.url : input).includes("/i/v0/e/")) return network(input, init);
+      const url = String(input instanceof Request ? input.url : input);
+      const template = /\/v1\/templates\/([a-z]+)$/.exec(url)?.[1];
+      const found = template ? templates[template] : null;
+      if (found?.revisions && (init?.method ?? "GET") === "GET") return new Response(JSON.stringify({ name: template, status: found.status === "deleting" ? "ready" : found.status, revisions: found.revisions }));
+      if (url.includes("/v1/usage?")) return new Response(JSON.stringify({ instances: [{ id: INSTANCE, awake_minutes: 0, total_micros: 250_000, cpu_micros: 0, memory_micros: 0, disk_micros: 250_000 }] }));
+      if (!url.includes("/i/v0/e/")) return network(input, init);
       events.push(JSON.parse(String(init?.body)) as { event: string; properties: Row });
       return new Response("{}");
     });
@@ -187,11 +280,15 @@ describe("DAEX Cloud big disks, asleep", () => {
 
     expect(harness.row(`select cost_micros, compute_cost_micros, disk_cost_micros, snapshot_cost_micros, snapshot_unknown_count, container_count, vm_count
       from cloud_account_days where user_id = ? and day = ?`, OWNER, day)).toEqual({
-      cost_micros: 293_370, compute_cost_micros: 0, disk_cost_micros: 266_700, snapshot_cost_micros: 26_670, snapshot_unknown_count: 1, container_count: 0, vm_count: 1,
+      cost_micros: 297_340, compute_cost_micros: 0, disk_cost_micros: 250_000, snapshot_cost_micros: 47_340, snapshot_unknown_count: 1, container_count: 0, vm_count: 1,
     });
-    await vi.waitFor(() => expect(events.filter((entry) => entry.event === "ade_cloud_day")).toHaveLength(1));
-    expect(events.find((entry) => entry.event === "ade_cloud_day")!.properties).toMatchObject({
+    // A deleted account's snapshot still counts, under its hash: its ID is never written again.
+    expect(harness.rows("select snapshot_cost_micros, user_id like 'deleted:%' as hashed from cloud_account_days where day = ? and user_id not in (?, ?)", day, OWNER, OTHER)).toEqual([{ snapshot_cost_micros: 5_260, hashed: 1 }]);
+    const days = () => events.filter((entry) => entry.event === "ade_cloud_day").map((entry) => entry.properties);
+    await vi.waitFor(() => expect(days()).toHaveLength(2));
+    expect(days().find((entry) => entry.plan === "pro")).toMatchObject({
       wakes: 0, full_computers: 1, largest_disk: "44+", compute_cost: "0", disk_cost: "0.10-1", snapshot_cost: "0.01-0.10", unsized_snapshots: 1, cost_driver: "disk",
     });
+    expect(days().find((entry) => entry.plan === "free")).toMatchObject({ wakes: 0, largest_disk: "none", cost_driver: "snapshots" });
   });
 });

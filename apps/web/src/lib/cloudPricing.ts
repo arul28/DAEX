@@ -6,7 +6,8 @@
  * the free plan's rules, invites, idle cleanup). Nothing here is typed by
  * hand. Pricing v2 (`docs/features/ade-cloud/README.md`, "Plans, credits and
  * sizes"): Small computers never use hours, bigger ones use Medium-hours,
- * each plan has a number of cloud computers, and no surface shows GB. The site calls those numbers
+ * each plan has a number of cloud computers, and no plan shows GB of disk (only the FAQ's idle
+ * cleanup answer names it: a disk over 20 GB is cleaned up sooner). The site calls those numbers
  * credits; every unit word comes from `UNIT`.
  *
  * Both files are plain data with no Worker code, so the site bundles only

@@ -36987,8 +36987,8 @@ async function runServe(
     };
     autoGrowNotice = {
       activeChats: readActiveChatsForAutoGrow,
-      onGrowing: async ({ fromGb, toGb, cardId, chats, reason }) => {
-        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, phase: "growing" });
+      onGrowing: async ({ fromGb, toGb, idleNote, cardId, chats, reason }) => {
+        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, idleNote, phase: "growing" });
         await Promise.allSettled(chats.map((chat) => postGrowCard(chat, card)));
       },
       onOutcome: async ({ phase, cardId, chats, fromGb, toGb, reason, detail, limitReason }) => {
@@ -37010,9 +37010,9 @@ async function runServe(
           stillIdle: growMayRestartNow,
           // Before the restart: awaited, so the card is saved before the computer goes down.
           onGrowing: chat
-            ? async ({ fromGb, toGb, cardId }) => {
+            ? async ({ fromGb, toGb, idleNote, cardId }) => {
               shown.card = { cardId, fromGb, toGb };
-              await postGrowCard(chat, buildCloudDiskGrowCard({ cardId, fromGb, toGb, askedToGb: ask.toGb, reason: ask.reason, phase: "growing" }));
+              await postGrowCard(chat, buildCloudDiskGrowCard({ cardId, fromGb, toGb, askedToGb: ask.toGb, reason: ask.reason, idleNote, phase: "growing" }));
             }
             : undefined,
         });

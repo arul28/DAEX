@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  CLOUD_IDLE_OUTSIDE_LANE_SENTENCE,
   formatCloudDate,
   idleCleanupWhen,
   ignoredFilesList,
@@ -53,12 +54,13 @@ function ignoredDetail(entry: CloudIdleCleanupEntry): string {
 function idleDetail(entry: CloudIdleCleanupEntry): string {
   const when = formatCloudDate(entry.deletesAt);
   const head = entry.idleDays
-    ? `Computers unused for ${entry.idleDays} days are deleted; this one goes on ${when}.`
+    ? `Computers${entry.usualDays != null ? " with a disk this size" : ""} unused for ${entry.idleDays} days are deleted; this one goes on ${when}.`
     : `It isn't used, so ${BRAND.CLOUD_NAME} deletes it on ${when}.`;
   const save = entry.laneName
     ? ` Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME}, and the lane and its chats stay.`
     : ` Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first.`;
-  return `${head}${save}${ignoredDetail(entry)}`;
+  const outside = entry.laneName && entry.bigDiskGb != null ? ` ${CLOUD_IDLE_OUTSIDE_LANE_SENTENCE}` : "";
+  return `${head}${save}${outside}${ignoredDetail(entry)}`;
 }
 
 /** The lane row's short mark: "Deleted in 1 day", or "Not deleted" for a computer kept after a failed save. */

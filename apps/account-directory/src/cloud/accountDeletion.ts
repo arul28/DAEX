@@ -79,6 +79,7 @@ export async function deleteCloudAccount(
   // The topics that wake a computer at rest, the Linear workspaces checked for them, their state, and the request counts of the Linear and Jira reads.
   await env.DB.batch([
     env.DB.prepare("delete from cloud_event_wakes where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_idle_email_tries where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_linear_orgs where user_id = ?").bind(userId),
     // The repositories checked for its computers' `github-repo` topics.
     env.DB.prepare("delete from cloud_github_repo_checks where user_id = ?").bind(userId),

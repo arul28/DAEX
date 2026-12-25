@@ -1859,7 +1859,7 @@ describe("ADE Cloud account", () => {
     const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
-      // Agent 37 billed $0.50 for the computer on 2026-11-09, its 4 GB disk ($0.0107) in it.
+      // Agent 37 billed $0.50 for the computer on 2026-11-09, its 4 GB disk ($0.0105) in it.
       if (url.startsWith(`${PROVIDER}/usage?`)) return reply({ instances: url.includes("from=2026-11-09") ? [{ id: INSTANCE, awake_minutes: 60, total_micros: 500_000 }] : [] });
       if (url === "https://backend.revyl.ai/api/v1/partner/usage") return reply({ meters: [{ meter: "ios_simulator_seconds", unit_price_usd: 0.001 }, { meter: "ios_build_seconds", unit_price_usd: 0.001 }] });
       // The phone's own time is counted per phone; only the 100 build seconds are the day's other cost.
@@ -1873,12 +1873,12 @@ describe("ADE Cloud account", () => {
     clock = NOW + DAY;
     await harness.tick();
 
-    expect(harness.row("select cost_micros, free_cost_micros from cloud_computer_days where instance_id = ? and day = '2026-11-09'", INSTANCE)).toEqual({ cost_micros: 489_332, free_cost_micros: 489_332 });
+    expect(harness.row("select cost_micros, free_cost_micros from cloud_computer_days where instance_id = ? and day = '2026-11-09'", INSTANCE)).toEqual({ cost_micros: 489_480, free_cost_micros: 489_480 });
     expect(harness.row("select cost_micros, free from cloud_revyl_days where user_id = ? and day = '2026-11-09'", OWNER)).toEqual({ cost_micros: 100_000, free: 1 });
     clock += 11 * 60_000;
     await harness.tick();
-    const diskMicros = Number(harness.row("select coalesce(sum(peak_gb), 0) as gb from cloud_disk_days where free = 1").gb) * 2_667;
-    expect(Number(harness.row("select value from cloud_settings where key = 'free_cost_mtd_micros'").value)).toBe(489_332 + 100_000 + diskMicros);
+    const diskMicros = Number(harness.row("select coalesce(sum(peak_gb), 0) as gb from cloud_disk_days where free = 1").gb) * 2_630;
+    expect(Number(harness.row("select value from cloud_settings where key = 'free_cost_mtd_micros'").value)).toBe(489_480 + 100_000 + diskMicros);
   });
 
   // The daily reconcile charges awake minutes nothing explains, never the provider's rounding (it rounds awake time up

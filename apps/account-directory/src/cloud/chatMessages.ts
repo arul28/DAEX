@@ -1239,10 +1239,10 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   if (controlsRequired && !await launchImageAppliesControls(env, onMac)) {
     return fail("controls_need_computer", CONTROLS_NEW_COMPUTER_MESSAGE, 409);
   }
-  const lastSize = sizeOfKey(last?.shapeId);
+  // One with no tier (`sizeId` null) comes back only when the app names it: the apps in use show such a lane as Small.
+  const lastSize = last?.sizeId ? sizeOfKey(last.shapeId) : null;
   // A legacy size is made again only for the lane that ran at it.
   if (input.size && isLegacySize(input.size) && input.size !== (lane.size && sizeOfKey(laneSizeOf(lane.size, macShown).shapeId))) return badRequest(LEGACY_SIZE_MESSAGE);
-  // The lane's own size, one with no tier too: a lane never comes back as a Small because its size has no name here.
   const size = input.size ?? lastSize ?? cloudSizeForTier("small")!;
   const parsed: ParsedLaunchRequest = {
     launchId: crypto.randomUUID(),

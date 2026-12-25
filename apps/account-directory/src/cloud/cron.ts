@@ -18,6 +18,7 @@ import { hoursWarningDue, warnHours } from "./hoursWarnings";
 import { laneFactsStatement } from "./lanesWithoutComputer";
 import { botFactsStatement } from "./botComputers";
 import { markRestedWithBackups } from "./laneBackups";
+import { refreshSnapshotStorage } from "./snapshotStorage";
 import { sweepLeftovers } from "./storageSweeps";
 import { finishOrphanedSessionEdits } from "./sessionEdits";
 import type { CloudInstance } from "./contract";
@@ -834,7 +835,7 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   const today = utcDay(now);
   const last = await readSetting(env, "last_daily_day");
   if (last === today) return;
-  // The day is only marked done at the end, so a run that dies is tried again.
+  // The day is only marked done once its report went out, so a run that dies before is tried again.
   const claimedAt = await readTimeSetting(env, "daily_claim_at");
   if (now - claimedAt < DAILY_CLAIM_MS) return;
   await writeSetting(env, "daily_claim_at", String(now), now);
@@ -862,9 +863,12 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   // Revyl's builds for the last few days (a day that failed or filled in late is read again), before the report reads them.
   const revylDays = Array.from({ length: REVYL_COST_DAYS_BACK }, (_, index) => utcDay(Date.parse(`${today}T00:00:00Z`) - (REVYL_COST_DAYS_BACK - index) * 86_400_000));
   await step("revyl_day_costs", () => recordRevylDayCosts(env, revylDays, now));
+  await step("snapshot_storage", () => refreshSnapshotStorage(env, provider, now));
   await step("cost_report", () => runDailyCostReport(env, yesterday));
-  await step("analytics", () => captureDailyAnalytics(env, waitUntil, computers, yesterday));
+  // Done from here: the owner has the report's email. PostHog sends to every account can outlast this
+  // run, and a day not marked would send that email again.
   await writeSetting(env, "last_daily_day", today, now);
+  await step("analytics", () => captureDailyAnalytics(env, waitUntil, computers, yesterday));
 }
 
 /** Today's starting disk for each account with computers, so a day with no change still has its row. */
@@ -874,9 +878,11 @@ async function writeDiskBaseline(env: CloudEnv, computers: TickComputer[], now: 
 }
 
 /**
- * One `ade_cloud_day` per account with power changes on `day` (the power log)
- * or a disk held that day (`cloud_disk_days`): a big disk that slept all day
- * costs without one wake. What the day cost is the report's, which ran just before.
+ * One `ade_cloud_day` per account with power changes on `day` (the power
+ * log), a disk held that day (`cloud_disk_days`: a big one that slept all day
+ * costs without one wake), or any cost (`cloud_account_days`: only a
+ * repository's snapshots, or only the iPhone). What the day cost is the
+ * report's, which ran just before.
  */
 async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, computers: TickComputer[], day: string): Promise<void> {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
@@ -894,17 +900,17 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
       where created_at < ? and (deleted_at is null or deleted_at >= ?) and type <> 'mac' and instance_id not like 'pending:%' group by user_id
     `).bind(end, start).all<{ user_id: string; gb: number }>(),
     env.DB.prepare(`
-      select user_id, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
+      select user_id, cost_micros as costMicros, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
         snapshot_unknown_count as unknownSnapshots, container_count as containers, vm_count as vms
       from cloud_account_days where day = ?
-    `).bind(day).all<CloudDayCost & { user_id: string }>(),
+    `).bind(day).all<CloudDayCost & { user_id: string; costMicros: number }>(),
   ]);
   const peaks = new Map((diskRows.results ?? []).map((row) => [row.user_id, row.peak_gb]));
   // Never more than all the account's disks held that day, so a grow after midnight isn't counted in it.
   const largest = new Map((largestRows.results ?? []).map((row) => [row.user_id, Math.min(row.gb, peaks.get(row.user_id) ?? row.gb)]));
   const costs = new Map((costRows.results ?? []).map((row) => [row.user_id, row]));
   const counts = new Map<string, { wakes: number; sleeps: number; stops: number; starts: number }>(
-    (diskRows.results ?? []).map((row) => [row.user_id, { wakes: 0, sleeps: 0, stops: 0, starts: 0 }]),
+    [...(diskRows.results ?? []), ...(costRows.results ?? []).filter((row) => row.costMicros > 0)].map((row) => [row.user_id, { wakes: 0, sleeps: 0, stops: 0, starts: 0 }]),
   );
   for (const row of rows.results ?? []) {
     const entry = counts.get(row.user_id) ?? { wakes: 0, sleeps: 0, stops: 0, starts: 0 };

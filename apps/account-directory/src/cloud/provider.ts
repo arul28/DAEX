@@ -206,8 +206,19 @@ function parseSnapshotTemplate(raw: unknown, fallbackName: string): CloudSnapsho
     revision: topRevision ?? num(latestRev?.revision),
     snapshotId: str(record.snapshot_id) ?? str(latestRev?.snapshot_id),
     sizeBytes: num(record.size_bytes) ?? num(latestRev?.size_bytes),
+    // Without the list (only `GET /v1/templates/{name}` has it), the template's own size.
+    stored: storedRevisions(revisions.length ? revisions : [record], str(record.status) === "saving"),
     created: num(record.created),
     updated: num(record.updated),
+  };
+}
+
+/** What every revision's snapshot holds: each bills on its `size_bytes`. One still saving, or saved with no size named, is `unsized`. */
+function storedRevisions(revisions: Array<Record<string, unknown>>, saving: boolean): CloudSnapshotTemplate["stored"] {
+  const sizes = revisions.map((entry) => num(entry.size_bytes));
+  return {
+    bytes: sizes.reduce<number>((sum, size) => sum + (size ?? 0), 0),
+    unsized: revisions.filter((entry, index) => sizes[index] == null && (saving || str(entry.snapshot_id) != null)).length,
   };
 }
 
@@ -258,6 +269,8 @@ export type CloudSnapshotTemplate = {
   revision: number | null;
   snapshotId: string | null;
   sizeBytes: number | null;
+  /** All revisions together, as the provider bills them: `GET /v1/templates/{name}` lists them. */
+  stored: { bytes: number; unsized: number };
   created: number | null;
   updated: number | null;
 };
@@ -265,9 +278,11 @@ export type CloudSnapshotTemplate = {
 export type CloudUsageWindow = {
   /**
    * Awake minutes per instance, for the whole workspace, and what Agent 37
-   * charged for it over the window (its disk included, asleep too), when it says.
+   * charged for it over the window (its disk included, asleep too), when it
+   * says. `computeMicros` (CPU and memory) and `diskMicros` are its own split
+   * of that; null when it gave none.
    */
-  instances: Array<{ id: string; awakeMinutes: number; costMicros: number | null }>;
+  instances: Array<{ id: string; awakeMinutes: number; costMicros: number | null; computeMicros: number | null; diskMicros: number | null }>;
 };
 
 export type CloudBilling = {
@@ -546,7 +561,13 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         const record = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
         const id = str(record?.id);
         if (!id) continue;
-        instances.push({ id, awakeMinutes: num(record?.awake_minutes) ?? 0, costMicros: num(record?.total_micros) });
+        const [cpu, memory, disk] = [num(record?.cpu_micros), num(record?.memory_micros), num(record?.disk_micros)];
+        // All three at 0 is a day before it kept them (2026-11-09), not a free one.
+        const split = cpu != null && memory != null && disk != null && cpu + memory + disk > 0;
+        instances.push({
+          id, awakeMinutes: num(record?.awake_minutes) ?? 0, costMicros: num(record?.total_micros),
+          computeMicros: split ? cpu + memory : null, diskMicros: split ? disk : null,
+        });
       }
       return { instances };
     },

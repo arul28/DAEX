@@ -562,8 +562,9 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 snapshot queue rates without paths, repo names, or IDs.
 
 **What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
-power change or a disk that day, so an account whose computers slept all day is
-in it. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
+power change, a disk or any cost that day, so an account whose computers slept
+all day, or with only repository snapshots stored, is in it. A Mac's minutes are
+in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
 `phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
 on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
 (`cloud_account_days`) and the owner's daily report.

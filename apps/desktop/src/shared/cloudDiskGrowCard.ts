@@ -32,6 +32,8 @@ export function buildCloudDiskGrowCard(input: {
   freeGb?: number | null;
   /** `failed`: why it didn't grow. */
   detail?: string | null;
+  /** `growing`: how much sooner the idle cleanup comes with the bigger disk (`idleDaysAfterGrowSentence`), when it does. */
+  idleNote?: string | null;
 }): AdeCardPayload {
   const sizes = input.fromGb != null ? `${input.fromGb} GB → ${input.toGb} GB` : `To ${input.toGb} GB`;
   const clampedNote = input.askedToGb != null && input.toGb < input.askedToGb
@@ -52,8 +54,9 @@ export function buildCloudDiskGrowCard(input: {
         ask,
         { key: "restart", icon: "running", text: `Restarting, usually for a few minutes — your files, chats, and agents are safe` },
         { key: "continue", icon: "queued", text: "Continue this chat automatically" },
+        ...(input.idleNote ? [{ key: "idle", icon: "queued" as const, text: input.idleNote }] : []),
       ],
-      fallbackText: `${BRAND.NAME} is growing this computer's disk (${sizes}).${clampedNote ? ` ${clampedNote}` : ""} Your files, chats, and agents are safe — the computer restarts, usually for a few minutes, then ${BRAND.NAME} continues this chat automatically.`,
+      fallbackText: `${BRAND.NAME} is growing this computer's disk (${sizes}).${clampedNote ? ` ${clampedNote}` : ""} Your files, chats, and agents are safe — the computer restarts, usually for a few minutes, then ${BRAND.NAME} continues this chat automatically.${input.idleNote ? ` ${input.idleNote}` : ""}`,
     };
   }
   if (input.phase === "grew") {

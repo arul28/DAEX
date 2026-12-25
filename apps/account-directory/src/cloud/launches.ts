@@ -1044,6 +1044,19 @@ const computerNameOf = (laneName: string): string => laneName.replace(/\s+/g, " 
 /** Extra join window when a Mac waits in the queue before its brain can join (`CLOUD_MAC_QUEUE_JOIN_GRACE_MS`). */
 const MAC_QUEUE_JOIN_GRACE_MS = CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
 
+/**
+ * Whether a launch may name its size: a legacy one only to bring back a lane
+ * kept without its computer at the size that one had, or for this launch's own Retry.
+ */
+async function mayLaunchAt(env: CloudEnv, userId: string, parsed: ParsedLaunchRequest): Promise<boolean> {
+  const size = launchSizeOf(parsed);
+  if (!isLegacySize(size)) return true;
+  if ((await ownLaunch(env, userId, parsed.launchId))?.size_id === parsed.shapeId) return true;
+  const kept = await env.DB.prepare("select 1 as n from cloud_lanes_without_computer where user_id = ? and lane_id = ? and type = ? and cpu = ? and memory_gb = ?")
+    .bind(userId, parsed.lane.id, size.type, size.cpu, size.memoryGb).first<{ n: number }>();
+  return kept != null;
+}
+
 async function handleStart(request: Request, env: CloudEnv, userId: string, deps: LaunchRouteDeps): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -1063,11 +1076,8 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
     body.project = { origin };
   }
   const parsed = parseLaunchRequest(body);
-  if (typeof parsed !== "string" && isLegacySize(launchSizeOf(parsed)) && (await ownLaunch(env, userId, parsed.launchId))?.size_id !== parsed.shapeId) {
-    // Only the Retry of a lane that came back at its own legacy size (`chatMessages.ts`) names one.
-    return badRequest(LEGACY_SIZE_MESSAGE);
-  }
   if (typeof parsed === "string") return badRequest(parsed);
+  if (!await mayLaunchAt(env, userId, parsed)) return badRequest(LEGACY_SIZE_MESSAGE);
   // A renamed repository's old remote URL (e.g. another machine's tab binding) still clones, loads
   // templates for, and hits warm snapshots under its current canonical address.
   const canonicalOrigin = await cloneOriginOf(env.DB, userId, parsed.project.origin);

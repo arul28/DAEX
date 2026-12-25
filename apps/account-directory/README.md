@@ -740,7 +740,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
   `nextPlan`) flat on the error.
 - A create ignores the client's template and uses the channel's image in
   `cloud_settings` (an exact `ade@N`). Sizes are those in
-  `src/cloud/plans.ts` (`askedSize`; a `legacy` one is refused); disk is 4 GB on create (or the repository's
+  `src/cloud/plans.ts` (`askedSize`; a `legacy` one is refused, except for a lane kept without the computer that had it); disk is 4 GB on create (or the repository's
   remembered setup disk), and grows to the size's `diskMaxGb`: there is no
   account-wide disk and no extra disk (Pricing v2). Each plan allows a
   number of computers (`computerLimit`: Free 2, Plus 3, Pro 10, Max 20);
@@ -790,7 +790,9 @@ account bearer. The plan rules, hours, disk and cleanups are in
 **Email** (`src/cloud/email.ts`) goes through Resend (`RESEND_API_KEY`) to the
 address from Clerk (`CLERK_SECRET_KEY`); owner alerts go to
 `CLOUD_ALERT_EMAIL`. A skipped email logs `cloud.email_skipped` (warn) with
-`no_resend_key`, `no_clerk_key`, `no_recipient` or `no_alert_address`. No
+`no_resend_key`, `no_clerk_key`, `no_recipient` or `no_alert_address`. A Clerk
+that refuses or fails is a failed send (`cloud.email_failed`, reason
+`address_unavailable`), never an account with no address. No
 email log line has the subject or a lane name. Cloud notices, the new-device
 email, the welcome email and lifecycle emails never go to an address at
 `example.com`, `example.net` or `example.org` (`isExampleAddress`): those are
@@ -1097,14 +1099,18 @@ least 30 days old, one free plan per GitHub account).
   one email with the top three accounts (`owner_cost_step_alert`, a
   conditional claim before the send).
 - **The daily run** writes `cloud_account_days` (cost and income per
-  account, the cost split into `compute_cost_micros`, `disk_cost_micros`,
-  `snapshot_cost_micros` and `phone_micros`, and how many standard and full
-  computers it had), raises alarms (a paid account that costs more than it pays, a
+  account, the cost split into `compute_cost_micros` (a Mac's minutes too),
+  `disk_cost_micros`, `snapshot_cost_micros` and `phone_micros`, and how many
+  standard and full computers it had), raises alarms (a paid account that costs more than it pays, a
   free one past $3 a month, a day at twice the week's mean), and emails the
-  owner the daily report, with the same split on each total and alarm. A
-  snapshot costs the disk's price on its `size_bytes`; one with no size yet is
-  counted apart, never priced at 0. Snapshots are in the report only, not in
-  the month's estimate or the cap.
+  owner the daily report, with the same split on each total and alarm. The day
+  counts as done once that email went, so slow PostHog sends never repeat it.
+  Compute and disk are Agent 37's own bill once the reconcile read it
+  (`GET /v1/usage`: CPU plus memory, and disk), else estimates. Every revision
+  of a snapshot template bills the disk's price until the template is deleted,
+  so `snapshotStorage.ts` reads each template's revisions first (a failed
+  refresh's too); a revision with no size yet is counted apart, never priced at
+  0. Snapshots are in the report only, not in the month's estimate or the cap.
 
 ## Launches from the web and the phone
 

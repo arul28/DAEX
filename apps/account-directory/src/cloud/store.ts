@@ -291,10 +291,14 @@ export type ComputerRow = {
   last_active_at?: number | null;
   /** Its lane's work (`CloudLaneWork`), as JSON. */
   lane_work_json?: string | null;
-  /** Idle cleanup (migration 0034, `idleCleanup.ts`): the warning, the delete time it announced, the last email. */
+  /** Idle cleanup (migration 0034, `idleCleanup.ts`): the warning, the delete time it announced, the last warning email that went out. */
   idle_warned_at?: number | null;
   idle_deletes_at?: number | null;
   idle_emailed_at?: number | null;
+  /** A warning email claimed and not out yet (`cloud_idle_email_tries`, `idleCleanup.ts`): the last try and how many. Never a column. */
+  idle_email_try?: { tried_at: number; tries: number } | null;
+  /** An event may still wake it (`idleCleanup.ts` `withEventWakes`): read for big disks only, never a column. */
+  event_wakes?: boolean;
   /** The person pressed "Keep it": the idle clock restarts here. */
   idle_kept_at?: number | null;
   /** A save-and-delete run in flight. */
@@ -1551,6 +1555,7 @@ export function closedComputerStatements(
     `).bind(COMPUTER_DELETED_MESSAGE_ERROR, COMPUTER_DELETED_CLAIMED_ERROR, now, computer.user_id, computer.instance_id),
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
     env.DB.prepare("delete from cloud_pr_wakes where instance_id = ? and user_id = ?").bind(computer.instance_id, computer.user_id),

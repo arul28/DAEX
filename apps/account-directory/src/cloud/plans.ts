@@ -38,7 +38,8 @@ export type CloudSize = {
  * `vm-8x32`) stay `offered: false` until the apps list sizes by `offered`.
  * The two `legacy` shapes stay for the computers that run at them: without
  * a row here, the meter, a disk grow, a copy and a resize out would all
- * lose the computer's size. Rates are in Medium-hours (owner, 2026-11-21):
+ * lose the computer's size. Their disks grow no further than Large's and
+ * X-Large's, so nobody moves to one for a bigger disk. Rates are in Medium-hours (owner, 2026-11-21):
  * Medium 1, Large 2.5, X-Large 4, the others about in proportion to what
  * they cost (`computeCostMicrosFor`); Small uses none.
  */
@@ -52,8 +53,8 @@ const CLOUD_SIZES: readonly CloudSize[] = [
   { id: "vm-4x8", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, tier: "large", label: "Large", diskMaxGb: 48, offered: true },
   { id: "vm-4x16", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, tier: "xlarge", label: "X-Large", diskMaxGb: 60, offered: true },
   { id: "vm-8x32", type: "vm", cpu: 8, memoryGb: 32, multiplierMilli: 8000, tier: null, label: "Full 8 CPU, 32 GB", diskMaxGb: 80, offered: false },
-  { id: "vm-2x4", type: "vm", cpu: 2, memoryGb: 4, multiplierMilli: 1250, tier: null, label: "Full 2 CPU, 4 GB", diskMaxGb: 100, offered: false, legacy: true },
-  { id: "vm-4x32", type: "vm", cpu: 4, memoryGb: 32, multiplierMilli: 7250, tier: null, label: "Full 4 CPU, 32 GB", diskMaxGb: 100, offered: false, legacy: true },
+  { id: "vm-2x4", type: "vm", cpu: 2, memoryGb: 4, multiplierMilli: 1250, tier: null, label: "Full 2 CPU, 4 GB", diskMaxGb: 48, offered: false, legacy: true },
+  { id: "vm-4x32", type: "vm", cpu: 4, memoryGb: 32, multiplierMilli: 7250, tier: null, label: "Full 4 CPU, 32 GB", diskMaxGb: 60, offered: false, legacy: true },
 ];
 
 /** Small's CPU and memory (`default` type): the one size Free may run without hours. */
@@ -176,6 +177,11 @@ export function cloudMacOffer(stopAfterIdleMinutes: number, adDiscountPct: numbe
   };
 }
 
+/** The smallest size of a kind with at least this much memory, never a legacy one; null when it has none. */
+export const smallestSizeWith = (type: CloudComputerType, memoryGb: number): CloudSize | null =>
+  CLOUD_SIZES.filter((size) => size.type === type && size.memoryGb >= memoryGb && !isLegacySize(size))
+    .sort((a, b) => a.memoryGb - b.memoryGb || a.cpu - b.cpu)[0] ?? null;
+
 /** One of the four sizes of the main list by its id (`small`…`xlarge`), or null. */
 export function cloudSizeForTier(tier: unknown): CloudSize | null {
   return typeof tier === "string" ? CLOUD_SIZES.find((size) => size.tier === tier) ?? null : null;
@@ -224,10 +230,12 @@ function nearestTier(size: CloudSize): CloudTierId {
 /**
  * Whether a computer keeps a disk bigger than `to` allows: it grew under an
  * older, higher cap, a disk never shrinks, and the size is of its own kind with no less
- * memory. It never grows further past the cap.
+ * memory. The legacy 4 CPU, 32 GB one may also go down to X-Large: no size apps
+ * list has its memory, so it would otherwise have nowhere to go. It never grows
+ * further past the cap.
  */
-export const keepsItsDisk = (from: { type: string; memory_gb: number }, to: Pick<CloudSize, "type" | "memoryGb">): boolean =>
-  from.type === to.type && to.memoryGb >= from.memory_gb;
+export const keepsItsDisk = (from: { type: string; cpu: number; memory_gb: number }, to: Pick<CloudSize, "type" | "memoryGb" | "tier">): boolean =>
+  from.type === to.type && (to.memoryGb >= from.memory_gb || (to.tier === "xlarge" && cloudSizeFor(from.type, from.cpu, from.memory_gb)?.legacy === true));
 
 /** A size as a record names it: its tier, and its own id when it has none (`sizeId` is null then). */
 export const sizeFactsOf = (size: Pick<CloudSize, "id" | "tier" | "type"> | null): { sizeId: CloudTierId | null; shapeId?: string } =>
@@ -424,8 +432,9 @@ const CPU_MICROS_PER_MONTH = 800_000;
 const MEMORY_MICROS_PER_GB_MONTH = 700_000;
 const FULL_COMPUTER_FACTOR = 2.5;
 const HOURS_PER_MONTH = 730;
-/** Disk bills always, asleep too: $0.08 per reserved GB a month. */
-export const DISK_COST_MICROS_PER_GB_DAY = Math.round(80_000 / 30);
+/** Disk bills always, asleep too: $0.08 per reserved GB a month. A stored snapshot's bytes bill the same. */
+export const DISK_COST_MICROS_PER_GB_MONTH = 80_000;
+export const DISK_COST_MICROS_PER_GB_DAY = Math.round((DISK_COST_MICROS_PER_GB_MONTH * 24) / HOURS_PER_MONTH);
 
 /** What `ms` awake at this shape costs the owner, in micros. */
 export function computeCostMicrosFor(ms: number, shape: { type: string; cpu: number; memoryGb: number }): number {

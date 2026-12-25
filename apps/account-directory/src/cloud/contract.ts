@@ -1060,6 +1060,10 @@ export type CloudIdleCleanupEntry = {
   warnedAt?: number | null;
   /** The rule for its plan and disk: deleted after this many days unused. */
   idleDays?: number;
+  /** Its disk, when it is over 20 GB. */
+  bigDiskGb?: number;
+  /** The plan's days for a smaller disk, when this disk makes it go sooner. */
+  usualDays?: number;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -1839,11 +1843,32 @@ export const CLOUD_IDLE_DISK_DAYS: ReadonlyArray<{ overGb: number; days: number 
   { overGb: 20, days: 4 },
 ];
 
+/** A disk over this counts as a big one for the idle cleanup: the smallest step of `CLOUD_IDLE_DISK_DAYS`. */
+export const CLOUD_IDLE_BIG_DISK_OVER_GB = Math.min(...CLOUD_IDLE_DISK_DAYS.map((step) => step.overGb));
+
 /** Days a computer with this disk may go unused on this kind of plan: the shorter of the plan's and the disk's. */
 export function cloudIdleCleanupDays(plan: "free" | "paid", diskGb: number): number {
   const planDays = CLOUD_IDLE_CLEANUP_DAYS[plan];
   const disk = CLOUD_IDLE_DISK_DAYS.find((step) => diskGb > step.overGb);
   return disk ? Math.min(planDays, disk.days) : planDays;
+}
+
+/** Why a computer goes sooner than the plan's days, for the warning emails; null when it doesn't. */
+export function idleSoonerSentence(rule: { days: number; bigDiskGb: number | null; usualDays: number | null }): string | null {
+  if (rule.usualDays == null || rule.bigDiskGb == null) return null;
+  return `It goes after ${rule.days} days unused, not ${rule.usualDays}, because of its ${rule.bigDiskGb} GB disk: a disk that size costs as much asleep as awake.`;
+}
+
+/** What a big disk often holds and a delete loses: the save covers the lane's folder only. */
+export const CLOUD_IDLE_OUTSIDE_LANE_SENTENCE = `${BRAND.NAME} saves the lane's folder only. Anything outside it, such as Docker volumes and virtual machines, is deleted with the computer.`;
+
+/**
+ * What a disk grow changes about the idle cleanup, for the grow's own notice:
+ * null when the days stay the same. The same steps as `cloudIdleCleanupDays`.
+ */
+export function idleDaysAfterGrowSentence(plan: "free" | "paid", fromGb: number, toGb: number): string | null {
+  const [before, after] = [cloudIdleCleanupDays(plan, fromGb), cloudIdleCleanupDays(plan, toGb)];
+  return after < before ? `With a ${toGb} GB disk, ${BRAND.CLOUD_NAME} deletes this computer after ${after} days unused, not ${before}.` : null;
 }
 
 /** What happens before the delete, in ADE and the emails. ADE never commits or pushes for the person: it saves the lane's work in ADE Cloud. */
@@ -1970,7 +1995,7 @@ export type CloudIdleHeldWords = {
  * chats; it saves and pushes nothing.
  */
 export function idleHeldWords(
-  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
+  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
   now: number,
 ): CloudIdleHeldWords {
   const laneName = entry.laneName?.trim() || null;
@@ -1994,7 +2019,7 @@ export function idleHeldWords(
   const retryAt = entry.held.retryAt ?? entry.deletesAt;
   const why = [
     entry.idleDays
-      ? `${BRAND.CLOUD_NAME} deletes a computer after ${entry.idleDays} days without use, and saves its ${laneName ? "lane's " : ""}work first.`
+      ? `${BRAND.CLOUD_NAME} deletes a computer${entry.usualDays != null ? " with a disk this size" : ""} after ${entry.idleDays} days without use, and saves its ${laneName ? "lane's " : ""}work first.`
       : `${BRAND.CLOUD_NAME} deletes a computer that isn't used, and saves its ${laneName ? "lane's " : ""}work first.`,
     reason || CLOUD_BACKUP_NOT_SAVED_SENTENCE,
     ...(ignoredLine ? [ignoredLine] : []),

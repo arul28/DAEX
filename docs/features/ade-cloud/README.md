@@ -683,15 +683,19 @@ Medium-hour; the person sees credits.
   (1.65x, 40 GB), `c-4x32` (2.9x, 60 GB), `vm-2x8` (2x, 40 GB) and `vm-8x32`
   (8x, 80 GB). A request names a size by `shapeId` (the row's `id`), by `type`,
   `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`) stay only
-  for the computers that run at them: nothing new starts at one or resizes
-  into one. The DAEX Cloud iPhone draws one credit a minute,
+  for the computers that run at them (their disks grow to 48 and 60 GB):
+  nothing new starts at one or resizes into one, but a lane kept without its
+  computer may come back at the one it had. A message that restores a kept
+  lane without naming a size gets the lane's last one only when it is one of
+  the four rows, else Small, as apps in use say. The DAEX Cloud iPhone draws one credit a minute,
   charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. A computer whose disk is over its
   size's maximum (from before the maximum came down) keeps it: it can't grow
   further, a copy of it holds the same disk, and it can change to any size of
-  its own kind with no less memory (`keepsItsDisk`).
+  its own kind with no less memory, or from `vm-4x32` down to X-Large
+  (`keepsItsDisk`).
 - **Computer limit** counts every computer, asleep or not; at the limit, 403
   `computer_limit` with `CloudComputerLimitDetail` (least recently used lanes,
   the next plan). The count is inside `reserveComputer`'s conditional insert.
@@ -739,8 +743,15 @@ Freeing keeps the lane and chats (reason `plan_limit`).
 warning at 7, delete at 10. A disk bills asleep as awake, so a bigger one goes
 sooner, on the shorter of the plan's days and the disk's
 (`cloudIdleCleanupDays`): over 20 GB, 4 days (warning at 2; Free keeps its 3);
-over 40 GB, 2 days on any plan (warning at 1). The first warning always gives
-its full lead, so a computer already past a shorter rule is warned first. Never sooner than the stored `idle_deletes_at` plus
+over 40 GB, 2 days on any plan (warning at 1). A computer that a saved rule or a
+waiting chat's event can wake (`cloud_event_wakes`) keeps its plan's days. The
+first warning always gives its full lead, so a computer already past a shorter
+rule is warned first. A delete waits for the last warning email to have gone
+out: one that failed (Resend refused it, Clerk couldn't say the address) is sent
+again under the same idempotency key after 5, 10, 20 ... minutes, at most 6
+hours (`cloud_idle_email_tries`), and moves the delete back. An account with no
+address has the in-app warning only. A resize or a disk grow counts as use.
+Never sooner than the stored `idle_deletes_at` plus
 the last email's gap; never for an account out of credits, or a computer awake,
 moving, updating or with a booked wake. Use, credits back, a booked wake or
 **Keep it** (`POST /cloud/instances/:id/keep`, no wake) restart the clock. A
@@ -748,7 +759,10 @@ computer is deleted only while it rests with every lane saved
 (`saveBeforeDelete`, needs `backup_rest_at`); otherwise it is held with a reason
 and re-read with a doubling wait. The lane stays (reason `idle_cleanup`) and the
 next message makes a new computer. The warning lists ignored files that would be
-lost (`cloudIgnoredFiles.ts`).
+lost (`cloudIgnoredFiles.ts`); for a disk over 20 GB it also says why the
+computer goes sooner and that nothing outside the lane's folder (Docker volumes,
+virtual machines) is saved. A disk grow that shortens the days says so before
+it runs and on its chat card (`idleDaysAfterGrowSentence`).
 
 A held computer's notice, lane band, cloud menu, Computer tab and email share
 one word builder, `idleHeldWords` (`contract.ts`): what happened, the one

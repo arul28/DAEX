@@ -46,7 +46,7 @@ import {
 } from "./jobs";
 import { machineLaunchMinVersion, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
-import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import {
   deleteComputer,
@@ -840,8 +840,8 @@ async function liveMoveOf(env: CloudEnv, sourceId: string): Promise<JobRow | nul
 
 /**
  * The size a move makes: the one asked for (of the new kind), else the same
- * CPU and memory, else the smallest. To a full computer that can be a legacy
- * shape (2 CPU, 4 GB; 4 CPU, 32 GB): apps in use move to it, asked or not.
+ * CPU and memory, else the smallest with no less memory. To a full computer that
+ * can be a legacy shape (2 CPU, 4 GB; 4 CPU, 32 GB): apps in use move to it, asked or not.
  */
 function moveSizeOf(source: ComputerRow, to: CloudMoveKind, { shapeId, sizeId, resources }: Record<string, unknown>): CloudSize | string {
   const type = typeOf(to);
@@ -860,7 +860,7 @@ function moveSizeOf(source: ComputerRow, to: CloudMoveKind, { shapeId, sizeId, r
     const shape = typeof resources === "object" ? resources as { cpu?: unknown; memoryGb?: unknown } : {};
     return cloudSizeFor(type, shape.cpu, shape.memoryGb) ?? `That size isn't a ${kindLabel(to)}'s.`;
   }
-  return cloudSizeFor(type, source.cpu, source.memory_gb) ?? cloudSizeFor(type, 2, 4)!;
+  return cloudSizeFor(type, source.cpu, source.memory_gb) ?? smallestSizeWith(type, source.memory_gb) ?? "Pick a size for it.";
 }
 
 /** `POST /cloud/instances/:id/move`. */
