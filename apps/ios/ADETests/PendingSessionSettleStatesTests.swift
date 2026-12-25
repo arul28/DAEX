@@ -751,10 +751,12 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       XCTAssertTrue(try hear(#","workGroup":null,\#(lead)"#), "the first list this phone reads has the role")
       XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#))
       XCTAssertTrue(try hear(#","workGroup":null,\#(lead)"#), "taken and given again, it shows again")
-      edits = AccountSessionEdits()
+      XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#))
       var copyWithLead = makeSession(id: "session-2", laneId: "lane-1")
       copyWithLead.lead = SessionLeadConfigCoding.decode(#"{"v":1,"promotedAt":"2026-08-10T12:00:00.000Z"}"#)
       XCTAssertNotNil(copyWithLead.lead)
+      XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#, copy: copyWithLead), "a copy that comes later doesn't bring a taken role back")
+      edits = AccountSessionEdits()
       XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#, copy: copyWithLead), "a role this phone's copy still has is taken")
     }
   }

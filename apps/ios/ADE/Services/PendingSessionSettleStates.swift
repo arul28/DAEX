@@ -362,8 +362,11 @@ struct AccountSessionEdits: Codable, Equatable {
   private var edits: [String: [Field: Edit]] = [:]
   /// What the account's list said of each chat when this phone last had a live
   /// link to its computer, so when the phone's own copy was up to date. A field
-  /// that says the same as that copy again is taken over from the newer list.
+  /// that changed since then, and came back to what the copy says, holds `changedSince`.
   private var heard: [String: [Field: String]] = [:]
+  /// No list says this, so such a field is compared with the copy each time:
+  /// the same change can come again, and a late write can still move the copy.
+  private static let changedSince = "\u{0}"
 
   var isEmpty: Bool { edits.isEmpty }
 
@@ -424,19 +427,22 @@ struct AccountSessionEdits: Codable, Equatable {
         return before[field] != says[field]
       }
       guard !changed.isEmpty else { continue }
-      let copied = copy(row.chatId).map {
+      let copied = copy(row.chatId)
+      let copiedSays = copied.map {
         Self.values(
           title: $0.title, pinned: $0.pinned, snoozedUntil: $0.snoozedUntil, settledAt: $0.settledAt,
           group: Self.groupValue($0.workGroup), lead: Self.leadValue($0.lead)
         )
       }
       for field in changed {
-        if !ofOpenComputer || (copied.map { $0[field] != says[field] } ?? (says[field]?.isEmpty == false)) {
+        // A copy can be settled, or kept active, by its override alone: `says` knows.
+        let differs = copied.map { copiedSays?[field] != says[field] || !Self.says(says[field], field, $0) }
+          ?? (says[field]?.isEmpty == false)
+        if !ofOpenComputer || differs {
           edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
         } else {
           drop(field, for: row.chatId)
-          // The next list is compared with this one, so the same change made again shows again.
-          heard[row.chatId]?[field] = says[field]
+          if before != nil { heard[row.chatId]?[field] = Self.changedSince }
         }
       }
     }
