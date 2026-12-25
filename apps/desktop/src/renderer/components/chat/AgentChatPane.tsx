@@ -180,6 +180,7 @@ import {
   ensureDistinctLaneName,
   legacyAutoLaneTemporaryBranch,
 } from "../../../shared/laneNameFallback";
+import { laneSetupFailure } from "../../../shared/laneSetupBackground";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
 import {
   machineIdForBinding,
@@ -339,7 +340,7 @@ import { ChatBackgroundSetupChip } from "./ChatBackgroundSetupChip";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
 import { settingsCardSelector, showSpotlight } from "../onboarding/spotlight/spotlight";
 import { noteFastModeAllowedFromHost, useFastModeEnabled } from "../../lib/fastModePolicy";
-import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type MachineBoundAgentChatApi } from "./agentChatApi";
+import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type MachineBoundAgentChatApi, type RefusedSend } from "./agentChatApi";
 import { subscribeWhenChatApiReady } from "./chatEventSubscription";
 import {
   chatReadsSavedCopy,
@@ -410,6 +411,7 @@ const NO_NESTING: ReadonlyMap<string, string> = new Map();
 /** A pane locked to one chat has no spawned children in its session list. */
 const NO_SPAWNED_CHAT_SESSIONS: readonly AgentChatSessionSummary[] = [];
 const NO_PENDING_STEERS: PendingSteerEntry[] = [];
+const NO_PENDING_INPUTS: DerivedPendingInput[] = [];
 const NO_CHAT_EVENTS: AgentChatEventEnvelope[] = [];
 const NO_QUEUED_OPEN: Parameters<typeof useComposerSendStart>[0]["queuedOpen"] = [];
 
@@ -505,6 +507,7 @@ import { resolvePendingInputs, type DerivedPendingInput } from "./pendingInput";
 import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } from "./chatRuntimeState";
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
+import { ApplePlanComposer } from "./ApplePlanCard";
 import {
   findUserMessageForTurn,
   parentUserMessageAt,
@@ -735,7 +738,7 @@ import {
 import { useOutgoingMessages, useShownOutgoingMessages, useSlowSendNote } from "./useOutgoingMessages";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
-import { useRestingMentionModels } from "./useRestingMentionModels";
+import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
 import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
@@ -941,7 +944,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
-import { useLaneCatalogMachines } from "../../state/upstreamLanes";
+import { useIsUpstreamChat, useLaneCatalogMachines } from "../../state/upstreamLanes";
 import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -2684,6 +2687,31 @@ function updateAgentChatSessionViewCacheHistoryCursor(
   });
 }
 
+function sameDerivedPendingInputs(
+  previous: readonly DerivedPendingInput[] | undefined,
+  next: readonly DerivedPendingInput[],
+): boolean {
+  if (previous === next) return true;
+  if (!previous) return next.length === 0;
+  if (previous.length !== next.length) return false;
+  for (let index = 0; index < previous.length; index += 1) {
+    const a = previous[index]!;
+    const b = next[index]!;
+    if (
+      a.sessionId !== b.sessionId
+      || a.itemId !== b.itemId
+      || a.sweptWithoutReceipt !== b.sweptWithoutReceipt
+      || a.request.kind !== b.request.kind
+      || a.request.blocking !== b.request.blocking
+      || a.request.description !== b.request.description
+      || (a.request.questions?.length ?? 0) !== (b.request.questions?.length ?? 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function writeAgentChatSessionViewCache(
   sessionId: string,
   events: AgentChatEventEnvelope[],
@@ -4207,10 +4235,16 @@ const MUSE_PERMISSION_MODES: readonly AgentChatMusePermissionMode[] = AGENT_CHAT
 const EXECUTION_MODES: readonly AgentChatExecutionMode[] = ["focused", "parallel", "subagents", "teams"];
 const APP_CONTROL_PROVIDERS: readonly AppControlContextItem["provider"][] = ["cdp", "os-accessibility", "computer-use", "external", "coordinate-fallback"];
 const EMPTY_CHAT_EVENTS: AgentChatEventEnvelope[] = [];
+const EMPTY_REFUSED_SENDS: RefusedSend[] = [];
+const NO_REFUSED_SENDS = () => EMPTY_REFUSED_SENDS;
+const NEVER_CHANGES = () => () => {};
 /** A resting computer with no Work slice here: the menu still asks it nothing. */
 const NO_WORK_SLICE = { sessions: [], lanes: [], prs: [] };
 const EMPTY_REASONING_TIERS: string[] = [];
 const EMPTY_PROOF_ARTIFACTS: ComputerUseArtifactView[] = [];
+const NO_RUNTIME_MISSING: Partial<Record<ProviderFamily, true>> = {};
+const GRID_TILE_BANNER_STYLE: React.CSSProperties = { width: "100%", marginBottom: 6 };
+const COMPOSER_COLUMN_BANNER_STYLE: React.CSSProperties = { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
@@ -5034,6 +5068,9 @@ function stripComposerDraftScreenshots(snapshot: ComposerDraftStorageSnapshot): 
   };
 }
 
+const sameOptionalKeyList = (previous: string[] | null, next: string[] | null): boolean =>
+  previous === next || (previous != null && next != null && sameKeyList(previous, next));
+
 function resolveCliRegistryModelId(
   provider: "codex" | "claude" | "cursor" | "droid" | "muse",
   value: string | null | undefined,
@@ -5775,6 +5812,7 @@ function AgentChatPaneContent({
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot);
   const laneCacheByProject = useAppStore((s) => s.laneCacheByProject);
   const crossMachineLanesByMachineId = useLaneCatalogMachines();
+  const isUpstreamChat = useIsUpstreamChat(laneId);
   /**
    * The machines the union intends to read. `null` while it has not resolved
    * that set yet; once it has, a machine missing from it will never get a lane
@@ -6610,6 +6648,7 @@ function AgentChatPaneContent({
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(
     () => readChatCompanionUiState(initialCompanionStateKey).terminalDrawerOpen,
   );
+  const toggleTerminalDrawer = useCallback(() => setTerminalDrawerOpen((current) => !current), []);
   const [terminalRevealRequest, setTerminalRevealRequest] = useState<{
     terminalId: string;
     ptyId: string;
@@ -6992,6 +7031,26 @@ function AgentChatPaneContent({
 
   const appliedInitialSessionIdRef = useRef<string | null>(initialSessionId ?? null);
   const loadedHistoryRef = useRef<Set<string>>(new Set());
+  // Tracks sessions whose initial history read (or cached view restore) has
+  // completed, so `selectedSessionHasUnresolvedBrainWait` reacts on completion
+  // rather than at load start (when `loadedHistoryRef` is set for deduping).
+  const [historyCompletedSessionIds, setHistoryCompletedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const markHistoryCompleted = useCallback((sessionId: string) => {
+    setHistoryCompletedSessionIds((prev) => {
+      if (prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.add(sessionId);
+      return next;
+    });
+  }, []);
+  const clearHistoryCompleted = useCallback((sessionId: string) => {
+    setHistoryCompletedSessionIds((prev) => {
+      if (!prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.delete(sessionId);
+      return next;
+    });
+  }, []);
   /**
    * Where each chat's last history read ended (`tailEndOffset`), its history
    * generation, and the machine it came from. A reopened chat whose events are
@@ -7002,8 +7061,8 @@ function AgentChatPaneContent({
   /** Bounded per-session count of automatic immediate older-page fetches triggered to heal a clipped leading reply. */
   const clippedHealAttemptsBySessionRef = useRef<Map<string, number>>(new Map());
   /**
-   * `(sessionId, pinKey, connectionMark)` keys that have settled a live
-   * (non-saved-copy) history read in this pane. Suppresses false `"stopped"`
+   * `(sessionId, pinKey, connectionMark)` keys that have settled a history
+   * read in this pane, a saved copy's too. Suppresses false `"stopped"`
    * cut-short banners while an awake cloud chat renders a stale cached tail
    * ahead of `chat.openBundle`.
    */
@@ -8131,6 +8190,12 @@ function AgentChatPaneContent({
   });
   const noteCloudQueuedSendBubble = cloudQueuedBubbles.noteSendBubble;
   // A scout's first message is not in that queue yet: its own API keeps it, and takes it back.
+  const heldSends = chatScope?.agentChat.refusedSends;
+  const refusedSends = useSyncExternalStore(heldSends?.subscribe ?? NEVER_CHANGES, heldSends?.get ?? NO_REFUSED_SENDS);
+  const dismissUnsent = (messageId: string) => {
+    if (refusedSends.some((message) => message.messageId === messageId)) heldSends?.drop(messageId);
+    else cloudQueue.dismiss(messageId);
+  };
   const cancelAccountQueued = cloudQueue.cancel;
   const cancelQueuedBubble = useCallback(
     (messageId: string) => agentChatApiRef.current.cancelHeldSend?.(messageId) ?? cancelAccountQueued(messageId),
@@ -9047,8 +9112,8 @@ function AgentChatPaneContent({
   }, [resolvedPendingInputsBySession, selectedSessionId]);
 
   const selectedPendingInputs = composerSessionId
-    ? (resolvedPendingInputsBySession[composerSessionId] ?? [])
-    : [];
+    ? (resolvedPendingInputsBySession[composerSessionId] ?? NO_PENDING_INPUTS)
+    : NO_PENDING_INPUTS;
   // Non-blocking cards — Codex steering and Codex async questions — share the
   // above-composer slot and leave the composer live. The partition is
   // `blocking === false` rather than "is it steering", because the placement
@@ -9056,6 +9121,7 @@ function AgentChatPaneContent({
   const steeringPendingInput = selectedPendingInputs.find((entry) =>
     isNonBlockingPendingRequest(entry.request),
   ) ?? null;
+  const steeringNativeCard = readNativeInputCard(steeringPendingInput?.request);
   const blockingPendingInputs = useMemo(
     () => selectedPendingInputs.filter((entry) => !isNonBlockingPendingRequest(entry.request)),
     [selectedPendingInputs],
@@ -9069,10 +9135,20 @@ function AgentChatPaneContent({
     ?? null;
   const pendingInputQueue = blockingPendingInputs.length > 1 ? blockingPendingInputs : undefined;
   const composerPendingInput = pendingInput ? pendingInput.request : null;
+  const selectedSessionHasUnresolvedBrainWait = selectedSessionId != null
+    && selectedSessionId.length > 0
+    && selectedSession?.awaitingInput === true
+    && (
+      !historyCompletedSessionIds.has(selectedSessionId)
+      || selectedSession.runtimeAlive !== false
+      || Boolean(selectedSession.pendingInputItemId?.trim())
+    );
   const selectedSessionAwaitingInput =
     Boolean(pendingInput)
     || (Boolean(composerSessionId)
-      && selectedSession?.awaitingInput === true
+      && selectedSessionHasUnresolvedBrainWait
+      // A card that leaves the chat usable is what the session waits on, not the composer.
+      && !steeringPendingInput
       // The answer that clears it is on its way.
       && closingPendingInputsOf(closingInputs, composerSessionId).length === 0);
   const launchStartingFirstTurn = useMemo(() => isChatLaunchStartingFirstTurn({
@@ -9467,7 +9543,7 @@ function AgentChatPaneContent({
     return ids;
   }, [resolvedPendingInputsBySession, selectedSessionId]), sameSetContents);
   // Steers wait for a turn; an asleep computer runs none.
-  const pendingSteers = selectedSessionId && selectedSessionId !== restingChatSessionId ? (pendingSteersBySession[selectedSessionId] ?? []) : NO_PENDING_STEERS;
+  const pendingSteers = selectedSessionId && selectedSessionId !== restingChatSessionId ? (pendingSteersBySession[selectedSessionId] ?? NO_PENDING_STEERS) : NO_PENDING_STEERS;
   /* The exact preset the composer is showing: a running chat's own preset (or
      the pick still waiting for Send), or the draft's. The launch must read its
      source-model ladder, not the harness's ladder, or a picked level is lost
@@ -10689,7 +10765,24 @@ function AgentChatPaneContent({
     ?? (selectedSession?.devinSessionId ? "cloud" : "local");
   const composerCloudRuntime: "local" | "cloud" =
     cursorRuntime === "cloud" || devinRuntime === "cloud" ? "cloud" : "local";
+  // The chat's DAEX Cloud computer is asleep or deleted: what it last said it
+  // runs, with DAEX Cloud's own list. Every model control of the chat reads it.
+  const { models: restingModels, source: restingModelsSource } = useRestingChatModels({
+    sessionId: selectedSessionId,
+    away: chatComputerAway != null,
+    visible: isTileVisible,
+    scopeKey: modelCatalogScopeKey,
+    pin: chatRuntimePin,
+    currentModelId: selectedSessionModelId,
+    pickedModelId: modelId || null,
+    presetModelId: activeLaunchTarget ? reasoningModelIdForLaunchTarget(activeLaunchTarget) : null,
+  });
+  const restingModelIds = useStableIdentity(useMemo(
+    () => restingModels?.map((model) => model.id) ?? null,
+    [restingModels],
+  ), sameOptionalKeyList);
   const handoffAvailableModelIds = useMemo(() => {
+    if (restingModelIds) return restingModelIds;
     const merged = new Set<string>(availableModelIds);
     for (const id of runtimeCatalogModelIds(modelCatalogScopeKey)) merged.add(id);
     if (selectedSessionModelId) {
@@ -10706,14 +10799,7 @@ function AgentChatPaneContent({
       return compareTextInsensitive(leftLabel, rightLabel);
     });
     return [...ordered, ...extras];
-  }, [availableModelIds, modelCatalogScopeKey, runtimeCatalogVersion, selectedSessionModelId]);
-  const mentionModels = useRestingMentionModels({
-    sessionId: selectedSessionId,
-    away: chatComputerAway != null,
-    scopeKey: modelCatalogScopeKey,
-    pin: chatRuntimePin,
-    knownIds: handoffAvailableModelIds,
-  });
+  }, [availableModelIds, modelCatalogScopeKey, restingModelIds, runtimeCatalogVersion, selectedSessionModelId]);
   const canShowHandoff = Boolean(
     lockSessionId
       && selectedSessionId
@@ -10983,7 +11069,8 @@ function AgentChatPaneContent({
     // send live AI status or 6-provider model probes until the computer wakes.
     // Clear the previous machine's auth/model state so a signed-out chat on
     // another machine cannot block Send on a sleeping cloud chat.
-    if (isAccountAnsweredPin(scope.statusPin) || isAccountAnsweredPin(runtimePin)) {
+    if (isAccountAnsweredPin(scope.statusPin) || isAccountAnsweredPin(runtimePin)
+      || (selectedSessionIdRef.current && chatComputerAwayRef.current)) {
       setAiStatus(null);
       setProviderConnections(null);
       setAvailableModelIds(keepEmptyArray);
@@ -11104,6 +11191,31 @@ function AgentChatPaneContent({
     modelCatalogScopeKey,
   ]);
 
+  /** Reads "Send with Enter". With no project open, or while a cloud computer rests, the last answer (or the default) holds. */
+  const readSendOnEnter = useCallback((isCurrent: () => boolean) => {
+    const pin = chatRuntimePinRef.current;
+    if (!projectRoot || isAccountAnsweredPin(pin) || chatComputerAwayRef.current) return;
+    void getProjectConfigCached({ projectRoot, pin })
+      .then((snapshot) => {
+        if (isCurrent()) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
+      })
+      .catch(() => {
+        // Keep the last answer.
+      });
+  }, [projectRoot]);
+
+  // The chat's computer woke up while the pane was open: nothing here asked it
+  // while it slept, so its sign-ins, models and "Send with Enter" are read now.
+  const awaySessionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sleptFor = awaySessionIdRef.current;
+    awaySessionIdRef.current = chatComputerAway ? selectedSessionId : null;
+    if (!sleptFor || chatComputerAway) return;
+    // Also for another chat, whose computer is awake: the pane has read no setting yet when it opened on this one.
+    readSendOnEnter(() => selectedSessionIdRef.current === selectedSessionId);
+    if (sleptFor === selectedSessionId) void refreshAvailableModels();
+  }, [chatComputerAway, readSendOnEnter, refreshAvailableModels, selectedSessionId]);
+
   useEffect(() => {
     let active = true;
     let settleTimer: number | null = null;
@@ -11146,7 +11258,8 @@ function AgentChatPaneContent({
         settleTimer = null;
         if (!active || !stale || !isTileActive || generation !== settleGeneration) return;
         const settledScope = resolveAiStatusRuntimeScope();
-        if (!settledScope) return;
+        if (!settledScope || isAccountAnsweredPin(settledScope.statusPin)
+          || (selectedSessionIdRef.current && chatComputerAwayRef.current)) return;
         const shouldRefreshOpenCodeInventory = shouldRefreshOpenCodeInventoryForStatus();
         void getAiStatusCached({
           projectRoot: settledScope.runtimeProjectRoot,
@@ -11339,6 +11452,7 @@ function AgentChatPaneContent({
       detachedLiveEventsBySessionRef.current = {};
       detachedSponsoredTailBySessionRef.current = {};
       loadedHistoryRef.current.clear();
+      setHistoryCompletedSessionIds((prev) => (prev.size ? new Set() : prev));
       // With the rows gone, a kept position would page from where they ended.
       olderHistoryCursorRef.current = {};
       setOlderHistoryCursorBySession((prev) => (Object.keys(prev).length ? {} : prev));
@@ -11427,6 +11541,21 @@ function AgentChatPaneContent({
         loadedHistoryRef.current.delete(sessionId);
       }
     }
+    setHistoryCompletedSessionIds((prev) => {
+      let changed = false;
+      for (const sessionId of prev) {
+        if (!retainedSessionIds.has(sessionId)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const sessionId of prev) {
+        if (retainedSessionIds.has(sessionId)) next.add(sessionId);
+      }
+      return next;
+    });
     setEventsBySession((prev) => pruneSessionRecord(prev, retainedSessionIds));
     setOlderHistoryCursorBySession((prev) => pruneSessionRecord(prev, retainedSessionIds));
     setOlderHistoryLoadingBySession((prev) => pruneSessionRecord(prev, retainedSessionIds));
@@ -11738,7 +11867,8 @@ function AgentChatPaneContent({
     setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: false }));
     setPendingInputsBySession((prev) => ({ ...prev, [sessionId]: [] }));
     setPendingSteersBySession((prev) => ({ ...prev, [sessionId]: [] }));
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor]);
+    clearHistoryCompleted(sessionId);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, clearHistoryCompleted]);
 
   const commitSessionViewState = useCallback((
     sessionId: string,
@@ -12133,8 +12263,15 @@ function AgentChatPaneContent({
       ));
       const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
-      if (!isAccountAnsweredPin(historyPin)) {
-        markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
+      markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
+      // Only treat a full, readable host snapshot as complete proof that no
+      // buried card exists before the window; cached restores, raw tail
+      // fallbacks, truncated windows, and empty/unreadable reads preserve a
+      // brain-reported `awaitingInput` wait.
+      if (usedSnapshotPath && historyCursor === 0 && !trimmedHead && merged.length > 0) {
+        markHistoryCompleted(sessionId);
+      } else {
+        clearHistoryCompleted(sessionId);
       }
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
@@ -12199,7 +12336,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markLiveHistorySettled]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markHistoryCompleted, markLiveHistorySettled]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -12394,19 +12531,37 @@ function AgentChatPaneContent({
           // The dropped newest rows: paged back down when their place is known.
           applyNewerHistoryCursor(sessionId, droppedNewerCursor);
         }
+        const isDetached = detachedHistorySessionsRef.current.has(sessionId);
         if (merged !== existing) {
           eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: merged };
           setEventsBySession((prev) => ({ ...prev, [sessionId]: merged }));
+        }
+        // Re-derive pending inputs whenever an attached window pulls in older
+        // pages: an open card that sat past the initial snapshot window must
+        // immediately enter `pendingInputsBySession` instead of rendering as
+        // "closed before it was answered" while blocking sends. Skip when
+        // detached so a prefix missing the live tail cannot resurrect an
+        // already-resolved card.
+        const derived = !isDetached ? deriveRuntimeState(merged) : undefined;
+        if (derived && merged !== existing) {
+          setPendingInputsBySession((prev) => (
+            sameDerivedPendingInputs(prev[sessionId], derived.pendingInputs)
+              ? prev
+              : { ...prev, [sessionId]: derived.pendingInputs }
+          ));
+        }
+        if (!isDetached && nextCursor === 0 && merged.length > 0) {
+          markHistoryCompleted(sessionId);
         }
         // `hitResidentCap` above may have just detached this view; the cache
         // write is skipped in that case (see writeAgentChatSessionViewCache).
         writeAgentChatSessionViewCache(
           sessionId,
           merged,
-          undefined,
+          derived,
           nextCursor,
           maxEvents,
-          detachedHistorySessionsRef.current.has(sessionId),
+          isDetached,
         );
       } else {
         writeAgentChatSessionViewCache(
@@ -12468,7 +12623,7 @@ function AgentChatPaneContent({
         setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
       }
     }
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, residentCapsFor, waitBeforeOlderHistoryRetry]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, markHistoryCompleted, residentCapsFor, waitBeforeOlderHistoryRetry]);
 
   /**
    * A detached window rejoined the live tail (`rejoin`): it is the chat's
@@ -12570,8 +12725,16 @@ function AgentChatPaneContent({
       applyNewerHistoryCursor(sessionId, detaches ? plan.newerCursor : null);
       eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: plan.events };
       setEventsBySession((prev) => ({ ...prev, [sessionId]: plan.events }));
+      const derived = !detaches ? deriveRuntimeState(plan.events) : undefined;
+      if (derived) {
+        setPendingInputsBySession((prev) => (
+          sameDerivedPendingInputs(prev[sessionId], derived.pendingInputs)
+            ? prev
+            : { ...prev, [sessionId]: derived.pendingInputs }
+        ));
+      }
       // A detached window is not cached (see writeAgentChatSessionViewCache).
-      writeAgentChatSessionViewCache(sessionId, plan.events, undefined, plan.olderCursor, maxEvents, detaches);
+      writeAgentChatSessionViewCache(sessionId, plan.events, derived, plan.olderCursor, maxEvents, detaches);
     };
     // Set when the window read cannot serve the jump; the older-page walk
     // runs after the in-flight mark below is released.
@@ -12942,18 +13105,8 @@ function AgentChatPaneContent({
       // Fire-and-forget: this snapshot only feeds `sendOnEnter`, so awaiting it
       // put a config round trip in front of the session list AND the model
       // catalog on every single boot.
-      // With no project open or while a cloud computer rests, the default holds.
-      if (projectRoot && !isAccountAnsweredPin(chatRuntimePinRef.current)) {
-        void getProjectConfigCached({ projectRoot, pin: chatRuntimePinRef.current })
-          .then((snapshot) => {
-            if (cancelled) return;
-            // Don't auto-restore model — user must pick one explicitly each session
-            setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
-          })
-          .catch(() => {
-            // fall back to defaults.
-          });
-      }
+      // Don't auto-restore model — user must pick one explicitly each session
+      readSendOnEnter(() => !cancelled);
 
       const sessionsRefresh = refreshSessions().catch(() => undefined);
       const modelsRefresh = refreshAvailableModels().catch(() => []);
@@ -12981,26 +13134,18 @@ function AgentChatPaneContent({
     return () => {
       cancelled = true;
     };
-  }, [initialSessionSummary, lockSessionId, projectRoot, refreshAvailableModels, refreshSessions]);
+  }, [initialSessionSummary, lockSessionId, projectRoot, readSendOnEnter, refreshAvailableModels, refreshSessions]);
 
   // "Send with Enter" applies to a chat that is already open.
   useEffect(() => {
     if (!projectRoot) return undefined;
     let cancelled = false;
-    const off = onProjectConfigChanged(() => {
-      void getProjectConfigCached({ projectRoot, pin: chatRuntimePinRef.current })
-        .then((snapshot) => {
-          if (!cancelled) setSendOnEnter(snapshot.effective.ai?.chat?.sendOnEnter ?? true);
-        })
-        .catch(() => {
-          // Keep the last answer.
-        });
-    });
+    const off = onProjectConfigChanged(() => readSendOnEnter(() => !cancelled));
     return () => {
       cancelled = true;
       off();
     };
-  }, [projectRoot]);
+  }, [projectRoot, readSendOnEnter]);
 
   useEffect(() => {
     const isFreshDraft = !selectedSessionId && selectedEvents.length === 0;
@@ -13567,9 +13712,7 @@ function AgentChatPaneContent({
       const freshMs = cacheNeedsImmediateReconcile ? 0 : remaining();
       if (freshMs > 0) {
         historyReadDueRef.current = false;
-        if (!isAccountAnsweredPin(pin)) {
-          markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
-        }
+        markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
@@ -18075,9 +18218,20 @@ function AgentChatPaneContent({
       }
       if (configured?.templateId) {
         const templateId = configured.templateId;
-        await withChatPin(pin, (chatPin) => window.ade.lanes
+        // The run starts all the same: it works in the provider's cloud, not in this folder.
+        const setupFailure = await withChatPin(pin, (chatPin) => window.ade.lanes
           .applyTemplate({ laneId: createdLane.id, templateId }, chatPin))
-          .catch(() => undefined);
+          .then(laneSetupFailure, (setupError: unknown) => errorMessage(setupError));
+        if (setupFailure) {
+          showToast({
+            id: `lane-setup-failed:${createdLane.id}`,
+            title: `Lane setup failed: ${createdLane.name}`,
+            message: setupFailure,
+            replayMask: { title: true, message: true },
+            tone: "error",
+            durationMs: 0,
+          });
+        }
       }
       // A user-named lane keeps its name; only prompt-derived lanes get AI-named.
       if (!configuredName) {
@@ -20843,7 +20997,7 @@ function AgentChatPaneContent({
       // The person's message in the continued chat: on a DAEX Cloud computer it is Pricing v3's proof, under the send's own id.
       const clientSendId = newClientSendId();
       try {
-        await sendWithCloudWakeMark(continuation.targetSessionId, pin, () => withChatPin(pin, (chatPin) => window.ade.agentChat.send({ sessionId: continuation.targetSessionId, text, clientSendId }, chatPin)));
+        await sendWithCloudWakeMark(continuation.targetSessionId, pin, () => withChatPin(pin, (chatPin) => window.ade.agentChat.send({ sessionId: continuation.targetSessionId, text, clientSendId, sentByUser: true }, chatPin)));
         noteCloudAdsSentInChat(pin, continuation.targetSessionId, clientSendId);
       } catch (sendError) {
         // ADE Web reaches one machine; a chat elsewhere gets the hand-over.
@@ -21408,7 +21562,9 @@ function AgentChatPaneContent({
       if (
         (blockingPending.length > 0 && !sendRedirectsPending)
         || (blockingPending.length === 0
-          && selectedSession?.awaitingInput === true
+          && selectedSessionHasUnresolvedBrainWait
+          // An open device card leaves the text box free: a typed message may be its answer.
+          && !sessionPending.some((entry) => isNonBlockingPendingRequest(entry.request))
           // A closed card's answer is on its way: the send waits for it (below).
           && closingPendingInputsOf(peekClosingPendingInputs(), selectedSessionId).length === 0)
         || (sendRedirectsPending && crossMachineSendsElsewhere(selectedSession?.crossMachineHandoff))
@@ -23411,6 +23567,7 @@ function AgentChatPaneContent({
     buildNativeControlPayload,
     busy,
     clearPromptSuggestionForSession,
+    selectedSessionHasUnresolvedBrainWait,
     sendToContinuedChat,
     fastMode,
     fastTier,
@@ -24440,7 +24597,13 @@ function AgentChatPaneContent({
     const status: Partial<Record<ProviderFamily, "ok">> = {};
     for (const id of adeCloudModelIds) {
       const descriptor = resolveScopedModelDescriptor(id, modelCatalogScopeKey);
-      if (descriptor) status[isPiRoutedModel(descriptor) ? "pi" : descriptor.family] = "ok";
+      if (!descriptor) continue;
+      const family = descriptor.providerRoute === "opencode"
+        ? "opencode"
+        : isPiRoutedModel(descriptor)
+          ? "pi"
+          : descriptor.family;
+      status[family] = "ok";
     }
     return Object.keys(status).length > 0 ? status : null;
   }, [adeCloudModelIds, modelCatalogScopeKey]);
@@ -25730,24 +25893,38 @@ function AgentChatPaneContent({
   }, [accountSwitchShown, resendLastUserMessage, selectedSessionId]);
   const cursorCloudSessionActive = cursorCloudMode || cursorRuntime === "cloud";
   const devinCloudSessionActive = devinCloudMode || devinRuntime === "cloud";
-  // A resting ADE Cloud computer cannot say which models it can run: its
-  // sign-ins are unknown, not missing. The picker then lists every model as
-  // one to pick (the send wakes the computer, which names a real sign-in
-  // problem), instead of "Sign in" rows that lead to a settings page for a
-  // computer that is asleep.
-  const restingModelPicker = chatComputerResting && !cursorCloudSessionActive;
+  // The composer's models come from the account, and its picker asks no
+  // computer: a new chat on DAEX Cloud has none yet, and an asleep or deleted
+  // one can't answer. Its sign-ins are unknown then, not missing, so every
+  // listed model is one to pick (the send wakes the computer, which names a
+  // real sign-in problem).
+  const composerModelsFromAccount = !cursorCloudSessionActive
+    && (selectedSessionId ? chatComputerAway != null : adeCloudMode);
+  // A side chat stays on its main chat's provider (`modelProviderLock`).
+  const restingPickerModelIds = useStableIdentity(useMemo(() => (modelProviderLock
+    ? restingModels?.filter((model) => model.provider === modelProviderLock).map((model) => model.id) ?? null
+    : restingModelIds), [modelProviderLock, restingModelIds, restingModels]), sameOptionalKeyList);
+  const accountModelIds = !composerModelsFromAccount
+    ? null
+    : !selectedSessionId
+      ? adeCloudModelIds
+      // A caller's own list stays (`availableModelIdsOverride`).
+      : modelSelectionConstrained ? null : restingPickerModelIds;
   const composerAvailableModelIds = cursorCloudSessionActive
     ? cursorCloudModelIds
-    : adeCloudMode && !selectedSessionId && adeCloudModelIds
-      ? adeCloudModelIds
-      : effectiveAvailableModelIds;
+    : accountModelIds ?? effectiveAvailableModelIds;
   // A new chat on ADE Cloud offers only the models ADE Cloud runs, each one to
   // pick (see `adeCloudProviderAuthStatus`), as Cursor Cloud narrows to its own.
-  const adeCloudDraftAuthStatus = adeCloudMode && !selectedSessionId && !cursorCloudSessionActive && adeCloudModelIds
-    ? adeCloudProviderAuthStatus
-    : null;
+  const adeCloudDraftAuthStatus = accountModelIds && !selectedSessionId ? adeCloudProviderAuthStatus : null;
+  // The handoff's pickers offer the same models for the same reason.
+  const restingHandoffPickerProps = restingModelsSource ? {
+    modelsFromAccount: true,
+    accountModels: restingModelsSource,
+    catalogScopeKey: modelCatalogScopeKey,
+    ...(restingModelIds ? { constrainToAvailableModelIds: true, skipRuntimeCatalogFilter: true, cursorAvailabilityMode: "all" as const } : {}),
+  } : {};
   // A side chat's picker lists only its provider's models (`modelProviderLock`).
-  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || adeCloudDraftAuthStatus != null
+  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || accountModelIds != null
     || modelProviderLock != null;
   // The composer's model controls are locked (the same rule its picker uses).
   // A side chat keeps the model when it asks the main chat's session or runs
@@ -25840,7 +26017,8 @@ function AgentChatPaneContent({
     !chatComputerResting
     && selectedSessionId
     && (
-      isAccountAnsweredPin(chatRuntimePin)
+      // The saved copy is all there is once the computer was deleted.
+      (isAccountAnsweredPin(chatRuntimePin) && !chatComputerGone)
       || syncPendingBySession[selectedSessionId] === true
       || (currentLiveHistoryKey != null && !settledLiveHistoryKeys.has(currentLiveHistoryKey))
     ),
@@ -27400,6 +27578,7 @@ function AgentChatPaneContent({
                 filter={handoffForkModelFilter}
                 onOpenSignIn={openProviderSignIn}
                 runtimePin={activeComposerRuntimeBinding}
+                {...restingHandoffPickerProps}
                 compact
               />
             ) : (
@@ -27409,6 +27588,7 @@ function AgentChatPaneContent({
                 availableModelIds={handoffAvailableModelIds}
                 onOpenSignIn={openProviderSignIn}
                 runtimePin={activeComposerRuntimeBinding}
+                {...restingHandoffPickerProps}
                 compact
               />
             )}
@@ -27587,7 +27767,7 @@ function AgentChatPaneContent({
     <Suspense fallback={null}>
       <ChatTerminalDrawer
         open={terminalDrawerOpen}
-        onToggle={() => setTerminalDrawerOpen((current) => !current)}
+        onToggle={toggleTerminalDrawer}
         laneId={laneId}
         chatSessionId={selectedSessionId}
         revealRequest={terminalRevealRequest}
@@ -28348,15 +28528,14 @@ function AgentChatPaneContent({
   // ADE Free Models (`shared/adeFreeModels.ts`) come from the account, on any
   // machine: offered in a chat a person watches, never in CLI mode, a
   // subagent's composer, a parallel set, Cursor Cloud or the CTO (which runs
-  // unattended, and these models answer only while someone has the chat open).
+  // unattended, and these models answer only while someone has the chat open),
+  // nor in an Upstream chat, as its launch never does.
   const offersAdeFreeModels = workDraftKind !== "cli"
     && !subagentView
     && !parallelChatMode
     && !cursorCloudSessionActive
-    && !isPersistentIdentitySurface;
-  // A new chat on ADE Cloud runs OpenCode on its new computer, not on the
-  // tab's machine: the picker never says OpenCode is needed there.
-  const composerOpenCodeAssumed = adeCloudMode && !selectedSessionId;
+    && !isPersistentIdentitySurface
+    && !isUpstreamChat;
 
   const compactionIdleMode = selectedSession?.compactionIdleMode;
   const selectedProvider = selectedSession?.provider ?? "";
@@ -28704,24 +28883,25 @@ function AgentChatPaneContent({
             onModelPickerOpenRequestHandled={handleModelPickerOpenRequestHandled}
             // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
             // it (or picking a non-cursor model another way) restores the full list.
-            {...(restingModelPicker ? {} : { availableModelIds: composerAvailableModelIds })}
-            mentionModelIds={mentionModels.ids}
-            {...(mentionModels.readSaved ? { readSavedMentionModels: mentionModels.readSaved } : {})}
+            // With no list from the account yet, the picker shows every model this build knows.
+            {...(composerModelsFromAccount && !accountModelIds && !composerConstrainModelSelection ? {} : { availableModelIds: composerAvailableModelIds })}
+            mentionModelIds={handoffAvailableModelIds}
             catalogScopeKey={modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
-            skipRuntimeCatalogFilter={cursorCloudSessionActive || adeCloudDraftAuthStatus != null}
-            {...(adeCloudDraftAuthStatus ? { cursorAvailabilityMode: "all" as const } : {})}
+            skipRuntimeCatalogFilter={cursorCloudSessionActive || accountModelIds != null}
+            {...(accountModelIds ? { cursorAvailabilityMode: "all" as const } : {})}
             modelUnavailableMessage={cursorCloudSessionActive ? undefined : constrainedModelSelectionError ?? undefined}
             {...(adeCloudDraftAuthStatus
-              ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: {} }
+              ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: NO_RUNTIME_MISSING }
               : {
-                ...(restingModelPicker || !modelPickerProviderAuthStatus ? {} : { providerAuthStatus: modelPickerProviderAuthStatus }),
-                ...(modelPickerProviderRuntimeMissing && !restingModelPicker ? { providerRuntimeMissing: modelPickerProviderRuntimeMissing } : {}),
+                ...(modelPickerProviderAuthStatus && !composerModelsFromAccount ? { providerAuthStatus: modelPickerProviderAuthStatus } : {}),
+                ...(modelPickerProviderRuntimeMissing && !composerModelsFromAccount ? { providerRuntimeMissing: modelPickerProviderRuntimeMissing } : {}),
               })}
             allowCliOnlyModels={workDraftKind === "cli" && !cursorCloudSessionActive}
             offersAdeFreeModels={offersAdeFreeModels}
             adeFreeModelsBlockedInChat={reportsToParent}
-            openCodeAssumed={composerOpenCodeAssumed}
+            modelsFromAccount={composerModelsFromAccount}
+            accountModels={restingModelsSource}
             reasoningEffort={subagentComposerModel ? subagentComposerModel.effort : reasoningEffort}
             effectiveReasoningEffort={subagentComposerModel ? subagentComposerModel.effort : effectiveReasoningEffort}
             fastMode={subagentComposerModel ? false : fastMode}
@@ -29219,9 +29399,7 @@ function AgentChatPaneContent({
     : null;
   // This chat's move to another machine (source side), and where it came from
   // (destination side), in the composer's column.
-  const composerBannerStyle = layoutVariant === "grid-tile"
-    ? { width: "100%", marginBottom: 6 }
-    : { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" };
+  const composerBannerStyle = layoutVariant === "grid-tile" ? GRID_TILE_BANNER_STYLE : COMPOSER_COLUMN_BANNER_STYLE;
   // A sponsored card docked above the prompt box (ADE Cloud chats whose format is `above_prompt`); empty otherwise.
   const sponsoredDock = sponsoredSlotHidden ? null : <SponsoredDockOutlet outlets={sponsoredOutlets} style={composerBannerStyle} />;
   const crossMachineMoveBanner = selectedSessionId && renderedSessionId === selectedSessionId && !chatScope ? (
@@ -29371,7 +29549,18 @@ function AgentChatPaneContent({
           // Opaque: it can float over transcript text (ChatSurfaceShell `overlayFooter`).
           className="mx-auto w-full max-w-[var(--chat-column,52rem)] bg-[color:var(--chat-canvas-bg)]"
         >
-          <AskQuestionComposer
+          {steeringNativeCard?.kind === "apple-plan" ? (
+            <ApplePlanComposer
+              key={`${composerSessionId}:${steeringPendingInput.itemId}`}
+              request={steeringPendingInput.request}
+              card={steeringNativeCard.card}
+              responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
+              error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}
+              onAnswer={(answers) => { void handleApproval(steeringPendingInput.itemId, "accept", null, answers); }}
+              onDecline={() => handleApproval(steeringPendingInput.itemId, "decline")}
+              onClose={() => handleApproval(steeringPendingInput.itemId, "cancel")}
+            />
+          ) : <AskQuestionComposer
             key={`${composerSessionId}:${steeringPendingInput.itemId}`}
             chatId={composerSessionId}
             request={steeringPendingInput.request}
@@ -29394,7 +29583,7 @@ function AgentChatPaneContent({
             onDismiss={isDismissiblePendingRequest(steeringPendingInput.request)
               ? () => { void handleDismissPendingInput(steeringPendingInput.itemId); }
               : null}
-          />
+          />}
         </div>
       ) : null}
       {claudeModUi}
@@ -29604,14 +29793,14 @@ function AgentChatPaneContent({
         ) : null}
         {renderedSessionId === selectedSessionId ? (
           <CloudQueuedMessages
-            failed={cloudQueue.failed.filter((message) => !message.launchId || message.launchId !== followedCloudLaunchId)}
+            failed={[...refusedSends, ...cloudQueue.failed.filter((message) => !message.launchId || message.launchId !== followedCloudLaunchId)]}
             style={RUNTIME_BANNER_STYLE}
             onPutBack={(message) => {
               forgetDeliveredSend(message.messageId);
               setDraft((current) => draftWithPutBack(current, message.text));
-              cloudQueue.dismiss(message.messageId);
+              dismissUnsent(message.messageId);
             }}
-            onDismiss={cloudQueue.dismiss}
+            onDismiss={dismissUnsent}
           />
         ) : null}
         {!chatScope ? <CloudLaneDeletingSoonBand laneId={selectedSession?.laneId ?? laneId ?? null} style={RUNTIME_BANNER_STYLE} /> : null}

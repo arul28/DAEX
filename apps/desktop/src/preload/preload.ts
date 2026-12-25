@@ -13,6 +13,8 @@ import type {
   DaexVoiceMintSessionArgs,
   DaexVoiceMintSessionResult,
   DaexVoiceSampleResult,
+  VoiceHangUpReason,
+  VoiceWindowCall,
   DaexVoiceStatusResult,
   DaexVoiceUsageReportArgs,
 } from "../shared/types/chat";
@@ -59,6 +61,7 @@ import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/laneComputer";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
+import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type {
   LaneShareAcceptResult,
   LaneShareApproveResult,
@@ -245,7 +248,7 @@ import type {
   CtoCloudHomeEvent,
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
@@ -502,6 +505,7 @@ import type {
   AppMenuCommand,
   AppZoomCommand,
   AutoUpdatePreferences,
+  AutoUpdatePreferencesPatch,
   KeepAwakeFixResult,
   KeepAwakeLevel,
   KeepAwakeSnapshot,
@@ -2280,11 +2284,11 @@ let lastProjectRuntimeBindingKind: OpenProjectBinding["kind"] | null = null;
  * new window still lands on its chat or lane.
  */
 const MAX_EARLY_APP_NAVIGATIONS = 8;
-const earlyAppNavigations: AppNavigationRequest[] = [];
+const earlyAppNavigations: { request: AppNavigationRequest; at: number }[] = [];
 const appNavigateCallbacks = new Set<(request: AppNavigationRequest) => void>();
 ipcRenderer.on(IPC.appNavigate, (_event: Electron.IpcRendererEvent, payload: AppNavigationRequest) => {
   if (appNavigateCallbacks.size === 0) {
-    earlyAppNavigations.push(payload);
+    earlyAppNavigations.push({ request: payload, at: Date.now() });
     if (earlyAppNavigations.length > MAX_EARLY_APP_NAVIGATIONS) earlyAppNavigations.shift();
     return;
   }
@@ -6712,6 +6716,8 @@ const adeBridge = {
     // Which desktop this is, for requests addressed to the screen that sent
     // the chat's last message. Synchronous: event handlers compare against it.
     desktopClientId,
+    screenSharingStatus: bindInvoke<"off" | "view" | "control">(IPC.appScreenSharingStatus),
+    manageScreenSharing: bindInvoke<void>(IPC.appManageScreenSharing),
     // Also synchronous, and for the same reason: the shell header decides
     // whether to draw a channel badge (and whether to raise the early-build
     // notice) at first paint. Stable is the overwhelmingly common answer and
@@ -6884,7 +6890,7 @@ const adeBridge = {
       Boolean(await ipcRenderer.invoke(IPC.appOpenOwnedDeeplink, url)),
     onNavigate: (cb: (request: AppNavigationRequest) => void) => {
       appNavigateCallbacks.add(cb);
-      for (const request of earlyAppNavigations.splice(0)) cb(request);
+      for (const { request, at } of earlyAppNavigations.splice(0)) cb({ ...request, heldMs: Date.now() - at });
       return () => {
         appNavigateCallbacks.delete(cb);
       };
@@ -6997,6 +7003,8 @@ const adeBridge = {
       ipcRenderer.send(IPC.appReportDirtyBufferCount, count),
     reportVoiceDictationActive: (active: boolean): void =>
       ipcRenderer.send(IPC.appReportVoiceDictationActive, active),
+    reportVoiceCallActive: (active: boolean, call?: VoiceWindowCall): void =>
+      ipcRenderer.send(IPC.appReportVoiceCallActive, active, call),
   },
   storage: {
     getPressure: bindInvoke<DiskPressureSnapshot>(IPC.storageGetPressure),
@@ -10435,6 +10443,23 @@ const adeBridge = {
       if (!answer.handled) throw new Error(`This window has no ${BRAND.NAME} brain that keeps this chat's device choice.`);
       return answer.result;
     },
+    // The small line's Change panel: where one kind of device work runs.
+    getDevicePick: async (
+      args: { sessionId: string; kind: DevicePickKind },
+      pin?: OpenProjectBinding | null,
+    ): Promise<DevicePickPanel> => {
+      const answer = await callPinnedOrBoundRuntimeActionIfBound<DevicePickPanel>(pin, "chat", "getDevicePick", { args });
+      if (!answer.handled) throw new Error(`This window has no ${BRAND.NAME} brain that keeps this chat's device pick.`);
+      return answer.result;
+    },
+    setDevicePick: async (
+      args: DevicePickSetArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<DevicePickPanel> => {
+      const answer = await callPinnedOrBoundRuntimeActionIfBound<DevicePickPanel>(pin, "chat", "setDevicePick", { args });
+      if (!answer.handled) throw new Error(`This window has no ${BRAND.NAME} brain that keeps this chat's device pick.`);
+      return answer.result;
+    },
     prepareCrossMachineHandoff: bindScopedInvoke<AgentChatPrepareCrossMachineHandoffArgs, AgentChatPrepareCrossMachineHandoffResult>("chat", "prepareCrossMachineHandoff", IPC.agentChatPrepareCrossMachineHandoff),
     validateCrossMachineSource: bindScopedInvoke<AgentChatValidateCrossMachineSourceArgs, void>("chat", "validateCrossMachineSource", IPC.agentChatValidateCrossMachineSource),
     markCrossMachineHandoff: bindScopedInvoke<AgentChatMarkCrossMachineHandoffArgs, void>("chat", "markCrossMachineHandoff", IPC.agentChatMarkCrossMachineHandoff),
@@ -11519,8 +11544,11 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.voiceReportUsage, args),
     sample: (voice: string): Promise<DaexVoiceSampleResult> =>
       ipcRenderer.invoke(IPC.voiceSample, { voice }),
-    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void): (() => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" }) => {
+    // Both are about this app's own windows, whichever computer their chats are on.
+    callInOtherWindow: (): Promise<VoiceWindowCall | null> => ipcRenderer.invoke(IPC.voiceCallInOtherWindow),
+    endCallsInOtherWindows: (): void => ipcRenderer.send(IPC.voiceEndCallsInOtherWindows),
+    onSystemSuspend: (listener: (payload: { reason: VoiceHangUpReason }) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: VoiceHangUpReason }) => {
         listener(payload);
       };
       ipcRenderer.on(IPC.voiceSystemSuspend, handler);
@@ -15345,13 +15373,13 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.accountStatus),
     startLogin: (): Promise<AdeAccountLoginStart> =>
       ipcRenderer.invoke(IPC.accountStartLogin),
-    pollLogin: (args: { sessionId: string }): Promise<AdeAccountLoginPoll> =>
+    pollLogin: (args: { sessionId: string; connectScreens?: boolean }): Promise<AdeAccountLoginPoll> =>
       ipcRenderer.invoke(IPC.accountPollLogin, args),
     cancelLogin: (args: { sessionId: string }): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountCancelLogin, args),
     startDeviceLogin: (): Promise<AdeAccountDeviceLoginStart> =>
       ipcRenderer.invoke(IPC.accountStartDeviceLogin),
-    pollDeviceLogin: (args: { sessionId: string }): Promise<AdeAccountDeviceLoginPoll> =>
+    pollDeviceLogin: (args: { sessionId: string; connectScreens?: boolean }): Promise<AdeAccountDeviceLoginPoll> =>
       ipcRenderer.invoke(IPC.accountPollDeviceLogin, args),
     cancelDeviceLogin: (args: { sessionId: string }): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountCancelDeviceLogin, args),
@@ -15499,8 +15527,9 @@ const adeBridge = {
     onLaneMoved: bindEvent<LaneMovedEvent>(IPC.cloudLaneMoved),
     machineAction: (args: CloudMachineActionArgs): Promise<CloudMachineActionResult | null> =>
       ipcRenderer.invoke(IPC.cloudMachineAction, args),
-    getAgentLimits: (): Promise<CloudAgentLimits | null> => ipcRenderer.invoke(IPC.cloudGetAgentLimits),
-    setAgentLimits: (limits: Partial<CloudAgentLimits>): Promise<CloudAgentLimits | null> =>
+    /** The account's always-allow rules (the names date from when agent limits sat beside them). */
+    getAgentLimits: (): Promise<CloudAlwaysAllow | null> => ipcRenderer.invoke(IPC.cloudGetAgentLimits),
+    setAgentLimits: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">): Promise<CloudAlwaysAllow | null> =>
       ipcRenderer.invoke(IPC.cloudSetAgentLimits, { limits }),
     setExtraHours: (enabled: boolean): Promise<CloudAccountState | null> => ipcRenderer.invoke(IPC.cloudSetExtraHours, { enabled }),
     setSponsoredConsent: (consent: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean): Promise<CloudSponsoredState | CloudSponsoredRefusal | null> =>
@@ -17099,8 +17128,8 @@ const adeBridge = {
     ipcRenderer.invoke(IPC.updateGetState),
   updateGetPreferences: (): Promise<AutoUpdatePreferences> =>
     ipcRenderer.invoke(IPC.updateGetPreferences),
-  updateSetPreferences: (preferences: AutoUpdatePreferences): Promise<AutoUpdatePreferences> =>
-    ipcRenderer.invoke(IPC.updateSetPreferences, preferences),
+  updateSetPreferences: (patch: AutoUpdatePreferencesPatch): Promise<AutoUpdatePreferences> =>
+    ipcRenderer.invoke(IPC.updateSetPreferences, patch),
   updateGetInstallImpact: (): Promise<UpdateInstallImpact> =>
     ipcRenderer.invoke(IPC.updateGetInstallImpact),
   updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }): Promise<boolean> =>

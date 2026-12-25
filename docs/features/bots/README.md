@@ -166,14 +166,25 @@ the start failed, the failed-turn line with **Retry** and **Details**. The
 composer stays open for follow-up messages. Only the person's own Cancel, Put
 back or Dismiss takes a waiting message back; one whose start failed goes again
 in its place with the next start, and on the iPhone, words that never went move
-to the chat's composer when it opens. A page opened again finds the start by
+to the chat's composer when it opens. While one message is kept, a newer one
+waits behind it on that computer or in that browser tab (the iPhone does not
+look at what a computer keeps). One that the account refuses for good (no credits, a
+plan limit), or that waited a day, holds up no other: it shows with its reason
+until the person puts it back, sends it again or dismisses it (`refused` in the
+answer of `chat.heldStart`). A page opened again finds the start by
 `GET /cloud/launches?active=1&botId=`. The scout's header has the same cloud
 pill and card as a cloud lane's chat (`ScoutCloudHeaderButton`). When its
 computer was deleted, a send answers `409 bot_computer_gone`: the home loses that
 computer, a new one starts and the message goes once. A new computer makes a new
 chat: until `bots.status` names it (`homeDeviceId`), a kept message waits, and a
 message that names the old chat goes to the scout's chat there (`locateChat` in
-`cli.ts`). A Standard computer of a
+`cli.ts`). The new-scout and Move sheets and Settings › Computer pick the size
+while the computer isn't made yet (`ScoutCloudSize`, iPhone `BotCloudSize`):
+Small unless the person picks another, kept as `sizeId` on the cloud home and
+sent with the start. Afterwards Settings › Computer shows its size and changes
+it. A scout that moved off DAEX Cloud while its computer is still there goes
+back to that one (`CloudInstance.botId`), so the Move sheet shows its size
+instead of asking. A Standard computer of a
 scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
 resize within its kind works. A turn that fails on its sign-in names the scout's own
 computer, and the strip above the composer opens the settings page that signs in
@@ -649,7 +660,10 @@ once those are taken.
   only a phone that sent one is held: until then the newest setup has it. The
   scout answers with its contact card, and its computer closes the card. Another
   scout can take over at any time: the line stays the same, and it sends its own
-  card.
+  card. With `SCOUT_CALL_CARDS` on, the card also has the scout's own call
+  address and a “Call in DAEX” link, which keep reaching that scout
+  ([voice calls](../sync-and-multi-device/ios-companion.md#voice-calls)). The
+  iPhone app's Add to Contacts makes the same card for any scout.
 - **The scout can check it.** `daex scouts texting`, from a scout's own chat, says
   whether it is on, what went wrong and what to do next (`scoutTextingReport`).
 - **A text in** reaches the server as a signed Photon event. It is matched by a
@@ -667,6 +681,10 @@ once those are taken.
   goes too. `daex scouts text "…" [--file <path>]`, from the scout's own chat,
   sends a picture or something sooner. An answer that couldn't go out is kept on
   the home (`texting.json`) and tried every 5 minutes for 6 hours.
+  Claude can end a turn with a text unread and answer it in the next one; it says so
+  when it starts on it (`command_lifecycle`), and that turn's last message goes out too.
+  A text still in Claude's queue when the home restarts is lost with it, so the scout
+  texts "I missed your last text. Can you send it again?".
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX.

@@ -416,7 +416,7 @@ together.
 | Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket | All connected devices |
 | Source code | Git | Desktop peers |
 | Shared scaffold (`.ade/.gitignore`, templates, `.ade/workflows/linear/**`) | Git | Desktop peers |
-| Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key | Every signed-in client |
+| Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key; lane templates of two computers are joined by template (`laneTemplateRow.ts`), and those that don't fit in 16,000 characters stay on their computer with a notice | Every signed-in client |
 | Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Every computer; iPhone through its own routes |
 | Cloud lanes' chats, CLI copies, Git summaries | Account server | Every client, no computer awake |
 | `local.yaml`, `local.secret.yaml` (in DAEX's home) | Never as files; most keys of `local.yaml` are account settings | — |
@@ -665,7 +665,7 @@ the file makes a second row.
 
 ### Remove from account and Forget
 
-Every machine list (desktop Settings › Account and Machines, the hosted web
+Every machine list (desktop Settings › Your computers, the hosted web
 client, iOS Settings › Machines) offers two actions on an account machine.
 Copy lives in `shared/accountDirectory.ts` (`ACCOUNT_MACHINE_MENU_LABELS` and
 the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
@@ -683,7 +683,7 @@ the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
   `MACHINE_GRANT_SEAL_KEY`, `src/machineGrants.ts`), and a Clerk call that fails
   is retried by the minute cron. It answers
   `{ ok, machineKey, grantsRevoked, grantsUnknown }`. Every client (desktop
-  Settings › Account, Settings › Machines, Connections › Machines, hosted web,
+  Settings › Your computers, Connections › Machines, hosted web,
   iOS, and `daex machines remove`) can remove any own computer or hand-added
   server, including offline or gone ones, with a one-line confirmation.
   On the desktop, **Sign out and remove…** on this computer removes its own
@@ -1060,12 +1060,14 @@ callers must keep the path inside the project.
   (`MOBILE_SYNC_HEARTBEAT_MISS_LIMIT`).
 - **Cursors** are per host database (`remoteDbVersionBySite` keyed by
   `serverDbSiteId`), so switching hosted projects neither replays nor skips. A
-  batch never splits rows of one `db_version`.
+  batch never splits rows of one `db_version`, except a step over 1 MB: that
+  goes out in parts of whole rows, and only the last part moves the cursor.
 - **Acks.** Batches stay pending until `changeset_ack`; after six failures the
   sender rebuilds from the same `fromDbVersion` with smaller windows (host down
   to 16 rows / 16 KB; iOS down to one row / 4 KB). A phone more than 5,000
   versions behind with ack and chunk support gets one compact `catchup` batch
-  (≤10,000 rows / 4 MiB).
+  (≤10,000 rows / 4 MiB). Once a project's state is over that, the host sends
+  normal batches at once and tries no compact batch again until it restarts.
 - **Command dedupe.** Phone commands are cached by `commandId` (30 min, 512
   entries, plus a persisted journal) so a retry after reconnect does not run
   twice.
@@ -1074,7 +1076,7 @@ callers must keep the path inside the project.
 
 | Sub-protocol | Notes |
 |---|---|
-| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. |
+| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
 | Files | On-demand reads, listings, writes. Desktop-local `external` workspaces are never exposed to phones. |
 | Terminals | Offset-stamped snapshot plus live output behind a snapshot barrier; `sinceOffset` resume; acked, deduped input (`inputId`); the desktop size returns after the last phone leaves. |
 | Chat stream | Per-session `seq` with a 500-event / 2 MB replay buffer; `sinceSeq` replay or snapshot; byte-capped tail snapshot clamped to the client's `maxBytes`; `turnActive` in the ack; `chat_history` paging only for a subscribed session. |
@@ -1158,8 +1160,8 @@ host on the shared port, so mobile testing needs the feature on that host. See
 
 ## Per-computer relay switch
 
-The owner can turn DAEX Relay off per computer (Settings › Account, the row's
-details). The setting is `sync-relay-preference.json` beside the relay identity;
+The owner can turn DAEX Relay off per computer (Settings › Your computers › the
+computer › More › Connection). The setting is `sync-relay-preference.json` beside the relay identity;
 absent or unreadable means on. Off closes the control within a second, stops
 advertising the relay URL, and reports `relay.enabled: false, turnedOff: true` so
 no banner fires. DAEX MCP rides the same control, so it is off too. The switch

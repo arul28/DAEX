@@ -2,7 +2,7 @@
  * A rule whose runs get their lane on ADE Cloud (`execution.cloud`). The
  * machine that runs the rule watches the trigger and keeps the history; each
  * run makes a new lane on its own new computer through the cloud launch path
- * (`cloud.lane_launch`), as an unattended agent under the agent limits.
+ * (`cloud.lane_launch`): saving the rule was the person's yes to it.
  *
  * - An agent rule starts its chat there (launch kind `chat`).
  * - A rule of built-in steps makes the lane there alone (kind `lane`). Its

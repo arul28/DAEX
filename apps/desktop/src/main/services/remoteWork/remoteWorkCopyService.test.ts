@@ -99,7 +99,7 @@ describe("remote work copy", () => {
       fs.rmSync(path.join(first.path, ".git"));
       const repaired = await service.prepare(owner, source, "none");
       repaired.done();
-      expect(git(first.path, "rev-parse", "--show-toplevel")).toBe(fs.realpathSync(first.path));
+      expect(path.normalize(git(first.path, "rev-parse", "--show-toplevel"))).toBe(fs.realpathSync(first.path));
       expect(fs.existsSync(path.join(first.path, "left-there.txt"))).toBe(true);
       // Also pruned from git's list: set aside with its files, and a new copy made.
       for (const mode of ["none", "sync"] as const) {
@@ -108,7 +108,7 @@ describe("remote work copy", () => {
         const again = await service.prepare(owner, source, mode);
         again.done();
         expect(again).toMatchObject({ path: first.path, created: true });
-        expect(git(first.path, "rev-parse", "--show-toplevel")).toBe(fs.realpathSync(first.path));
+        expect(path.normalize(git(first.path, "rev-parse", "--show-toplevel"))).toBe(fs.realpathSync(first.path));
       }
       expect(fs.readFileSync(path.join(projectRoot, "app.txt"), "utf8")).toBe("mine, not committed\n");
       expect(git(projectRoot, "rev-parse", "HEAD")).toBe(mainHead);

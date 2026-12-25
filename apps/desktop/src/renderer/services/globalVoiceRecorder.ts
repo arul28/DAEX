@@ -121,6 +121,8 @@ class GlobalVoiceRecorder {
   private readonly targets = new Map<string, DictationTarget>();
   private readonly insertedListeners = new Set<InsertedListener>();
   private lastEndedId: string | null = null;
+  /** Set by the voice calls of this window. A call and a dictation would record each other. */
+  callInProgress: () => boolean = () => false;
   level = 0;
 
   register(target: DictationTarget) {
@@ -216,6 +218,10 @@ class GlobalVoiceRecorder {
 
   async start(target: DictationTarget) {
     if (this.session || useDictation.getState().capture) return;
+    if (this.callInProgress()) {
+      target.onError("End the voice call before you dictate.");
+      return;
+    }
     const api = window.ade.transcription;
     const id = crypto.randomUUID();
     const session: Session = {
@@ -302,6 +308,13 @@ class GlobalVoiceRecorder {
     } catch (error) {
       this.reset(session, error instanceof DOMException && error.name === "NotAllowedError" ? "mic_denied" : "mic_unavailable");
     }
+  }
+
+  /** A call needs the microphone: what was said so far is kept in the draft. */
+  yieldToCall() {
+    const session = this.session;
+    if (session?.state.phase === "starting") this.reset(session);
+    else void this.finish();
   }
 
   async finish() {

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import os
+import UIKit
 
 private let accountProjectsLog = Logger(subsystem: "com.ade.ios", category: "account-projects")
 
@@ -410,9 +411,7 @@ struct AccountProjectsClient {
       return (data, http.statusCode)
     }
     var (data, status) = try await send(token)
-    if status == 401 {
-      // No fresh token (offline) proves nothing about the sign-in.
-      guard let fresh = await refreshToken() else { throw ListError.transport }
+    if status == 401, let fresh = await refreshToken() {
       (data, status) = try await send(fresh)
     }
     switch status {
@@ -422,16 +421,6 @@ struct AccountProjectsClient {
     case 401: throw ListError.unauthorized
     case 404: throw ListError.unsupported
     default: throw ListError.server(status)
-    }
-  }
-
-  /// The same wait would fail the same way again: only a new sign-in or a
-  /// changed list is worth another one.
-  static func changesFailureRepeats(_ error: Error) -> Bool {
-    switch error as? ListError {
-    case .unauthorized, .unsupported, .unreadable: return true
-    case .server(let status): return (400..<500).contains(status) && ![408, 425, 429].contains(status)
-    case .transport, nil: return false
     }
   }
 
@@ -585,6 +574,77 @@ struct AccountProjectsClient {
   }
 }
 
+// MARK: - Retry
+
+/// When the wait for changes asks again after a failure, when it stops, and
+/// when a list read may start it again.
+///
+/// One 401 does not stop it, even with a new token: iOS sends a wait that a
+/// suspend cut off again on resume, and by then its one-minute token expired.
+/// `refusalsToStop` refused waits with no answer from the account between them
+/// mean that the sign-in is gone.
+struct AccountChangesRetry {
+  /// What a wait asked, and as whom.
+  struct Wait: Equatable {
+    let authorization: AccountPairingAuthorization
+    let cursor: Int
+  }
+
+  struct Step: Equatable {
+    /// Nil: the wait stops.
+    let pause: TimeInterval?
+    let isReported: Bool
+  }
+
+  private static let refusalsToStop = 3
+  private static let backoff: [TimeInterval] = [15, 30, 60, 120, 300]
+  /// Failures in a row before a passing one (a slow server) is reported.
+  private static let failuresToReport = 3
+
+  private var failures = 0
+  /// Waits that ended in a 401, also when no new token came. Other failures do
+  /// not start the count again, so a refused sign-in on a bad connection stops.
+  private var refusals = 0
+  /// The wait that would fail the same way again. Never a refused one: the next
+  /// list read that succeeds proves the sign-in.
+  private var stopped: Wait?
+
+  /// A list read succeeded, so the account accepts the sign-in. False when
+  /// `wait` would only fail again.
+  mutating func mayStart(_ wait: Wait) -> Bool {
+    refusals = 0
+    guard stopped != wait else { return false }
+    stopped = nil
+    return true
+  }
+
+  /// `inBackground`: short wakes and suspends take turns there, so a refusal says
+  /// nothing. It does not count, and the store asks again only in the open app.
+  mutating func step(after error: Error, of wait: Wait?, inBackground: Bool) -> Step {
+    let failure = error as? AccountProjectsClient.ListError
+    let stops: Bool
+    switch failure {
+    case .unauthorized:
+      if inBackground { return Step(pause: Self.backoff[0], isReported: false) }
+      refusals += 1
+      let stops = refusals >= Self.refusalsToStop
+      return Step(pause: stops ? nil : Self.backoff[refusals - 1], isReported: stops)
+    // The same wait would fail the same way again: only a new sign-in or a
+    // changed list is worth another one.
+    case .unsupported, .unreadable: stops = true
+    case .server(let status): stops = (400..<500).contains(status) && ![408, 425, 429].contains(status)
+    case .transport, nil: stops = false
+    }
+    failures += 1
+    if stops { stopped = wait }
+    let isExpected = failure == .unsupported || failure == .transport
+    return Step(
+      pause: stops ? nil : Self.backoff[min(failures, Self.backoff.count) - 1],
+      isReported: !isExpected && (stops || failures == Self.failuresToReport)
+    )
+  }
+}
+
 // MARK: - Store
 
 /// The signed-in account's project list, with an offline cache per account.
@@ -651,9 +711,7 @@ final class AccountProjectStore: ObservableObject {
   private var changesGeneration = 0
   /// The wait sleeps after a failure. A list read that succeeds ends the sleep.
   private var changesBackingOff = false
-  private var changesFailures = 0
-  /// The sign-in and cursor of a wait that failed for good.
-  private var changesStoppedAt: (authorization: AccountPairingAuthorization, cursor: Int)?
+  private var changesRetry = AccountChangesRetry()
   /// Rows this phone added or removed, with the list cursor after each
   /// change. A read that answers an older cursor started before the change,
   /// so the row stays as the change left it until a read includes it.
@@ -671,6 +729,10 @@ final class AccountProjectStore: ObservableObject {
   @Published private var unfinishedRepositories: [String: UnfinishedRepository] = [:]
   /// Cache writes and deletes run in order, off the main thread.
   private nonisolated static let cacheQueue = DispatchQueue(label: "com.ade.ios.account-projects-cache", qos: .utility)
+  /// The list this launch opens with, by account (`preloadCache`).
+  private let launchRead = LaunchRead<
+    (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)
+  >()
   private let fileManager = FileManager.default
 
   /// The cache holds at least one read, so the Hub has a list to show.
@@ -734,6 +796,7 @@ final class AccountProjectStore: ObservableObject {
     pendingChanges = [:]
     hostedRequestIds = [:]
     unfinishedRepositories = [:]
+    launchRead.drop()
     if let ownerId { deleteCache(userId: ownerId) }
     userId = nil
     lastAttemptAt = nil
@@ -820,9 +883,6 @@ final class AccountProjectStore: ObservableObject {
     writeCache()
   }
 
-  private static let changesBackoff: [TimeInterval] = [15, 30, 60, 120, 300]
-  /// Failures in a row before a passing one (a slow server) is reported.
-  private static let changesFailuresToReport = 3
   /// Least time between two waits that answered "nothing changed".
   private static let changesQuietFloor: TimeInterval = 5
 
@@ -831,20 +891,26 @@ final class AccountProjectStore: ObservableObject {
     changes = nil
     changesGeneration &+= 1
     changesBackingOff = false
-    changesFailures = 0
-    changesStoppedAt = nil
+    changesRetry = AccountChangesRetry()
+  }
+
+  /// Returns when the app is not in the background, or when the task is cancelled.
+  private static func appIsOpen() async {
+    guard UIApplication.shared.applicationState == .background else { return }
+    let opened = NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification).map { _ in }
+    for await _ in opened { return }
   }
 
   // A cursor notification contains no project data. Fetch the authenticated
   // delta, just as on foreground, and stop on an account change. Every list
   // read that succeeds calls this, so a wait that ended starts again there.
   private func watchChanges(baseURL: URL, authorization: AccountPairingAuthorization) {
-    if let stopped = changesStoppedAt, stopped.authorization == authorization, stopped.cursor == state.cursor { return }
+    guard let listed = state.cursor,
+          changesRetry.mayStart(.init(authorization: authorization, cursor: listed)) else { return }
     if changes != nil {
       guard changesBackingOff else { return }
       changes?.cancel()
     }
-    changesStoppedAt = nil
     changesBackingOff = false
     changesGeneration &+= 1
     let generation = changesGeneration
@@ -852,12 +918,12 @@ final class AccountProjectStore: ObservableObject {
     changes = Task {
       defer { if changesGeneration == generation { changes = nil } }
       while !Task.isCancelled, changesGeneration == generation, userId == owner, let cursor = state.cursor {
-        var asked: AccountPairingAuthorization?
+        var asked: AccountChangesRetry.Wait?
         do {
           let account = AccountService.shared
           guard let session = await account.pairingSession() else { throw AccountProjectsClient.ListError.transport }
           guard changesGeneration == generation, session.authorization.ownerId == owner else { return }
-          asked = session.authorization
+          asked = .init(authorization: session.authorization, cursor: cursor)
           let startedAt = Date()
           let next = try await client.changes(baseURL: baseURL, token: session.token, since: cursor) {
             try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
@@ -870,24 +936,21 @@ final class AccountProjectStore: ObservableObject {
           } else if Date().timeIntervalSince(startedAt) < Self.changesQuietFloor {
             try await Task.sleep(for: .seconds(Self.changesQuietFloor))
           }
-          changesFailures = 0
+          changesRetry = AccountChangesRetry()
         } catch {
           guard !Task.isCancelled, changesGeneration == generation, userId == owner else { return }
-          let repeats = AccountProjectsClient.changesFailureRepeats(error)
-          changesFailures += 1
-          let unexpected = error as? AccountProjectsClient.ListError != .unsupported
-            && error as? AccountProjectsClient.ListError != .transport
-          if unexpected, repeats || changesFailures == Self.changesFailuresToReport {
-            var context = ["area": "account-projects-watch", "category": repeats ? "stopped" : "retrying"]
+          let step = changesRetry.step(
+            after: error, of: asked, inBackground: UIApplication.shared.applicationState == .background
+          )
+          if step.isReported {
+            var context = ["area": "account-projects-watch", "category": step.pause == nil ? "stopped" : "retrying"]
             if case .server(let status)? = error as? AccountProjectsClient.ListError { context["status"] = String(status) }
             CrashReporting.capture(error, context: context, withText: false)
           }
-          if repeats {
-            changesStoppedAt = asked.map { ($0, cursor) }
-            return
-          }
+          guard let pause = step.pause else { return }
           changesBackingOff = true
-          try? await Task.sleep(for: .seconds(Self.changesBackoff[min(changesFailures, Self.changesBackoff.count) - 1]))
+          try? await Task.sleep(for: .seconds(pause))
+          await Self.appIsOpen()
           guard changesGeneration == generation else { return }
           changesBackingOff = false
         }
@@ -1174,7 +1237,17 @@ final class AccountProjectStore: ObservableObject {
       .appendingPathComponent("\(digest.prefix(16)).json")
   }
 
+  /// A launch reads the list ahead of `activate`, off the main thread. Shows
+  /// and changes nothing.
+  func preloadCache(userId: String) {
+    guard AccountConfig.directoryBaseURL != nil, let url = cacheURL(userId: userId) else { return }
+    launchRead.start(userId) {
+      (try? Data(contentsOf: url)).flatMap { AccountProjectStore.decodeCache($0, userId: userId) }
+    }
+  }
+
   private func readCache(userId: String) -> (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)? {
+    if let preloaded = launchRead.take(userId) { return preloaded }
     guard let url = cacheURL(userId: userId),
           let data = try? Data(contentsOf: url) else { return nil }
     guard let cached = Self.decodeCache(data, userId: userId) else {

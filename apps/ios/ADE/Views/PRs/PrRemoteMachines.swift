@@ -13,8 +13,9 @@ import Foundation
 // close, review, labels, checks) stay on the focused machine, by the PR's
 // GitHub coordinates.
 //
-// Memory only: `ade.db` has no machine column. A machine with no live link
-// gives no links, and its failure is never shown as an error.
+// Memory only: `ade.db` has no machine column. A machine whose link is down
+// keeps the links of its last answer for a day, as on desktop, and its failure
+// is never shown as an error.
 
 /// A PR whose lane lives on another machine.
 struct PrRemoteLaneLink: Equatable {
@@ -57,6 +58,9 @@ struct PrMachineContext: Equatable {
   var remoteNames: [String: String] = [:]
   /// Where a new lane can go, least busy first.
   var createMachines: [PrLaneMachine] = []
+  /// The other machines that are off (`showsOffline`).
+  var offlineKeys: Set<String> = []
+  var focusedIsOffline = false
 
   static let single = PrMachineContext(focusedName: "This machine")
 
@@ -69,6 +73,39 @@ struct PrMachineContext: Equatable {
     if let remote = workParseRemoteLaneId(laneId) { return remoteNames[remote.machineKey] }
     return focusedName
   }
+
+  /// That name, only while the machine is off: the lane then takes no actions.
+  func offlineMachineName(forLaneId laneId: String?) -> String? {
+    guard let laneId, let name = machineName(forLaneId: laneId) else { return nil }
+    let isOffline = workParseRemoteLaneId(laneId).map { offlineKeys.contains($0.machineKey) } ?? focusedIsOffline
+    return isOffline ? name : nil
+  }
+}
+
+extension SyncService {
+  /// `MachineFleet.Machine.showsOffline` for the computer the phone works on.
+  var focusedMachineShowsOffline: Bool {
+    focusedMachineKey != nil && !isCloudFleetKey(focusedMachineKey) && !focusedRowState.countsOnline
+  }
+}
+
+extension MachineFleet.Machine {
+  /// Off, as the PRs and Files tabs say it: from the end of the first moments
+  /// after a drop. A DAEX Cloud computer is never off there: its lanes stay
+  /// usable, and work on one wakes it.
+  var showsOffline: Bool { !isCloud && !rowState.countsOnline }
+
+  /// How long what a machine last sent stands in for it (the desktop's
+  /// `OFFLINE_RETENTION_MS`). One that has not answered since the app started
+  /// has nothing recent.
+  func answeredRecently(now: Date = Date()) -> Bool {
+    lastUpdateAt.map { now.timeIntervalSince($0) < 86_400 } ?? false
+  }
+}
+
+/// The desktop's words on the chip of a machine that is off (`MachineChip.tsx`).
+func prMachineOfflineMessage(_ machineName: String) -> String {
+  "\(machineName) is offline. Shown as last reported; its actions are unavailable."
 }
 
 func prRemoteLinkKey(repoOwner: String, repoName: String, githubPrNumber: Int) -> String {
@@ -115,10 +152,10 @@ func prApplyRemoteLaneLinks(
   }
 }
 
-/// The PRs tab's view of the other paired machines: each live machine's PR ↔
-/// lane links for its checkout of the focused repository, and its lanes (for
-/// linking a PR to one). Reads run only while the tab is visible, at most one
-/// per machine at a time, each bounded, and never hold up the GitHub list.
+/// The PRs tab's view of the other paired machines: each machine's PR ↔ lane
+/// links for its checkout of the focused repository, and a live one's lanes
+/// (for linking a PR to one). Reads run only while the tab is visible, at most
+/// one per machine at a time, each bounded, and never hold up the GitHub list.
 @MainActor
 final class PrRemoteMachinesModel: ObservableObject {
   struct Machine: Equatable, Identifiable {
@@ -131,7 +168,7 @@ final class PrRemoteMachinesModel: ObservableObject {
     let runningCount: Int
     /// Its lanes from the last roster, with namespaced ids. Empty when not live.
     let lanes: [LaneSummary]
-    /// Its PR ↔ lane links. Empty when not live.
+    /// Its PR ↔ lane links, from its last answer when it is not live.
     let links: [PrRemoteLaneLink]
     var id: String { machineKey }
     /// The project id a command for this checkout carries.
@@ -142,8 +179,8 @@ final class PrRemoteMachinesModel: ObservableObject {
   static let refreshIntervalNanoseconds: UInt64 = LaneRemoteMachinesModel.refreshIntervalNanoseconds
 
   @Published private(set) var machines: [Machine] = []
-  /// The last successful read of each machine: kept while a read fails and the
-  /// machine is still live.
+  /// The last successful read of each machine: kept while a read fails, and
+  /// for a day after the machine's last answer.
   /// Keyed by `laneRemoteReadKey`: a read belongs to one machine's checkout.
   private var lastRead: [String: [PrRemoteSummaryRow]] = [:]
   /// Bumped by `reset()`: a refresh from before it publishes nothing.
@@ -152,7 +189,11 @@ final class PrRemoteMachinesModel: ObservableObject {
   private var inFlightTask: Task<Void, Never>?
   private var refreshRequested = false
 
-  var links: [PrRemoteLaneLink] { machines.flatMap(\.links) }
+  /// The live machines' first: the first link of a PR wins, and an old one of
+  /// a machine that is off must not.
+  var links: [PrRemoteLaneLink] {
+    machines.filter(\.isLive).flatMap(\.links) + machines.filter { !$0.isLive }.flatMap(\.links)
+  }
 
   func link(
     repoOwner: String,
@@ -238,10 +279,11 @@ final class PrRemoteMachinesModel: ObservableObject {
     }
     var next: [Machine] = []
     for repo in current {
-      let isLive = fleet.isLive(repo.machineKey)
+      let machine = fleet.machine(for: repo.machineKey)
+      let isLive = machine?.state == .live
       let key = laneRemoteReadKey(repo)
-      if !isLive { lastRead[key] = nil }
-      let lanes = isLive ? laneRemoteRosterSnapshots(repo).map(\.lane) : []
+      if !isLive, machine?.answeredRecently() != true { lastRead[key] = nil }
+      let lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
       let names = Dictionary(lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
       let links: [PrRemoteLaneLink] = (lastRead[key] ?? []).compactMap { row in
         guard row.unmapped != true, let laneId = row.laneId, !laneId.isEmpty else { return nil }
@@ -266,9 +308,8 @@ final class PrRemoteMachinesModel: ObservableObject {
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
-        runningCount: fleet.machine(for: repo.machineKey)?.projects
-          .first { $0.projectId == repo.projectId }?.runningCount ?? 0,
-        lanes: lanes,
+        runningCount: machine?.projects.first { $0.projectId == repo.projectId }?.runningCount ?? 0,
+        lanes: isLive ? lanes : [],
         links: links
       ))
     }

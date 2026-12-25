@@ -800,14 +800,6 @@ func ctoArchiveDate(_ iso: String?) -> String {
   return date.formatted(sameYear ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year())
 }
 
-extension ISO8601DateFormatter {
-  @MainActor static let ctoArchive: ISO8601DateFormatter = {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter
-  }()
-}
-
 /// Puts the edit made from `base` to `draft` onto `host`, the text the host
 /// kept of `base` (desktop `rebaseDraft` in `ctoSettingsUi.tsx`). The edited
 /// lines, with their line breaks, must still be whole at the end or the start

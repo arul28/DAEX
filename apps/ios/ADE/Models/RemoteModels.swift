@@ -658,10 +658,11 @@ enum SyncDomainPhase: String, Codable, Equatable {
   case failed
 }
 
+/// `.syncingInitialData` and `.hydrating` are for a first load: a list whose
+/// rows already loaded for this project stays `.ready` while it is read again.
 struct SyncDomainStatus: Equatable {
   var phase: SyncDomainPhase
   var lastError: String?
-  var lastHydratedAt: Date?
 
   static let disconnected = SyncDomainStatus(phase: .disconnected)
 }
@@ -5052,6 +5053,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   var userMessageAdeReasonLabel: String?
   /// True on a `status` event for a silent background wake (e.g. reaction) before visible work starts.
   var statusSilentTurn: Bool?
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]?
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet: Bool = false
   /// The name of the other person who wrote a `user_message` on a shared lane
@@ -5206,6 +5209,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var steerId: String?
     var turnId: String?
     var silentTurn: Bool?
+    var openPendingInputItemIds: [String]?
     var quiet: Bool?
     var metadataLeadInternal = false
     var metadataLeadUserUpdate = false
@@ -5280,6 +5284,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case steerId
       case turnId
       case silentTurn
+      case openPendingInputItemIds
       case quiet
     }
 
@@ -5311,6 +5316,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
       steerId = (try? container.decodeIfPresent(String.self, forKey: .steerId)).flatMap { $0 }
       silentTurn = try? container.decodeIfPresent(Bool.self, forKey: .silentTurn)
+      if let rawOpenIds = (try? container.decodeIfPresent([String].self, forKey: .openPendingInputItemIds)) ?? nil {
+        let trimmed = rawOpenIds.compactMap { nonEmptyTrimmed($0) }
+        openPendingInputItemIds = trimmed.isEmpty ? nil : trimmed
+      }
       quiet = try? container.decodeIfPresent(Bool.self, forKey: .quiet)
       turnId = (try? container.decodeIfPresent(String.self, forKey: .turnId)).flatMap { $0 }
       if let metadata = try? container.nestedContainer(keyedBy: MetadataKey.self, forKey: .metadata) {
@@ -5434,6 +5443,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageAdeReason = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationReason : nil
     userMessageAdeReasonLabel = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationLabel : nil
     statusSilentTurn = rawEvent?.type == "status" ? rawEvent?.silentTurn : nil
+    statusOpenPendingInputItemIds = rawEvent?.type == "status" ? rawEvent?.openPendingInputItemIds : nil
     doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
@@ -6347,6 +6357,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var toolHold: AgentChatAdeCardToolHold? = nil
   /// `apple_phone_link`: the link the phone opens ("Open on this iPhone").
   var phoneLink: AgentChatAdeCardPhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in the chat.
+  var devicePick: AgentChatAdeCardDevicePick? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -6354,7 +6366,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink, devicePick
   }
 
   init() {}
@@ -6379,6 +6391,39 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
     toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
     phoneLink = try? container.decodeIfPresent(AgentChatAdeCardPhoneLink.self, forKey: .phoneLink)
+    devicePick = try? container.decodeIfPresent(AgentChatAdeCardDevicePick.self, forKey: .devicePick)
+  }
+}
+
+/// `device_pick`'s place, raw (`AdeCardDevicePick`). `WorkDevicePickFacts` checks it before use.
+struct AgentChatAdeCardDevicePick: Decodable, Equatable {
+  struct Next: Decodable, Equatable {
+    var label: String?
+  }
+
+  var kind: String?
+  var place: String?
+  var label: String?
+  var machineKey: String?
+  var platform: String?
+  var scope: String?
+  var price: String?
+  var next: Next?
+  var past: Bool?
+
+  private enum CodingKeys: String, CodingKey { case kind, place, label, machineKey, platform, scope, price, next, past }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    place = try? c.decodeIfPresent(String.self, forKey: .place)
+    label = try? c.decodeIfPresent(String.self, forKey: .label)
+    machineKey = try? c.decodeIfPresent(String.self, forKey: .machineKey)
+    platform = try? c.decodeIfPresent(String.self, forKey: .platform)
+    scope = try? c.decodeIfPresent(String.self, forKey: .scope)
+    price = try? c.decodeIfPresent(String.self, forKey: .price)
+    next = try? c.decodeIfPresent(Next.self, forKey: .next)
+    past = try? c.decodeIfPresent(Bool.self, forKey: .past)
   }
 }
 
@@ -6511,6 +6556,12 @@ struct AgentChatAdeCardNavTarget: Decodable, Equatable {
   var detailTab: String?
   var branch: String?
   var issueIdentifier: String?
+}
+
+/// DAEX closed this card for a newer one that asks the same (`APPLE_PLAN_REPLACED`),
+/// which is not the person closing it.
+private func agentChatCardWasReplaced(_ answers: [String: RemoteJSONValue]?) -> Bool {
+  answers?["__closed"] == .string("replaced")
 }
 
 extension AgentChatEvent {
@@ -6661,6 +6712,7 @@ extension AgentChatEvent {
     case suggestion
     case targetItemId
     case resolution
+    case answers
     case revisedPrompt
     case savedPath
     case url
@@ -6862,7 +6914,8 @@ extension AgentChatEvent {
     case "pending_input_resolved":
       self = .pendingInputResolved(
         itemId: try container.decode(String.self, forKey: .itemId),
-        resolution: try container.decode(String.self, forKey: .resolution),
+        resolution: agentChatCardWasReplaced(try? container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .answers))
+          ? "replaced" : try container.decode(String.self, forKey: .resolution),
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "status":
@@ -7830,11 +7883,6 @@ struct AgentChatDismissPendingInputRequest: Codable, Equatable {
   var itemId: String
 }
 
-/// Spend one banked provider reset credit.
-struct UsageConsumeResetCreditRequest: Codable, Equatable {
-  var accountId: String
-}
-
 struct UsageConsumeResetCreditResponse: Codable, Equatable {
   var ok: Bool?
   var status: String?
@@ -8043,6 +8091,8 @@ struct AgentChatModelCatalogModel: Codable, Equatable, Identifiable {
   var retiringNote: String? = nil
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
+  /// The key saved in DAEX that this model runs with.
+  var credentialId: String? = nil
 }
 
 struct AgentChatModelCatalogSubsection: Codable, Equatable, Identifiable {
@@ -11937,9 +11987,10 @@ struct WorkToolsMacDesktopRecording: Codable, Equatable {
 
 /// The newest frame captured on the lane's screen. `screenshotPath` is opaque
 /// and goes straight back to `workTools.readObservationPreview`, exactly like a
-/// `WorkToolsObservation.path`.
+/// `WorkToolsObservation.path`. Optional for safety only: a host leaves out an
+/// observation with no picture, and one null must not fail the whole state.
 struct WorkToolsMacDesktopObservation: Codable, Equatable {
-  var screenshotPath: String
+  var screenshotPath: String?
   var caption: String?
   /// Optional on newer hosts; the phone can still show the frame when the
   /// accessibility walk reports that it stopped early.
@@ -12054,6 +12105,12 @@ struct MacDesktopStopResult: Codable, Equatable {
 
 /// `macDesktop.streamSubscribe` reply: the picture's shape, then records flow.
 struct MacDesktopStreamSubscribeResult: Codable, Equatable {
+  var systemAudioAvailable: Bool?
+  var orderedInput: Bool?
+  var liveDrag: Bool?
+  var displayMode: String?
+  var canSetCursor: Bool?
+  var systemAudioEnabled: Bool?
   var ok: Bool
   var width: Int?
   var height: Int?
@@ -12077,6 +12134,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   enum Kind: String {
     case config
     case frame
+    case audio
   }
 
   var subscriptionId: String
@@ -12090,6 +12148,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   var kind: Kind
   var keyframe: Bool
   var timestampUs: Int
+  let hostSentMs: Double?
   var base64Data: String
 
   init?(_ payload: [String: Any]) {
@@ -12104,27 +12163,32 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
     self.kind = kind
     self.keyframe = (payload["keyframe"] as? Bool) ?? false
     self.timestampUs = (payload["timestampUs"] as? NSNumber)?.intValue ?? 0
+    self.hostSentMs = (payload["hostSentMs"] as? NSNumber)?.doubleValue
     self.base64Data = encoded
   }
 }
 
 /// One pushed stream record, its access unit decoded.
 struct MacDesktopStreamRecord: Equatable {
+  var receivedAt: TimeInterval
   var subscriptionId: String
   var seq: Int
   var kind: MacDesktopStreamRecordEnvelope.Kind
   var keyframe: Bool
   var timestampUs: Int
+  let hostSentMs: Double?
   /// `frame`: one Annex-B access unit. `config`: the `MacDesktopStreamConfig`
   /// JSON object's bytes.
   var data: Data
 
-  init(envelope: MacDesktopStreamRecordEnvelope, data: Data) {
+  init(envelope: MacDesktopStreamRecordEnvelope, data: Data, receivedAt: TimeInterval = 0) {
+    self.receivedAt = receivedAt
     self.subscriptionId = envelope.subscriptionId
     self.seq = envelope.seq
     self.kind = envelope.kind
     self.keyframe = envelope.keyframe
     self.timestampUs = envelope.timestampUs
+    self.hostSentMs = envelope.hostSentMs
     self.data = data
   }
 }

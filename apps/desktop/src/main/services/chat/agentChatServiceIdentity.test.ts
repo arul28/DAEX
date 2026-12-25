@@ -12,6 +12,7 @@ import {
   createService,
   fs,
   installClaudeResponseFixture,
+  installRealTranscriptParser,
   mapPermissionToClaude,
   mapPermissionToCodex,
   mockState,
@@ -669,6 +670,7 @@ describe("createAgentChatService", () => {
     });
 
     it("hydrates requestedCwd, cursorConfigValues, and awaitingInput from persisted summaries", async () => {
+      installRealTranscriptParser();
       const { service, sessionService } = createService();
       sessionService.create({
         sessionId: "restored-cursor-session",
@@ -677,6 +679,24 @@ describe("createAgentChatService", () => {
         title: "Restored Cursor chat",
         startedAt: "2026-03-25T00:00:00.000Z",
       });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(transcriptDir, "restored-cursor-session.jsonl"),
+        `${JSON.stringify({
+          sessionId: "restored-cursor-session",
+          timestamp: "2026-03-25T00:00:03.000Z",
+          sequence: 1,
+          event: {
+            type: "approval_request",
+            itemId: "cursor-card-1",
+            kind: "tool_call",
+            description: "Allow command",
+            turnId: "turn-1",
+          },
+        })}\n`,
+        "utf8",
+      );
 
       writePersistedChatState("restored-cursor-session", {
         version: 2,
@@ -706,12 +726,14 @@ describe("createAgentChatService", () => {
             notes: "mobile",
           },
           awaitingInput: true,
+          pendingInputItemId: "cursor-card-1",
           requestedCwd: "apps/ios/ADE",
         }),
       ]);
     });
 
     it("keeps lifecycle projection when one session's scheduled-work summary is malformed", async () => {
+      installRealTranscriptParser();
       let brokenSessionId = "";
       const scheduledWorkScheduler = {
         start: vi.fn(async () => undefined),
@@ -748,6 +770,24 @@ describe("createAgentChatService", () => {
         provider: "claude",
         model: "sonnet",
       });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(transcriptDir, `${broken.id}.jsonl`),
+        `${JSON.stringify({
+          sessionId: broken.id,
+          timestamp: "2026-03-25T00:00:03.000Z",
+          sequence: 1,
+          event: {
+            type: "approval_request",
+            itemId: "broken-card-1",
+            kind: "tool_call",
+            description: "Approve check",
+            turnId: "turn-1",
+          },
+        })}\n`,
+        "utf8",
+      );
       writePersistedChatState(broken.id, {
         ...readPersistedChatState(broken.id),
         awaitingInput: true,
@@ -2772,6 +2812,13 @@ describe("CTO quiet turns (noReply and react)", () => {
       .filter((envelope) => envelope.event.type === "user_message_reaction" && envelope.event.turnId === "turn-5")
       .map((envelope) => (envelope.event as Extract<AgentChatEvent, { type: "user_message_reaction" }>).emoji);
     expect(turn5Reactions).toEqual(["👍"]);
+
+    // A question that lands while the model is already reacting still gets its answer.
+    await service.sendMessage({ sessionId: session.id, text: "Remember the blue one" }, { awaitDispatch: true });
+    await service.steer({ sessionId: session.id, text: "And what is left?" });
+    expect(service.reactToCtoMessage({ sessionId: session.id, emoji: "👍" })).toMatchObject({ reacted: true, note: expect.any(String) });
+    await completeCodexTurn(events, "turn-6", "One PR.");
+    expect(textOf(events, "turn-6")).toBe("One PR.");
 
     // Every client's completion chime reads the quiet ending off the `done` itself.
     const quietOf = (turnId: string) => events.find((envelope) => envelope.event.type === "done" && envelope.event.turnId === turnId)

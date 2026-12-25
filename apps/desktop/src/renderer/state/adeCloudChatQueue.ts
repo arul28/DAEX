@@ -211,6 +211,13 @@ export async function refreshAdeCloudChatQueue(machineKey: string, chatId: strin
   try {
     const messages = await read({ machineKey, chatId });
     if (!messages || !isAccountReadCurrent(stamp)) return;
+    // The chat came back on another computer, which has its saved copy now: read its new address, once per message.
+    const elsewhere = (rows: CloudChatQueuedMessage[]) => rows.filter((message) => message.machineKey.toLowerCase() !== machineKey.toLowerCase());
+    const seen = new Set(elsewhere((states.get(key) ?? current).messages).map((message) => message.messageId));
+    if (elsewhere(openRows(messages)).some((message) => !seen.has(message.messageId))) {
+      refreshCloudMachines();
+      void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+    }
     publish(key, { ...(states.get(key) ?? current), messages: openRows(messages), failed: failedRows(messages), readFailed: false });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;

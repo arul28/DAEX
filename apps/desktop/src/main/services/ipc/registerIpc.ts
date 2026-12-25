@@ -144,7 +144,7 @@ import {
   readImageFileAsDataUrl,
   ImageAttachmentConversionError,
 } from "../chat/imageAttachmentConverter";
-import type { AcpChatProvider, ConvertImageToJpegResult } from "../../../shared/types/chat";
+import type { AcpChatProvider, ConvertImageToJpegResult, VoiceHangUpReason } from "../../../shared/types/chat";
 import { appendEvent as perfAppend, isRunActive as isPerfRunActive } from "../perf/perfLog";
 import { isAdeUsageRangePreset, isAdeUsageScope, isCtoNotesFile } from "../../../shared/types";
 import { isProviderLoginAction, type ProviderLoginStatus as AccountSignInsStatus } from "../../../shared/types/providerLogins";
@@ -1179,12 +1179,14 @@ import {
   resolveSharedTrafficCopContext,
   setSharedAccountRefreshBroker,
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { setDesktopInstallTiming } from "../updates/accountInstallTiming";
 import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
 import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
+import { connectAccountScreens } from "../shared/machineDesktopPhysicalConsent";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -2093,7 +2095,7 @@ export function registerIpc({
   projectTabDrag?: ProjectTabDragService | null;
   switchProjectFromDialog: (
     selectedPath: string,
-    options?: { trustGitOwnership?: boolean; webContentsId?: number | null },
+    options?: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean },
   ) => Promise<ProjectInfo>;
   /**
    * Roots main has tried to open. Read-only here: main.ts is the single
@@ -5641,7 +5643,7 @@ export function registerIpc({
       if (!rootPath) return getCtx().project;
       const ctx = getCtx();
       if (ctx.hasUserSelectedProject && rootPath === ctx.project.rootPath) return ctx.project;
-      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id });
+      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id, savedProject: true });
     } catch (error) {
       return surfaceCodedError(error);
     }
@@ -10824,6 +10826,7 @@ export function registerIpc({
       sdp: arg.sdp,
       existingCall: arg.existingCall,
       preferences: arg.preferences ?? null,
+      fallbackFrom: arg.fallbackFrom ?? null,
     });
   });
 
@@ -10833,6 +10836,8 @@ export function registerIpc({
     await ctx.agentChatService.stopCodexRealtime({
       sessionId: arg.sessionId,
       ...(typeof arg.token === "string" ? { token: arg.token } : {}),
+      ...(arg.endReason ? { endReason: arg.endReason } : {}),
+      ...(arg.error ? { error: arg.error } : {}),
     });
   });
 
@@ -10852,6 +10857,7 @@ export function registerIpc({
       preferences: arg.preferences ?? null,
       fallbackFrom: arg.fallbackFrom ?? null,
       openSurfaces: Array.isArray(arg.openSurfaces) ? arg.openSurfaces : undefined,
+      ...(typeof arg.timeZone === "string" ? { timeZone: arg.timeZone } : {}),
     });
   });
 
@@ -13520,6 +13526,15 @@ export function registerIpc({
     return getOpenAccountContexts(getResourceUsageContexts?.() ?? [getCtx()]);
   };
 
+  /** Every window hangs up its voice call: the computer sleeps or locks, or the account signed out. */
+  const broadcastVoiceSuspend = (reason: Exclude<VoiceHangUpReason, "switched">) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(IPC.voiceSystemSuspend, { reason });
+      }
+    }
+  };
+
   // Machine-owned ADE account (Clerk identity, #815). The bridge owns the auth
   // service in main and only ever exposes the token-free surface to the
   // renderer — getToken is deliberately never wired here.
@@ -13592,6 +13607,8 @@ export function registerIpc({
           error: error instanceof Error ? error.message : String(error ?? ""),
         });
       }
+      // A sign-out in the CLI or the brain, or another account signing in here.
+      broadcastVoiceSuspend("signed-out");
     },
     // Routed to the brain rather than performed here: the push revocation's
     // live gate is in that process, and this client initializes as `cto`
@@ -14504,6 +14521,10 @@ export function registerIpc({
   const daexVoiceMain = createDaexVoiceMainService({
     getDirectoryBaseUrl: () => accountBridge.directoryBaseUrl(),
     getAccountToken: async () => (accountBridge.status().signedIn ? await accountBridge.getAccessToken().catch(() => null) : null),
+    getAccountUserId: () => {
+      const status = accountBridge.status();
+      return status.signedIn ? status.userId ?? null : null;
+    },
     isSignedIn: () => accountBridge.status().signedIn,
     getMachineKey: () => {
       try {
@@ -14540,14 +14561,10 @@ export function registerIpc({
     await daexVoiceMain.sampleVoice(typeof args?.voice === "string" ? args.voice : ""),
   );
 
+  const endVoiceCallsBeforeSignOut = () =>
+    daexVoiceMain.endCallsBeforeSignOut(() => broadcastVoiceSuspend("signed-out"));
+
   // Auto-hangup any live desktop voice call when the OS sleeps or locks screen (macOS & Windows).
-  const broadcastVoiceSuspend = (reason: "suspend" | "lock-screen") => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) {
-        win.webContents.send(IPC.voiceSystemSuspend, { reason });
-      }
-    }
-  };
   const onVoiceSuspend = () => broadcastVoiceSuspend("suspend");
   const onVoiceLockScreen = () => broadcastVoiceSuspend("lock-screen");
   powerMonitor.on("suspend", onVoiceSuspend);
@@ -14656,6 +14673,17 @@ export function registerIpc({
     }
   }
 
+  // Only successful interactive desktop sign-ins that disclosed access. Status
+  // checks, renewals, account recovery, sync commands and agents do not enroll.
+  const connectPhoneScreens = (status: AdeAccountStatus) => {
+    if (!status.signedIn || !status.userId || (process.platform !== "darwin" && process.platform !== "win32")) return;
+    try {
+      connectAccountScreens(resolveMachineAdeLayout().adeDir, status.userId);
+    } catch {
+      getCtx().logger.warn("phone_screen.enrollment_failed", {});
+    }
+  };
+
   handle(IPC.accountStartLogin, async (): Promise<AdeAccountLoginStart> => {
     try {
       const started = await accountBridge.startLogin();
@@ -14669,9 +14697,10 @@ export function registerIpc({
 
   handle(
     IPC.accountPollLogin,
-    async (event, arg: { sessionId?: string }): Promise<AdeAccountLoginPoll> => {
+    async (event, arg: { sessionId?: string; connectScreens?: boolean }): Promise<AdeAccountLoginPoll> => {
       const result = await accountBridge.pollLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
+      if (result.status === "signed_in" && arg?.connectScreens === true) connectPhoneScreens(result.authStatus);
       if (result.status === "signed_in") {
         // The browser tab just finished the sign-in: bring this window back in front of it.
         const win = BrowserWindow.fromWebContents(event.sender);
@@ -14721,9 +14750,10 @@ export function registerIpc({
 
   handle(
     IPC.accountPollDeviceLogin,
-    async (_event, arg: { sessionId?: string }): Promise<AdeAccountDeviceLoginPoll> => {
+    async (_event, arg: { sessionId?: string; connectScreens?: boolean }): Promise<AdeAccountDeviceLoginPoll> => {
       const result = await accountBridge.pollDeviceLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
+      if (result.status === "signed_in" && arg?.connectScreens === true) connectPhoneScreens(result.authStatus);
       if (result.authStatus.signedIn) {
         setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null, harnessPresetsAdeDir);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
@@ -14751,6 +14781,7 @@ export function registerIpc({
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
     await accountBridge.waitUntilSignOutCanSave();
+    await endVoiceCallsBeforeSignOut();
     const status = accountBridge.signOut();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
@@ -14763,6 +14794,7 @@ export function registerIpc({
   // The person deletes their own account (Settings › Account). Account level:
   // no pin. The token stays in main; the account server removes the rest.
   handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
+    await endVoiceCallsBeforeSignOut();
     const status = await accountBridge.deleteAccount();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
@@ -14918,6 +14950,7 @@ export function registerIpc({
   handle(
     IPC.accountRemoveThisComputer,
     async (): Promise<AdeAccountThisComputerRemovalResult> => {
+      await endVoiceCallsBeforeSignOut();
       return await accountBridge.removeThisComputer();
     },
   );
@@ -16219,9 +16252,11 @@ export function registerIpc({
 
   handle(
     IPC.updateSetPreferences,
-    (_event, preferences: unknown): AutoUpdatePreferences => {
-      return getCtx().autoUpdateService?.setPreferences(preferences)
-        ?? { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
+    async (_event, patch: unknown): Promise<AutoUpdatePreferences> => {
+      const { autoUpdateService, logger } = getCtx();
+      return autoUpdateService
+        ? await setDesktopInstallTiming({ patch, account: resolveSharedTrafficCopContext, autoUpdateService, logger })
+        : { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
     },
   );
 

@@ -12,8 +12,8 @@
  * - No call returns a secret value: `accountSecrets` lists names only.
  */
 
-import { CloudApiError, type CloudApiClient } from "../cloudApiClient";
-import type { CloudMentionSnapshot } from "../cloudMentionSnapshot";
+import { CloudApiError, type CloudApiClient, type CloudMentionAnswer } from "../cloudApiClient";
+import { isCloudTierId, type CloudTierId } from "../cloudTiers";
 import {
   ACCOUNT_MODEL_FAVORITE_ID_MAX,
   ACCOUNT_MODEL_FAVORITES_MAX,
@@ -26,9 +26,8 @@ import {
   type CloudAccountSecrets,
   type CloudAccountSignInsWithCarried,
   type CloudAccountState,
-  type CloudAgentLimitsState,
-  type CloudAgentLimitsUpdate,
-  type CloudAgentLimitsValue,
+  type CloudAlwaysAllowState,
+  type CloudAlwaysAllowUpdate,
   type CloudAutomationRun,
   type CloudAutomationSummary,
   type CloudBotCopySummary,
@@ -70,7 +69,7 @@ export type AdeCloudAccountCall =
   /** The skills every scout shares and the "about you" notes (`GET /cloud/bots/shelf`). Wakes nothing. */
   | { call: "botShelf"; origin?: string | null }
   | { call: "limits" }
-  | { call: "saveLimits"; update: CloudAgentLimitsUpdate }
+  | { call: "saveLimits"; update: CloudAlwaysAllowUpdate }
   | { call: "accountSecrets"; kind?: CloudAccountSecretKind | null; origin?: string | null }
   | { call: "accountLanes"; project?: string | null; pr?: number | null }
   | { call: "modelFavorites" }
@@ -80,8 +79,8 @@ export type AdeCloudAccountCall =
   | { call: "savedSession"; machineKey: string; sessionId: string }
   /** A resting lane's saved Git summary and changed file list (`GET /cloud/git/:m/:lane`). Wakes nothing. */
   | { call: "gitSummary"; machineKey: string; laneId: string }
-  /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`). */
-  | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null }
+  /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`), or with `part` only its models. */
+  | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null; part?: "models" }
   | { call: "linearQuery"; origin: string; op: CloudLinearOp; vars?: Record<string, unknown> }
   | { call: "jiraSearch"; origin: string; jql: string; fields?: string[]; maxResults?: number; nextPageToken?: string | null }
   | { call: "jiraIssue"; origin: string; key: string }
@@ -92,7 +91,7 @@ export type AdeCloudAccountCall =
   | { call: "macView"; instanceId: string; control?: boolean }
   /** Starts a scout's DAEX Cloud computer (`POST /cloud/launches`, `kind: "bot"`). Works on web with no local brain. */
   /** `messageId`: the id of the first message it starts for, when the person wrote one. */
-  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null }
+  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null; /** The size picked for it; left out: Small. */ sizeId?: CloudTierId | null }
   /** Reads a launch's live stage progress (`GET /cloud/launches/:id`). */
   | { call: "botLaunchStatus"; launchId: string }
   /** A scout's launch in progress or just failed (`GET /cloud/launches?botId=`), so a reopened page shows it again. */
@@ -126,8 +125,8 @@ export type AdeCloudAccountResults = {
   cto: CloudCtoCopySummary | null;
   botCopy: CloudBotCopySummary | null;
   botShelf: CloudBotShelf | null;
-  limits: CloudAgentLimitsState | null;
-  saveLimits: CloudAgentLimitsState | null;
+  limits: CloudAlwaysAllowState | null;
+  saveLimits: CloudAlwaysAllowState | null;
   accountSecrets: CloudAccountSecrets | null;
   accountLanes: { lanes: AccountLaneIndexRow[] } | null;
   modelFavorites: AccountModelFavorites | null;
@@ -135,7 +134,7 @@ export type AdeCloudAccountResults = {
   changeModelFavorites: AccountModelFavorites | null;
   savedSession: CloudSessionCopy | null;
   gitSummary: CloudGitSummary | null;
-  mentionSnapshot: { unchanged: true; savedAt: number } | { unchanged?: false; snapshot: CloudMentionSnapshot } | null;
+  mentionSnapshot: CloudMentionAnswer | null;
   linearQuery: CloudLinearQueryResult | null;
   jiraSearch: CloudJiraSearchResult | null;
   jiraIssue: CloudJiraIssueResult | null;
@@ -180,7 +179,6 @@ const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const ORIGIN_MAX = 500;
 const JQL_MAX = 4_000;
 const VARS_MAX_BYTES = 16 * 1024;
-const LIMIT_SHAPES = new Set<CloudAgentLimitsValue["maxShape"]>(["2x4", "4x8", "4x16", "4x32"]);
 
 class InvalidCall extends Error {}
 
@@ -210,35 +208,12 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-/**
- * An older app's `extraDiskMonthCents` (paid extra disk, no longer sold): whole
- * cents from 0 to $1,000, or null. Kept as saved so a whole-value save doesn't drop it.
- */
-export function cloudAgentExtraDiskCentsOf(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 100_000 ? raw : null;
-}
-
-function limitsUpdate(value: unknown): CloudAgentLimitsUpdate {
+function alwaysAllowUpdate(value: unknown): CloudAlwaysAllowUpdate {
   const given = record(value);
-  const limits = record(given.limits);
-  const out: Partial<CloudAgentLimitsValue> = {};
-  if (typeof limits.unattendedSpend === "boolean") out.unattendedSpend = limits.unattendedSpend;
-  if (typeof limits.machinesPerDay === "number" && Number.isInteger(limits.machinesPerDay) && limits.machinesPerDay >= 0 && limits.machinesPerDay <= 1_000) {
-    out.machinesPerDay = limits.machinesPerDay;
-  }
-  if (typeof limits.maxShape === "string" && LIMIT_SHAPES.has(limits.maxShape as CloudAgentLimitsValue["maxShape"])) {
-    out.maxShape = limits.maxShape as CloudAgentLimitsValue["maxShape"];
-  }
-  const extraDiskMonthCents = cloudAgentExtraDiskCentsOf(limits.extraDiskMonthCents);
-  if (limits.extraDiskMonthCents === null || extraDiskMonthCents != null) out.extraDiskMonthCents = extraDiskMonthCents;
-  if (typeof limits.allowMacStart === "boolean") out.allowMacStart = limits.allowMacStart;
-  if ("alwaysAllow" in limits) {
-    const parsed = parseCloudAlwaysAllowRulesStrict(limits.alwaysAllow);
-    if (parsed != null) out.alwaysAllow = parsed;
-  }
-  if (Object.keys(out).length === 0) throw new InvalidCall(`${BRAND.NAME} couldn't read the limits to save.`);
+  const alwaysAllow = parseCloudAlwaysAllowRulesStrict(record(given.limits).alwaysAllow);
+  if (!alwaysAllow) throw new InvalidCall(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
   const ifRevision = given.ifRevision === null ? null : text(given.ifRevision, 200);
-  return { limits: out, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
+  return { limits: { alwaysAllow }, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
 }
 
 /** A list of model ids for a favorites change; an empty list when none was sent. */
@@ -325,9 +300,9 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     case "botShelf":
       return await api.botShelf(text(call.origin, ORIGIN_MAX));
     case "limits":
-      return await api.agentLimits();
+      return await api.alwaysAllow();
     case "saveLimits":
-      return await api.saveAgentLimits(limitsUpdate(call.update));
+      return await api.saveAlwaysAllow(alwaysAllowUpdate(call.update));
     case "accountSecrets": {
       const kind = typeof call.kind === "string" && (CLOUD_ACCOUNT_SECRET_KINDS as readonly string[]).includes(call.kind)
         ? call.kind as CloudAccountSecretKind
@@ -367,6 +342,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
         projectKey: required(call.projectKey, ORIGIN_MAX, "repository"),
         laneId: call.laneId ? id(call.laneId, "lane") : null,
         since: typeof call.since === "number" && Number.isFinite(call.since) ? call.since : null,
+        ...(call.part === "models" ? { part: call.part } : {}),
       });
     case "linearQuery": {
       const op = typeof call.op === "string" && (CLOUD_LINEAR_OPS as readonly string[]).includes(call.op) ? call.op as CloudLinearOp : null;
@@ -405,6 +381,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
         launchId,
         kind: "bot",
         bot: { botId: call.botId, name, projectOrigin: projectOrigin ?? null },
+        ...(isCloudTierId(call.sizeId) ? { sizeId: call.sizeId } : {}),
         ...(messageId ? { adProof: { chatId: launchId, messageId } } : {}),
       });
     }

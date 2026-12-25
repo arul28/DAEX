@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { isFreeModelId } from "../../../shared/freeModels";
+import { isFreeModel, isFreeModelId } from "../../../shared/freeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
+import { decodeOpenCodeRegistryId } from "../../../shared/modelRegistry";
+import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
 import type { AgentChatLaunchDefaults } from "../../../shared/types";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
 import { defaultNativeControls } from "../../lib/nativeLaunchControls";
@@ -9,9 +11,10 @@ import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog }
 import { readAccountLaunchDefaults } from "../chat/accountLaunchDefaults";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
-import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
+import { descriptorsFromAgentChatModelCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { resolveDisplayedReasoningEffort } from "../shared/ModelPicker/ReasoningEffortPicker";
-import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
+import { DEFAULT_RUNTIME_CATALOG_SCOPE, getSharedRuntimeCatalog } from "../shared/ModelPicker/runtimeCatalogCache";
+import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import type { familiesFromStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
@@ -25,7 +28,29 @@ import type { SessionLaunchModelConfig } from "../shared/SessionLaunchModelContr
  */
 export function useUpstreamLaunchSetup() {
   const { catalog, error: catalogError, retry: retryCatalog } = useCloudModelCatalog(true);
-  const models = useMemo(() => resolveAdeCloudDraftModelIds(catalog).filter((id) => !isFreeModelId(id)), [catalog]);
+  const runtimeCatalogVersion = useRuntimeCatalogVersion(DEFAULT_RUNTIME_CATALOG_SCOPE);
+  const models = useMemo(() => {
+    const cloudIds = resolveAdeCloudDraftModelIds(catalog).filter((id) => !isFreeModelId(id));
+    // Include non-free OpenCode models from the desktop runtime catalog ONLY for
+    // OpenCode providers whose sign-ins actually carry to DAEX Cloud (OpenCode Go,
+    // paid OpenCode Zen via opencode.ai, and OpenRouter via account sign-in).
+    // Desktop-only providers (Ollama, LM Studio, local endpoints, or Anthropic/OpenAI
+    // inside OpenCode) never leak into DAEX Cloud launches.
+    const runtimeCatalog = getSharedRuntimeCatalog(DEFAULT_RUNTIME_CATALOG_SCOPE);
+    const localOpenCodeIds = runtimeCatalog
+      ? descriptorsFromAgentChatModelCatalog(runtimeCatalog, undefined, DEFAULT_RUNTIME_CATALOG_SCOPE).models
+          .filter((model) => {
+            if (model.providerRoute !== "opencode" || model.deprecated || isFreeModel(model)) return false;
+            const decoded = decodeOpenCodeRegistryId(model.id);
+            const providerId = decoded?.openCodeProviderId.toLowerCase();
+            return Boolean(providerId && (isOpenCodeHouseProvider(providerId) || providerId === "openrouter"));
+          })
+          .map((model) => model.id)
+      : [];
+    return [...new Set([...cloudIds, ...localOpenCodeIds])];
+    // `runtimeCatalogVersion` invalidates `getSharedRuntimeCatalog` reads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, runtimeCatalogVersion]);
   const { recents, recordRecent } = useModelRecents();
   const { getReasoningForFamily } = useReasoningByFamily();
   const harnessPresets = useRootAppStore((state) => state.harnessPresets);
@@ -74,7 +99,13 @@ export function useUpstreamLaunchSetup() {
     const auth: ReturnType<typeof familiesFromStatus> = {};
     for (const id of models) {
       const model = resolveScopedModelDescriptor(id, DEFAULT_RUNTIME_CATALOG_SCOPE);
-      if (model) auth[isPiRoutedModel(model) ? "pi" : model.family] = "ok";
+      if (!model) continue;
+      const family = model.providerRoute === "opencode"
+        ? "opencode"
+        : isPiRoutedModel(model)
+          ? "pi"
+          : model.family;
+      auth[family] = "ok";
     }
     return auth;
   }, [models]);
@@ -82,7 +113,7 @@ export function useUpstreamLaunchSetup() {
     availableModelIds: models,
     constrainToAvailableModelIds: true,
     skipRuntimeCatalogFilter: true,
-    openCodeAssumed: true,
+    modelsFromAccount: true,
     providerAuthStatus,
     emptyLabel: catalog ? "Select model" : catalogError ? "No models" : "Loading models…",
   }), [catalog, catalogError, models, providerAuthStatus]);

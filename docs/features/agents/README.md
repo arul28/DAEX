@@ -99,7 +99,7 @@ the provider's own channel where one exists:
 
 | Provider | Native channel (`skill_delivery` mechanism) |
 |---|---|
-| Claude | Agent SDK local plugin via `.claude-plugin/plugin.json` (`claude-plugin`, `claude-listing`); CLI and `claude --bg` launches get `--plugin-dir`. |
+| Claude | Agent SDK local plugin via `.claude-plugin/plugin.json` (`claude-plugin`, `claude-listing`); CLI launches get `--plugin-dir`. |
 | Codex | app-server `skills/extraRoots/set` with `perCwdExtraUserRoots` (`codex-extra-roots`); a runtime too old for it is logged, not silent. |
 | OpenCode | `skills.paths` in the generated `OPENCODE_CONFIG` (`opencode-skill-paths`); personal chats get none (one shared server). |
 | Pi | `noSkills: true` plus `additionalSkillPaths` (`pi-additional-paths`), so Pi sees exactly DAEX's catalog. |

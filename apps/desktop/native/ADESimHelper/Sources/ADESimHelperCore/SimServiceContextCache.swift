@@ -25,33 +25,41 @@ enum SimServiceContextCache {
     /// Every device in the default set, from a new context when the last one
     /// is more than a second old.
     static func devices() -> [NSObject]? {
-        let developerDir = Xcode.developerDir()
-        if let fresh = refreshedContext(developerDir: developerDir), let listed = devices(in: fresh) {
-            adopt(fresh)
-            return listed
+        autoreleasepool {
+            let developerDir = Xcode.developerDir()
+            if let fresh = refreshedContext(developerDir: developerDir), let listed = devices(in: fresh) {
+                adopt(fresh)
+                return listed
+            }
+            guard let context = current(developerDir: developerDir) else { return nil }
+            return devices(in: context)
         }
-        guard let context = current(developerDir: developerDir) else { return nil }
-        return devices(in: context)
     }
 
     /// The device with this UDID, from a new context when the current one
     /// does not see it booted.
     static func device(udid: String) -> NSObject? {
-        // `xcode-select -p` runs a process: once per lookup, not per step.
-        let developerDir = Xcode.developerDir()
-        let known = current(developerDir: developerDir).flatMap { find(udid, in: $0) }
-        if let known, state(of: known) == "Booted" { return known }
-        guard let fresh = refreshedContext(developerDir: developerDir), let found = find(udid, in: fresh) else { return known }
-        adopt(fresh)
-        return found
+        autoreleasepool {
+            // `xcode-select -p` runs a process: once per lookup, not per step.
+            let developerDir = Xcode.developerDir()
+            let known = current(developerDir: developerDir).flatMap { find(udid, in: $0) }
+            if let known, state(of: known) == "Booted" { return known }
+            guard let fresh = refreshedContext(developerDir: developerDir), let found = find(udid, in: fresh) else { return known }
+            adopt(fresh)
+            return found
+        }
     }
 
     // MARK: - private
 
     private static func adopt(_ context: NSObject) {
         lock.lock()
+        let previous = adopted
         adopted = context
         lock.unlock()
+        // Release the displaced SimServiceContext outside the lock so ObjC/XPC
+        // teardown runs inside the caller's autoreleasepool without holding `lock`.
+        withExtendedLifetime(previous) {}
     }
 
     private static func current(developerDir: String) -> NSObject? {

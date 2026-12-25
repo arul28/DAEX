@@ -2433,22 +2433,21 @@ struct WorkTurnHealthCardView: View {
     VStack(alignment: .leading, spacing: 8) {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 10) {
-          identity
+          identity(wraps: false)
           Spacer(minLength: 12)
-          buttons(fill: false)
+          HStack(spacing: 8) {
+            moreButton
+            ForEach(rowActions, id: \.self) { actionButton($0) }
+          }
         }
         // Too narrow for one row: the buttons share the width under the text.
         VStack(alignment: .leading, spacing: 10) {
-          identity
-          buttons(fill: true)
-            .padding(.leading, 28)
+          identity(wraps: true)
+          sharedWidth(rowActions) { moreButton }
         }
       }
       if (moreOpen || moreActions.contains(busyAction ?? "")) && !moreActions.isEmpty {
-        HStack(spacing: 8) {
-          ForEach(moreActions, id: \.self) { actionButton($0, fill: true) }
-        }
-        .padding(.leading, 28)
+        sharedWidth(moreActions) { EmptyView() }
       }
       if let failureText {
         Text(failureText)
@@ -2472,7 +2471,8 @@ struct WorkTurnHealthCardView: View {
     .accessibilityLabel("\(title): \(summary)")
   }
 
-  private var identity: some View {
+  /// `wraps`: under it there is room for more lines (very large text).
+  private func identity(wraps: Bool) -> some View {
     HStack(spacing: 10) {
       WorkProviderBareLogo(
         provider: provider,
@@ -2485,32 +2485,47 @@ struct WorkTurnHealthCardView: View {
         Text(title)
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
         Text(summary)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
       }
+      .fixedSize(horizontal: false, vertical: wraps)
     }
   }
 
-  private func buttons(fill: Bool) -> some View {
-    HStack(spacing: 8) {
-      if !moreActions.isEmpty {
-        Button {
-          moreOpen.toggle()
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!canRecover || busyAction != nil)
-        .accessibilityLabel("More actions")
+  /// The buttons side by side at one width, or one under the other when their
+  /// words don't fit (very large text).
+  private func sharedWidth(_ actions: [String], @ViewBuilder more: () -> some View) -> some View {
+    let extra = more()
+    return ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        extra
+        ForEach(actions, id: \.self) { actionButton($0, fill: true) }
       }
-      ForEach(rowActions, id: \.self) { actionButton($0, fill: fill) }
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach(actions, id: \.self) { actionButton($0, fill: true, wraps: true) }
+        extra
+      }
+    }
+    .padding(.leading, 28)
+  }
+
+  @ViewBuilder private var moreButton: some View {
+    if !moreActions.isEmpty {
+      Button {
+        moreOpen.toggle()
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(!canRecover || busyAction != nil)
+      .accessibilityLabel("More actions")
     }
   }
 
@@ -2524,7 +2539,7 @@ struct WorkTurnHealthCardView: View {
     }
   }
 
-  private func actionButton(_ action: String, fill: Bool = false) -> some View {
+  private func actionButton(_ action: String, fill: Bool = false, wraps: Bool = false) -> some View {
     let primary = action == "resume_turn" || action == "restart_resume_thread"
     let busy = busyAction == action
     let text = labels(for: action)
@@ -2535,12 +2550,15 @@ struct WorkTurnHealthCardView: View {
         if busy {
           ProgressView().controlSize(.mini).tint(primary ? primaryFill.label : ADEColor.textSecondary)
         }
+        // Never shortened: a row whose words don't fit gives way to the next layout.
         Text(busy ? text.busy : text.label)
           .font(.footnote.weight(.semibold))
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
+          .fixedSize(horizontal: !wraps, vertical: true)
       }
       .foregroundStyle(primary ? primaryFill.label : ADEColor.textPrimary)
       .padding(.horizontal, 13)
+      .padding(.vertical, wraps ? 8 : 0)
       .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
       .contentShape(Rectangle())
     }
@@ -2748,7 +2766,7 @@ struct WorkResolvedQuestionCard: View {
 
   private var isDeclined: Bool {
     switch (resolution ?? "").lowercased() {
-    case "declined", "rejected", "cancelled", "canceled": return true
+    case "declined", "rejected", "cancelled", "canceled", "replaced": return true
     default: return false
     }
   }
@@ -2781,7 +2799,7 @@ struct WorkResolvedQuestionCard: View {
   /// freeform answer is anything else.
   private func isPlainStatus(_ value: String) -> Bool {
     switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-    case "accepted", "answered", "declined", "rejected", "cancelled", "canceled", "resolved", "ok", "done":
+    case "accepted", "answered", "declined", "rejected", "cancelled", "canceled", "replaced", "resolved", "ok", "done":
       return true
     default:
       return false
@@ -3837,8 +3855,8 @@ struct WorkChatInfoDetailsSheet: View {
   var setGoalLockedReason: String? = nil
   /// The chat's team board entry (`WorkTeamBoardEntry`); draws nothing when the chat runs no team.
   var teamEntry: AnyView? = nil
-  @AppStorage private var paneUiRaw: String
-  @AppStorage private var paneClearedRaw: String
+  @SavedSetting private var paneUiRaw: String
+  @SavedSetting private var paneClearedRaw: String
   @State private var showAllSections: Set<String> = []
   @State private var schedulePauseMutationInFlight = false
   @State private var showAllSources = false
@@ -3913,11 +3931,11 @@ struct WorkChatInfoDetailsSheet: View {
     self.onCancelScheduledWork = onCancelScheduledWork
     self.onSetScheduledWorkPaused = onSetScheduledWorkPaused
     self.onStopTask = onStopTask
-    self._paneUiRaw = AppStorage(
+    self._paneUiRaw = SavedSetting(
       wrappedValue: #"{"collapsed":{},"earlier":{}}"#,
       "ade.chat.paneUi.v1:\(sessionId)"
     )
-    self._paneClearedRaw = AppStorage(
+    self._paneClearedRaw = SavedSetting(
       wrappedValue: #"{"subagents":[],"managing":[],"background":[],"schedule":[]}"#,
       "ade.chat.paneCleared.v1:\(sessionId)"
     )
@@ -5715,24 +5733,44 @@ private struct WorkAdeCardWakeTextDisclosure: View {
 
 struct WorkAdeCardView: View, Equatable {
   nonisolated static func == (lhs: WorkAdeCardView, rhs: WorkAdeCardView) -> Bool {
-    lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded
+    lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded && lhs.isAtRest == rhs.isAtRest
   }
 
+  /// The card as drawn: a CI card at rest already says so (`workRestingCiCard`).
   let card: WorkAdeCardModel
   /// Full card while its turn is live; a single "CI · PR #490  18✓ 3✕" row once
   /// the turn has ended. Owned by the session so a reopened chat starts folded.
-  var isExpanded: Bool = true
-  var onToggle: () -> Void = {}
+  let isExpanded: Bool
+  let onToggle: () -> Void
   /// Dispatch for host-specific actions. The reserved `open` action is handled
   /// locally through `navTarget` on every client.
-  var onAction: ((WorkAdeCardAction) -> Void)? = nil
+  let onAction: ((WorkAdeCardAction) -> Void)?
+  /// A live CI card nothing updates now (`workAdeCardIsAtRest`): neutral, with
+  /// no running dot and no result.
+  let isAtRest: Bool
   var onOpenDeeplink: (URL) -> Void = { DeepLinkRouter.shared.handle($0) }
+
+  init(
+    card: WorkAdeCardModel,
+    isExpanded: Bool = true,
+    onToggle: @escaping () -> Void = {},
+    onAction: ((WorkAdeCardAction) -> Void)? = nil,
+    isAtRest: Bool = false
+  ) {
+    self.card = isAtRest ? workRestingCiCard(card) : card
+    self.isExpanded = isExpanded
+    self.onToggle = onToggle
+    self.onAction = onAction
+    self.isAtRest = isAtRest
+  }
 
   private var deeplink: URL? { workAdeCardDeeplink(card.navTarget) }
 
   /// Amber whenever anything on the card is in a warning tone (the contract's
-  /// failure state), emerald for a settled all-good card, accent otherwise.
+  /// failure state), emerald for a settled all-good card, accent otherwise. A
+  /// CI card at rest has no result, so it has no tone.
   private var accentTone: WorkAdeCardTone {
+    if isAtRest { return .neutral }
     if card.degradedReason != nil { return .warning }
     if let progress = card.progress, progress.failed > 0 { return .warning }
     if card.metrics.contains(where: { $0.tone == .warning })
@@ -5780,22 +5818,28 @@ struct WorkAdeCardView: View, Equatable {
     }
     .adeKitCard(padding: nil)
     .accessibilityElement(children: .contain)
-    .accessibilityLabel(isExpanded ? card.fallbackText : workAdeCardCollapsedAccessibilityLabel(card))
+    .accessibilityLabel(isExpanded ? card.fallbackText : collapsedAccessibilityText)
     .workCollapsedCardPeek(enabled: !isExpanded, onExpand: onToggle) {
       expandedPeekBody
     }
   }
 
-  /// The one-line form: glyph, `Title · PR #490`, pass/fail chips, chevron.
+  /// The one-line form: glyph, `Title · PR #490`, pass/fail chips, chevron. At
+  /// rest the line is the whole sentence, with the time of the last update.
   private var collapsedRow: some View {
     WorkCollapsedCardRow(
-      systemImage: workAdeCardCollapsedGlyph(card),
+      systemImage: isAtRest ? workRestingCiGlyph : workAdeCardCollapsedGlyph(card),
       glyphTint: accentTint,
-      summary: workAdeCardCollapsedSummary(card),
+      summary: isAtRest ? card.fallbackText : workAdeCardCollapsedSummary(card),
+      summaryLineLimit: isAtRest ? 2 : 1,
       chips: workAdeCardCollapsedChips(card),
-      accessibilityText: workAdeCardCollapsedAccessibilityLabel(card),
+      accessibilityText: collapsedAccessibilityText,
       onToggle: onToggle
     )
+  }
+
+  private var collapsedAccessibilityText: String {
+    isAtRest ? "\(card.fallbackText), collapsed" : workAdeCardCollapsedAccessibilityLabel(card)
   }
 
   private var expandedPeekBody: some View {
@@ -5840,6 +5884,12 @@ struct WorkAdeCardView: View, Equatable {
       let actions = card.actions.filter { onAction != nil || ($0.id == "open" && target != nil) }
       let rows = workAdeCardCandidateRows(card)
       header(deeplink: target)
+      if isAtRest, let updateText = workRestingCiUpdateText(card) {
+        Text(updateText)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.horizontal, 12)
+      }
       if card.degradedReason != nil || card.isStale == true { degradedStatus }
       if !card.metrics.isEmpty { metricsRow }
       if !rows.isEmpty { detailRows(rows) }
@@ -5913,7 +5963,11 @@ struct WorkAdeCardView: View, Equatable {
 
   @ViewBuilder
   private var statusGlyph: some View {
-    if card.isTerminal {
+    if isAtRest {
+      Image(systemName: workRestingCiGlyph)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(accentTint)
+    } else if card.isTerminal {
       let tone = accentTone
       Image(systemName: tone == .warning ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
         .font(.system(size: 11, weight: .semibold))
@@ -6270,6 +6324,76 @@ private func workAdeCardCandidateRows(_ card: WorkAdeCardModel) -> [WorkAdeCardR
   // Mobile's selected checks treatment is failures-only. A green run stays
   // one line; failed checks earn the small amount of transcript space.
   return card.rows.filter { $0.icon == .fail || $0.tone == .warning }
+}
+
+/// How old the last update of a live CI card can be before it stops reading as
+/// running. A new push gets its own card, so the one before it can stay live.
+private let workCiCardRestsAfter: TimeInterval = 6 * 60 * 60
+private let workRestingCiGlyph = "pause.circle"
+
+/// A live CI card that nothing updates now. Only its computer reads GitHub for
+/// it, so it rests while that computer does (`computerAtRest`).
+func workAdeCardIsAtRest(_ card: WorkAdeCardModel, computerAtRest: Bool, now: Date = Date()) -> Bool {
+  guard card.variant == "pr_ci", !card.isTerminal else { return false }
+  return computerAtRest || workCiCardRestDate(card).map { now >= $0 } ?? false
+}
+
+/// When a live CI card goes to rest with no newer update.
+private func workCiCardRestDate(_ card: WorkAdeCardModel) -> Date? {
+  workParsedDate(card.lastUpdateAt)?.addingTimeInterval(workCiCardRestsAfter)
+}
+
+/// When the first of the live CI cards among these rows goes to rest by time
+/// alone, so the thread can draw it again then. Nil when none will: no such
+/// card, or each one already rests.
+func workNextCiCardRest(in rows: [WorkTimelineRenderEntry], computerAtRest: Bool, now: Date = Date()) -> Date? {
+  if computerAtRest { return nil }
+  return rows.lazy.compactMap { row -> Date? in
+    guard case .entry(let entry) = row.payload, case .adeCard(let card) = entry.payload,
+          card.variant == "pr_ci", !card.isTerminal,
+          let restsAt = workCiCardRestDate(card), restsAt > now
+    else { return nil }
+    return restsAt
+  }.min()
+}
+
+/// "last update 3:12 PM", with the day when it is not today's.
+func workRestingCiUpdateText(_ card: WorkAdeCardModel, now: Date = Date()) -> String? {
+  workParsedDate(card.lastUpdateAt).map { date in
+    let time = Calendar.current.isDate(date, inSameDayAs: now)
+      ? date.formatted(date: .omitted, time: .shortened)
+      : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+    return "last update \(time)"
+  }
+}
+
+/// What a live CI card says at rest: "CI was running · PR #490 · last update
+/// 3:12 PM". How the run ended is unknown, so no count keeps a pass or fail
+/// color, and the failed rows, the meter and the read error go.
+func workRestingCiCard(_ card: WorkAdeCardModel, now: Date = Date()) -> WorkAdeCardModel {
+  let title = "CI was running"
+  // "PR #490 · <run name or reason>": the rest is about the running state.
+  let subtitle = card.subtitle?.components(separatedBy: " · ").first
+  return WorkAdeCardModel(
+    id: card.id,
+    variant: card.variant,
+    isTerminal: card.isTerminal,
+    title: title,
+    subtitle: subtitle,
+    metrics: card.metrics.map { WorkAdeCardMetric(label: $0.label, value: $0.value, tone: .neutral) },
+    rows: [],
+    progress: nil,
+    navTarget: card.navTarget,
+    actions: card.actions,
+    durationMs: nil,
+    degradedReason: nil,
+    isStale: nil,
+    rowsTruncated: nil,
+    fallbackText: [title, subtitle, workRestingCiUpdateText(card, now: now)].compactMap { $0 }.joined(separator: " · "),
+    turnId: card.turnId,
+    timestamp: card.timestamp,
+    lastUpdateAt: card.lastUpdateAt
+  )
 }
 
 func workAdeCardToneColor(_ tone: WorkAdeCardTone) -> Color {

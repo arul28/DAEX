@@ -422,7 +422,11 @@ func parseMarkdownBlocks(_ markdown: String, digest: String? = nil) -> [WorkMark
   }
 
   let parsed = parseMarkdownBlocksInternal(markdown)
-  workMarkdownBlocksCache.setObject(WorkMarkdownBlocksCacheBox(parsed), forKey: key)
+  workMarkdownBlocksCache.setObject(
+    WorkMarkdownBlocksCacheBox(parsed),
+    forKey: key,
+    cost: max(1, markdown.utf8.count * 2)
+  )
   return parsed
 }
 
@@ -1578,13 +1582,15 @@ private final class WorkMarkdownBlocksCacheBox: NSObject {
 
 private let workMarkdownCache: NSCache<NSString, WorkMarkdownCacheBox> = {
   let cache = NSCache<NSString, WorkMarkdownCacheBox>()
-  cache.countLimit = 256
+  cache.countLimit = 2_048
+  cache.totalCostLimit = 8 * 1024 * 1024
   return cache
 }()
 
 private let workMarkdownBlocksCache: NSCache<NSString, WorkMarkdownBlocksCacheBox> = {
   let cache = NSCache<NSString, WorkMarkdownBlocksCacheBox>()
-  cache.countLimit = 128
+  cache.countLimit = 256
+  cache.totalCostLimit = 4 * 1024 * 1024
   return cache
 }()
 
@@ -1676,7 +1682,7 @@ func markdownAttributedString(_ text: String, intermediate: Bool = false) -> Att
     if intermediate {
       workStreamingInlineMarkdownCache.setObject(WorkMarkdownCacheBox(value), forKey: key)
     } else {
-      workMarkdownCache.setObject(WorkMarkdownCacheBox(value), forKey: key)
+      workMarkdownCache.setObject(WorkMarkdownCacheBox(value), forKey: key, cost: max(1, text.utf8.count * 4))
     }
   }
 
@@ -1766,6 +1772,7 @@ func workPurgeMarkdownRenderCaches() {
   workStreamingMarkdownCache.removeAllObjects()
   workStreamingInlineMarkdownCache.removeAllObjects()
   workPurgeThreadEntityCache()
+  workPurgeUserMarkdownCache()
 }
 
 // MARK: - Scene fences

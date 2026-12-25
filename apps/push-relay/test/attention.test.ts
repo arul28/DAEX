@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,24 +25,8 @@ import {
   type PushRelayEnv,
 } from "../src/relay";
 import { liveActivityTestInternals } from "../src/liveActivity";
-
-type NativeStatement = {
-  all: (...values: unknown[]) => Array<Record<string, unknown>>;
-  get: (...values: unknown[]) => Record<string, unknown> | undefined;
-  run: (...values: unknown[]) => unknown;
-};
-
-type NativeDatabase = {
-  close: () => void;
-  exec: (sql: string) => void;
-  prepare: (sql: string) => NativeStatement;
-};
-
-const require = createRequire(import.meta.url);
-
-const { DatabaseSync } = require("node:sqlite") as {
-  DatabaseSync: new (path: string) => NativeDatabase;
-};
+import { d1Over, openDbFile } from "../../worker-common/test/sqliteD1";
+import { openMigratedDb } from "./sqliteD1";
 
 describe("account authentication configuration", () => {
   const DB = {} as D1Database;
@@ -167,137 +150,43 @@ describe("account authentication configuration", () => {
   });
 });
 
-class SqliteD1Statement {
-  private values: unknown[] = [];
-
-  constructor(
-    private readonly database: NativeDatabase,
-    private readonly sql: string,
-  ) {}
-
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
-  }
-
-  async first<T>(): Promise<T | null> {
-    return (this.database.prepare(this.sql).get(...this.values) ?? null) as T | null;
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    return {
-      results: this.database.prepare(this.sql).all(...this.values) as T[],
-    };
-  }
-
-  async run(): Promise<{ success: boolean; meta: { changes: number } }> {
-    if (/\breturning\b/i.test(this.sql)) {
-      const rows = this.runSync();
-      return { success: true, meta: { changes: rows.length } };
-    }
-    // Real D1 reports affected rows in `meta.changes`; callers branch on it.
-    const result = this.database.prepare(this.sql).run(...this.values) as { changes?: number | bigint };
-    return { success: true, meta: { changes: Number(result.changes ?? 0) } };
-  }
-
-  isReadOnly(): boolean {
-    return /^\s*(select|with|pragma|explain)\b/i.test(this.sql);
-  }
-
-  runSync(): Array<Record<string, unknown>> {
-    if (this.isReadOnly() || /\breturning\b/i.test(this.sql)) {
-      return this.database.prepare(this.sql).all(...this.values);
-    }
-    this.database.prepare(this.sql).run(...this.values);
-    return [];
-  }
-}
-
+/**
+ * The relay's D1 on the real schema. `path` puts it on disk, and `migrate: false`
+ * opens another connection to a file that one already migrated.
+ */
 class SqliteD1Database {
-  readonly native: NativeDatabase;
-  private nextBatchFailureIndex: number | null = null;
-  private nextBatchObservation:
-    | { index: number; observe: () => Promise<void> }
-    | null = null;
+  private readonly data: ReturnType<typeof d1Over>;
 
-  constructor(path = ":memory:", migrate = true) {
-    this.native = new DatabaseSync(path);
-    if (migrate) {
-      for (const migration of [
-        "../migrations/0001_push_registrations.sql",
-        "../migrations/0002_rate_and_budget.sql",
-        "../migrations/0003_account_attention.sql",
-        "../migrations/0004_device_registration_generation.sql",
-        "../migrations/0005_activity_feed.sql",
-        "../migrations/0006_machine_revocation.sql",
-        "../migrations/0007_revoked_machine_key_index.sql",
-        "../migrations/0008_account_settings.sql",
-        "../migrations/0009_account_vault.sql",
-        "../migrations/0010_heartbeat_write_costs.sql",
-        "../migrations/0011_live_activity_token_retention.sql",
-        "../migrations/0012_attention_device_key.sql",
-        "../migrations/0013_passwords.sql",
-        "../migrations/0014_retention_prune_indexes.sql",
-        "../migrations/0015_machine_sign_out.sql",
-        "../migrations/0016_vault_where.sql",
-        "../migrations/0017_attention_perf_indexes.sql",
-        "../migrations/0018_machine_restore_timestamps.sql",
-      ]) {
-        this.native.exec(readFileSync(new URL(migration, import.meta.url), "utf8"));
-      }
-      this.native.exec(
-        readFileSync(
-          new URL("../schema/attention_triggers.sql", import.meta.url),
-          "utf8",
-        ),
-      );
-    }
+  constructor(path?: string, migrate = true) {
+    this.data = d1Over(path && !migrate ? openDbFile(path) : openMigratedDb(path));
   }
 
-  prepare(sql: string): SqliteD1Statement {
-    return new SqliteD1Statement(this.native, sql);
+  get native() {
+    return this.data.native;
   }
 
-  async batch(
-    statements: SqliteD1Statement[],
-  ): Promise<Array<{ success: boolean; results: Array<Record<string, unknown>> }>> {
-    const readOnly = statements.every((statement) => statement.isReadOnly());
-    this.native.exec(readOnly ? "begin deferred" : "begin immediate");
-    try {
-      const results: Array<{
-        success: boolean;
-        results: Array<Record<string, unknown>>;
-      }> = [];
-      for (const [index, statement] of statements.entries()) {
-        if (index === this.nextBatchFailureIndex) {
-          throw new Error(`injected batch failure at statement ${index}`);
-        }
-        results.push({ success: true, results: statement.runSync() });
-        if (index === this.nextBatchObservation?.index) {
-          await this.nextBatchObservation.observe();
-        }
-      }
-      this.native.exec("commit");
-      return results;
-    } catch (error) {
-      this.native.exec("rollback");
-      throw error;
-    } finally {
-      this.nextBatchFailureIndex = null;
-      this.nextBatchObservation = null;
-    }
+  prepare(sql: string) {
+    return this.data.DB.prepare(sql);
+  }
+
+  batch(statements: D1PreparedStatement[]) {
+    return this.data.DB.batch(statements);
   }
 
   failNextBatchAt(index: number): void {
-    this.nextBatchFailureIndex = index;
+    this.data.failNextBatchAt(index);
   }
 
   observeNextBatchAfter(index: number, observe: () => Promise<void>): void {
-    this.nextBatchObservation = { index, observe };
+    this.data.observeNextBatchAfter(index, observe);
+  }
+
+  beforeFirst(match: RegExp, times: number, act: () => void | Promise<void>): void {
+    this.data.beforeFirst(match, times, act);
   }
 
   close(): void {
-    this.native.close();
+    this.data.native.close();
   }
 }
 
@@ -6328,19 +6217,8 @@ describe("account Attention contract", () => {
           await rename(call);
           // The move lands between the rename's read of the document and its
           // write, so the write misses, reads again, and tries once more.
-          const prepare = database.prepare.bind(database);
-          let moved = false;
-          database.prepare = (sql: string) => {
-            const statement = prepare(sql);
-            if (moved || !/^\s*update attention_preferences/i.test(sql)) return statement;
-            moved = true;
-            const first = statement.first.bind(statement);
-            statement.first = async <T,>() => {
-              await ok(accountRoute(database, "account-b", "PUT", PHONE, { ...registration, ownershipEpoch: 2 }));
-              return first<T>();
-            };
-            return statement;
-          };
+          database.beforeFirst(/^\s*update attention_preferences/i, 1, () =>
+            ok(accountRoute(database, "account-b", "PUT", PHONE, { ...registration, ownershipEpoch: 2 })));
           return call("PATCH", NAME, { customName: "Late name" });
         },
         status: 404,
@@ -6353,20 +6231,10 @@ describe("account Attention contract", () => {
           await rename(call);
           // The move's prune reads account A's document only after the phone
           // registered there again and got a new name, then tries to write.
-          const prepare = database.prepare.bind(database);
-          let returned = false;
-          database.prepare = (sql: string) => {
-            const statement = prepare(sql);
-            if (returned || !/^select payload_json, updated_at from attention_preferences/i.test(sql.trim())) return statement;
-            returned = true;
-            const first = statement.first.bind(statement);
-            statement.first = async <T,>() => {
-              await ok(call("PUT", PHONE, { ...registration, ownershipEpoch: 3 }));
-              await ok(call("PATCH", NAME, { customName: "Back home" }));
-              return first<T>();
-            };
-            return statement;
-          };
+          database.beforeFirst(/^\s*select payload_json, updated_at from attention_preferences/i, 1, async () => {
+            await ok(call("PUT", PHONE, { ...registration, ownershipEpoch: 3 }));
+            await ok(call("PATCH", NAME, { customName: "Back home" }));
+          });
           return accountRoute(database, "account-b", "PUT", PHONE, { ...registration, ownershipEpoch: 2 });
         },
         status: 200,

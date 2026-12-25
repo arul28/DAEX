@@ -4,7 +4,7 @@ import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
-import { sha256Hex } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
@@ -343,14 +343,6 @@ export function isLaunchJoinRequest(path: string, method: string): boolean {
   return method === "POST" && route?.action === "join" && route.rest.length === 0;
 }
 
-/** Compares two hex digests without stopping at the first difference. */
-function sameDigest(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let index = 0; index < a.length; index += 1) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return diff === 0;
-}
-
 const base64Url = (bytes: Uint8Array): string =>
   btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
@@ -486,9 +478,10 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   // What the app asked for; left out (the web and the phone send none) is
   // decided when the computer is made, from the stable image (`launchChannel`).
   const channel = readUpdateChannel(body.channel);
-  const sizeChoice: CloudLaunchSizeChoice | null = body.sizeChoice === "default" || body.sizeChoice === "capped" || body.sizeChoice === "picked"
+  // `capped`: an older ADE whose agent limits kept this launch at Small. It stays there, like a picked size.
+  const sizeChoice: CloudLaunchSizeChoice | null = body.sizeChoice === "default" || body.sizeChoice === "picked"
     ? body.sizeChoice
-    : sizeOmitted ? "default" : null;
+    : body.sizeChoice === "capped" ? "picked" : sizeOmitted ? "default" : null;
   // Continue a saved chat on the new computer: needs the chat's own lane, named by the caller.
   let continueChat: CloudServerLaunchRequest["continueChat"];
   if (body.continueChat != null) {
@@ -602,7 +595,8 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     ...(row.kind !== "machine" && row.kind !== "bot" && isMacLaunch(row) ? { os: "mac" as const } : {}),
     ...(snapshot ? { snapshot } : {}),
     createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    // A join or a Retry that never finished failed at its limit; its row did not change then.
+    updatedAt: neverJoined ? Math.max(row.updated_at, row.join_expires_at ?? 0) : retryStopped ? row.updated_at + RETRY_HOLD_MS : row.updated_at,
     expiresAt: row.expires_at,
   };
 }
@@ -865,14 +859,16 @@ async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLau
 
 /**
  * The disk this repository's setup (same account, origin and lane template)
- * grew its computer to within `CLOUD_AUTO_SIZE_MEMORY_MS`, or null. A read
- * that fails (the table not there yet) is null: the launch starts at 4 GB.
+ * grew its computer to within `CLOUD_AUTO_SIZE_MEMORY_MS`, or null. With no
+ * `setupKey` (a chat's runner, which has no lane template), the most any of
+ * its setups needed. A read that fails (the table not there yet) is null: the
+ * launch starts at 4 GB.
  */
-async function rememberedSetupDiskGb(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<number | null> {
+async function rememberedSetupDiskGb(env: CloudEnv, userId: string, origin: string, setupKey: string | null, now: number): Promise<number | null> {
   try {
     const row = await env.DB.prepare(`
-      select max(disk_gb) as disk_gb from cloud_repo_disks where user_id = ? and project_origin in (select value from json_each(?)) and setup_key = ? and recorded_at > ?
-    `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, parsed.project.origin)), setupKeyOf(parsed), now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ disk_gb: number | null }>();
+      select max(disk_gb) as disk_gb from cloud_repo_disks where user_id = ? and project_origin in (select value from json_each(?)) and (? is null or setup_key = ?) and recorded_at > ?
+    `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, origin)), setupKey, setupKey, now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ disk_gb: number | null }>();
     return typeof row?.disk_gb === "number" ? row.disk_gb : null;
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_disk_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -957,8 +953,7 @@ export async function launchAutoSizeCheck(
   if (!row || row.user_id !== computer.user_id || row.instance_id !== computer.instance_id) return { ok: false, reason: "not_launch" };
   if (row.state === "cancelled" || row.state === "retrying" || row.state === "draft") return { ok: false, reason: "not_launch" };
   const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" });
-  const choice = request?.sizeChoice ?? "picked";
-  if (choice !== "default") return { ok: false, reason: choice === "capped" ? "capped" : "picked" };
+  if (request?.sizeChoice !== "default") return { ok: false, reason: "picked" };
   // One step, once: a launch already at Medium (moved, or started there from memory), or a computer that isn't a Small.
   const small = cloudSizeForTier(CLOUD_AUTO_SIZE.from)!;
   if (
@@ -1385,8 +1380,7 @@ export async function startServerLaunch(
       // A Retry deleted the failed computer: nothing of the first attempt is
       // left to replay, so this start is a new one. It takes the size chosen
       // now (a repository that since needed Medium starts there) and the
-      // request as sent now (its size choice is what a setup move checks:
-      // an agent whose limits were lowered sends "capped").
+      // request as sent now (its size choice is what a setup move checks).
       await env.DB.prepare(`
         update cloud_launches set size_id = ?, auto_size = ?, request_json = ?, updated_at = ?
         where launch_id = ? and user_id = ? and state = 'making' and instance_id is null
@@ -1414,6 +1408,8 @@ export async function startServerLaunch(
     [CLOUD_LANE_METADATA.laneId]: parsed.lane.id,
     [CLOUD_LANE_METADATA.laneName]: parsed.lane.name,
     [CLOUD_LANE_METADATA.projectOrigin]: parsed.project.origin,
+    // Known before the computer names it: a computer that outlives its launch (a cancel's keep) still says where its lane goes on.
+    ...(parsed.lane.existingBranch ? { [CLOUD_LANE_METADATA.branch]: parsed.lane.existingBranch } : {}),
     [CLOUD_LAUNCH_METADATA.launchId]: launchId,
     ...(parsed.madeBy?.kind === "automation" ? { ade_made_by_agent: "automation" } : {}),
     ...(parsed.madeBy?.kind === "agent" ? { ade_made_by_agent: parsed.madeBy.agent } : {}),
@@ -1469,7 +1465,7 @@ export async function startServerLaunch(
   const outcome = await deps.createComputer(userId, deps.provider, {
     ...(adProof ? { adProof } : {}),
     // The disk this repository's setup needed before: no fill, restart and setup again.
-    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed, now),
+    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed.project.origin, setupKeyOf(parsed), now),
     ...(resolvedSnapshot
       ? {
         repoSnapshot: {
@@ -2235,6 +2231,8 @@ async function handleRunnerStart(
     ...(adProof ? { adProof } : {}),
     ...(isMac ? { mac: true } : {}),
     runner: { chatId: chatSessionId, projectOrigin },
+    // As for a lane: the disk this repository needed before, so its files and packages fit from the start.
+    setupDiskGb: projectOrigin ? await rememberedSetupDiskGb(env, userId, projectOrigin, null, now) : null,
     ...(resolvedSnapshot
       ? {
         repoSnapshot: {
@@ -3403,7 +3401,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   const nonce = typeof body.nonce === "string" && body.nonce.length >= 20 && body.nonce.length <= 200 ? body.nonce : null;
   if (!nonce) return fail("join_refused", JOIN_REFUSED, 403);
   const home = await readJoinHome(env, launchId);
-  if (!home?.row.join_hash || !sameDigest(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  if (!home?.row.join_hash || !constantTimeEqual(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
   const { table, idColumn, row } = home;
   const { now } = deps;
   // The create's answer was lost and no adoption (the minute tick, or a retried start) linked the computer yet: its code is right, its window not open.

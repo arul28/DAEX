@@ -373,8 +373,10 @@ a **warning**:
 | `ade-ui/no-legacy-brand-name` | The word `ADE` in user-facing copy in `.tsx` | `BRAND` from `shared/brand.ts` (see `docs/brand/README.md`) |
 
 CI runs `npm run lint:ci` (`apps/desktop/scripts/lint-ratchet.mjs`) in the
-`lint-desktop` job (`.github/workflows/ci.yml`). The script lints once and fails on any error, as
-`npm run lint` does. It also compares each file's count for each `ade-ui/*`
+`lint-desktop` job (`.github/workflows/ci.yml`). The script runs oxlint on the
+rules in `apps/desktop/lint.config.mjs` and fails on any error. `npm run lint`
+runs the same rules on ESLint, which is much slower and needs about 4 GB. The
+script also compares each file's count for each `ade-ui/*`
 rule against `apps/desktop/lint-baseline.json` and **fails if any count goes
 up**, including for a file that had no violations before. When counts go down,
 the script prints a reminder to lock in the lower numbers:
@@ -385,6 +387,11 @@ npm run lint:ci                # what CI runs; add -- --warnings to list every w
 npm run lint:baseline          # rewrite lint-baseline.json after fixing violations
 npm run test:lint-tooling      # rule + ratchet unit tests (node --test)
 ```
+
+An `eslint-disable` comment does not lower a file's `ade-ui/*` count, and an
+`oxlint-disable` comment is an error. To add a rule from another plugin, map it
+in `apps/desktop/eslint-rules/to-oxlint.mjs` and add a probe to
+`scripts/lint-ratchet.test.mjs`, which checks that oxlint and ESLint agree.
 
 Run `lint:baseline` when you fix violations, and commit the smaller baseline.
 Never raise the baseline to get a feature through CI. The only exception is a

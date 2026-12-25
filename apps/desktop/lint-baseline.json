@@ -344,6 +344,9 @@
     "apps/desktop/src/main/services/git/git.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/github/desktopGithubService.ts": {
+      "ade-ui/no-cross-app-relative-import": 2
+    },
     "apps/desktop/src/main/services/github/githubGhAccountSync.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
@@ -354,7 +357,7 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/github/githubService.ts": {
-      "ade-ui/no-cross-app-relative-import": 3
+      "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/github/githubSessionEnv.ts": {
       "ade-ui/no-cross-app-relative-import": 1
@@ -457,9 +460,6 @@
     "apps/desktop/src/main/services/passwords/passwordsDomain.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/power/index.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/power/machinePowerBrainBridge.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -509,9 +509,6 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/providerAccounts/signOutProviderAccount.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/proxy/proxyEnv.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/prs/prService.ts": {
@@ -618,9 +615,6 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/sync/syncPairingStore.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/sync/syncPeerService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/sync/syncPinStore.ts": {
@@ -815,9 +809,6 @@
     "apps/desktop/src/renderer/components/lanes/useLaneTemplateSetupChat.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/onboarding/FirstRunAgentRail.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 2
-    },
     "apps/desktop/src/renderer/components/projects/MergeWorktreeProjectDialog.tsx": {
       "ade-ui/no-fixed-overlay": 2,
       "ade-ui/no-raw-z-index": 2
@@ -899,9 +890,6 @@
       "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/settings/useChatConfigToggle.ts": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/terminals/CliAgentPane.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/terminals/SessionSnoozeControl.tsx": {

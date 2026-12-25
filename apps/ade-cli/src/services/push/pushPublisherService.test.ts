@@ -918,6 +918,11 @@ describe("createPushPublisherService flush", () => {
     emit({ sessionId: "s-1", timestamp: "", event: { type: "text", text: "again", turnId: "t-2" } });
     await vi.advanceTimersByTimeAsync(5_000);
     expect(publishedPhases().at(-1)).toBe("running");
+    // One long tool can say nothing for hours, and the turn still runs.
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+    const [silent] = (await publisher.getMachineAttentionSnapshot()).items;
+    expect(silent).toMatchObject({ phase: "running" });
+    expect(Date.parse(silent!.expiresAt!)).toBeGreaterThan(Date.now());
     work.turnActive = false;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(publishedPhases().at(-1)).toBe("completed");

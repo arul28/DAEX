@@ -67,6 +67,43 @@ daex screen open Calculator --machine "MacBook Pro"
 Ids are only for `devices use`. `--device` on `daex apple` / `daex android`
 still names one of the lane's simulators or emulators.
 
+### Where iPhone, Android and Mac app work runs: the person's pick
+
+One card asks it, "Where should iPhone work run?", and the answer covers
+building, running and testing (`shared/devicePicks.ts`,
+`main/services/devicePicks/`). Android and Mac apps have the same card.
+
+- **Who picks.** Only a person: on the card, on the small line's Change, by
+  switching a tool to another computer in the app, or by typing the answer
+  while the card is open (a typed yes counts for the price the card shows).
+  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"]`.
+- **How far it reaches.** This chat, this lane, this project or everywhere;
+  the nearest one wins. The default is the lane, and the chat for Mac apps. A
+  helper follows the chat that started it. Kept in the chat's file, in the
+  project's `apple_plan_preferences` (`sim_target`, `android_target`,
+  `mac_target`) and in the account setting `device-pick:<kind>`. A pick for one
+  chat stays behind when the chat moves to another computer: it asks again there.
+- **What it holds.** The card blocks that one kind of work, never the chat or
+  the text box. Every agent command that starts the work goes through
+  `picks.authorize`: one aimed at another place is refused
+  (`device_pick_elsewhere`), also with `--machine`. It stays open after the
+  turn ends or stops, and the late answer starts the agent's next turn (after
+  a Stop it waits for the person's next message).
+- **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
+  the person pressed Change. Restarts and lower prices don't ask. Closing the
+  card is not a No; only No is, and it holds until the person writes again.
+- **When it doesn't ask.** An automation, an always-allowed cloud computer, or
+  work on the chat's own computer with nothing picked.
+- **The small line.** "iPhone work runs on Mac Studio · your pick for this
+  lane · Change" (`ade_card` variant `device_pick`), one per kind, only when
+  there was another place to run. "Switch now" moves the chat and tells the
+  agent; "Use next time" saves the pick and lets this run finish. Panel:
+  `chat.getDevicePick` / `chat.setDevicePick`, on the desktop, the web client
+  and the iPhone.
+
+Not held: a plain `daex shell start --machine` that runs a build by hand, and
+App Control on another Windows or Linux computer.
+
 ### Your code there
 
 | Flag | Means |
@@ -121,7 +158,7 @@ it. `daex devices` lists it only when the account has it; otherwise
 `devices use ios@cloud` says why: not on this account yet
 (`ADE_CLOUD_IPHONE_UNAVAILABLE`), or this machine's DAEX predates it (1.2.131).
 It spends DAEX Cloud credits while on and turns off when idle; a Mac of the
-person's spends none, and `here` stays the default on a Mac. Agent guidance is
+person's spends none, and `here` stays the default on a Mac with nothing picked. Agent guidance is
 in the `daex-apple` skill.
 
 ## Rules for anything new

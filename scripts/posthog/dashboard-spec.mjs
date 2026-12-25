@@ -1241,7 +1241,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "daex-voice-server-outcomes",
           "DAEX Voice server mint & refusal outcomes",
-          "Server-side POST /voice/session and /voice/usage events from account-directory split by result and closed refusal reason (caps, plan gate, upstream errors). Refusals are deduplicated to one per account, route, reason, and hour.",
+          "Server-side POST /voice/session and /voice/usage events, plus refused /voice/webrtc connects, from account-directory split by result and closed refusal reason (caps, plan gate, upstream errors). Refusals are deduplicated to one per account, route, reason, and hour.",
           trends({
             series: [eventNode(EVENTS.DAEX_VOICE, "Voice server requests")],
             breakdowns: [PROPERTIES.RESULT, PROPERTIES.REASON],

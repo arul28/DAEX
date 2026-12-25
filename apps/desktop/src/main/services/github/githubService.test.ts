@@ -62,9 +62,9 @@ vi.mock("../git/git", async (importOriginal) => ({
 // Replace global fetch
 vi.stubGlobal("fetch", mockFetch);
 
+import { createDesktopGithubService } from "./desktopGithubService";
 import {
   GITHUB_API_BODY_TIMEOUT_MS,
-  createGithubService,
   fetchAdeLatestRelease,
 } from "./githubService";
 import { expectedErrorKind } from "../../../shared/expectedError";
@@ -207,7 +207,7 @@ function makeService(options: {
   getAccountDirectoryBaseUrl?: () => string | null;
   onAppUserAuthChanged?: () => void;
 } = {}) {
-  return createGithubService({
+  return createDesktopGithubService({
     logger: makeLogger(),
     projectRoot: "/tmp/test-project",
     appDataDir: "/tmp/test-appdata",

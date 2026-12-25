@@ -11,6 +11,7 @@ import {
   type CdpBoxModelResponse,
   type FrameTransform,
 } from "../shared/cdpFrameTransform";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Hit-testing a point in an ADE browser tab, and the inspect overlay's reach
@@ -91,10 +92,6 @@ const ROOT_SESSION = "";
 
 function finiteOrZero(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function roundedPoint(point: BrowserViewportPoint): BrowserViewportPoint {

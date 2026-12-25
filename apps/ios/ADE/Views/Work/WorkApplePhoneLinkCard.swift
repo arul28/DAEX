@@ -76,7 +76,7 @@ struct WorkApplePhoneLink: Hashable {
     default:
       return nil
     }
-    self.expiresAt = expiresAt.flatMap(Self.date)
+    self.expiresAt = workParsedDate(expiresAt)
     let device = machineDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     self.machineKey = device.isEmpty ? nil : HiddenMachineStore.fleetKey(deviceId: device)
     self.version = Self.sanitizeVersion(version)
@@ -92,12 +92,6 @@ struct WorkApplePhoneLink: Hashable {
       machineDeviceId: raw["machineDeviceId"] as? String,
       version: raw["version"] as? String
     )
-  }
-
-  private static func date(_ text: String) -> Date? {
-    let precise = ISO8601DateFormatter()
-    precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return precise.date(from: text) ?? ISO8601DateFormatter().date(from: text)
   }
 }
 

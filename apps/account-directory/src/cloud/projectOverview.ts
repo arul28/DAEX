@@ -1,8 +1,11 @@
 import {
+  CLOUD_LANE_MAX_PRS,
   CLOUD_OVERVIEW_MAX_LANES,
   type CloudComputerState,
   type CloudComputerTruth,
+  type CloudGitSummary,
   type CloudLaneOverview,
+  type CloudLanePr,
   type CloudProjectOverview,
 } from "./contract";
 import { listSavedChats } from "./chats";
@@ -20,9 +23,10 @@ import type { CloudEnv, ComputerRow } from "./store";
  * `GET /cloud/projects/overview?origin=`: one project's whole ADE Cloud view
  * with no computer awake, for the web, the phone and a desktop with no
  * computer. One fixed set of indexed reads (computers, lanes without a
- * computer, the first page of chats, sessions and Git summaries); no
- * provider call and no call per row, so it never wakes anything and costs
- * the same for one lane or two hundred. A computer's state comes from the
+ * computer, the first page of chats, sessions and Git summaries, then the
+ * pull requests the account knows of those lanes); no provider call and no
+ * call per row, so it never wakes anything and costs the same for one lane
+ * or two hundred. A computer's state comes from the
  * server's own row, the truth every client reads.
  */
 
@@ -80,6 +84,73 @@ type LaneKeptRow = {
   former_machine_key: string | null;
   created_at: number;
 };
+
+/** `github.com/owner/name` as its two parts; null for any other address. */
+function githubRepoOf(address: string): { owner: string; name: string } | null {
+  const [, owner, name] = /^github\.com\/([^/]+)\/([^/]+)$/i.exec(address) ?? [];
+  return owner && name ? { owner, name } : null;
+}
+
+/** A pull request the account knows without the computer's own words for it. */
+const barePr = (repo: { owner: string; name: string }, number: number, known: Partial<CloudLanePr>): CloudLanePr => ({
+  number, title: null, state: null, repoOwner: repo.owner, repoName: repo.name, headBranch: null, baseBranch: null, headRepoFullName: null, updatedAt: null, ...known,
+});
+
+const samePr = (a: CloudLanePr, b: CloudLanePr): boolean =>
+  a.number === b.number && a.repoOwner.toLowerCase() === b.repoOwner.toLowerCase() && a.repoName.toLowerCase() === b.repoName.toLowerCase();
+
+/** The row of the lane's own machine, else the first (both callers list newest first). */
+const ofLane = <T>(lane: CloudLaneOverview, rows: readonly T[], idsOf: (row: T) => { laneId: string; machineKey: string }): T | undefined => {
+  const mine = rows.filter((row) => idsOf(row).laneId === lane.laneId);
+  return mine.find((row) => idsOf(row).machineKey.toLowerCase() === lane.machineKey?.toLowerCase()) ?? mine[0];
+};
+
+type TaskPrRow = { launch_id: string; repo: string; branch: string | null; pr_number: number; pr_state: CloudLanePr["state"]; pr_closed_at: number | null };
+type IndexPrRow = { lane_id: string; machine_key: string; project_key: string | null; pr_number: number };
+
+/**
+ * Each lane's pull requests, best source first:
+ * 1. The Git summary its computer saved: title, branches and chat links.
+ * 2. The lane's Upstream task. The server finds a pull request from a fork
+ *    itself, and hears of a merge while the computer sleeps.
+ * 3. The number in the account's lane index, only for a lane whose summary
+ *    has no list: its computer sleeps since before it could save one.
+ * Two indexed reads, in one round trip.
+ */
+async function withPrs(env: Pick<CloudEnv, "DB">, userId: string, origin: string, lanes: readonly CloudLaneOverview[], git: readonly CloudGitSummary[], ofProject: (raw: string) => boolean): Promise<CloudLaneOverview[]> {
+  if (!lanes.length) return [];
+  const savedOf = new Map(lanes.map((lane) => [lane.laneId, ofLane(lane, git, (row) => row)?.prs]));
+  const [taskResult, indexResult] = await env.DB.batch([
+    env.DB.prepare("select launch_id, repo, branch, pr_number, pr_state, pr_closed_at from cloud_upstream_tasks where user_id = ? and launch_id in (select value from json_each(?)) and pr_number is not null")
+      .bind(userId, JSON.stringify(lanes.map((lane) => lane.laneId))),
+    env.DB.prepare("select lane_id, machine_key, project_key, pr_number from account_lane_index where user_id = ? and lane_id in (select value from json_each(?)) and pr_number is not null order by updated_at desc")
+      .bind(userId, JSON.stringify(lanes.filter((lane) => !savedOf.get(lane.laneId)).map((lane) => lane.laneId))),
+  ]);
+  const tasks = new Map(((taskResult?.results ?? []) as TaskPrRow[]).map((row) => [row.launch_id, row]));
+  const indexed = ((indexResult?.results ?? []) as IndexPrRow[]).filter((row) => row.project_key == null || ofProject(row.project_key));
+
+  return lanes.map((lane) => {
+    const prs = [...savedOf.get(lane.laneId) ?? []];
+    const task = tasks.get(lane.laneId);
+    const taskRepo = task ? githubRepoOf(`github.com/${task.repo}`) : null;
+    if (task && taskRepo) {
+      const pull = barePr(taskRepo, task.pr_number, { state: task.pr_state ?? "open", headBranch: task.branch, updatedAt: task.pr_closed_at });
+      const known = prs.findIndex((pr) => samePr(pr, pull));
+      // First, so the cap only ever costs the oldest of a full saved list, never the task's own.
+      if (known < 0) prs.unshift(pull);
+      // A merge is final, so it is the newer word whenever the computer saved another state.
+      else if (pull.state === "merged") prs[known] = { ...prs[known]!, state: "merged" };
+    }
+    const entry = ofLane(lane, indexed, (row) => ({ laneId: row.lane_id, machineKey: row.machine_key }));
+    const entryRepo = entry ? githubRepoOf(entry.project_key ?? origin) : null;
+    if (entry && entryRepo) {
+      // The computer reported `prState` for this same pull request.
+      const pull = barePr(entryRepo, entry.pr_number, { state: lane.prState });
+      if (!prs.some((pr) => samePr(pr, pull))) prs.push(pull);
+    }
+    return { ...lane, prs: prs.slice(0, CLOUD_LANE_MAX_PRS) };
+  });
+}
 
 export async function handleProjectOverview(url: URL, env: CloudEnv, userId: string, now: number, request?: Request): Promise<Response> {
   const origin = projectKeyOf(url.searchParams.get("origin"));
@@ -210,7 +281,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
 
   const stableOverview = {
     origin,
-    lanes: lanes.slice(0, CLOUD_OVERVIEW_MAX_LANES),
+    lanes: await withPrs(env, userId, origin, lanes.slice(0, CLOUD_OVERVIEW_MAX_LANES), git, ofProject),
     truncated: lanes.length > CLOUD_OVERVIEW_MAX_LANES,
     chats: chats.chats,
     nextChatCursor: chats.nextCursor,

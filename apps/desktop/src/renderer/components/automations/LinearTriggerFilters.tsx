@@ -25,7 +25,7 @@ export function LinearTriggerFilters({
             className="underline decoration-dotted underline-offset-2 hover:text-fg"
             onClick={() => navigate(settingsRouteFor("integrations.linear"))}
           >
-            Settings → Linear → {BRAND.NAME} agent
+            Settings → Integrations → Linear
           </button>
           .
         </p>

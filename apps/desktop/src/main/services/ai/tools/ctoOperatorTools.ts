@@ -1320,7 +1320,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   /**
    * `machine: "cloud"`: one new ADE Cloud computer for one new lane, through
    * the home brain's `cloud.lane_launch` under this CTO chat's identity, so
-   * the approval card (or the agent limits, unattended) decides. Returns as
+   * the approval card (or a saved always-allow rule) decides. Returns as
    * soon as the launch starts; the computer, the clone and the chat follow.
    */
   const startCloudLane = async (launch: Record<string, unknown>, size: CloudTierId | undefined, project?: string | null) => {
@@ -4889,7 +4889,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       try {
         const result = await deps.reactToMessage({ emoji });
         if (!result.reacted) return { success: false, error: result.note ?? "Not done." };
-        return { success: true, reacted: true, ...(ctoReactionEndsTurn(emoji) ? { note: QUIET_END_NOTE } : {}) };
+        return { success: true, reacted: true, ...(ctoReactionEndsTurn(emoji) ? { note: result.note ?? QUIET_END_NOTE } : {}) };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }

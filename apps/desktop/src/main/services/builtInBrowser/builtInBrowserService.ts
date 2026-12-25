@@ -442,6 +442,8 @@ const HIDDEN_TAB_RETRY_DELAYS_MS = [100, 200, 300, 400] as const;
 const HIDDEN_TAB_REPARK_SETTLE_MS = 50;
 /** Width the blank check downsizes a capture to (a full 2x bitmap is ~16 MB). */
 const BLANK_CHECK_WIDTH = 64;
+const EPHEMERAL_IMAGE_MAX_WIDTH = 1_024;
+const EPHEMERAL_IMAGE_JPEG_QUALITY = 72;
 
 /** The isolated world `scroll` checks its container from (shares the DOM, not the page's globals). */
 const BUILT_IN_BROWSER_SCROLL_WORLD_ID = 1_071_151;
@@ -1174,6 +1176,14 @@ export function isBuiltInBrowserCaptureUnavailableError(
   // error that crossed a module or process boundary is still this error.
   return error instanceof BuiltInBrowserCaptureUnavailableError
     || (error instanceof Error && error.name === "BuiltInBrowserCaptureUnavailableError");
+}
+
+/** What an `ephemeral` observation carries: enough to see the page, a fraction of the PNG. */
+function smallJpegDataUrl(image: Electron.NativeImage): string {
+  const scaled = image.getSize().width > EPHEMERAL_IMAGE_MAX_WIDTH
+    ? image.resize({ width: EPHEMERAL_IMAGE_MAX_WIDTH, quality: "good" })
+    : image;
+  return `data:image/jpeg;base64,${scaled.toJPEG(EPHEMERAL_IMAGE_JPEG_QUALITY).toString("base64")}`;
 }
 
 /**
@@ -8572,7 +8582,7 @@ function createBuiltInBrowserWindowService(args: {
     // or hidden, has no compositor surface, and both capture paths below time
     // out against it.
     return withCaptureSurface(tab, async () => {
-      const shot = await captureTabScreenshot(tab);
+      const { shot } = await captureTabScreenshot(tab);
       const metrics = await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
       const geom = webGeometry(
         {
@@ -8597,7 +8607,7 @@ function createBuiltInBrowserWindowService(args: {
    * drawing and retry, on wall-clock backoff, up to `HIDDEN_TAB_PAINT_BUDGET_MS`.
    * The hold's release returns it to not drawing (`stopDetachedTabDrawing`).
    */
-  const captureTabScreenshot = async (tab: BrowserTabState): Promise<BuiltInBrowserScreenshot> => {
+  const captureTabScreenshot = async (tab: BrowserTabState): Promise<CapturedPixels> => {
     await tabCapabilities.settleEmulation(tab);
     const nowMs = Date.now();
     const recentTransition = (nowMs - tabCapabilities.lastEmulationChangedAtMs(tab) < RECENT_VIEWPORT_TRANSITION_MS)
@@ -8606,7 +8616,7 @@ function createBuiltInBrowserWindowService(args: {
       await waitForObservationPaint(tab);
       await tabCapabilities.settleEmulation(tab);
     }
-    if (!captureHoldStartedHidden.has(tab.id)) return (await captureTabPixels(tab)).shot;
+    if (!captureHoldStartedHidden.has(tab.id)) return await captureTabPixels(tab);
     const deadline = Date.now() + HIDDEN_TAB_PAINT_BUDGET_MS;
     if (!captureHoldWarmed.has(tab.id)) await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
     let pixels = await captureTabPixels(tab);
@@ -8624,7 +8634,7 @@ function createBuiltInBrowserWindowService(args: {
     if (blank) {
       logger()?.info("built_in_browser.hidden_tab_capture_blank", { tabId: tab.id, windowOnScreen: hostWindowIsOnScreen() });
     }
-    return blank ? { ...pixels.shot, warning: hiddenTabBlankCaptureWarning(tab) } : pixels.shot;
+    return blank ? { ...pixels, shot: { ...pixels.shot, warning: hiddenTabBlankCaptureWarning(tab) } } : pixels;
   };
 
   /**
@@ -8635,7 +8645,7 @@ function createBuiltInBrowserWindowService(args: {
     `The screenshot is blank: tab ${tab.id} is hidden (opened with --no-panel, or not shown in the browser pane), `
     + `and it painted nothing in the ${Math.round(HIDDEN_TAB_PAINT_BUDGET_MS / 1000)} s ${BRAND.NAME} drew it for this capture. `
     + `A slow app may still be starting. `
-    + `${standIn.supported ? "Show" : `Keep the ${BRAND.NAME} window on screen, or show`} the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
+    + `${standIn.supported ? "Show" : `Keep the ${BRAND.NAME} window on screen, or show`} the tab with \`${BRAND.CLI} browser switch --tab ${tab.id} --panel\`, then capture again.`;
 
   /**
    * Emulating tabs go through CDP first: `capturePage` reads the view's
@@ -8702,7 +8712,7 @@ function createBuiltInBrowserWindowService(args: {
         surfacedTabIds.delete(tab.id);
         const detail = (cdpError instanceof Error ? cdpError.message : String(cdpError)).replace(/\.+$/, "");
         const hiddenHint = !tabIsAttendedOnScreen(tab.id)
-          ? `. Tab ${tab.id} is hidden or detached (not shown on screen in the browser pane); reveal it with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or keep the ${BRAND.NAME} window on screen) and retry.`
+          ? `. Tab ${tab.id} is hidden or detached (not shown on screen in the browser pane); reveal it with \`${BRAND.CLI} browser switch --tab ${tab.id} --panel\` (or keep the ${BRAND.NAME} window on screen) and retry.`
           : "";
         throw new BuiltInBrowserCaptureUnavailableError(
           `Browser screenshot is unavailable for tab ${tab.id}: ${detail}${hiddenHint}`,
@@ -8741,7 +8751,8 @@ function createBuiltInBrowserWindowService(args: {
       let unavailable: string | null = null;
       if (capture) {
         try {
-          shot = await captureTabScreenshot(tab);
+          const pixels = await captureTabScreenshot(tab);
+          shot = input.ephemeral ? { ...pixels.shot, dataUrl: smallJpegDataUrl(pixels.image) } : pixels.shot;
         } catch (error) {
           // A DOM observation with no image is still useful to an agent, and a
           // wait or action whose follow-up observation cannot capture has still
@@ -8754,7 +8765,7 @@ function createBuiltInBrowserWindowService(args: {
           });
         }
       }
-      const effectTracker = actionEffectTrackers.get(tab)?.tracker ?? null;
+      const effectTracker = input.ephemeral ? null : actionEffectTrackers.get(tab)?.tracker ?? null;
       const domRead = input.includeDom === false
         ? { snapshot: null, viewportMetrics: null, pageGuard: undefined }
         : await readDomSnapshotWithMetrics(tab.webContents, input, effectTracker, wantsBatchGuard).catch((error) => {
@@ -8768,7 +8779,7 @@ function createBuiltInBrowserWindowService(args: {
       if (!shot && !snapshot && input.includeDom !== false) throw new Error("Browser DOM unavailable: no snapshot returned.");
       // No base screenshot means no surface; the map capture would only spend
       // another timeout learning the same thing.
-      const mapShot = input.includeElementMap && snapshot && shot
+      const mapShot = input.includeElementMap && !input.ephemeral && snapshot && shot
         ? await captureElementMapScreenshot(tab.webContents, snapshot).catch((error) => {
             logger()?.debug("built_in_browser.observe_element_map_failed", {
               err: error instanceof Error ? error.message : String(error),
@@ -8806,7 +8817,7 @@ function createBuiltInBrowserWindowService(args: {
       ? validatePageGuardValue(input, domPageGuard, before)
       : await readPageGuard(tab, input, before);
     if (guard) Object.assign(observation, { batchGuard: guard });
-    touchSession(sessionEntry, { lastObservationId: observation.id });
+    touchSession(sessionEntry, input.ephemeral ? {} : { lastObservationId: observation.id });
     return observation;
   }
 
@@ -10905,11 +10916,11 @@ function createBuiltInBrowserWindowService(args: {
     // DOM handles resolvable, and readers that look for `filePath` (proof, the
     // Work-tools frame list) skip it rather than filing a missing file.
     const image = screenshot ? decodeDataUrl(screenshot.dataUrl) : null;
-    const filePath = image ? path.join(dir, `${id}.png`) : null;
+    const filePath = image && !input.ephemeral ? path.join(dir, `${id}.png`) : null;
     if (image && filePath) await writeFileEnsuringDir(filePath, image.buffer);
     // Agents read these paths; they use forward slashes on every OS.
     const relativePath = filePath ? normalizeRelative(path.relative(observationRelativeBasePath, filePath)) : null;
-    const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
+    const domWithHandles = dom && !input.ephemeral ? applyObservationHandles(dom, id) : dom;
     let elementMap: BuiltInBrowserObservationElementMap | null = null;
     if (elementMapScreenshot) {
       const elementMapImage = decodeDataUrl(elementMapScreenshot.dataUrl);
@@ -10933,18 +10944,22 @@ function createBuiltInBrowserWindowService(args: {
       width: dom?.viewport.width ?? (isRecord(metrics) ? metrics.width : undefined),
       zoomFactor: tabZoomFactor(tab),
     }, screenshot?.width);
-    if (typeof geom.screenshotScale === "number" && geom.screenshotScale > 0) {
-      lastScreenshotScaleByTab.set(tab, geom.screenshotScale);
-    }
-    const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
-    void pruneObservationCacheRoot(
-      path.join(observationRootPath!, sanitizeObservationPathSegment(args.collection.key)),
-      DEFAULT_OBSERVATION_MAX_AGE_MS,
-    ).catch((error) => {
-      logger()?.debug("built_in_browser.observation_stale_prune_failed", {
-        err: error instanceof Error ? error.message : String(error),
+    let cleanup: BuiltInBrowserObservation["cleanup"] = { keepCount, keptCount: 0, deletedCount: 0 };
+    if (!input.ephemeral) {
+      if (typeof geom.screenshotScale === "number" && geom.screenshotScale > 0) {
+        lastScreenshotScaleByTab.set(tab, geom.screenshotScale);
+      }
+      const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
+      cleanup = { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount };
+      void pruneObservationCacheRoot(
+        path.join(observationRootPath!, sanitizeObservationPathSegment(args.collection.key)),
+        DEFAULT_OBSERVATION_MAX_AGE_MS,
+      ).catch((error) => {
+        logger()?.debug("built_in_browser.observation_stale_prune_failed", {
+          err: error instanceof Error ? error.message : String(error),
+        });
       });
-    });
+    }
     const observation: BuiltInBrowserObservation = {
       ...geom,
       ...(screenshot && "screenshotScale" in screenshot && screenshot.screenshotScale ? { screenshotScale: screenshot.screenshotScale } : {}),
@@ -10969,12 +10984,9 @@ function createBuiltInBrowserWindowService(args: {
       ...(diagnostics ? { diagnostics } : {}),
       ownerLaneId: tab.ownerLaneId,
       ownerChatSessionId: tab.ownerChatSessionId,
-      cleanup: {
-        keepCount,
-        keptCount: pruned.keptCount + 1,
-        deletedCount: pruned.deletedCount,
-      },
+      cleanup,
     };
+    if (input.ephemeral) return observation;
     await writeFileEnsuringDir(jsonPath, `${JSON.stringify(observation)}\n`);
     let tabCache = recentObservationsByTab.get(tab.id);
     if (!tabCache) {

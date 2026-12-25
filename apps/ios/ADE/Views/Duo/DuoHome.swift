@@ -49,7 +49,7 @@ private extension HubChatRowPresentation {
 
 /// Count the loaded rows in one pass. A raised hand also appears in Needs
 /// you, but counts only once in All. Only the selected list needs sorting.
-private func duoAgentCounts(from presentations: [HubProjectPresentation]) -> [HubRosterFilter: Int] {
+func duoAgentCounts(from presentations: [HubProjectPresentation]) -> [HubRosterFilter: Int] {
   var counts: [HubRosterFilter: Int] = [:]
   for presentation in presentations {
     for lane in presentation.lanes {
@@ -230,7 +230,7 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
   // are awake (nothing is woken to ask).
   let instances = syncService.cloudServerInstances
   let awake = instances.filter { $0.isAwake || $0.isComingUp }.count
-  if !focusedIsCloud, hasCloud || AccountService.shared.isSignedIn {
+  if !focusedIsCloud, hasCloud || AccountService.shared.showsSignedIn {
     let word: String
     let tone: ADEKitTone
     if cloud.live, let state = cloud.state {
@@ -291,7 +291,6 @@ private func duoMachineFleetStateWord(_ state: MachineFleet.MachineState) -> Str
   case .connecting: return "Connecting"
   case .offline: return "Offline"
   case .paused: return "Paused"
-  case .inactive: return "Inactive"
   case .needsUpdate: return "Needs update"
   case .needsAttention: return "Needs attention"
   }
@@ -302,7 +301,7 @@ private func duoMachineFleetStateTone(_ state: MachineFleet.MachineState) -> ADE
   case .live: return .ok
   case .connecting, .needsUpdate: return .warn
   case .offline, .needsAttention: return .crit
-  case .paused, .inactive: return .neutral
+  case .paused: return .neutral
   }
 }
 
@@ -325,83 +324,93 @@ private func duoMachineFleetStateTone(_ state: MachineFleet.MachineState) -> ADE
 ///   rail's capsule the agent list and the composer run to the screen's edge.
 /// - Held upright, or on an iPad, there is no edge bar: the projects page's
 ///   top bar holds the whole header.
-/// - Folded laptop it is one stack: the projects on the top half, the
-///   agents and the composer on the bottom half.
+/// - Folded laptop the same two pages are the halves: the projects on the
+///   top one, the agents and the composer on the bottom one.
 ///
 /// The Hub is above every project: it never shows the app tabs. Nothing
 /// scrolls the right page (or the bottom half) but the agent list itself.
-struct DuoHomeWide<Title: View, Projects: View, Composer: View, ChatsDestination: View>: View {
+struct DuoHomeWide<Title: View, Projects: View, Composer: View>: View {
   /// The Hub's project presentations, which the agent list files by status.
   let presentations: [HubProjectPresentation]
+  /// Agents by status across `presentations` (`duoAgentCounts`).
+  let counts: [HubRosterFilter: Int]
   let actions: HubToolbarActions
   /// Whether there is anything to list yet: the machine is attached, or the
   /// Hub still holds its last roster. Otherwise the page says it is
   /// connecting rather than "nothing needs you".
   var showsOverview = true
-  let onOpenAgent: (DuoNeedsYouItem) -> Void
-  /// Pushes the Chats list on the projects page.
+  /// The Hub looked for agents at least once: only then is an empty list one.
+  var isLoaded = true
+  /// Activity is open: it takes the right page.
+  let activityPresented: Bool
+  @Binding var agentFilter: HubRosterFilter
+  /// Chats replaces the pages.
   @Binding var chatsPresented: Bool
-  /// The agent list's status. Needs you until the user picks another.
-  var initialAgentFilter: HubRosterFilter = .needsYou
+  /// What is open in Chats, the Hub's in every shape of the display.
+  let scoutsPlace: ScoutsPlace
+  let onOpenAgent: (DuoNeedsYouItem) -> Void
+  var onWarmAgents: ([DuoNeedsYouItem], TaskPriority) -> Void = { _, _ in }
 
   @ViewBuilder var title: () -> Title
   @ViewBuilder var projects: () -> Projects
   @ViewBuilder var composer: () -> Composer
-  @ViewBuilder var chatsDestination: () -> ChatsDestination
 
   @Environment(\.duoLayout) private var duo
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-  @State private var agentFilter: HubRosterFilter?
+  private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
   /// The software keyboard is up. Held like a laptop it covers the whole
   /// lower page, where the agents and the composer sit.
   @State private var keyboardUp = false
 
-  private var filter: HubRosterFilter { agentFilter ?? initialAgentFilter }
-
-  private var filterBinding: Binding<HubRosterFilter> {
-    Binding(get: { filter }, set: { agentFilter = $0 })
-  }
+  private var isStacked: Bool { duo.fold.isStacked }
+  /// Held like a laptop with the keyboard up, only the composer is left above
+  /// it. The rest comes back when the keyboard goes down.
+  private var composerOnly: Bool { isStacked && keyboardUp }
+  /// Flat or like a book, the right page shows Activity itself, so the
+  /// app-wide Activity column (or sheet) stays away.
+  private var hostsActivity: Bool { !isStacked && !chatsPresented }
 
   var body: some View {
     Group {
-      if duo.fold.isStacked {
-        stackedLayout
+      if chatsPresented {
+        // Chats replaces both pages with its own two columns (the list and the
+        // chat, like Work); its Home button comes back here.
+        ScoutsRoot(onClose: { chatsPresented = false }, place: scoutsPlace)
       } else {
-        pagesLayout
+        homePages
       }
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-  }
-
-  // MARK: Two pages
-
-  /// Chats replaces both pages with its own two columns (the list and the
-  /// chat, like Work); its Home button comes back here.
-  @ViewBuilder
-  private var pagesLayout: some View {
-    Group {
-      if chatsPresented {
-        ScoutsRoot(onClose: { chatsPresented = false })
-      } else {
-        projectPages
-      }
-    }
-    // The right page shows Activity itself, so the app-wide Activity column
-    // (or sheet) stays away while these pages are up.
-    .onAppear { DuoShellChrome.shared.setHubHostsActivity(true) }
+    .onChange(of: hostsActivity, initial: true) { _, hosts in DuoShellChrome.shared.setHubHostsActivity(hosts) }
     .onDisappear { DuoShellChrome.shared.setHubHostsActivity(false) }
+    .hubReadsSoftwareKeyboard($keyboardUp)
   }
+
+  // MARK: The pages
 
   /// Held landscape the header lives in the pages' bars (the right page's is
-  /// the edge bar). Held upright and on an iPad it is the phone's header row,
-  /// across the top of both pages, and the pages' own bars stay hidden.
-  private var projectPages: some View {
+  /// the edge bar). Held upright, folded like a laptop and on an iPad it is the
+  /// phone's header row, across the top of both pages, and the pages' own bars
+  /// stay hidden. The pages are the same two in every pose, so a fold or a turn
+  /// moves them and keeps their scroll and the draft.
+  private var homePages: some View {
     VStack(spacing: 0) {
       if !duo.hasEdgeBar {
         headerRow
       }
-      pages
+      DuoTwoPages(
+        flatShare: duo.isLandscape ? 0.54 : 0.47, sideBySideWhenUpright: true, collapseTop: composerOnly
+      ) {
+        projectsPage
+      } second: {
+        if activityPresented, hostsActivity {
+          // Activity takes the right page; the projects page stays as it is.
+          // Its own stack, so its close and filter are this page's rail.
+          ActivityDrawerSheet(onCloseInspector: { syncService.attentionDrawerPresented = false })
+            .environmentObject(syncService.attentionDrawer)
+        } else {
+          agentsStack
+        }
+      }
     }
   }
 
@@ -414,49 +423,33 @@ struct DuoHomeWide<Title: View, Projects: View, Composer: View, ChatsDestination
       .overlay(alignment: .bottom) { Divider() }
   }
 
-  private var pages: some View {
-    DuoTwoPages(flatShare: duo.isLandscape ? 0.54 : 0.47, sideBySideWhenUpright: true) {
-      NavigationStack {
-        projects()
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-          // The left page ends at the seam; the trailing inset iOS reports
-          // here is the edge bar's (and, folded, the hinge's), not this page's.
-          .duoLeadingColumnContent()
-          .background(ADEColor.pageBackground.ignoresSafeArea())
-          .navigationBarTitleDisplayMode(.inline)
-          .toolbar {
-            if duo.hasEdgeBar {
-              // The rail's top is the right page's (Activity and Chats); this
-              // header keeps the title, Settings and Add.
-              ToolbarItem(placement: .topBarLeading) { title() }
-              HubToolbar(form: .projectsPage, actions: actions)
-            }
+  private var projectsPage: some View {
+    NavigationStack {
+      projects()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The left page ends at the seam; the trailing inset iOS reports
+        // here is the edge bar's (and, folded, the hinge's), not this page's.
+        .duoLeadingColumnContent()
+        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          if duo.hasEdgeBar {
+            // The rail's top is the right page's (Activity and Chats); this
+            // header keeps the title, Settings and Add.
+            ToolbarItem(placement: .topBarLeading) { title() }
+            HubToolbar(form: .projectsPage, actions: actions)
           }
-          .toolbar(duo.hasEdgeBar ? .automatic : .hidden, for: .navigationBar)
-      }
-    } second: {
-      if syncService.attentionDrawerPresented {
-        // Activity takes the right page; the projects page stays as it is.
-        // Its own stack, so its close and filter are this page's rail.
-        ActivityDrawerSheet(onCloseInspector: { syncService.attentionDrawerPresented = false })
-          .environmentObject(syncService.attentionDrawer)
-      } else {
-        agentsStack
-      }
+        }
+        .toolbar(duo.hasEdgeBar ? .automatic : .hidden, for: .navigationBar)
     }
   }
 
   private var agentsStack: some View {
     NavigationStack {
-      Group {
-        if duo.hasEdgeBar {
-          agentsPage()
-            .duoEdgeBarAlignedBottom(contentBottomPadding: HubInlineComposer.bottomPadding)
-        } else {
-          agentsPage()
-            .hubComposerAtScreenBottom()
-        }
-      }
+      agentsPage
+        // One of the two lines the composer up with the display's bottom.
+        .duoEdgeBarAlignedBottom(contentBottomPadding: HubInlineComposer.bottomPadding)
+        .hubComposerAtScreenBottom(isActive: !duo.hasEdgeBar)
         .background(ADEColor.pageBackground.ignoresSafeArea())
         .toolbar {
           if duo.hasEdgeBar {
@@ -467,67 +460,41 @@ struct DuoHomeWide<Title: View, Projects: View, Composer: View, ChatsDestination
     }
   }
 
-  // MARK: Laptop
-
-  private var stackedLayout: some View {
-    NavigationStack {
-      VStack(spacing: 0) {
-        headerRow
-        DuoTwoPages(collapseTop: keyboardUp) {
-          projects()
-            .frame(maxWidth: .infinity)
-            .clipped()
-        } second: {
-          agentsPage(composerOnly: keyboardUp)
-            .padding(.top, 12)
-        }
-      }
-      .background(ADEColor.pageBackground.ignoresSafeArea())
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar(.hidden, for: .navigationBar)
-      .navigationDestination(isPresented: $chatsPresented) { chatsDestination() }
-    }
-    .hubReadsSoftwareKeyboard($keyboardUp)
-  }
-
   // MARK: Pieces
 
   /// The filters over the agent list over the composer. The filter row is the
   /// page's first thing, level with the projects page's header row.
-  ///
-  /// `composerOnly`: held like a laptop with the keyboard up, only the
-  /// composer is left above the keyboard. The filters and the list come back
-  /// when the keyboard goes down.
-  private func agentsPage(composerOnly: Bool = false) -> some View {
+  private var agentsPage: some View {
     VStack(spacing: 0) {
       if showsOverview, !composerOnly {
         // Keep the five labels at their normal size. In a narrower window
         // the track scrolls independently of the rows and composer.
         ScrollView(.horizontal, showsIndicators: false) {
           HubRosterFilterBar(
-            counts: duoAgentCounts(from: presentations),
-            selection: filterBinding,
+            counts: counts,
+            selection: $agentFilter,
             accessibilityTitle: "Agent filters",
             accessibilityHintText: "Shows matching chats from every project in the list below."
           )
           .containerRelativeFrame(.horizontal) { width, _ in max(320, width) }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .padding(.top, duo.hasEdgeBar || duo.fold.isStacked ? 0 : 10)
+        .padding(.top, duo.hasEdgeBar ? 0 : isStacked ? 12 : 10)
         .padding(.horizontal, 16)
       }
       VStack(spacing: 0) {
-        if composerOnly {
+        if composerOnly || !isLoaded {
           Spacer(minLength: 0)
         } else if showsOverview {
           DuoAgentList(
-            filter: filter,
+            filter: agentFilter,
             items: duoAgentItems(
               from: presentations,
-              filter: filter,
+              filter: agentFilter,
               liveActivityAtBySessionId: currentLiveActivityAtBySessionId()
             ),
-            onOpen: onOpenAgent
+            onOpen: onOpenAgent,
+            onWarm: onWarmAgents
           )
           .padding(.horizontal, 16)
           .padding(.top, 12)
@@ -542,8 +509,8 @@ struct DuoHomeWide<Title: View, Projects: View, Composer: View, ChatsDestination
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     // All and Done list finished chats from every project; a paged roster
     // holds only the recent ones, so the rest load when one of them is picked.
-    .task(id: filter) {
-      guard filter == .all || filter == .done else { return }
+    .task(id: agentFilter) {
+      guard agentFilter == .all || agentFilter == .done else { return }
       await syncService.loadAllOlderRosterChats()
     }
   }
@@ -572,11 +539,19 @@ private extension FocusedValues {
 
 /// The Scouts page at any width. A phone has the list, with a scout or chat
 /// pushed over it; a wide display has Work's shape: the list on the left, the
-/// picked one on the right with its buttons on the rail. What is open survives
-/// a fold.
+/// picked one on the right with its buttons on the rail.
+///
+/// Both are one container (`DuoPanesLayout`): the list is the same view
+/// at every width, so a fold or a turn moves it and keeps its search, filter
+/// and scroll, and what is open is one value that the phone pushes and the wide
+/// display puts beside the list.
 struct ScoutsRoot: View {
   var isActive: Bool = true
-  let onClose: () -> Void
+  /// Nil in the Scouts tab, which closes to the Hub: a closure from the tab bar
+  /// is new on each switch and ran this for nothing.
+  var onClose: (() -> Void)?
+  /// The Hub hands in its own, which outlives this view on a fold.
+  @StateObject var place = ScoutsPlace(.tab)
   #if DEBUG
   var fixtureChats: [AgentChatSessionSummary]? = nil
   var fixtureOwnComputerOff = false
@@ -588,78 +563,122 @@ struct ScoutsRoot: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusedValue(\.scoutsListFocused) private var listFocused
   @State private var keyboardUp = false
-  @State private var selection: ScoutsSelection?
   @State private var listShown = true
-  /// Folded: the two columns stay one moment longer, unseen and with no bar
-  /// items, so the rail's items leave with them (`WorkRootScreen`).
-  @State private var retiring = false
+  /// `duo.isWide`, taken without animation: nil until the first frame is up.
+  @State private var laidOutWide: Bool?
   /// The chat column's tools pane and rail, the same model Work's chat column
   /// owns: handed to the chat, it builds the column's one stack itself, so its
   /// title sits on the top row and Chat Info, Tools and ⋯ go to the rail.
   @StateObject private var pane = DuoWorkPaneModel()
 
-  var body: some View {
-    Group {
-      if !duo.isWide, !retiring {
-        NavigationStack {
-          list(isColumn: false)
-        }
-      } else {
-        columns
-          .environment(\.duoRailRetired, retiring)
-          .opacity(retiring ? 0 : 1)
-      }
+  private var isWide: Bool { laidOutWide ?? duo.isWide }
+
+  private var selection: ScoutsSelection? {
+    get { place.selection }
+    nonmutating set { place.selection = newValue }
+  }
+
+  /// The Hub has its own: this view goes away there on a fold.
+  @ViewBuilder
+  private var host: some View {
+    if place.page == .tab {
+      #if DEBUG
+      ScoutsPageHost(
+        place: place, isInFront: isActive, isWide: isWide,
+        isFixture: fixtureChats != nil, fixtureScout: fixtureScout
+      )
+      #else
+      ScoutsPageHost(place: place, isInFront: isActive, isWide: isWide)
+      #endif
     }
-    .onChange(of: duo.isWide) { _, wide in
-      // A stack that comes or goes empties what it shows: put it back after.
-      let open = selection
-      adeWithoutAnimation { retiring = !wide }
-      Task { @MainActor in
-        try? await Task.sleep(for: .milliseconds(120))
-        adeWithoutAnimation { retiring = false }
-        if !wide {
-          // The phone's stack pushes a change, not what was set before it was there.
-          adeWithoutAnimation { selection = nil }
-          try? await Task.sleep(for: .milliseconds(60))
-        }
-        if selection == nil { adeWithoutAnimation { selection = open } }
-      }
+  }
+
+  var body: some View {
+    DuoLocalFoldReader { fold, size, _ in
+      pages(fold: fold, size: size)
+    }
+    // Only the wide display's list makes room for the keyboard.
+    .hubReadsSoftwareKeyboard(Binding(get: { keyboardUp }, set: { keyboardUp = isWide && $0 }))
+    .onChange(of: duo.isWide, initial: true) { _, wide in
+      adeWithoutAnimation { laidOutWide = wide }
     }
     .onChange(of: selection) { _, _ in pane.close() }
-    // A link to a scout: the list opens it, so it has to be there.
+    // A link to a scout: its page has no button that brings the list back.
     .onChange(of: bots.pendingScoutId) { _, id in if id != nil { listShown = true } }
+    .background { host }
   }
 
   /// Typing in the list's own search field must keep it on screen; typing in
   /// the chat collapses the list.
   private var shouldCollapseTopPane: Bool {
-    duo.fold.isStacked && keyboardUp && selection != nil && listFocused != true
+    isWide && duo.fold.isStacked && keyboardUp && selection != nil && listFocused != true
   }
 
-  @ViewBuilder
-  private var columns: some View {
-    if listShown {
-      DuoTwoPages(
-        flatShare: duo.isLandscape ? 0.38 : 0.45,
-        sideBySideWhenUpright: true,
-        collapseTop: shouldCollapseTopPane
-      ) {
-        NavigationStack {
-          list(isColumn: true)
-            .duoLeadingColumnContent()
-        }
-        .focusedValue(\.scoutsListFocused, true)
-      } second: {
-        detail
+  private func pages(fold: DuoFold, size: CGSize) -> some View {
+    let wide = isWide
+    let collapsed = shouldCollapseTopPane
+    let listHidden = wide && (!listShown || collapsed)
+    // Side by side also held upright, unless the display is bent like a
+    // laptop. The keyboard can leave the fold outside this area: collapsed
+    // says it is still bent.
+    let sideBySide = switch fold {
+    case .sideBySide: true
+    case .stacked: false
+    case .none: !collapsed
+    }
+    let share: CGFloat = duo.isLandscape ? 0.38 : 0.45
+    let listLength = sideBySide
+      ? fold.frame.map { max(0, min($0.minX, size.width)) } ?? floor(size.width * share)
+      : fold.frame.map { max(0, min($0.minY, size.height)) } ?? floor(size.height * share)
+    return DuoPanesLayout(
+      isWide: wide, sideBySide: sideBySide, firstLength: listLength, firstHidden: listHidden
+    ) {
+      NavigationStack(path: pushed) {
+        list(isColumn: wide)
+          // A column that ends at a divider: see `duoLeadingColumnContent`.
+          .ignoresSafeArea(.container, edges: wide ? .trailing : [])
+          .navigationDestination(for: ScoutsStep.self) { step in
+            ScoutsStepPage(step: step, place: place, fixture: fixture(for: step))
+          }
       }
-      .hubReadsSoftwareKeyboard($keyboardUp)
-    } else {
-      detail
+      .focusedValue(\.scoutsListFocused, true)
+      .opacity(listHidden ? 0 : 1)
+      .allowsHitTesting(!listHidden)
+      .accessibilityHidden(listHidden)
+      .layoutValue(key: DuoPanesLayout.Slot.self, value: .first)
+
+      if wide, !listHidden {
+        DuoPaneSeam(sideBySide: sideBySide, foldRect: fold.frame)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .seam)
+      }
+
+      if wide {
+        detail
+          .duoReplacesStack(detailStack)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .second)
+      }
     }
   }
 
+  /// What is over the list. A path, not an item, so a stack that first
+  /// appears with something open shows it.
+  private var pushed: Binding<[ScoutsStep]> {
+    let wide = isWide
+    return Binding(
+      get: { place.steps(isWide: wide) },
+      set: { place.setSteps($0, isWide: wide) }
+    )
+  }
+
+  private func fixture(for step: ScoutsStep) -> BotScreenFixture? {
+    guard case .open(.scout(let id)) = step else { return nil }
+    return scoutFixture(id)
+  }
+
   private func list(isColumn: Bool) -> PersonalChatsScreen {
-    var screen = PersonalChatsScreen(isActive: isActive, isColumn: isColumn, shown: $selection, onClose: onClose)
+    // Put away by the sidebar button, it reads nothing until it is back.
+    let isRead = isActive && (!isColumn || listShown)
+    var screen = PersonalChatsScreen(isActive: isRead, isColumn: isColumn, place: place, onClose: onClose ?? { SyncService.shared?.showProjectHub() })
     #if DEBUG
     screen.fixtureChats = fixtureChats
     screen.fixtureOwnComputerOff = fixtureOwnComputerOff
@@ -675,6 +694,15 @@ struct ScoutsRoot: View {
     #endif
   }
 
+  /// Which navigation stack `detail` holds.
+  private var detailStack: String {
+    switch selection {
+    case .chat(let entry): return "chat|\(entry.id)"
+    case .scout(let id): return "scout|\(id)"
+    case nil: return ""
+    }
+  }
+
   @ViewBuilder
   private var detail: some View {
     switch selection {
@@ -686,7 +714,6 @@ struct ScoutsRoot: View {
         initialOpeningPrompt: nil,
         initialSession: makePersonalChatSessionStub(entry.summary),
         initialChatSummary: entry.summary,
-        transitionNamespace: nil,
         isLive: entry.summary.archivedAt == nil,
         navigationChrome: .column,
         showsLaneActions: false,
@@ -709,7 +736,10 @@ struct ScoutsRoot: View {
       .id(entry.id)
     case .scout(let id):
       NavigationStack {
-        BotScreen(botId: id, fixture: scoutFixture(id), onCloseColumn: { selection = nil })
+        BotScreen(
+          botId: id, fixture: scoutFixture(id), onCloseColumn: { selection = nil },
+          page: place.scoutPage(id, fixture: scoutFixture(id)), showsPanels: false
+        )
       }
       .id(id)
     case nil:
@@ -735,11 +765,10 @@ struct ScoutsRoot: View {
 /// the rail's bottom never carries.
 struct ScoutsRailToolbar: ToolbarContent {
   @Environment(\.duoLayout) private var duo
-  @Environment(\.duoRailRetired) private var retired
 
   var body: some ToolbarContent {
     DuoAppTabsToolbar(includesUtilities: !duo.hasEdgeBar)
-    if duo.hasEdgeBar, !retired {
+    if duo.hasEdgeBar {
       ToolbarItem(placement: .topBarTrailing) {
         ADEMenu {
           DuoAppUtilityMenuItems()
@@ -776,6 +805,8 @@ enum DuoHomePreviews {
     case "duo-ssh": return AnyView(DuoConnectFixtures.gate(sheet: .ssh))
     case "duo-connect": return AnyView(DuoConnectFixtures.gate(sheet: .connect))
     case "duo-settings-machines": return AnyView(SettingsMachinesPreviewHost())
+    case "duo-machine-permission": return AnyView(SettingsMachinesPreviewHost(showsMacPermissionPage: true))
+    case "duo-machine-sharing-off": return AnyView(SettingsMachinesPreviewHost(showsSharingOffPage: true))
     default: return nil
     }
   }
@@ -881,7 +912,9 @@ private struct DuoHomeFixtureScreen: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @State private var composerExpanded = false
   @State private var rosterFilter: HubRosterFilter = .all
+  @State private var agentFilter: HubRosterFilter?
   @State private var chatsPresented = false
+  @StateObject private var scoutsPlace = ScoutsPlace(.hub)
 
   private var presentations: [HubProjectPresentation] {
     quiet ? DuoHomeFixture.quietPresentations : DuoHomeFixture.presentations
@@ -909,14 +942,16 @@ private struct DuoHomeFixtureScreen: View {
       if duo.isWide {
         DuoHomeWide(
           presentations: presentations,
+          counts: duoAgentCounts(from: presentations),
           actions: actions,
-          onOpenAgent: { _ in },
+          activityPresented: syncService.attentionDrawerPresented,
+          agentFilter: Binding(get: { agentFilter ?? initialFilter ?? .needsYou }, set: { agentFilter = $0 }),
           chatsPresented: $chatsPresented,
-          initialAgentFilter: initialFilter ?? .needsYou,
+          scoutsPlace: scoutsPlace,
+          onOpenAgent: { _ in },
           title: { title },
           projects: { roster },
-          composer: { HubInlineComposer(expanded: $composerExpanded, onCreated: { _ in }) },
-          chatsDestination: { PersonalChatsScreen() }
+          composer: { HubInlineComposer(expanded: $composerExpanded, onCreated: { _ in }) }
         )
       } else {
         NavigationStack {
@@ -936,6 +971,9 @@ private struct DuoHomeFixtureScreen: View {
         }
         .hubHeaderStaysOnTop()
       }
+    }
+    .background {
+      if chatsPresented { ScoutsPageHost(place: scoutsPlace, isWide: duo.isWide) }
     }
     .onAppear {
       if !duo.isWide { rosterFilter = initialFilter ?? .all }

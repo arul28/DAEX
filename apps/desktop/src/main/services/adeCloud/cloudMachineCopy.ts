@@ -111,7 +111,7 @@ export type CloudMoveArgs = {
   requestId?: string;
   madeByChat?: string | null;
   madeByAgent?: CloudAgentMaker | null;
-  /** An unattended agent's yes (the agent limits, no person's tap): the server moves only for a person, so it runs here. */
+  /** An unattended agent's yes (no person's tap): the server moves only for a person, so it runs here. */
   selfApprove?: boolean;
 };
 

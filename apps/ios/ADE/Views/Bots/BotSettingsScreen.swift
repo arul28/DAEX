@@ -187,10 +187,10 @@ struct BotSettingsScreen: View {
   private var syncService: SyncService { syncPublishes.service }
   @ObservedObject private var store = BotsStore.shared
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.duoLayout) private var duo
   /// The open page's `rawValue`.
   @State private var openPageKey: String?
   @State private var pendingDelete: BotSummary?
+  @State private var addingContact = false
   @State private var deleteError: String?
 
   private var bot: BotSummary? { fixture?.bot ?? store.bot(botId) }
@@ -198,32 +198,14 @@ struct BotSettingsScreen: View {
   var body: some View {
     Group {
       if let bot {
-        if duo.isWide {
-          DuoSettingsSplit(
-            onClose: { dismiss() },
-            landingTitle: (initialRoute ?? .look).rawValue,
-            openPage: $openPageKey
-          ) {
-            home(bot)
-          } landing: {
-            BotSettingsPage(route: initialRoute ?? .look, botId: botId, model: model, fixture: fixture)
-          } page: { key in
-            BotSettingsPage(route: BotSettingsRoute.from(key: key), botId: botId, model: model, fixture: fixture)
-          }
-        } else {
-          NavigationStack(path: Binding(
-            get: { openPageKey.map { [$0] } ?? [] },
-            set: { openPageKey = $0.first }
-          )) {
-            home(bot)
-              .environment(\.settingsRootPush, SettingsRootPushAction { openPageKey = $0 })
-              .navigationDestination(for: String.self) { key in
-                BotSettingsPage(route: BotSettingsRoute.from(key: key), botId: botId, model: model, fixture: fixture)
-                  .environment(\.settingsRootPush, nil)
-              }
-          }
-          .environment(\.settingsClose, { dismiss() })
-          .hubHeaderStaysOnTop()
+        DuoSettingsSplit(
+          onClose: { dismiss() },
+          landingTitle: (initialRoute ?? .look).rawValue,
+          openPage: $openPageKey
+        ) {
+          home(bot)
+        } page: { key in
+          BotSettingsPage(route: BotSettingsRoute.from(key: key), botId: botId, model: model, fixture: fixture)
         }
       } else {
         NavigationStack {
@@ -239,13 +221,20 @@ struct BotSettingsScreen: View {
     .onAppear {
       if let initialRoute, openPageKey == nil { openPageKey = initialRoute.rawValue }
     }
-    .task {
+    .task(id: bot.map { syncService.botHomeView($0).live } ?? false) {
       guard let bot, fixture == nil else { return }
-      await model.texting.read()
-      if model.identity == nil { await model.loadIdentity(bot, sync: syncService) }
-      if model.memory == nil { await model.loadMemory(bot, sync: syncService) }
-      if model.routines.isEmpty { await model.loadRoutines(bot, sync: syncService) }
+      // Side by side, so the rows' values land together.
+      async let texting: Void = model.texting.read()
+      async let identity: Void = readIfNeeded("identity") { await model.loadIdentity(bot, sync: syncService) }
+      async let memory: Void = readIfNeeded("memory") { await model.loadMemory(bot, sync: syncService) }
+      async let routines: Void = readIfNeeded("routines") { await model.loadRoutines(bot, sync: syncService) }
+      _ = await (texting, identity, memory, routines)
     }
+  }
+
+  @MainActor
+  private func readIfNeeded(_ part: String, _ read: @MainActor () async -> Void) async {
+    if !model.readParts.contains(part) { await read() }
   }
 
   private func home(_ bot: BotSummary) -> some View {
@@ -254,7 +243,7 @@ struct BotSettingsScreen: View {
     let statusLabel = view.offline
       ? "\(view.label) · \(view.awake ? "Not connected" : "Offline")"
       : view.kind == .cloud
-        ? (view.resting ? "\(Brand.cloudName) · Resting" : Brand.cloudName)
+        ? (view.resting && bot.home?.isUnmadeCloud != true ? "\(Brand.cloudName) · Resting" : Brand.cloudName)
         : view.kind == .none
           ? "No computer yet"
           : view.label
@@ -310,6 +299,16 @@ struct BotSettingsScreen: View {
         }
       }
 
+      VStack(alignment: .leading, spacing: 6) {
+        ADESettingsRows {
+          ADESettingsActionRow(title: "Add to Contacts", symbol: "person.crop.circle.badge.plus") { addingContact = true }
+        }
+        Text("The card has a link that calls \(bot.name) in \(Brand.name).")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.horizontal, 4)
+      }
+
       // Danger zone
       VStack(alignment: .leading, spacing: 6) {
         ADESettingsRows {
@@ -327,10 +326,19 @@ struct BotSettingsScreen: View {
         ADESettingsNotice(message: deleteError, tone: .crit)
       }
     }
+    .sheet(isPresented: $addingContact) {
+      NewContactSheet(contact: ScoutContact.contact(bot, number: textingNumber(bot))) { addingContact = false }
+        .ignoresSafeArea()
+    }
     .toolbar {
       ToolbarItem(placement: .topBarLeading) { BotSavedBadge(model: model) }
         .sharedBackgroundVisibility(.hidden)
     }
+  }
+
+  private func textingNumber(_ bot: BotSummary) -> String? {
+    guard case .on(let line) = model.texting.texts, line.botId == bot.id else { return nil }
+    return line.number
   }
 
   private func navRow(_ route: BotSettingsRoute, symbolOverride: String? = nil, value: String?) -> some View {

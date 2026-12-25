@@ -128,11 +128,13 @@ import type {
 import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
+import type { CloudMentionModelsAnswer } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
 import type { CloudSignInAsk } from "./cloudMachineActions";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
   CLOUD_EDGE_PATHS,
+  CLOUD_MENTIONS_PART_QUERY,
   CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER,
   CLOUD_LAUNCH_ZEN_QUERY,
@@ -142,8 +144,8 @@ import {
   type CloudAccountSecretKind,
   type CloudAccountSecrets,
   type CloudAccountSignInsWithCarried,
-  type CloudAgentLimitsState,
-  type CloudAgentLimitsUpdate,
+  type CloudAlwaysAllowState,
+  type CloudAlwaysAllowUpdate,
   type CloudBotCopySummary,
   type CloudBotShelf,
   type CloudCtoCopySummary,
@@ -186,6 +188,8 @@ import { cloudClientHeaders } from "./cloudClientHeaders";
 
 export type CloudApiFetch = (input: string, init?: RequestInit) => Promise<Response>;
 export type { CloudBootstrapResponse };
+/** What `GET /cloud/mentions/:machine` answers: the whole copy, or with `part=models` its models. */
+export type CloudMentionAnswer = CloudMentionModelsAnswer | { unchanged?: false; snapshot: CloudMentionSnapshot };
 
 export type CloudApiClientOptions = {
   /** The account directory's origin (`https://…`), no trailing path. */
@@ -848,13 +852,15 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /**
      * The `@` menu a computer saved at rest for one project (`cloudMentionSnapshot.ts`), with only `laneId`'s
      * files when given. `since` (the copy held) answers `{ unchanged: true }` when it is still the newest.
-     * Null when it saved none, or from an older server.
+     * `part: "models"`: only its models, in the compact form; an older server answers the whole copy
+     * (`expandCloudSavedModels` reads both). Null when it saved none, or from an older server.
      */
-    mentionSnapshot: (machineKey: string, query: { projectKey: string; laneId?: string | null; since?: number | null }) => {
+    mentionSnapshot: (machineKey: string, query: { projectKey: string; laneId?: string | null; since?: number | null; part?: "models" }) => {
       const params = new URLSearchParams({ project: query.projectKey });
       if (query.laneId) params.set("lane", query.laneId);
       if (query.since != null) params.set("since", String(query.since));
-      return orNullOn404(() => request<{ unchanged: true; savedAt: number } | { unchanged?: false; snapshot: CloudMentionSnapshot }>(
+      if (query.part) params.set(CLOUD_MENTIONS_PART_QUERY, query.part);
+      return orNullOn404(() => request<CloudMentionAnswer>(
         "GET",
         `${cloudMentionsPath(machineKey)}?${params.toString()}`,
       ));
@@ -947,7 +953,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     unregisterAutomation: (ruleId: string, options?: { through?: string }) =>
       request<{ deleted: boolean; kept?: boolean }>("DELETE", `${automationPath(ruleId)}${options?.through ? `?through=${encodeURIComponent(options.through)}` : ""}`),
-    /** Run now: a run made on ADE Cloud, under the agent limits. */
+    /** Run now: a run made on ADE Cloud. */
     runAutomation: (ruleId: string) => request<CloudAutomationRun>("POST", `${automationPath(ruleId)}/run`, { timeoutMs: timeoutMs * 4 }),
     automationRuns: async (ruleId: string) => (await request<{ runs: CloudAutomationRun[] }>("GET", `${automationPath(ruleId)}/runs`)).runs,
 
@@ -1030,13 +1036,21 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     deleteCapsule: (machineKey: string, chatId: string) =>
       orNullOn404(() => request<{ deleted: boolean }>("DELETE", cloudCapsulePath(machineKey, chatId))),
     /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
-    /** The account's lane backups (of one lane with `laneId`, made on one computer with `machineKey`), newest first; empty from an older server. */
+    /** The account's newest lane backups (of one lane with `laneId`; with `machineKey` all that one computer made or restored), newest first; empty from an older server. */
     laneBackups: async (laneId?: string | null, machineKey?: string | null): Promise<CloudLaneBackup[]> => {
       const query = new URLSearchParams();
       if (laneId) query.set("laneId", laneId);
       if (machineKey) query.set("machineKey", machineKey);
-      const suffix = query.size ? `?${query.toString()}` : "";
-      return (await orNullOn404(() => request<{ backups: CloudLaneBackup[] }>("GET", `${CLOUD_PATHS.backups}${suffix}`)))?.backups ?? [];
+      const all = new Map<string, CloudLaneBackup>();
+      // `next` gets smaller with each page, so this ends; an older server names none and gives its first 200.
+      for (let before = Infinity; ;) {
+        const suffix = query.size ? `?${query.toString()}` : "";
+        const page = await orNullOn404(() => request<{ backups: CloudLaneBackup[]; next?: number }>("GET", `${CLOUD_PATHS.backups}${suffix}`));
+        for (const backup of page?.backups ?? []) all.set(`${backup.machineKey}/${backup.laneId}`, backup);
+        if (!machineKey || !page?.next || page.next >= before) return [...all.values()];
+        before = page.next;
+        query.set("before", String(before));
+      }
     },
     laneBackup: (machineKey: string, laneId: string) =>
       orNullOn404(() => request<CloudLaneBackup>("GET", cloudBackupPath(machineKey, laneId))),
@@ -1076,11 +1090,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       orNullOn404(() => request<AccountLaneIndexPutResult>("PUT", CLOUD_PATHS.accountLanes, { body: index })),
 
     /* Account data and integrations with no computer. Null: an older server without the route (keep today's behavior). */
-    /** The account's agent limits. 409 `limits_unreadable` when a newer ADE saved them. */
-    agentLimits: () => orNullOn404(() => request<CloudAgentLimitsState>("GET", CLOUD_EDGE_PATHS.limits)),
-    /** Changes only the fields sent; 409 `limits_changed` when `ifRevision` is no longer the stored one. */
-    saveAgentLimits: (update: CloudAgentLimitsUpdate) =>
-      orNullOn404(() => request<CloudAgentLimitsState>("PUT", CLOUD_EDGE_PATHS.limits, { body: update })),
+    /** The account's always-allow rules. 409 `limits_unreadable` when a newer ADE saved them. */
+    alwaysAllow: () => orNullOn404(() => request<CloudAlwaysAllowState>("GET", CLOUD_EDGE_PATHS.limits)),
+    /** 409 `limits_changed` when `ifRevision` is no longer the stored one. */
+    saveAlwaysAllow: (update: CloudAlwaysAllowUpdate) =>
+      orNullOn404(() => request<CloudAlwaysAllowState>("PUT", CLOUD_EDGE_PATHS.limits, { body: update })),
     /** Saved secrets' names (never values), account-wide or of one repository (`origin`). */
     accountSecrets: (args: { kind?: CloudAccountSecretKind; origin?: string | null } = {}) => {
       const query = new URLSearchParams();

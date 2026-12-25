@@ -309,6 +309,8 @@ struct SyntaxHighlightedCodeView: View {
   let text: String
   let language: FilesLanguage
   let focusLine: Int?
+  /// The line the page opens on, and stays on when it is turned.
+  let place: FilesReadingPlace
   let layoutMode: FilesCodeLayoutMode
   var fillsContainer: Bool = false
   /// Split once per view value, not on every read: the body used to split the
@@ -316,10 +318,18 @@ struct SyntaxHighlightedCodeView: View {
   private let lines: [String]
   private let lineNumberWidth: CGFloat
 
-  init(text: String, language: FilesLanguage, focusLine: Int?, layoutMode: FilesCodeLayoutMode, fillsContainer: Bool = false) {
+  init(
+    text: String,
+    language: FilesLanguage,
+    focusLine: Int?,
+    place: FilesReadingPlace,
+    layoutMode: FilesCodeLayoutMode,
+    fillsContainer: Bool = false
+  ) {
     self.text = text
     self.language = language
     self.focusLine = focusLine
+    self.place = place
     self.layoutMode = layoutMode
     self.fillsContainer = fillsContainer
     let split = splitPreservingEmptyLines(text)
@@ -336,13 +346,25 @@ struct SyntaxHighlightedCodeView: View {
     ScrollViewReader { proxy in
       codeScrollView
       .modifier(FilesPreviewContainerStyle(fillsContainer: fillsContainer))
-      .task(id: focusLine) {
-        guard let focusLine else { return }
+      // A page opens near its line by itself (`FilesReadingPlace.open`); this
+      // is another line asked for while it is on screen.
+      .onChange(of: focusLine) { _, line in
+        guard let line, place.handledFocusLine != line else { return }
+        place.handledFocusLine = line
         withAnimation(.smooth) {
-          proxy.scrollTo(focusLine, anchor: .center)
+          proxy.scrollTo(line, anchor: .center)
         }
       }
     }
+  }
+
+  private var topLine: Binding<Int?> {
+    Binding(
+      // At the top there is nothing to hold: line 1 would hide the margin
+      // over it.
+      get: { place.line.flatMap { $0 > 1 ? $0 : nil } },
+      set: { if let line = $0 { place.line = line } }
+    )
   }
 
   @ViewBuilder
@@ -351,19 +373,21 @@ struct SyntaxHighlightedCodeView: View {
       ScrollView(.vertical) {
         codeRows
       }
+      .scrollPosition(id: topLine, anchor: .top)
     } else {
       ScrollView([.horizontal, .vertical]) {
         codeRows
       }
+      .scrollPosition(id: topLine, anchor: .topLeading)
     }
   }
 
   private var codeRows: some View {
     LazyVStack(alignment: .leading, spacing: 0) {
-      ForEach(lines.indices, id: \.self) { index in
-        let line = lines[index]
+      ForEach(1..<(lines.count + 1), id: \.self) { number in
+        let line = lines[number - 1]
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-          Text("\(index + 1)")
+          Text("\(number)")
             .font(.caption2.monospacedDigit())
             .foregroundStyle(ADEColor.textMuted.opacity(0.8))
             .frame(width: lineNumberWidth, alignment: .trailing)
@@ -373,10 +397,10 @@ struct SyntaxHighlightedCodeView: View {
         .frame(maxWidth: wrapsLines ? .infinity : nil, alignment: .leading)
         .padding(.horizontal, 8)
         .padding(.vertical, 1.5)
-        .background(focusLine == index + 1 ? ADEColor.accent.opacity(0.14) : Color.clear)
-        .id(index + 1)
+        .background(focusLine == number ? ADEColor.accent.opacity(0.14) : Color.clear)
       }
     }
+    .scrollTargetLayout()
     .padding(.vertical, 8)
     .padding(.horizontal, 4)
     .frame(maxWidth: wrapsLines ? .infinity : nil, alignment: .leading)
@@ -415,7 +439,26 @@ struct SyntaxHighlightedCodeView: View {
 
 struct FilesMarkdownPreview: View {
   let text: String
+  let place: FilesReadingPlace
   var fillsContainer: Bool = false
+
+  /// Not observed: scrolling draws nothing.
+  @MainActor
+  private final class Page {
+    let link = ScrollViewFinder.Link()
+    var width: CGFloat = 0
+    var height: CGFloat = 0
+    /// The page was built or turned, and no finger has moved it since: it
+    /// goes back to its share of the text as the text lays out. After that, a
+    /// picture that loads late must not move it.
+    var isPlacing = true
+  }
+  @State private var page = Page()
+
+  private struct Frame: Equatable {
+    var width: CGFloat
+    var height: CGFloat
+  }
 
   var body: some View {
     ScrollView(.vertical) {
@@ -424,12 +467,38 @@ struct FilesMarkdownPreview: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .textSelection(.enabled)
+        .background(ScrollViewFinder(link: page.link))
     }
+    .onScrollPhaseChange { _, phase in
+      guard phase == .idle else {
+        page.isPlacing = false
+        return
+      }
+      guard let y = page.link.contentY, page.height > 0 else { return }
+      place.markdownShare = max(0, y / page.height)
+    }
+    .onScrollGeometryChange(for: Frame.self) { geometry in
+      Frame(width: geometry.containerSize.width, height: geometry.contentSize.height)
+    } action: { _, frame in
+      if frame.width != page.width { page.isPlacing = true }
+      page.width = frame.width
+      page.height = frame.height
+      scrollToPlace()
+    }
+    .onAppear { scrollToPlace() }
     .modifier(FilesPreviewContainerStyle(fillsContainer: fillsContainer))
+  }
+
+  private func scrollToPlace() {
+    guard page.isPlacing, page.height > 0, place.markdownShare > 0 else { return }
+    page.link.scroll(toContentY: place.markdownShare * page.height)
   }
 }
 
 struct FilesInlineDiffView: View {
+  let diffMode: FilesDiffMode
+  /// The line the page opens on, and stays on when it is turned.
+  let place: FilesReadingPlace
   let lines: [FilesInlineDiffLine]
   let language: FilesLanguage
   let layoutMode: FilesCodeLayoutMode
@@ -457,11 +526,20 @@ struct FilesInlineDiffView: View {
       ScrollView(.vertical) {
         diffRows
       }
+      .scrollPosition(id: topLine, anchor: .top)
     } else {
       ScrollView([.horizontal, .vertical]) {
         diffRows
       }
+      .scrollPosition(id: topLine, anchor: .topLeading)
     }
+  }
+
+  private var topLine: Binding<String?> {
+    Binding(
+      get: { place.diffLines[diffMode].flatMap { $0 == lines.first?.id ? nil : $0 } },
+      set: { if let line = $0 { place.diffLines[diffMode] = line } }
+    )
   }
 
   private var diffRows: some View {
@@ -484,6 +562,7 @@ struct FilesInlineDiffView: View {
         .background(diffBackground(for: line.kind))
       }
     }
+    .scrollTargetLayout()
     .padding(.vertical, 8)
     .padding(.horizontal, 4)
     .frame(maxWidth: wrapsLines ? .infinity : nil, alignment: .leading)
@@ -639,11 +718,15 @@ struct FilesProofArtifactSheet: View {
     errorMessage = nil
     do {
       let loaded = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
-      blob = loaded
       // A video shows its fallback, never a picture: its megabytes are not decoded.
-      guard !isVideo else { return }
-      let bytes = loaded.encoding.lowercased() == "base64" ? Data(base64Encoded: loaded.content) : Data(loaded.content.utf8)
-      previewImage = bytes.flatMap { UIImage(data: $0) }
+      if !isVideo {
+        previewImage = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+          let bytes = loaded.encoding.lowercased() == "base64" ? Data(base64Encoded: loaded.content) : Data(loaded.content.utf8)
+          return bytes.flatMap { UIImage(data: $0) }?.preparingForDisplay()
+        }.value
+      }
+      // Last: a blob with no picture is drawn as "Preview unavailable".
+      blob = loaded
     } catch {
       blob = nil
       previewImage = nil

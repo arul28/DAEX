@@ -1068,6 +1068,44 @@ describe.skipIf(!isCrsqliteAvailable())("openKvDb CRR repair", () => {
     ).toBe(1);
   });
 
+  it("keeps the delete of a chat for the other devices, and rewrites nothing, when the project opens again", async () => {
+    const projectRoot = makeProjectRoot("ade-kvdb-delete-marker-");
+    const dbPath = path.join(projectRoot, ".ade", "ade.db");
+    const first = await openKvDb(dbPath, createLogger() as any);
+    insertProjectGraph(first);
+    insertSessionAndPr(first);
+    first.run("update lanes set name = 'Renamed' where id = (select id from lanes limit 1)");
+    first.run("delete from terminal_sessions");
+    first.run("delete from lanes where id = (select max(id) from lanes)");
+    const changes = (db: typeof first) => db.all(
+      "select [table], hex(pk) as pk, cid, col_version, db_version, cl from crsql_changes where [table] in ('lanes', 'terminal_sessions') order by 1, 2, 3",
+    );
+    const before = changes(first);
+    expect(before.some((row) => Number(row.cl) === 2)).toBe(true);
+    first.close();
+
+    const reopened = await openKvDb(dbPath, createLogger() as any);
+    activeDisposers.push(async () => reopened.close());
+    expect(changes(reopened)).toEqual(before);
+  });
+
+  it("repairs a chat that was deleted while cr-sqlite was off, so sync does not send it as alive", async () => {
+    const projectRoot = makeProjectRoot("ade-kvdb-dead-row-");
+    const dbPath = path.join(projectRoot, ".ade", "ade.db");
+    const first = await openKvDb(dbPath, createLogger() as any);
+    insertProjectGraph(first);
+    insertSessionAndPr(first);
+    for (const { name } of first.all<{ name: string }>(
+      "select name from sqlite_master where type = 'trigger' and tbl_name = 'terminal_sessions' and name like '%__crsql_%trig'",
+    )) first.run(`drop trigger "${name}"`);
+    first.run("delete from terminal_sessions");
+    first.close();
+
+    const reopened = await openKvDb(dbPath, createLogger() as any);
+    activeDisposers.push(async () => reopened.close());
+    expect(reopened.all("select cid from crsql_changes where [table] = 'terminal_sessions'")).toEqual([]);
+  });
+
   it("keeps CRR change capture enabled after failed runtime ALTER TABLE", async () => {
     const projectRoot = makeProjectRoot("ade-kvdb-crr-alter-failure-");
     const dbPath = path.join(projectRoot, ".ade", "ade.db");

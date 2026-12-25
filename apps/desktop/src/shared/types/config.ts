@@ -1215,6 +1215,12 @@ export type AutomationRule = {
   /** The sentence that created this rule, kept verbatim for the rule's detail view. */
   originRequest?: string;
   /**
+   * Host-stamped authorship of the last save (`adeRpcServer.ts`). Only a rule
+   * saved by the person (`"person"` or legacy absent) receives unattended cloud
+   * spend and device-pick trust; an agent-saved rule cannot bypass approvals.
+   */
+  savedBy?: "person" | "agent";
+  /**
    * Retire the rule once it has done its job: it is deleted after its first
    * SUCCESSFUL run, or once `runCount` reaches `maxRuns`, whichever comes
    * first. A failed run keeps the rule so the work can still happen.
@@ -1318,6 +1324,7 @@ export type ConfigAutomationRule = {
   actions?: AutomationAction[];
   enabled?: boolean;
   home?: AutomationRuleHome;
+  savedBy?: "person" | "agent";
 };
 
 export type EnvironmentMapping = {
@@ -2364,16 +2371,10 @@ export type WorkerSafetyPolicy = {
 };
 
 export type WorkerSandboxConfig = {
-  /** Regex patterns for bash commands that are always blocked */
-  blockedCommands: string[];
-  /** Regex patterns for bash commands that are always allowed */
-  safeCommands: string[];
   /** Regex patterns for files that cannot be modified */
   protectedFiles: string[];
   /** Paths workers can access, relative to project root (default: ["./"]) */
   allowedPaths: string[];
-  /** If true, commands not matching safe or blocked lists are blocked (default: false) */
-  blockByDefault: boolean;
 };
 
 export type AiConflictResolutionConfig = {
@@ -2762,12 +2763,12 @@ export type ProjectConfigAccountNotice =
     /**
      * A value that stays on this computer instead of the account: it holds
      * a credential-shaped key (`names`), names a folder on this computer, or
-     * is over the size cap.
+     * is over the size cap. `list_full`: its list (lane templates) shares one cap.
      */
     kind: "kept_here";
     key: string;
     label: string;
-    reason: "secret" | "machine_path" | "too_large";
+    reason: "secret" | "machine_path" | "too_large" | "list_full";
     /** For `secret`: the key names, never their values. */
     names?: string[];
   };

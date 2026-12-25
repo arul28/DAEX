@@ -8,9 +8,9 @@ import {
   quotaAddress,
   readBoundedBody,
   secondsUntilNextUtcDay,
-  sha256Hex,
   utcDayKey,
 } from "./sinkUtils";
+import { sha256Hex } from "../../worker-common/src/crypto";
 import { isLoopbackHostname } from "./trustedOrigin";
 
 /**

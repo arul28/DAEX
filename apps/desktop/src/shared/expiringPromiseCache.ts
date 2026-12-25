@@ -13,7 +13,7 @@
  *
  * `revision` is opaque and optional. The desktop inventory passes a counter the
  * `gh` CLI bumps, so signing out of `gh` invalidates the window immediately;
- * the headless App lookup passes nothing and relies on the TTL alone.
+ * the App lookup of the brain passes nothing and relies on the TTL alone.
  */
 export function createExpiringPromiseCache<T>(args: {
   ttlMs: number;

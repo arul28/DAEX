@@ -192,7 +192,7 @@ export function createCloudSetupUpsizer(deps: {
               const choice = launch.request?.sizeChoice ?? "picked";
               if (choice !== "default") {
                 deps.logger?.info("cloud.setup_upsize_kept", { launchId, reason: choice });
-                return keep(cloudAutoSizeRefusalSentence(choice === "capped" ? "capped" : "picked"));
+                return keep(cloudAutoSizeRefusalSentence("picked"));
               }
             }
             const client = await deps.client();

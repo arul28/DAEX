@@ -51,6 +51,7 @@ import {
   verifyWebhookSignature,
 } from "./webhookRequest";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export const WEBHOOK_RELAY_API_BASE_ENV_KEY = "ADE_WEBHOOK_RELAY_API_BASE_URL";
 const DELIVERIES_KEPT_PER_HOOK = 50;
@@ -152,10 +153,6 @@ export type CustomWebhookServiceDeps = {
   onDeliveriesChanged?: (hookId: string) => void;
   fetchImpl?: typeof fetch;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function nowIso(): string {
   return new Date().toISOString();

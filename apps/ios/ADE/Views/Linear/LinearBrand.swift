@@ -387,19 +387,7 @@ struct LinearAvatar: View {
   var size: CGFloat = 20
 
   var body: some View {
-    Group {
-      if let url = avatarUrl.flatMap(URL.init(string:)) {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().scaledToFill()
-          } else {
-            initials
-          }
-        }
-      } else {
-        initials
-      }
-    }
+    ADEAvatarImage(url: avatarUrl.flatMap(URL.init(string:))) { initials }
     .frame(width: size, height: size)
     .clipShape(Circle())
     .overlay(Circle().stroke(ADEColor.border.opacity(0.6), lineWidth: 0.5))

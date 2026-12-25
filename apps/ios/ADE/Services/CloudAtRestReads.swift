@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -6,7 +7,7 @@ private let cloudAtRestLog = Logger(subsystem: "com.ade.ios", category: "cloud-a
 // What the account server keeps for ADE Cloud lanes while no computer is
 // awake (contract.ts, "ADE without a computer"): one project's overview, the
 // Git summary of each lane, the copies of its CLI and shell sessions, the
-// CTO's account copy, the agent limits, and the Linear reads. The
+// CTO's account copy, the always-allow rules, and the Linear reads. The
 // phone reads them with its own account sign-in. A read never wakes a
 // computer.
 //
@@ -165,6 +166,51 @@ struct CloudComputerTruth: Decodable, Equatable {
   }
 }
 
+/// One pull request of a cloud lane, known with no computer awake
+/// (`CloudLanePr`). It is a bookmark: GitHub has the live state, by repository
+/// and number. The account can know no more than those two, so the rest is
+/// optional, and nil means unknown.
+struct CloudLanePr: Decodable, Hashable {
+  let number: Int
+  let title: String?
+  /// `open`, `draft`, `merged` or `closed`.
+  let state: String?
+  /// The repository the pull request is in, not the fork its head can be in.
+  let repoOwner: String
+  let repoName: String
+  let headBranch: String?
+  let baseBranch: String?
+  /// `owner/name` of the head's repository; another one for a fork.
+  let headRepoFullName: String?
+  /// GitHub's own change time (ms), as last read.
+  let updatedAt: Double?
+  /// The chat links, as `PrSummary` has them; left out when there are none.
+  let chatSessionIds: [String]?
+  let crossLaneChatSessionIds: [String]?
+  let dismissedChatSessionIds: [String]?
+
+  private enum CodingKeys: String, CodingKey {
+    case number, title, state, repoOwner, repoName, headBranch, baseBranch, headRepoFullName, updatedAt
+    case chatSessionIds, crossLaneChatSessionIds, dismissedChatSessionIds
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    number = try c.decode(Int.self, forKey: .number)
+    title = c.lenient(String.self, forKey: .title)
+    state = c.lenient(String.self, forKey: .state)
+    repoOwner = try c.decode(String.self, forKey: .repoOwner)
+    repoName = try c.decode(String.self, forKey: .repoName)
+    headBranch = c.lenient(String.self, forKey: .headBranch)
+    baseBranch = c.lenient(String.self, forKey: .baseBranch)
+    headRepoFullName = c.lenient(String.self, forKey: .headRepoFullName)
+    updatedAt = c.lenient(Double.self, forKey: .updatedAt)
+    chatSessionIds = c.lenient([String].self, forKey: .chatSessionIds)
+    crossLaneChatSessionIds = c.lenient([String].self, forKey: .crossLaneChatSessionIds)
+    dismissedChatSessionIds = c.lenient([String].self, forKey: .dismissedChatSessionIds)
+  }
+}
+
 /// One cloud lane in the overview: on a computer, or without one.
 struct CloudLaneOverview: Decodable, Equatable {
   let laneId: String
@@ -178,8 +224,10 @@ struct CloudLaneOverview: Decodable, Equatable {
   /// Set when the lane has no computer now (`reason`: why it was freed).
   let withoutComputerReason: String?
   let prState: String?
+  /// The lane's pull requests; nil from an older server, which does not list them.
+  let prs: [CloudLanePr]?
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs }
   private struct Without: Decodable { let reason: String? }
 
   init(from decoder: Decoder) throws {
@@ -192,6 +240,7 @@ struct CloudLaneOverview: Decodable, Equatable {
     computer = c.lenient(CloudComputerTruth.self, forKey: .computer)
     withoutComputerReason = c.lenient(Without.self, forKey: .withoutComputer).map { $0.reason ?? "other" }
     prState = c.lenient(String.self, forKey: .prState)
+    prs = c.lenient(ADELossyArray<CloudLanePr>.self, forKey: .prs)?.wrappedValue
   }
 }
 
@@ -209,6 +258,10 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   let projectKey: String?
   /// The chat that started it, when an agent did.
   let parentChatId: String?
+  /// Spawn lineage (`subagent` or `peer`) for CLI subagents; nil from older computers.
+  let spawnKind: String?
+  /// Owning chat session id for an attached shell; nil from older computers.
+  let chatSessionId: String?
   /// `running` or `exited`, as the computer last saw it.
   let status: String?
   let lastActivityAt: String?
@@ -226,14 +279,14 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   var isShell: Bool { kind == "shell" }
 
   private enum CodingKeys: String, CodingKey {
-    case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, status, lastActivityAt, lineCount, updatedAt, laneColor
+    case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, spawnKind, chatSessionId, status, lastActivityAt, lineCount, updatedAt, laneColor
     case pinned, settledAt, snoozedUntil
   }
 
   init(
     machineKey: String, sessionId: String, kind: String, title: String?, laneId: String?, laneName: String?,
     toolType: String?, projectKey: String?, parentChatId: String?, status: String?, lastActivityAt: String?,
-    lineCount: Int, updatedAt: Double, laneColor: String? = nil
+    lineCount: Int, updatedAt: Double, laneColor: String? = nil, spawnKind: String? = nil, chatSessionId: String? = nil
   ) {
     self.laneColor = laneColor
     self.machineKey = machineKey
@@ -245,6 +298,8 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     self.toolType = toolType
     self.projectKey = projectKey
     self.parentChatId = parentChatId
+    self.spawnKind = spawnKind
+    self.chatSessionId = chatSessionId
     self.status = status
     self.lastActivityAt = lastActivityAt
     self.lineCount = lineCount
@@ -262,6 +317,8 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     toolType = c.lenient(String.self, forKey: .toolType)
     projectKey = c.lenient(String.self, forKey: .projectKey)?.lowercased()
     parentChatId = c.lenient(String.self, forKey: .parentChatId)
+    spawnKind = c.lenient(String.self, forKey: .spawnKind)
+    chatSessionId = c.lenient(String.self, forKey: .chatSessionId)
     status = c.lenient(String.self, forKey: .status)
     lastActivityAt = c.lenient(String.self, forKey: .lastActivityAt)
     lineCount = c.lenient(Int.self, forKey: .lineCount) ?? 0
@@ -475,10 +532,11 @@ struct CloudAgentAlwaysAllowRule: Codable, Equatable, Identifiable {
 
   var isMac: Bool { os == "mac" }
   var isIphone: Bool { os == "iphone" }
-  var osLabel: String {
-    if isMac { return "Mac lanes" }
-    if isIphone { return "Cloud iPhone" }
-    return "Linux lanes"
+  /// What it starts without asking, as the list says it.
+  var startsLine: String {
+    if isMac { return "Starts cloud Macs" }
+    if isIphone { return "Starts the cloud iPhone" }
+    return "Starts Linux computers"
   }
 
   var displayTitle: String {
@@ -505,15 +563,6 @@ struct CloudAgentAlwaysAllowRule: Codable, Equatable, Identifiable {
     }
   }
 
-  var displaySubtitle: String {
-    switch scope {
-    case "all": return "Any chat or scout on any machine"
-    case "project": return "On all machines"
-    case "scout": return "Scout on all machines"
-    default: return "This chat only"
-    }
-  }
-
   var symbolName: String {
     switch scope {
     case "all": return "globe"
@@ -536,93 +585,18 @@ struct CloudAgentAlwaysAllowRule: Codable, Equatable, Identifiable {
   }
 }
 
-/// What an unattended agent may spend (`GET /cloud/limits`), with the
+/// The account's saved always-allow rules (`GET /cloud/limits`), with the
 /// revision a write names in `ifRevision`.
-struct CloudAgentLimitsState: Decodable, Equatable {
-  struct Limits: Decodable, Equatable {
-    let unattendedSpend: Bool
-    let machinesPerDay: Int
-    let maxShape: String
-    let extraDiskMonthCents: Int?
-    /// "May they start a Mac?": with `unattendedSpend` on, an unattended agent may start a
-    /// DAEX Cloud Mac with no card. False when unset (every preset) and from an older server.
-    let allowMacStart: Bool
-    /// Saved always-allow rules for starting DAEX Cloud lane computers. Empty from an older server.
-    let alwaysAllow: [CloudAgentAlwaysAllowRule]
-
-    private enum CodingKeys: String, CodingKey { case unattendedSpend, machinesPerDay, maxShape, extraDiskMonthCents, allowMacStart, alwaysAllow }
-
-    init(
-      unattendedSpend: Bool,
-      machinesPerDay: Int,
-      maxShape: String,
-      extraDiskMonthCents: Int?,
-      allowMacStart: Bool = false,
-      alwaysAllow: [CloudAgentAlwaysAllowRule] = []
-    ) {
-      self.unattendedSpend = unattendedSpend
-      self.machinesPerDay = machinesPerDay
-      self.maxShape = maxShape
-      self.extraDiskMonthCents = extraDiskMonthCents
-      self.allowMacStart = allowMacStart
-      self.alwaysAllow = alwaysAllow
-    }
-
-    init(from decoder: Decoder) throws {
-      let c = try decoder.container(keyedBy: CodingKeys.self)
-      unattendedSpend = c.lenient(Bool.self, forKey: .unattendedSpend) ?? true
-      machinesPerDay = c.lenient(Int.self, forKey: .machinesPerDay) ?? 3
-      maxShape = c.lenient(String.self, forKey: .maxShape) ?? "4x16"
-      extraDiskMonthCents = c.lenient(Int.self, forKey: .extraDiskMonthCents)
-      allowMacStart = c.lenient(Bool.self, forKey: .allowMacStart) ?? false
-      alwaysAllow = (try? c.decodeIfPresent([CloudAgentAlwaysAllowRule].self, forKey: .alwaysAllow)) ?? []
-    }
-  }
-
-  let limits: Limits
+struct CloudAlwaysAllowState: Decodable, Equatable {
+  let alwaysAllow: [CloudAgentAlwaysAllowRule]
   let revision: String?
 
   private enum CodingKeys: String, CodingKey { case limits, revision }
 
-  init(limits: Limits, revision: String?) {
-    self.limits = limits
-    self.revision = revision
-  }
-
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    limits = try c.decode(Limits.self, forKey: .limits)
+    alwaysAllow = try c.decode(CloudAlwaysAllowed.self, forKey: .limits).alwaysAllow
     revision = c.lenient(String.self, forKey: .revision)
-  }
-
-  /// The three levels the desktop names (`CLOUD_LIMITS_PRESETS` in `shared/adeCloud.ts`).
-  static let presets: [String: Limits] = [
-    "ask": Limits(unattendedSpend: false, machinesPerDay: 1, maxShape: "4x8", extraDiskMonthCents: nil),
-    "balanced": Limits(unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", extraDiskMonthCents: nil),
-    "hands_off": Limits(unattendedSpend: true, machinesPerDay: 10, maxShape: "4x32", extraDiskMonthCents: nil),
-  ]
-
-  /// The level these limits match, or `custom` (`cloudLimitsPresetOf`).
-  var preset: String {
-    Self.presets.first { _, candidate in
-      candidate.unattendedSpend == limits.unattendedSpend
-        && candidate.machinesPerDay == limits.machinesPerDay
-        && candidate.maxShape == limits.maxShape
-        && candidate.allowMacStart == limits.allowMacStart
-    }?.key ?? "custom"
-  }
-
-  /// The limits as the Settings screen shows them.
-  var phoneLimits: CloudPhoneLimits {
-    CloudPhoneLimits(
-      unattendedSpend: limits.unattendedSpend,
-      machinesPerDay: limits.machinesPerDay,
-      maxShape: limits.maxShape,
-      preset: preset,
-      extraDiskMonthCents: limits.extraDiskMonthCents,
-      allowMacStart: limits.allowMacStart,
-      alwaysAllow: limits.alwaysAllow
-    )
   }
 }
 
@@ -691,6 +665,214 @@ struct CloudMentionSnapshotAnswer: Decodable, Equatable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     unchanged = c.lenient(Bool.self, forKey: .unchanged) ?? false
     snapshot = c.lenient(CloudMentionSnapshot.self, forKey: .snapshot)
+  }
+}
+
+/// The models a DAEX Cloud computer could run when it rested, as it saved them
+/// with its `@` menu, in the server's compact form (`cloudSavedModels.ts`).
+/// The phone keeps this form in Caches too.
+struct CloudSavedModelsCompact: Codable, Equatable {
+  static let version = 1
+
+  /// One model on the wire: only its id when DAEX's own list describes it,
+  /// else `[id, name, efforts]`, the efforts joined with commas. How the
+  /// computer runs the model can follow (`CloudSavedModelRoute`).
+  struct Entry: Codable, Equatable {
+    private struct Route: Decodable {
+      /// The key saved in DAEX that the model runs with.
+      let c: String?
+    }
+
+    let id: String
+    let displayName: String?
+    let efforts: String
+
+    init(id: String, displayName: String?, efforts: String) {
+      self.id = id
+      self.displayName = displayName
+      self.efforts = efforts
+    }
+
+    init(from decoder: Decoder) throws {
+      if let id = try? decoder.singleValueContainer().decode(String.self) {
+        self.init(id: id, displayName: nil, efforts: "")
+        return
+      }
+      var row = try decoder.unkeyedContainer()
+      let id = try row.decode(String.self)
+      let name = try? row.decode(String.self)
+      let efforts = (try? row.decode(String.self)) ?? ""
+      // The phone sends a model change with no key, and the computer refuses
+      // such a model without its key: the list drops this row alone.
+      if (try? row.decode(Route.self))?.c != nil {
+        throw DecodingError.dataCorruptedError(in: row, debugDescription: "runs on a saved key")
+      }
+      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: efforts)
+    }
+
+    func encode(to encoder: Encoder) throws {
+      guard let displayName else {
+        var only = encoder.singleValueContainer()
+        try only.encode(id)
+        return
+      }
+      var row = encoder.unkeyedContainer()
+      try row.encode(contentsOf: [id, displayName, efforts])
+    }
+  }
+
+  /// One saved model with its whole id.
+  struct Model: Equatable {
+    let id: String
+    /// The provider group: `claude`, `opencode`.
+    let provider: String
+    /// OpenCode's own provider (`opencode-go`, `openrouter`); nil for a model that is not one of its own.
+    let source: String?
+    /// The name and efforts; nil when the wire named only the id.
+    let displayName: String?
+    let reasoningTiers: [String]?
+  }
+
+  /// When the computer saved the list, by its own clock (ms). 0: not known.
+  let savedAt: Double
+  /// The computer may run more models than these.
+  let truncated: Bool
+  /// The providers it asked for their models. Nil from an older computer.
+  let asked: [String]?
+  /// By provider, then by OpenCode's own provider, where an id is OpenCode's
+  /// own model id. Every other provider's models are under "", with whole ids.
+  let p: [String: [String: [Entry]]]
+
+  private enum CodingKeys: String, CodingKey { case v, savedAt, truncated, asked, p }
+
+  /// A provider's models as the wire has them: a list, or one list per OpenCode provider.
+  private struct WireModels: Decodable {
+    let bySource: [String: [Entry]]
+
+    init(from decoder: Decoder) throws {
+      if let list = try? ADELossyArray<Entry>(from: decoder) {
+        bySource = ["": list.wrappedValue]
+      } else {
+        bySource = (try? [String: ADELossyArray<Entry>](from: decoder))?.mapValues(\.wrappedValue) ?? [:]
+      }
+    }
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    guard c.lenient(Int.self, forKey: .v) == Self.version, let providers = c.lenient([String: WireModels].self, forKey: .p) else {
+      throw DecodingError.dataCorruptedError(forKey: .v, in: c, debugDescription: "unknown saved models")
+    }
+    savedAt = c.lenient(Double.self, forKey: .savedAt) ?? 0
+    truncated = c.lenient(Bool.self, forKey: .truncated) ?? false
+    asked = c.lenient(ADELossyArray<String>.self, forKey: .asked)?.wrappedValue
+    p = providers.mapValues(\.bySource)
+  }
+
+  /// The same from the full catalog rows of a whole saved copy
+  /// (`compactCloudSavedModels`). Nil when it has none.
+  init?(savedAt: Double, groups: [AgentChatModelCatalogGroup], truncated: Bool, asked: [String]?) {
+    guard !groups.isEmpty else { return nil }
+    var providers: [String: [String: [Entry]]] = [:]
+    var seen = Set<String>()
+    for group in groups {
+      for model in group.providers.flatMap(\.subsections).flatMap(\.models) {
+        // A chat can't run a model that only Cursor's CLI has, and the phone can't pick one that runs on a saved key (`Entry`).
+        guard model.cursorAvailability?.sdk != false, model.credentialId == nil, seen.insert(model.id).inserted else { continue }
+        let own = group.key == "opencode" ? openCodeRegistryParts(model.id) : nil
+        let efforts = (model.reasoningEfforts ?? []).map(\.effort).joined(separator: ",")
+        providers[group.key, default: [:]][own?.source ?? "", default: []]
+          .append(Entry(id: own?.modelId ?? model.id, displayName: model.displayName, efforts: efforts))
+      }
+    }
+    self.savedAt = savedAt
+    self.truncated = truncated
+    self.asked = asked
+    p = providers
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(Self.version, forKey: .v)
+    try c.encode(savedAt, forKey: .savedAt)
+    try c.encode(truncated, forKey: .truncated)
+    try c.encodeIfPresent(asked, forKey: .asked)
+    try c.encode(p, forKey: .p)
+  }
+
+  /// Every saved model, by provider and then by OpenCode's own provider.
+  var models: [Model] {
+    var out: [Model] = []
+    for (provider, sources) in p.sorted(by: { $0.key < $1.key }) {
+      for (source, entries) in sources.sorted(by: { $0.key < $1.key }) {
+        for entry in entries where !entry.id.isEmpty {
+          out.append(Model(
+            id: source.isEmpty ? entry.id : openCodeRegistryId(source: source, modelId: entry.id),
+            provider: provider,
+            source: source.isEmpty ? nil : source,
+            displayName: entry.displayName,
+            reasoningTiers: entry.displayName == nil ? nil : entry.efforts.split(separator: ",").map(String.init)
+          ))
+        }
+      }
+    }
+    return out
+  }
+}
+
+/// `encodeURIComponent`'s own unescaped characters.
+private let openCodeModelIdCharacters = CharacterSet(
+  charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
+)
+
+/// DAEX's id for one of OpenCode's models (`encodeOpenCodeRegistryId`):
+/// `qwen/qwen4-max` of `openrouter` is `opencode/openrouter/qwen%2Fqwen4-max`.
+func openCodeRegistryId(source: String, modelId: String) -> String {
+  "opencode/\(source)/\(modelId.addingPercentEncoding(withAllowedCharacters: openCodeModelIdCharacters) ?? modelId)"
+}
+
+/// The two parts of such an id. Nil for any other id, also a key's own model
+/// (`opencode:<key>:<model>`), and for one that does not encode back to itself.
+func openCodeRegistryParts(_ id: String) -> (source: String, modelId: String)? {
+  let parts = id.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+  guard parts.count == 3, parts[0] == "opencode", !parts[1].isEmpty,
+        let modelId = parts[2].removingPercentEncoding, !modelId.isEmpty,
+        openCodeRegistryId(source: parts[1], modelId: modelId) == id else { return nil }
+  return (parts[1], modelId)
+}
+
+/// `GET /cloud/mentions/:machine?part=models` (`CloudMentionModelsAnswer`). A
+/// server from before `part` answers the whole copy: its models read the same.
+struct CloudSavedModelsAnswer: Decodable, Equatable {
+  let unchanged: Bool
+  /// Nil when the computer saved no list (an older DAEX).
+  let models: CloudSavedModelsCompact?
+
+  private enum CodingKeys: String, CodingKey { case unchanged, models, snapshot }
+
+  private struct WholeCopy: Decodable {
+    struct Models: Decodable {
+      let groups: ADELossyArray<AgentChatModelCatalogGroup>
+      let truncated: Bool?
+      let asked: [String]?
+    }
+
+    let savedAt: Double?
+    let models: Models?
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    unchanged = c.lenient(Bool.self, forKey: .unchanged) ?? false
+    if let compact = c.lenient(CloudSavedModelsCompact.self, forKey: .models) {
+      models = compact
+    } else if let copy = c.lenient(WholeCopy.self, forKey: .snapshot), let whole = copy.models {
+      models = CloudSavedModelsCompact(
+        savedAt: copy.savedAt ?? 0, groups: whole.groups.wrappedValue, truncated: whole.truncated ?? false, asked: whole.asked
+      )
+    } else {
+      models = nil
+    }
   }
 }
 
@@ -811,6 +993,14 @@ extension CloudServerClient {
     return try decode(CloudMentionSnapshotAnswer.self, from: try await send("GET", "cloud/mentions/\(segment(machineKey))", query: query))
   }
 
+  /// Only the models of that saved copy, a few KB; `since` as above. Throws
+  /// `.noAccess` when none is saved, or the computer was deleted. Never wakes.
+  func savedModels(machineKey: String, projectKey: String, since: Double?) async throws -> CloudSavedModelsAnswer {
+    var query = [URLQueryItem(name: "project", value: projectKey), URLQueryItem(name: "part", value: "models")]
+    if let since, since > 0 { query.append(URLQueryItem(name: "since", value: String(format: "%.0f", since))) }
+    return try decode(CloudSavedModelsAnswer.self, from: try await send("GET", "cloud/mentions/\(segment(machineKey))", query: query))
+  }
+
   /// The copy of one CLI or shell session.
   func sessionCopy(machineKey: String, sessionId: String) async throws -> CloudSessionCopy {
     try decode(
@@ -824,15 +1014,18 @@ extension CloudServerClient {
     try decode(CloudCtoCopySummary.self, from: try await send("GET", "cloud/cto", query: [URLQueryItem(name: "origin", value: origin)]))
   }
 
-  func agentLimits() async throws -> CloudAgentLimitsState {
-    try decode(CloudAgentLimitsState.self, from: try await send("GET", "cloud/limits"))
+  func alwaysAllowed() async throws -> CloudAlwaysAllowState {
+    try decode(CloudAlwaysAllowState.self, from: try await send("GET", "cloud/limits"))
   }
 
-  /// Changes only the fields sent. A write that names an older revision is
-  /// refused with `limits_changed` (409): another device changed them first.
-  func setAgentLimits(_ changes: [String: Any], ifRevision: String?) async throws -> CloudAgentLimitsState {
-    let body = try JSONSerialization.data(withJSONObject: ["limits": changes, "ifRevision": ifRevision.map { $0 as Any } ?? NSNull()])
-    return try decode(CloudAgentLimitsState.self, from: try await send("PUT", "cloud/limits", body: body))
+  /// A write that names an older revision is refused with `limits_changed`
+  /// (409): another device changed the list first.
+  func setAlwaysAllowed(_ rules: [CloudAgentAlwaysAllowRule], ifRevision: String?) async throws -> CloudAlwaysAllowState {
+    let body = try JSONSerialization.data(withJSONObject: [
+      "limits": ["alwaysAllow": rules.map(\.jsonDictionary)],
+      "ifRevision": ifRevision.map { $0 as Any } ?? NSNull(),
+    ])
+    return try decode(CloudAlwaysAllowState.self, from: try await send("PUT", "cloud/limits", body: body))
   }
 
   /// One fixed Linear read (`CLOUD_LINEAR_OPS`) with the project's Linear connection.
@@ -841,6 +1034,60 @@ extension CloudServerClient {
     let object = try jsonObject(try await send("POST", "cloud/integrations/linear/query", body: body, timeout: 20))
     guard let data = object["data"] as? [String: Any] else { throw Failure.unreadable }
     return CloudLinearAnswer(data: data, authMode: object["authMode"] as? String)
+  }
+}
+
+// MARK: - Saved models on the phone
+
+/// The model lists of the resting computers this phone read last, in one small
+/// file per account in Caches: the picker opens on them at once, also offline.
+struct CloudSavedModelsFile {
+  struct Computer: Codable, Equatable {
+    let key: String
+    let models: CloudSavedModelsCompact
+  }
+
+  static let maxComputers = 20
+  /// One at a time and in order, so a save never comes after the sign-out that removes the files.
+  private static let queue = DispatchQueue(label: "com.ade.ios.cloud-saved-models", qos: .userInitiated)
+
+  let directory: URL
+
+  init(directory: URL = URL.cachesDirectory.appending(path: "cloud-saved-models", directoryHint: .isDirectory)) {
+    self.directory = directory
+  }
+
+  private func file(account: String) -> URL {
+    let name = SHA256.hash(data: Data(account.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    return directory.appending(path: "\(name).json", directoryHint: .notDirectory)
+  }
+
+  /// The account's computers, the newest list last. Empty when there is no readable file.
+  func load(account: String) async -> [Computer] {
+    let file = file(account: account)
+    return await withCheckedContinuation { continuation in
+      Self.queue.async {
+        let data = try? Data(contentsOf: file)
+        continuation.resume(returning: data.flatMap { try? JSONDecoder().decode([Computer].self, from: $0) } ?? [])
+      }
+    }
+  }
+
+  func save(_ computers: [Computer], account: String) {
+    let file = file(account: account)
+    Self.queue.async {
+      do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(computers).write(to: file, options: .atomic)
+      } catch {
+        cloudAtRestLog.error("cloud_at_rest save=models failed error=\(String(describing: error), privacy: .public)")
+      }
+    }
+  }
+
+  /// Every account's file, before this returns.
+  func removeAll() {
+    Self.queue.sync { try? FileManager.default.removeItem(at: directory) }
   }
 }
 
@@ -878,6 +1125,11 @@ final class CloudAtRestStore: ObservableObject {
   private var mentionMenus: [String: (snapshot: CloudMentionSnapshot?, checkedAt: Date)] = [:]
   private var mentionReads: [String: Task<CloudMentionSnapshot?, Never>] = [:]
   private static let mentionRecheck: TimeInterval = 30
+  /// The resting computers' saved models, the newest list last. Nil until this account's file is read.
+  private var modelComputers: [CloudSavedModelsFile.Computer]?
+  private var modelsCheckedAt: [String: Date] = [:]
+  private var modelReads: [String: Task<CloudSavedModelsCompact?, Never>] = [:]
+  private let modelsFile = CloudSavedModelsFile()
   /// Bumped on an account change: an answer for the last account drops,
   /// also in a caller that awaited it (it compares the value it started with).
   private(set) var generation = 0
@@ -893,6 +1145,10 @@ final class CloudAtRestStore: ObservableObject {
     summaryReadAt = [:]
     mentionMenus = [:]
     mentionReads = [:]
+    modelComputers = nil
+    modelsCheckedAt = [:]
+    modelReads = [:]
+    modelsFile.removeAll()
   }
 
   private static func mentionKey(machineKey: String, projectKey: String, laneId: String?) -> String {
@@ -945,6 +1201,78 @@ final class CloudAtRestStore: ObservableObject {
     return snapshot
   }
 
+  /// The models a resting computer saved, as this phone holds them, with no request.
+  func heldSavedModels(machineKey: String, projectKey: String) async -> CloudSavedModelsCompact? {
+    if modelComputers == nil {
+      guard let account = AccountService.shared.identity?.userId else { return nil }
+      let started = generation
+      let saved = await modelsFile.load(account: account)
+      guard started == generation else { return nil }
+      if modelComputers == nil { modelComputers = saved }
+    }
+    let key = Self.mentionKey(machineKey: machineKey, projectKey: projectKey, laneId: nil)
+    return modelComputers?.first { $0.key == key }?.models
+  }
+
+  /// The models a resting computer saved (`part=models`), asked at most every
+  /// 30 s while a picker opens. One download per sleep, as the menu's. A
+  /// failed read keeps the held list. Nil when none is saved: the caller
+  /// lists DAEX Cloud's own models. Never wakes the computer.
+  func savedModels(machineKey: String, projectKey: String, using sync: SyncService) async -> CloudSavedModelsCompact? {
+    let key = Self.mentionKey(machineKey: machineKey, projectKey: projectKey, laneId: nil)
+    let started = generation
+    let held = await heldSavedModels(machineKey: machineKey, projectKey: projectKey)
+    guard started == generation else { return nil }
+    if let at = modelsCheckedAt[key], Date().timeIntervalSince(at) < Self.mentionRecheck { return held }
+    if let read = modelReads[key] {
+      let models = await read.value
+      guard started == generation else { return nil }
+      return models
+    }
+    #if DEBUG
+    if isFixture { return held }
+    #endif
+    let read = Task { () -> CloudSavedModelsCompact? in
+      guard let client = await sync.cloudServerClient() else {
+        return started == generation ? held : nil
+      }
+      var models = held
+      do {
+        let answer = try await client.savedModels(machineKey: machineKey, projectKey: projectKey, since: held?.savedAt)
+        if !answer.unchanged { models = answer.models }
+      } catch CloudServerClient.Failure.noAccess {
+        models = nil
+      } catch {
+        cloudAtRestLog.error("cloud_at_rest read=saved_models failed error=\(String(describing: error), privacy: .public)")
+        return started == generation ? held : nil
+      }
+      // An answer for the last account (a sign-out meanwhile) is not kept.
+      guard started == generation else { return nil }
+      modelsCheckedAt[key] = Date()
+      keepSavedModels(models, key: key)
+      return models
+    }
+    modelReads[key] = read
+    let models = await read.value
+    guard started == generation else { return nil }
+    modelReads[key] = nil
+    return models
+  }
+
+  /// Keeps one computer's list, or forgets it, and writes the file only when that changed it.
+  private func keepSavedModels(_ models: CloudSavedModelsCompact?, key: String) {
+    guard let account = AccountService.shared.identity?.userId else { return }
+    var computers = modelComputers ?? []
+    guard computers.first(where: { $0.key == key })?.models != models else { return }
+    computers.removeAll { $0.key == key }
+    if let models { computers.append(CloudSavedModelsFile.Computer(key: key, models: models)) }
+    computers = computers.suffix(CloudSavedModelsFile.maxComputers)
+    modelComputers = computers
+    modelsFile.save(computers, account: account)
+    // An open chat's newer-version offer follows what its computer runs.
+    WorkModelCatalogRevision.shared.bump()
+  }
+
   static func summaryKey(machineKey: String, laneId: String) -> String {
     "\(machineKey.lowercased())|\(laneId)"
   }
@@ -989,6 +1317,35 @@ final class CloudAtRestStore: ObservableObject {
       }) { return lane }
     }
     return nil
+  }
+
+  /// The pull requests saved for one lane: under this computer's key, else
+  /// under the key of the lane's other computer (a replaced one), plus any
+  /// pull request on another lane that explicitly links `sessionId`.
+  func lanePrs(machineKey: String, laneId: String, sessionId: String? = nil) -> [CloudLanePr] {
+    var result = (lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.prs ?? []
+    guard let sessionId = nonEmptyTrimmed(sessionId) else { return result }
+    var seen = Set(result.map { "\($0.repoOwner.lowercased())/\($0.repoName.lowercased())#\($0.number)" })
+    for overview in overviews.values {
+      for other in overview.lanes where other.laneId != laneId {
+        guard let prs = other.prs else { continue }
+        for pr in prs where pr.crossLaneChatSessionIds?.contains(sessionId) == true {
+          let key = "\(pr.repoOwner.lowercased())/\(pr.repoName.lowercased())#\(pr.number)"
+          if seen.insert(key).inserted {
+            result.append(pr)
+          }
+        }
+      }
+    }
+    return result
+  }
+
+  /// The branch one lane is on: the one its computer saved beside its pull
+  /// requests, else the account's own record of the lane.
+  func laneBranch(machineKey: String, laneId: String) -> String? {
+    let saved = overviews.values.flatMap(\.git).filter { $0.laneId == laneId }
+    return nonEmptyTrimmed((saved.first { $0.machineKey.lowercased() == machineKey.lowercased() } ?? saved.first)?.branch)
+      ?? nonEmptyTrimmed((lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.branch)
   }
 
   /// Reads one project's overview, unless it was read in the last 15 s. A
@@ -1037,7 +1394,7 @@ final class CloudAtRestStore: ObservableObject {
     guard let client = await sync.cloudServerClient() else {
       guard started == generation else { return }
       summaryReadAt.removeValue(forKey: key)
-      summaries[key] = .failed("Sign in to \(Brand.name) to read this lane's saved Git state.")
+      summaries[key] = .failed(sync.cloudSignInProblem("read this lane's saved Git state"))
       return
     }
     guard started == generation else { return }
@@ -1129,7 +1486,8 @@ extension SyncService {
   /// phone reads the account server itself with its own sign-in.
   var cloudSettingsOffered: Bool {
     if cloudAvailable && cloudSupported { return true }
-    return CloudPaneStore.readsDirect(self) && AccountService.shared.isSignedIn
+    // On a computer that has not answered yet, the last clear answer holds.
+    return AccountService.shared.isSignedIn && (CloudPaneStore.readsDirect(self) || CloudAccessMemory.hadAccess)
   }
 
   /// The open project's GitHub repository, for direct GitHub reads.

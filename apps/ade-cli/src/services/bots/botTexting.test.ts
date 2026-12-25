@@ -23,6 +23,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   const chat = {
     sendMessage: vi.fn(async (_args: Record<string, unknown>) => ({})),
     listPendingInputs: () => ({ requests: open }),
+    isPendingInputLeftByRestart: vi.fn((_args: { sessionId: string; itemId: string }) => false),
     respondToInput: vi.fn(async (_args: Record<string, unknown>) => ({})),
     requestChatInput: vi.fn(async (_args: Record<string, any>): Promise<unknown> => ({ decision: "cancel" })),
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
@@ -44,8 +45,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   let row: Row = { botId: SCOUT, at: "1" };
   /** What the account says, before this computer has heard it. */
   let news: Row = null;
+  let run = 1;
   const start = () => {
     const texting = createBotTexting({
+      runId: `run-${run}`,
       texting: () => row,
       pull: async () => { if (news) row = news; return true; },
       isHere: (botId) => botId === SCOUT,
@@ -103,6 +106,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
     },
     restart() {
+      run += 1;
       texting.dispose();
       texting = start();
     },
@@ -129,6 +133,58 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t2", text: "and tests?" });
     scout.emit({ type: "user_message", text: "another in the app" }, { ...read("t2"), steerId: "s1", deliveryState: "accepted" }, text("Working.", "m4"), { ...read("t2"), steerId: "s1", deliveryState: "inline" }, text("Tests pass.", "m5"), done("turn-3"));
     await vi.waitFor(() => expect(scout.words()).toEqual(["Two fixes shipped.", "Tests pass."]));
+
+    // Two texts in a row, read in one turn: both answers go out, though the scout went on to work on the second
+    // with a tool. What it wrote on the way to that tool doesn't.
+    await scout.arrive({ id: "t3", text: "how many open?" });
+    await scout.arrive({ id: "t4", text: "and closed?" });
+    scout.emit(
+      read("t3"), { ...read("t4"), steerId: "s2", deliveryState: "inline" }, text("Three open.", "m6"),
+      { type: "tool_call", tool: "x", itemId: "c2", messageId: "m7" }, text("Counting.", "m8"), { type: "tool_call", tool: "x", itemId: "c3", messageId: "m8" },
+      text("Nine closed.", "m9"), done("turn-4"),
+    );
+    await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Three open.", "Nine closed."]));
+
+    // Claude can end the turn with a text unread and answer it in a turn of its own, which it says by starting on it.
+    // A turn nobody texted for stays in the app.
+    const started = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
+    await scout.arrive({ id: "t5", text: "how many merged?" });
+    await scout.arrive({ id: "t6", text: "and today?" });
+    scout.emit(
+      read("t5"), { ...read("t6"), steerId: "s3", deliveryState: "inline" }, text("Forty merged.", "m10"), done("turn-5"),
+      started("s3"), text("Two today.", "m11"), done("turn-6"),
+      started("s3"), text("A background check ended.", "m12"), done("turn-7"),
+    );
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Forty merged.", "Two today."]));
+
+    // The computer restarts while one still waits in Claude's queue, which ends with it: the person hears so, once.
+    await scout.arrive({ id: "t7", text: "and this week?" });
+    await scout.arrive({ id: "t8", text: "who did most?" });
+    scout.emit(read("t7"), { ...read("t8"), steerId: "s4", deliveryState: "inline" }, { ...started("s4"), status: "queued" });
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(6)).toEqual(["I missed your last text. Can you send it again?"]));
+    scout.emit(text("Nine this week.", "m13"), done("turn-8"));
+    scout.restart();
+    await scout.arrive({ id: "t9", text: "who did most?" });
+    scout.emit(read("t9"), text("Moss did.", "m14"), done("turn-9"));
+    await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Nine this week.", "Moss did."]));
+  });
+
+  it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
+    const scout = setup();
+    const codex = (words: string, itemId: string, phase?: string) => ({ ...text(words, "m1"), itemId, ...(phase ? { phase } : {}) });
+    const command = { type: "command", itemId: "c1" };
+    await scout.arrive({ id: "t1", text: "how many open?" });
+    await scout.arrive({ id: "t2", text: "and closed?" });
+    scout.emit(read("t1"), codex("Looking.", "i1", "commentary"), command, codex("Three ", "i2"), command, codex("open.", "i2", "final_answer"));
+    // The computer restarts before the second text's turn is done.
+    scout.emit({ ...read("t2"), steerId: "s1", deliveryState: "inline" }, codex("Checking.", "i3", "commentary"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Three open."]));
+    scout.restart();
+    await new Promise((resolve) => setImmediate(resolve));
+    // The note after the answer has no label yet when its command starts.
+    scout.emit({ type: "command", itemId: "c2" }, codex("Nine closed.", "i4", "final_answer"), codex("Also checking", "i5"), { type: "command", itemId: "c3" }, codex("All done.", "i6", "final_answer"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Three open.", "Nine closed.", "All done."]));
   });
 
   it("still answers after a restart in the middle of the turn", async () => {
@@ -166,11 +222,18 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t2", text: "yes" });
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
 
-    // The card went away with a restart: the text that waited behind it still reaches the scout.
+    // A restart left the card open with nobody waiting for it: the text that waited behind it still reaches the scout.
     expect(scout.chat.sendMessage).toHaveBeenCalledTimes(1);
-    scout.open.length = 0;
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
     scout.restart();
-    await vi.waitFor(() => expect(scout.chat.sendMessage.mock.calls.map(([args]) => args.text)).toEqual(["deploy it", "yes"]));
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes"]));
+
+    // Nor is an approval it left open declined by a text about something else.
+    scout.open.push({ requestId: "r2", itemId: "tool-1", source: "claude", kind: "approval", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false });
+    await scout.arrive({ id: "t3", text: "how is it going?" });
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

@@ -1,7 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipc";
-
-type Invoke = ReturnType<typeof vi.fn>;
+import { mountPreloadBridge } from "./mountPreloadBridge.testHarness";
 
 const remoteBinding = {
   kind: "remote",
@@ -13,44 +12,12 @@ const remoteBinding = {
   displayName: "repo",
 } as const;
 
-function installElectronMock(invoke: Invoke): void {
-  vi.doMock("electron", () => ({
-    contextBridge: {
-      exposeInMainWorld: vi.fn((_name: string, value: unknown) => {
-        (globalThis as any).__adeBridge = value;
-      }),
-    },
-    ipcRenderer: {
-      invoke,
-      on: vi.fn(),
-      removeListener: vi.fn(),
-    },
-    webFrame: {
-      getZoomLevel: vi.fn(() => 0),
-      setZoomLevel: vi.fn(),
-      getZoomFactor: vi.fn(() => 1),
-    },
-  }));
-}
-
-async function loadBridge(invoke: Invoke): Promise<any> {
-  installElectronMock(invoke);
-  await import("./preload");
-  return (globalThis as any).__adeBridge;
-}
+afterEach(() => {
+  vi.resetModules();
+  vi.doUnmock("electron");
+});
 
 describe("preload provider runtime contracts", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   it("normalizes every provider instance runtime wrapper to its IPC shape", async () => {
     const instance = { id: "codex:one", provider: "codex", label: "Work" };
     const settings = { enabled: true, accountLabel: "Work" };
@@ -73,7 +40,7 @@ describe("preload provider runtime contracts", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const bridge = await loadBridge(invoke);
+    const { bridge } = await mountPreloadBridge(invoke);
 
     await expect(bridge.providerInstances.list({ provider: "codex" })).resolves.toEqual([instance]);
     await expect(bridge.providerInstances.create({ provider: "codex", label: "Work" })).resolves.toEqual(results.create);
@@ -114,22 +81,20 @@ describe("preload provider runtime contracts", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const remoteBridge = await loadBridge(remoteInvoke);
+    const { bridge: remoteBridge } = await mountPreloadBridge(remoteInvoke);
     await expect(remoteBridge.usage.consumeResetCredit({ accountId: "codex:one" })).resolves.toEqual({
       ok: true,
       status: "reset",
     });
     expect(remoteInvoke).not.toHaveBeenCalledWith(IPC.usageConsumeResetCredit, expect.anything());
 
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
     const fallbackResult = { ok: false, message: "offline" };
     const fallbackInvoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) return { binding: null };
       if (channel === IPC.usageConsumeResetCredit) return fallbackResult;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const fallbackBridge = await loadBridge(fallbackInvoke);
+    const { bridge: fallbackBridge } = await mountPreloadBridge(fallbackInvoke);
     await expect(fallbackBridge.usage.consumeResetCredit({ accountId: "codex:one" })).resolves.toEqual(fallbackResult);
     expect(fallbackInvoke).toHaveBeenCalledWith(IPC.usageConsumeResetCredit, { accountId: "codex:one" });
   });
@@ -147,7 +112,7 @@ describe("preload provider runtime contracts", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const bridge = await loadBridge(invoke);
+    const { bridge } = await mountPreloadBridge(invoke);
 
     await expect(bridge.account.getMachineInventory()).resolves.toEqual(inventory);
     expect(invoke).not.toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, expect.anything());

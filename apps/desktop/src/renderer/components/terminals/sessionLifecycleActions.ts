@@ -752,7 +752,7 @@ export async function archiveAgentCliSession(
     showToast({
       id: `archive-cli:${session.id}`,
       title: "CLI session archived",
-      message: "Restore it from Settings › Deleted & Archived › Archive.",
+      message: "Restore it from Settings › Deleted & Archived › Archived.",
     });
     return true;
   } catch (error) {

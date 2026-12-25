@@ -7,10 +7,9 @@ import UIKit
 ///
 /// The picture is the whole surface: full screen on a phone (and the Duo's
 /// front screen), or the whole tools pane beside or above the chat on a large
-/// display. Nothing is drawn over it but one floating menu button, which the
-/// person can drag out of the way; every control is in its menu: Take over
-/// and Return to agent, Inspect, Turn, Stop, Placement,
-/// Reconnect, Close. Turn draws the picture a quarter turn round, so a wide
+/// display. The shared toolbar handles navigation and input modes. The
+/// actions menu keeps thread-specific actions like Return to agent, Stop,
+/// Placement and Reconnect. Turn rotates the picture so a wide
 /// screen can fill a tall page; it is remembered per place (`LiveStageTurns`).
 ///
 /// While watching, the picture zooms (pinch, pan, double-tap) and a single
@@ -52,14 +51,19 @@ struct MacDesktopViewer: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.liveStageClose) private var stageClose
   @Environment(\.liveStageContext) private var stageContext
+  @Environment(\.liveStageTransparentBackdrop) private var transparentBackdrop
+  @Environment(\.liveStageEmbeddedInDrawer) private var embeddedInDrawer
+  @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
 
   /// Seeded with the caller's last snapshot so the ribbon and the picture's
   /// geometry are right on the first frame rather than after the first poll.
   @State private var desktop: WorkToolsMacDesktopState?
   @State private var session: MacDesktopLiveSession?
   @StateObject private var lease = MacDesktopControlHolder()
-  /// A DAEX Cloud Mac's screen through NoMac's own viewer, instead of this view's video.
+  /// Account video remains available if the native lane stream is unavailable.
+  @State private var failedNativeCloudID: String?
   @StateObject private var cloudMac = CloudMacScreenModel()
   #if DEBUG
   /// The fixture's stand-in session: never started, so it subscribes to
@@ -72,9 +76,6 @@ struct MacDesktopViewer: View {
     botScreen: MacDesktopLiveSession.BotScreen(botId: "preview", machineKey: "preview", width: 1728, height: 1080)
   )
   #endif
-  /// This view's own safe area, read outside the stage (which ignores it).
-  /// Used for the deck when no `chromeInsets` came in.
-  @State private var ownSafeArea = EdgeInsets()
   /// The Off card's Start is in flight. Opening this viewer never starts a
   /// display; only that button does.
   @State private var starting = false
@@ -90,8 +91,11 @@ struct MacDesktopViewer: View {
   /// The Turn key from before Take over turned the phone; nil otherwise.
   @State private var controlTurnKey: String?
   @State private var menuOpen = false
+  @State private var railKeyboardOn = false
+  @State private var railShortcutsOpen = false
+  @State private var laptopCombinedPad = false
   /// Trackpad (the deck drives a pointer) or Touch (the finger is the pointer).
-  @AppStorage(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
+  @SavedSetting(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
   @State private var hint: String?
   @State private var hintTask: Task<Void, Never>?
   #if DEBUG
@@ -101,24 +105,6 @@ struct MacDesktopViewer: View {
   /// subscription.
   @State private var inspect: LiveInspectMarkupModel?
 
-  #if DEBUG
-  init(
-    laneId: String,
-    initialState: WorkToolsMacDesktopState?,
-    chatSessionId: String? = nil,
-    presentation: LiveStagePresentation = .fullScreen,
-    chromeInsets: EdgeInsets? = nil,
-    preview: MacDesktopViewerPreview? = nil
-  ) {
-    self.laneId = laneId
-    self.chatSessionId = chatSessionId
-    self.presentation = presentation
-    self.chromeInsets = chromeInsets
-    self.preview = preview
-    _desktop = State(initialValue: preview?.desktop ?? initialState)
-    _previewControlling = State(initialValue: preview?.controlling ?? false)
-  }
-  #else
   init(
     laneId: String,
     initialState: WorkToolsMacDesktopState?,
@@ -131,6 +117,26 @@ struct MacDesktopViewer: View {
     self.presentation = presentation
     self.chromeInsets = chromeInsets
     _desktop = State(initialValue: initialState)
+  }
+
+  #if DEBUG
+  init(
+    laneId: String,
+    initialState: WorkToolsMacDesktopState?,
+    chatSessionId: String? = nil,
+    presentation: LiveStagePresentation = .fullScreen,
+    chromeInsets: EdgeInsets? = nil,
+    preview: MacDesktopViewerPreview?
+  ) {
+    self.init(
+      laneId: laneId,
+      initialState: preview?.desktop ?? initialState,
+      chatSessionId: chatSessionId,
+      presentation: presentation,
+      chromeInsets: chromeInsets
+    )
+    self.preview = preview
+    _previewControlling = State(initialValue: preview?.controlling ?? false)
   }
   #endif
 
@@ -149,10 +155,8 @@ struct MacDesktopViewer: View {
     return lease.controlling || cloudMac.controls
   }
 
-  /// The DAEX Cloud Mac this lane runs on, while its screen is on: NoMac's
-  /// viewer shows it (an account call, no wake). Nil for a local or paired
-  /// Mac, a PC or Linux, and a Cloud Mac whose older DAEX keeps the lane on a
-  /// second display, which keep this view's own video.
+  /// The Cloud Mac eligible for the NoMac fallback when native streaming is
+  /// unavailable. Only the main display can be reached through that viewer.
   private var cloudMacInstanceId: String? {
     guard !isPreview, macDesktopIsMainDisplay(desktop?.display), desktop?.windowsDesktop == nil, desktop?.linuxDesktop == nil else { return nil }
     let remote = workParseRemoteLaneId(laneId)
@@ -165,27 +169,81 @@ struct MacDesktopViewer: View {
     lifecycleModifiers(viewerBody)
   }
 
+  private var hasDisplayForStage: Bool {
+    #if DEBUG
+    if isPreview { return desktop?.display != nil }
+    #endif
+    if cloudMac.inUse { return desktop?.display != nil }
+    // A paused session keeps its picture, and so its layout, through a drop.
+    return desktop?.display != nil && session != nil
+  }
+
+  private var activeLaptopMode: MacDesktopLaptopMode {
+    MacDesktopLaptopModeLogic.activeMode(
+      keyboardOn: railKeyboardOn,
+      inputMode: inputMode.wrappedValue,
+      combinedPad: laptopCombinedPad
+    )
+  }
+
+  private func selectLaptopMode(_ mode: MacDesktopLaptopMode) {
+    MacDesktopLaptopModeLogic.apply(
+      mode,
+      inputMode: inputMode,
+      keyboardOn: $railKeyboardOn,
+      combinedPad: $laptopCombinedPad
+    )
+  }
+
   private var viewerBody: some View {
-    LiveStageScreenFrame(
-      presentation: presentation,
-      chromeInsets: chromeInsets,
-      turned: turned,
-      hint: hint,
-      symbolName: controlling ? "cursorarrow.rays" : "ellipsis",
-      alert: controlling,
-      menuOpen: $menuOpen,
-      onBackdropTap: { toggleMenu() },
-      picture: { stageContent },
-      panel: { menuPanel }
-    )
-    .background(
-      GeometryReader { proxy in
-        Color.clear
-          .onAppear { ownSafeArea = proxy.safeAreaInsets }
-          .onChange(of: proxy.safeAreaInsets) { _, next in ownSafeArea = next }
+    return ZStack {
+      if presentation.isFullScreen || !transparentBackdrop {
+        Color.black.ignoresSafeArea()
       }
-    )
-    .persistentSystemOverlays(presentation.isFullScreen && controlling ? .hidden : .automatic)
+      GeometryReader { root in
+        let safe = chromeInsets ?? root.safeAreaInsets
+        let totalSize = CGSize(
+          width: root.size.width + root.safeAreaInsets.leading + root.safeAreaInsets.trailing,
+          height: root.size.height + root.safeAreaInsets.top + root.safeAreaInsets.bottom
+        )
+        let canFoldHalf = presentation.isFullScreen && !turned && hasDisplayForStage
+        let isLaptopFold = canFoldHalf && duo.fold.isStacked
+        let chromeInControlHalf = canFoldHalf && duo.fold.frame != nil
+        let rightRail = presentation.isFullScreen
+          && MacDesktopChromeLayout.usesVerticalRightRail(size: totalSize, safe: root.safeAreaInsets, duo: duo)
+        HStack(spacing: 0) {
+          VStack(spacing: 0) {
+            if !rightRail && !chromeInControlHalf {
+              horizontalBar(safe: safe)
+            }
+            if rightRail || !chromeInControlHalf {
+              hintBanner
+            }
+            stageHost(
+              safe: safe,
+              rightRail: rightRail,
+              isLaptopFold: isLaptopFold,
+              chromeInControlHalf: chromeInControlHalf
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          }
+          if rightRail {
+            verticalActionRail(safe: root.safeAreaInsets, totalSize: totalSize)
+              .frame(width: root.safeAreaInsets.trailing)
+          }
+        }
+        .ignoresSafeArea(
+          isLaptopFold ? .all : .container,
+          edges: presentation.isPane
+            ? (embeddedInDrawer ? [] : .vertical)
+            : .all
+        )
+      }
+      .ignoresSafeArea(.keyboard, edges: presentation.isFullScreen && !turned && !cloudMac.inUse ? .bottom : [])
+    }
+    .environment(\.colorScheme, .dark)
+    .statusBarHidden(hidesStatusBar || presentation.isFullScreen)
+    .persistentSystemOverlays(presentation.isFullScreen && (controlling || duo.fold.isStacked) ? .hidden : .automatic)
     .fullScreenCover(isPresented: Binding(
       get: { inspect != nil },
       set: { presented in if !presented, inspect != nil { exitInspect() } }
@@ -199,7 +257,7 @@ struct MacDesktopViewer: View {
 
   /// The subscription's and the poll's lifetime.
   private func lifecycleModifiers<Content: View>(_ content: Content) -> some View {
-    content
+    streamModifiers(content
       .task(id: laneId) {
         guard !isPreview else { return }
         await refresh()
@@ -233,7 +291,13 @@ struct MacDesktopViewer: View {
       }
       .task(id: givenControlKey) {
         guard givenControlKey != nil, !controlling else { return }
-        if cloudMac.inUse { cloudMacTakeOver() } else { takeControl() }
+        if cloudMac.inUse { return cloudMacTakeOver() }
+        // The key is set with the session, before its first picture, and
+        // `takeControl` refuses until the picture is live.
+        while session?.phase != .live {
+          do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        if !controlling { takeControl() }
       }
       // A Cloud Mac's page renews the lease here; the video's picture renews its own.
       .task(id: cloudMac.inUse ? lease.holderId : nil) {
@@ -273,7 +337,13 @@ struct MacDesktopViewer: View {
       // viewer went away): the lease Take over took goes back with it.
       .onChange(of: cloudMac.wantsControl) { _, wants in
         if !wants { lease.release(laneId: laneId, using: syncService) }
-      }
+      })
+  }
+
+  /// What starts, stops and picks the picture's source. Apart from the rest:
+  /// one chain of all of them is too long for the type checker.
+  private func streamModifiers<Content: View>(_ content: Content) -> some View {
+    content
       .onChange(of: scenePhase) { _, phase in
         if phase == .background { lease.release(laneId: laneId, using: syncService) }
         updateLifecycle()
@@ -291,6 +361,11 @@ struct MacDesktopViewer: View {
       .onChange(of: cloudMacInstanceId) { _, _ in updateLifecycle() }
       // An older account server (no link) hands the picture back to this view's video.
       .onChange(of: cloudMac.phase) { _, _ in updateLifecycle() }
+      .dropsHeldPicture(using: syncService) {
+        guard session?.isPaused == true else { return }
+        stopSession()
+        updateLifecycle()
+      }
   }
 
   private var machineListChanges: AnyPublisher<Void, Never> {
@@ -302,52 +377,107 @@ struct MacDesktopViewer: View {
 
   private var cornerRadius: CGFloat { presentation.screenCornerRadius }
 
-  @ViewBuilder
-  private var stageContent: some View {
-    #if DEBUG
-    if preview != nil {
-      previewStage
-    } else {
-      liveStage
+  private func stageHost(
+    safe: EdgeInsets,
+    rightRail: Bool,
+    isLaptopFold: Bool,
+    chromeInControlHalf: Bool
+  ) -> some View {
+    let gap: CGFloat = (presentation.isPane && !embeddedInDrawer) ? presentation.pictureGap : 0
+    return ZStack(alignment: .bottom) {
+      GeometryReader { box in
+        let container = CGSize(width: max(0, box.size.width - gap * 2), height: max(0, box.size.height - gap * 2))
+        let inner = turned ? CGSize(width: container.height, height: container.width) : container
+        stageContent(
+          safe: safe,
+          rightRail: rightRail,
+          isLaptopFold: isLaptopFold,
+          chromeInControlHalf: chromeInControlHalf
+        )
+        .frame(width: inner.width, height: inner.height)
+        .livePictureViewport()
+        .liveStageQuarterTurn(turned, in: container)
+        .position(x: gap + container.width / 2, y: gap + container.height / 2)
+        .frame(width: box.size.width, height: box.size.height)
+      }
     }
-    #else
-    liveStage
-    #endif
   }
 
   @ViewBuilder
-  private var liveStage: some View {
+  private func stageContent(
+    safe: EdgeInsets,
+    rightRail: Bool,
+    isLaptopFold: Bool,
+    chromeInControlHalf: Bool
+  ) -> some View {
+    if isPreview {
+      #if DEBUG
+      previewStage(
+        safe: safe,
+        rightRail: rightRail,
+        isLaptopFold: isLaptopFold,
+        chromeInControlHalf: chromeInControlHalf
+      )
+      #endif
+    } else {
+      liveStage(
+        safe: safe,
+        rightRail: rightRail,
+        isLaptopFold: isLaptopFold,
+        chromeInControlHalf: chromeInControlHalf
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func liveStage(
+    safe: EdgeInsets,
+    rightRail: Bool,
+    isLaptopFold: Bool,
+    chromeInControlHalf: Bool
+  ) -> some View {
     if cloudMac.inUse, let display = desktop?.display {
       // NoMac's picture needs no connection to the lane's machine; only control does.
-      cloudMacStage(display)
+      if isLaptopFold {
+        cloudMacLaptopStage(display)
+      } else {
+        cloudMacStage(display)
+      }
+    } else if let session, let display = desktop?.display {
+      // Before the reasons below: a paused session has a picture to show, and a
+      // dropped connection makes some of them true.
+      ZStack {
+        takeoverStage(
+          display: display,
+          session: session,
+          safe: safe,
+          rightRail: rightRail,
+          isLaptopFold: isLaptopFold,
+          chromeInControlHalf: chromeInControlHalf,
+          previewControlling: nil
+        )
+        .overlay { controlRing }
+        MacDesktopViewerStatusOverlay(
+          session: session,
+          hostError: desktop?.stream?.lastError,
+          offline: !syncService.presentedLink.showsLive && !syncService.isLaneMachineConnected(laneId: laneId),
+          onReconnect: { reconnect() }
+        )
+        .onReceive(session.$phase.receive(on: DispatchQueue.main)) { phase in
+          guard case .failed = phase, self.session === session,
+                let id = cloudMacInstanceId, failedNativeCloudID != id else { return }
+          failedNativeCloudID = id
+          updateLifecycle()
+        }
+      }
     } else if !syncService.supportsMacDesktopStream(laneId: laneId) {
-      MacDesktopStageMessage(text: syncService.isLaneMachineConnected(laneId: laneId)
+      MacDesktopStageMessage(text: syncService.laneMachineShowsLive(laneId: laneId)
         ? "Live video isn't available from \(syncService.laneMachineName(laneId: laneId))."
         : "Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
     } else if desktop?.supported == false {
       MacDesktopStageMessage(text: "A lane screen can't run on \(syncService.laneMachineName(laneId: laneId)).")
-    } else if let display = desktop?.display {
-      if let session {
-        ZStack {
-          MacDesktopTakeoverStage(
-            laneId: laneId,
-            display: display,
-            session: session,
-            lease: lease,
-            family: MacDesktopHostFamily(desktop),
-            inputMode: inputMode,
-            cornerRadius: cornerRadius,
-            insets: deckInsets,
-            onTap: { toggleMenu() }
-          )
-          .overlay { controlRing }
-          MacDesktopViewerStatusOverlay(
-            session: session,
-            hostError: desktop?.stream?.lastError,
-            onReconnect: { reconnect() }
-          )
-        }
-      } else if !syncService.isLaneMachineConnected(laneId: laneId) {
+    } else if desktop?.display != nil {
+      if !syncService.laneMachineShowsLive(laneId: laneId) {
         MacDesktopStageMessage(text: "Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
       } else {
         ProgressView().tint(.white)
@@ -356,6 +486,119 @@ struct MacDesktopViewer: View {
       ProgressView().tint(.white)
     } else {
       offCard
+    }
+  }
+
+  private func stageInsets(safe: EdgeInsets, rightRail: Bool, isLaptopFold: Bool) -> EdgeInsets {
+    if isLaptopFold || presentation.isPane { return EdgeInsets() }
+    if rightRail {
+      return EdgeInsets(top: 0, leading: safe.leading, bottom: 0, trailing: 0)
+    }
+    return EdgeInsets(top: 0, leading: safe.leading, bottom: 0, trailing: safe.trailing)
+  }
+
+  private func takeoverStage(
+    display: WorkToolsMacDesktopDisplay,
+    session: MacDesktopLiveSession,
+    safe: EdgeInsets,
+    rightRail: Bool,
+    isLaptopFold: Bool,
+    chromeInControlHalf: Bool,
+    previewControlling: Bool?
+  ) -> some View {
+    let insets = stageInsets(safe: safe, rightRail: rightRail, isLaptopFold: isLaptopFold)
+    return MacDesktopTakeoverStage(
+      laneId: laneId,
+      display: display,
+      session: session,
+      lease: lease,
+      family: MacDesktopHostFamily(desktop),
+      inputMode: inputMode,
+      cornerRadius: cornerRadius,
+      insets: insets,
+      trailingDeckSafeInset: 0,
+      externalKeyboardOn: $railKeyboardOn,
+      externalShortcutsOpen: $railShortcutsOpen,
+      externalLaptopCombinedPad: $laptopCombinedPad,
+      laptopHeaderHandlesModes: isLaptopFold,
+      showsControlHalfWhenWatching: chromeInControlHalf,
+      onTap: { toggleMenu() },
+      previewControlling: previewControlling,
+      previewHeading: screenTitle,
+      controlHalfHeader: {
+        if isLaptopFold {
+          VStack(spacing: 0) {
+            laptopControlStrip
+            hintBanner
+          }
+        } else if !rightRail && chromeInControlHalf {
+          VStack(spacing: 0) {
+            horizontalBar(safe: safe, inControlHalf: true)
+            hintBanner
+          }
+        }
+      },
+      watchingControlHalf: { watchingHalfPanel }
+    )
+  }
+
+  /// Laptop posture split for DAEX Cloud Mac's NoMac viewer: full desktop until
+  /// the fold midpoint in the top half, chrome and status in the lower half.
+  private func cloudMacLaptopStage(_ display: WorkToolsMacDesktopDisplay) -> some View {
+    GeometryReader { proxy in
+      let direct = DuoFoldReading.fold(in: proxy).frame
+      let fold: CGRect? = direct ?? duo.fold.frame.map { rect in
+        let frame = proxy.frame(in: .global)
+        return rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
+      }
+      let splitY: CGFloat = min(proxy.size.height, max(0, (fold?.midY ?? proxy.size.height * 0.5).rounded()))
+      let bottomHeight = max(0, proxy.size.height - splitY)
+      let clearance: CGFloat = min(max(0, ((fold?.maxY ?? splitY) - splitY).rounded(.up)), max(0, bottomHeight - 44))
+      ZStack(alignment: .topLeading) {
+        cloudMacStage(display)
+          .frame(width: proxy.size.width, height: splitY)
+          .clipped()
+        VStack(spacing: 0) {
+          if clearance > 0 {
+            Color.clear.frame(height: clearance)
+          }
+          VStack(spacing: 0) {
+            laptopControlStrip
+            hintBanner
+          }
+          .fixedSize(horizontal: false, vertical: true)
+          .layoutPriority(2)
+          MacDesktopWatchingHalfPanel(
+            title: controlling ? "Controlling \(screenTitle)" : "Watching \(screenTitle)",
+            subtitle: controlling
+              ? "Touch the Mac screen above directly. Tap Return to agent when done."
+              : macDesktopViewerRibbon(
+                controlling: controlling,
+                lease: desktop?.lease,
+                machineName: syncService.laneMachineName(laneId: laneId)
+              ),
+            primaryTitle: controlling
+              ? (cloudMac.switching ? "Returning…" : "Return to agent")
+              : (cloudMac.phase == .ready ? (cloudMac.switching ? "Taking over…" : "Take over") : nil),
+            primarySystemImage: controlling ? "arrow.uturn.backward" : "hand.point.up.left.fill",
+            primaryDisabled: cloudMac.switching,
+            onPrimary: controlling
+              ? { stopControlFromChrome() }
+              : (cloudMac.phase == .ready ? { startControlFromChrome() } : nil),
+            secondaryTitle: cloudMac.phase == .ready ? "Reconnect" : nil,
+            secondarySystemImage: "arrow.clockwise",
+            onSecondary: cloudMac.phase == .ready ? { cloudMac.retry() } : nil
+          )
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(width: proxy.size.width, height: bottomHeight, alignment: .top)
+        .background(MacDesktopDeckStyle.panel)
+        .overlay(alignment: .top) {
+          Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
+        }
+        .clipped()
+        .offset(y: splitY)
+      }
     }
   }
 
@@ -432,34 +675,208 @@ struct MacDesktopViewer: View {
     }
   }
 
-  /// What the deck keeps clear of: the stage's insets when it passed them,
-  /// else this view's own safe area. The stage ignores the safe area, so the
-  /// deck cannot read it from inside.
-  private var deckInsets: EdgeInsets { chromeInsets ?? ownSafeArea }
-
   #if DEBUG
   /// The real takeover stage and deck over the drawn stand-in picture. No
   /// session, no lease and no sync call: input stays on the phone (the
   /// pointer's mark, latched keys and the trackpad's glow still answer).
   @ViewBuilder
-  private var previewStage: some View {
+  private func previewStage(
+    safe: EdgeInsets,
+    rightRail: Bool,
+    isLaptopFold: Bool,
+    chromeInControlHalf: Bool
+  ) -> some View {
     if let display = desktop?.display {
-      MacDesktopTakeoverStage(
-        laneId: laneId,
+      takeoverStage(
         display: display,
         session: previewSession,
-        lease: lease,
-        family: MacDesktopHostFamily(desktop),
-        inputMode: inputMode,
-        cornerRadius: cornerRadius,
-        insets: deckInsets,
-        onTap: { toggleMenu() },
+        safe: safe,
+        rightRail: rightRail,
+        isLaptopFold: isLaptopFold,
+        chromeInControlHalf: chromeInControlHalf,
         previewControlling: previewControlling
       )
       .overlay { controlRing }
     }
   }
   #endif
+
+  // MARK: - Shared chrome (Vertical Rail / Laptop Strip / Horizontal Bar)
+
+  private var isControlBusy: Bool {
+    cloudMac.inUse ? cloudMac.switching : lease.busy
+  }
+
+  private var canTakeControlNow: Bool {
+    cloudMac.inUse ? (cloudMac.phase == .ready) : (showsControl && controlBlocker == nil)
+  }
+
+  private func startControlFromChrome() {
+    if cloudMac.inUse {
+      cloudMacTakeOver()
+    } else {
+      takeControl()
+    }
+  }
+
+  private func stopControlFromChrome() {
+    if cloudMac.inUse {
+      cloudMac.setControl(false)
+    } else {
+      returnControl()
+    }
+    handBackHold()
+  }
+
+  private var chromeModel: MachineDesktopPlayerChromeModel {
+    let isBook = presentation.isFullScreen && !turned && !duo.fold.isStacked && duo.fold.frame != nil
+    let detail = macDesktopViewerRibbon(
+      controlling: controlling,
+      lease: desktop?.lease,
+      machineName: syncService.laneMachineName(laneId: laneId)
+    )
+    let secondary: MachineDesktopPlayerChromeModel.SecondaryAction? = canInspect
+      ? .init(
+        systemImage: "viewfinder",
+        title: "Inspect",
+        caption: "Inspect",
+        accessibilityLabel: "Inspect",
+        identifier: "MacDesktopViewer.Inspect",
+        disabled: false,
+        action: { beginInspect() }
+      )
+      : nil
+    return MachineDesktopPlayerChromeModel(
+      name: screenTitle,
+      displayTitle: detail,
+      isTemporaryDisplay: false,
+      isPlaying: hasDisplayForStage,
+      canControl: cloudMac.inUse ? (cloudMac.phase == .ready) : showsControl,
+      isControlling: controlling,
+      isControlBusy: isControlBusy,
+      isLocked: false,
+      closeBusy: false,
+      actionBusy: stopping || starting,
+      sendingFile: false,
+      canSendFile: false,
+      isBookFold: isBook,
+      laptopMode: activeLaptopMode,
+      showsClose: !embeddedInDrawer || stageClose != nil,
+      closeAction: .closeViewer,
+      closeIdentifier: "MacDesktopViewer.Close",
+      secondaryAction: secondary,
+      showsInputControls: !cloudMac.inUse && (isPreview || session != nil),
+      isRecording: desktop?.recording?.running == true,
+      controlDisabled: !cloudMac.inUse && controlBlocker != nil,
+      onClose: { close() },
+      onTakeControl: { startControlFromChrome() },
+      onStopControl: { stopControlFromChrome() },
+      onOpenShortcuts: { railShortcutsOpen = true },
+      onSelectLaptopMode: { selectLaptopMode($0) },
+      onSendFile: {},
+      onOpenApp: { _ in }
+    )
+  }
+
+  private var threadActionsMenuButton: some View {
+    Button { toggleMenu() } label: {
+      Image(systemName: "ellipsis")
+        .font(.system(size: 13.5, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.9))
+        .frame(width: 32, height: 32)
+        .background(menuOpen ? Color.white.opacity(0.22) : Color.white.opacity(0.10), in: Circle())
+        .frame(minWidth: 34, minHeight: 40)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .popover(isPresented: $menuOpen) {
+      menuPanel
+        .presentationCompactAdaptation(.popover)
+        .presentationBackground(.clear)
+    }
+    .accessibilityLabel("Screen actions")
+    .accessibilityIdentifier("MacDesktopViewer.Actions")
+  }
+
+  private func verticalActionRail(safe: EdgeInsets, totalSize: CGSize) -> some View {
+    let topPad = MacDesktopChromeLayout.railClockClearance(size: totalSize, safe: safe, duo: duo)
+    return MachineDesktopVerticalRail(
+      model: chromeModel,
+      topPad: topPad,
+      availableHeight: max(0, totalSize.height - topPad - safe.bottom)
+    ) {
+      threadActionsMenuButton
+    }
+  }
+
+  private var laptopControlStrip: some View {
+    MachineDesktopLaptopStrip(model: chromeModel) {
+      threadActionsMenuButton
+    }
+  }
+
+  private func horizontalBar(safe: EdgeInsets, inControlHalf: Bool = false) -> some View {
+    let topPad: CGFloat = {
+      if inControlHalf || duo.fold.isStacked { return 0 }
+      if presentation.isPane { return embeddedInDrawer ? 0 : (chromeInsets?.top ?? 0) }
+      return duo.hasFold ? 0 : safe.top
+    }()
+    return MachineDesktopHorizontalBar(
+      model: chromeModel,
+      topPad: topPad,
+      leadingPad: (inControlHalf || presentation.isPane) ? 10 : max(10, safe.leading),
+      trailingPad: presentation.isPane ? 10 : max(10, safe.trailing)
+    ) {
+      threadActionsMenuButton
+    }
+  }
+
+  @ViewBuilder
+  private var hintBanner: some View {
+    if let hint {
+      Button {
+        hintTask?.cancel()
+        self.hint = nil
+      } label: {
+        HStack(spacing: 8) {
+          Text(hint)
+            .font(.footnote)
+            .foregroundStyle(.white.opacity(0.92))
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+          Spacer(minLength: 8)
+          Image(systemName: "xmark")
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+      }
+      .buttonStyle(.plain)
+      .background(Color(red: 0.055, green: 0.058, blue: 0.068))
+    }
+  }
+
+  private var watchingHalfPanel: some View {
+    let ribbon = macDesktopViewerRibbon(
+      controlling: controlling,
+      lease: desktop?.lease,
+      machineName: syncService.laneMachineName(laneId: laneId)
+    )
+    return MacDesktopWatchingHalfPanel(
+      title: "Watching \(screenTitle)",
+      subtitle: controlBlocker ?? ribbon,
+      primaryTitle: canTakeControlNow ? (isControlBusy ? "Taking over…" : "Take over") : nil,
+      primaryDisabled: isControlBusy || stopping || starting,
+      onPrimary: canTakeControlNow ? { startControlFromChrome() } : nil,
+      secondaryTitle: canInspect ? "Inspect" : nil,
+      secondarySystemImage: "viewfinder",
+      onSecondary: canInspect ? { beginInspect() } : nil
+    )
+  }
 
   /// "The macOS desktop is off." and Start. The poll brings the display in once the host has made it.
   private var offCard: some View {
@@ -475,7 +892,7 @@ struct MacDesktopViewer: View {
       ),
       starting: starting,
       offersStart: canStart && desktop?.windowsDesktop?.operation == nil,
-      connected: syncService.isLaneMachineConnected(laneId: laneId),
+      connected: syncService.laneMachineShowsLive(laneId: laneId),
       onStart: startDesktop
     )
   }
@@ -557,16 +974,18 @@ struct MacDesktopViewer: View {
       } else if cloudMac.phase == .ready {
         LiveStageMenuRow(title: "Reconnect", systemImage: "arrow.clockwise") {
           menuOpen = false
-          cloudMac.retry()
+          if failedNativeCloudID != nil {
+            failedNativeCloudID = nil
+            updateLifecycle()
+          } else {
+            cloudMac.retry()
+          }
         }
       }
-      Divider()
-        .overlay(Color.white.opacity(0.1))
-        .padding(.vertical, 2)
-      LiveStageMenuRow(title: "Close", systemImage: "xmark") {
-        close()
+      if !chromeModel.showsClose {
+        LiveStageMenuRow(title: "Close", systemImage: "xmark") { close() }
+          .accessibilityIdentifier("MacDesktopViewer.Close")
       }
-      .accessibilityIdentifier("MacDesktopViewer.Close")
     }
   }
 
@@ -666,7 +1085,7 @@ struct MacDesktopViewer: View {
   /// Why Take over is off right now, or nil when it is on.
   private var controlBlocker: String? {
     if isPreview { return nil }
-    guard desktop?.display != nil, session != nil else { return "Waiting for the picture." }
+    guard desktop?.display != nil, session != nil else { return macDesktopWaitingForPictureMessage }
     if macDesktopDisplayGeometry(desktop?.display) == nil { return macDesktopNoGeometryMessage }
     return nil
   }
@@ -690,6 +1109,11 @@ struct MacDesktopViewer: View {
     }
     #endif
     guard controlBlocker == nil else { return }
+    // Asked at the tap: the menu does not watch the session's phase.
+    guard session?.phase == .live else {
+      flashHint(macDesktopWaitingForPictureMessage, warning: true)
+      return
+    }
     ADEHaptics.success()
     Task {
       guard await takeWaitingHold() else { return }
@@ -881,7 +1305,7 @@ struct MacDesktopViewer: View {
   }
 
   private var turnKey: String {
-    controlTurnKey ?? LiveStageTurns.key("macDesktop", context: stageContext, layout: duo)
+    controlTurnKey ?? LiveStageTurns.key("macDesktop", context: stageContext, isLandscape: windowIsLandscape)
   }
   private var turned: Bool { turns.isTurned(turnKey) }
 
@@ -896,29 +1320,39 @@ struct MacDesktopViewer: View {
   // MARK: - Live stream lifecycle
 
   /// Same rule as the tools sheet: on screen, foreground, connected, and the
-  /// lane has a display.
+  /// lane has a display. A trip to the background, a dropped connection and an
+  /// inspect only pause it: the last picture stays until a new one.
   private func updateLifecycle() {
     guard !isPreview else { return }
-    // A Cloud Mac's screen comes from NoMac; its own video stays off meanwhile.
+    // A connected Cloud Mac uses exactly the same picture, input and lease as
+    // every other lane. Keep account video for older or disconnected hosts.
+    let connected = syncService.isLaneMachineConnected(laneId: laneId)
+    if let failedNativeCloudID, !connected || failedNativeCloudID != cloudMacInstanceId { self.failedNativeCloudID = nil }
+    let nativeReady = isLiveCapable && connected && showsControl && failedNativeCloudID == nil
     cloudMac.setAway(scenePhase == .background)
-    cloudMac.show(instanceId: inspect == nil ? cloudMacInstanceId : nil, client: { [syncService] in
+    cloudMac.show(instanceId: inspect == nil && !nativeReady ? cloudMacInstanceId : nil, client: { [syncService] in
       await syncService.cloudServerClient()
     })
-    let shouldRun = isLiveCapable
-      && !cloudMac.inUse
-      && inspect == nil
-      // Control Center and the app switcher (inactive) keep the picture.
-      && scenePhase != .background
-      && syncService.isLaneMachineConnected(laneId: laneId)
-    if shouldRun {
-      startSessionIfNeeded()
-    } else {
+    // What the machine can do is known only while it is connected.
+    guard desktop?.supported == true, desktop?.display != nil, !cloudMac.inUse,
+          !connected || syncService.supportsMacDesktopStream(laneId: laneId) else {
       stopSession()
+      return
     }
+    // Control Center and the app switcher (inactive) keep the picture running.
+    guard connected, scenePhase != .background, inspect == nil else {
+      pauseSession()
+      return
+    }
+    startSessionIfNeeded()
   }
 
   private func startSessionIfNeeded() {
-    guard session == nil else { return }
+    if let session {
+      guard session.isPaused else { return }
+      Task { await session.start(using: syncService) }
+      return
+    }
     // Distinct from the sheet's id so the two can never unsubscribe each other.
     let next = mountMacDesktopLiveSession(
       laneId: laneId,
@@ -928,6 +1362,17 @@ struct MacDesktopViewer: View {
     )
     session = next
     Task { await next.start(using: syncService) }
+  }
+
+  /// Keeps the picture for the return and hands back any control. With no
+  /// picture yet there is nothing to keep.
+  private func pauseSession() {
+    guard let current = session, current.hasFrame else {
+      stopSession()
+      return
+    }
+    current.pause(using: syncService)
+    lease.release(laneId: laneId, using: syncService)
   }
 
   /// Unmounting the picture hands back any control it held.
@@ -940,7 +1385,7 @@ struct MacDesktopViewer: View {
 
   // MARK: - Inspect
 
-  /// Freezes the desktop for inspect: stops the live subscription, then asks
+  /// Freezes the desktop for inspect: pauses the live subscription, then asks
   /// the host for one accessibility observation and its screenshot. The
   /// desktop itself keeps running.
   private func beginInspect() {
@@ -949,7 +1394,7 @@ struct MacDesktopViewer: View {
     let model = LiveInspectMarkupModel(surface: .macDesktop, laneId: laneId, chatSessionId: chatSessionId)
     model.begin(plan: .macDesktop, using: syncService)
     inspect = model
-    stopSession()
+    pauseSession()
   }
 
   private func exitInspect() {

@@ -217,27 +217,30 @@ function showCouldNotUpdateToast(): void {
 }
 
 /**
- * The toast for unsaved files or dictation, which a reload and an unconfirmed
- * apply wait for. False when neither is the case (or the read failed).
+ * The toast for unsaved files, dictation or a voice call, which a reload and an
+ * unconfirmed apply wait for. False when none is the case (or the read failed).
  */
 async function showHeldForWorkToast(knownImpact?: UpdateImpact | null): Promise<boolean> {
   const impact = knownImpact !== undefined
     ? knownImpact
     : await Promise.resolve().then(() => window.ade.updateGetInstallImpact()).catch(() => null);
   const unsaved = impact?.unsavedEditors ?? 0;
-  if (unsaved === 0 && !impact?.voiceDictationActive) return false;
-  showToast({
-    tone: "warning",
-    title: unsaved > 0 ? `Save ${counted(unsaved, "file", "files")} first` : "Stop dictation first",
-    message: unsaved > 0 ? "Updating now would discard unsaved edits." : "Updating now would cut dictation off.",
-  });
+  if (unsaved > 0) {
+    showToast({ tone: "warning", title: `Save ${counted(unsaved, "file", "files")} first`, message: "Updating now would discard unsaved edits." });
+  } else if (impact?.voiceDictationActive) {
+    showToast({ tone: "warning", title: "Stop dictation first", message: "Updating now would cut dictation off." });
+  } else if (impact?.voiceCallActive) {
+    showToast({ tone: "warning", title: "End your voice call first", message: "Updating now would end the call." });
+  } else {
+    return false;
+  }
   return true;
 }
 
 /**
  * Renderer-only layer: one click, no dialog. The window reloads in place while
  * chats, terminals and the background service keep running. A reload would
- * discard unsaved edits and cut dictation off, so those say why it waits
+ * discard unsaved edits and cut dictation or a voice call off, so those say why it waits
  * instead (the main process holds the reload for them too).
  */
 async function runReloadFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {

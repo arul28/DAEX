@@ -1,0 +1,127 @@
+name: Runtime binaries
+
+# Standalone ADE runtime binary build and smoke-test matrix. ci.yml calls it
+# with the matrix picked by runtime-binaries-gate (all five targets on push to
+# main, packaging changes, or PRs carrying `runtime-binaries`; linux-x64 only
+# on ordinary PRs). runtime-binaries-label.yml calls it with all five targets
+# when the `runtime-binaries` label is added to an open PR, so `daex prs create
+# --label runtime-binaries` and later label additions take effect without a new
+# push.
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: JSON matrix object (`{"include":[...]}`) of runtime targets to build.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.matrix) }}
+    # Deletes main's cache entries that its save replaces
+    # (scripts/ci/prune-cache-entries.sh).
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          check-latest: ${{ matrix.target == 'darwin-x64' }}
+
+      # npm's download cache for macOS/Windows only, restored on every run and
+      # saved only from main. Skip Linux: Linux npm ci takes ~15s cold while
+      # Linux X64 + ARM64 npm-dl caches consumed 2.24 GB of GitHub's 10 GB
+      # repo cache limit and helped evict main's iOS build caches.
+      - name: Locate npm download cache
+        id: npm_cache_dir
+        if: runner.os != 'Linux'
+        shell: bash
+        run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm download cache
+        id: npm_cache
+        if: runner.os != 'Linux'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.npm_cache_dir.outputs.dir }}
+          key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
+          restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - uses: actions/setup-python@v7
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.11"
+
+      - name: Configure node-gyp Python
+        if: runner.os == 'macOS'
+        run: echo "PYTHON=$(python3 -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+
+      - name: Install ADE CLI dependencies
+        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+
+      - name: Delete retired Linux npm download caches on main
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-none" || true
+
+      - name: Delete main's npm download entry this save replaces
+        id: prune_npm
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
+        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "$KEY"
+
+      - name: Save npm download cache
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.npm_cache_dir.outputs.dir }}
+          key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
+
+      - name: Build ADE runtime binary
+        env:
+          # Hosted macOS runners default to a ~2 GiB V8 heap, which tsup can
+          # exhaust while bundling on Node 24+ (seen on both darwin-x64 and
+          # darwin-arm64). Keep the build step sized at 4 GiB across targets.
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: cd apps/ade-cli && npm run build:static -- --target ${{ matrix.target }}
+
+      - name: Smoke test ADE runtime binary
+        shell: bash
+        run: |
+          apps/ade-cli/dist-static/${{ matrix.binary }} --version
+          archive="apps/ade-cli/dist-static/ade-${{ matrix.target }}.native.tar.gz"
+          archive_listing="$RUNNER_TEMP/ade-${{ matrix.target }}-native-files.txt"
+          tar -tzf "$archive" > "$archive_listing"
+          grep -q '^\./node_modules/' "$archive_listing"
+          if grep -Eq '^\./node_modules/@opencode/cli-(darwin|linux|windows)-' "$archive_listing"; then
+            echo "Unexpected duplicate OpenCode platform package in native runtime archive"
+            exit 1
+          fi
+          node apps/ade-cli/scripts/probe-runtime-crsqlite.mjs --archive "$archive" --target "${{ matrix.target }}"
+          # Android streaming on a standalone brain, every OS (package-native-deps.mjs).
+          grep -q '^\./android/scrcpy-server$' "$archive_listing"
+          grep -q '^\./android/scrcpy-LICENSE$' "$archive_listing"
+
+      - name: Upload ADE runtime binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ade-runtime-${{ matrix.target }}
+          path: |
+            apps/ade-cli/dist-static/${{ matrix.binary }}
+            apps/ade-cli/dist-static/ade-${{ matrix.target }}.native.tar.gz
+          if-no-files-found: error
+          compression-level: 0

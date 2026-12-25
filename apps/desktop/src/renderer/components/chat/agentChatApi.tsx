@@ -54,7 +54,11 @@ export type MachineBoundAgentChatApi = AgentChatApi & {
   cancelHeldSend?(messageId: string): Promise<void> | null;
   /** Sends the kept first messages again after the scout's computer did not start. */
   retryHeldSends?(): Promise<void>;
+  /** Messages for a scout's cloud computer that will not be sent, with why: the pane shows them until the person drops them. */
+  refusedSends?: { get(): RefusedSend[]; subscribe(listener: () => void): () => void; drop(messageId: string): void };
 };
+
+export type RefusedSend = { messageId: string; text: string; error: string | null };
 
 export type ChatProofReader = {
   /** One cited record, or null when that place has none. */

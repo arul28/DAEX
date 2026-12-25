@@ -1,5 +1,3 @@
-/* @vitest-environment jsdom */
-
 import { describe, expect, it } from "vitest";
 import type { AgentChatEventEnvelope, PendingInputRequest } from "../../../shared/types";
 import {
@@ -1220,5 +1218,42 @@ describe("resolvePendingInputs", () => {
     expect(raw).toHaveLength(1);
     expect(raw[0]!.sweptWithoutReceipt).toBeUndefined();
     expect(resolved([installCard, turnCompleted, installCard])).toEqual(["install-1"]);
+  });
+
+  it("sweeps an old receiptless question card when a later non-silent turn starts, unless the summary claims it", () => {
+    const oldQuestion = envelope({
+      type: "approval_request",
+      itemId: "ask-old-1",
+      kind: "tool_call",
+      description: "Which approach?",
+      turnId: "turn-1",
+      detail: {
+        request: {
+          requestId: "ask-old-1",
+          itemId: "ask-old-1",
+          source: "claude",
+          kind: "question",
+          blocking: true,
+          questions: [{ id: "q1", question: "Which approach?" }],
+          turnId: "turn-1",
+        },
+      },
+    });
+    const silentStart = envelope({ type: "status", turnStatus: "started", turnId: "turn-silent", silentTurn: true });
+    const liveStampedStart = envelope({
+      type: "status",
+      turnStatus: "started",
+      turnId: "claude-idle-1",
+      openPendingInputItemIds: ["ask-old-1"],
+    });
+    const nextTurnStart = envelope({ type: "status", turnStatus: "started", turnId: "turn-2" });
+
+    // A silent wake or a turn start that explicitly keeps the card open does not sweep it.
+    expect(resolved([oldQuestion, turnCompleted, silentStart])).toEqual(["ask-old-1"]);
+    expect(resolved([oldQuestion, turnCompleted, liveStampedStart])).toEqual(["ask-old-1"]);
+    // A later non-silent turn sweeps it unless the host summary actively claims it.
+    expect(resolved([oldQuestion, turnCompleted, nextTurnStart])).toEqual([]);
+    expect(resolved([oldQuestion, turnCompleted, nextTurnStart], { pendingInputItemId: "ask-old-1" }))
+      .toEqual(["ask-old-1"]);
   });
 });

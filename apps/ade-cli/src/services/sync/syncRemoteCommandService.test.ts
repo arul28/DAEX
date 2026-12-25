@@ -13,6 +13,7 @@ import {
 } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import {
   createSyncRemoteCommandService,
+  isLiveSessionCommand,
   ShowConnection,
   evaluateRemoteCommandPolicy,
   SyncRemoteCommandResultTooLargeError,
@@ -170,14 +171,41 @@ function makePairingConnectInfo(
 describe("createSyncRemoteCommandService", () => {
   it("requires a live controller and the brain token for remote voice mutations", async () => {
     const stopGeminiVoice = vi.fn();
-    const { service } = createService({ agentChatService: { stopGeminiVoice } });
-    for (const action of ["chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice"]) {
+    const stopCodexRealtime = vi.fn();
+    const startCodexRealtime = vi.fn();
+    const syncGeminiVoiceState = vi.fn();
+    const { service } = createService({
+      agentChatService: { stopGeminiVoice, stopCodexRealtime, startCodexRealtime, syncGeminiVoiceState },
+    });
+    for (const action of [
+      "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
+      "chat.getCodexRealtimeState", "chat.stopCodexRealtime",
+    ]) {
       expect(service.getDescriptor(action)?.policy).toMatchObject({ viewerAllowed: false, controllerAllowed: true, queueable: false });
       const payload = makePayload(action, { sessionId: "s", controller: true, name: "read", callId: "c" });
       await expect(service.execute(payload)).rejects.toThrow(/voice request/);
       await expect(service.execute(payload, { controller: true })).rejects.toThrow(/Missing voice/);
     }
     expect(stopGeminiVoice).not.toHaveBeenCalled();
+    expect(stopCodexRealtime).not.toHaveBeenCalled();
+    // OpenAI's parser rejects an offer whose last CRLF was trimmed.
+    const sdp = "v=0\r\ns=-\r\n";
+    await service.execute(makePayload("chat.startCodexRealtime", { sessionId: "s", sdp }), { controller: true });
+    expect(startCodexRealtime).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s", sdp }));
+    // Phones already shipped mark "talking, no words yet" with a blank; refusing it ended their calls.
+    await service.execute(makePayload("chat.syncGeminiVoiceState", { sessionId: "s", token: "t", userSpokeText: " " }), { controller: true });
+    expect(syncGeminiVoiceState).toHaveBeenCalledWith(expect.objectContaining({ userSpokeText: " " }));
+    const stop = { sessionId: "s", token: "t", endReason: "idle_timeout" };
+    await service.execute(makePayload("chat.stopCodexRealtime", stop), { controller: true });
+    expect(stopCodexRealtime).toHaveBeenCalledWith(expect.objectContaining(stop));
+    await expect(service.execute(makePayload("chat.stopCodexRealtime", { ...stop, endReason: "x" }), { controller: true }))
+      .rejects.toThrow(/stop reason/);
+  });
+
+  it("keeps every voice call command out of the replay ledger, a scout's included", () => {
+    expect(isLiveSessionCommand("chat.getCodexRealtimeState")).toBe(true);
+    expect(isLiveSessionCommand("bots.call", { method: "chat.syncGeminiVoiceState" })).toBe(true);
+    expect(isLiveSessionCommand("bots.call", { method: "chat.send" })).toBe(false);
   });
 
   it("restricts show acknowledgements to the socket that received the pending request", async () => {

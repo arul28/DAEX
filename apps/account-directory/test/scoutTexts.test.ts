@@ -187,6 +187,8 @@ describe("texting a scout", () => {
     expect(w.photon.uploads).toHaveLength(1);
     expect(w.photon.uploads[0]).toContain(`TEL;TYPE=CELL:${SHARED}`);
     expect(w.photon.uploads[0]).toContain("PHOTO;ENCODING=b;TYPE=JPEG:/9j/AAAA");
+    // iPhones already out can't open a call link, so it waits for `SCOUT_CALL_CARDS`.
+    expect(w.photon.uploads[0]).not.toContain("type=call");
     // The setup text is not something to answer.
     expect(w.relay.delivered).toEqual([]);
   });

@@ -16,6 +16,7 @@ import { primarySessionLabel } from "../../lib/sessions";
 import { listSessionsCached } from "../../lib/sessionListCache";
 import { useStableIdentity } from "../../lib/stableIdentity";
 import { projectStateKeyForBinding, useAppStore, useRootAppStore } from "../../state/appStore";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { isBackgroundShellCommand } from "../../../shared/chatSubagents";
@@ -215,9 +216,16 @@ function buildChatChildRoster(
   }
   // A `chat:<id>` row is only ever written into the chat that spawned that
   // child, so looking the id up among all the machine's sessions finds the same
-  // chat the iOS mirror finds among this chat's children.
+  // chat the iOS mirror finds among this chat's children. Saved CLI copies use
+  // a prefixed id while the parent transcript names the raw session id, so
+  // index by the raw id as well when no live session holds it.
   if (namedChildIds.length > 0) {
-    const sessionById = new Map(safeSessions.map((session) => [session.id, session] as const));
+    const sessionById = new Map<string, TerminalSessionSummary>();
+    for (const session of safeSessions) sessionById.set(session.id, session);
+    for (const session of safeSessions) {
+      const rawId = savedTerminalAddress(session.id)?.sessionId;
+      if (rawId && !sessionById.has(rawId)) sessionById.set(rawId, session);
+    }
     for (const namedId of namedChildIds) {
       const session = sessionById.get(namedId);
       if (session && !byId.has(namedId)) {
@@ -392,12 +400,31 @@ export function useChatChildRoster(
   );
   const withFiled = useMemo(() => {
     const covered = new Set(namedChildIds);
-    const missing = [...roster.filed, ...roster.managed].filter((child) => !covered.has(child.session.id));
-    const rows = missing.length === 0 ? snapshots : [...snapshots, ...missing.map(filedSubagentRow)];
+    const remappedSnapshots = snapshots.map((snapshot) => {
+      const namedId = paneRowChildSessionId(snapshot);
+      if (!namedId) return snapshot;
+      const matched = roster.byId.get(namedId);
+      if (!matched || matched.session.id === namedId) return snapshot;
+      // Transcript names the raw CLI id while the sleeping computer only has
+      // its saved copy id: point the row at the saved copy so clicking opens it.
+      return {
+        ...snapshot,
+        taskId: `chat:${matched.session.id}`,
+        childSessionId: matched.session.id,
+        agentId: matched.session.id,
+      };
+    });
+    const missing = [...roster.filed, ...roster.managed].filter((child) => {
+      if (covered.has(child.session.id)) return false;
+      const rawId = savedTerminalAddress(child.session.id)?.sessionId;
+      return !(rawId && covered.has(rawId));
+    });
+    const rows = missing.length === 0 ? remappedSnapshots : [...remappedSnapshots, ...missing.map(filedSubagentRow)];
     // Only children that report back are this chat's subagents. A chat that
     // does not report back is a normal chat, listed in Work, not here.
     const reporting = rows.filter((row) => !childDoesNotReport(row, roster.byId));
-    return reporting.length === snapshots.length && missing.length === 0 ? snapshots : reporting;
+    const remapped = remappedSnapshots.some((row, index) => row !== snapshots[index]);
+    return !remapped && reporting.length === snapshots.length && missing.length === 0 ? snapshots : reporting;
   }, [namedChildIds, roster, snapshots]);
   const childStatuses = useMemo(() => {
     let merged: Map<string, AgentChatSessionStatus> | null = null;

@@ -632,9 +632,19 @@ private func workChatInfoRowCandidateIds(_ snapshot: WorkSubagentSnapshot) -> [S
 }
 
 /// The child chat behind a Chat Info row, when the row names one of this
-/// chat's children on its machine.
+/// chat's children on its machine (including a sleeping CLI saved copy whose
+/// row id wraps the raw session id the parent transcript recorded).
 func workChatInfoRosterChildId(_ snapshot: WorkSubagentSnapshot, roster: WorkChatChildRoster) -> String? {
-  workChatInfoRowCandidateIds(snapshot).first { roster.childrenById[$0] != nil }
+  let candidates = workChatInfoRowCandidateIds(snapshot)
+  if let direct = candidates.first(where: { roster.childrenById[$0] != nil }) {
+    return direct
+  }
+  for candidate in candidates {
+    if let saved = roster.childrenById.values.first(where: { cloudSessionCopyRef(rowId: $0.id)?.sessionId == candidate }) {
+      return saved.id
+    }
+  }
+  return nil
 }
 
 /// The Chat Info status of a child chat with this canonical phase. Mirrors
@@ -675,6 +685,12 @@ func workChatInfoSubagentsWithChildChats(
           let child = roster.childrenById[childId]
     else { return snapshot }
     var next = snapshot
+    if !workChatInfoRowCandidateIds(snapshot).contains(child.id) {
+      // Transcript names the raw CLI session id while the sleeping computer holds
+      // its prefixed saved copy id: point the row at the saved copy so tap opens it.
+      next.taskId = "chat:\(child.id)"
+      next.agentId = child.id
+    }
     let childPhase = phase(child)
     next.needsInput = childPhase == .needsYou
     // The row says what the child chat's card and Work row say. A row the
@@ -687,7 +703,9 @@ func workChatInfoSubagentsWithChildChats(
     }
     return next
   }
-  for child in roster.filed + roster.managed where !named.contains(child.id) {
+  for child in roster.filed + roster.managed where !named.contains(child.id)
+    && !(cloudSessionCopyRef(rowId: child.id).map { named.contains($0.sessionId) } ?? false)
+  {
     named.insert(child.id)
     let childSummary = summary(child.id)
     let childPhase = phase(child)

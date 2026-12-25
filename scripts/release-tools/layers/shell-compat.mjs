@@ -56,10 +56,9 @@ const SHELL_NATIVE_EXCLUDED = [
   // Dev, bench, demo, mock, lint, audit, fuzz and iOS-codegen scripts: never run by
   // packaging and never shipped, so a change there must not force a full update.
   // Every build-*, packaging, signing, validate-*, windows-*/linux-*/mac-* and runtime script stays hashed.
-  /^apps\/desktop\/scripts\/(?:demo|spike)\//,
-  /^apps\/desktop\/scripts\/(?:bench-skill-discovery|bench-webclient|audit-chat-model-runtime|browserMockGithubActivity|export-browser-mock-ade-snapshot|copilot-native-fuzz|fake-jira-server|generate-ios-message-actions|generate-ios-scene-shell|generate-ios-settings-catalog|lint-ratchet|usage-oracle|dev-vite-live)\.mjs$/,
+  /^apps\/desktop\/scripts\/demo\//,
+  /^apps\/desktop\/scripts\/(?:bench-skill-discovery|bench-webclient|audit-chat-model-runtime|browserMockGithubActivity|export-browser-mock-ade-snapshot|copilot-native-fuzz|fake-jira-server|generate-ios-message-actions|generate-ios-scene-shell|generate-ios-settings-catalog|lint-ratchet|dev-vite-live)\.mjs$/,
   /^apps\/desktop\/scripts\/dev\.cjs$/,
-  /^apps\/desktop\/scripts\/launch-detached-[^/]+\.py$/,
   /\.(?:test|spec)\.[cm]?[jt]sx?$/,
 ];
 const SHELL_DEV_DEPENDENCY = /^(?:electron|electron-builder|@electron\/.+|node-gyp|node-addon-api)$/;

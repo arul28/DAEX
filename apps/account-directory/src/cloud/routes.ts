@@ -45,7 +45,7 @@ import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../acco
 import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
-import { routeCloudLimits } from "./limits";
+import { routeCloudAlwaysAllow } from "./alwaysAllow";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
 import { routeSessionEdits } from "./sessionEdits";
 import { routeSessionCopies } from "./sessionCopies";
@@ -75,6 +75,7 @@ import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, rea
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
 import {
+  CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_BLOCKED_READ_ROUTES,
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_COMMANDS,
@@ -124,7 +125,7 @@ import { ACCOUNT_BLOCKED_MESSAGE, accountBlocked, isCloudBlocked, isCloudBlocked
 import { enforcePhoneAllowance, handleNomacWebhook, handlePhoneViewer, isNomacWebhookRequest, isPhoneViewerRequest, routePhone } from "./phones";
 import { enforceBlockAfterCreate, handleCloudOwnerRequest, isCloudOwnerRequest } from "./safety";
 import { INSTANCE_LIST_TTL_S, keepInstanceList } from "./instanceListCache";
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, jsonWithEtag, knowsPricingV3, readJson, tooManyRequests } from "./http";
 import {
   AWAKE_COMPUTER_CAP,
@@ -630,18 +631,31 @@ function macOutOfHours(account: AccountRow, smallFree: boolean, freeGithub: Clou
   return fail("out_of_hours", macOutOfHoursSentence(way), 402);
 }
 
+/** Whether `requestId` or `laneId` belongs to a DAEX Upstream task for `userId`. */
+async function isUpstreamTaskRef(env: Pick<CloudEnv, "DB">, userId: string, requestId: string | null | undefined, laneId: string | null | undefined): Promise<boolean> {
+  const ids = [requestId, laneId].filter((value): value is string => typeof value === "string" && value.length > 0);
+  if (ids.length === 0) return false;
+  const row = await env.DB.prepare(
+    ids.length === 1
+      ? "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id = ? limit 1"
+      : "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id in (?, ?) limit 1",
+  ).bind(userId, ...ids).first<{ found: number }>();
+  return Boolean(row);
+}
+
 /**
  * The account, its computers, and whether a computer at a rate may not run
  * for lack of hours (`isOutOfHoursFor`: Small never uses hours, except on an
- * account with no free plan).
+ * account with no free plan). Upstream computers draw from the account's
+ * separate monthly Upstream credits first.
  */
 async function getAccountContext(env: CloudEnv, userId: string, now: number): Promise<{
   account: AccountRow;
   computers: ComputerRow[];
-  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). */
-  outOfHoursFor: (multiplierMilli: number, mac?: boolean) => Refused | null;
+  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). `upstream`: an Upstream computer draws from monthly Upstream credits first. */
+  outOfHoursFor: (multiplierMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** The same check at the rate the computer runs at, as it is (Pricing v3's price now). */
-  outOfHoursAt: (rateMilli: number, mac?: boolean) => Refused | null;
+  outOfHoursAt: (rateMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** Small runs without hours for this account now (`smallUsesNoHours`). */
   smallFree: boolean;
   /**
@@ -664,6 +678,7 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
   ]);
   const computers = snapshot.computers;
   const liveUsed = snapshot.liveUsedMilli ?? liveUsedMilli(account, computers, now);
+  const upstreamLeftMilli = snapshot.upstreamCredits?.leftMilli ?? 0;
   const held = freeGithub && freeGithub.state !== "ok" ? freeGithub : null;
   // Free under Pricing v3 with no credits left: the refusal says how its Small keeps working. Read only then.
   const wayOut = !smallFree && !hasNoFreePlan(account) && isOutOfHours(account, liveUsed) ? await freeSmallWayOut(env as GravityEnv, account) : null;
@@ -672,11 +687,15 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
     account,
     computers,
     smallFree,
-    outOfHoursFor: (multiplierMilli, mac = false) => {
+    outOfHoursFor: (multiplierMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
       const rate = multiplierMilli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : multiplierMilli;
       return isOutOfHoursFor(account, liveUsed, rate) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
     },
-    outOfHoursAt: (rateMilli, mac = false) => (isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null),
+    outOfHoursAt: (rateMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
+      return isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
+    },
     noAdRoom: async (which, instanceId) => {
       if (held || hasNoFreePlan(account)) return { response: refusal(false), refusal: "out_of_hours" };
       const room = await noRoomOf(env as GravityEnv, account.user_id, instanceId, now);
@@ -699,12 +718,13 @@ async function wakeBlocker(
   now: number,
   multiplierMilli = computer.multiplier_milli,
 ): Promise<{ blocked: Refused | null; account: AccountRow; noAdRoom: (which: NoAdRoomKind, instanceId: string | null) => Promise<Refused>; adDayFull: (which: NoAdRoomKind) => Refused }> {
-  const { account, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
+  const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
   // Pricing v3: the computer wakes at the price it has now (a Small on Free with a live proof at the
   // price with ads, 0; a paid plan's Small, 0), not its size's rule. A resize keeps the size's rule.
   const v3Rate = multiplierMilli === computer.multiplier_milli ? await wakeRateMilli(env as GravityEnv, account, computer, now) : null;
   const mac = isMacRow(computer);
-  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac) : outOfHoursFor(multiplierMilli, mac) };
+  const upstream = computer.upstream ?? Boolean(computers.find((entry) => entry.instance_id === computer.instance_id)?.upstream);
+  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac, upstream) : outOfHoursFor(multiplierMilli, mac, upstream) };
 }
 
 /**
@@ -836,9 +856,19 @@ async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, ho
   await settleWake(env, claimed, "hooks-account", outcome);
 }
 
-/** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
+/**
+ * The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under
+ * `pr_wake`. A computer another wake or an update holds is not awake yet, and
+ * that wake can fail: `refused:computer_updating` keeps the change for later.
+ */
 export function prWakeComputer(env: CloudEnv): RestingComputerWake {
-  return (row, now) => wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+  return async (row, now) => {
+    const outcome = await wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+    // `woken` too: a wake that lost the update to another one only knows that the other still runs.
+    if (outcome !== "awake" && outcome !== "woken") return outcome;
+    const status = (await ownedComputer(env, row.user_id, row.instance_id))?.status ?? "";
+    return status === "updating" || isRestingStatus(status) ? "refused:computer_updating" : outcome;
+  };
 }
 
 /**
@@ -1490,7 +1520,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const first = firstProof ? await firstMessageRate(env as GravityEnv, account, size, firstProof, now, waitUntil) : null;
   const adRates = first?.rates ?? null;
   // Only the size being made: a Small computer never uses hours.
-  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac") : outOfHoursFor(size.multiplierMilli, size.type === "mac");
+  const moveSource = isMove && typeof body.moveFromInstanceId === "string"
+    ? computers.find((computer) => computer.instance_id === body.moveFromInstanceId) ?? null
+    : null;
+  const isUpstream = Boolean(moveSource?.upstream) || await isUpstreamTaskRef(env, userId, requestId, laneFactsOf(metadata).laneId);
+  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac", isUpstream) : outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
   // A Small at 0 credits whose first message lost the price with ads for want of room (`noAdRoom`) or to the
   // day's proofs (`adDayFull`) says which; any other refusal keeps its own words.
   const adPriceRefusal = async (refusal: Refused, why: "room" | "day" | null | undefined): Promise<Refused> => {
@@ -1549,6 +1583,12 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
+  // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
+  // Read before the reservation: a read that fails leaves nothing behind.
+  const kept = lane.laneId && !isMove
+    ? await env.DB.prepare("select former_machine_key as machine_key from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, lane.laneId).first<{ machine_key: string | null }>()
+    : null;
+  if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
   const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
@@ -1559,7 +1599,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (reservation.adPriceTaken) {
     // Another create took the message, or the last room for a window-opening message, first: this one is at the
     // full price, and its hours are checked at it. A Small that lost the last room (or met the day's proofs) says so, as above.
-    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac");
+    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
     if (fullEmpty) {
       await releasePending(env, reservation.pendingId);
       return refused(refuse(await adPriceRefusal(fullEmpty, reservation.adPriceTaken === true ? null : reservation.adPriceTaken)));
@@ -1640,7 +1680,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
           ? "cold"
           : "none";
     track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
-    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
+    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, update_reason: null, update_started_at: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (isOriginTimeoutError(error)) {
       // Cloudflare in front of Agent 37 cuts synchronous creates at ~120 s with
@@ -1714,7 +1754,8 @@ async function planFork(
     }
   }
   // Only the copy's own size: a Small copy never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  // A copy receives a fresh identity outside `cloud_upstream_tasks`, so it meters against regular credits.
+  const empty = outOfHoursFor(size.multiplierMilli, false, false);
   if (empty) return no(refuse(empty));
   if (await freeCapRefuses(env, account, now, waitUntil)) return no(refuse({ response: cantMakeComputer(), refusal: "owner_limit" }));
   const over = overPlanLimits(env, account, computers);
@@ -1884,7 +1925,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(computer.upstream));
   if (empty) return refuse(empty);
 
   if (body.disk !== undefined && (typeof body.disk !== "number" || !Number.isInteger(body.disk))) return badRequest("That disk size isn't valid.");
@@ -2758,7 +2799,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it moves to: a move to a Small never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(source.upstream));
   if (empty) return refuse(empty);
   if (await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantMakeComputer(), refusal: "owner_limit" });
   if (source.moving_from != null || await env.DB.prepare("select 1 as busy from cloud_computers where moving_from = ? and deleted_at is null limit 1").bind(source.instance_id).first()) {
@@ -3818,14 +3859,15 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // A forgotten lane's saved work and its chats under every computer go with it.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
-      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId);
+      // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
+      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
     }, () => macReaches(env, caller.userId));
   }
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
   // Account data and integrations with no computer; no provider needed.
-  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudLimits(request, env);
+  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);
   if (path === CLOUD_EDGE_PATHS.accountSecrets) return routeAccountSecrets(request, url, env, caller.userId);
   if (path === CLOUD_EDGE_PATHS.cto) return routeCtoCopy(request, url, env, caller.userId);
   // DAEX Scouts: a bot's memory copy and the shared shelf, from the account vault with the caller's bearer; nothing wakes.

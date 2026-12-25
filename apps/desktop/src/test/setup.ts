@@ -39,7 +39,7 @@ if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
 }
 
 // jsdom doesn't implement matchMedia; stub it for components that read
-// `prefers-color-scheme` or `prefers-reduced-motion` (e.g. border-beam).
+// `prefers-color-scheme` or `prefers-reduced-motion`.
 if (typeof window !== "undefined" && typeof window.matchMedia !== "function") {
   Object.defineProperty(window, "matchMedia", {
     configurable: true,

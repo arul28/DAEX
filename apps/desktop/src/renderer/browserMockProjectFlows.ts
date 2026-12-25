@@ -11,7 +11,8 @@
  *  - `?mockAccountProjects=1`: projects of the account that are not on this
  *    computer, a folder kept only on another computer, and made-up folders for
  *    first-run setup to find. `=none`: the same folders, and no project in
- *    the account.
+ *    the account. `=here`: only the projects in recents that have an address
+ *    (Settings › Your projects and Disk space).
  *  - `?mockT3Import=1`: T3 Code is on this computer, so first-run setup offers
  *    to import from it.
  *  - `?mockNoProjects=1`: no project is open, nothing is in recents (read in
@@ -97,6 +98,19 @@ function mockAccountProjects(ade: any, recents: any[]): void {
       found("notes", { repoLabel: null, suggested: false, lastActiveAt: Date.now() - 30 * day }),
     ],
   });
+}
+
+/** The account knows every project in recents that has an address. */
+function mockAccountProjectsHere(ade: any, recents: any[]): void {
+  const byRepo = new Map<string, unknown>();
+  for (const entry of recents) {
+    const match = /github\.com[:/]([^/]+)\/(.+?)(?:\.git)?$/.exec(entry.gitOriginUrl ?? entry.remote?.gitOriginUrl ?? "");
+    if (!match) continue;
+    const [, owner, name] = match;
+    if (byRepo.has(`${owner}/${name}`)) continue;
+    byRepo.set(`${owner}/${name}`, accountProject(String(byRepo.size + 1), { storageKind: "github", owner, name, displayName: entry.displayName }));
+  }
+  ade.project.accountList = async () => ({ state: "ready", projects: [...byRepo.values()] });
 }
 
 function mockProjectCopy(ade: any, recents: any[], openProject: { rootPath: string; displayName: string }): void {
@@ -202,7 +216,8 @@ export function applyBrowserMockProjectFlows(
       return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0 } };
     };
   }
-  if (params.has("mockAccountProjects")) mockAccountProjects(ade, deps.recents);
+  if (params.get("mockAccountProjects") === "here") mockAccountProjectsHere(ade, deps.recents);
+  else if (params.has("mockAccountProjects")) mockAccountProjects(ade, deps.recents);
   if (params.has("mockT3Import")) {
     ade.app.t3Import = async (request: { action: string }) => {
       if (request.action === "detect") return { kind: "detected", found: true };

@@ -1379,9 +1379,9 @@ export type SyncMobileProjectSummary = {
   /**
    * Canonical coordinates parsed from the project's GitHub origin. Additive
    * for wire compatibility: older hosts omit both fields, while current hosts
-   * send both strings, or both nulls for a project that is not on GitHub. The
-   * background service leaves both out when it could not read the origin: the
-   * phone hides its PRs tab on null only.
+   * send both strings, or both nulls for a project that is not on GitHub. They
+   * leave both out while they can't tell where the origin points: the phone
+   * hides its PRs tab on null only.
    */
   repoOwner?: string | null;
   repoName?: string | null;
@@ -2161,6 +2161,8 @@ export type SyncHelloErrorPayload =
        * revokes the share).
        */
       code:
+        // A fresh proof after clock correction can use the same pairing.
+        | "clock_skew"
         | "auth_failed"
         | "repair_required"
         | "account_not_signed_in"
@@ -2912,10 +2914,13 @@ export type SyncMacDesktopStreamRecordPayload = {
    * on receipt of the envelope, before base64 or video decoding.
    */
   ackId?: number;
-  kind: "config" | "frame";
+  /** Audio has a separate sequence and no video acknowledgement. */
+  kind: "config" | "frame" | "audio";
   keyframe: boolean;
   /** Microseconds since the subscription attached; monotonic per subscription. */
   timestampUs: number;
+  /** Host monotonic clock shared with the physical input reply. Never compare to a phone clock. */
+  hostSentMs?: number;
   data: string;
 };
 
@@ -2937,6 +2942,15 @@ export type SyncMacDesktopStreamEndedPayload = {
 
 /** The `macDesktop.streamSubscribe` reply. */
 export type SyncMacDesktopStreamSubscribeResult = {
+  /** Full Mac displays only. Mono 24 kHz PCM16LE. */
+  systemAudioAvailable?: boolean;
+  orderedInput?: boolean;
+  /** The physical Mac display accepts a live left-button drag. */
+  liveDrag?: boolean;
+  /** Actual mode of a display that accepts in-place changes from its controller. */
+  displayMode?: "virtual" | "shared";
+  canSetCursor?: boolean;
+  systemAudioEnabled?: boolean;
   ok: true;
   width: number | null;
   height: number | null;
@@ -3580,6 +3594,8 @@ export type SyncRemoteCommandAction =
   | "chat.setRootFullAccess"
   | "chat.getDeviceSources"
   | "chat.setDeviceSource"
+  | "chat.getDevicePick"
+  | "chat.setDevicePick"
   | "chat.handoff"
   | "chat.startSideChat"
   | "chat.endSideChat"
@@ -3610,6 +3626,9 @@ export type SyncRemoteCommandAction =
   | "chat.executeGeminiVoiceTool"
   | "chat.syncGeminiVoiceState"
   | "chat.stopGeminiVoice"
+  | "chat.startCodexRealtime"
+  | "chat.getCodexRealtimeState"
+  | "chat.stopCodexRealtime"
   | "chat.saveTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"

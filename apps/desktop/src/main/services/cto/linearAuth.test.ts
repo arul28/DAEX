@@ -569,6 +569,8 @@ describe("linearOAuthService", () => {
     const firstCallback = httpGet(callbackUrl);
     const secondCallback = httpGet(callbackUrl);
     await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    // The refused callback answers while the other one still exchanges the code.
+    expect((await Promise.race([firstCallback, secondCallback])).statusCode).toBe(409);
 
     resolveExchange({
       ok: true,

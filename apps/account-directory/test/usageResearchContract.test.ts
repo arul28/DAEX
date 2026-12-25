@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as client from "../../desktop/src/shared/usageResearch";
 import { utcDayKey } from "../src/sinkUtils";
 import * as server from "../src/usageResearch";
-import { FakeD1Database } from "./fakeD1";
+import { DirectoryD1 } from "./directoryD1";
 
 const NOW = Date.UTC(2026, 8, 23, 12, 0, 0);
 const HOUR_MS = 3_600_000;
@@ -34,7 +34,7 @@ async function post(json: string): Promise<Response> {
         headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.1" },
         body: json,
       }),
-      { DB: new FakeD1Database() as unknown as D1Database },
+      { DB: new DirectoryD1() as unknown as D1Database },
       { now: () => NOW },
     );
   } finally {

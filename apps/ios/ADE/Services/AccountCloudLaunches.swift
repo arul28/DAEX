@@ -282,9 +282,15 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
   }
 
-  /// The new chat screen opened: its next load (when DAEX Cloud is picked)
-  /// reads the account's sign-ins again, so a sign-in or key saved or removed
-  /// elsewhere since reaches the free default. Reads nothing by itself.
+  /// Returns when DAEX Cloud's list is here, or when the caller is cancelled. Reads nothing by itself.
+  func catalogArrives() async {
+    for await list in $catalog.values where list != nil { return }
+  }
+
+  /// The new chat screen, or the model picker of a chat whose computer rests,
+  /// opened: its next load reads the account's sign-ins again, so a sign-in or
+  /// key saved or removed elsewhere since reaches the free default and the
+  /// picker's list. Reads nothing by itself.
   func signInsMayHaveChanged() {
     signInsReadGeneration = nil
     signInsRevision &+= 1
@@ -662,7 +668,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let maybeMade = startsMaybeMade.contains(launchId)
     guard let client = await sync.cloudServerClient() else {
       patch(launchId) {
-        $0.startError = "Sign in to \(Brand.name) to start a chat on \(Brand.cloudName)."
+        $0.startError = sync.cloudSignInProblem("start a chat on \(Brand.cloudName)")
         $0.startNeverReached = !maybeMade
       }
       return
@@ -757,7 +763,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// `deleteComputer`: the person confirmed a warning that the work done on its computer goes too.
   func cancel(_ launchId: String, deleteComputer: Bool = false, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to cancel this chat." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("cancel this chat") }
     do {
       let record = try await client.cancelLaunch(launchId, deleteComputer: deleteComputer)
       if generation == accountGeneration {
@@ -902,7 +908,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// sentence to show when the server refused it.
   func addMessage(_ launchId: String, text: String, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to send this message." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("send this message") }
     let messageId = unconfirmedMessages[launchId].flatMap { $0.text == text ? $0.messageId : nil } ?? Self.newMessageId()
     unconfirmedMessages[launchId] = (text, messageId)
     // Shown at once as "Sending", as the desktop does; the server's row replaces it.

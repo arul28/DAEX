@@ -125,10 +125,10 @@ machine. No surface shows these computers as machines.
 | Chats, after each turn (encrypted per user, R2) | the cloud computer (`cloudChatUploader.ts`) | Work, saved chat panes |
 | CLI sessions, shells (last 5,000 lines) and subagents | the computer at rest (`cloudRestSave.ts`; server `sessionCopies.ts`) | Work, read-only copies |
 | Private Git repository for an unpublished project | Git pushes and automatic saves through `src/artifacts/gitProxy.ts` | Clones on demand and account reads of refs, trees, files and commits |
-| Git summary: branch, ahead/behind, changed files | the computer at rest (server `gitSummaries.ts`) | Files, Git, History, resting lane detail |
+| Git summary: branch, ahead/behind, changed files, pull requests | the computer at rest (server `gitSummaries.ts`) | Files, Git, History, resting lane detail |
 | Fork capsules of each chat | idle cleanup's prepare step (server `forkCapsules.ts`) | the continue on a new computer |
 | Messages for an asleep or deleted chat or CLI | clients (`POST /cloud/chats/:m/:c/messages`, server `chatMessages.ts`) | the computer, which claims and reports each once (`cloudChatMessageQueue.ts`) |
-| Account lane index: name, branch, machine, PR number | every machine (`accountLaneIndexPublisher.ts`; server `src/accountLanes/`) | mentions of a lane only (PR rows, notifications, CTO, search); never the Lanes tab |
+| Account lane index: name, branch, machine, PR number | every machine (`accountLaneIndexPublisher.ts`; server `src/accountLanes/`) | mentions of a lane (PR rows, notifications, CTO, search), and the project overview for the PR number of a lane whose Git summary has no PR list; never the Lanes tab |
 | CTO copy, automations, limits, sign-in status | brains and Settings | the CTO page, Automations, Settings with no computer |
 
 Only cloud computers upload chats and sessions. Own computers never do. Proof
@@ -163,7 +163,7 @@ OAuth app still needs a computer. See
 **Account sync.** The vault and account settings reach every machine, DAEX
 Cloud included: one API key store (`provider_api_key`), Passwords and secrets,
 provider sign-ins and DAEX proxy logins as access-only copies, launch defaults
-and quick slots, and DAEX Cloud agent limits (`/cloud/limits`). A browser never
+and quick slots, and DAEX Cloud always-allow rules (`/cloud/limits`). A browser never
 reads a secret value: the push relay answers a request with an `Origin` header
 only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
 them returns a secret. Personal chats stay on their machine.
@@ -523,6 +523,19 @@ site keeps a separate lockfile and uses the same pinned Wrangler in CI. Existing
 Worker, D1, R2 and Durable Object names keep `ade-*` names
 (frozen: a rename is a new, empty resource).
 
+Code that more than one Worker needs lives in `apps/worker-common/src/`: the
+Sentry options and scrubber, the PostHog Logs sender, the check for transient
+Cloudflare errors, the guest relay token, and the hash, secret compare and
+display text helpers. It has no package: a Worker imports it by a relative path
+and Wrangler bundles it. A Worker that imports it must list
+`apps/worker-common/**` in its `deploy-web.yml` filter
+(`check-repo-invariants.mjs` checks this).
+
+Worker tests run their SQL on `apps/worker-common/test/sqliteD1.ts`: D1 over
+`node:sqlite` with the Worker's real migrations, which each Worker binds in its
+own `test/sqliteD1.ts`. Do not write a stand-in that matches SQL text. The
+helper can also inject faults, hold concurrent reads and fail a batch.
+
 - **`apps/account-directory/`**: Clerk-authenticated machine directory (D1),
   the Git proxy and repository lifecycle (`src/artifacts/`), cross-client
   survey offers and receipts (`src/surveys/`), the OAuth device-authorization
@@ -756,7 +769,7 @@ Entry points live under `apps/desktop/src/main/services/ai/` and
 
 | File (`services/ai/tools/`) | Domain |
 |------|--------|
-| `universalTools.ts` | Mutating tools (`bash`, `writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
+| `universalTools.ts` | Mutating tools (`writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
 | `ctoOperatorTools.ts` | CTO-only tools, registered through `createCtoRuntimeToolMap` (the `daex-cto` SDK MCP server for Claude, the `daex_cto` namespace for Codex, an HTTP MCP lease for Cursor, Droid and OpenCode). Git mutations need an explicit `laneId`. |
 | `readFileRange.ts`, `globSearch.ts`, `grepSearch.ts` | Read-only file tools. |
 | `webFetch.ts`, `webSearch.ts` | Outbound web access. |
@@ -999,8 +1012,8 @@ read. Two modules own this:
   which stay).
 - Saved copies follow the same rule: `persistedLaneCache.ts` saves another
   machine's lane list with the account it was read under and reads it back only
-  for that account; `crossMachineLaneMemory.ts` saves other machines' lanes per
-  account. The hosted web client saves neither.
+  for that account; `crossMachineLaneMemory.ts` saves other machines' lanes and
+  their pull requests per account. The hosted web client saves neither.
 
 `renderer/lib/pendingRequestChannel.ts` is the one way a surface asks another
 surface to open something it owns (`createPendingRequestChannel`,
@@ -1407,6 +1420,7 @@ apps/
   push-relay/         # Worker + D1: vault, settings, Activity, APNs
   tunnel-relay/       # Worker + Durable Object: DAEX Relay, DAEX MCP transport
   webhook-relay/      # Worker: GitHub and automation webhooks
+  worker-common/      # code the Workers share (no package)
 packages/
   sdk/                # @daex-dev/sdk embeddable sidecar client
   chat-ui/            # @daex-dev/chat-ui React chat components
@@ -1427,7 +1441,7 @@ suites). Commands for each app are in `AGENTS.md` (**Validation**).
 An `install` job restores or installs each dependency group, then parallel
 jobs: secret scan, typecheck (desktop and CLI), `lint-desktop`
 (`npm run lint:ci`, the `ade-ui/*` ratchet), sharded desktop tests, CLI tests,
-`packages`, runtime binaries, `native-helpers` (compiles the macOS and Windows
+`packages`, runtime binaries (it calls `runtime-binaries.yml`; `runtime-binaries-label.yml` runs all five targets when the `runtime-binaries` label is added to an open PR targeting `main`, outside `ci-pass`), `native-helpers` (compiles the macOS and Windows
 helpers on every push to main, and on a pull request that changes one), `build`, and the label-gated `windows-foundation` (it calls
 `windows-foundation.yml`). The `ci-pass` gate requires every job; a skipped job
 counts as a failure except the unlabeled Windows job. `windows-label.yml` runs

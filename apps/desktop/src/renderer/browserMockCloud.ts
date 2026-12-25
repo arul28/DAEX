@@ -43,7 +43,7 @@
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
-import { mockUpstreamChats } from "./browserMockUpstream";
+import { mockUpstreamChats, mockUpstreamCredits } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
 import {
   CLOUD_MACHINE_DEFAULT_NAME,
@@ -173,6 +173,8 @@ type LaneSpec = {
   createdAgoMs: number;
   unpushed?: boolean;
   pr?: "open" | "merged" | null;
+  /** The scout it was made for. */
+  botId?: string;
 };
 
 const SHAPES = {
@@ -241,6 +243,7 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
     ignoredFiles: { checkedAt: now - 3 * HOUR, paths: [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
     update: { channel: "stable", image: "ade@42", target: "ade@42", auto: true, state: "auto", error: null, updatedAtMs: now - 2 * DAY },
     lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: "github.com/acme/web" } : null,
+    ...(spec.botId ? { botId: spec.botId } : {}),
     // `&mockCloudSignedOut=k3j9x0a1`: this computer runs, but lost its sign-in.
     ...(param("mockCloudSignedOut") === spec.id ? { signedOut: true } : {}),
   };
@@ -804,6 +807,10 @@ export function applyBrowserMockCloud(ade: any): void {
   // `&mockMacLane=running|queued|starting|stopped`: the computer of the `mockCloudLaneMachine=1` chat (checkout-redesign) is a Mac.
   const macLaneParam = param("mockMacLane") as CloudMacStateName | null;
   const macLaneState = macLaneParam && macLaneParam in CLOUD_MAC_STATE_SENTENCES ? macLaneParam : null;
+  // `?mockScoutComputer`: Research Scout's own computer (`i-mockscout01`) is on the account too.
+  // `=<scout id>`: a Medium made for that scout, which its home doesn't name.
+  const scoutComputer = param("mockScoutComputer");
+  if (scoutComputer != null) fix.lanes.push({ id: "i-mockscout01", lane: null, tier: scoutComputer ? "medium" : "small", botId: scoutComputer || undefined, diskGb: 4, state: "running", lastActiveAgoMs: 60_000, createdAgoMs: 5 * HOUR });
   const machines = fix.lanes.map((spec) => {
     const box = machine(spec, now);
     if (!macLaneState || spec.lane !== "checkout-redesign") return box;
@@ -835,7 +842,15 @@ export function applyBrowserMockCloud(ade: any): void {
   }
   let state = account(fix, machines, now);
   // `&mockUpstream=`: the account DAEX Upstream is open for (`browserMockUpstream.ts`).
-  if (param("mockUpstream")) state = { ...state, upstream: { chats: mockUpstreamChats() } };
+  if (param("mockUpstream")) {
+    state = {
+      ...state,
+      upstream: {
+        chats: mockUpstreamChats(),
+        credits: mockUpstreamCredits(now, state.billing.periodEnd),
+      },
+    };
+  }
   onMockGithubConnected = () => {
     // The account's own read lifts the GitHub hold; Free Models it held unlock with it.
     const next = withCredits(account(fix, machines, Date.now()));
@@ -1076,7 +1091,13 @@ export function applyBrowserMockCloud(ade: any): void {
       statusListeners.add(cb);
       return () => statusListeners.delete(cb);
     },
-    getAgentLimits: base.getAgentLimits ?? (async () => ({ maxShape: "4x8", machinesPerDay: 3, unattendedHours: true, askBeforeVm: true })),
+    getAgentLimits: base.getAgentLimits ?? (async () => ({
+      alwaysAllow: [
+        { id: "project:linux:github.com/acme/web", scope: "project", os: "linux", target: "github.com/acme/web", label: "acme/web", createdAt: 1 },
+        { id: "scout:mac:bot_mock", scope: "scout", os: "mac", target: "bot_mock", label: "Release Scout", createdAt: 2 },
+        { id: "all:iphone", scope: "all", os: "iphone", target: null, label: null, createdAt: 3 },
+      ],
+    })),
     setAgentLimits: base.setAgentLimits ?? (async (limits: unknown) => limits),
     setSponsoredConsent: async (choice: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean) => {
       if (!state.sponsored) return null;

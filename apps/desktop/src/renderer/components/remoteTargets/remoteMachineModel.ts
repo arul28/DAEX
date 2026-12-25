@@ -14,6 +14,7 @@ import type {
   RemoteRuntimeTargetRoute,
   RemoteRuntimeTargetRouteSource,
   RemoteRuntimeUpdateBlock,
+  UpdateWaitingFor,
 } from "../../../shared/types";
 import { isTailnetHostname } from "../../../shared/tailnet";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
@@ -721,7 +722,7 @@ export type SavedMachineRow = {
  * The prerelease is kept: every target is on the machine's own track now, so
  * `1.2.127-beta.1` really is behind `1.2.127-beta.2`.
  */
-function comparableVersion(version: string | null | undefined): string | null {
+export function comparableVersion(version: string | null | undefined): string | null {
   const trimmed = version?.trim().replace(/^v/i, "") ?? "";
   const core = trimmed.split(/[-+]/)[0] ?? "";
   if (!core) return null;
@@ -785,6 +786,9 @@ export type ConnectedMachine = {
   updateInstallMode?: RemoteRuntimeConnectionStatus["updateInstallMode"];
   /** Whether automatic update installation is enabled on that machine; undefined on older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** See `RemoteRuntimeConnectResult.updateReadyVersion` and `updateWaitingFor`. */
+  updateReadyVersion?: string | null;
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   /** See `RemoteRuntimeConnectionStatus.hostStartedAt`. */
   hostStartedAt?: number | null;
@@ -806,6 +810,8 @@ export function connectedMachineFromConnection(connection: RemoteRuntimeConnecti
     arch: connection.arch ?? connection.target.lastSeenArch ?? null,
     updateInstallMode: connection.updateInstallMode,
     automaticInstall: connection.automaticInstall,
+    updateReadyVersion: connection.updateReadyVersion,
+    updateWaitingFor: connection.updateWaitingFor,
     downloadUrl: connection.downloadUrl,
     hostStartedAt: connection.hostStartedAt ?? null,
     hostUpdateBlock: connection.hostUpdateBlock ?? null,
@@ -875,10 +881,11 @@ export function newestKnownVersionOnTrack(known: readonly string[], track: Updat
  * called behind, since nothing here can say so.
  */
 export function machineBehindVersion(
-  machine: Pick<ConnectedMachine, "version" | "track">,
+  machine: Pick<ConnectedMachine, "version" | "track" | "updateReadyVersion">,
   known: readonly string[],
 ): string | null {
-  const target = newestKnownVersionOnTrack(known, machineUpdateTrack(machine));
+  const versions = machine.updateReadyVersion ? [...known, machine.updateReadyVersion] : known;
+  const target = newestKnownVersionOnTrack(versions, machineUpdateTrack(machine));
   return target && isMachineVersionOutdated(machine.version, target) ? target : null;
 }
 
@@ -887,7 +894,7 @@ export function machineBehindVersion(
  * cannot be updated from here (`canUpdate` false; it is updated on itself).
  */
 export function machineUpdateTargetVersion(
-  machine: Pick<ConnectedMachine, "version" | "track" | "canUpdate">,
+  machine: Pick<ConnectedMachine, "version" | "track" | "canUpdate" | "updateReadyVersion">,
   known: readonly string[],
 ): string | null {
   return machine.canUpdate === false ? null : machineBehindVersion(machine, known);

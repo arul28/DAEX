@@ -81,6 +81,11 @@ export function isUpstreamTaskOpen(state: UpstreamTaskState): boolean {
   return state !== "merged" && state !== "closed";
 }
 
+/** The agent is done and its pull request is open: the next word is the project's. A draft still waits for the person. */
+export function upstreamTaskWaitsForMerge(state: UpstreamTaskState): boolean {
+  return state === "review";
+}
+
 /** A task that waits for the person before anything else happens. */
 const asksPerson = (state: UpstreamTaskState): boolean => state === "needs_you" || state === "failed" || state === "not_started";
 

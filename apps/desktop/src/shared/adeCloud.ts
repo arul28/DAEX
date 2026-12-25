@@ -186,7 +186,7 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
  */
 /**
  * Cloud actions that ask the person in the calling chat (or apply saved
- * always-allow rules / agent limits) inside the cloud domain itself.
+ * always-allow rules, or a card) inside the cloud domain itself.
  */
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
   "resize", "update", "delete", "set_limits", "wake", "computer_sign_in",
@@ -639,6 +639,11 @@ export function cloudStatusAwake(status: string): boolean {
   return CLOUD_AWAKE_STATUSES.has(status);
 }
 
+/** Whether it uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops. */
+export function cloudStatusCharged(status: string): boolean {
+  return status === "running" || status === "restarting" || status === "updating";
+}
+
 /**
  * Asleep or stopped, or on its way to or from that: the box can't answer by
  * design, and wakes when it is used.
@@ -725,6 +730,8 @@ export type CloudMachine = {
    * server's units; worded with `CloudUnitWords.milli`. Absent from an older server.
    */
   usedMilli?: number | null;
+  /** The scout this computer was made for (`CloudInstance.botId`). Absent for any other computer. */
+  botId?: string;
   /** The local chat borrowing this computer as a runner, or null. */
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */
@@ -886,38 +893,13 @@ export function describeCloudSleepPolicy(policy: CloudSleepPolicy): string {
 }
 
 /**
- * What an unattended agent (a full-auto chat, an automation run) may spend
- * without asking. An agent the person is watching always asks.
+ * The person's saved rules for starting DAEX Cloud computers without a card.
+ * Credits and plan limits still apply. Granted only by a person's own click
+ * on the approval card.
  */
-export type CloudAgentLimits = {
-  /** False: an unattended agent may not make, copy or move anything. A size change always needs the person. */
-  unattendedSpend: boolean;
-  /** New machines (made, copied or moved) unattended agents may start in a UTC day. */
-  machinesPerDay: number;
-  /** The largest size an unattended agent may pick. */
-  maxShape: CloudShapeId;
-  /**
-   * Older apps' limit on paid extra disk, which ADE Cloud no longer sells.
-   * Read and kept as saved so an older app finds it; nothing here shows or uses it.
-   */
-  extraDiskMonthCents?: number | null;
-  /**
-   * "May they start a Mac?": with `unattendedSpend` also on, a full-auto chat
-   * or an automation run may start a DAEX Cloud Mac with no card, within
-   * `machinesPerDay`. Unset or false (every preset): a Mac start always shows
-   * the person its "Start the Mac" card. A DAEX MCP app never starts one alone.
-   */
-  allowMacStart?: boolean;
-  /**
-   * Saved always-allow rules for starting DAEX Cloud lane computers without
-   * asking on a card. Daily count, largest size, credits and plan limits still
-   * apply. Granted only by a person's own click on the approval card.
-   */
-  alwaysAllow?: CloudAgentAlwaysAllowRule[];
-  /**
-   * Set when ADE couldn't read the account's copy: these are this computer's
-   * copy or the default, and may be out of date.
-   */
+export type CloudAlwaysAllow = {
+  alwaysAllow: CloudAgentAlwaysAllowRule[];
+  /** Set when ADE couldn't read the account's copy: this is this computer's, and may be out of date. */
   fallback?: true;
 };
 
@@ -1042,7 +1024,9 @@ export function cloudAlwaysAllowIsWidened(
 /**
  * Finds the most specific saved always-allow rule matching a lane start
  * (`chat`/`scout` -> `project` -> `all`). Only matches rules for the exact
- * requested OS (`linux` or `mac`).
+ * requested OS (`linux` or `mac`). `projectAliases` are the project's other
+ * addresses (`repositoryKeys(...).read`, proved ones only: a rule spends), so
+ * a yes given before a repository was renamed still counts.
  */
 export function findMatchingCloudAlwaysAllow(
   rules: readonly CloudAgentAlwaysAllowRule[] | null | undefined,
@@ -1051,11 +1035,13 @@ export function findMatchingCloudAlwaysAllow(
     callerKind: "chat" | "scout";
     callerId: string | null;
     projectOrigin: string | null;
+    projectAliases?: readonly string[];
   },
 ): CloudAgentAlwaysAllowRule | null {
   const list = normalizeCloudAlwaysAllowRules(rules);
   if (!list.length) return null;
   const normalizedProject = normalizeGitRemoteIdentity(context.projectOrigin);
+  const projectAddresses = new Set(normalizedProject ? [normalizedProject, ...context.projectAliases ?? []] : []);
   let projectMatch: CloudAgentAlwaysAllowRule | null = null;
   let allMatch: CloudAgentAlwaysAllowRule | null = null;
   for (const rule of list) {
@@ -1063,9 +1049,9 @@ export function findMatchingCloudAlwaysAllow(
     if (rule.scope === context.callerKind && context.callerId && rule.target === context.callerId) {
       return rule;
     }
-    if (rule.scope === "project" && normalizedProject && rule.target) {
+    if (rule.scope === "project" && rule.target) {
       const ruleRepo = normalizeGitRemoteIdentity(rule.target) ?? rule.target.toLowerCase();
-      if (ruleRepo === normalizedProject) projectMatch = rule;
+      if (projectAddresses.has(ruleRepo)) projectMatch = rule;
     }
     if (rule.scope === "all") allMatch = rule;
   }
@@ -1107,35 +1093,6 @@ export function describeCloudAlwaysAllowRule(rule: CloudAgentAlwaysAllowRule): {
         osLabel,
       };
   }
-}
-
-export type CloudLimitsPreset = "ask" | "balanced" | "hands_off";
-export const CLOUD_LIMITS_PRESETS: Readonly<Record<CloudLimitsPreset, CloudAgentLimits>> = {
-  ask: { unattendedSpend: false, machinesPerDay: 1, maxShape: "4x8", allowMacStart: false },
-  balanced: { unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", allowMacStart: false },
-  hands_off: { unattendedSpend: true, machinesPerDay: 10, maxShape: "4x32", allowMacStart: false },
-};
-export const CLOUD_DEFAULT_AGENT_LIMITS: CloudAgentLimits = CLOUD_LIMITS_PRESETS.balanced;
-export const CLOUD_MACHINES_PER_DAY_CHOICES = [1, 3, 5, 10] as const;
-/** The preset these limits match, or null (Custom). */
-export function cloudLimitsPresetOf(limits: CloudAgentLimits): CloudLimitsPreset | null {
-  for (const [id, preset] of Object.entries(CLOUD_LIMITS_PRESETS) as Array<[CloudLimitsPreset, CloudAgentLimits]>) {
-    if (
-      preset.unattendedSpend === limits.unattendedSpend
-      && preset.machinesPerDay === limits.machinesPerDay
-      && preset.maxShape === limits.maxShape
-      && (preset.allowMacStart === true) === (limits.allowMacStart === true)
-    ) {
-      return id;
-    }
-  }
-  return null;
-}
-
-/** Bigger sizes later: whether `shape` is within `max`. */
-export function cloudShapeWithin(shape: CloudShapeId, max: CloudShapeId): boolean {
-  const order = CLOUD_SHAPES.map((entry) => entry.id);
-  return order.indexOf(shape) <= order.indexOf(max);
 }
 
 export type { CloudAccountState, CloudCatalog, CloudHoursState, CloudPaidPlanId, CloudPlanChangeTiming, CloudPlanFacts, CloudPlanId };

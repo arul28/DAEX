@@ -338,6 +338,8 @@ export type LaneEnvInitOptions = {
   /** The lane template the run comes from, carried on its progress for status readers. */
   templateId?: string | null;
   templateName?: string | null;
+  /** Parts of that template that can't be read. They are left out, and a last step names them. */
+  unreadableParts?: string[];
 };
 
 /** A step planned for one init run, with the work it does. */
@@ -531,7 +533,9 @@ export function createLaneEnvironmentService({
       updateStep(progress, step, { status: "completed", durationMs: Date.now() - startTime });
       return true;
     } catch (err: any) {
-      const message = err?.message ?? String(err);
+      // A part of an old template in a form the step can't use.
+      const message = err instanceof TypeError ? "A part of this template can't be read. Open the template in Settings > Lanes and write it again." : err?.message ?? String(err);
+      if (err instanceof TypeError) logger.warn("lane_env_init.step_unreadable", { laneId: progress.laneId, kind: step.kind, error: err.message });
       updateStep(progress, step, {
         status: "failed",
         error: setupStepError(message, err?.code),
@@ -911,6 +915,11 @@ export function createLaneEnvironmentService({
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
         break;
+      }
+      // An old template can hold any form here.
+      if (!Array.isArray(dep.command) || !dep.command.every((part) => typeof part === "string") || (dep.cwd != null && typeof dep.cwd !== "string")) {
+        failures.push("An install step can't be read. Open the template in Settings > Lanes and write its install command again.");
+        continue;
       }
       if (!dep.command[0]?.trim()) {
         failures.push("An install step has no command.");
@@ -1341,7 +1350,27 @@ export function createLaneEnvironmentService({
       const plan = (entry: Omit<PlannedInitStep, "phase"> & { phase?: LaneSetupStepPhase }) =>
         planned.push({ ...entry, phase: entry.phase ?? "blocking" });
 
-      const envFiles = config.envFiles;
+      const unreadable = [...(options?.unreadableParts ?? [])];
+      // An entry that can't be copied broke the setup only where its source exists: there it is left out and named.
+      // An environment file is never a folder. A mount with an empty destination is one: it fills the lane's own folder.
+      const copyable = <T extends { source: string; dest: string }>(field: string, root: string, files: T[] | undefined): T[] | undefined => {
+        const kept = files?.filter(({ source, dest }) => {
+          // A source outside the root, or on another host, is never looked at: the copy step refuses it.
+          let from: string;
+          try {
+            from = resolvePathWithinRoot(root, source, { allowMissing: true });
+          } catch {
+            return true;
+          }
+          if (isDaexSettingsFile(projectRoot, path.resolve(root, source)) || !fs.existsSync(from)) return true;
+          const isFolder = fs.statSync(from).isDirectory();
+          return field === "envFiles" ? Boolean(dest) && !isFolder : Boolean(dest) || (dest === "" && isFolder);
+        });
+        if (kept && kept.length < files!.length) unreadable.push(field);
+        return kept;
+      };
+
+      const envFiles = copyable("envFiles", projectRoot, config.envFiles);
       if (envFiles && envFiles.length > 0) {
         plan({
           id: "env-files",
@@ -1380,7 +1409,7 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      const mountPoints = config.mountPoints;
+      const mountPoints = copyable("mountPoints", adeDir, config.mountPoints);
       if (mountPoints && mountPoints.length > 0) {
         plan({
           id: "mount-points",
@@ -1422,6 +1451,18 @@ export function createLaneEnvironmentService({
             run: (progress, step) => runSetupStep(progress, step, lane.worktreePath, resolvedSetupScript, declared, laneVars, lane.id),
           });
         }
+      }
+
+      unreadable.push(...(resolvedSetupScript?.unreadable ?? []));
+      if (unreadable.length) {
+        // Last, also behind background steps: a failed step ends the run, and what can be read must run.
+        plan({
+          id: "template-unreadable",
+          kind: "setup-script",
+          label: "Check the lane's setup",
+          phase: planned.some((entry) => entry.phase === "background") ? "background" : "blocking",
+          run: async () => `This lane's setup has parts that can't be read, so they were left out: ${[...new Set(unreadable)].join(", ")}. Write them again in ${options?.templateId ? "the template (Settings > Lanes) or " : ""}the project's settings.`,
+        });
       }
 
       const templateLabels = {

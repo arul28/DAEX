@@ -223,7 +223,7 @@ success.
 
 ### Run on DAEX Cloud
 
-- **A run on DAEX Cloud** (`execution.cloud`): the home machine still watches the trigger and keeps history, but each run starts its lane on a new cloud computer through `cloud.lane_launch`, under the agent limits. Needs `laneMode` "create" or "pr-branch", no bound chat, no step that needs this machine (`automationCloudProblem`). See [DAEX Cloud](../ade-cloud/README.md#a-new-lane).
+- **A run on DAEX Cloud** (`execution.cloud`): the home machine still watches the trigger and keeps history, but each run starts its lane on a new cloud computer through `cloud.lane_launch`, with no card (saving the rule was the yes). Needs `laneMode` "create" or "pr-branch", no bound chat, no step that needs this machine (`automationCloudProblem`). See [DAEX Cloud](../ade-cloud/README.md#a-new-lane).
 - **Runs on: DAEX Cloud**: the server is the home, so the rule runs with no computer on. The home `{ kind: "cloud", deviceId: "ade-cloud" }` makes every brain stamp `runsHere: false`. Only agent rules with a new lane per run and no bound chat, on a schedule, a custom webhook (no secret or filters) or Run now (`automationCloudHomeProblem`); the prompt may use only server-filled variables. `automationCloudRegistrar.ts` sends changed cloud-homed rules after each account sync and removes a rule only on positive evidence (home moved, rule deleted), naming the version it saw. Nothing runs on a timer.
 
 ## Cron and file triggers

@@ -46,9 +46,7 @@ import { BRAND } from "../../../shared/brand";
  * ADE's first run on a computer, after (or around) sign-in:
  *
  * 1. **Welcome**: the landing page's promise in one card and one button.
- * 2. **Connect your agents** (`FirstRunAgents.tsx`): which coding agents can
- *    run here, with sign-in for the ones that cannot.
- * 3. **Bring your projects in**: the git projects any coding agent ADE can
+ * 2. **Bring your projects in**: the git projects any coding agent ADE can
  *    import from (Claude Code, Codex, Cursor, OpenCode…) has worked in on this
  *    computer, already found and mostly ticked. Adding them adds them to
  *    Home's recent projects; the first open of each turns its worktrees into
@@ -114,8 +112,8 @@ export function FirstRunWelcome({
 
 /**
  * One discovery per setup run, started as early as the flow knows it will
- * need it (the agents step), so "Bring your projects in" usually opens with
- * its list already there. `fresh` starts over (a replay from the help menu).
+ * need it, so "Bring your projects in" usually opens with its list already
+ * there. `fresh` starts over (a replay from the help menu).
  */
 let discoveryPromise: Promise<OnboardingProjectDiscovery> | null = null;
 

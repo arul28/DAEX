@@ -23,12 +23,20 @@ final class FilesTreeModel: ObservableObject {
     let kind: Kind
   }
 
+  @MainActor
   private struct WorkspaceState {
     var listings: [String: [FileTreeNode]] = [:]
+    /// The folders the machine has listed since the launch; the other
+    /// listings are the phone's saved copies.
+    var fetched: Set<String> = []
     var expanded: Set<String> = []
     var loading: Set<String> = []
     var errors: [String: String] = [:]
     var recent: [String] = []
+    let place = ListPlace()
+    /// The open file the tree last scrolled to, so it scrolls once per file
+    /// (when its folders have listed), not on every row change.
+    var revealed: String?
   }
 
   /// The visible rows, flattened in display order.
@@ -53,30 +61,84 @@ final class FilesTreeModel: ObservableObject {
     if self.syncService == nil { self.syncService = syncService }
   }
 
-  /// Shows a workspace: its kept tree at once, else the cached root listing,
-  /// then the machine's answer. `refresh` re-lists what is visible (tab
-  /// re-opened, pull to refresh) without spinners.
-  func show(workspaceId: String, refresh: Bool) {
-    let switched = self.workspaceId != workspaceId
+  /// Draws a workspace in this same frame: its kept tree, else the listings
+  /// this phone saved.
+  func open(_ workspaceId: String) {
     self.workspaceId = workspaceId
-    if switched { publish() }
-    let state = states[workspaceId] ?? WorkspaceState()
-    if state.listings[""] == nil {
-      load("", in: workspaceId)
-    } else if refresh {
-      Task { await refreshVisible() }
-    }
+    readSaved([""] + (states[workspaceId]?.expanded ?? []), in: workspaceId)
+    publish()
+  }
+
+  /// Shows a workspace and re-lists what is visible from the machine, without
+  /// spinners over what is there. Without `asksMachine` it is the saved
+  /// listings only: the machine is still being dialed.
+  func show(workspaceId: String, asksMachine: Bool = true) {
+    if self.workspaceId != workspaceId { open(workspaceId) }
+    Task { await refreshVisible(asksMachine: asksMachine) }
+  }
+
+  /// The listings saved on this phone for folders that have none yet, read
+  /// for the frame about to be drawn.
+  private func readSaved(_ paths: [String], in workspaceId: String) {
+    let listed = states[workspaceId]?.listings ?? [:]
+    let missing = paths.filter { listed[$0] == nil }
+    guard !missing.isEmpty, let syncService,
+      let saved = syncService.firstFrameRead({ database in
+        missing.reduce(into: [String: [FileTreeNode]]()) { listings, path in
+          listings[path] = database.fetchDirectorySnapshot(
+            workspaceId: workspaceId, parentPath: path, includeHidden: true
+          ).map(filesSortedNodes)
+        }
+      })?.value, !saved.isEmpty
+    else { return }
+    states[workspaceId, default: WorkspaceState()].listings.merge(saved) { current, _ in current }
+  }
+
+  // MARK: The place
+
+  /// Where the workspace's tree is scrolled to.
+  func place(in workspaceId: String) -> ListPlace {
+    if let place = states[workspaceId]?.place { return place }
+    let state = WorkspaceState()
+    states[workspaceId] = state
+    return state.place
+  }
+
+  func isRevealed(_ path: String, in workspaceId: String) -> Bool {
+    states[workspaceId]?.revealed == path
+  }
+
+  func noteRevealed(_ path: String, in workspaceId: String) {
+    states[workspaceId, default: WorkspaceState()].revealed = path
+  }
+
+  /// A launch keeps the open folders, up to this many.
+  private static let savedFolderLimit = 80
+
+  func savedPlace(in workspaceId: String) -> (folders: [String], topRow: String?) {
+    guard let state = states[workspaceId] else { return ([], nil) }
+    return (Array(state.expanded.sorted().prefix(Self.savedFolderLimit)), state.place.topRow)
+  }
+
+  /// The tree as a launch before this one left it.
+  func restore(folders: [String], topRow: String?, revealed: String?, in workspaceId: String) {
+    guard states[workspaceId] == nil else { return }
+    var state = WorkspaceState()
+    state.expanded = Set(folders)
+    state.revealed = revealed
+    state.place.topRow = topRow
+    states[workspaceId] = state
   }
 
   /// Re-lists the root and every expanded folder of the open workspace.
-  func refreshVisible() async {
+  func refreshVisible(asksMachine: Bool = true) async {
     guard let workspaceId else { return }
     let state = states[workspaceId] ?? WorkspaceState()
     let paths = [""] + state.expanded.sorted()
     await withTaskGroup(of: Void.self) { group in
       for path in paths {
         group.addTask { @MainActor in
-          await self.fetch(path, in: workspaceId)
+          await self.list(path, in: workspaceId, asksMachine: asksMachine)
         }
       }
     }
@@ -92,6 +154,7 @@ final class FilesTreeModel: ObservableObject {
     } else {
       state.expanded.insert(path)
       states[workspaceId] = state
+      readSaved([path], in: workspaceId)
       publish()
       load(path, in: workspaceId)
     }
@@ -116,6 +179,7 @@ final class FilesTreeModel: ObservableObject {
     guard !folders.allSatisfy({ state.expanded.contains($0) }) else { return }
     state.expanded.formUnion(folders)
     states[workspaceId] = state
+    readSaved(folders, in: workspaceId)
     if workspaceId == self.workspaceId { publish() }
     for folder in folders { load(folder, in: workspaceId) }
   }
@@ -142,16 +206,22 @@ final class FilesTreeModel: ObservableObject {
   // MARK: Loading
 
   private func load(_ path: String, in workspaceId: String, skipCache: Bool = false) {
-    guard states[workspaceId]?.listings[path] == nil || skipCache else { return }
+    guard states[workspaceId]?.fetched.contains(path) != true || skipCache else { return }
     Task { [weak self] in
-      guard let self else { return }
-      if !skipCache, let syncService,
-         let cached = await syncService.cachedDirectoryListing(workspaceId: workspaceId, parentPath: path, includeIgnored: true),
-         self.states[workspaceId]?.listings[path] == nil {
-        self.store(filesSortedNodes(cached), path: path, in: workspaceId)
-      }
-      await self.fetch(path, in: workspaceId)
+      await self?.list(path, in: workspaceId, skipCache: skipCache)
     }
+  }
+
+  /// The saved listing, when the folder has none on screen, then the machine's.
+  private func list(
+    _ path: String, in workspaceId: String, skipCache: Bool = false, asksMachine: Bool = true
+  ) async {
+    if !skipCache, states[workspaceId]?.listings[path] == nil, let syncService,
+       let cached = await syncService.cachedDirectoryListing(workspaceId: workspaceId, parentPath: path, includeIgnored: true),
+       states[workspaceId]?.listings[path] == nil {
+      store(filesSortedNodes(cached), path: path, in: workspaceId)
+    }
+    if asksMachine { await fetch(path, in: workspaceId) }
   }
 
   private func fetch(_ path: String, in workspaceId: String) async {
@@ -169,6 +239,7 @@ final class FilesTreeModel: ObservableObject {
       let nodes = try await syncService.listTree(workspaceId: workspaceId, parentPath: path, includeIgnored: true)
       states[workspaceId, default: WorkspaceState()].loading.remove(path)
       states[workspaceId, default: WorkspaceState()].errors[path] = nil
+      states[workspaceId, default: WorkspaceState()].fetched.insert(path)
       store(filesSortedNodes(nodes), path: path, in: workspaceId, force: showsSpinner)
     } catch {
       var state = states[workspaceId] ?? WorkspaceState()
@@ -256,34 +327,33 @@ struct FilesOutlineTree<Header: View, Footer: View>: View {
 
   @Environment(\.filesOpenToSide) private var openToSide
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  /// The open file the tree last scrolled to, so it scrolls once per file
-  /// (when its folders have listed), not on every row change.
-  @State private var revealedPath: String?
 
   var body: some View {
-    ScrollViewReader { proxy in
-      list
+    ListPlaceKeeper(place: model.place(in: workspace.id), rows: { model.rows.map(\.id) }) { proxy, onScreen in
+      list(onScreen)
         .onChange(of: model.rows) { _, rows in
-          scrollToSelected(rows: rows, proxy: proxy)
+          scrollToSelected(rows: rows, proxy: proxy, animated: true)
         }
-        .onChange(of: selectedPath, initial: true) { _, _ in
-          scrollToSelected(rows: model.rows, proxy: proxy)
+        .onChange(of: selectedPath, initial: true) { previous, path in
+          scrollToSelected(rows: model.rows, proxy: proxy, animated: previous != path)
         }
     }
+    // Another workspace's tree starts at its own place.
+    .id(workspace.id)
   }
 
   /// Opening a file from search, a link or the changed list reveals it: its
   /// folders expand (the model) and the tree scrolls to it.
-  private func scrollToSelected(rows: [FilesTreeModel.Row], proxy: ScrollViewProxy) {
-    guard let selectedPath, revealedPath != selectedPath,
+  private func scrollToSelected(rows: [FilesTreeModel.Row], proxy: ScrollViewProxy, animated: Bool) {
+    guard let selectedPath, !model.isRevealed(selectedPath, in: workspace.id),
           rows.contains(where: { $0.id == selectedPath }) else { return }
-    revealedPath = selectedPath
-    withAnimation(reduceMotion ? nil : .smooth) {
+    model.noteRevealed(selectedPath, in: workspace.id)
+    withAnimation(reduceMotion || !animated ? nil : .smooth) {
       proxy.scrollTo(selectedPath, anchor: .center)
     }
   }
 
-  private var list: some View {
+  private func list(_ onScreen: ListRowsOnScreen) -> some View {
     List {
       Section {
         header()
@@ -308,8 +378,9 @@ struct FilesOutlineTree<Header: View, Footer: View>: View {
             .adeFlatRow(insets: Self.rowInsets, separator: .hidden)
         case .ready:
           ForEach(model.rows) { row in
-            rowView(row)
+            ListCell { rowView(row) }
               .adeFlatRow(insets: Self.rowInsets, separator: .hidden)
+              .listPlaceRow(row.id, in: onScreen)
           }
         }
       }
@@ -344,7 +415,7 @@ struct FilesOutlineTree<Header: View, Footer: View>: View {
             }
           } else {
             // Already in view: no scroll for a file picked in the tree.
-            revealedPath = node.path
+            model.noteRevealed(node.path, in: workspace.id)
             onOpenFile(node.path)
           }
         }

@@ -31,6 +31,7 @@ import { emptyArchiveCounts, isArchiveStale } from "../../../shared/archive";
 import { archiveStaleDays, laneFreeUpStatus, resolveLaneCleanupPolicy } from "../../../shared/laneCleanup";
 import type { LaneCleanupConfig } from "../../../shared/types/config";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 type LaneRuntimeDependencies = Parameters<typeof restoreUnarchivedLaneRuntime>[0];
 
@@ -68,10 +69,6 @@ type ArchivedSessionRow = {
 };
 
 
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function isArchiveKind(value: unknown): value is ArchiveItemKind {
   return typeof value === "string" && (ARCHIVE_ITEM_KINDS as readonly string[]).includes(value);
@@ -383,6 +380,8 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
     const result: ArchiveActionResult = { done: [], failed: [] };
     const lanes = laneArchiveIndex();
     for (const ref of args.items) {
+      // A chat's delete never waits by itself: without a pause, some hundred of them block DAEX until its watchdog restarts it.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       try {
         await run(ref, lanes);
         result.done.push({ kind: ref.kind, id: ref.id });

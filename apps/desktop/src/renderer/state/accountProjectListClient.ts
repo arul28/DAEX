@@ -25,6 +25,7 @@
  */
 import { useEffect } from "react";
 import { coerceAccountProjectView, type AccountProjectView } from "../../shared/accountProject";
+import { isRuntimeUpdateInProgressError } from "../../shared/runtimeErrors";
 import { captureError } from "../../shared/sentry/capture";
 import { readThisMachineKey } from "./accountProjectListStore";
 import { publishProjectIcon } from "../lib/projectIconCache";
@@ -40,6 +41,7 @@ const WEB_FOCUS_READ_MIN_MS = 60_000;
 const MACHINE_NAMES_MIN_MS = 10 * 60_000;
 /** Tries after a first read that failed, then nothing until a focus or a Retry press asks. */
 const FIRST_READ_RETRY_MS = [1_500, 4_000, 10_000, 30_000];
+const UPDATE_RETRY_MS = 3_000;
 /** One failed read can be a blip: views hear about it from the second one. */
 const FIRST_READ_FAILURES_SHOWN = 2;
 /** One account heartbeat of a brain (60 s) and a margin: by then this computer's brain has read the change too. */
@@ -260,12 +262,16 @@ function forgetOtherAccount(userId: string | null): void {
 }
 
 let firstReadFailures = 0;
+/** The last read was refused because an update restarts the service. */
+let readRefusedByUpdate = false;
 let firstReadRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * Follows a read while no list was ever loaded. A failure is tried again a
  * few times, and from the second one the state says so (`loadFailed`):
- * "unknown" alone would hold Home's composer for good.
+ * "unknown" alone would hold Home's composer for good. An update that
+ * restarts the service is no failure: it ends by itself, so the read is tried
+ * again until then.
  */
 function settleFirstRead(): void {
   if (firstReadRetryTimer) clearTimeout(firstReadRetryTimer);
@@ -274,9 +280,9 @@ function settleFirstRead(): void {
     firstReadFailures = 0;
     return;
   }
-  firstReadFailures += 1;
+  if (!readRefusedByUpdate) firstReadFailures += 1;
   if (firstReadFailures >= FIRST_READ_FAILURES_SHOWN) publish({ ...current, loadFailed: true });
-  const delay = FIRST_READ_RETRY_MS[firstReadFailures - 1];
+  const delay = readRefusedByUpdate ? UPDATE_RETRY_MS : FIRST_READ_RETRY_MS[firstReadFailures - 1];
   if (delay == null || starts === 0) return;
   firstReadRetryTimer = setTimeout(() => {
     firstReadRetryTimer = null;
@@ -295,7 +301,10 @@ async function readList(): Promise<void> {
   if (userId && previousUserId && userId !== previousUserId) noteAccountChanged();
   if (userId) seenUserId = userId;
   forgetOtherAccount(userId);
+  readRefusedByUpdate = false;
   const answer = await accountList().catch((error: unknown) => {
+    readRefusedByUpdate = isRuntimeUpdateInProgressError(error);
+    if (readRefusedByUpdate) return null;
     // The cached list stays on screen; the next focus reads again.
     captureError(error, { fingerprint: ["account-projects", "list-read"], level: "warning", handled: true });
     return null;

@@ -89,33 +89,18 @@
   color: var(--kit-text-2);
 }
 
-/* ── New lanes: one flow of steps under the tab ─────────────────────── */
+/* ── New lanes: rows of Lanes & pull requests ───────────────────────── */
 
-/* The tab's steps, 28px apart: Branch, Template. */
-.ade-nl-flow { display: flex; flex-direction: column; gap: 28px; min-width: 0; }
-
-/* Who uses these settings, and where they are saved. */
-.ade-nl-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--kit-text-3);
-}
-.ade-nl-meta code { font-family: var(--font-mono); font-size: 11.5px; color: var(--kit-text-2); }
-.ade-nl-meta-end { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+/* A row's name, and the computers and projects it applies to. */
+.ade-nl-title { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.ade-nl-title .ade-where-btn { height: 22px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 400; }
+.ade-nl-wait { display: block; width: 200px; height: 28px; border-radius: var(--radius-md); }
 .ade-nl-scope-repo { color: var(--kit-text-3); }
-
-.ade-nl-loading { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-.ade-nl-loading > span { height: 72px; border-radius: var(--radius-lg); }
 
 /* Start from: the New lane dialog's branch menu beside its Remote / Local switch. */
 .ade-nl-start { display: grid; grid-template-columns: 240px 150px; gap: 8px; align-items: center; }
 
 /* Branch names: the same field as Start from, as wide as that row's two controls. */
-/* A row's name, where its value applies, and the + or × that adds or ends a difference. */
 .ade-nl-pattern { width: calc(240px + 8px + 150px); max-width: 100%; }
 /* A branch or pattern inside the field and its menu, in the face branch names read in. */
 .ade-nl-mono { font-family: var(--font-mono); font-size: 11px; }
@@ -414,7 +399,6 @@
 .ade-lt-features { display: flex; flex-wrap: wrap; gap: 4px; flex: 1 1 180px; min-width: 0; }
 .ade-lt-details { padding: 0 14px 14px; font-size: 12px; }
 /* Empty states (lane templates, archive): one dashed panel. */
-.ade-lt-empty,
 .ade-ar-empty {
   display: flex;
   flex-direction: column;
@@ -427,7 +411,8 @@
   color: var(--kit-text-3);
 }
 .ade-ar-empty { padding-block: 32px; }
-.ade-lt-empty > .ade-modern-btn { margin-top: 6px; }
+.ade-lt-manager { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.ade-lt-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ade-lt-editor {
   padding: 16px;
   border-radius: var(--radius-lg);

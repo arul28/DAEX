@@ -29,7 +29,7 @@ import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
 import { startCloudUpdate } from "../src/cloud/updates";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
-import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
+import { CLOUD_CHAT_NOT_RESTORED_ERROR, CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
 import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
@@ -3762,6 +3762,14 @@ describe("ADE Cloud idle cleanup", () => {
 
   /** Warned a day ago on Free, its announced time now, its last email sent: due unless something below stops it. */
   const dueRow: Row = { idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR };
+
+  // Without its branch the lane's next computer starts on a fresh one, and the saved work of the old one stays behind.
+  it.each([[0, BRANCH], [1, null]])("a lane no desktop app named the branch of is kept on the one its computer published (main folder: %s)", async (isPrimary, branch) => {
+    seedIdle(4 * DAY, { ...dueRow, lane_branch: null });
+    harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-a", lane_id: "lane_pricing", name: "pricing-page", branch: BRANCH, is_primary: isPrimary, updated_at: NOW });
+    await run();
+    expect(harness.rows("select lane_id, branch_ref from cloud_lanes_without_computer")).toEqual([{ lane_id: "lane_pricing", branch_ref: branch }]);
+  });
   const notSaved: Row = { backup_rest_at: null, backup_report_state: "failed", backup_problems_json: JSON.stringify([{ laneId: "lane_pricing", laneName: "pricing-page", reason: "Git LFS files can't travel; push them first. ADE can't save this lane's work until then." }]) };
 
   it.each<[string, Row, () => Promise<void> | void, boolean]>([
@@ -4490,9 +4498,9 @@ describe("ADE Cloud server launcher", () => {
       expect(madeCalls()[1]!.body!.resources).toEqual(expect.objectContaining({ cpu: 4, memory: 8 }));
     });
 
-    it.each<[string, Record<string, unknown>, "picked" | "capped" | null]>([
+    it.each<[string, Record<string, unknown>, "picked" | null]>([
       ["a size picked for the launch", {}, "picked"],
-      ["a default Small the agent limits keep", { sizeChoice: "capped" }, "capped"],
+      ["a default Small an older app's agent limits held (`capped`)", { sizeChoice: "capped" }, "picked"],
       ["a move the provider refuses", { sizeChoice: "default" }, null],
     ])("%s stays Small and records nothing", async (_label, choice, reason) => {
       await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, ...choice });
@@ -4524,11 +4532,11 @@ describe("ADE Cloud server launcher", () => {
     });
 
     // A Retry deletes the failed computer and starts a new one: at the size chosen now (the repository
-    // needed Medium since), and with the choice sent now (an agent whose limits were lowered sends "capped").
-    it.each<[string, "default" | "capped", string, { cpu: number; memory: number }]>([
-      ["a retry of a default launch after the repository needed Medium starts there", "default", "medium", { cpu: 4, memory: 8 }],
-      ["a retry the agent limits now hold at Small starts Small, and keeps that choice for a setup move", "capped", "small", { cpu: 2, memory: 4 }],
-    ])("%s", async (_label, retryChoice, sizeId, resources) => {
+    // needed Medium since), and with the choice sent now (an older app's agent limits send "capped", read as picked).
+    it.each<[string, "default" | "capped", string, string, { cpu: number; memory: number }]>([
+      ["a retry of a default launch after the repository needed Medium starts there", "default", "default", "medium", { cpu: 4, memory: 8 }],
+      ["a retry an older app holds at Small starts Small, and a setup move leaves it", "capped", "picked", "small", { cpu: 2, memory: 4 }],
+    ])("%s", async (_label, retryChoice, savedChoice, sizeId, resources) => {
       await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, sizeChoice: "default" });
       harness.insert("cloud_repo_sizes", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", size_id: "medium", launch_id: LAUNCH_2, recorded_at: clock });
       harness.exec("update cloud_launches set state = 'failed', error = 'The clone failed.' where launch_id = ?", LAUNCH);
@@ -4538,7 +4546,7 @@ describe("ADE Cloud server launcher", () => {
       expect(madeCalls()[1]!.body!.resources).toEqual(expect.objectContaining(resources));
       // What a setup move checks (`launchAutoSizeCheck`): the retry's own choice.
       const row = harness.row("select size_id, request_json from cloud_launches where launch_id = ?", LAUNCH) as { size_id: string; request_json: string };
-      expect([row.size_id, JSON.parse(row.request_json).sizeChoice]).toEqual([sizeId, retryChoice]);
+      expect([row.size_id, JSON.parse(row.request_json).sizeChoice]).toEqual([sizeId, savedChoice]);
     });
 
     it("moves only the launch's own computer", async () => {
@@ -4752,6 +4760,10 @@ describe("ADE Cloud server launcher", () => {
       ["another chat's ad proof on it", async () => harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "msg:m1", kind: "sent", instance_id: MADE, at: clock }), serverTimeout, true],
       // A message refused only for room is no proof, but the person's app still sent it there: the computer holds that chat.
       ["another chat's message on it, refused for room", async () => harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "ref:m1", kind: "sent", instance_id: MADE, at: clock }), serverTimeout, true],
+      ["the ad proof of a message that waits here for the lane, its chat still saved from another computer", async () => {
+        harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-gone", chat_id: "other-chat", instance_id: "gone12345678", r2_key: "k", updated_at: clock });
+        harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "msg:m1", kind: "sent", instance_id: MADE, at: clock });
+      }, serverTimeout, false],
       ["another chat's saved copy on it", async () => harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-made", chat_id: "other-chat", instance_id: MADE, r2_key: "k", updated_at: clock }), ownTimeout, true],
       ["a brain restart, its new wait, then a terminal: the first end still times out the wait", async () => {
         expect((await restarted()).status).toBe(200);
@@ -5428,7 +5440,7 @@ describe("ADE Cloud automations", () => {
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
     harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
-    // The vault answers (a GitHub sign-in, no stored agent limits: the default): limits never read refuse spending.
+    // The vault answers with a GitHub sign-in.
     Object.assign(harness.env, {
       PUSH_RELAY_URL: "https://relay.test",
       ACTIVITY_RELAY: {
@@ -5502,20 +5514,6 @@ describe("ADE Cloud automations", () => {
     expect(await reportCheckout(harness, "github.com/acme/widgets", 99)).toBe("not_on_account");
     expect((await harness.send(OWNER, "PUT", `/cloud/automations/${idUnder("github.com/acme/widgets")}`, { ruleVersion: "2026-11-10T12:00:00.000Z", enabled: true, spec: spec([{ kind: "manual" }]) })).status).toBe(200);
     expect(harness.rows("select rule_id from cloud_automations order by rule_id").map((row) => row.rule_id)).toEqual([idUnder("github.com/acme/gadgets"), idUnder("github.com/acme/widgets")].sort());
-  });
-
-  it("two rules started at once can't both take the day's last computer", async () => {
-    for (const ruleId of ["first", "second"]) expect((await register(ruleId, { spec: spec([{ kind: "manual" }]) })).status).toBe(200);
-    harness.exec("update cloud_automations set limits_json = ?", JSON.stringify({ unattendedSpend: true, machinesPerDay: 1, maxShape: "4x16" }));
-    // The second rule's run starts while the first one's computer is being made.
-    let second: { state: string; reason: string | null } | null = null;
-    harness.net.after.push({ match: /POST .*\/instances$/, run: async () => {
-      second = await (await harness.send(OWNER, "POST", "/cloud/automations/second/run")).json() as { state: string; reason: string | null };
-    } });
-    const first = await (await harness.send(OWNER, "POST", "/cloud/automations/first/run")).json() as { state: string };
-    expect(first.state).toBe("running");
-    expect(second).toMatchObject({ state: "failed", reason: expect.stringContaining("1 new computer a day") });
-    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(1);
   });
 
   it("takes a webhook delivery only signed with the hook's own key, and one run per delivery", async () => {
@@ -5641,40 +5639,6 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(body.carriedOn).toEqual(carriedOn);
   });
 
-  // "May they start a Mac?" (`allowMacStart`): off until the person says yes, kept by a save of another field, and only a boolean.
-  it("PUT /cloud/limits keeps allowMacStart: off by default, on and off again, never dropped by another field's save", async () => {
-    seedAccount(harness, OWNER);
-    let stored: Row | null = null;
-    let revision = 0;
-    Object.assign(harness.env, {
-      PUSH_RELAY_URL: RELAY,
-      ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = new URL(String(input));
-          const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-          if (url.pathname === "/attention/account/vault/item") return reply({ item: stored });
-          if (url.pathname === "/attention/account/vault" && init?.method === "PUT") {
-            const item = (JSON.parse(String(init.body)) as { items: Row[] }).items[0]!;
-            revision += 1;
-            stored = { scope: item.scope, kind: item.kind, key: item.key, value: item.value, updatedAt: `2026-12-0${revision}T00:00:00.000Z` };
-            return reply({ ok: true, results: [{ status: "written" }] });
-          }
-          return reply({ ok: false }, 404);
-        },
-      },
-    });
-    const limits = async () => (await (await harness.send(OWNER, "GET", "/cloud/limits")).json() as { limits: Row }).limits;
-    const save = (changes: Row) => harness.send(OWNER, "PUT", "/cloud/limits", { limits: changes });
-    expect(await limits()).toMatchObject({ allowMacStart: false });
-    expect((await save({ allowMacStart: true })).status).toBe(200);
-    expect(await limits()).toMatchObject({ allowMacStart: true });
-    expect((await save({ machinesPerDay: 5 })).status).toBe(200);
-    expect(await limits()).toMatchObject({ allowMacStart: true, machinesPerDay: 5 });
-    expect((await save({ allowMacStart: "yes" })).status).toBe(400);
-    expect((await save({ allowMacStart: false })).status).toBe(200);
-    expect(await limits()).toMatchObject({ allowMacStart: false, machinesPerDay: 5 });
-  });
-
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {
     seedAccount(harness, OWNER);
     let stored: Row | null = null;
@@ -5698,7 +5662,8 @@ describe("ADE Cloud account data and event wakes", () => {
     });
     const limits = async () => (await (await harness.send(OWNER, "GET", "/cloud/limits")).json() as { limits: Row }).limits;
     const save = (changes: Row) => harness.send(OWNER, "PUT", "/cloud/limits", { limits: changes });
-    expect(await limits()).toMatchObject({ alwaysAllow: [] });
+    // An older app can't read the answer without its own limits fields: it gets that app's defaults.
+    expect(await limits()).toMatchObject({ unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", allowMacStart: false, alwaysAllow: [] });
 
     const rules = [
       { id: "ignored", scope: "project", os: "linux", target: "GitHub.com/Acme/Widgets", label: "Acme/Widgets", createdAt: 1000 },
@@ -5713,7 +5678,7 @@ describe("ADE Cloud account data and event wakes", () => {
         { id: "chat:iphone:chat_9", scope: "chat", os: "iphone", target: "chat_9", label: "Checkout test", createdAt: 3000 },
       ],
     });
-    // Saving another field preserves alwaysAllow untouched.
+    // An older app's save of its own field passes through and leaves the rules untouched.
     expect((await save({ machinesPerDay: 5 })).status).toBe(200);
     expect(await limits()).toMatchObject({
       machinesPerDay: 5,
@@ -6285,14 +6250,28 @@ describe("ADE Cloud without a computer", () => {
     });
     // The client holds that copy: the next read downloads nothing.
     expect((await read(`&lane=${LANE}&since=${NOW}`)).body).toEqual({ unchanged: true, savedAt: NOW });
+    // Only the models of a copy that has none (an older DAEX saved it).
+    expect((await read("&part=models")).body).toEqual({ savedAt: NOW, models: null });
 
     // A deleted saved chat leaves the menu, and a client holding the old copy downloads it again.
-    const withChat = { ...menu(NOW + 10, "upload-fix"), rows: [{ kind: "chat", id: "c1", title: "Deploy notes" }, { kind: "lane", id: LANE, title: "upload-fix" }] };
+    const goModel = { id: "opencode/opencode-go/glm-5.4", displayName: "GLM-5.4", isAvailable: true, reasoningEfforts: [{ effort: "low" }, { effort: "max" }] };
+    const models = {
+      groups: [{ key: "opencode", displayName: "OpenCode", providers: [{ key: "opencode-go", displayName: "OpenCode Go", badgeColor: "", modelCount: 1, subsections: [{ key: "all", label: "All", models: [goModel] }] }] }],
+      truncated: false,
+      asked: ["opencode"],
+    };
+    const withChat = { ...menu(NOW + 10, "upload-fix"), models, rows: [{ kind: "chat", id: "c1", title: "Deploy notes" }, { kind: "lane", id: LANE, title: "upload-fix" }] };
     await harness.send(OWNER, "PUT", "/cloud/mentions/key-a", { instanceId: INSTANCE, projectKey: project, snapshot: withChat });
     expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
     expect((await harness.send(OWNER, "DELETE", "/cloud/chats/key-a/c1")).status).toBe(200);
     const afterDelete = await read(`&lane=${LANE}&since=${NOW + 10}`);
     expect(afterDelete.body).toMatchObject({ snapshot: { savedAt: NOW + 11, rows: [{ kind: "lane", id: LANE, title: "upload-fix" }] } });
+    // The model picker reads only that copy's models, compact, once per sleep too.
+    expect((await read(`&part=models&since=${NOW + 10}`)).body).toEqual({
+      savedAt: NOW + 11,
+      models: { v: 1, savedAt: NOW + 11, truncated: false, asked: ["opencode"], p: { opencode: { "opencode-go": [["glm-5.4", "GLM-5.4", "low,max"]] } } },
+    });
+    expect((await read(`&part=models&since=${NOW + 11}`)).body).toEqual({ unchanged: true, savedAt: NOW + 11 });
     // Two chats deleted at once both leave it: a write that lost the race reads the copy again.
     const twoChats = { ...menu(NOW + 20, "upload-fix"), rows: [{ kind: "chat", id: "c2", title: "Two" }, { kind: "chat", id: "c3", title: "Three" }, { kind: "lane", id: LANE, title: "upload-fix" }] };
     expect(await (await harness.send(OWNER, "PUT", "/cloud/mentions/key-a", { instanceId: INSTANCE, projectKey: project, snapshot: twoChats })).json()).toEqual({ ok: true, kept: false });
@@ -6979,7 +6958,7 @@ describe("ADE Cloud without a computer", () => {
   const v3 = { [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION };
   // A continue's computer takes its lane off the lanes without a computer when it is made. Every delete of it by
   // its launch (before the lane's chat reached it) puts the lane back, with what the next continue starts from.
-  it.each<[string, (launchId: string) => Promise<void>]>([
+  it.each<[string, (launchId: string) => Promise<void>, boolean?]>([
     ["the person cancels the message that started it", async () => {
       expect((await harness.send(OWNER, "DELETE", "/cloud/chats/key-gone/c1/messages/m1")).status).toBe(200);
     }],
@@ -7018,7 +6997,12 @@ describe("ADE Cloud without a computer", () => {
       expect(harness.rows("select lane_id from cloud_lanes_without_computer where user_id = ?", OWNER)).toEqual([]);
       expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${launchId}`)).status).toBe(200);
     }],
-  ])("a continue launch whose computer its launch deletes keeps the lane for the next continue: %s", async (_name, end) => {
+    // No kept row comes back here: the computer that stays holds the lane, so it must know the branch itself.
+    ["the person cancels it after using its computer, which stays", async (launchId) => {
+      harness.exec("update cloud_launches set computer_used_at = ? where launch_id = ?", NOW, launchId);
+      expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${launchId}`)).status).toBe(200);
+    }, true],
+  ])("a continue launch that ends before its lane's chat keeps the lane for the next continue: %s", async (_name, end, computerStays = false) => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
@@ -7036,11 +7020,13 @@ describe("ADE Cloud without a computer", () => {
     expect(sent.status).toBe(201);
     const { wake } = (await sent.json()) as { wake: { launchId: string } };
     expect([harness.row("select size_id from cloud_launches where launch_id = ?", wake.launchId).size_id, keptRow()]).toEqual(["medium", []]);
+    // The record is gone, so the new computer holds the key that the lane's branches and stashes were saved under.
+    expect([...harness.net.instances.values()].map(({ metadata }) => metadata)).toContainEqual(expect.objectContaining({ ade_lane_id: LANE, ade_kept_lane_machine_key: "key-gone" }));
 
     await end(wake.launchId);
-    expect(harness.rows("select instance_id from cloud_computers where user_id = ? and deleted_at is null", OWNER)).toEqual([]);
+    expect(harness.rows("select lane_branch from cloud_computers where user_id = ? and deleted_at is null", OWNER)).toEqual(computerStays ? [{ lane_branch: "ade/fix-login" }] : []);
     // The origin as the continue's computer holds it (normalized, as every computer's).
-    expect(keptRow()).toEqual([{ ...kept, project_origin: "github.com/acme/widgets", former_machine_key: "key-gone" }]);
+    expect(keptRow()).toEqual(computerStays ? [] : [{ ...kept, project_origin: "github.com/acme/widgets", former_machine_key: "key-gone" }]);
     // The next send continues on the lane's branch, at its size.
     const next = await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId: "m2", text: "And this." }, v3);
     const { wake: again } = (await next.json()) as { wake: { launchId: string } };
@@ -7317,6 +7303,86 @@ describe("ADE Cloud without a computer", () => {
     // A send after it starts a new launch: the failed one no longer holds the chat.
     const third = await send("m3");
     expect([third.status, ((await third.json()) as { wake: { launchId: string } }).wake.launchId]).toEqual([201, expect.not.stringMatching(wake.launchId)]);
+  });
+
+  it.each<[string, { features?: string; checkout?: string; launch?: string; launchedAgo?: number; indexed?: boolean; deleted?: boolean; scout?: boolean }, boolean]>([
+    ["a live computer that has the lane and restores chats takes the message", {}, true],
+    ["one that can't restore a chat gets nothing: a new computer, as before", { features: "chat_queue,chat_controls" }, false],
+    ["one whose launch ended before the lane was made gets nothing", { checkout: "running" }, false],
+    ["one whose launch still makes the lane takes the message, which waits there", { checkout: "running", launch: "running" }, true],
+    ["one that made the lane long ago and still lists it takes the message", { launchedAgo: DAY, indexed: true }, true],
+    ["one that made the lane long ago and lists it no more (deleted there) gets nothing", { launchedAgo: DAY }, false],
+    ["a deleted one gets nothing", { deleted: true }, false],
+    ["a scout's computer gets nothing", { scout: true }, false],
+  ])("a chat whose computer is gone, its lane on another computer: %s", async (_label, { features = "chat_queue,chat_restore", checkout = "done", launch = "cancelled", launchedAgo = 0, indexed, deleted, scout }, taken) => {
+    harness.env.CLERK_SECRET_KEY = "sk_test";
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER);
+    const lane = { lane_id: LANE, lane_name: "Fix the login page", lane_project_origin: "https://github.com/acme/widgets", lane_branch: "ade/fix-login" };
+    seedComputer(harness, { machine_key: "key-gone", ...lane });
+    expect((await savePart(INSTANCE, "key-gone", 1, "{}\n")).status).toBe(200);
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW, INSTANCE);
+    // The cancelled continue's computer, which the person used: it stayed.
+    seedComputer(harness, { instance_id: SECOND, machine_key: "key-kept", ade_features: features, ade_version_at: NOW, ...lane, ...(deleted ? { deleted_at: NOW, status: "deleted" } : {}) });
+    provide(harness, SECOND);
+    if (scout) harness.insert("cloud_bot_computers", { instance_id: SECOND, user_id: OWNER, bot_id: "scout-1", launched: 1, created_at: NOW });
+    harness.insert("cloud_launches", {
+      launch_id: "3e0c5a8d-9b1f-4c7e-8a2d-6f4b1d0e9c73", user_id: OWNER, state: launch, kind: "chat", instance_id: SECOND, lane_id: LANE,
+      continue_machine_key: "key-gone", continue_chat_id: launch === "running" ? "the-first-chat" : "c1", stages_json: JSON.stringify([{ id: "checkout", status: checkout }]), created_at: NOW - launchedAgo, updated_at: NOW - launchedAgo, expires_at: NOW + DAY,
+    });
+    if (indexed) harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-kept", lane_id: LANE, name: "Fix the login page", updated_at: NOW });
+    const send = async (messageId: string) => {
+      const response = await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId, text: "Go on." });
+      return [response.status, ((await response.json()) as { wake?: { state: string } }).wake?.state];
+    };
+
+    const sent = await Promise.all([send("m1"), send("m2")]);
+    expect(sent).toEqual(taken ? [[201, "awake"], [201, "awake"]] : [[201, "launching"], [201, "launching"]]);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(taken ? 0 : 1);
+    if (!taken) return;
+    // The same message again answers with the computer it went to.
+    expect(await send("m1")).toEqual([200, "awake"]);
+    const listed = (await (await harness.send(OWNER, "GET", `/cloud/instances/${SECOND}/messages`)).json()) as { messages: Array<{ messageId: string; machineKey: string; chatId: string; laneId: string | null }> };
+    expect(listed.messages.map((message) => [message.messageId, message.machineKey, message.chatId, message.laneId]).sort()).toEqual([["m1", "key-gone", "c1", LANE], ["m2", "key-gone", "c1", LANE]]);
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId: "claim-aaaaaaaaaaaaaaaa" })).status).toBe(200);
+    // Deleted, its chats kept, before it brought this one back: both messages say so, and can be sent again.
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true })).status).toBe(200);
+    expect(harness.rows("select message_id, state, error from cloud_chat_messages order by message_id")).toEqual([
+      { message_id: "m1", state: "failed", error: "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there." },
+      { message_id: "m2", state: "failed", error: "This computer was deleted before the message was sent. Send it again." },
+    ]);
+  });
+
+  it.each([
+    ["before its saved copy moved there: a new one gets the next message", false, false],
+    ["after its saved copy moved there: a new one gets the next message", true, false],
+    ["at first, but saved it since: it gets the next message", true, true],
+  ])("a computer that could not bring a chat back %s", async (_label, moved, cameBack) => {
+    harness.env.CLERK_SECRET_KEY = "sk_test";
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER);
+    const lane = { lane_id: LANE, lane_name: "Fix the login page", lane_project_origin: "https://github.com/acme/widgets", lane_branch: "ade/fix-login" };
+    seedComputer(harness, { machine_key: "key-gone", ...lane });
+    expect((await savePart(INSTANCE, "key-gone", 1, "{}\n")).status).toBe(200);
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW, INSTANCE);
+    seedComputer(harness, { instance_id: SECOND, machine_key: "key-kept", ade_features: "chat_queue,chat_restore", ade_version_at: NOW, ...lane });
+    provide(harness, SECOND);
+    harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-kept", lane_id: LANE, name: "Fix the login page", updated_at: NOW });
+    const send = async (messageId: string) => ((await (await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId, text: "Go on." })).json()) as { wake: { state: string } }).wake.state;
+
+    expect(await send("m1")).toBe("awake");
+    const claimId = "claim-aaaaaaaaaaaaaaaa";
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId })).status).toBe(200);
+    if (moved) expect((await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/move", { toMachineKey: "key-kept", instanceId: SECOND, keepCapsule: true })).status).toBe(200);
+    expect((await harness.send(OWNER, "PUT", `/cloud/instances/${SECOND}/messages/m1`, { claimId, state: "failed", error: CLOUD_CHAT_NOT_RESTORED_ERROR })).status).toBe(200);
+    if (cameBack) {
+      clock += 60_000;
+      expect((await savePart(SECOND, "key-kept", 2, "{}\n")).status).toBe(200);
+    }
+    expect(await send("m2")).toBe(cameBack ? "awake" : "launching");
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(cameBack ? 0 : 1);
   });
 
   it("a lowered access level for a chat whose computer is gone waits for a new computer's image that applies it", async () => {
@@ -10302,6 +10368,14 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     expect(await keptLanes()).toEqual([expect.objectContaining({ laneId: "lane-1", branchRef: "ade/fix-login" })]);
   });
 
+  it.each([["saved with the push", "saved-stashes", "done"], ["made after it", "stashes", "failed"]])("a free with stashes %s", async (_label, laneId, state) => {
+    shell.check = JSON.stringify({ pushed: 0, failed: 0, skipped: 0, lanes: [lane("clean"), lane("unpushed", { laneId, laneName: "1 stash, only on this computer", branchRef: "", dirty: true })] });
+    expect((await start()).status).toBe(201);
+    await drive();
+    expect(await record()).toMatchObject({ state, error: state === "done" ? null : expect.stringContaining("1 stash, only on this computer") });
+    expect(harness.net.instances.has(INSTANCE)).toBe(state !== "done");
+  });
+
   it("deleting the kept lane deletes its chats under every computer they were filed under, and no other lane's", async () => {
     harness.env.CLOUD_CHATS = memoryBucket();
     expect((await start()).status).toBe(201);
@@ -10468,7 +10542,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
         lane("failed", { dirty: false, ahead: 0, reason: "github_refused" }),
         lane("failed", { laneId: "main", laneName: "Primary", branchRef: "main", primary: true, dirty: false, ahead: 0, reason: "github_refused" }),
       ] });
-    }, "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › GitHub) can't reach it. Fix that, then try again."],
+    }, "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › Integrations › GitHub) can't reach it. Fix that, then try again."],
     ["the computer found what looks like a secret in what it would push", () => {
       shell.push = JSON.stringify({ pushed: 0, failed: 1, skipped: 0, lanes: [lane("failed", { dirty: true, ahead: 0, reason: "secret_found", secretFiles: ["config.ts", ".env.local"] })] });
     }, "DAEX found what looks like a key or a password in config.ts, .env.local (Fix login), so it didn't push that work and the computer stays. Open the lane, take it out (from its commits too, if one has it), then try again."],

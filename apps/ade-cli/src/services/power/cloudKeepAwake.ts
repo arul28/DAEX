@@ -30,7 +30,7 @@ import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/
 import { BOTS_CALL_NON_WAKING_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActionAccess";
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
-import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
+import { cloudFreezeHolds, cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
 
 /**
  * Every busy reason, and whether a move waits for it before it deletes this
@@ -173,6 +173,10 @@ export const CLOUD_TYPING_KEEPS_AWAKE_MS = 5 * 60_000;
  * (`cloud.long_hold`), and once more when it ends. Reporting only: no limit.
  */
 const CLOUD_LONG_HOLD_MS = 3 * 60 * 60_000;
+/** A long hold by someone's use names this many of the calls that came most. */
+const LONG_HOLD_USES_NAMED = 3;
+/** `chat.sendMessage`, `terminal_input`: a name of DAEX's, never an id, a path or text. */
+const USE_NAME = /^(?=.{1,64}$)[A-Za-z_]+(?:\.[A-Za-z_]+)?$/;
 /** A command or turn this silent, with nothing typed, counts as idle. */
 export const CLOUD_UNTOUCHED_IDLE_MS = 60 * 60_000;
 /**
@@ -380,6 +384,8 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   // (`warmupModel` with `sdkOnly`, which a composer repeats while the person
   // types). Any other warmup (Cursor's, when its tile is only viewed) is not use.
   if (domain === "chat" && action === "prewarmDraft") return "typing";
+  // A live ChatGPT voice call: this read is its only heartbeat, and it stops when the call ends.
+  if (domain === "chat" && action === "getCodexRealtimeState") return "work";
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;
   }
@@ -628,9 +634,10 @@ export type CloudKeepAwake = {
    * Another machine just did work here (a command, a chat send, a file copied
    * in; never a read). Short commands finish between pings, so without this a
    * machine someone works on through the relay looked idle and slept under
-   * them. Pings at once unless one went out within the interval.
+   * them. Pings at once unless one went out within the interval. `what` names
+   * the call (`chat.sendMessage`), so a long hold can say what kept it awake.
    */
-  noteUse(): Promise<void>;
+  noteUse(what?: string): Promise<void>;
   /**
    * Someone is typing in a chat of this machine. Counts as use (the machine
    * sleeps three minutes after the last keystroke) only within
@@ -655,6 +662,12 @@ export type CloudKeepAwake = {
     waitingOnPerson?: boolean;
     updatedAt: number;
   }>;
+  /**
+   * The person's Sleep comes: no new ping for `ms`, and it ends when none is out any more (at most
+   * `PING_TIMEOUT_MS`). A late one wakes the computer again. Also when its prepare fails and lifts
+   * the freeze: the server sleeps the computer all the same.
+   */
+  holdPings(ms: number): Promise<void>;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -699,8 +712,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let busyReadSeq = 0;
   let latestPersistedSeq = 0;
   let lastPingAt: number | null = null;
-  /** The last ping that work asked for (the boot counts as one), for `CLOUD_REST_STEPS_PING_MS`. */
+  /** The last ping that work asked for (the boot and each wake count as one), for `CLOUD_REST_STEPS_PING_MS`. */
   let lastWorkPingAt = now();
+  /** The pings still out, and until when no new one starts, for `holdPings`. */
+  const pingsOut = new Set<Promise<boolean>>();
+  let pingsHeldUntil = 0;
   /** Work noted since the last check took it. Kept until one does, however late it runs. */
   let usedSinceTick = false;
   /** Real use since the last check (`noteUse`), as opposed to typing alone (`noteTyping`). */
@@ -778,6 +794,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
 
   /** The busy reasons of the last check: since when each has held, and whether its long hold was reported. */
   const heldReasons = new Map<string, { since: number; lastSeenAt: number; reported: boolean }>();
+  /** The calls counted as use while `in_use` holds, with how often each came. */
+  const usesInHold = new Map<string, number>();
+  const topUses = (): string => [...usesInHold].sort((a, b) => b[1] - a[1]).slice(0, LONG_HOLD_USES_NAMED)
+    .map(([what, count]) => `${what} ${count}`).join(", ");
   /** One check's reasons (none at a wake: every hold ended with the sleep). */
   const noteHeldReasons = (reasons: readonly string[], at: number): void => {
     // A hold file can hold any text, so the line names only the reasons DAEX knows.
@@ -789,12 +809,14 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         minutes: Math.round((held.lastSeenAt - held.since) / 60_000),
         ended,
         otherReasons: reasons.filter((other) => other !== reason).map(named),
+        ...(reason === "in_use" && usesInHold.size > 0 ? { uses: topUses() } : {}),
       });
     };
     for (const [reason, held] of heldReasons) {
       if (reasons.includes(reason)) continue;
       heldReasons.delete(reason);
       if (held.reported) report(reason, held, true);
+      if (reason === "in_use") usesInHold.clear();
     }
     for (const reason of reasons) {
       const held = heldReasons.get(reason);
@@ -819,9 +841,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   /**
    * A wake (or the end of an idle sleep that did not happen): a fresh stretch
    * awake with its full idle wait, and `onWoke` (messages queued meanwhile, timers).
+   * `slept`: it did sleep, so the next rest save gets its pings again. A refused
+   * sleep gets none, or the pings would hold a paid computer awake for good.
    */
-  const woke = (at: number): void => {
+  const woke = (at: number, slept: boolean): void => {
     wakeSign();
+    if (slept) lastWorkPingAt = at;
     noteHeldReasons([], at);
     lastBusyAt = at;
     awakeSince = at;
@@ -863,7 +888,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     const askedMsAgo = current.askedAt == null ? null : now() - current.askedAt;
     options.logger?.info("cloud.idle_sleep_freeze_lifted", { why, askedMsAgo });
     if (why === "did_not_sleep") options.logger?.warn("cloud.idle_sleep_did_not_happen", { askedMsAgo, askOpen: sleepAskedAt != null });
-    if (why !== "came_work") woke(now());
+    if (why !== "came_work") woke(now(), why === "woke");
   };
 
   /**
@@ -1177,7 +1202,13 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     }
   };
 
-  const ping = async (url: string): Promise<boolean> => {
+  const ping = (url: string): Promise<boolean> => {
+    const sent = sendPing(url);
+    pingsOut.add(sent);
+    void sent.finally(() => pingsOut.delete(sent));
+    return sent;
+  };
+  const sendPing = async (url: string): Promise<boolean> => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), PING_TIMEOUT_MS);
     try {
@@ -1213,9 +1244,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     };
     const beat = (): void => {
       look();
-      // Nor under a freeze: the person's own Sleep can come while these steps run.
-      if (!url || disposed || cloudFreezeRefusal(now()) || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
+      // Nor under a freeze: the person's own Sleep can come while these steps run, or while this ping waits for the last one.
+      const held = (): boolean => disposed || now() < pingsHeldUntil || cloudFreezeRefusal(now()) !== null;
+      if (!url || held() || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
       pinging = pinging.then(async () => {
+        if (held()) return;
         lastPingOk = await ping(url);
         lastPingAt = now();
       });
@@ -1272,7 +1305,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (disposed) return;
       if (rest.slept()) {
         options.logger?.info("cloud.idle_steps_cut_by_sleep", {});
-        woke(now());
+        woke(now(), true);
         return;
       }
       // Work noted while the save ran wins: sleep waits for the next idle stretch.
@@ -1476,7 +1509,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       } else {
         waitingOnPersonSince = null;
       }
-      if (state.busy && url) {
+      // Never into the person's own Sleep: a ping that lands after it wakes the computer.
+      if (state.busy && url && now() >= pingsHeldUntil && !cloudFreezeHolds("sleep", now())) {
         lastPingOk = await ping(url);
         lastPingAt = now();
         // The look for queued messages is no work by itself (a message it finds notes its use). Every
@@ -1509,7 +1543,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         if (gapWake && !(freeze.watch && options.readSleepState)) endFreeze("woke");
       } else if (askedToSleep || gapWake) {
         // A wake: messages queued while it slept go now (`cloudChatMessageQueue.ts`).
-        woke(at);
+        woke(at, gapWake);
       }
       lastTickAt = at;
       noteHeldReasons(state.reasons, at);
@@ -1696,7 +1730,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (timer) clearInterval(timer);
       timer = null;
     },
-    async noteUse() {
+    async noteUse(what) {
       if (!enabled) return;
       // Synchronous, before the first await: the caller's door runs next.
       useEndsFreezeBeforeAsk();
@@ -1705,6 +1739,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (freeze || cloudFreezeRefusal(now())) return;
       usedSinceTick = true;
       workedSinceTick = true;
+      // Names of DAEX's own calls only: another machine sends this text.
+      if (what && USE_NAME.test(what) && (usesInHold.has(what) || usesInHold.size < 50)) usesInHold.set(what, (usesInHold.get(what) ?? 0) + 1);
       lastBusyAt = now();
       lastWorkAt = lastBusyAt;
       lastUseAt = lastBusyAt;
@@ -1729,6 +1765,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     },
     refreshState,
     readBusyState,
+    async holdPings(ms) {
+      pingsHeldUntil = Math.max(pingsHeldUntil, now() + ms);
+      await Promise.all(pingsOut);
+    },
     tick,
   };
 }

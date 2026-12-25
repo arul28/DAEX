@@ -87,7 +87,7 @@ extension SyncService {
     syncShouldUseChatLaunch(
       hostAdvertisesStartLaunch: supportsRemoteAction("chat.startLaunch"),
       knownUnsupported: chatLaunchKnownUnsupported,
-      canSendLiveRequests: canSendLiveRequests()
+      canSendLiveRequests: canAskForLiveRequests()
     )
   }
 

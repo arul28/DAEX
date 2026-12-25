@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runGit } from "./git";
+import { copyGitIndex } from "./privateIndex";
 
 /**
  * A folder's files as one git tree: what is committed with its staged,
@@ -21,7 +22,7 @@ export async function snapshotFolderTree(fromPath: string): Promise<string> {
     // deletions in the copy.
     const indexPath = path.resolve(fromPath, indexPathResult.stdout.trim());
     try {
-      await fs.promises.copyFile(indexPath, tmpIndex);
+      copyGitIndex(indexPath, tmpIndex);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
         throw new Error(`Couldn't read the folder's git index. ${error instanceof Error ? error.message : String(error)}`.trim());

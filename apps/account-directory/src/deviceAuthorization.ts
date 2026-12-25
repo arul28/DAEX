@@ -1,8 +1,9 @@
 import { decodeJwt } from "jose";
 import { BRAND_IMG_SRC, LEGAL_AGREEMENT_HTML, brandDocument, escapeHtml } from "./brandPage";
 import { isLoopbackHostname, trustedHttpsOrigin } from "./trustedOrigin";
-import { boundedDisplayText } from "./displayText";
+import { boundedDisplayText } from "../../worker-common/src/displayText";
 import { readBoundedBody, readBoundedFormData } from "./sinkUtils";
+import { constantTimeEqual } from "../../worker-common/src/crypto";
 
 const DEVICE_CODE_TTL_SECONDS = 10 * 60;
 const DEVICE_POLL_INTERVAL_SECONDS = 5;
@@ -189,15 +190,6 @@ function defaultRandomBytes(size: number): Uint8Array {
 async function sha256(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return bytesToBase64Url(new Uint8Array(digest));
-}
-
-function constantTimeEqual(left: string, right: string): boolean {
-  const length = Math.max(left.length, right.length);
-  let mismatch = left.length ^ right.length;
-  for (let index = 0; index < length; index += 1) {
-    mismatch |= (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0);
-  }
-  return mismatch === 0;
 }
 
 function randomUserCode(randomBytes: (size: number) => Uint8Array): string {
@@ -896,7 +888,9 @@ async function handleDeviceCallback(
     }
     return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   }
-  return approvalMessage("You're signed in", "Go back to DAEX.");
+  // DAEX fetches and saves the sign-in only after this page, and that can fail.
+  // Released versions read "signed in" in the title as the approval (`cloudHeadlessApproval.ts`), so the words stay.
+  return approvalMessage("Almost signed in", "Go back to DAEX. It finishes signing in there.");
 }
 
 async function handleDeviceToken(

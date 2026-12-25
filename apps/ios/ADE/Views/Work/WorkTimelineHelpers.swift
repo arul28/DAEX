@@ -4417,14 +4417,16 @@ func buildWorkAdeCards(from transcript: [WorkChatEnvelope]) -> [WorkAdeCardModel
   var order: [String] = []
   for envelope in sortedWorkChatEnvelopes(transcript) {
     guard case .adeCard(let card) = envelope.event else { continue }
+    var next: WorkAdeCardModel
     if let existing = byId[card.id] {
-      byId[card.id] = existing.merging(card)
+      next = existing.merging(card)
     } else {
-      var seeded = card
-      seeded.timestamp = envelope.timestamp
+      next = card
+      next.timestamp = envelope.timestamp
       order.append(card.id)
-      byId[card.id] = seeded
     }
+    next.lastUpdateAt = envelope.timestamp
+    byId[card.id] = next
   }
   return order.compactMap { byId[$0] }
 }

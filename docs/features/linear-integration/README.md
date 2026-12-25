@@ -21,6 +21,8 @@ the CTO does not own):
   (`decideRotatingRenewal`) — the vault item and "one owner renews".
 - `linearOAuthService.ts` (loopback on port 19836, and worker bounce),
   `linearOAuthRefreshLock.ts`, `linearTokenRefresh.ts`.
+- `linearTokenRefresher.ts` — when to renew, and what a refusal means; the
+  desktop and the brain use it over their own store.
 - `linearClient.ts`, `linearClientShared.ts`, `linearQuickView.ts`,
   `linearIssueSearch.ts`, `linearInbox.ts`, `linearIssueTracker.ts`,
   `issueTracker.ts`, `linearGraphQLInput.ts` — the GraphQL client.
@@ -49,7 +51,7 @@ Renderer and iOS: `renderer/components/app/LinearQuickViewButton.tsx`,
 toolbar, virtual rows, document reader, PR chips and the DAEX status column
 `adeStatus.tsx`/`adeStatusIndex.ts`), `LinearPaneHeader.tsx`,
 `LinearPaneModal.tsx`, `LinearIssueSelectModal.tsx`,
-`LinearIssueResolveModals.tsx`, `IssueLaunchHost.tsx`; `renderer/lib/linearBatchLaunch.ts`,
+`IssueLaunchHost.tsx`; `renderer/lib/linearBatchLaunch.ts`,
 `launchedLanesHighlight.ts`; `settings/LinearSection.tsx`;
 `lanes/LinearIssueBadge.tsx`; iOS `apps/ios/ADE/Views/Linear/`
 (`LinearPaneSheet`, list, `LinearIssueGrouping`, `LinearIssueListMenus`,

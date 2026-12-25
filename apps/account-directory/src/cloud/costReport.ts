@@ -436,12 +436,14 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     env.DB.prepare("select user_id, peak_gb from cloud_disk_days where day = ?")
       .bind(day).all<{ user_id: string; peak_gb: number }>(),
     env.DB.prepare(`
-      select * from cloud_accounts where deleted_at is null and (plan = 'paid' or ${COMP_PLAN_SQL}
+      select user_id, plan, paid_plan, stripe_status, comp_plan, period_start, extra_reported_milli
+      from cloud_accounts where deleted_at is null and (plan = 'paid' or ${COMP_PLAN_SQL}
         or user_id in (select user_id from cloud_computer_days where day = ?)
         or user_id in (select user_id from cloud_disk_days where day = ?)
         or user_id in (select user_id from cloud_phones where created_at >= ? and created_at < ?)
         or user_id in (select user_id from cloud_revyl_days where day = ?))
-    `).bind(day, day, dayStart, dayStart + 86_400_000, day).all<AccountRow>(),
+    `).bind(day, day, dayStart, dayStart + 86_400_000, day)
+      .all<Pick<AccountRow, "user_id" | "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "period_start" | "extra_reported_milli">>(),
     env.DB.prepare("select user_id, extra_reported_milli, period_start from cloud_account_days where day = ?")
       .bind(previousDay).all<{ user_id: string; extra_reported_milli: number; period_start: number | null }>(),
     // The iPhone: phones started that day (as the month's estimate counts them), and Revyl's builds.
@@ -456,10 +458,10 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
   // (each size has its own maximum), and disk bills asleep too. Owner-only.
   const bigFreeDiskRows = await env.DB.prepare(`
     select * from (
-      select a.*, ${accountDiskSql("a.user_id")} as disk_gb
+      select a.user_id, ${accountDiskSql("a.user_id")} as disk_gb
       from cloud_accounts a where a.deleted_at is null and not ${PAID_RULES_SQL}
     ) where disk_gb > ?
-  `).bind(FREE_DISK_ALARM_GB).all<AccountRow & { disk_gb: number }>();
+  `).bind(FREE_DISK_ALARM_GB).all<{ user_id: string; disk_gb: number }>();
   const compute = new Map((computeRows.results ?? []).map((row) => [row.user_id, row.cost]));
   const disk = new Map((diskRows.results ?? []).map((row) => [row.user_id, row]));
   const previous = new Map((previousRows.results ?? []).map((row) => [row.user_id, row]));

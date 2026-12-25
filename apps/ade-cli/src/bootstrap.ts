@@ -2,6 +2,7 @@
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
 import type { PasswordService } from "./services/passwords/passwordService";
@@ -79,6 +80,7 @@ import {
   createLaneHotSparePool,
   hotSpareConfigFromProjectConfig,
 } from "../../desktop/src/main/services/lanes/hotSparePool";
+import { sweepLaneTrashLeftBefore } from "../../desktop/src/main/services/lanes/laneFolderRemoval";
 import { brainStartIsInRestartLoop } from "./sentry/brainRestartLoop";
 import {
   createSessionService,
@@ -120,7 +122,6 @@ import { createCachedProjectOriginReader } from "../../desktop/src/main/services
 import { createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/projectNewLaneSettings";
 import { createAutomationRuleAccountStore } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { createAutomationCloudRegistrar, type AutomationCloudRegistrar } from "../../desktop/src/main/services/automations/automationCloudRegistrar";
-import { CLOUD_AGENT_LIMITS_VAULT_KEY } from "../../desktop/src/main/services/adeCloud/cloudSleep";
 import { resolveWebhookRelayBaseUrl } from "../../desktop/src/main/services/automations/customWebhookService";
 import { ACCOUNT_RELAY_TOKEN_HEADER } from "../../desktop/src/main/services/github/githubRelayConfig";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
@@ -474,6 +475,7 @@ import {
 import {
   appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
+  deviceWorkFor,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
   stopCloudExpoForLane,
@@ -641,6 +643,8 @@ export type AdeRuntimePaths = {
 
 /** How long a project's open waits to learn a repository's other addresses before it makes the project's CTO. */
 const CTO_ADDRESS_WAIT_MS = 2 * 60_000;
+/** Well after a project's start, which it must not slow down. */
+const LANE_TRASH_SWEEP_DELAY_MS = 90_000;
 
 export type AdeRuntimeSyncOptions = {
   enabled?: boolean;
@@ -1735,6 +1739,15 @@ export async function createAdeRuntime(args: {
     // the 3 s teardown step cap), then stops it and waits for git to exit. The
     // lane works without its upstream then, as when a push fails.
     teardown.push(() => laneService.settleUpstreamPushes());
+    // Only Windows renames a lane's folder aside outside the worktrees folder.
+    const laneFoldersElsewhere = process.platform === "win32"
+      ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
+      : [];
+    teardown.push(sweepLaneTrashLeftBefore(
+      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      LANE_TRASH_SWEEP_DELAY_MS,
+      logger,
+    ));
     await laneService.ensurePrimaryLane();
 
     // Late-bound because the publisher is constructed after the session/PTY
@@ -2097,6 +2110,7 @@ export async function createAdeRuntime(args: {
             ruleSyncAgain = false;
             const confirmed = await ruleStore.syncedEverything({ sync: options.sync || !first });
             first = false;
+            if (newLaneSettings.splitTemplates()) ruleSyncAgain = true;
             if (confirmed) {
               // The account answered, so another computer's rows are known:
               // move this project's settings that follow the account
@@ -4281,18 +4295,16 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
-        runCrossMachineLaneSetup: async (laneId) => {
-          await runDefaultLaneEnvironmentSetup(
-            {
-              laneService,
-              projectConfigService,
-              portAllocationService,
-              laneEnvironmentService,
-              laneTemplateService,
-            },
-            laneId,
-          );
-        },
+        runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+          {
+            laneService,
+            projectConfigService,
+            portAllocationService,
+            laneEnvironmentService,
+            laneTemplateService,
+          },
+          laneId,
+        ),
         // An agent asked to move a chat, or an agent-started or queued move
         // ended while the person may be away.
         notifyCrossMachineHandoff: ({ sessionId, record, title }) => {
@@ -5129,7 +5141,7 @@ export async function createAdeRuntime(args: {
             defaultTemplate: template,
           });
         },
-        runEnvironment: ({ laneId, templateId, background }) =>
+        runEnvironment: ({ laneId, templateId, background, signal }) =>
           runLaneEnvironmentSetup(
             {
               laneService,
@@ -5138,7 +5150,7 @@ export async function createAdeRuntime(args: {
               laneEnvironmentService,
               laneTemplateService,
             },
-            { laneId, templateId, ...(background ? { background } : {}) },
+            { laneId, templateId, ...(background ? { background } : {}), ...(signal ? { signal } : {}) },
           ),
         onEnvironmentEvent: (listener) => laneEnvironmentService.onEvent(listener),
         abortEnvironment: ({ laneId, worktreePath }) => {
@@ -5257,21 +5269,6 @@ export async function createAdeRuntime(args: {
       cloudAutomationRegistrarRef = registrar;
       automationService.setCloudHome({ stateFor: (ruleId) => registrar.stateFor(ruleId), runNow: (rule) => registrar.runNow(rule) });
       teardown.push(automationService.onRuleDeleted((rule) => void registrar.forget(rule)));
-      // The server reads the agent limits when a rule is registered: a change of
-      // them (on any computer) sends the cloud rules again, so it takes effect.
-      if (accountVaultStore) {
-        const vault = accountVaultStore;
-        let limitsSeen: string | null | undefined;
-        teardown.push(vault.startPeriodicSync(undefined, (status) => {
-          if (status !== "ready") return;
-          const limits = vault.get(ACCOUNT_SCOPE_ALL, "integration", CLOUD_AGENT_LIMITS_VAULT_KEY);
-          if (limitsSeen !== undefined && limits !== limitsSeen) {
-            logger.info("automations.cloud_home_limits_changed", {});
-            void registrar.resendAll();
-          }
-          limitsSeen = limits;
-        }));
-      }
       void registrar.reconcile();
       teardown.push(() => registrar.dispose());
     }
@@ -6556,6 +6553,8 @@ export async function createAdeRuntime(args: {
       createAutomationAdeActionLookup(() => getAdeActionDomainServices(runtime)),
     );
     runtimeForCtoActions = runtime;
+    // Now, not at the first device command: a card a restart left open must take its answer.
+    deviceWorkFor(runtime);
 
     usageTrackingService.start();
     if (!callerClock) {

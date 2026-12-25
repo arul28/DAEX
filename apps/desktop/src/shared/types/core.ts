@@ -457,17 +457,56 @@ export function isPendingInstallHandoffStep(value: unknown): value is PendingIns
   return typeof value === "string" && (PENDING_INSTALL_HANDOFF_STEPS as readonly string[]).includes(value);
 }
 
+/** When a downloaded update installs. One choice per account; see `updateInstallTiming.ts`. */
+export type UpdateInstallTiming = "when-idle" | "when-ready" | "manual";
+
 export type AutoUpdatePreferences = {
-  /** Automatically restart ADE to install a downloaded update. */
+  installTiming: UpdateInstallTiming;
+  /** Signed in: a change goes to every signed-in computer. */
+  accountManaged: boolean;
+  /**
+   * Automatically restart ADE to install a downloaded update. Follows
+   * `installTiming`, except that a "go back" pauses it on this computer alone.
+   */
   automaticInstall: boolean;
-  /** Require all agent turns and work sessions to be idle before restarting. */
+  /** Require all agent turns and work sessions to be idle before restarting. Follows `installTiming`. */
   onlyWhenIdle: boolean;
 };
 
+/** The two older switches: what is saved on this computer, so every build and the brain can read it. */
+export type AutoUpdateSwitches = Pick<AutoUpdatePreferences, "automaticInstall" | "onlyWhenIdle">;
+
+/** What a caller may set: the choice itself, or the two switches it replaced. */
+export type AutoUpdatePreferencesPatch = Partial<AutoUpdateSwitches & Pick<AutoUpdatePreferences, "installTiming">>;
+
 export const DEFAULT_AUTO_UPDATE_PREFERENCES = {
+  installTiming: "when-idle",
+  accountManaged: false,
   automaticInstall: true,
   onlyWhenIdle: true,
 } as const satisfies AutoUpdatePreferences;
+
+export const UPDATE_WAITING_REASONS = [
+  /** Agents are working. */
+  "agents",
+  /** Terminals run something. */
+  "terminals",
+  /** Files with edits that are not saved. */
+  "unsaved",
+  /** The person uses the computer, or controls it from a phone or browser. */
+  "typing",
+  /** Nothing is in the way; the short wait before the install runs. */
+  "countdown",
+  /** The person installs it. */
+  "manual",
+  /** Automatic installs are held: a go-back, a paused rollout, or "not now". */
+  "paused",
+  "other",
+] as const;
+export type UpdateWaitingReason = (typeof UPDATE_WAITING_REASONS)[number];
+
+/** Why a ready update has not installed. A kind and a count only: never a project, path or chat title. */
+export type UpdateWaitingFor = { reason: UpdateWaitingReason; count?: number };
 
 export type AutoUpdateSnapshot = {
   status: AutoUpdateStatus;
@@ -475,6 +514,10 @@ export type AutoUpdateSnapshot = {
   installMode?: "automatic" | "manual";
   /** Whether automatic update installation is enabled on this computer. Absent on older snapshots. */
   automaticInstall?: boolean;
+  /** The current choice, also after another computer changed it. Absent on older snapshots. */
+  installTiming?: UpdateInstallTiming;
+  /** Why a `ready` update has not installed yet; null while none is ready or that is not known yet. */
+  waitingFor?: UpdateWaitingFor | null;
   /** Download page for an installation that cannot update itself. */
   downloadUrl?: string | null;
   currentVersion: string;
@@ -581,7 +624,10 @@ export type UpdateTrackSwitchResult =
   | { ok: false; target: UpdateTrack; reason: string };
 
 export type RuntimeActivityCounts = {
+  /** 1 per runtime with a working chat, not the number of chats (`runningAgents`). */
   activeAgentTurns: number;
+  /** How many chats and agent CLI sessions are at work. Older brains omit it. */
+  runningAgents?: number;
   /**
    * Chats paused waiting on a human (open approval or question card) with no
    * actively executing agent turn. Kept out of `activeAgentTurns` so OS
@@ -662,6 +708,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   unsavedEditors?: number;
   /** Voice dictation is recording in a desktop window on this machine. */
   voiceDictationActive?: boolean;
+  /** A desktop window on this machine is on a voice call. */
+  voiceCallActive?: boolean;
 };
 
 /**
@@ -920,11 +968,15 @@ export type AppNavigationTarget =
       projectKey?: string | null;
       /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
       accountMachineKey?: string | null;
+      /** From a call link: no call starts here, and the page says why. */
+      startVoiceCall?: boolean;
     }
   | {
       kind: "files-external";
       /** Absolute local path requested by Finder/Open With or a native OS drop. */
       path: string;
+      /** The file is inside a project, and main sent it to a window for that project. */
+      inProject?: true;
     };
 
 /**
@@ -943,6 +995,8 @@ export type AppNavigationFailure = {
 export type AppNavigationRequest = {
   target: AppNavigationTarget;
   source?: "desktop" | "cli" | string;
+  /** Set by the preload: how long this waited for the app to mount (sign-in, setup). */
+  heldMs?: number;
 };
 
 /**

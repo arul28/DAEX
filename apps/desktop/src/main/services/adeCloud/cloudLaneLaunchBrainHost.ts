@@ -159,7 +159,7 @@ export type CloudLaneLaunchBrainHost = {
     args: ChatLaunchArgs;
     originUrl: string | null;
     madeByChat: string | null;
-    /** The kind of agent that asked (written on the computer for the daily limit); null for a person. */
+    /** The kind of agent that asked (written on the computer); null for a person. */
     madeByAgent?: CloudAgentMaker | null;
     caller: CloudLaneLaunchCaller;
   }): Promise<{ status: CloudLaneLaunchStatus; created: boolean }>;
@@ -334,9 +334,8 @@ export function createCloudLaneLaunchBrainHost(deps: {
       try {
         let launch = await service.start({ args: withCloudParentGrant(input.args, link), originUrl: input.originUrl, madeByChat: input.madeByChat, madeByAgent: input.madeByAgent ?? null });
         // The same command again retries a launch that failed.
-        // An unattended agent's retry whose limits now hold it at Small says so ("capped").
         if (known && launch.phase === "failed") {
-          launch = (await service.retry({ launchId: launch.launchId }, { sizeChoice: input.args.cloud?.sizeChoice })) ?? launch;
+          launch = (await service.retry({ launchId: launch.launchId })) ?? launch;
         }
         link?.started(launch);
         return { status: statusOf(launch), created: !known };

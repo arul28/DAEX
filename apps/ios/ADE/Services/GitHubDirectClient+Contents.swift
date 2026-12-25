@@ -134,7 +134,7 @@ extension GitHubDirectClient {
           sha: sha,
           title: message.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? sha,
           author: login ?? authorObject?["name"] as? String,
-          date: (authorObject?["date"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) },
+          date: RemoteRosterTimestamp.parseDate(authorObject?["date"] as? String),
           htmlUrl: (object["html_url"] as? String).flatMap(URL.init(string:))
         )
       }

@@ -121,6 +121,14 @@ struct AddLaneSheet: View {
           } else if machines.count > 1 {
             machinePicker
           }
+          if machines.isEmpty {
+            // This sheet lists no DAEX Cloud: a lane there starts with its chat.
+            Text("A chat you start on \(Brand.cloudName) in Work makes its own lane.")
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.horizontal, 4)
+          }
           ADESettingsSection(machines.count > 1 || startOn != nil ? "Kind" : nil) {
           ADESettingsRows {
           ForEach(LaneCreateMode.allCases) { mode in

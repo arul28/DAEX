@@ -185,7 +185,7 @@ extension HubInlineComposer {
     }
 
     let reachable = cloudLane?.wake != nil
-      || (target.remoteRepo.map { machineFleet.isLive($0.machineKey) } ?? syncService.canSendLiveRequests())
+      || (target.remoteRepo.map { machineFleet.isLive($0.machineKey) } ?? syncService.canAskForLiveRequests())
     guard reachable else {
       return await runChainedStart(request: request, target: target, project: project, files: files, existingLane: existingLane)
     }
@@ -376,6 +376,7 @@ extension HubInlineComposer {
       // Stays picked if the launch fails later: the next send runs in this confirmed project.
       HubNewProjectRequest.recordCreatedProject(project.id, forPrompt: prompt)
       pickedProjectId = project.id
+      keepPick()
       return project
     } catch {
       ADEHaptics.error()

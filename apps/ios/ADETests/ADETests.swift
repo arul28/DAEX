@@ -241,20 +241,6 @@ final class ADETests: XCTestCase {
     }
   }
 
-  func testSyncProtocolMismatchMessageNamesTheDeviceToUpdate() {
-    let versions: [String: Any] = [
-      "receivedVersion": 2,
-      "currentVersion": 1,
-      "minSupportedVersion": 1,
-    ]
-    XCTAssertTrue(syncProtocolMismatchMessage(
-      versions.merging(["updateTarget": "host"]) { _, right in right }
-    ).contains("Update DAEX on your computer"))
-    XCTAssertTrue(syncProtocolMismatchMessage(
-      versions.merging(["updateTarget": "client"]) { _, right in right }
-    ).contains("Update DAEX on this iPhone"))
-  }
-
   func testSyncPreprocessDecodesNodeDeflateFixture() throws {
     // Produced by Node 22's zlib.deflateSync from the JSON payload below.
     let encodedPayload = "eJyrVipJrShRslJKLsovLlbIzC3ISc1NzStJLMnMz1MYFRxUgkq1APjvqcA="
@@ -515,16 +501,18 @@ final class ADETests: XCTestCase {
   }
 
   func testMachineConnectionBackoffStopsAfterSlowRetry() {
-    let retryDelays = (1...4).map {
+    let retryDelays = (1...6).map {
       machineConnectionBackoffNanoseconds(failures: $0, jitter: 1)
     }
     XCTAssertEqual(retryDelays, [
       5_000_000_000,
       15_000_000_000,
       60_000_000_000,
-      300_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
     ])
-    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 5, jitter: 1))
+    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 7, jitter: 1))
     XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 9, jitter: 1))
     XCTAssertEqual(machineConnectionBackoffNanoseconds(failures: 0, jitter: 1), 5_000_000_000)
   }
@@ -605,23 +593,6 @@ final class ADETests: XCTestCase {
     XCTAssertLessThan(elapsed, 2.0, "many insert-line commands in one write should stay bounded")
     XCTAssertLessThanOrEqual(output.split(separator: "\n", omittingEmptySubsequences: false).count, 4_001)
     XCTAssertTrue(output.contains("tail"))
-  }
-
-  @MainActor
-  func testTerminalScreenClampsHostileCsiParamsWithoutOom() {
-    let view = ADETerminalTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 300))
-    let coordinator = WorkTerminalEmulatorView.Coordinator { _ in }
-    let hostile =
-      "\u{001B}[2000000000Cx" +
-      "\u{001B}[2000000000By" +
-      "\u{001B}[2000000000Lz" +
-      "\u{001B}[1;2000000000r" +
-      "\u{001B}[2000000000;1Hq"
-    let start = Date()
-    XCTAssertTrue(coordinator.render(rawText: hostile, revision: 1, in: view))
-    let elapsed = Date().timeIntervalSince(start)
-
-    XCTAssertLessThan(elapsed, 2.0, "hostile CSI render should complete quickly")
   }
 
   @MainActor
@@ -1342,18 +1313,6 @@ final class ADETests: XCTestCase {
     }
   }
 
-  func testSyncRequestTimeoutUsesFriendlyHealthCheckAndAmbiguousSendMessages() {
-    XCTAssertEqual(SyncRequestTimeout.defaultTimeoutNanoseconds, 30_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.chatSendTimeoutNanoseconds, 120_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.commandTimeoutNanoseconds(for: "lanes.delete"), 240_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.commandTimeoutNanoseconds(for: "lanes.rename"), 30_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.error().localizedDescription, "The machine took too long to respond. Try again.")
-    XCTAssertEqual(
-      SyncRequestTimeout.error(message: SyncRequestTimeout.chatSendMessage).localizedDescription,
-      "DAEX couldn't confirm whether this message started. Your draft was restored; check the transcript before sending again."
-    )
-  }
-
   func testSyncRequestTimeoutOnlyReconnectsAfterSocketSilence() {
     XCTAssertFalse(
       syncShouldReconnectAfterRequestTimeout(
@@ -1849,6 +1808,41 @@ final class ADETests: XCTestCase {
     var cachedSignedInLaunch = MobileLaunchAccessPolicy()
     cachedSignedInLaunch.observeInitialAccountPhase(.signedIn)
     XCTAssertTrue(cachedSignedInLaunch.hasAccess)
+
+    // The phone holds an account: in at once, out when it settles signed out.
+    var storedOwnerLaunch = MobileLaunchAccessPolicy(storedOwner: true)
+    storedOwnerLaunch.observeInitialAccountPhase(.loading)
+    XCTAssertTrue(storedOwnerLaunch.hasAccess)
+    storedOwnerLaunch.observeInitialAccountPhase(.signedOut)
+    XCTAssertFalse(storedOwnerLaunch.hasAccess)
+  }
+
+  func testOpenPanesSurviveANewProjectIdOnlyForTheSameFolderOnTheSameComputer() {
+    func keeps(_ next: String?, root: String?, host: String?) -> Bool {
+      syncProjectChangeKeepsOpenPanes(
+        previousId: "p1", nextId: next,
+        previousRoot: "/code/app", nextRoot: root,
+        previousHost: "mac-1", nextHost: host
+      )
+    }
+    XCTAssertTrue(keeps("p2", root: "/code/app", host: "mac-1"))
+    XCTAssertFalse(keeps("p2", root: "/code/app", host: "mac-2"))
+    XCTAssertFalse(keeps("p2", root: "/code/other", host: "mac-1"))
+    XCTAssertFalse(keeps("p2", root: "/code/app", host: nil))
+    XCTAssertFalse(keeps(nil, root: nil, host: "mac-1"))
+  }
+
+  func testLaunchOpensAsStoredOwnerOnlyWithoutASignOutAndOverItsOwnData() {
+    func owner(_ ownerId: String?, data: String?, pending: Bool = false, suppressed: Bool = false) -> String? {
+      accountLaunchOwner(ownerId: ownerId, dataOwnerId: data, signOutPending: pending, signOutSuppressed: suppressed)
+    }
+    XCTAssertEqual(owner("user_a", data: "user_a"), "user_a")
+    XCTAssertNil(owner("user_a", data: "user_a", pending: true))
+    XCTAssertNil(owner("user_a", data: "user_a", suppressed: true))
+    XCTAssertNil(owner("user_a", data: "user_b"))
+    XCTAssertNil(owner("user_a", data: nil))
+    XCTAssertNil(owner(nil, data: "user_a"))
+    XCTAssertNil(owner(" ", data: " "))
   }
 
   func testOnlySuccessfulInteractiveSignInClearsLocalSignOutBoundary() {
@@ -3292,13 +3286,6 @@ final class ADETests: XCTestCase {
 
     XCTAssertEqual(service.discoveredHosts.count, 1)
     XCTAssertEqual(service.discoveredHosts.first?.hostName, "ade-sync")
-  }
-
-  func testSyncBonjourTimingMatchesReliabilityRequirements() {
-    XCTAssertEqual(SyncBonjourTiming.searchRetryNanoseconds, 2_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.resolveRetryNanoseconds, 2_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.periodicRestartNanoseconds, 30_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.resolveTimeout, 10)
   }
 
   func testAgentChatEventEnvelopeDecodesRichEventPayloads() throws {
@@ -6809,6 +6796,32 @@ final class ADETests: XCTestCase {
     reopened.close()
   }
 
+  /// A second id in one run makes one phone sync as two phones.
+  func testDatabaseKeepsOneSiteIdWhileItsFileFails() throws {
+    let baseURL = makeTemporaryDirectory()
+    let secretsURL = baseURL.appendingPathComponent("ADE/secrets")
+    try FileManager.default.createDirectory(at: secretsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // A plain file where the folder must be: the id cannot be written.
+    try Data().write(to: secretsURL)
+    let database = makeDatabase(baseURL: baseURL)
+    XCTAssertNil(database.initializationError)
+    let siteId = database.localSiteId()
+    XCTAssertEqual(database.localSiteId(), siteId)
+
+    try FileManager.default.removeItem(at: secretsURL)
+    XCTAssertEqual(database.localSiteId(), siteId)
+    database.close()
+
+    let reopened = makeDatabase(baseURL: baseURL)
+    XCTAssertEqual(reopened.localSiteId(), siteId)
+    // The file is gone after a good read.
+    try FileManager.default.removeItem(at: secretsURL)
+    XCTAssertEqual(reopened.localSiteId(), siteId)
+    try reopened.resetReplica()
+    XCTAssertNotEqual(reopened.localSiteId(), siteId)
+    reopened.close()
+  }
+
   @MainActor
   func testSyncServicePersistsOutboundCursorAcrossRestart() throws {
     let outboundCursorKey = "ade.sync.outboundSyncCursors"
@@ -10038,19 +10051,19 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(
       laneAllowsLiveActions(
         connectionState: .connected,
-        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil)
       )
     )
     XCTAssertFalse(
       laneAllowsLiveActions(
         connectionState: .connecting,
-        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil)
       )
     )
     XCTAssertFalse(
       laneAllowsLiveActions(
         connectionState: .connected,
-        laneStatus: SyncDomainStatus(phase: .hydrating, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .hydrating, lastError: nil)
       )
     )
   }

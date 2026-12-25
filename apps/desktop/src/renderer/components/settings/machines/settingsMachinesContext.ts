@@ -51,7 +51,7 @@ export type SettingsMachinesValue = {
    * `provider`, that provider's one page with the machine picked. Pass null
    * to return to the list.
    */
-  openMachine: (machineId: string | null, tab?: "machines" | "agents" | "android" | "apple", page?: ProviderPageLink) => void;
+  openMachine: (machineId: string | null, tab?: "machines" | "agents" | "simulators" | "android" | "apple", page?: ProviderPageLink) => void;
   /** Opens another Settings page, at a card when `anchor` is given. */
   openTab: (tab: string, anchor?: string) => void;
 };

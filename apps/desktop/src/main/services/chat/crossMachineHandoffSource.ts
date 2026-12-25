@@ -36,7 +36,7 @@ import type { AdeDb } from "../state/kvDb";
 import { writeFileAtomic } from "../state/durableFile";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
-import { packHandoffGitBundle, readHandoffWorkingTreeSha, validateHandoffGitBundle } from "./handoffGitBundle";
+import { packHandoffGitBundle, readHandoffWorkingTreeSha, readStagedVersionCommit, validateHandoffGitBundle } from "./handoffGitBundle";
 import {
   crossMachineBatchMoveApproval,
   isCrossMachineBatchSettled,
@@ -162,18 +162,7 @@ export function selectCrossMachineReturnSuffix(
 
 const BATCH_KEY_PREFIX = "agent-chat-cross-machine-batch:v1:";
 
-/**
- * Whether a user_message came from the person. Host-authored deliveries (a
- * scheduled wake, a subagent's report, another agent's relay, a continuation
- * ADE wrote, a PR Watch wake, a usage-limit resume, a parent's dispatch, a
- * CTO's message) are not new instructions, so they must not cancel a queued
- * move. A message an app sent through DAEX MCP (`remoteMcp`) is the person's.
- */
-export function isPersonAuthoredUserMessage(metadata: AgentChatEventMetadata | null | undefined): boolean {
-  if (!metadata) return true;
-  if (metadata.usageLimitResume || metadata.spawnDispatch || metadata.orchestrationOrigin || metadata.sentBy) return false;
-  return messageClearsAttentionMarkers(metadata);
-}
+export { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
 
 export function createCrossMachineHandoffSource(deps: CrossMachineHandoffSourceDeps) {
   const moveKey = (sessionId: string): string => `${MOVE_KEY_PREFIX}${sessionId}`;
@@ -771,6 +760,9 @@ export function createCrossMachineBatchSource(deps: {
       const tree = await readHandoffWorkingTreeSha({ worktreePath: summary.worktreePath });
       if (tree !== item.carriedTreeSha) {
         return { changed: true, reason: `${label} has file changes the move did not carry.` };
+      }
+      if (await readStagedVersionCommit({ worktreePath: summary.worktreePath })) {
+        return { changed: true, reason: `${label} has a staged version of a file that the move did not carry.` };
       }
       // Work the tree above can't show: inside a submodule, on the lane's own branch when its folder left it, or set aside.
       const submodule = await describeUnsavedSubmoduleWork(summary.worktreePath);

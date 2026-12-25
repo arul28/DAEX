@@ -22,7 +22,7 @@ struct SettingsProvidersPage: View {
   @ObservedObject private var account = AccountService.shared
   @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var logins: ProviderLoginsModel
-  @StateObject private var model = SettingsEverywhereProvidersModel()
+  @StateObject private var model: SettingsEverywhereProvidersModel
   /// Latched once this page has mounted a live machine's provider list so a
   /// brief WebSocket reconnect (e.g. >10 s in Safari mid-sign-in) never
   /// replaces the list or destroys an open `ProviderSignInSheet`.
@@ -39,8 +39,18 @@ struct SettingsProvidersPage: View {
   init(syncService: SyncService) {
     self.syncService = syncService
     _logins = StateObject(wrappedValue: ProviderLoginsModel(host: syncService))
+    _model = StateObject(wrappedValue: SettingsEverywhereProvidersModel(scope: Self.memoryScope(syncService)))
   }
 
+  /// Whose answers the list shows: the account's computers, seen from the
+  /// computer and project the phone works on.
+  static func memoryScope(_ sync: SyncService) -> String {
+    "\(AccountService.shared.identity?.userId ?? "-")|\(sync.settingsScope)"
+  }
+
+  /// For drawing: a link that only dials again after a return to the app
+  /// keeps the list as it was.
+  private var showsConnected: Bool { syncService.presentedLink.showsLive }
   private var connected: Bool { syncService.connectionState == .connected }
   private var machine: String { syncService.machineDisplayName }
   /// The cloud place is offered only to an account with access, on a machine
@@ -49,11 +59,11 @@ struct SettingsProvidersPage: View {
 
   var body: some View {
     let computers = self.computers
-    let canShowLiveList = connected && syncService.supportsRemoteAction("ai.getStatus")
+    let canShowLiveList = showsConnected && syncService.supportsRemoteAction("ai.getStatus")
     let showLiveList = canShowLiveList || (keepLiveProvidersMounted && syncService.hasPairedHost)
     ADESettingsPage(route: .providers) {
       if showLiveList {
-        if !connected {
+        if !showsConnected {
           ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
         }
         SettingsEverywhereProvidersList(
@@ -63,10 +73,10 @@ struct SettingsProvidersPage: View {
           logins: logins,
           cloudOffered: cloudOffered
         )
-      } else if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
+      } else if !showsConnected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
         // No computer of the person's own: the providers on the cloud.
         SettingsCloudAccountProviders(syncService: syncService)
-      } else if !connected {
+      } else if !showsConnected {
         // The account's cloud providers need no computer of the person's own:
         // with theirs offline, the cloud ones still show and save.
         if account.identity != nil && syncService.cloudSettingsOffered {
@@ -286,6 +296,43 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   /// reconnecting) always supersedes an older in-flight read cleanly.
   private var loadGeneration = 0
 
+  /// The list as it was last read, kept in `ScreenMemory`, so the providers
+  /// open in their order instead of sorting as each computer answers.
+  /// `disabledLoaded` stays false: a write still waits for the project's list.
+  private struct Known {
+    var reads: [String: Read]
+    var disabled: Set<String>
+    var compaction: [String: SettingsProjectCompaction]
+    var presets: [SyncMachineInventoryPreset]?
+    var inventoryProviderCounts: [String: Int]
+    var presetsUnsupported: Bool
+  }
+
+  init(scope: String? = nil) {
+    guard let scope, let known: Known = ScreenMemory.shared.value("settings-providers", scope: scope) else { return }
+    reads = known.reads
+    disabled = known.disabled
+    compaction = known.compaction
+    presets = known.presets
+    inventoryProviderCounts = known.inventoryProviderCounts
+    presetsUnsupported = known.presetsUnsupported
+  }
+
+  private func remember(_ scope: String) {
+    ScreenMemory.shared.store(
+      Known(
+        reads: reads.compactMapValues { $0.status.map { Read(status: $0) } },
+        disabled: disabled,
+        compaction: compaction,
+        presets: presets,
+        inventoryProviderCounts: inventoryProviderCounts,
+        presetsUnsupported: presetsUnsupported
+      ),
+      "settings-providers",
+      scope: scope
+    )
+  }
+
   func read(for id: String) -> Read? { reads[id] }
 
   /// The optimistic copy of the project's list, while a write runs (and the
@@ -314,6 +361,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
     readKey = key
     loadGeneration &+= 1
     let gen = loadGeneration
+    let scope = SettingsProvidersPage.memoryScope(syncService)
     reprobing = reprobe
     defer {
       if loadGeneration == gen { reprobing = false }
@@ -324,7 +372,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
           guard let self else { return }
           let read = await self.readStatus(computer, syncService: syncService, fleet: fleet, reprobe: reprobe)
           guard self.loadGeneration == gen else { return }
-          self.reads[computer.id] = read
+          self.take(read, for: computer.id, asked: reprobe)
         }
       }
       group.addTask { @MainActor [weak self] in
@@ -334,6 +382,19 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
         await self?.loadPresets(syncService: syncService, generation: gen)
       }
     }
+    if loadGeneration == gen, scope == SettingsProvidersPage.memoryScope(syncService) { remember(scope) }
+  }
+
+  /// A read that failed keeps the computer's last answer on screen, and is
+  /// asked again by the next load. Its error shows only when the person asked
+  /// (Re-check) or there is no answer to keep.
+  private func take(_ read: Read, for id: String, asked: Bool) {
+    var next = read
+    if read.status == nil {
+      readKey = nil
+      if let last = reads[id]?.status { next = Read(status: last, error: asked ? read.error : nil) }
+    }
+    if reads[id] != next { reads[id] = next }
   }
 
   private func readStatus(
@@ -1372,7 +1433,7 @@ struct SettingsCustomProviderRow: View {
 /// the provider, and the computers are rows inside it. The maker's banner
 /// (`ProviderHero`) carries the name, so the bar carries no second copy of it.
 struct SettingsProviderDetailPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   let provider: SettingsEverywhereProvider
   @ObservedObject var logins: ProviderLoginsModel

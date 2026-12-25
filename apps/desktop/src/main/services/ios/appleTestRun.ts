@@ -4,8 +4,11 @@ import type { spawn } from "node:child_process";
 import type { AppleRunTestsArgs, AppleTestFailure } from "../../../shared/types/iosSimulator";
 import type { AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
 import type { Logger } from "../logging/logger";
+import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd } from "../shared/commandEnd";
 import { signalChildProcessTree } from "../shared/utils";
 import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
+import { abortErrorFromSignal } from "./xcodeBuildGate";
+import { createDetachedChildTeardown } from "./xcodebuildProcess";
 
 /**
  * `xcodebuild test` on one lane's device: the argument list, the run, and the
@@ -22,6 +25,12 @@ import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTes
 
 const APPLE_TEST_RUN_DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const APPLE_TEST_RUN_MAX_TIMEOUT_MS = 2 * 60 * 60_000;
+/** After xcodebuild exits, the run ends when no new line comes for this long. */
+const LEFT_OUTPUT_QUIET_MS = 2_000;
+/** The longest wait for more output after xcodebuild exits. */
+const LEFT_OUTPUT_MAX_MS = 60_000;
+/** From the polite stop at the limit to the kill: xcodebuild closes its result bundle meanwhile. */
+const STOP_GRACE_MS = 30_000;
 /** A lane keeps its newest three result bundles (hundreds of megabytes each) and ten logs. */
 const KEEP_RESULT_BUNDLES = 3;
 const KEEP_LOGS = 10;
@@ -743,7 +752,12 @@ export async function runXcodebuildTests(input: {
   spawnProcess: typeof spawn;
   logger?: Pick<Logger, "warn">;
   platform?: NodeJS.Platform;
+  signal?: AbortSignal;
+  onTeardownPending?: (done: Promise<void>) => void;
 }): Promise<AppleTestRunOutcome> {
+  if (input.signal?.aborted) {
+    throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+  }
   const cacheRoot = path.dirname(input.derivedDataPath);
   const resultsDir = path.join(cacheRoot, "test-results");
   const logsDir = path.join(cacheRoot, "test-logs");
@@ -767,30 +781,101 @@ export async function runXcodebuildTests(input: {
     APPLE_TEST_RUN_MAX_TIMEOUT_MS,
   );
   const startedAt = Date.now();
+  const ownGroup = (input.platform ?? process.platform) !== "win32";
   const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
+    if (input.signal?.aborted) {
+      throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+    }
     let timedOut = false;
     const log = fs.createWriteStream(logPath);
+    const child = input.spawnProcess("xcodebuild", argv, {
+      cwd: input.projectRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: ownGroup,
+    });
+    const teardown = createDetachedChildTeardown(child, {
+      ownGroup,
+      onUnconfirmedTeardown: ({ pid }) => {
+        input.logger?.warn?.("apple.tests.teardown_unconfirmed", {
+          scheme: input.scheme,
+          deviceUdid: input.device.udid,
+          pid,
+        });
+      },
+    });
+    const readOn = (): void => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
     // A full disk mid-run must not become an uncaught error in the brain; the
     // run's own result still comes from xcodebuild's exit code.
-    log.on("error", () => undefined);
-    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    child.stdout?.pipe(log, { end: false });
-    child.stderr?.pipe(log, { end: false });
+    log.on("error", readOn).on("drain", readOn);
+    // Avoid unhandled stream errors if pipes are destroyed during abort teardown.
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+    // Once xcodebuild has exited, a pause would read as "no more output" and cut the end of the log off.
+    let exited = false;
+    child.once("exit", () => {
+      exited = true;
+      readOn();
+    });
+    // A slow disk holds xcodebuild up instead of filling the brain's memory.
+    const keep = (chunk: Buffer): void => {
+      if (log.write(chunk) || log.destroyed || exited) return;
+      child.stdout?.pause();
+      child.stderr?.pause();
+    };
     let exitCode: number | null;
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        let killTimer: NodeJS.Timeout | undefined;
+        let aborted = false;
+        const onAbort = (): void => {
+          if (aborted) return;
+          aborted = true;
+          stopTimers();
+          const pending = teardown.abort();
+          input.onTeardownPending?.(pending);
+          watch.endNow();
+          reject(abortErrorFromSignal(input.signal, "xcodebuild test was aborted."));
+        };
+        const stopTimers = (): void => {
+          clearTimeout(limitTimer);
+          clearTimeout(killTimer);
+          input.signal?.removeEventListener("abort", onAbort);
+        };
+        const watch = watchCommandEnd(child, {
+          quietMs: LEFT_OUTPUT_QUIET_MS,
+          maxMs: LEFT_OUTPUT_MAX_MS,
+          onStdout: keep,
+          onStderr: keep,
+          onError: (error) => {
+            stopTimers();
+            if (aborted) return;
+            teardown.dispose();
+            reject(error);
+          },
+          onEnd: ({ code }) => {
+            stopTimers();
+            if (aborted) return;
+            // What ignored the polite stop goes now. A run that ended by itself kills nothing.
+            if (timedOut) teardown.signal("SIGKILL");
+            teardown.dispose();
+            resolve(code);
+          },
+        });
+        const limitTimer = setTimeout(() => {
+          // xcodebuild itself is done: its own result counts.
+          if (aborted || watch.stopWaiting()) return;
           timedOut = true;
-          signalChildProcessTree(child, "SIGTERM");
+          teardown.signal("SIGTERM");
+          killTimer = setTimeout(() => {
+            teardown.signal("SIGKILL");
+            killTimer = setTimeout(() => watch.endNow(), KILLED_OUTPUT_WAIT_MS);
+          }, STOP_GRACE_MS);
         }, timeoutMs);
-        child.once("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
-        child.once("close", (code) => {
-          clearTimeout(timer);
-          resolve(typeof code === "number" ? code : null);
-        });
+        input.signal?.addEventListener("abort", onAbort, { once: true });
       });
     } finally {
       // Closed or failed, either ends the wait: a stream that errored never closes cleanly.
@@ -807,26 +892,56 @@ export async function runXcodebuildTests(input: {
   };
 
   let attempt = await executeAttempt();
+  if (input.signal?.aborted) {
+    throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+  }
   if (!attempt.timedOut && attempt.exitCode !== 0 && isCodesignDetritusError(attempt.output)) {
     const stripped = await stripSimulatorDerivedDataDetritus(input.derivedDataPath, {
       platform: input.platform,
       runXattr: (target) => new Promise<void>((resolve, reject) => {
-        const xattr = input.spawnProcess("xattr", ["-cr", target], { stdio: "ignore" });
+        if (input.signal?.aborted) {
+          reject(abortErrorFromSignal(input.signal, "xcodebuild test was aborted."));
+          return;
+        }
+        const xattr = input.spawnProcess("xattr", ["-cr", target], { stdio: "ignore", windowsHide: true });
+        let settled = false;
+        const cleanup = (): void => {
+          clearTimeout(timer);
+          input.signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          signalChildProcessTree(xattr, "SIGTERM");
+          reject(abortErrorFromSignal(input.signal, "xcodebuild test was aborted."));
+        };
         const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           signalChildProcessTree(xattr, "SIGTERM");
           reject(new Error("xattr timed out"));
         }, 30_000);
+        input.signal?.addEventListener("abort", onAbort, { once: true });
         xattr.once("error", (err) => {
-          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(err);
         });
         xattr.once("close", (code) => {
-          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          cleanup();
           if (code === 0) resolve();
           else reject(new Error(`xattr exited ${code ?? "unknown"}`));
         });
       }),
     });
+    if (input.signal?.aborted) {
+      throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+    }
     if (stripped) {
       await fs.promises.rm(resultBundlePath, { recursive: true, force: true }).catch(() => undefined);
       attempt = await executeAttempt();

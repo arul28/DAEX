@@ -408,6 +408,71 @@ final class AccountProjectsJoinTests: XCTestCase {
     }
   }
 
+  /// iOS sends a wait again after a suspend, and its token expired meanwhile.
+  /// That 401 gets a new token and more tries. A sign-in that the server always
+  /// refuses gets a fixed number of requests, so a signed-out phone stops.
+  func testARefusedWaitForChangesTriesAgainAndASignedOutOneStops() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AccountProjectsStub.self]
+    let client = AccountProjectsClient(session: URLSession(configuration: config))
+    let base = try XCTUnwrap(URL(string: "https://account.test"))
+    let refusal = (status: 401, data: Data(#"{"error":{"code":"unauthorized","message":"No."}}"#.utf8))
+    typealias Step = AccountChangesRetry.Step
+
+    AccountProjectsStub.tokens = []
+    AccountProjectsStub.firstAnswers = [refusal]
+    AccountProjectsStub.answer = (200, Data(#"{"cursor":9}"#.utf8))
+    let cursor = try await client.changes(baseURL: base, token: "expired", since: 8) { "new" }
+    XCTAssertEqual(cursor, 9)
+    XCTAssertEqual(AccountProjectsStub.tokens, ["Bearer expired", "Bearer new"])
+
+    AccountProjectsStub.answer = refusal
+    let signIn = AccountPairingAuthorization(ownerId: "user", generation: 1)
+    let wait = AccountChangesRetry.Wait(authorization: signIn, cursor: 8)
+    var retry = AccountChangesRetry()
+    func step(_ error: Error, inBackground: Bool = false) -> Step {
+      retry.step(after: error, of: wait, inBackground: inBackground)
+    }
+    // With a new token each time, and with none (the session ended).
+    for (token, requests) in [("new", 6), (nil, 3)] as [(String?, Int)] {
+      AccountProjectsStub.tokens = []
+      retry = AccountChangesRetry()
+      var steps: [Step] = []
+      repeat {
+        do {
+          _ = try await client.changes(baseURL: base, token: "old", since: 8) { token }
+          XCTFail("A refused sign-in was accepted.")
+          break
+        } catch {
+          steps.append(step(error))
+        }
+      } while steps.last?.pause != nil && steps.count < 10
+      XCTAssertEqual(steps, [Step(pause: 15, isReported: false), Step(pause: 30, isReported: false), Step(pause: nil, isReported: true)])
+      XCTAssertEqual(AccountProjectsStub.tokens.count, requests)
+    }
+
+    // The list read that succeeds next proves the sign-in, so the wait starts
+    // again, also on a phone that sleeps in every wait.
+    let refused = AccountProjectsClient.ListError.unauthorized
+    for _ in 0..<5 {
+      XCTAssertTrue(retry.mayStart(wait))
+      XCTAssertEqual(step(refused), Step(pause: 15, isReported: false))
+    }
+    // In the background a refusal does not count and sends no report.
+    for _ in 0..<3 { XCTAssertEqual(step(refused, inBackground: true), Step(pause: 15, isReported: false)) }
+    XCTAssertEqual(step(refused), Step(pause: 30, isReported: false))
+
+    // A bad connection between the refusals does not keep a refused wait alive.
+    retry = AccountChangesRetry()
+    let mixed: [AccountProjectsClient.ListError] = [refused, .transport, refused, .transport, refused]
+    XCTAssertEqual(mixed.map { step($0).pause }, [15, 15, 30, 30, nil])
+
+    // An answer that would repeat stops the wait until the list or the sign-in changes.
+    XCTAssertNil(step(AccountProjectsClient.ListError.unreadable).pause)
+    XCTAssertFalse(retry.mayStart(wait))
+    XCTAssertTrue(retry.mayStart(.init(authorization: signIn, cursor: 9)))
+  }
+
   // MARK: - Upgrade
 
   /// A list saved before the projects DAEX hosts still shows offline, and its
@@ -542,15 +607,20 @@ final class AccountProjectsJoinTests: XCTestCase {
   }
 }
 
-/// Records the last body and gives the case's answer.
+/// Records the last body and every token, and gives the case's answer.
 private final class AccountProjectsStub: URLProtocol {
   nonisolated(unsafe) static var answer = (status: 200, data: Data())
+  /// Given once each, in order, before `answer`.
+  nonisolated(unsafe) static var firstAnswers: [(status: Int, data: Data)] = []
   nonisolated(unsafe) static var body = Data()
+  nonisolated(unsafe) static var tokens: [String] = []
 
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
   override func startLoading() {
+    let answer = Self.firstAnswers.isEmpty ? Self.answer : Self.firstAnswers.removeFirst()
+    Self.tokens.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
     Self.body = request.httpBody ?? Data()
     if let stream = request.httpBodyStream {
       stream.open()
@@ -558,9 +628,9 @@ private final class AccountProjectsStub: URLProtocol {
       var buffer = [UInt8](repeating: 0, count: 4096)
       while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { Self.body.append(contentsOf: buffer[..<count]) }
     }
-    let response = HTTPURLResponse(url: request.url!, statusCode: Self.answer.status, httpVersion: nil, headerFields: nil)!
+    let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil, headerFields: nil)!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Self.answer.data)
+    client?.urlProtocol(self, didLoad: answer.data)
     client?.urlProtocolDidFinishLoading(self)
   }
 

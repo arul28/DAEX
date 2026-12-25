@@ -764,12 +764,12 @@ enum WorkNewChatHeaderTier: Int, Comparable {
 /// The welcome and usage panel yield space to the pinned start pills and
 /// composer as the keyboard opens or the draft grows.
 struct WorkNewChatScreen: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject var machineFleet: MachineFleet
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   /// Where a start this page runs gets its machine (`WorkPhoneLaunchSource`).
   @Environment(\.workPhoneLaunchSource) var phoneLaunchSource
 
@@ -857,8 +857,7 @@ struct WorkNewChatScreen: View {
   @State private var modelPickerPresented = false
   /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
-  /// The page is on a display with a vertical edge bar (see `body`).
-  @State private var displayHasEdgeRail = false
+  @Environment(\.duoLayout) private var duoLayout
   @State var runtimeMode: String = "full-auto"
   @State var reasoningEffort: String = ""
   @State var codexFastMode: Bool = false
@@ -1249,7 +1248,7 @@ struct WorkNewChatScreen: View {
 
   var canUploadAttachments: Bool {
     // Send asks for the copy first; its computer is checked once it is open.
-    isCloudSelected || copyFirst != nil || (attachmentsAvailable && syncService.connectionState == .connected)
+    isCloudSelected || copyFirst != nil || (attachmentsAvailable && syncService.canAskForLiveRequests())
   }
 
   /// Fast mode only applies to in-app chat sessions on fast-tier models. The
@@ -1267,6 +1266,7 @@ struct WorkNewChatScreen: View {
 
   var body: some View {
     screenBody
+      .fills(dismiss)
       // Pricing v3: starting an agent CLI on a DAEX Cloud computer while ads are on.
       .alert(
         cliPriceNotice ?? "",
@@ -1456,13 +1456,9 @@ struct WorkNewChatScreen: View {
     // On a display whose bar runs down a curved edge (the Duo's closed outer
     // display), the system back button lands in that strip beside the prompt
     // box; Back belongs at the top. Every other phone keeps the system button.
-    .onGeometryChange(for: Bool.self) { proxy in
-      workDisplayHasEdgeRail(proxy)
-    } action: { hasRail in
-      if displayHasEdgeRail != hasRail { displayHasEdgeRail = hasRail }
-    }
-    .navigationBarBackButtonHidden(displayHasEdgeRail)
-    .modifier(WorkNewChatTopBackButton(shown: displayHasEdgeRail) { dismiss() })
+    .navigationBarBackButtonHidden(duoLayout.hasEdgeRail)
+    .adeInteractiveSwipeBack()
+    .modifier(WorkNewChatTopBackButton(shown: duoLayout.hasEdgeRail) { dismiss() })
     .modifier(WorkNewChatTopSwitcher(
       selection: startChoice,
       leadAvailable: leadStartAvailable,
@@ -1646,11 +1642,19 @@ struct WorkNewChatScreen: View {
     return .host(host)
   }
 
+  /// The chosen computer's link, as the page draws it.
+  private var selectedMachineLink: SyncPresentedLink {
+    guard let selectedMachineKey else { return syncService.presentedLink }
+    return machineFleet.connection(for: selectedMachineKey)?.presentedLink ?? .offline
+  }
+
   private var freeDefaultTaskKey: String {
     let phase = selectedMachineKey
       .flatMap { machineFleet.connection(for: $0) }
       .map { String(describing: $0.phase) }
       ?? String(describing: syncService.connectionState)
+    // The socket can stay down while the page stops waiting for it.
+    let link = selectedMachineLink.showsLive
     // A new free list (OpenCode finished downloading), a sign-in on this
     // machine and the end of a launch all run the free default again.
     // The machine itself, too: the primary connection can move to another one.
@@ -1659,7 +1663,7 @@ struct WorkNewChatScreen: View {
     let generation = host.map { freeModelsStore.generation(for: $0) } ?? 0
     // DAEX Cloud: the account's answer arriving (sign-ins, the model list) runs it again.
     let cloud = isCloudSelected ? (cloudFreeDefaultModelId ?? "-") : ""
-    return "\(machine)|\(phase)|\(sessionMode)|\(generation)|\(isSending)|\(cloud)"
+    return "\(machine)|\(phase)|\(link)|\(sessionMode)|\(generation)|\(isSending)|\(cloud)"
   }
 
   /// DAEX Cloud's free default for a new chat (`NewChatCloudPick.freeDefaultModelId`), while DAEX Cloud is picked.
@@ -1688,6 +1692,9 @@ struct WorkNewChatScreen: View {
       revertFreeDefaultUnlessBusy()
       return
     }
+    // A return to the app dials the computer again: the pick stays as it is,
+    // and this runs once that dial ends.
+    guard selectedMachineLink != .resuming else { return }
     let status = await WorkFreeModelsStatusStore.shared.status(for: host)
     guard !Task.isCancelled else { return }
     freeModelsStatus = status
@@ -3067,7 +3074,7 @@ struct WorkNewChatScreen: View {
   /// answers. A slow answer never drops the connection: the line is a hint.
   private func loadNewLaneStartDetailIfNeeded() {
     let scope = startScope(machineKey: nil)
-    guard newLaneStartScope != scope, syncService.canSendLiveRequests() else { return }
+    guard newLaneStartScope != scope, syncService.canAskForLiveRequests() else { return }
     newLaneStartDetail = nil
     newLaneStartScope = scope
     let projectId = syncService.activeProjectId

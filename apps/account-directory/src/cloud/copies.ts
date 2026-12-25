@@ -1,4 +1,4 @@
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import {
   CLOUD_MACHINE_KEY_METADATA,
   cloudHoldCommand,

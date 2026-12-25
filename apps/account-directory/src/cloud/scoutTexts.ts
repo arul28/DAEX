@@ -466,8 +466,20 @@ function hold(waitUntil: CloudWaitUntil, work: Promise<unknown>): void {
 
 const say = (env: CloudEnv, line: PhotonLine, text: string, key: string): Promise<string | null> => sendPhoton(env, line, { type: "text", format: "plain", text }, key);
 
+/**
+ * The address a scout's calls carry on the iPhone, the same one the app writes
+ * (`VoiceCallAddress.swift`): the end of the scout's id is what counts, so a
+ * saved card still calls that scout after it is renamed or texting moves on. It
+ * receives no email.
+ */
+function scoutCallAddress(botId: string, name: string): string {
+  const words = name.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const slug = words.join("-").slice(0, 24).replace(/^-+|-+$/g, "");
+  return `${slug || "scout"}-${botId.slice(-6).toLowerCase()}@scouts.daex.dev`;
+}
+
 /** vCard 3.0, with the photo folded at 75 characters: what Contacts on iPhone and Mac read. */
-export function contactCard(name: string, number: string, photo: string | null): string {
+export function contactCard(name: string, number: string, photo: string | null, callBotId: string | null = null): string {
   const escaped = name.replace(/\\/g, "\\\\").replace(/([,;])/g, "\\$1");
   return [
     "BEGIN:VCARD",
@@ -476,6 +488,12 @@ export function contactCard(name: string, number: string, photo: string | null):
     `N:;${escaped};;;`,
     `ORG:${BRAND.NAME}`,
     `TEL;TYPE=CELL:${number}`,
+    ...(callBotId ? [
+      `item1.EMAIL;TYPE=INTERNET:${scoutCallAddress(callBotId, name)}`,
+      `item1.X-ABLabel:${BRAND.NAME}`,
+      `item2.URL:https://ade-app.dev/open?type=call&bot=${encodeURIComponent(callBotId)}`,
+      `item2.X-ABLabel:Call in ${BRAND.NAME}`,
+    ] : []),
     ...(photo ? [`PHOTO;ENCODING=b;TYPE=JPEG:${photo}`.match(/.{1,74}/g)!.join("\r\n ")] : []),
     "END:VCARD",
     "",
@@ -495,7 +513,7 @@ async function sendCard(env: CloudEnv, row: Row, now: number): Promise<void> {
   const key = await keyedHash(env, "scout-texts.card", `${row.assignment_id}:${row.bot_id}:${row.card_due}`) ?? crypto.randomUUID();
   await say(env, line, `Hey, it's ${person.name}, your ${BRAND.NAME} ${BRAND.BOT_NOUN}. I'm an AI agent. Text me anything, any time.`, `${key}:hello`);
   const attachmentId = await uploadFile(env, {
-    bytes: new TextEncoder().encode(contactCard(person.name, row.number, row.photo)),
+    bytes: new TextEncoder().encode(contactCard(person.name, row.number, row.photo, env.SCOUT_CALL_CARDS?.trim() === "on" ? row.bot_id : null)),
     contentType: "text/vcard",
     name: `${person.name.replace(/[^\p{L}\p{N} ._-]/gu, "").trim() || BRAND.BOT_NOUN}.vcf`,
   }, `${key}:upload`);

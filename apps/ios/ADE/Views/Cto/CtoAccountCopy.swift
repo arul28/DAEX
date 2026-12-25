@@ -110,7 +110,7 @@ struct CtoAccountCopyEntry: View {
 /// "Saved 2 h ago. Open work: …" for the entry line. Pure.
 func ctoCopyLine(_ copy: CloudCtoCopy) -> String {
   var parts: [String] = []
-  if let savedAt = copy.savedAt.flatMap({ ISO8601DateFormatter().date(from: $0) }) {
+  if let savedAt = workParsedDate(copy.savedAt) {
     parts.append("Saved \(savedAt.formatted(.relative(presentation: .named))).")
   }
   if let openWork = nonEmptyTrimmed(copy.openWork) {

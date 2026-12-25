@@ -104,7 +104,7 @@ Renderer and iOS files: [ui-surfaces.md](./ui-surfaces.md#source-file-map).
 - **Never stamp `provider_structured` without an item id**, or the row says Needs you with no card to answer. `chatSessionProjection` stamps it only when it can name the card.
 - **Settling a card is not the whole answer.** `respondToInput` clears the turn-start markers once, after delivery succeeds; paths that empty a provider's pending map emit a `pending_input_resolved` receipt per item.
 - **Process exit is not settlement.** Exit 0 stays `ended`.
-- **The settle tuple is host-authoritative.** A controller never writes `settled_at` / `settle_override` / `settle_source` into its replica; `syncHostService` drops them from inbound phone changesets. iOS uses a local overlay (`PendingSessionSettleStates.swift`); desktop and web use `lib/sessionLifecycleOverlay.ts`. See [sync → host-authoritative columns](../sync-and-multi-device/README.md#host-authoritative-columns-are-peer-scoped).
+- **The settle tuple is host-authoritative.** A controller never writes `settled_at` / `settle_override` / `settle_source` into its replica; `syncHostService` drops them from inbound phone changesets. iOS uses a local overlay (`PendingSessionSettleStates.swift`; its `AccountSessionEdits` shows the names, pins, snoozes and settles the account took while the open cloud computer slept, also without writing the replica); desktop and web use `lib/sessionLifecycleOverlay.ts`. See [sync → host-authoritative columns](../sync-and-multi-device/README.md#host-authoritative-columns-are-peer-scoped).
 - **Lifecycle clicks paint first, and only Work readers see it.** `useWorkSessions`, `useCrossMachineLaneUnion`, `TerminalsPage` and `useSessionLifecycleSnapshot` decorate rows; `useRetainedCrossMachineSlices` stays raw so the chat and PR panes do not re-render. A patch retires when the host row agrees (never while an older write on the row still runs), on a failed or no-op write, or at 20 s. A write that a later action on the same settle or snooze state replaced fails quietly (`SupersededLifecycleWriteError`).
 - **Settlement is not a pending-input response.** Keep dismissal and settle inside `settleTerminalSession`; raw native CLI prompts are not dismissible.
 - **Persisted chat `running` is not UI running.** Route list/detail reads through `chatSessionProjection.ts`.
@@ -340,7 +340,7 @@ the first `session.list` page (the cross-machine read uses `limit: 200`,
 
 ## Releasing what settled chats were using
 
-Settings › Lanes › "Release what settled chats were using" (off by default,
+Settings › Lanes & pull requests › "Release what settled chats were using" (off by default,
 machine-wide, `<ADE home>/session-lifecycle.json`). Once every live chat in a
 lane has been settled for five minutes (`settledLaneReleaseService.ts`), DAEX
 powers off simulators and emulators those chats' agents booted, stops dev

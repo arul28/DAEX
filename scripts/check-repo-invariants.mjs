@@ -38,6 +38,15 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
+ *  13. A Worker that bundles `apps/worker-common` lists it in its
+ *      `deploy-web.yml` filter, so a change to the shared code deploys it.
+ *  14. A new D1 migration has a four-digit number that no other one has.
+ *  15. A top-level function whose name starts with `_` is named somewhere
+ *      besides its declaration. ESLint's unused check skips `_` names, so a
+ *      leftover test hook stays unseen.
+ *  16. Nothing that the brain's GitHub and Linear services import, directly or
+ *      through another file, imports `electron`. The CLI build replaces it with
+ *      a stub that throws when it loads.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -421,7 +430,7 @@ export function checkDestructiveKvDbMigrationsDiff({
   );
 }
 
-function resolveBaseRef(root, explicitBaseRef) {
+export function resolveBaseRef(root, explicitBaseRef) {
   const candidates = explicitBaseRef
     ? [explicitBaseRef]
     : [
@@ -852,6 +861,45 @@ export function checkAccountAddressSource(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const BRAIN_CREDENTIAL_SERVICE_RELS = [
+  "apps/ade-cli/src/headlessLinearServices.ts",
+  "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
+];
+// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
+
+/**
+ * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
+ * it `safeStorage` from a file that the brain never imports.
+ */
+export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
+  const errors = [];
+  const importedBy = new Map();
+  const queue = BRAIN_CREDENTIAL_SERVICE_RELS
+    .map((rel) => path.join(root, rel))
+    .filter((file) => fs.existsSync(file))
+    .map((file) => [file, null]);
+  while (queue.length > 0) {
+    const [file, importer] = queue.pop();
+    if (importedBy.has(file)) continue;
+    importedBy.set(file, importer);
+    for (const [, fixed, required, called] of withoutComments(fs.readFileSync(file, "utf8")).matchAll(RUNTIME_IMPORT_RE)) {
+      const specifier = fixed ?? required ?? called;
+      if (/^electron(?:\/|$)/.test(specifier)) {
+        const chain = [];
+        for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
+        errors.push(`${chain.join(" <- ")}: the brain loads this import of electron. Use "import type", or give it the value from a desktop-only file.`);
+      }
+      if (!specifier.startsWith(".")) continue;
+      const base = path.resolve(path.dirname(file), specifier);
+      const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
+        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fs.existsSync(candidate));
+      if (target) queue.push([target, file]);
+    }
+  }
+  return errors;
+}
+
 const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
@@ -1215,15 +1263,29 @@ const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEW
  * pointing at nothing, with no Cancel, and long text in it is cut off.
  */
 export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
-  const errors = [];
+  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/)
+    .map((file) => `${file}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+}
+
+/**
+ * SwiftUI can't watch one key with a dot in its name, and ours all have one:
+ * every `UserDefaults` write then redraws every view with an `@AppStorage`,
+ * hidden tabs too. `@SavedSetting` redraws a view for its own value only.
+ */
+export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
+  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/)
+    .map((file) => `${file}: use @SavedSetting instead of @AppStorage.`);
+}
+
+function iosSourcesUsing(root, word, pattern) {
+  const files = [];
   const walk = (folder) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith(".swift")) {
         const text = fs.readFileSync(full, "utf8");
-        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\s*\(/.test(withoutComments(text))) continue;
-        errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+        if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, full));
       }
     }
   };
@@ -1231,7 +1293,7 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
     const dir = path.join(root, rel);
     if (fs.existsSync(dir)) walk(dir);
   }
-  return errors;
+  return files;
 }
 
 /**
@@ -1317,16 +1379,13 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
 
 const SECRET_REDACTION_TOKEN_FILES = [
   "apps/desktop/src/shared/secretTokenShapes.ts",
-  "apps/account-directory/src/sentryScrub.ts",
-  "apps/push-relay/src/sentryScrub.ts",
-  "apps/tunnel-relay/src/sentryScrub.ts",
-  "apps/webhook-relay/src/sentryScrub.ts",
+  "apps/worker-common/src/sentryScrub.ts",
 ];
 
 /**
  * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
  * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
- * and in every Cloudflare Worker's Sentry scrubber.
+ * and in the Cloudflare Workers' Sentry scrubber.
  */
 export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
   const errors = [];
@@ -1347,6 +1406,53 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
+const WORKER_COMMON_ENTRY = /^ *- "apps\/worker-common\/\*\*"\r?$/m;
+
+/** Whether a TypeScript file in `srcDirs` reaches `targetDir` through relative imports, in any number of steps. */
+function importsReach(srcDirs, targetDir) {
+  const queue = srcDirs.filter((dir) => fs.existsSync(dir)).flatMap((dir) =>
+    fs.readdirSync(dir, { recursive: true }).filter((file) => /\.tsx?$/.test(file)).map((file) => path.join(dir, file)));
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (file.startsWith(targetDir + path.sep)) return true;
+    for (const [, specifier] of fs.readFileSync(file, "utf8").matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+      const base = path.resolve(path.dirname(file), specifier);
+      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fs.existsSync(name));
+      if (next && !seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * `deploy-web.yml` deploys a Worker only when a path in its filter changed. A
+ * Worker that bundles `apps/worker-common` without listing it there keeps
+ * running the old shared code (its Sentry scrubber, say) after a merge.
+ */
+export function checkWorkerCommonDeploys(root = DEFAULT_ROOT) {
+  const appsDir = path.join(root, "apps");
+  const shared = path.join(appsDir, "worker-common");
+  const workers = fs.readdirSync(appsDir).filter((app) =>
+    fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))
+    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared));
+  const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+  const errors = [];
+  if (!WORKER_COMMON_ENTRY.test(triggers)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
+  for (const worker of workers) {
+    const job = worker === "web" ? "website" : worker;
+    const filter = new RegExp(`^ +${job}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "";
+    if (!WORKER_COMMON_ENTRY.test(filter)) {
+      errors.push(`${DEPLOY_WEB_REL}: ${job} bundles apps/worker-common, so its filter must list apps/worker-common/**.`);
+    }
+  }
+  return errors;
+}
+
 /** Project surfaces must inherit the theme, including the light and named palettes. */
 export function checkProjectFlowNoRawHex(root = DEFAULT_ROOT) {
   const errors = [];
@@ -1359,6 +1465,147 @@ export function checkProjectFlowNoRawHex(root = DEFAULT_ROOT) {
     });
   }
   return errors;
+}
+
+/** Cards whose anchor is built from an id, so no file has it as one string. */
+const BUILT_SETTINGS_ANCHOR = /^ai-provider-/;
+
+/**
+ * Every setting sits on a page that fits it (the table in `settings-map.md`),
+ * and the card its link and its search result point at is really drawn.
+ */
+export function checkSettingsMap(root = DEFAULT_ROOT) {
+  const manifestRel = "apps/desktop/src/shared/settingsManifest.ts";
+  const mapRel = "docs/features/onboarding-and-settings/settings-map.md";
+  const manifest = fs.readFileSync(path.join(root, manifestRel), "utf8");
+  const map = fs.readFileSync(path.join(root, mapRel), "utf8");
+  const errors = [];
+
+  const pages = new Map();
+  for (const [, id, scopes] of map.matchAll(/^\| `([\w-]+)` \|.*\| ([^|]*) \|$/gm)) {
+    pages.set(id, new Set([...scopes.matchAll(/`([\w-]+)`/g)].map((match) => match[1])));
+  }
+  const tabs = /SETTINGS_TAB_IDS = \[([\s\S]*?)\] as const/.exec(manifest)?.[1].replace(/\/\/.*$/gm, "") ?? "";
+  const tabIds = [...tabs.matchAll(/"([\w-]+)"/g)].map((match) => match[1]);
+  for (const tab of tabIds) if (!pages.has(tab)) errors.push(`${mapRel}: add a row for the settings page \`${tab}\`.`);
+  for (const page of pages.keys()) if (!tabIds.includes(page)) errors.push(`${mapRel}: \`${page}\` is not a settings page any more.`);
+
+  const start = manifest.indexOf("export const SETTINGS_ENTRIES");
+  const entries = manifest.slice(start, manifest.indexOf("\n];", start)).split(/\n {2}\{\r?\n/).slice(1).flatMap((block) => {
+    const read = (key) => new RegExp(`^ {4}${key}: "([^"]+)"`, "m").exec(block)?.[1];
+    const onMachinePage = /^ {4}onMachinePage: true,/m.test(block);
+    const entry = { id: read("id"), tab: read("tab"), anchor: read("anchor"), scope: read("scope"), group: read("group"), onMachinePage };
+    return entry.id && entry.tab && entry.anchor && entry.scope ? [entry] : [];
+  });
+  if (entries.length < 100) return [...errors, `${manifestRel}: only ${entries.length} settings could be read, so this check no longer sees the list.`];
+
+  const renderer = path.join(root, "apps/desktop/src/renderer");
+  const cards = new Set();
+  for (const file of fs.readdirSync(renderer, { recursive: true })) {
+    if (!/\.tsx?$/.test(file) || /\.test\.|browserMock|settingsManifest\.ts$/.test(file)) continue;
+    for (const [, text] of fs.readFileSync(path.join(renderer, file), "utf8").matchAll(/"([a-z][\w-]+)"/g)) cards.add(text);
+  }
+  for (const { id, tab, anchor, scope, group, onMachinePage } of entries) {
+    const allowed = pages.get(tab);
+    if (allowed && !allowed.has(scope)) {
+      errors.push(`${manifestRel}: ${id} has scope "${scope}", which does not fit the page \`${tab}\`. Find its page in ${mapRel}.`);
+    }
+    if (tab === "machines" && group === "This computer" && !onMachinePage) {
+      errors.push(`${manifestRel}: ${id} lives on a computer's page (group "This computer") and must set \`onMachinePage: true\` so search and deep links open that computer's page.`);
+    }
+    if (!BUILT_SETTINGS_ANCHOR.test(anchor) && !cards.has(anchor)) {
+      errors.push(`${manifestRel}: ${id} links to #${anchor}, but no card has that anchor.`);
+    }
+  }
+  return errors;
+}
+
+/** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
+function listMigrationsOnMain(root, baseRef) {
+  const mergeBase = resolveBaseRef(root, baseRef);
+  if (!mergeBase) return null;
+  const files = execFileSync("git", ["ls-tree", "-rz", "--name-only", mergeBase, "--", "apps"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  }).split("\0");
+  return new Set(files.filter((file) => /^apps\/[^/]+\/migrations\/[^/]+\.sql$/.test(file)));
+}
+
+/**
+ * Wrangler applies D1 migrations in file name order. Two branches that both take
+ * the next number then run in an order neither was tested in. A migration on
+ * main may be applied already, and a rename would run it again, so only a new
+ * file is ever wrong.
+ */
+export function checkD1MigrationNumbers(root, onMain) {
+  const errors = [];
+  const appsDir = path.join(root, "apps");
+  for (const app of onMain && fs.existsSync(appsDir) ? fs.readdirSync(appsDir).sort() : []) {
+    const rel = `apps/${app}/migrations`;
+    const dir = path.join(root, rel);
+    if (!fs.existsSync(dir)) continue;
+    const files = fs.readdirSync(dir).filter((file) => file.endsWith(".sql")).sort();
+    for (const file of files.filter((name) => !onMain.has(`${rel}/${name}`))) {
+      const number = /^\d{4}_/.exec(file)?.[0];
+      const twin = number && files.find((other) => other !== file && other.startsWith(number));
+      if (!number) errors.push(`${rel}/${file}: start the name with a four-digit number and "_", like 0154_add_table.sql.`);
+      else if (twin) errors.push(`${rel}/${file}: ${twin} has the same number. Give the new migration the next free one.`);
+    }
+  }
+  return errors;
+}
+
+/** `_` functions that already have no caller. Never add to this list; delete the function and its entry. */
+const UNCALLED_UNDERSCORE_FUNCTIONS = new Set([
+  "__resetAgentTurnCompletionSoundDebounce",
+  "__resetDialogRequestsForTests",
+  "__resetGlossaryCacheForTests",
+  "__resetHostedWebZoomForTests",
+  "__resetLaneGitActionRuntimeForTests",
+  "__resetStagedBoardMovesForTest",
+  "__setOpenCodeInventoryPersistencePathForTests",
+  "__testClearDeviceModelCache",
+]);
+
+/** Lines `git grep` finds in tracked and new files under `root`, whatever the person's git settings add to them. */
+function gitGrep(root, args) {
+  try {
+    return execFileSync("git", ["grep", "--untracked", "--no-recurse-submodules", "--no-color", "--no-column", "--no-line-number", ...args], {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    }).split(/\r?\n/).filter(Boolean);
+  } catch (err) {
+    if (err.status === 1) return [];
+    throw err;
+  }
+}
+
+/**
+ * Looks for the name as a word anywhere in the code, so a callback or a string
+ * lookup counts and honest code never fails. A comment line or a one-line
+ * import does not count.
+ */
+export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
+  const declared = new Map();
+  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?[(][^()]*[)](: [^=]*)? => [{]$)", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+    const [, file, lineNumber, name] = /^(.+?):(\d+):.*?(?:function\*?|const) *(_[\w$]*)/.exec(line);
+    if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
+  }
+  if (declared.size === 0) return [];
+  const mentions = new Map();
+  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
+  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
+  for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
+    if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*(?:\/\/.*)?$)/.test(line)) continue;
+    for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
+  }
+  return [...declared]
+    .filter(([name, places]) => (mentions.get(name) ?? 0) <= places.length)
+    .map(([name, places]) => `${places.join(", ")}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
 }
 
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
@@ -1377,6 +1624,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
     ...checkAccountAddressSource(root),
+    ...checkBrainServicesWithoutElectron(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
@@ -1385,9 +1633,14 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkIosNoAppStorage(root),
     ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
+    ...checkWorkerCommonDeploys(root),
+    ...checkSettingsMap(root),
+    ...checkD1MigrationNumbers(root, listMigrationsOnMain(root, options.baseRef ?? null)),
+    ...checkUnderscoreFunctionsHaveCallers(root),
   ];
 }
 

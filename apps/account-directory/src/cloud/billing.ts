@@ -1,5 +1,6 @@
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
-import { scrubString } from "../sentryScrub";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
+import { scrubString } from "../../../worker-common/src/sentryScrub";
 import { unsettledPhoneMilli, unsettledPhoneMilliByUser } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
@@ -20,6 +21,7 @@ import {
   compPlanOf,
   groupByUser,
   hasAccountTest,
+  hydrateUpstreamCredits,
   isCompAccount,
   isPaidDowngrade,
   paidPlanOf,
@@ -34,6 +36,7 @@ import {
   isProduction,
   logCloud,
   reportCloudFailure,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type CloudPlanChange,
@@ -1135,7 +1138,8 @@ export function subscriptionFactsOf(env: CloudEnv, id: string, subscription: Str
 async function reconcileExtraHoursPrice(env: CloudEnv, userId: string, subscription: SubscriptionFacts, now: number): Promise<void> {
   const item = subscription.hoursItem;
   if (!item) return;
-  const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+  const account = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?")
+    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>();
   if (!account || account.plan !== "paid" || account.stripe_status === "past_due") return;
   const plan = paidPlanOf(account);
   const target = extraHoursPriceFor(env, plan);
@@ -1685,8 +1689,10 @@ export async function reportExtraHours(env: CloudEnv, now = Date.now()): Promise
     env.DB.prepare("select * from cloud_computers where deleted_at is null and awake_since is not null and user_id in (select value from json_each(?))")
       .bind(JSON.stringify(accounts.map((account) => account.user_id))).all<ComputerRow>(),
     unsettledPhoneMilliByUser(env, accounts, now),
+    hydrateUpstreamCredits(env, accounts),
   ]);
-  const awakeByUser = groupByUser(awake.results ?? []);
+  const awakeRows = await withBotLinks(env, awake.results ?? []);
+  const awakeByUser = groupByUser(awakeRows);
 
   for (const account of accounts) {
     const live = liveUsedMilli(account, awakeByUser.get(account.user_id) ?? [], now) + (phoneMilliByUser.get(account.user_id) ?? 0);

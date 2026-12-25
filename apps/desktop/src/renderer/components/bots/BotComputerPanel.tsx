@@ -3,6 +3,8 @@ import { ArrowRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
 import { cloudAccountComputers } from "../../../shared/cloudComputerLimit";
+import { cloudCatalogOf } from "../../../shared/adeCloud";
+import { cloudTierOfMachine, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import type { BotComputerScreen, BotComputerSeat } from "../../../shared/botScreen";
 import type { AgentChatRemoteWorkUse, AgentChatSessionSummary, OpenProjectBinding } from "../../../shared/types";
@@ -11,6 +13,7 @@ import { compareSessionToolUse, sessionToolUseKey, type SessionToolUse } from ".
 import { refreshBots, writeBotPart } from "../../state/botsStore";
 import { retryCloudAccountRead, useCloudAccount, useCloudAccountReadFailed } from "../../state/cloudAccountStore";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRoute } from "../settings/settingsHash";
 import { botCloudComputersLine } from "./NewBotSheet";
 import type { WorkSidebarTab } from "../../state/appStore";
@@ -23,6 +26,7 @@ import { Dialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { useBotHomeResolver, type BotHomeView } from "./botHome";
 import { botWhereIdOf, useBotWhereOptions } from "./botWhereOptions";
+import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizeKept, ScoutCloudSizePick, scoutCloudSizeBlock, useScoutCloudComputer } from "./ScoutCloudSize";
 import { useBotHomeProjectPin, useBotSeatPin } from "./useBotHomeProjectPin";
 import { BotToolEmpty, BotToolPane, botToolPanelProps, isBotComputerTool, type BotToolSeat } from "./BotComputerTools";
 import { BotAvatar } from "./avatar/BotAvatar";
@@ -498,23 +502,30 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
   const cloudAccount = useCloudAccount(cloudPicked);
   const cloudOn = useAdeCloudEnabled(cloudPicked);
   const cloudReadFailed = useCloudAccountReadFailed(cloudPicked);
+  // Moved off DAEX Cloud before, and its computer is still there: it goes back to that one.
+  const { machine: kept, list: computersList } = useScoutCloudComputer(bot, cloudPicked);
   const cloudLine = cloudPicked ? botCloudComputersLine(cloudAccountComputers(cloudAccount)) : null;
   const cloudState: "off" | "reading" | "failed" | "known" = !cloudPicked
     ? "known"
     : !cloudOn
       ? "off"
-      : cloudLine
-        ? "known"
-        : cloudReadFailed ? "failed" : "reading";
-  const cloudFull = cloudLine?.full ?? false;
-  const moveDisabled = !picked || busy || cloudFull || cloudState !== "known";
+      : computersList === "failed"
+        ? "failed"
+        : cloudLine && computersList === "read"
+          ? "known"
+          : cloudReadFailed ? "failed" : "reading";
+  const cloudFull = !kept && (cloudLine?.full ?? false);
+  const [cloudSizeId, setCloudSizeId] = useState<CloudTierId>(SCOUT_CLOUD_SIZE_DEFAULT);
+  const moveDisabled = !picked || busy || cloudFull || cloudState !== "known" || (cloudPicked && !kept && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null);
   const tint = botLookTintVar(bot.look);
 
   const move = async () => {
     if (moveDisabled || !picked) return;
     setBusy(true);
     setError(null);
-    const next = picked.home();
+    const home = picked.home();
+    const keptSize = kept ? cloudTierOfMachine(kept, cloudTiers(cloudCatalogOf(cloudAccount)))?.id : null;
+    const next: BotHome = home.kind === "cloud" ? { ...home, sizeId: keptSize ?? cloudSizeId } : home;
     try {
       const target = resolve({ home: next }).target;
       const previous = resolve({ home: bot.home });
@@ -621,14 +632,18 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
             ) : cloudState === "failed" || cloudState === "off" ? (
               <div className="ade-bot-cloud-note ade-bot-cloud-note--crit" role="status">
                 <span className="min-w-0 flex-1">
-                  {cloudState === "off" ? `${BRAND.CLOUD_NAME} isn't available in this window.` : `Couldn't read your ${BRAND.CLOUD_NAME} plan.`}
+                  {cloudState === "off" ? `${BRAND.CLOUD_NAME} isn't available in this window.` : `Couldn't read your ${BRAND.CLOUD_NAME} ${computersList === "failed" ? "computers" : "plan"}.`}
                 </span>
                 {cloudState === "failed" ? (
-                  <button type="button" className="ade-bot-inline-btn" onClick={retryCloudAccountRead}>Retry</button>
+                  <button type="button" className="ade-bot-inline-btn" onClick={() => { if (computersList === "failed") void refreshCloudMachines(); else retryCloudAccountRead(); }}>Retry</button>
                 ) : null}
               </div>
             ) : null}
-            {cloudLine ? (
+            {cloudPicked && cloudState === "known" && kept ? <ScoutCloudSizeKept account={cloudAccount} machine={kept} /> : null}
+            {cloudPicked && cloudState === "known" && !kept && !cloudFull ? (
+              <ScoutCloudSizePick account={cloudAccount} sizeId={cloudSizeId} onChoose={setCloudSizeId} disabled={busy} testId="bot-move-cloud-size" />
+            ) : null}
+            {cloudState === "known" && cloudLine && !kept ? (
               <div className={cn("ade-bot-cloud-note", cloudFull && "ade-bot-cloud-note--warn")}>
                 <span className="min-w-0 flex-1">{cloudLine.text}</span>
                 {cloudFull ? (

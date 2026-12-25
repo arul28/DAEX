@@ -145,6 +145,10 @@ export type CloudBootLaunchDeps = {
   launches: (projectId: string) => Promise<{
     start: (args: ChatLaunchArgs) => Promise<ChatLaunchSnapshot>;
     get: (launchId: string) => Promise<ChatLaunchSnapshot | null>;
+    /** Stops a launch the person cancelled on the server; its finished lane and its chat stay. */
+    cancelKeepingLane?: (launchId: string) => Promise<unknown>;
+    /** The first message waits (a few seconds at most) until `serverAnswered` settles. */
+    holdFirstMessage?: (launchId: string, serverAnswered: () => Promise<void>) => void;
     subscribe: (listener: (event: ChatLaunchEvent) => void) => () => void;
   }>;
   /** Signed in: let ADE Cloud sleep this computer when idle (its brain keeps it awake while it works), and name this machine on the computer (`ade_machine_key`). */
@@ -229,6 +233,8 @@ export type CloudBootLaunchDeps = {
    * repository clones and the lane sets up. Never awaited.
    */
   prefetchAgentTools?: (agent: LaunchAgent) => void;
+  /** Whether the launch still makes or sets up its lane, told on each of its changes: a Retry sets up again. */
+  onSettingUp?: (settingUp: boolean) => void;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -308,6 +314,9 @@ const REGISTRATION_RETRY_MS = 1_500;
 /** For this long the fetch of a clone (or of a saved copy's update) also counts as the new lane's own. */
 const START_FETCH_STANDS_MS = 60_000;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
+/** Whether the launch still makes its lane or runs the lane's setup: not once its agent works (background setup), nor while that waits for a sign-in. */
+const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => !TERMINAL.has(snapshot.phase) && !snapshot.agentStarted
+  && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
   completed: "done",
@@ -703,6 +712,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const state = readState(deps.stateFile, logger);
   const known = state?.launchId === launchId ? state : null;
+  // An automation's run can go on for long after its launch.
+  if (known?.phase === "ended") deps.onSettingUp?.(false);
   // Messages a chat was still owed when the last boot stopped go first.
   if (known?.messagesOwed && known.projectId) await deliverOwedMessages(deps, known.projectId, known.messagesOwed, sleep);
   if (known?.phase === "ended") {
@@ -751,6 +762,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   let snapshotDelta = null as SnapshotDeltaSyncResult | null;
   let launchRepoOrigin = null as string | null;
   let launchSetupKey = "" as string;
+  let handedOff = null as { projectId: string; followed: Promise<FollowOutcome> } | null;
   await hold(async () => {
     // Before the join, so a restart mid-sign-in finds a launch in progress here.
     writeState(deps.stateFile, { launchId, phase: "joining", ...(known?.savedCopy ? { savedCopy: known.savedCopy } : {}) });
@@ -953,6 +965,16 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         startFetched: (project.freshClone === true || project.snapshotSync?.ok === true) && Date.now() - fetchedAt < START_FETCH_STANDS_MS,
       }));
       const launches = await deps.launches(project.projectId);
+      // The clone, the files and a sign-in take minutes. A launch cancelled meanwhile starts nothing on a computer the
+      // person keeps. A read that fails stops nothing.
+      const latest = await api.launchStatus(launchId).catch((error: unknown) => {
+        logger.warn("cloud_boot_launch.last_status_read_failed", { launchId, error: errorText(error) });
+        return null;
+      });
+      if (latest?.state === "cancelled") {
+        writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
+        return;
+      }
       await launches.start(continuing ? args : underGrantedParent(args, request.launch));
       if (continuing && request.chat) {
         pendingContinue = {
@@ -986,12 +1008,15 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ...(laneChatsOwed ? { laneChatsOwed } : {}),
     });
     logger.info("cloud_boot_launch.handed_off", { launchId, projectId: project.projectId, msSinceClone: Date.now() - setupStartedAt });
+    // Followed at once: the machine key can take a minute, and a cancel during it must reach the start.
+    handedOff = { projectId: project.projectId, followed: follow(deps, project.projectId, report, "", afterJoinDone) };
+    handedOff.followed.catch(() => {}); // Thrown where it is awaited, below.
     await afterJoinDone;
   });
 
-  const after = readState(deps.stateFile, logger);
-  if (after?.launchId === launchId && after.phase === "handed_off" && after.projectId) {
-    const followed = await follow(deps, after.projectId, report, after.reported ?? "");
+  const after = handedOff;
+  if (after) {
+    const followed = await after.followed;
     // The lane is set up and its chat started, so the fill never slows the first turn's setup.
     if (setUpRoot) {
       try {
@@ -1027,7 +1052,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
 }
 
 /** Sends one stage update; true when it landed, or the server refused it for good. */
-function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
+function stageReporter(deps: CloudBootLaunchDeps, onRefused?: () => Promise<void>): ReportStages {
   const { launchId, logger } = deps;
   return async (update) => {
     const api = deps.api();
@@ -1042,6 +1067,7 @@ function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
       // The server's own no (a closed or finished launch) is final: sending it again changes nothing.
       const final = isFinalRefusal(error);
       logger.warn("cloud_boot_launch.report_failed", { launchId, final, error: errorText(error) });
+      if (final) await onRefused?.();
       return final;
     }
   };
@@ -1132,10 +1158,21 @@ async function follow(
   projectId: string,
   report: ReportStages,
   reported: string,
+  /** Settles once this computer is known to the account: the launch ends (and a saved chat comes back) only then. */
+  joined: Promise<void> = Promise.resolve(),
 ): Promise<FollowOutcome> {
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const launches = await deps.launches(projectId);
+  // Only the server's clear "cancelled" stops the start. A cancelled launch never runs again (a new try has
+  // a new launch id), so this can't stop a newer one. No answer, or any other state: the start goes on.
+  const cancelledOnServer = async (): Promise<boolean> =>
+    (await deps.api()?.launchStatus(launchId).catch(() => null))?.state === "cancelled";
+  const reportRunning = stageReporter(deps, async () => {
+    if (!await cancelledOnServer()) return;
+    await launches.cancelKeepingLane?.(launchId).catch((error: unknown) =>
+      logger.warn("cloud_boot_launch.cancel_failed", { launchId, error: errorText(error) }));
+  });
   let last = reported;
   // A failure's shape is saved so a restart doesn't report it twice; once a Retry reports a
   // new attempt it's cleared, or a restart that fails the same step again would match it
@@ -1245,7 +1282,15 @@ async function follow(
   let continueFailed = false;
   const send = async (snapshot: ChatLaunchSnapshot): Promise<boolean> => {
     const stages = stagesOf(snapshot);
+    if (snapshot.phase === "completed") await joined;
     if (snapshot.phase === "completed" && pendingContinue) {
+      if (await cancelledOnServer()) {
+        // The lane stays; no saved chat is restored, and the message isn't sent.
+        pendingContinue = laneChatsOwed = null;
+        continueFailed = true;
+        save({ launchId, phase: "ended", projectId });
+        return true;
+      }
       const failure = await continueNow(snapshot, pendingContinue);
       if (failure) {
         // The lane is there, but the chat isn't: the launch failed, and the person sends again.
@@ -1286,7 +1331,7 @@ async function follow(
       ...(error ? { error } : {}),
     };
     if (!terminal) {
-      if (await report(update)) sendQueued(snapshot);
+      if (await reportRunning(update)) sendQueued(snapshot);
       if (savedFailure) {
         save({ launchId, phase: "handed_off", projectId });
         savedFailure = false;
@@ -1320,6 +1365,7 @@ async function follow(
       if (ended) return;
       ended = true;
       unsubscribe?.();
+      deps.onSettingUp?.(false);
       // Queued messages on their way finish first (the state file still names any left).
       void Promise.resolve(delivery).then(() => resolve());
     };
@@ -1336,6 +1382,7 @@ async function follow(
     };
     // A failed launch waits for a retry on this computer; it is reported once and followed on.
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
+      deps.onSettingUp?.(setsUpLane(snapshot));
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
           if (terminal && snapshot.phase !== "failed") {
@@ -1347,6 +1394,8 @@ async function follow(
         (error: unknown) => logger.warn("cloud_boot_launch.follow_report_failed", { launchId, error: errorText(error) }),
       );
     };
+    // By then the queue holds the report that the agent starts. The server takes that or a cancel, never both.
+    launches.holdFirstMessage?.(launchId, () => queue);
     unsubscribe = launches.subscribe((event) => {
       if (event.type === "launch-updated" && event.launch.launchId === launchId) onSnapshot(event.launch);
       if (event.type === "launch-removed" && event.launchId === launchId) gone();
@@ -1384,7 +1433,7 @@ export type CloudBootLaunchHost = {
   clerkIssuer: () => string;
   projectRegistry: ProjectRegistry;
   /** The launch pipeline of one project's runtime, once its scope is open. */
-  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "subscribe"> | null | undefined>;
+  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "cancel" | "holdFirstMessage" | "subscribe"> | null | undefined>;
   /** This brain's ADE Cloud client (`cloudBrainAccess`). */
   cloudClient: () => Promise<CloudProvider | null>;
   holdCloudWork: HoldCloudWork | null;
@@ -1408,6 +1457,7 @@ export type CloudBootLaunchHost = {
   continueChat?: CloudBootLaunchDeps["continueChat"];
   /** A lane that came back: its other saved chats come back here (`restoreLaneChats`). */
   restoreLaneChats?: CloudBootLaunchDeps["restoreLaneChats"];
+  onSettingUp?: CloudBootLaunchDeps["onSettingUp"];
   /**
    * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
    * of the project's templates and lane env config), for `preparePrimary`.
@@ -1463,10 +1513,14 @@ export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLau
   };
   const bootHost: CloudBootLaunchHost = { ...host, onMachineKeyRecorded };
   void (async () => {
-    if (taken.signInOf) await bootCloudLaunch(taken, bootHost, SIGN_IN_STATE_FILE);
+    // It sets up no lane: only the computer's own launch does.
+    if (taken.signInOf) await bootCloudLaunch(taken, { ...bootHost, onSettingUp: undefined }, SIGN_IN_STATE_FILE);
     const launch = taken.signInOf ? taken.ownLaunch : taken;
     if (launch) await bootCloudLaunch(launch, bootHost, BOOT_STATE_FILE);
-  })().finally(onMachineKeyRecorded);
+  })().finally(() => {
+    onMachineKeyRecorded();
+    host.onSettingUp?.(false);
+  });
 }
 
 async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string | null; signInOf?: string }, host: CloudBootLaunchHost, stateFile: string): Promise<void> {
@@ -1562,6 +1616,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
       typeIntoCli: host.typeIntoCli,
       continueChat: host.continueChat,
       restoreLaneChats: host.restoreLaneChats,
+      onSettingUp: host.onSettingUp,
       prefetchAgentTools: (agent) => {
         const tools = startPinnedToolsForLaunch(agent.kind, agent.provider);
         logger.info("cloud_boot_launch.tools_prefetch", {
@@ -1577,6 +1632,8 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
         return {
           start: (args) => service.start(args),
           get: async (launchId) => service.get({ launchId }),
+          cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
+          holdFirstMessage: (launchId, serverAnswered) => service.holdFirstMessage(launchId, serverAnswered),
           subscribe: (listener) => service.subscribe(listener),
         };
       },

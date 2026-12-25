@@ -4,8 +4,8 @@ import SwiftUI
 /// them, like the desktop. Controls that float over content (bars, segmented
 /// controls, menus, sheets) stay Liquid Glass; toasts are solid pills so they
 /// stay readable over busy content; content never gets a
-/// card fill. Cards use the kit (`ADEKit.swift`); `adeGlassCard` is left only
-/// for the Work composer and chat cards.
+/// card fill. Cards use the kit (`ADEKit.swift`); `adeGlassCard` (solid, whatever
+/// its name says) is left only for the Work composer and chat cards.
 enum ADEFlat {
   static let rowInsets = EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
   static let hairline = ADEColor.border.opacity(0.55)
@@ -245,34 +245,38 @@ private struct ADEToastModifier: ViewModifier {
 
   func body(content: Content) -> some View {
     content.overlay(alignment: .bottom) {
-      if let message, !saidOnPage {
-        ADEToastPill(message: message) {
-          message.action?.perform()
-          self.message = nil
-        }
-        // Hugs its words, up to a readable width.
-        .frame(maxWidth: 440)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 12 + bottomInset)
-        // Tap or swipe down to put it away.
-        .onTapGesture { self.message = nil }
-        .gesture(
-          DragGesture(minimumDistance: 12).onEnded { value in
-            if value.translation.height > 12 { self.message = nil }
+      // The animation stays inside the overlay: outside it, it would also move
+      // everything the page changes in the same update as the message.
+      ZStack(alignment: .bottom) {
+        if let message, !saidOnPage {
+          ADEToastPill(message: message) {
+            message.action?.perform()
+            self.message = nil
           }
-        )
-        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        .id(message.id)
-        .task(id: message.id) {
-          try? await Task.sleep(for: message.duration)
-          guard !Task.isCancelled, self.message?.id == message.id else { return }
-          self.message = nil
+          // Hugs its words, up to a readable width.
+          .frame(maxWidth: 440)
+          .padding(.horizontal, 16)
+          .padding(.bottom, 12 + bottomInset)
+          // Tap or swipe down to put it away.
+          .onTapGesture { self.message = nil }
+          .gesture(
+            DragGesture(minimumDistance: 12).onEnded { value in
+              if value.translation.height > 12 { self.message = nil }
+            }
+          )
+          .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+          .id(message.id)
+          .task(id: message.id) {
+            try? await Task.sleep(for: message.duration)
+            guard !Task.isCancelled, self.message?.id == message.id else { return }
+            self.message = nil
+          }
+          .accessibilityElement(children: message.action == nil ? .combine : .contain)
+          .accessibilityAddTraits(.isStaticText)
         }
-        .accessibilityElement(children: message.action == nil ? .combine : .contain)
-        .accessibilityAddTraits(.isStaticText)
       }
+      .animation(ADEMotion.emphasis(reduceMotion: reduceMotion), value: message)
     }
-    .animation(ADEMotion.emphasis(reduceMotion: reduceMotion), value: message)
     .onChange(of: saidOnPage) { _, said in if said { message = nil } }
   }
 }

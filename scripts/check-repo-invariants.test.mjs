@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   checkAgentSkillFreshness,
   checkAppVersionReads,
+  checkD1MigrationNumbers,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
@@ -355,6 +356,31 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors.join("\n"), /missing-helper\.ts.*attachWorkerErrorHandlers/);
       assert.match(errors.join("\n"), /window-worker\.ts.*attachWorkerErrorHandlers/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a new D1 migration without its own four-digit number, and never one that main already has", () => {
+    const dir = makeTempDir();
+    try {
+      const add = (app, file) => {
+        fs.mkdirSync(path.join(dir, "apps", app, "migrations"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "apps", app, "migrations", file), "SELECT 1;\n");
+      };
+      for (const file of ["0070_a.sql", "0070_b.sql", "0154_a.sql"]) add("account-directory", file);
+      add("push-relay", "0070_a.sql");
+      const onMain = new Set(["account-directory/migrations/0070_a.sql", "account-directory/migrations/0070_b.sql", "push-relay/migrations/0070_a.sql"].map((file) => `apps/${file}`));
+      assert.deepEqual(checkD1MigrationNumbers(dir, onMain), []);
+      add("account-directory", "0070_c.sql");
+      add("account-directory", "0154_b.sql");
+      add("push-relay", "0070_b.sql");
+      add("webhook-relay", "154_a.sql");
+      add("webhook-relay", "add_index.sql");
+      onMain.add("apps/account-directory/migrations/0154_a.sql");
+      const errors = checkD1MigrationNumbers(dir, onMain);
+      assert.equal(errors.length, 5);
+      assert.match(errors[1], /0154_b\.sql: 0154_a\.sql has the same number/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

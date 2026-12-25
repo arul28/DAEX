@@ -112,7 +112,7 @@ Sentry runs on every surface, with no setting and no notice. Organization
 | `ade-desktop` | Electron main, renderer (over IPC to main), preload, native crashes | `apps/desktop/src/main/sentry/initMain.ts`; renderer `src/renderer/sentry/initRenderer.ts` |
 | `ade-brain` | the brain (`daex serve`: desktop-started, background service, remote machine) | `apps/ade-cli/src/sentry/initBrain.ts` |
 | `ade-web` | hosted web client | `apps/desktop/src/renderer/webclient/sentry.ts`, after first paint |
-| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker |
+| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker's `src/sentry.ts`, on the shared `apps/worker-common/src/sentry.ts` |
 | `ade-ios` | the iOS app (not widgets or the App Clip) | `apps/ios/ADE/Services/CrashReporting.swift` |
 
 **When it runs.** Packaged builds only. Workers report only where their deployed
@@ -131,6 +131,15 @@ what the process did.
 
 **What is never sent** in the event itself: prompt and transcript text, model
 output, file contents and diffs, terminal output, clipboard, secrets.
+
+**Replay with an iOS error.** The iOS app attaches Sentry's masked on-error replay
+in 5% of launches (`LaunchRecorder.sentryOnErrorFraction`): to have the seconds
+before an error, the SDK must draw the screen on the main thread for the entire
+launch. In the other launches both replay rates are 0. Crashes, hangs and errors
+are reported in every launch, and the tag `launch_recorder` (`none`, `sentry`,
+`posthog`) says which recorder ran, so hang rates can be compared. A developer run
+picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
+`ADE_POSTHOG_REPLAY_DEV=1`.
 
 **What becomes an issue.**
 
@@ -200,8 +209,11 @@ output, file contents and diffs, terminal output, clipboard, secrets.
 - A DAEX Cloud computer that one busy reason kept awake for 3 hours
   (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
   and one with `ended: true` when the reason stops, with `reason`, `since`,
-  `minutes` and `otherReasons`. Only DAEX's own reason names: never a command,
-  a path or an id, and a name it does not know is written as `other`. A sleep
+  `minutes` and `otherReasons`. For `in_use` it adds `uses`: the three calls
+  that came most and how often (`chat.sendMessage 40`; `hold.<reason>` is DAEX's
+  own work there, such as a clone). Only DAEX's own names:
+  never a command, a path, an id or a call's arguments, and a reason it does
+  not know is written as `other`. A sleep
   or a restart of the brain starts the count again; a restart writes no end
   line.
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,
@@ -453,6 +465,16 @@ SDK. One event per outcome per installation per UTC day, under the existing
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
 
+**Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
+"device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or
+`"device_pick_changed"` (`devicePickRuntime.ts`, from the brain): outcomes
+`started` (card asked, `mode: "automatic"`), `completed` (person picked or
+changed a place), `denied` (person said no), `dismissed` (card closed without an
+answer), and `blocked` (agent aimed at another place than the pick, `mode:
+"automatic"`). Never the place, computer name, machine key, price, scope, or
+reason. Low per-conversation volume, under the existing `ade_feature_used`
+budget.
+
 **Live view of an app or a browser tab.** `ade_feature_used` with `feature:
 "work"`, `action: "app_control"` or `"browser_live_view"`, and one of
 `viewed_video`, `viewed_pictures` (this machine had no video encoder) or
@@ -682,7 +704,16 @@ in never resets the daily quota.
 
 Some facts happen on a server, so the account-directory Worker records them
 itself, on the account's `ade_user_…` distinct id with uuids derived from the
-account (so retries dedupe):
+account (so retries dedupe).
+
+Every event `src/cloud/analytics.ts` sends about an account carries
+`is_internal`: `true` when the account's Clerk private or public metadata holds
+`ade_internal: true` (the sign-up's rule, `hasInternalFlag`), else `false`. The
+Worker reads it from Clerk as it sends and keeps an answer up to 10 minutes. An
+event about the server itself, or one sent while Clerk gave no answer, goes
+without it, so the dashboards still count it.
+
+The events:
 
 - `ade_signed_up` and `ade_account_deleted` from Clerk's `user.created` /
   `user.deleted` webhook (`apps/account-directory/src/signupAnalytics.ts`,
@@ -842,6 +873,16 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
   only while the app is active: recording stops inside `willResignActive` and
   resumes on `didBecomeActive`, because SwiftUI traps when a late frame is drawn
   in the background. One `/flags` answer serves 30 minutes of activations.
+- iOS records only some launches. Both recorders draw the masked window on the
+  main thread while the person scrolls and types, so `LaunchRecorder`
+  (`SessionReplay.swift`) makes one draw per launch, before either SDK installs
+  its recorder: 10% may record with PostHog (`postHogReplayFraction`; the flags
+  above still decide who), 5% keep Sentry's on-error replay
+  (`sentryOnErrorFraction`), and the rest run neither. No launch runs both. In a
+  launch PostHog was not picked for, its SDK is never set up: no layout hook, no
+  `/flags` request, and snapshots an earlier launch left unsent wait for the next
+  picked one. Do not add a third recorder or raise a fraction without measuring
+  scroll hitches on a phone.
 - To stop replay on iOS only, create the flag `session-replay-ios-disabled` as
   true. An iPhone reads it at its next activation once its last answer is
   30 minutes old, or at the next launch. An absent or false flag changes nothing.
@@ -857,7 +898,7 @@ that are unmasked.
 ### Worker logs (PostHog Logs)
 
 The four Workers send sampled OTLP log records to PostHog Logs
-(`src/posthogLogs.ts` in each, `/i/v1/logs`, under `ctx.waitUntil` with a
+(`apps/worker-common/src/posthogLogs.ts`, `/i/v1/logs`, under `ctx.waitUntil` with a
 two-second timeout; a failure is swallowed). A record holds the Worker name and
 environment, the event name and closed fields only.
 
@@ -869,7 +910,7 @@ Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
 rules as the rest of DAEX:
 
 - **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
-  and all four Workers' `sentryScrub.ts` strip Google API keys (`AIza…`) and
+  and the Workers' `apps/worker-common/src/sentryScrub.ts` strip Google API keys (`AIza…`) and
   ephemeral Live Interactions tokens (`auth_tokens/<hex>` in both free text and
   `DELETE .../auth_tokens/<hex>` URLs). `CONTENT_KEY` and
   `ipcChannelRedaction.ts` redact `systemInstruction`, `transcriptLines`,
@@ -886,12 +927,20 @@ rules as the rest of DAEX:
 - **PostHog:** Desktop emits `ade_feature_used` (`feature: "chat"`) for
   `voice_conversation_started` (at mint time, with exact `mode`:
   `daex_voice` | `daex_voice_byo` | `codex_voice`, plus failed `reason`) and
-  `voice_conversation_ended` (at hangup, with `mode`, closed `reason`,
+  `voice_conversation_ended` (at hangup or a failed connect, with `mode`, closed `reason`,
   optional fallback `cause`, `duration_ms`, lookup/handoff counts, and token
   totals). The Worker emits `ade_daex_voice` for `/voice/session` and
-  `/voice/usage` with hourly per-account refusal deduplication and deterministic
-  session UUIDs. Three managed insights in `dashboard-spec.mjs` track adoption
-  by engine, end reasons, and server mint/refusal outcomes.
+  `/voice/usage`, and for a failed `/voice/webrtc` connect, with hourly
+  per-account refusal deduplication and deterministic session UUIDs. Three
+  managed insights in `dashboard-spec.mjs` track adoption by engine, end
+  reasons, and server mint/refusal outcomes.
+- **Worker answers that hide a failure:** `/voice/webrtc` answers 200 with
+  Google's status inside, and `/voice/revoke` always answers `ok`. Both still
+  pass a reason, so a refused offer or a failed revoke reaches Sentry and the
+  `daex_voice_request` log line. A usage line also carries `elapsedSeconds`
+  (mint to report): far more than `durationSeconds` hints at an under-reported
+  call. A call that never reports counts its $0.25 hold as spend 5 minutes after
+  its token expired, about 17 minutes after it started.
 
 ### Dashboards and surveys
 
@@ -1029,7 +1078,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `src/posthogLogs.ts` in each Worker.
+  `src/cloud/analytics.ts`; `apps/worker-common/src/posthogLogs.ts` for the
+  Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

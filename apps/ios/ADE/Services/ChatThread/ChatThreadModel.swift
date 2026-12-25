@@ -3,6 +3,50 @@ import Observation
 import QuartzCore
 import UIKit
 
+/// The transcript that draws a chat, for the moves that start outside it.
+@MainActor
+protocol ChatThreadTranscript: AnyObject {
+  /// The reader sent a message and its bubble is in the next frame.
+  func showSentMessage()
+  func showNewest()
+}
+
+/// The first frame an engine made, for the screen that opens on it. Frames reach
+/// the model over the main actor, and that is busy with the very layout that
+/// needs this one: without it a saved chat drew a placeholder first.
+final class ChatThreadSavedFrame: @unchecked Sendable {
+  private let condition = NSCondition()
+  private var frame: ChatThreadFrame?
+  private var isOver = false
+
+  func offer(_ next: ChatThreadFrame) {
+    condition.lock()
+    defer { condition.unlock() }
+    guard !isOver, frame == nil else { return }
+    frame = next
+    condition.signal()
+  }
+
+  /// Once. Waits at most `seconds` for a disk read that is still running.
+  func take(within seconds: TimeInterval) -> ChatThreadFrame? {
+    condition.lock()
+    defer { condition.unlock() }
+    let limit = Date(timeIntervalSinceNow: seconds)
+    while frame == nil, !isOver, condition.wait(until: limit) {}
+    isOver = true
+    defer { frame = nil }
+    return frame
+  }
+
+  /// A frame arrived the usual way: this one is not needed any more.
+  func close() {
+    condition.lock()
+    defer { condition.unlock() }
+    isOver = true
+    frame = nil
+  }
+}
+
 /// The main-actor face of one `ChatThreadEngine`. Holds the newest frame;
 /// SwiftUI observes `frame` and nothing else.
 ///
@@ -26,6 +70,7 @@ final class ChatThreadModel {
   @ObservationIgnored let engineInstanceId: UInt64
   @ObservationIgnored weak var registry: ChatThreadRegistry?
   @ObservationIgnored private var pendingFrame: ChatThreadFrame?
+  @ObservationIgnored private var savedFrame: ChatThreadSavedFrame?
   /// `CACurrentMediaTime()` of the last apply, for the idle fast path.
   @ObservationIgnored private var lastAppliedAt: CFTimeInterval = 0
   @ObservationIgnored private var latestOverlays: ChatThreadOverlays?
@@ -35,16 +80,70 @@ final class ChatThreadModel {
   /// paging window and answered inputs), so they edit this value in place.
   @ObservationIgnored private(set) var overlays = ChatThreadOverlays()
 
+  // What the chat keeps while no view draws it. A view goes with every Back,
+  // fold and unfold; its successor takes these and lands on the same row, at
+  // heights already measured.
+
+  @ObservationIgnored let transcriptHeights = WorkChatTranscriptHeightCache()
+  @ObservationIgnored let proofBoxes = WorkProofBoxes()
+  /// Nil while the reader follows the newest message.
+  @ObservationIgnored private(set) var readerPlace: ChatReaderPlace?
+  /// The band the composer covered, keyboard away: the inset of the first
+  /// layout, before the new view has measured its own.
+  @ObservationIgnored var restingBottomInset: CGFloat?
+  /// The same for a chat opened for the first time, and the height of the
+  /// whole transcript. Saved as the app leaves the screen: a launch lays the
+  /// open chat out before it has measured either.
+  static var lastRestingBottomInset: CGFloat? = savedFirstLayout?.first
+  static var lastViewportHeight: CGFloat = savedFirstLayout?.last ?? 0
+
+  private static let firstLayoutKey = "ade.chat.firstLayout.v1"
+  private static var savedFirstLayout: [CGFloat]? {
+    let saved = UserDefaults.standard.array(forKey: firstLayoutKey) as? [Double]
+    return saved?.count == 2 ? saved?.map { CGFloat($0) } : nil
+  }
+
+  static func saveFirstLayout() {
+    guard let inset = lastRestingBottomInset, lastViewportHeight > 0 else { return }
+    UserDefaults.standard.set([Double(inset), Double(lastViewportHeight)], forKey: firstLayoutKey)
+  }
+  @ObservationIgnored weak var transcript: (any ChatThreadTranscript)?
+
   init(
     key: ChatThreadKey,
     engine: ChatThreadEngine,
     engineInstanceId: UInt64 = 0,
-    registry: ChatThreadRegistry?
+    registry: ChatThreadRegistry?,
+    readerPlace: ChatReaderPlace? = nil,
+    savedFrame: ChatThreadSavedFrame? = nil
   ) {
     self.key = key
     self.engine = engine
     self.engineInstanceId = engineInstanceId
     self.registry = registry
+    self.readerPlace = readerPlace
+    self.savedFrame = savedFrame
+    overlays.readerIsAboveTail = readerPlace != nil
+  }
+
+  // MARK: Reader
+
+  /// Whether the reader left the tail, told as it happens (a scroll may still
+  /// be running): the paging window must hold still from then on.
+  func readerFollows(_ follows: Bool) {
+    updateOverlays { $0.readerIsAboveTail = !follows }
+    if follows { setReaderPlace(nil) }
+  }
+
+  func setReaderPlace(_ place: ChatReaderPlace?) {
+    guard place != readerPlace else { return }
+    readerPlace = place
+    registry?.readerPlaceChanged(place, of: self)
+  }
+
+  func openAtNewest() {
+    readerFollows(true)
+    transcript?.showNewest()
   }
 
   /// Edit some overlay fields and send the result when anything changed.
@@ -61,8 +160,16 @@ final class ChatThreadModel {
   /// summary fields, viewport). Coalesced: only the newest value is sent, and
   /// the resulting frame applies without waiting for the display link.
   func setOverlays(_ overlays: ChatThreadOverlays) {
+    // The bubble of a message sent just now, before the machine answered: the
+    // thread goes to it at once, wherever the reader was.
+    let known = Set(self.overlays.localEchoMessages.map(\.id))
+    let sentNow = overlays.localEchoMessages.contains { echo in
+      !known.contains(echo.id)
+        && (workParsedDate(echo.timestamp).map { abs($0.timeIntervalSinceNow) < 5 } ?? false)
+    }
     self.overlays = overlays
     latestOverlays = overlays
+    if sentNow { transcript?.showSentMessage() }
     guard overlayDrainTask == nil else { return }
     overlayDrainTask = Task { @MainActor [weak self] in
       while let self, let next = self.latestOverlays {
@@ -85,6 +192,20 @@ final class ChatThreadModel {
   }
 
   // MARK: Delivery
+
+  /// For a screen about to draw this chat for the first time: the saved
+  /// transcript, if its read ends within `seconds`.
+  func showSavedFrame(within seconds: TimeInterval) {
+    guard frame == nil, let savedFrame else { return }
+    self.savedFrame = nil
+    let start = CACurrentMediaTime()
+    let saved = savedFrame.take(within: seconds)
+    ScrollDiagnostics.shared.event("thread.savedFrame", [
+      "ms": Int((CACurrentMediaTime() - start) * 1_000),
+      "rows": saved?.presentation.renderEntries.count ?? -1,
+    ])
+    if let saved { receive(saved) }
+  }
 
   /// Called by the registry for every frame the engine emits.
   func receive(_ frame: ChatThreadFrame) {
@@ -120,9 +241,13 @@ final class ChatThreadModel {
     guard next.revision > (frame?.revision ?? 0) else { return }
     let state = chatThreadSignposter.beginInterval("thread.apply", id: chatThreadSignposter.makeSignpostID())
     lastAppliedAt = CACurrentMediaTime()
+    savedFrame?.close()
+    savedFrame = nil
     frame = next
     untrackedFrame = next
     chatThreadSignposter.endInterval("thread.apply", state)
+    // Its rows are not here to go back to: the chat opens at its newest message.
+    if let lost = next.lostPlace, lost == readerPlace { openAtNewest() }
     registry?.frameApplied(next, key: key, engineInstanceId: engineInstanceId)
   }
 }

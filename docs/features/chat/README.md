@@ -53,7 +53,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/lead.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom working footer, mirrored child cards, Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
-| `main/services/chat/chatStorageWait.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
+| `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
 | `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
@@ -225,8 +225,44 @@ failure remains inspectable in the work log.
   the person's choice. Plan cards, cancels and subagents' cards have their
   own outcomes ([agent cards](agent-cards.md)). A card nothing can act on
   gets "That request is no longer active.", recorded as `cancel`.
-- **An unanswered `approval_request` is never trimmed out of history**
-  (`shared/chatPendingInputRetention.ts`, applied in main and renderer).
+- **An unanswered `approval_request` (or legacy `structured_question`) is never
+  trimmed out of history** (`shared/chatPendingInputRetention.ts`, applied in
+  main, renderer, cloud disk cache, and file-backed sync). When a byte-capped
+  initial tail misses an older unresolved card, the brain and sync tail readers
+  scan up to 64 MiB of pre-tail transcript bytes incrementally
+  (`scanTranscriptPendingInputEnvelopesBeforeOffset`) so Desktop, Web, and iOS
+  (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes for clients
+  advertising `chatLogV2PinnedEventsV1` when the scan is complete) receive
+  open cards on open; paging older history in an attached pane also re-derives
+  pending inputs. A phone without that capability (app 1.1.23 and older) saves a
+  pinned card as its log's oldest row and never fills the gap behind it, so it
+  gets none (`peerKeepsPinnedEventsApart`): its snapshot starts at an open card
+  that is near enough, with every row after it.
+  One rule decides which cards are still open (`applyPendingInputEvent`). Every
+  non-silent turn start names the cards open as it begins, also when there are
+  none (`openPendingInputItemIds`), and closes the ones it leaves out. A start
+  without the field is from an older version and proves nothing: it closes only a
+  card the person had already sent a new message past. Clients hide such a card
+  unless the host's `pendingInputItemId` claims it.
+- **No phantom "Needs you" when a card is gone.** Without a live runtime waiter,
+  a restart-preserved wait (`awaitingInputAtLoad` / `persisted.awaitingInput`)
+  only holds while an unresolved blocking card actually exists in the
+  transcript; once a complete, successful transcript read confirms none exists,
+  `awaitingInput` and stale `provider_structured` attention clear (a failed or
+  incomplete read, or a transcript that is not there yet, never clears a saved
+  wait).
+- **Only the person ends a question a restart left open**: their answer, or a new
+  message, whose turn start closes every remaining restart-preserved card with a
+  `pending_input_resolved` receipt. Whatever starts work without them asks
+  `hasOpenQuestion` first (a live waiter or a restart-preserved card). Only what is
+  kept and tried again waits for the answer: a timer, an event wait, a held
+  background completion, the automatic idle `/compact`; another agent's message
+  is refused with the reason. That agent can see and answer the card as if it
+  were live: `listPendingInputs` returns it with its request, kept from the read
+  that found it (`awaitingInputAtLoadRequests`). Every other wake still runs (a subagent's report, a
+  `chat send --after`, stamped `leavesQuestionsOpen` when it reads as the
+  person's; with a live card that message waits for the answer), and its turn start names the card, which stays open. So does the
+  automatic continue after a usage limit (`hostContinuation` `usage_limit_move`).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
   it never sets `awaitingInput`, or the composer would lock on an ignorable
   question.
@@ -814,7 +850,10 @@ under 5 minutes after the last; a 6-hour gap starts a new streak and a reply,
 the person's Run now or un-pausing clears it (an agent's Run now does not).
 A recurring cron whose runs are at least 5 minutes apart (5-minute, hourly,
 daily) never counts toward the 120 (`isSteadyRecurringCron`); one-shot and
-`loop` wakes do. Into a scout thread, scheduled wakes also follow the CTO's
+`loop` wakes do. A cron whose chat refuses 12 runs in a row before a turn starts
+(`MAX_REFUSED_CRON_RUNS`: a model that takes no scheduled runs, a provider signed
+out) pauses the same way, with the last reason in its row: no turn exists that
+could stop it, and its timer would keep a cloud computer awake. Into a scout thread, scheduled wakes also follow the CTO's
 [unattended wake chain](../cto/README.md#unattended-wake-chain): while that
 chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and no
 retry timer, and the person's next message there lifts it
@@ -866,6 +905,35 @@ armed for restart.
   turn in the runner (ACP, Muse and Pi on DAEX's queue, Copilot on its own),
   or is refused back to its sender where an active chat refuses it (Copilot,
   Muse). It never runs alongside the first turn or loses its text.
+- **A Stop ends its own message, and the next message is answered once.** A
+  Stop turns a Codex start into a shown turn: before Codex has the message, the
+  turn ends and Codex gets no request; while Codex takes it, that turn is
+  interrupted, and the next message waits until it has ended. The same holds
+  for `/review` and a shell command (`!`). Codex answers a shell command with
+  no turn id, so DAEX waits up to 30 s for the `turn/started` that names it. After
+  a Stop, a message that waits for that start waits 10 s, and then gets a new process.
+  Codex accepts an interrupt a moment before the turn ends, so its Stop counts as
+  running until that end (`stopStillRuns`). If Codex does not end the turn in 10 s,
+  DAEX ends it (`endStoppedCodexTurn`), and the message runs in a new process.
+  With no Stop, a second message waits until Codex has the first one (for a `!`
+  command: until Codex names its turn; `pendingTurnStarts`), then goes the way of any message to a running turn: into
+  that turn with `dispatchMode: "inline"` (the composer's default), else on
+  Codex's queue for the next turn. If the first one fails, the second starts its
+  own turn. A sender that awaits its start (`awaitDispatch`,
+  `awaitBackendDispatch`) never waits here: it is refused before its message shows.
+  A Stop, a close or a delete ends this wait at once. A message that waits, for a
+  start or for a running Stop, never opens a chat that was closed or deleted
+  meanwhile (`chatEndCheck`); a message to a chat that had ended before opens it.
+  After a Stop, Claude still sends the rest of the stopped message and one
+  `result`, which names the message Claude worked on: the first one or a steer.
+  `claudeMessageOwner` keeps both out of the next turn. It holds text with no
+  name until Claude says whose it is, for 10 seconds at most. When Claude goes on
+  within a second of a `result` (to a steer that interrupted the turn, or by
+  itself), the same turn stays open and shows that whole answer. A new message
+  waits for a Stop that still runs (`waitForRunningStop`, 10 s at most). So do a
+  steer, a wake and a turn that DAEX starts (`runSessionTurn`).
+  A Stop while a cloud computer still fetches the provider's sign-in ends the
+  message for every agent (`endSendStoppedAtSignIn`).
 - Every unattended turn starts with a `Woke on schedule` divider.
 
 ### Auto-resume after a usage limit
@@ -940,7 +1008,32 @@ fails at once (see
   finishes that end and never adds a second failed turn.
 - **The automatic save** says nothing to the person when the drive failed it;
   it runs once more when the drive answers.
-- A turn that is running when the drive stops can still fail, with one card.
+- **A running Claude or Codex agent goes on.** What it sends waits in one line
+  for the chat (`storageEventGate.ts`) and is handled once and in order when the
+  drive answers, before any waiting message. Codex's notifications, answers and
+  process end share the line, and a request gets its full time again after it.
+  Claude's reader takes its next message only after the held one, and its
+  callbacks wait too (a model-switch hook for 20 s, because Claude Code gives up
+  on it after 30 s). With no mark, each event passes in the same call.
+- **A Stop during that wait opens the line.** What is held runs at once against
+  the silent drive, and the Stop then works as it does without a line: one
+  interrupt, one end, and the queue is cleared. If an event was lost, the chat
+  says once that a part of the turn is missing. The next turn waits again.
+- **Nothing starts because of a Stop.** What the agent waits for before it acts
+  (an approval, a question, a DAEX tool) is refused at a Stop, a limit and a
+  teardown, and no card appears. For Claude `claudeStopWatch` decides after the
+  wait; a background agent that the Stop spared goes on unless its own request
+  was withdrawn. A DAEX tool call names no agent, so only a Stop in the same
+  silence refuses it, not an older one. Claude's other hooks only record, so they run.
+- **The line ends** after 2 minutes of a turn, also of one that Codex began by
+  itself, or at 100,000 events or 64 MB that wait at one time (the lines
+  of a child thread that no chat owns yet wait in the shared Codex process and
+  count too). Answers to
+  DAEX's own requests still run, so no request stays open. The events are
+  dropped, the agent stops, and the card's title says that a part of the turn is
+  missing. An agent that sends nothing, or that is at rest, is not stopped.
+- **Every other provider** can still fail a turn that is running when the drive
+  stops, with one card.
 
 ### Fallback chain per chat
 
@@ -1458,7 +1551,12 @@ modes per provider are in
   provider's first non-queue mode; the CTO runs only on
   `CTO_LIVE_REDIRECT_PROVIDERS` (`shared/types/chat.ts`).
 - `sendMessage({ routeActiveToSteer })` turns a phone's mid-turn `chat.send` into
-  a steer ([remote commands](../sync-and-multi-device/remote-commands.md)).
+  a steer ([remote commands](../sync-and-multi-device/remote-commands.md)). Any
+  send of a person (`sentByUser`) goes the same way with no option, and so does a
+  message of the account's queue: the window may not know the turn, because the
+  phone or a second window began it. `/compact` is refused there, and the window
+  steers it. A sender that awaits its own turn is refused as before. A send of an
+  automation, a wake or a handoff keeps its own way.
 - `ade.agentChat.stopTask({ sessionId, taskId })` stops one task, and
   `messageSubagent` messages one helper; both are pinned to the chat's machine.
   The Subagents panel shows Stop where the profile's `stop.perTask` is offered

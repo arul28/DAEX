@@ -9,12 +9,15 @@ int wmain(int argc, wchar_t** argv) {
   std::wstring mode = argc > 1 ? argv[1] : L"host";
   std::wstring home = adeHomeDir();
   std::wstring pipe;
+  std::wstring consentFile;
   DWORD session = 0;
   for (int i = 2; i < argc; ++i) {
     std::wstring arg = argv[i];
     if ((arg == L"--ade-home" || arg == L"--pipe") && i + 1 < argc) {
       if (arg == L"--ade-home") home = argv[++i];
       else pipe = argv[++i];
+    } else if (arg == L"--consent-file" && mode == L"--physical-screen" && i + 1 < argc) {
+      consentFile = argv[++i];
     } else if (arg == L"--session" && mode == L"cleanup-child" && i + 1 < argc) {
       wchar_t* end = nullptr;
       auto value = wcstoul(argv[++i], &end, 10);
@@ -26,6 +29,14 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  if (mode == L"--physical-screen") {
+    if (consentFile.empty()) {
+      logLine("--physical-screen needs --consent-file <path>");
+      return 64;
+    }
+    return runPhysicalScreen(consentFile);
+  }
+  if (mode == L"physical-fit-guard") return runPhysicalFitGuard();
   if (mode == L"host" && !home.empty()) return runHost(home);
   if (mode == L"child" && pipe.rfind(L"\\\\.\\pipe\\ade-screen-", 0) == 0) return runChild(pipe);
   if (mode == L"cleanup-child") {
@@ -41,6 +52,6 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (mode == L"setup-prompt") return runSetupPrompt();
   if (mode == L"setup-elevated") return runSetupElevated();
-  logLine("usage: ade-desktop-driver.exe host [--ade-home <dir>] | child --pipe <name> | setup-elevated");
+  logLine("usage: ade-desktop-driver.exe host [--ade-home <dir>] | child --pipe <name> | setup-elevated | --physical-screen --consent-file <path>");
   return 2;
 }

@@ -576,7 +576,8 @@ export type MacDesktopObservation = {
 export type MacDesktopWalkStop = "timeout" | "stalled" | "node_cap" | "limit";
 
 export type MacDesktopObserveArgs = {
-  includeScreenshot?: boolean;
+  /** Without a picture `screenshotPath` is null, so every caller has to say. */
+  includeScreenshot: boolean;
   laneId: string;
   /** Limit the tree to one parked window instead of the whole display. */
   windowId?: number | null;

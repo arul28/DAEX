@@ -185,6 +185,12 @@ extension SyncService {
     remoteReposForActiveProject(machines: machineFleet?.listedMachines ?? [])
   }
 
+  /// The same for Work and Lanes, which also keep, dimmed, a computer that
+  /// dropped and is still dialed (`MachineRowState`).
+  func shownRemoteReposForActiveProject() -> [WorkRemoteMachineRepo] {
+    remoteReposForActiveProject(machines: machineFleet?.shownMachines ?? [])
+  }
+
   /// A chat another connected computer's roster lists in the tabs' project,
   /// with the checkout that lists it: what the Work list would show, read
   /// from the rosters rather than from the list.
@@ -462,7 +468,7 @@ extension SyncService {
     )
     // The router tagged the reply's lane ids (a `lanes.*` reply from another
     // machine).
-    let payload = try decodeHydrationPayload(raw, as: LaneRefreshPayload.self, domainLabel: "lane", decoder: decoder)
+    let payload = try await decodeHydrationPayloadOffMain(raw, as: LaneRefreshPayload.self, domainLabel: "lane")
     if let snapshots = payload.snapshots { return snapshots }
     return payload.lanes.map { LaneListSnapshot(lane: $0, runtime: syncRemoteLaneEmptyRuntime) }
   }
@@ -545,7 +551,7 @@ extension SyncService {
     )
     // The router tagged the reply's lane ids (a `prs.*` reply from another
     // machine).
-    return try decodeHydrationPayload(raw, as: [PrRemoteSummaryRow].self, domainLabel: "pull request", decoder: decoder)
+    return try await decodeHydrationPayloadOffMain(raw, as: [PrRemoteSummaryRow].self, domainLabel: "pull request")
   }
 
   /// `preflightCreateLaneFromPrBranch` on the machine the lane would be made on.

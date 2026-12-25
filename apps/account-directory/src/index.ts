@@ -1,4 +1,5 @@
 export { ProjectChanges } from "./accountProjects/changes";
+import { waitUntil as runtimeWaitUntil } from "cloudflare:workers";
 import { gitProxy, isGitProxyRequest } from "./artifacts/gitProxy";
 import { runHostedRepoCleanupCron } from "./artifacts/cleanup";
 import { pruneUnverifiedSpend } from "./cloud/unverifiedBackstop";
@@ -10,8 +11,10 @@ import { BlockLookupUnavailable } from "./cloud/blocks";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
+import { holdAnalyticsWith } from "./cloud/analytics";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
+import { lookForRules } from "./cloud/upstream";
 import { handlePublicUpstream, isPublicUpstreamRequest, tellOwnerAboutJoins } from "./cloud/upstreamPublic";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
@@ -33,10 +36,11 @@ import type { CloudEnv } from "./cloud/store";
 import * as Sentry from "@sentry/cloudflare";
 import { handleRequest } from "./directory";
 import { logScheduledCleanupFailure } from "./logging";
-import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "./cloudflareTransient";
-import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "./posthogLogs";
-import { sentryOptions, type SentryEnv } from "./sentry";
-import { scrubString } from "./sentryScrub";
+import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
+import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
+import { sentryOptions } from "./sentry";
+import type { SentryEnv } from "../../worker-common/src/sentry";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 import { cleanupExpiredPairingGrants } from "./pairingGrants";
 import { signOutRelayMachine } from "./activityRelay";
 import { checkGrantSessions, runMachineGrantRevokes, type MachineGrantEnv, type PendingRelaySignOut } from "./machineGrants";
@@ -95,6 +99,8 @@ type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDev
   & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
+
+holdAnalyticsWith(runtimeWaitUntil);
 
 const CLEANUP_MONITOR_SLUG = "account-directory-cleanup";
 const CLEANUP_MONITOR_CONFIG = {
@@ -224,7 +230,9 @@ export default Sentry.withSentry(sentryOptions, {
       const transient = cloudflareTransientKind(error);
       const voice = isDaexVoiceRequest(new URL(request.url));
       if (!transient && voice) {
-        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt);
+        // Answered here, not rethrown: the web client needs the CORS headers.
+        Sentry.captureException(error, { tags: { "voice.route": new URL(request.url).pathname.split("/")[2] } });
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
         return voiceResponse(request, env, Response.json({ error: "voice_unavailable" }, { status: 500 }));
       }
       if (!transient) {
@@ -335,8 +343,14 @@ export default Sentry.withSentry(sentryOptions, {
         // deleted, invite budget rows past a week. Bounded per tick.
         settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
         ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
-        // Projects that ask to join DAEX Upstream: one email to the owner, at most once a day.
-        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", () => tellOwnerAboutJoins(env, event.scheduledTime))] : []),
+        // Projects that ask to join DAEX Upstream: looks for their rules files, then one email to the owner, at most once a day.
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", async () => {
+          try {
+            await lookForRules(env, event.scheduledTime);
+          } finally {
+            await tellOwnerAboutJoins(env, event.scheduledTime);
+          }
+        })] : []),
         settle("lane_shares", () => cleanupLaneShares(env)),
         // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).

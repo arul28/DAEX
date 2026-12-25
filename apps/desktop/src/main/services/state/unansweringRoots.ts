@@ -86,6 +86,11 @@ export function whenStorageAnswers(
   });
 }
 
+/** Whether any folder is listed: false on a normal day, before a caller builds a path to ask about. */
+export function hasUnansweringRoots(): boolean {
+  return roots.length > 0;
+}
+
 /** The listed folder that contains `target`, or null. Cheap when the list is empty. */
 export function unansweringRootOf(target: string): string | null {
   if (roots.length === 0) return null;
@@ -129,8 +134,11 @@ export function isStorageNotAnsweringFailure(error: unknown): boolean {
   return text.includes(NOT_ANSWERING_MARK) && text.includes(`${BRAND.NAME} can't read `);
 }
 
-/** What to check, in the words of the platform the folder is on. */
+/** What to check, based on whether the computer itself is overloaded or a drive stopped answering. */
 function notAnsweringHint(): string {
+  if (cause === "computer") {
+    return "This computer is under heavy load and disk reads are stalling; wait a moment or free up memory/CPU, then try again.";
+  }
   if (process.platform === "darwin") {
     return `If macOS is asking on this computer's screen whether ${BRAND.NAME} may use this drive or folder, allow it; if the drive is not responding, reconnect it.`;
   }

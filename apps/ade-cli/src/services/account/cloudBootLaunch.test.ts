@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { createChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../../desktop/src/shared/codedError";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
@@ -256,6 +257,51 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     // The word is the pick, except the fallback "default" beside the provider's own fields.
     const word = permissions === "default" && !keepsWord ? {} : { permissionMode: permissions };
     expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
+  });
+
+  // The computer can stay the person's own: an agent that starts there works on their plan.
+  it.each([
+    { name: "cancelled while the project was copied", last: "cancelled", starts: 0 },
+    { name: "whose last status can't be read", last: null, starts: 1 },
+  ])("a launch $name starts its agent $starts times", async ({ last, starts }) => {
+    const request = { launchId: LAUNCH, kind: "lane", sizeId: "small", project: { origin: "github.com/acme/app" }, lane: { id: "lane-cloud-1", name: "Fix it" } };
+    let copied = false;
+    let started = 0;
+    const api = {
+      launchStatus: async () => {
+        if (copied && !last) throw new CloudApiError("DAEX Cloud is busy.", "unavailable", 503);
+        return { launchId: LAUNCH, kind: "lane", state: copied ? last : "joined", request, stages: [] };
+      },
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatnew12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => {
+        copied = true;
+        return { projectId: "project-1", rootPath: dir };
+      },
+      launches: async () => ({
+        start: async () => {
+          started += 1;
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect(started).toBe(starts);
   });
 
   it("a launch with no app args takes the server's word", async () => {
@@ -1016,6 +1062,132 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.map((r) => r.state)).toEqual(["joined", "done"]);
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
     expect(refreshes).toHaveLength(0);
+  });
+
+  it.each([
+    { read: "cancelled", savedChat: false, stopped: [LAUNCH], restored: 0 },
+    { read: "running", savedChat: false, stopped: [], restored: 0 },
+    { read: "no answer", savedChat: false, stopped: [], restored: 0 },
+    { read: "cancelled", savedChat: true, stopped: [], restored: 0 },
+    { read: "no answer", savedChat: true, stopped: [], restored: 1 },
+  ])("a launch that reads $read once it runs here (continues a saved chat: $savedChat)", async ({ read, savedChat, stopped, restored }) => {
+    const cancels: string[] = [];
+    let restores = 0;
+    let started = false;
+    let joined = () => {};
+    let tell!: (event: ChatLaunchEvent) => void;
+    const current = baseSnapshot(savedChat
+      ? { kind: "lane", phase: "completed", sessionId: null, sessionCreated: false, agentStarted: false }
+      : { agentStarted: false }) as never;
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgcancel1234",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          if (started && read === "no answer") throw new Error("offline");
+          const request = { ...makeRequest(), ...(savedChat ? { continueChat: { machineKey: "old", chatId: "chat-1" } } : {}) };
+          return { launchId: LAUNCH, kind: "chat", state: started ? read : "joined", request, stages: [] };
+        },
+        reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
+          if (update.state === "joined") return {};
+          // The pipeline here goes on to its end, so the follow ends too.
+          if (update.state === "running") queueMicrotask(() => tell({ type: "launch-updated", launch: baseSnapshot({ phase: "completed" }) } as unknown as ChatLaunchEvent));
+          joined();
+          throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
+        },
+      }) as unknown as CloudApiClient,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      // A setup's report is refused while the computer still joins the account.
+      afterJoin: () => new Promise<void>((resolve) => { if (savedChat) resolve(); else joined = resolve; }),
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      continueChat: async () => { restores += 1; return { sessionId: "chat-1", promptSent: true } as never; },
+      launches: async () => ({
+        start: async () => { started = true; return current; },
+        get: async () => current,
+        cancelKeepingLane: async (id) => { cancels.push(id); },
+        subscribe: (cb) => { tell = cb; return () => {}; },
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect({ cancels, restores }).toEqual({ cancels: stopped, restores: restored });
+  });
+
+  it.each([
+    { cancelled: true, sent: 0, phase: "cancelled" },
+    { cancelled: false, sent: 1, phase: "completed" },
+  ])("the first message, with a cancel in the middle of the lane's setup: $cancelled", async ({ cancelled, sent, phase }) => {
+    let state = "joined";
+    const network = () => new Promise((resolve) => setImmediate(resolve));
+    let settingUp: boolean | null = null;
+    const seen: Record<string, boolean | null> = {};
+    const sendMessage = vi.fn(async () => { seen.message = settingUp; });
+    const removed = vi.fn(async () => {});
+    // The real launch pipeline: only its lane, its setup and its chat are stand-ins.
+    const service = createChatLaunchService({
+      launchesDir: path.join(dir, "launches"),
+      logger: { ...logger, debug: () => {}, error: () => {} } as never,
+      laneService: { create: async () => ({ id: "lane-cloud-1", name: "Fix it", worktreePath: dir }), delete: removed } as never,
+      agentChatService: { createSession: async () => ({}), sendMessage, deleteSession: removed, emitAdeCard: async () => {}, subscribeToEvents: () => () => {} } as never,
+      fetchStartBranch: async () => ({ baseRef: "origin/main", baseSha: "a".repeat(40), fetch: "ok" }),
+      planEnvironment: () => ({ hasEnvironment: true, templateId: null, templateName: null }),
+      // The server hears the cancel inside the stage, which reports nothing until it ends.
+      runEnvironment: async () => {
+        await network();
+        seen.setup = settingUp;
+        if (cancelled) state = "cancelled";
+        return { laneId: "lane-cloud-1", steps: [], startedAt: "", completedAt: "", overallStatus: "completed" } as never;
+      },
+      onEnvironmentEvent: () => () => {},
+      emit: () => {},
+    });
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgsetup12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          await network();
+          return { launchId: LAUNCH, kind: "chat", state, request: { ...makeRequest(), lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" } }, stages: [] };
+        },
+        reportLaunchStages: async () => {
+          await network();
+          if (state === "cancelled") throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
+        },
+        launchMessages: async () => ({ messages: [] }),
+      }) as unknown as CloudApiClient,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: service.start,
+        get: async (launchId) => service.get({ launchId }),
+        cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
+        holdFirstMessage: service.holdFirstMessage,
+        subscribe: service.subscribe,
+      }),
+      onSettingUp: (now) => { settingUp = now; },
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
+    expect(sendMessage).toHaveBeenCalledTimes(sent);
+    expect(removed).not.toHaveBeenCalled();
+    // Another chat of the lane waits while the setup runs, not for the first chat.
+    expect([seen, settingUp]).toEqual([cancelled ? { setup: true } : { setup: true, message: false }, false]);
+    service.dispose();
   });
 });
 

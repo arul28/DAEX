@@ -129,7 +129,7 @@ headers, board, Focus grid, palette and iOS.
 - The list is the cross-machine union. It gets the unfiltered local roster, so a session never shows twice. Foreign lane keys are `<machineId>:<laneId>`.
 - Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin or Cursor Cloud lane shows a cloud mark.
 - Every foreign row carries its `OpenProjectBinding`, and context actions pass it.
-- A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
+- A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects; a list left empty names the computer and offers Reconnect. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
 - Union reads stop while the window is hidden: chats every 10 s, lanes every 30 s (each costs a git status on that machine).
 
 ### `SessionCard.tsx`

@@ -291,6 +291,7 @@ export function startCloudBotHome(deps: {
             deviceId,
             machineKey,
             name: BRAND.CLOUD_NAME,
+            ...(currentBot.home?.kind === "cloud" && currentBot.home.sizeId ? { sizeId: currentBot.home.sizeId } : {}),
             chosenAt: (deps.now?.() ?? new Date()).toISOString(),
           };
       const adoptArgs = {

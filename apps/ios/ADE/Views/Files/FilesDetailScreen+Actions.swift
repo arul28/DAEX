@@ -1,137 +1,6 @@
 import SwiftUI
 import UIKit
 
-extension FilesDetailScreen {
-  /// A projection bump re-reads the open file, but not within a few seconds
-  /// of the last read: reading a file writes the phone's cache, and that write
-  /// bumps the projection again, which re-read the file in a loop (a request
-  /// every ~0.7s for as long as a file was open).
-  @MainActor
-  func refreshForFilesProjectionRevision(_ revision: Int) async {
-    guard lastHandledFilesProjectionRevision != revision || blob == nil else { return }
-    if blob != nil, Date().timeIntervalSince(lastFilesDetailReload) < filesDetailQuietInterval {
-      lastHandledFilesProjectionRevision = revision
-      return
-    }
-    if let delay = filesDetailRefreshDelay(
-      hasLoadedBlob: blob != nil,
-      elapsedSinceLastLoad: Date().timeIntervalSince(lastFilesDetailReload)
-    ) {
-      try? await Task.sleep(for: .milliseconds(max(1, Int(delay * 1_000))))
-      guard !Task.isCancelled, syncService.filesProjectionRevision == revision else { return }
-    }
-    await load(refreshDiff: mode == .diff, preservesVisibleHistory: true)
-    lastFilesDetailReload = Date()
-    guard !Task.isCancelled else { return }
-    lastHandledFilesProjectionRevision = syncService.filesProjectionRevision
-  }
-
-  @MainActor
-  func load(refreshDiff: Bool = false, preservesVisibleHistory: Bool = false) async {
-    var cachedImageBlob: SyncFileBlob?
-
-    if filesIsImagePreviewable(path: relativePath, blob: blob ?? SyncFileBlob(path: relativePath, size: 0, encoding: "utf8", isBinary: true, content: "")),
-       let cachedData = ADEImageCache.shared.cachedData(for: imageCacheKey) {
-      let cachedBlob = SyncFileBlob(
-        path: relativePath,
-        size: cachedData.count,
-        mimeType: nil,
-        encoding: "base64",
-        isBinary: true,
-        content: cachedData.base64EncodedString(),
-        languageId: nil,
-        previewKind: "image"
-      )
-      cachedImageBlob = cachedBlob
-      blob = cachedBlob
-      await loadHistoryAndMetadata(from: cachedBlob, preservesVisibleHistory: preservesVisibleHistory)
-      if refreshDiff {
-        await loadDiff()
-      }
-      errorMessage = nil
-    }
-
-    do {
-      let loaded = try await syncService.readFile(workspaceId: workspace.id, path: relativePath)
-      if blob != loaded { blob = loaded }
-      if filesIsImagePreviewable(path: relativePath, blob: loaded), let data = filesImageData(from: loaded) {
-        ADEImageCache.shared.store(data, for: imageCacheKey)
-      }
-      await loadHistoryAndMetadata(from: loaded, preservesVisibleHistory: preservesVisibleHistory)
-      if refreshDiff {
-        await loadDiff()
-      }
-      errorMessage = nil
-    } catch {
-      guard cachedImageBlob == nil else {
-        errorMessage = error.localizedDescription
-        return
-      }
-      errorMessage = error.localizedDescription
-    }
-  }
-
-  @MainActor
-  func loadHistoryAndMetadata(from blob: SyncFileBlob, preservesVisibleHistory: Bool = false) async {
-    let shouldPreserveHistory = preservesVisibleHistory && hasLoadedHistory
-    if !shouldPreserveHistory {
-      hasLoadedHistory = false
-      historyErrorMessage = nil
-      historyEntries = []
-    }
-
-    var nextEntries: [GitFileHistoryEntry] = []
-    var nextErrorMessage: String?
-    if let laneId = workspace.laneId {
-      do {
-        nextEntries = try await syncService.fetchFileHistory(workspaceId: workspace.id, laneId: laneId, path: relativePath, limit: 10)
-      } catch {
-        nextErrorMessage = error.localizedDescription
-      }
-    }
-
-    if nextErrorMessage == nil || !shouldPreserveHistory {
-      historyEntries = nextEntries
-      historyErrorMessage = nextErrorMessage
-    }
-
-    let latest = (nextErrorMessage == nil ? nextEntries.first : nil) ?? historyEntries.first
-    metadata = FilesFileMetadata(
-      sizeText: formattedFileSize(blob.size),
-      languageLabel: fileKindLabel(for: blob),
-      lastCommitTitle: latest?.subject,
-      lastCommitDateText: relativeDateDescription(from: latest?.authoredAt)
-    )
-    hasLoadedHistory = true
-  }
-
-  @MainActor
-  func loadDiff() async {
-    guard let laneId = workspace.laneId else {
-      clearDiffState()
-      diffErrorMessage = nil
-      hasLoadedDiff = true
-      return
-    }
-    hasLoadedDiff = false
-    do {
-      let loaded = try await syncService.fetchFileDiff(workspaceId: workspace.id, laneId: laneId, path: relativePath, mode: diffMode.rawValue)
-      diffRenderState = FilesDiffRenderState(diff: loaded)
-      diffErrorMessage = nil
-    } catch {
-      clearDiffState()
-      diffErrorMessage = error.localizedDescription
-    }
-    hasLoadedDiff = true
-  }
-
-  @MainActor
-  private func clearDiffState() {
-    diffRenderState = nil
-  }
-
-}
-
 // MARK: - Viewer chrome
 
 extension EnvironmentValues {
@@ -160,9 +29,16 @@ struct FilesDuoEditorChrome {
   /// changes, ⋯) move into its header capsule so they don't merge into the
   /// right group's bar.
   var declaresToolbar = true
+  /// The second group, which keeps its own place in the file.
+  var isSide = false
+
+  /// What the viewer draws of all this: which controls are there.
+  var slots: [Bool] {
+    [onOpenToSide != nil, onCloseGroup != nil, onToggleTree != nil, treeVisible, runsUnderRail, declaresToolbar, isSide]
+  }
 }
 
-extension FilesDetailScreen {
+extension FilesDetailPage {
   /// The Changes toggle stays in its slot (the edge bar does not restore a
   /// removed item); greyed, its name says why.
   var changesButtonTitle: String {
@@ -193,7 +69,7 @@ extension FilesDetailScreen {
         GlassEffectContainer(spacing: 8) {
           HStack(spacing: 4) {
             Button {
-              mode = mode == .diff ? .preview : .diff
+              model.mode = mode == .diff ? .preview : .diff
             } label: {
               Image(systemName: mode == .diff ? "plusminus.circle.fill" : "plusminus.circle")
                 .frame(width: 34, height: 34)
@@ -345,7 +221,7 @@ extension FilesDetailScreen {
     if !changesInMenu(chrome) {
       ToolbarItem(placement: .primaryAction) {
         Button {
-          mode = mode == .diff ? .preview : .diff
+          model.mode = mode == .diff ? .preview : .diff
         } label: {
           Label(changesButtonTitle, systemImage: mode == .diff ? "plusminus.circle.fill" : "plusminus.circle")
         }
@@ -374,14 +250,14 @@ extension FilesDetailScreen {
       if changesInMenu(chrome) {
         Toggle(isOn: Binding(
           get: { mode == .diff },
-          set: { mode = $0 ? .diff : .preview }
+          set: { model.mode = $0 ? .diff : .preview }
         )) {
           Label(changesButtonTitle, systemImage: "plusminus.circle")
         }
         .disabled(editorModes.count < 2)
       }
       if mode == .preview, isMarkdownFile {
-        Picker("Markdown", selection: $markdownViewMode) {
+        Picker("Markdown", selection: $model.markdownViewMode) {
           ForEach(FilesMarkdownViewMode.allCases) { option in
             Label(option.title, systemImage: option.systemImage).tag(option)
           }
@@ -390,13 +266,13 @@ extension FilesDetailScreen {
       if let blob, showsCodeLayoutControl(blob: blob) {
         Toggle(isOn: Binding(
           get: { codeLayoutMode == .wrap },
-          set: { codeLayoutMode = $0 ? .wrap : .scroll }
+          set: { model.codeLayoutMode = $0 ? .wrap : .scroll }
         )) {
           Label("Wrap Lines", systemImage: "text.alignleft")
         }
       }
       if mode == .diff, workspace.laneId != nil {
-        Picker("Compare", selection: $diffMode) {
+        Picker("Compare", selection: $model.diffMode) {
           ForEach(FilesDiffMode.allCases) { option in
             Label(option.title, systemImage: option.systemImage).tag(option)
           }
@@ -439,7 +315,7 @@ extension FilesDetailScreen {
   func exportAndShareFile() async {
     guard !isExportingFile else { return }
     isExportingFile = true
-    errorMessage = nil
+    model.errorMessage = nil
     defer {
       isExportingFile = false
       exportTask = nil
@@ -459,7 +335,7 @@ extension FilesDetailScreen {
     } catch {
       if Task.isCancelled { return }
       // Fallback for older hosts without readFileRange when full text is already loaded.
-      if let blob, !blob.isBinary, blob.isPartial != true, blob.contentOmitted != true {
+      if model.hasReadFile, let blob, !blob.isBinary, blob.isPartial != true, blob.contentOmitted != true {
         let name = SyncService.sanitizeExportFileName(relativePath)
         let tempDir = FileManager.default.temporaryDirectory
           .appendingPathComponent("daex-file-export-\(UUID().uuidString)", isDirectory: true)
@@ -478,7 +354,7 @@ extension FilesDetailScreen {
           try? FileManager.default.removeItem(at: tempDir)
         }
       }
-      errorMessage = error.localizedDescription
+      model.errorMessage = error.localizedDescription
     }
   }
 

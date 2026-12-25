@@ -66,10 +66,15 @@ actor FrameCapture {
 
     func start(deviceUDID: String, onFrame: @escaping @Sendable (CVPixelBuffer, CMTime, UInt32?) -> Void) throws {
         self.onFrame = onFrame
-        let io = try deviceIO(deviceUDID)
-        self.ioClient = io
-        try wireUpFramebuffer()
-        startIdleTimer()
+        do {
+            let io = try deviceIO(deviceUDID)
+            self.ioClient = io
+            try wireUpFramebuffer()
+            startIdleTimer()
+        } catch {
+            stop()
+            throw error
+        }
     }
 
     /// Re-emit the live framebuffer immediately so a newly attached reader or
@@ -80,21 +85,22 @@ actor FrameCapture {
     }
 
     private func deviceIO(_ deviceUDID: String) throws -> NSObject {
+        try autoreleasepool {
+            SimFrameworks.load()
+            guard let device = Self.findSimDevice(udid: deviceUDID) else {
+                throw makeError(1, "Device \(deviceUDID) not found")
+            }
 
-        SimFrameworks.load()
-        guard let device = Self.findSimDevice(udid: deviceUDID) else {
-            throw makeError(1, "Device \(deviceUDID) not found")
-        }
+            let state = device.value(forKey: "stateString") as? String ?? "unknown"
+            guard state == "Booted" else {
+                throw makeError(2, "Device not booted (state: \(state))")
+            }
 
-        let state = device.value(forKey: "stateString") as? String ?? "unknown"
-        guard state == "Booted" else {
-            throw makeError(2, "Device not booted (state: \(state))")
+            guard let io = device.perform(NSSelectorFromString("io"))?.takeUnretainedValue() as? NSObject else {
+                throw makeError(3, "Failed to get device IO")
+            }
+            return io
         }
-
-        guard let io = device.perform(NSSelectorFromString("io"))?.takeUnretainedValue() as? NSObject else {
-            throw makeError(3, "Failed to get device IO")
-        }
-        return io
     }
 
     private var stillPreparedUdid: String?
@@ -147,63 +153,67 @@ actor FrameCapture {
     /// Masks out the top status-bar band (~6% of height) so clock/battery ticks
     /// never trigger false-positive `observed` effects or bust unchanged-frame caches.
     func frameStamp() -> FrameStamp? {
-        guard let descriptor = pickBestDescriptor(),
-              let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
-        else { return nil }
-        let surface = unsafeBitCast(raw, to: IOSurface.self)
-        let id = IOSurfaceGetID(surface)
-        let seed = IOSurfaceGetSeed(surface)
-        let activeScreen = Self.screenID(of: descriptor)
-        if let fingerprint,
-           fingerprint.surface == id,
-           fingerprint.seed == seed,
-           fingerprint.revision == revision,
-           fingerprint.screenID == activeScreen {
+        autoreleasepool {
+            guard let descriptor = pickBestDescriptor(),
+                  let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
+            else { return nil }
+            let surface = unsafeBitCast(raw, to: IOSurface.self)
+            let id = IOSurfaceGetID(surface)
+            let seed = IOSurfaceGetSeed(surface)
+            let activeScreen = Self.screenID(of: descriptor)
+            if let fingerprint,
+               fingerprint.surface == id,
+               fingerprint.seed == seed,
+               fingerprint.revision == revision,
+               fingerprint.screenID == activeScreen {
+                return fingerprint
+            }
+            guard IOSurfaceLock(surface, .readOnly, nil) == 0 else { return nil }
+            defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+            let width = IOSurfaceGetWidth(surface)
+            let height = IOSurfaceGetHeight(surface)
+            let bytesPerRow = IOSurfaceGetBytesPerRow(surface)
+            let size = height * bytesPerRow
+            guard size > 0, size <= IOSurfaceGetAllocSize(surface),
+                  let digest = FrameHashMask.hashBGRA(
+                      baseAddress: IOSurfaceGetBaseAddress(surface),
+                      width: width,
+                      height: height,
+                      bytesPerRow: bytesPerRow,
+                      maskStatusBar: true
+                  ) else { return nil }
+            if lastContentKey?.hash != digest
+                || lastContentKey?.width != width
+                || lastContentKey?.height != height
+                || lastContentKey?.screenID != activeScreen {
+                frameSeq &+= 1
+                lastContentKey = (digest, width, height, activeScreen)
+            } else if frameSeq == 0 {
+                frameSeq = 1
+            }
+            fingerprint = FrameStamp(
+                surface: id,
+                seed: seed,
+                revision: revision,
+                frameSeq: frameSeq,
+                hash: digest,
+                width: width,
+                height: height,
+                screenID: activeScreen
+            )
             return fingerprint
         }
-        guard IOSurfaceLock(surface, .readOnly, nil) == 0 else { return nil }
-        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
-        let width = IOSurfaceGetWidth(surface)
-        let height = IOSurfaceGetHeight(surface)
-        let bytesPerRow = IOSurfaceGetBytesPerRow(surface)
-        let size = height * bytesPerRow
-        guard size > 0, size <= IOSurfaceGetAllocSize(surface),
-              let digest = FrameHashMask.hashBGRA(
-                  baseAddress: IOSurfaceGetBaseAddress(surface),
-                  width: width,
-                  height: height,
-                  bytesPerRow: bytesPerRow,
-                  maskStatusBar: true
-              ) else { return nil }
-        if lastContentKey?.hash != digest
-            || lastContentKey?.width != width
-            || lastContentKey?.height != height
-            || lastContentKey?.screenID != activeScreen {
-            frameSeq &+= 1
-            lastContentKey = (digest, width, height, activeScreen)
-        } else if frameSeq == 0 {
-            frameSeq = 1
-        }
-        fingerprint = FrameStamp(
-            surface: id,
-            seed: seed,
-            revision: revision,
-            frameSeq: frameSeq,
-            hash: digest,
-            width: width,
-            height: height,
-            screenID: activeScreen
-        )
-        return fingerprint
     }
 
     private func prepareStill(udid: String, screenID: UInt32?) throws {
-        preferredScreenID = screenID
-        let io = try deviceIO(udid)
-        ioClient = io
-        io.perform(NSSelectorFromString("updateIOPorts"))
-        descriptors = try findFramebufferDescriptors(io: io)
-        if pickBestDescriptor() == nil { try wireUpFramebuffer() }
+        try autoreleasepool {
+            preferredScreenID = screenID
+            let io = try deviceIO(udid)
+            ioClient = io
+            io.perform(NSSelectorFromString("updateIOPorts"))
+            descriptors = try findFramebufferDescriptors(io: io)
+            if pickBestDescriptor() == nil { try wireUpFramebuffer() }
+        }
     }
 
     /// Persistent IOSurface snapshot with unchanged-frame short-circuit.
@@ -227,30 +237,32 @@ actor FrameCapture {
             preferredScreenID = screenID
         }
         func readCurrent() throws -> SnapshotResult {
-            guard let stamp = frameStamp(),
-                  screenID == nil || stamp.screenID == screenID else {
-                throw makeError(9, "No active framebuffer surface")
+            try autoreleasepool {
+                guard let stamp = frameStamp(),
+                      screenID == nil || stamp.screenID == screenID else {
+                    throw makeError(9, "No active framebuffer surface")
+                }
+                if let wantedHash = ifUnchangedHash, wantedHash == stamp.hash {
+                    return .unchanged(stamp)
+                }
+                if ifUnchangedHash == nil, let wantedSeq = ifUnchangedSeq, wantedSeq > 0, wantedSeq == stamp.frameSeq {
+                    return .unchanged(stamp)
+                }
+                guard let descriptor = pickBestDescriptor(),
+                      screenID == nil || Self.screenID(of: descriptor) == screenID,
+                      let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
+                else { throw makeError(9, "No active framebuffer surface") }
+                let surface = unsafeBitCast(raw, to: IOSurface.self)
+                var source: Unmanaged<CVPixelBuffer>?
+                var image: CGImage?
+                guard CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, nil, &source) == kCVReturnSuccess,
+                      let buffer = source?.takeRetainedValue(),
+                      CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                      let copy = photocopier.copy(buffer),
+                      VTCreateCGImageFromCVPixelBuffer(copy, options: nil, imageOut: &image) == noErr,
+                      let image else { throw makeError(10, "Could not copy the simulator framebuffer") }
+                return .image(image, stamp)
             }
-            if let wantedHash = ifUnchangedHash, wantedHash == stamp.hash {
-                return .unchanged(stamp)
-            }
-            if ifUnchangedHash == nil, let wantedSeq = ifUnchangedSeq, wantedSeq > 0, wantedSeq == stamp.frameSeq {
-                return .unchanged(stamp)
-            }
-            guard let descriptor = pickBestDescriptor(),
-                  screenID == nil || Self.screenID(of: descriptor) == screenID,
-                  let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
-            else { throw makeError(9, "No active framebuffer surface") }
-            let surface = unsafeBitCast(raw, to: IOSurface.self)
-            var source: Unmanaged<CVPixelBuffer>?
-            var image: CGImage?
-            guard CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, nil, &source) == kCVReturnSuccess,
-                  let buffer = source?.takeRetainedValue(),
-                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-                  let copy = photocopier.copy(buffer),
-                  VTCreateCGImageFromCVPixelBuffer(copy, options: nil, imageOut: &image) == noErr,
-                  let image else { throw makeError(10, "Could not copy the simulator framebuffer") }
-            return .image(image, stamp)
         }
         do {
             return try readCurrent()
@@ -283,46 +295,48 @@ actor FrameCapture {
     /// one is the primary up-front, so we listen on all of them and let
     /// `captureFrame()` pick whichever currently has the largest live surface.
     private func wireUpFramebuffer() throws {
-        guard let io = ioClient else {
-            throw makeError(3, "No IO client")
-        }
-
-        // Refresh ports — descriptors are created lazily.
-        io.perform(NSSelectorFromString("updateIOPorts"))
-
-        let candidates = try findFramebufferDescriptors(io: io)
-
-        // Tear down old callbacks.
-        let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
-        for oldDesc in descriptors {
-            if let uuid = callbackUUIDs[ObjectIdentifier(oldDesc)],
-               oldDesc.responds(to: unregSel) {
-                oldDesc.perform(unregSel, with: uuid)
+        try autoreleasepool {
+            guard let io = ioClient else {
+                throw makeError(3, "No IO client")
             }
-        }
-        callbackUUIDs.removeAll()
-        revision &+= 1
-        fingerprint = nil
-        lastSeeds.removeAll()
-        descriptors = candidates
 
-        // Registering screen callbacks is what causes SimulatorKit to wire the
-        // display pipeline to our client and populate `framebufferSurface`.
-        for desc in candidates {
-            try registerFrameCallbacks(desc: desc)
-        }
+            // Refresh ports — descriptors are created lazily.
+            io.perform(NSSelectorFromString("updateIOPorts"))
 
-        if let best = pickBestDescriptor() {
-            let surfSel = NSSelectorFromString("framebufferSurface")
-            if let surfObj = best.perform(surfSel)?.takeUnretainedValue() {
-                let surf = unsafeBitCast(surfObj, to: IOSurface.self)
-                capturedWidth = IOSurfaceGetWidth(surf)
-                capturedHeight = IOSurfaceGetHeight(surf)
-                print("[capture] Framebuffer: \(capturedWidth)x\(capturedHeight) (direct IOSurface, zero-copy)")
+            let candidates = try findFramebufferDescriptors(io: io)
+
+            // Tear down old callbacks.
+            let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
+            for oldDesc in descriptors {
+                if let uuid = callbackUUIDs[ObjectIdentifier(oldDesc)],
+                   oldDesc.responds(to: unregSel) {
+                    oldDesc.perform(unregSel, with: uuid)
+                }
             }
-        }
+            callbackUUIDs.removeAll()
+            revision &+= 1
+            fingerprint = nil
+            lastSeeds.removeAll()
+            descriptors = candidates
 
-        captureFrame()
+            // Registering screen callbacks is what causes SimulatorKit to wire the
+            // display pipeline to our client and populate `framebufferSurface`.
+            for desc in candidates {
+                try registerFrameCallbacks(desc: desc)
+            }
+
+            if let best = pickBestDescriptor() {
+                let surfSel = NSSelectorFromString("framebufferSurface")
+                if let surfObj = best.perform(surfSel)?.takeUnretainedValue() {
+                    let surf = unsafeBitCast(surfObj, to: IOSurface.self)
+                    capturedWidth = IOSurfaceGetWidth(surf)
+                    capturedHeight = IOSurfaceGetHeight(surf)
+                    print("[capture] Framebuffer: \(capturedWidth)x\(capturedHeight) (direct IOSurface, zero-copy)")
+                }
+            }
+
+            captureFrame()
+        }
     }
 
     private func findFramebufferDescriptors(io: NSObject) throws -> [NSObject] {
@@ -364,14 +378,16 @@ actor FrameCapture {
     /// ADE patch (foldables): one panel's framebuffer size, read without copying
     /// a frame. Nil while that panel has no live surface.
     func panelSize(screenID: UInt32) -> Dimensions? {
-        let surfSel = NSSelectorFromString("framebufferSurface")
-        for desc in descriptors where Self.screenID(of: desc) == screenID {
-            guard let surfObj = desc.perform(surfSel)?.takeUnretainedValue() else { continue }
-            let surf = unsafeBitCast(surfObj, to: IOSurface.self)
-            let size = Dimensions(width: IOSurfaceGetWidth(surf), height: IOSurfaceGetHeight(surf))
-            if size.width > 0, size.height > 0 { return size }
+        autoreleasepool {
+            let surfSel = NSSelectorFromString("framebufferSurface")
+            for desc in descriptors where Self.screenID(of: desc) == screenID {
+                guard let surfObj = desc.perform(surfSel)?.takeUnretainedValue() else { continue }
+                let surf = unsafeBitCast(surfObj, to: IOSurface.self)
+                let size = Dimensions(width: IOSurfaceGetWidth(surf), height: IOSurfaceGetHeight(surf))
+                if size.width > 0, size.height > 0 { return size }
+            }
+            return nil
         }
-        return nil
     }
 
     /// ADE patch (foldables): the SimScreen id behind a framebuffer descriptor,
@@ -423,8 +439,14 @@ actor FrameCapture {
         desc.registerScreenCallbacks(
             uuid: uuid,
             callbackQueue: queue,
-            frameCallback: { [self] in assumeIsolated { $0.captureFrame() } },
-            surfacesChangedCallback: { [self] in assumeIsolated { $0.captureFrame() } },
+            frameCallback: { [weak self] in
+                guard let self else { return }
+                self.assumeIsolated { $0.captureFrame() }
+            },
+            surfacesChangedCallback: { [weak self] in
+                guard let self else { return }
+                self.assumeIsolated { $0.captureFrame() }
+            },
             propertiesChangedCallback: {}
         )
     }
@@ -461,53 +483,55 @@ actor FrameCapture {
     // MARK: - Frame capture
 
     private func captureFrame(force: Bool = false) {
-        guard let desc = pickBestDescriptor() else { return }
+        autoreleasepool {
+            guard let desc = pickBestDescriptor() else { return }
 
-        let surfSel = NSSelectorFromString("framebufferSurface")
-        guard let surfObj = desc.perform(surfSel)?.takeUnretainedValue() else { return }
-        let surface = unsafeBitCast(surfObj, to: IOSurface.self)
+            let surfSel = NSSelectorFromString("framebufferSurface")
+            guard let surfObj = desc.perform(surfSel)?.takeUnretainedValue() else { return }
+            let surface = unsafeBitCast(surfObj, to: IOSurface.self)
 
-        // Seed-skip: when the simulator's framebuffer content hasn't changed,
-        // don't spend cycles re-encoding the same pixels back-to-back from the
-        // frame-callback path. BUT: we must still re-emit at the idle floor
-        // (~5 fps) so that downstream consumers keep seeing a live stream —
-        // see the `idleInterval` doc-comment for why that matters.
-        let key = ObjectIdentifier(desc)
-        let seed = IOSurfaceGetSeed(surface)
-        let seedChanged = lastSeeds[key] != seed
-        let surfaceID = IOSurfaceGetID(surface)
-        // Idle repeats do not invalidate a walk. A changed frame that
-        // later returns to the same pixels must still invalidate it.
-        if seedChanged || lastSurface != surfaceID {
-            revision &+= 1
-            lastSurface = surfaceID
-        } else if frameCount > 0, !force { return }
-        lastSeeds[key] = seed
+            // Seed-skip: when the simulator's framebuffer content hasn't changed,
+            // don't spend cycles re-encoding the same pixels back-to-back from the
+            // frame-callback path. BUT: we must still re-emit at the idle floor
+            // (~5 fps) so that downstream consumers keep seeing a live stream —
+            // see the `idleInterval` doc-comment for why that matters.
+            let key = ObjectIdentifier(desc)
+            let seed = IOSurfaceGetSeed(surface)
+            let seedChanged = lastSeeds[key] != seed
+            let surfaceID = IOSurfaceGetID(surface)
+            // Idle repeats do not invalidate a walk. A changed frame that
+            // later returns to the same pixels must still invalidate it.
+            if seedChanged || lastSurface != surfaceID {
+                revision &+= 1
+                lastSurface = surfaceID
+            } else if frameCount > 0, !force { return }
+            lastSeeds[key] = seed
 
-        let w = IOSurfaceGetWidth(surface)
-        let h = IOSurfaceGetHeight(surface)
-        guard w > 0, h > 0 else { return }
+            let w = IOSurfaceGetWidth(surface)
+            let h = IOSurfaceGetHeight(surface)
+            guard w > 0, h > 0 else { return }
 
-        if capturedWidth != w || capturedHeight != h {
-            capturedWidth = w
-            capturedHeight = h
-            print("[capture] Surface size changed: \(w)x\(h)")
+            if capturedWidth != w || capturedHeight != h {
+                capturedWidth = w
+                capturedHeight = h
+                print("[capture] Surface size changed: \(w)x\(h)")
+            }
+
+            var pixelBuffer: Unmanaged<CVPixelBuffer>?
+            let status = CVPixelBufferCreateWithIOSurface(
+                kCFAllocatorDefault, surface,
+                [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary,
+                &pixelBuffer
+            )
+            guard status == kCVReturnSuccess, let pb = pixelBuffer?.takeRetainedValue() else { return }
+
+            lastCaptureTime = .now
+            frameCount += 1
+            let timestamp = CMTime(value: CMTimeValue(frameCount), timescale: 60)
+            let frameScreenID = Self.screenID(of: desc)
+            guard let copy = photocopier.copy(pb) else { return }
+            onFrame?(copy, timestamp, frameScreenID)
         }
-
-        var pixelBuffer: Unmanaged<CVPixelBuffer>?
-        let status = CVPixelBufferCreateWithIOSurface(
-            kCFAllocatorDefault, surface,
-            [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary,
-            &pixelBuffer
-        )
-        guard status == kCVReturnSuccess, let pb = pixelBuffer?.takeRetainedValue() else { return }
-
-        lastCaptureTime = .now
-        frameCount += 1
-        let timestamp = CMTime(value: CMTimeValue(frameCount), timescale: 60)
-        let frameScreenID = Self.screenID(of: desc)
-        guard let copy = photocopier.copy(pb) else { return }
-        onFrame?(copy, timestamp, frameScreenID)
     }
 
     func getScreenSize() -> (width: Int, height: Int)? {
@@ -516,23 +540,41 @@ actor FrameCapture {
     }
 
     func stop() {
-        idleTimer?.cancel()
-        idleTimer = nil
+        autoreleasepool {
+            idleTimer?.cancel()
+            idleTimer = nil
+            onFrame = nil
 
-        let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
-        for desc in descriptors {
-            if let uuid = callbackUUIDs[ObjectIdentifier(desc)],
-               desc.responds(to: unregSel) {
-                desc.perform(unregSel, with: uuid)
+            let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
+            for desc in descriptors {
+                if let uuid = callbackUUIDs[ObjectIdentifier(desc)],
+                   desc.responds(to: unregSel) {
+                    desc.perform(unregSel, with: uuid)
+                }
             }
+            callbackUUIDs.removeAll()
+            descriptors.removeAll()
+            revision &+= 1
+            fingerprint = nil
+            lastSeeds.removeAll()
+            ioClient = nil
+            stillPreparedUdid = nil
+            photocopier.reset()
         }
-        callbackUUIDs.removeAll()
-        descriptors.removeAll()
-        revision &+= 1
-        fingerprint = nil
-        lastSeeds.removeAll()
-        ioClient = nil
-        stillPreparedUdid = nil
+    }
+
+    deinit {
+        autoreleasepool {
+            idleTimer?.cancel()
+            let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
+            for desc in descriptors {
+                if let uuid = callbackUUIDs[ObjectIdentifier(desc)],
+                   desc.responds(to: unregSel) {
+                    desc.perform(unregSel, with: uuid)
+                }
+            }
+            photocopier.reset()
+        }
     }
 
     // MARK: - Helpers

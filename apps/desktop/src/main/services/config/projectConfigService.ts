@@ -954,6 +954,9 @@ function coerceAutomationRule(value: unknown): ConfigAutomationRule | null {
     originRaw === "user" || originRaw === "cto" || originRaw === "chat-menu" ? originRaw : undefined;
   const scope = coerceAutomationRuleScope(value.scope);
   const originRequest = asString(value.originRequest)?.trim();
+  const savedByRaw = asString(value.savedBy)?.trim();
+  const savedBy: "person" | "agent" | undefined =
+    savedByRaw === "person" || savedByRaw === "agent" ? savedByRaw : undefined;
   const oneShot = asBool(value.oneShot);
   const maxRunsRaw = asNumber(value.maxRuns);
   const maxRuns = maxRunsRaw != null && Number.isFinite(maxRunsRaw) && maxRunsRaw >= 1 ? Math.floor(maxRunsRaw) : undefined;
@@ -1014,6 +1017,7 @@ function coerceAutomationRule(value: unknown): ConfigAutomationRule | null {
   if (origin != null) out.origin = origin;
   if (scope != null) out.scope = scope;
   if (originRequest) out.originRequest = originRequest;
+  if (savedBy != null) out.savedBy = savedBy;
   if (oneShot != null) out.oneShot = oneShot;
   if (maxRuns != null) out.maxRuns = maxRuns;
   if (mode != null) out.mode = mode;
@@ -2550,6 +2554,7 @@ function resolveEffectiveConfig(shared: ProjectConfigFile, local: ProjectConfigF
       origin: entry.origin ?? "user",
       ...(entry.scope ? { scope: entry.scope } : {}),
       ...(entry.originRequest?.trim() ? { originRequest: entry.originRequest.trim() } : {}),
+      ...(entry.savedBy === "person" || entry.savedBy === "agent" ? { savedBy: entry.savedBy } : {}),
       ...(entry.oneShot === true ? { oneShot: true } : {}),
       ...(typeof entry.maxRuns === "number" && entry.maxRuns >= 1 ? { maxRuns: Math.floor(entry.maxRuns) } : {}),
       triggers: triggers.map((trigger) => ({
@@ -3741,7 +3746,7 @@ export function createProjectConfigService({
     const keyed = withoutNewPlaintextKeys(candidateLocal);
     // A changed setting that follows the account goes there; the file keeps
     // the account's values, for when the person signs out.
-    const routing = accountLayer ? accountLayer.routeSave(keyed, readLocalFileConfig(), { fromFile: options.divert === false, chosen: options.chosen }) : { local: keyed, refused: [], commit: () => {} };
+    const routing = accountLayer ? accountLayer.routeSave(keyed, readLocalFileConfig(), { fromFile: options.divert === false, chosen: options.chosen }) : { local: keyed, refused: [], commit: () => {}, undo: undefined };
     if (routing.refused.length > 0) {
       // Writing only the file would look saved, but the account's value
       // wins on the next read. Fail the save so the person can try again.
@@ -3755,8 +3760,13 @@ export function createProjectConfigService({
 
     const localYaml = toCanonicalYaml(local);
 
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    writeFileAtomicSync(localPath, localYaml);
+    try {
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      writeFileAtomicSync(localPath, localYaml);
+    } catch (error) {
+      routing.undo?.();
+      throw error;
+    }
     cachedLocalFile = null;
     routing.commit();
 

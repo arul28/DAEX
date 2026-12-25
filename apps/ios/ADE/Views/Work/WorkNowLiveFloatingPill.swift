@@ -135,13 +135,13 @@ func workNowLiveSnapshot(
           chip: chip
         ))
       }
-    case .appControl(let appName, let live):
+    case .appControl(let live):
       activeTabs.insert(.appControl)
       if live {
         streams.append(WorkNowLiveStreamItem(
           id: chip.id,
           kind: .appControl(laneId: chip.remote?.laneId ?? ""),
-          title: appName.isEmpty ? "App Control" : appName,
+          title: chip.remote.map { "App Control · \($0.machineName)" } ?? "App Control",
           statusText: "Live",
           symbolName: "macwindow",
           isAgentActive: false,
@@ -338,38 +338,26 @@ struct WorkNowLiveFloatingPill: View {
   }
 }
 
-/// Isolated leaf container so `WorkChatSessionView` never subscribes to
-/// `WorkNowLivePillStore.objectWillChange`, yet the single horizontal composer
-/// pill row still appears when ONLY a live stream is active (no PR/ChatInfo pills).
-struct WorkComposerPillRowVisibilityHost<Content: View>: View {
-  @ObservedObject var store: WorkNowLivePillStore
-  let allowLivePill: Bool
-  let hasOtherRowContent: Bool
-  @ViewBuilder let content: (_ livePillVisible: Bool) -> Content
+/// "Draft stays here" in the pill row, while the chat is reconnecting or
+/// offline and the prompt box holds unsent words. It watches the draft itself,
+/// so typing does not redraw the chat.
+struct WorkComposerDraftKeptNotice: View {
+  @ObservedObject var draftRef: WorkComposerDraftRef
 
   var body: some View {
-    let showLive = allowLivePill && store.isPillVisible
-    if hasOtherRowContent || showLive {
-      content(showLive)
-    }
-  }
-}
-
-/// Companion leaf host for the floating jump-to-latest button so it hides when
-/// the composer pill row is already shown solely for a live stream pill (never
-/// rendering two jump buttons at once, without forcing `WorkChatSessionView`
-/// to subscribe to `WorkNowLivePillStore`).
-struct WorkComposerFloatingJumpOverlayHost<Content: View>: View {
-  @ObservedObject var store: WorkNowLivePillStore
-  let allowLivePill: Bool
-  let hasOtherRowContent: Bool
-  let jumpVisible: Bool
-  @ViewBuilder let content: () -> Content
-
-  var body: some View {
-    let pillRowVisible = hasOtherRowContent || (allowLivePill && store.isPillVisible)
-    if !pillRowVisible, jumpVisible {
-      content()
+    if draftRef.hasUnsentText {
+      Text("Draft stays here · send once reconnected")
+        .font(.caption2)
+        .foregroundStyle(ADEColor.textMuted)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .dynamicTypeSize(...workComposerMaxDynamicType)
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .workChatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .layoutPriority(1)
+        .transition(.opacity)
+        .accessibilityIdentifier("Work.Chat.Composer.DraftSavedHint")
     }
   }
 }

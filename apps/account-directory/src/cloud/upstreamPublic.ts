@@ -62,7 +62,7 @@ async function openTasks(request: Request, env: CloudEnv, now: number, waitUntil
 
 /** Tells the owner which projects ask to join, the new ones first: one email for all of them, and at most one in a day. */
 export async function tellOwnerAboutJoins(env: OwnerAlertEnv, now: number): Promise<void> {
-  const { results } = await env.DB.prepare("select repo, told_at from cloud_upstream_joins order by told_at is not null, asked_at limit 100").all<{ repo: string; told_at: number | null }>();
+  const { results } = await env.DB.prepare("select repo, told_at from cloud_upstream_joins where found_at is not null order by told_at is not null, asked_at limit 100").all<{ repo: string; told_at: number | null }>();
   const waiting = results ?? [];
   if (!waiting.some((row) => row.told_at == null) || await alertedSince(env, `${ALERT}:`, now - DAY)) return;
   const key = `${ALERT}:${now}`;

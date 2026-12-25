@@ -63,6 +63,7 @@ import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLO
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
 import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
+import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { checkPushForSecrets } from "./cloudPushSecretCheck";
 import { createCloudMacDriveCare } from "./cloudMacDriveCare";
 
@@ -958,6 +959,8 @@ describe("what another client's call counts as on a cloud computer", () => {
     ["a desktop leaves the Terminal pane open", "work_tools", "noteWatching", { tool: "terminal" }, null],
     ["an unnamed tool ping does not keep awake", "workTools", "noteWatching", {}, null],
     ["a phone polls the tools", "workTools", "getLaneState", {}, null],
+    ["a ChatGPT voice call is live", "chat", "getCodexRealtimeState", {}, "work"],
+    ["a scout's voice call hangs up", "bots", "call", { method: "chat.stopCodexRealtime" }, null],
   ])("%s", (_name, domain, action, args, kind) => {
     expect(cloudRemoteUseKind(domain, action, args)).toBe(kind);
   });
@@ -2311,33 +2314,35 @@ describe("cloud prepare-stop before a delete", () => {
   });
 
   /** One project runtime; `busy` turns are still running when the prepare reads it. */
-  function runtimeWith(args: { busy: () => number; onInterrupt?: () => void }) {
+  function runtimeWith(args: { busy: () => number; waiting?: boolean; onInterrupt?: () => void }) {
     return {
       agentChatService: {
-        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void }) => {
-          options?.onStopping?.("chat-1");
+        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void; keepWaitingOnPerson?: (sessionId: string) => void }) => {
+          if (args.waiting && options?.keepWaitingOnPerson) options.keepWaitingOnPerson("chat-2");
+          else options?.onStopping?.(args.waiting ? "chat-2" : "chat-1");
           args.onInterrupt?.();
           return 1;
         },
-        listBusyFacts: () => Array.from({ length: args.busy() }, () => ({ waitingOnPerson: false, lastActivityAt: 0 })),
+        listBusyFacts: () => Array.from({ length: args.busy() }, () => ({ waitingOnPerson: args.waiting === true, lastActivityAt: 0 })),
       },
       ptyService: { interruptAgentClis: () => 0 },
     } as never;
   }
 
   // The person's Sleep freezes the same way, so the lanes' backups it saves are all the computer's work when it rests.
-  it.each<[string, { forDelete: boolean; forSleep?: boolean; busy: () => number; timeoutMs: number; saveEndsAfterFreeze?: boolean }, boolean]>([
+  it.each<[string, { forDelete: boolean; forSleep?: boolean; busy: () => number; waiting?: boolean; timeoutMs: number; saveEndsAfterFreeze?: boolean }, boolean]>([
     ["confirmed for a delete: frozen until the delete", { forDelete: true, busy: () => 0, timeoutMs: 40_000 }, true],
     // Work could start once the freeze ran out, so the backups saved before that aren't all its work.
     ["a Sleep whose rest save ends after its freeze ran out: not frozen", { forDelete: false, forSleep: true, busy: () => 0, timeoutMs: 40_000, saveEndsAfterFreeze: true }, false],
     ["a turn still runs at the deadline: the server keeps it, so no freeze", { forDelete: true, busy: () => 1, timeoutMs: 1_000 }, false],
     ["confirmed for the person's Sleep: frozen until it sleeps", { forDelete: false, forSleep: true, busy: () => 0, timeoutMs: 40_000 }, true],
     ["a Sleep whose turn still runs at the deadline: no freeze, so it rests not saved", { forDelete: false, forSleep: true, busy: () => 1, timeoutMs: 1_000 }, false],
+    ["a Sleep with an open question: it stays open, so its backups never count as complete", { forDelete: false, forSleep: true, busy: () => 1, waiting: true, timeoutMs: 40_000 }, true],
     ["neither (the 0-hours stop): no freeze", { forDelete: false, busy: () => 0, timeoutMs: 40_000 }, false],
   ])("%s", async (_label, input, frozen) => {
     let refusedDuringPrepare: string | null = null;
     const result = await prepareCloudComputerToStop({
-      runtimes: [runtimeWith({ busy: input.busy, onInterrupt: () => { refusedDuringPrepare = cloudDeleteFreezeRefusal(); } })],
+      runtimes: [runtimeWith({ busy: input.busy, waiting: input.waiting, onInterrupt: () => { refusedDuringPrepare = cloudDeleteFreezeRefusal(); } })],
       timeoutMs: input.timeoutMs,
       forDelete: input.forDelete,
       forSleep: input.forSleep,
@@ -2346,19 +2351,20 @@ describe("cloud prepare-stop before a delete", () => {
           const late = Date.now() + input.timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS + 1;
           vi.spyOn(Date, "now").mockReturnValue(late);
         }
-        return { sessions: 0, git: 0 };
+        return { sessions: 0, git: 0, backups: { state: "current" } as never };
       },
     });
     const sentence = input.forDelete ? CLOUD_COMPUTER_REMOVING_SENTENCE : input.forSleep ? CLOUD_COMPUTER_SLEEPING_SENTENCE : null;
 
     expect(result.frozen).toBe(frozen);
+    expect(input.waiting ? result.backups : null).toBeNull();
     // From the start of the prepare, so nothing starts between the interrupts and the save.
     expect(refusedDuringPrepare).toBe(sentence);
     expect(cloudDeleteFreezeRefusal()).toBe(frozen ? sentence : null);
     // A computer the server never deletes takes work again on its own.
     expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS + 1)).toBeNull();
-    // The stopped chat's saved row reads Stopped while the computer rests.
-    expect(cloudChatStoppedForRest("chat-1")).toBe(true);
+    // The stopped chat's saved row reads Stopped while the computer rests; a kept question's never does.
+    expect(cloudChatStoppedForRest(input.waiting ? "chat-2" : "chat-1")).toBe(!input.waiting);
   });
 
   it("a prepare that fails part way leaves nothing frozen", async () => {
@@ -2371,7 +2377,7 @@ describe("cloud prepare-stop before a delete", () => {
 
   // After a move the app deletes the computer on this answer, with no save in between.
   it("a move's last read refuses new work from before it until the delete, and only while the computer goes", async () => {
-    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, stashes: [], lanes: [] };
     let refusedDuringRead: string | null = null;
     const readWork = async () => {
       refusedDuringRead = cloudDeleteFreezeRefusal();
@@ -2429,6 +2435,12 @@ describe("cloud push-work tally reasons", () => {
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-push-work-"));
     repo("clean");
+    const left = repo("left");
+    git(left, "checkout", "-qb", "x");
+    fs.writeFileSync(path.join(left, "x.ts"), "export const x = 1;\n");
+    git(left, "add", "-A");
+    git(left, "commit", "-qm", "on no lane");
+    git(left, "checkout", "-q", "-");
     const { spawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
     spawnMock.mockImplementation(spawn);
   });
@@ -2441,8 +2453,9 @@ describe("cloud push-work tally reasons", () => {
     { id: "lane-1", name: "Fix login", branchRef: "ade/fix-login", laneType: "worktree", worktreePath: path.join(root, folder) },
   ];
   const calls: string[] = [];
-  const project = (fail: { fetch?: Error; commit?: Error; push?: Error }, folder?: string, secrets: Record<string, string> = {}) => async () =>
+  const project = (fail: { fetch?: Error; commit?: Error; push?: Error }, folder?: string, secrets: Record<string, string> = {}, main = "clean") => async () =>
     ({
+      projectRoot: path.join(root, main),
       laneService: {
         invalidateListCache() {},
         list: async () => lanes(folder),
@@ -2457,7 +2470,8 @@ describe("cloud push-work tally reasons", () => {
       projectSecretService: { valuesForProcess: () => secrets },
     }) as never;
 
-  it.each<[string, { fetch?: Error; commit?: Error; push?: Error }, string[]]>([
+  it.each<[string, { fetch?: Error; commit?: Error; push?: Error }, string[], string?]>([
+    ["a branch no lane names is named and never pushed", {}, ["main:clean:-", "lane-1:pushed:-", "x:unpushed:-"], "left"],
     [
       "GitHub says the repository is gone at the fetch",
       { fetch: new Error("remote: Repository not found.\nfatal: repository 'https://x-access-token:t@github.com/o/r.git/' not found") },
@@ -2502,10 +2516,10 @@ describe("cloud push-work tally reasons", () => {
       { push: new Error(" ! [rejected] ade/fix-login -> ade/fix-login (fetch first)") },
       ["main:clean:-", "lane-1:failed:-"],
     ],
-  ])("%s", async (_label, fail, expected) => {
-    const tally = await pushCloudComputerWork({ projects: [project(fail)] });
+  ])("%s", async (_label, fail, expected, main) => {
+    const tally = await pushCloudComputerWork({ projects: [project(fail, undefined, undefined, main)] });
 
-    expect(tally.lanes.map((lane) => `${lane.laneId}:${lane.state}:${lane.reason ?? "-"}`)).toEqual(expected);
+    expect(tally.lanes.map((lane) => `${lane.laneId === unownedBranchId(path.join(root, "left"), "x") ? lane.branchRef : lane.laneId}:${lane.state}:${lane.reason ?? "-"}`)).toEqual(expected);
   });
 
   it("a lane whose changes hold one of the project's secrets is neither committed nor pushed, and its index is left as it was", async () => {
@@ -2821,23 +2835,16 @@ describe("prWatchRestWakeAfterMs", () => {
   });
 });
 
-describe("macOS PTY foreground detection (parseDarwinPsOutput / readDarwinPtyForeground)", () => {
-  it("detects an idle macOS shell at prompt vs a foreground running command so Cloud Macs can sleep", () => {
-    const idleSnap = parseDarwinPsOutput([
-      "  100     1   100   100 Ss   -zsh",
-      "  101   100   101   100 Z    (sleep)",
-    ].join("\n"));
-    expect(readDarwinPtyForeground(100, idleSnap)).toEqual({ atPrompt: true, name: null, args: null });
-
-    const busySnap = parseDarwinPsOutput([
-      "  200     1   200   205 Ss   /bin/zsh",
-      "  205   200   205   205 S+   /usr/bin/env xcodebuild test",
-    ].join("\n"));
-    expect(readDarwinPtyForeground(200, busySnap)).toEqual({
-      atPrompt: false,
-      name: "env",
-      args: ["/usr/bin/env", "xcodebuild", "test"],
-    });
+describe("what a terminal runs (macOS `ps`), for the sleep of a cloud computer", () => {
+  it.each([
+    ["a shell at its prompt", ["100 1 100 100 Ss -zsh", "101 100 101 100 Z (sleep)"], { atPrompt: true, name: null, args: null }],
+    ["a typed command", ["100 1 100 105 Ss /bin/zsh", "105 100 105 105 S+ /usr/bin/env xcodebuild test"], { atPrompt: false, name: "env", args: ["/usr/bin/env", "xcodebuild", "test"] }],
+    // `daex shell start --machine cloud -- npm test`: the terminal's own process, in the foreground like a prompt.
+    ["one command, for a chat on another computer", ["100 1 100 100 Ss+ /bin/bash --noprofile --norc -c npm test", "105 100 100 100 S+ npm test"], { atPrompt: false, name: "npm", args: ["npm", "test"] }],
+    ["a script", ["100 1 100 100 Ss+ bash build.sh", "105 100 100 100 S+ make"], { atPrompt: false, name: "make", args: ["make"] }],
+    ["one command its shell gave way to", ["100 1 100 100 Ss+ node build.js"], { atPrompt: false, name: "node", args: ["node", "build.js"] }],
+  ])("%s", (_label, ps, answer) => {
+    expect(readDarwinPtyForeground(100, parseDarwinPsOutput(ps.join("\n")))).toEqual(answer);
   });
 });
 

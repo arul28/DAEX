@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { readChatTranscriptEventsSince, readFileBackedChatSnapshot, readSubscribedTranscriptHistoryPage } from "./syncChatTranscriptReads";
@@ -100,6 +101,14 @@ describe("readChatEventsAfterSequence", () => {
     expect(current).toEqual({ status: "ok", events: [], maxSequence: 2 });
   });
 
+  it("reads an old chat that is stored compressed", async () => {
+    fs.writeFileSync(`${file}.gz`, gzipSync([text(1), text(2)].join("")));
+    const args = { transcriptPath: file, sessionId: SESSION };
+    expect(await readChatEventsAfterSequence({ ...args, sinceSequence: 1 }))
+      .toMatchObject({ status: "ok", events: [{ sequence: 2 }], maxSequence: 2 });
+    expect((await readTurnAlignedTranscriptTail({ ...args, maxBytes: 4096 })).events.map((event) => event.sequence)).toEqual([1, 2]);
+  });
+
   it("reports a gap when the missed span exceeds the cap", async () => {
     const lines = [text(1)];
     for (let sequence = 2; sequence <= 200; sequence += 1) lines.push(text(sequence, 1_000));
@@ -194,6 +203,33 @@ describe("readTurnAlignedTranscriptTail", () => {
     const tail = await readTurnAlignedTranscriptTail({ transcriptPath: file, sessionId: SESSION, maxBytes: 1_024 });
     expect(tail.events.map((event) => event.sequence)).toEqual([3]);
     expect(tail.tailStartOffset).toBe(Buffer.byteLength(lines[0]! + lines[1]!));
+    expect(tail.truncated).toBe(true);
+  });
+
+  it("leaves a card from before the bytes it read out of the snapshot for a phone that would save it as its oldest row", async () => {
+    const card = row(1, { type: "approval_request", itemId: "far-open", kind: "command", description: "Approve deploy" });
+    fs.writeFileSync(file, [card, ...Array.from({ length: 200 }, (_, index) => text(index + 2, 1_000))].join(""));
+    const args = { transcriptPath: file, sessionId: SESSION, maxBytes: 1_024 };
+    expect((await readTurnAlignedTranscriptTail(args)).pinnedEvents.map((event) => event.sequence)).toEqual([1]);
+    expect((await readTurnAlignedTranscriptTail({ ...args, omitOlderPinnedEvents: true })).pinnedEvents).toEqual([]);
+    // A card inside the bytes read comes with every row after it.
+    const near = row(202, { type: "approval_request", itemId: "near-open", kind: "command", description: "Approve deploy" });
+    fs.appendFileSync(file, [near, ...Array.from({ length: 10 }, (_, index) => text(index + 203, 1_000))].join(""));
+    const reaching = await readTurnAlignedTranscriptTail({ ...args, omitOlderPinnedEvents: true });
+    expect(reaching.pinnedEvents).toEqual([]);
+    expect(reaching.events.map((event) => event.sequence)).toEqual(Array.from({ length: 11 }, (_, index) => index + 202));
+  });
+
+  it("pins an unresolved approval sitting further back than 2x maxBytes and drops it once resolved in the tail", async () => {
+    const unresolved = row(1, { type: "approval_request", itemId: "far-open", kind: "command", description: "Approve deploy" });
+    const laterResolved = row(2, { type: "approval_request", itemId: "far-closed", kind: "command", description: "Old check" });
+    const filler = Array.from({ length: 18 }, (_, index) => text(index + 3, 250));
+    const receipt = row(21, { type: "pending_input_resolved", itemId: "far-closed", resolution: "accepted" });
+    fs.writeFileSync(file, [unresolved, laterResolved, ...filler, receipt].join(""));
+
+    const tail = await readTurnAlignedTranscriptTail({ transcriptPath: file, sessionId: SESSION, maxBytes: 1_024 });
+    expect(tail.pinnedEvents.map((event) => event.sequence)).toEqual([1]);
+    expect(tail.events.some((event) => event.sequence === 1)).toBe(false);
     expect(tail.truncated).toBe(true);
   });
 });

@@ -33,16 +33,20 @@ import {
 import { findRevocation } from "./killSwitch";
 import { evaluateAutoBrake } from "./rolloutGuard";
 import {
+  getAccountInstallTiming,
   getAccountRing,
+  normalizeInstallTiming,
   resolveEffectiveAccountTrack,
   resolveRingEntry,
   resolveRingTracks,
+  setAccountInstallTiming,
   setAccountUpdateTrack,
   type RingResolution,
 } from "./rolloutRings";
 import {
   ALL_PLATFORMS,
   DEFAULT_RING_NAME,
+  INSTALL_TIMINGS,
   absolutizeElectronBuilderYml,
   defaultFeedFileSpecFor,
   extractVersionFromJson,
@@ -747,10 +751,11 @@ async function handlePolicyRequest(
     if (!auth.ok) return auth.response;
 
     const now = options.now ?? Date.now();
-    const [accountTrack, ringName] = await Promise.all([
+    const [accountTrack, installTiming, ringName] = await Promise.all([
       resolveEffectiveAccountTrack(env.DB, auth.userId, {
         fallbackTrack: options.resolveFallbackTrack ? () => options.resolveFallbackTrack!(auth.userId, now) : undefined,
       }),
+      getAccountInstallTiming(env.DB, auth.userId),
       getAccountRing(env.DB, auth.userId, appId),
     ]);
     const { stable: stableResolution, beta: betaResolution, revokedList } = await resolveRingTracks(env.DB, {
@@ -775,6 +780,8 @@ async function handlePolicyRequest(
       track: accountTrack.track,
       trackSource: accountTrack.source,
       trackUpdatedAt: accountTrack.updatedAt,
+      installTiming: installTiming?.installTiming ?? null,
+      installTimingUpdatedAt: installTiming?.updatedAt ?? null,
       ring: ringName,
       halted: activeTarget.halted,
       haltReason: activeTarget.haltReason,
@@ -810,6 +817,24 @@ async function handleSetTrackRequest(
     const saved = await setAccountUpdateTrack(env.DB, auth.userId, track, now);
     options.onControlEvent?.(auth.userId, { action: "track_changed", track: saved.track }, saved.track, now);
     return json({ ok: true, track: saved.track, updatedAt: saved.updatedAt });
+  };
+  return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
+}
+
+async function handleSetInstallTimingRequest(
+  request: Request,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  const inner = async (): Promise<Response> => {
+    if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
+    const auth = await authenticateRequired(request, env);
+    if (!auth.ok) return auth.response;
+    const installTiming = normalizeInstallTiming((await readJson(request))?.installTiming);
+    if (!installTiming) return fail("bad_request", `installTiming must be one of: ${INSTALL_TIMINGS.join(", ")}.`, 400);
+    const saved = await setAccountInstallTiming(env.DB, auth.userId, installTiming, options.now ?? Date.now());
+    return json({ ok: true, installTiming: saved.installTiming, updatedAt: saved.updatedAt });
   };
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
 }
@@ -939,6 +964,9 @@ export async function handleUpdatesRequest(
   }
   if (section === "track" && third === undefined) {
     return handleSetTrackRequest(request, env, corsOrigin, options);
+  }
+  if (section === "install-timing" && third === undefined) {
+    return handleSetInstallTimingRequest(request, env, corsOrigin, options);
   }
   if (section === "health" && third === undefined) {
     return handleHealthReportRequest(request, env, corsOrigin, options);

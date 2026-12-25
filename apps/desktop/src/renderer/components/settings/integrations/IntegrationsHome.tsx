@@ -446,6 +446,9 @@ export function IntegrationsHome({
     () => allRows.filter((row) => row.statusKind !== "idle" && row.statusKind !== "unavailable"),
     [allRows],
   );
+  // The tab lists every app that is set up; only the ones that answer count as connected.
+  const readyCount = connectedRows.filter((row) => row.statusKind === "connected" || row.statusKind === "on").length;
+  const attentionCount = connectedRows.filter((row) => row.statusKind === "attention").length;
   const showHereFilter = Boolean(scopes.thisMachineKey) && (scopes.machines.length > 2 || connectedRows.length >= 6);
   const visibleConnectedRows = useMemo(
     () => (connectedFilter === "here" && showHereFilter ? connectedRows.filter((row) => row.activeHere) : connectedRows),
@@ -520,7 +523,10 @@ export function IntegrationsHome({
               {connectedPreview.map((item) => <span key={item.key}><RowIcon icon={item.icon} size={24} /></span>)}
             </span>
           ) : null}
-          <span>{connectedRows.length} connected</span>
+          <span>
+            {readyCount} connected
+            {attentionCount > 0 ? <span className="ade-ca-attention">, {attentionCount} {attentionCount === 1 ? "needs" : "need"} you</span> : null}
+          </span>
         </button>
       </div>
 

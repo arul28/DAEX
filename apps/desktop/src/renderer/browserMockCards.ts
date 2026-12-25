@@ -1,3 +1,4 @@
+import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
 import { AGENT_CARD_METADATA_KEY, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
 import { COMPOSIO_CONNECT_METADATA_KEY, CONNECTION_APPROVAL_METADATA_KEY } from "../shared/composioConnections";
@@ -17,7 +18,7 @@ const connect = (provider: string, more: Record<string, unknown> = {}) => ({
 const cloud = (os: string, question: string, specsLine: string, confirmLabel: string, more: Record<string, unknown> = {}) => ({
   metadata: { [CLOUD_LANE_APPROVAL_METADATA_KEY]: {
     v: 1, os, question, specsLine, confirmLabel,
-    alwaysAllowNote: os === "linux" ? "Macs and iPhone still ask. Limits still apply." : "Uses credits every time. Limits still apply.",
+    alwaysAllowNote: os === "linux" ? "Macs and iPhone still ask." : "Uses credits every time.",
     alwaysAllowOptions: [
       option("Release Scout", "always_agent", { hint: "On all machines" }),
       option("Any agent in acme/web", "always_project", { hint: "On all machines" }),
@@ -25,6 +26,20 @@ const cloud = (os: string, question: string, specsLine: string, confirmLabel: st
     ],
     ...more,
   } },
+});
+
+/** A cloud lane's delete, as `cloudLaneVerbs.ts` asks it. Raise two or more for the line of waiting cards. */
+const cloudDelete = (lane: string, chats: string, work = "All its work is on GitHub.") => ({
+  request: { source: "claude", title: `Delete lane "${lane}"`, description: `Delete ${lane}?` },
+  metadata: { [ADE_CLOUD_APPROVAL_METADATA_KEY]: true },
+  questions: [{
+    id: "decision", header: "DAEX Cloud", question: `Delete ${lane}?`, allowsFreeform: false,
+    impact: work,
+    options: [
+      option("Delete lane", "yes", { description: `Its computer, files and ${chats} go for good. Its branch on GitHub stays.` }),
+      option("Keep for later", "alternative", { description: "Pushes its work to GitHub and removes only the computer." }),
+    ],
+  }],
 });
 
 const action = (toolkitSlug: string, actionTitle: string, tier: "write" | "delete", fields: Record<string, string>) => ({
@@ -174,11 +189,15 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
+  "cloud-delete": cloudDelete("Checkout version check", "1 saved chat"),
+  "cloud-delete-2": cloudDelete("Beta 9 version check", "2 saved chats"),
+  "cloud-delete-3": cloudDelete("Search experiment", "4 saved chats", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed"),
+  "cloud-delete-4": cloudDelete("Old invoice import", "1 saved chat"),
   allow: { questions: [{ id: "ok", question: "Merge pull request 482 now?", allowsFreeform: false, impact: "All checks passed. It deploys to acme.dev right after.", options: [option("Merge it", "allow"), option("Not yet", "deny")] }] },
   publish: { metadata: { [PROJECT_PUBLISH_METADATA_KEY]: { reason: "So the tests can run on every change.", suggestedName: "launch-site", suggestedOwner: "acme", defaultPrivate: true, githubConnected: true, currentStorageKind: "daex" } } },
   "cloud-linux": cloud("linux", "Start a lane on DAEX Cloud?", "Small computer (2 CPU, 4 GB). Small computers never use your credits.", "Start it", { detailLine: "If this repository's setup needs more than 4 GB, DAEX uses Medium (it uses 1 credit an hour) instead." }),
   "cloud-mac": cloud("mac", "Start a lane on a DAEX Cloud Mac?", "6 CPU, 8 GB, 20 GB drive · 5 credits a minute · 4 with ads", "Start the Mac"),
-  "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "Your agents reached today's limit of 20 new computers a day.", alwaysAllowOptions: [] }),
+  "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "DAEX couldn't verify your DAEX Cloud credits right now, so it asked first.", alwaysAllowOptions: [] }),
   "app-connect": { metadata: { [COMPOSIO_CONNECT_METADATA_KEY]: { toolkitSlug: "slack", appName: "Slack", reason: "To post the release notes in #launch.", redirectUrl: "https://example.com/connect", connectionId: "mock" } } },
   "app-mail": appAction([action("gmail", "Send email", "write", {
     To: "sam@example.com",
@@ -251,19 +270,21 @@ export function installBrowserMockCards(raise: (kind: string, event: Record<stri
     }
     if (!card) return [...Object.keys(CARDS), ...Object.keys(HAND_OFFS)];
     const itemId = `mock-card-${kind}`;
+    const turnId = "mock-card-turn";
     if (at?.sessionId) {
-      // An agent asks in the middle of its turn, through its own tool.
-      raise(kind, { type: "status", turnStatus: "started", turnId: `${itemId}-turn` }, at.sessionId);
-      raise(kind, { type: "tool_call", tool: "AskUserQuestion", args: {}, turnId: `${itemId}-turn`, itemId: `${itemId}-tool` }, at.sessionId);
-      raise(kind, { type: "activity", activity: "tool_calling", detail: "AskUserQuestion", turnId: `${itemId}-turn` }, at.sessionId);
+      // An agent asks in the middle of its turn, through its own tool. One turn
+      // for every card, so a second one waits behind the first.
+      raise(kind, { type: "status", turnStatus: "started", turnId }, at.sessionId);
+      raise(kind, { type: "tool_call", tool: "AskUserQuestion", args: {}, turnId, itemId: `${itemId}-tool` }, at.sessionId);
+      raise(kind, { type: "activity", activity: "tool_calling", detail: "AskUserQuestion", turnId }, at.sessionId);
     }
     const questions = card.questions ?? [{ id: "decision", question: "Example card", allowsFreeform: false, options: [option("OK", "yes")] }];
     raise(kind, {
       type: "approval_request",
-      turnId: `${itemId}-turn`,
+      turnId,
       description: questions[0]!.question,
       detail: { request: {
-        requestId: itemId, itemId, turnId: `${itemId}-turn`, source: "ade", kind: "structured_question",
+        requestId: itemId, itemId, turnId, source: "ade", kind: "structured_question",
         title: null, description: null, blocking: true, allowsFreeform: true, canProceedWithoutAnswer: false,
         providerMetadata: card.metadata ?? {}, questions, ...card.request,
         ...(at?.source ? { source: at.source } : {}),

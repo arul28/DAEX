@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // One scout's page (desktop `BotPage`): the CTO's calm chat, as quiet as the
@@ -66,55 +67,139 @@ struct BotScreenFixture {
   var profileTab: BotProfileTab? = nil
 }
 
+/// The chat the account names for a scout, taken once, before the page's first
+/// frame: the page opens on that chat, not on "Opening…", and its home's answer
+/// comes in behind it (`BotScreen.ensure`).
+@MainActor
+private final class BotOpeningChat: ObservableObject {
+  let summary: AgentChatSessionSummary?
+
+  init(botId: String, isFixture: Bool) {
+    guard !isFixture, let sync = SyncService.shared,
+          let bot = BotsStore.shared.bot(botId),
+          !BotsStore.shared.hasHeldFirstMessage(for: bot.id),
+          // The page's load puts these words in the prompt box, which reads
+          // them once, when the chat comes up (`carryUnsentWords`).
+          BotsStore.shared.failedSentMessages(for: bot.id).isEmpty,
+          let sessionId = nonEmptyTrimmed(bot.status?.sessionId),
+          let chatKey = sync.botChatFleetKey(sync.botHomeView(bot))
+    else {
+      summary = nil
+      return
+    }
+    // Before the chat's first read, which goes to the scout's home by it.
+    sync.setBotChatScope(sessionId: sessionId, botId: bot.id, homeFleetKey: chatKey)
+    summary = botRegistrySummary(bot, sessionId: sessionId, resting: sync.botHomeView(bot).resting)
+  }
+}
+
+/// What a scout's page is showing, and what the person has open and typed on
+/// it. Apart from the page: a fold builds the page again at its other place
+/// (pushed over the list, or beside it), and all of this has to come along.
+@MainActor
+final class ScoutPageState: ObservableObject {
+  /// What the profile says about the chat on the page.
+  struct Header: Equatable {
+    var status: String?
+    var working = false
+    var liveStep: String?
+    /// The chat on the page.
+    var sessionId: String?
+  }
+
+  let botId: String
+  let fixture: BotScreenFixture?
+  let model: BotPageModel
+  @Published fileprivate var phase: BotScreenPhase
+  /// The home that answered for the chat on screen (its fleet key).
+  @Published fileprivate var openedHome: String?
+  /// The scout's own computer the page is dialing (`MachineFleet.ensureLive`):
+  /// "Connecting…" until it is live, "offline" once the wait is over.
+  @Published fileprivate var connectingHome: String?
+  /// Why the last try to reach that computer failed.
+  @Published fileprivate var connectFailure: String?
+  @Published fileprivate var profileOpen = false
+  @Published fileprivate var settingsOpen = false
+  /// A tool a hand-off card in the chat opened.
+  @Published fileprivate var openedTool: OpenedBotTool?
+  /// Why "Set it up" (texting) couldn't reach the scout.
+  @Published fileprivate var textingAskError: String?
+  @Published fileprivate var header = Header()
+  /// The first messages of a cloud scout and the start of its computer.
+  fileprivate let cloudStart = BotCloudStartController()
+  private var cloudStartChanges: AnyCancellable?
+
+  init(botId: String, fixture: BotScreenFixture? = nil) {
+    let model = fixture?.model ?? BotPageModel(botId: botId, remembers: true)
+    model.isFixture = fixture != nil
+    self.botId = botId
+    self.fixture = fixture
+    self.model = model
+    phase = fixture?.phase ?? .loading
+    cloudStartChanges = cloudStart.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+  }
+}
+
 struct BotScreen: View {
   let botId: String
   var fixture: BotScreenFixture? = nil
   /// Set in a wide display's detail column: the page is a column beside the
   /// Scouts list, with nothing to go back to. Called when the scout is gone.
   let onCloseColumn: (() -> Void)?
+  /// Off where `ScoutsPageHost` has the page's sheets.
+  let showsPanels: Bool
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
   @ObservedObject private var store = BotsStore.shared
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.scenePhase) private var scenePhase
+  @State private var dismiss = SteadyDismiss()
   @StateObject private var live = CtoLiveModel()
-  @StateObject private var model: BotPageModel
-  @StateObject private var cloudStart = BotCloudStartController()
-  @State private var phase: BotScreenPhase = .loading
+  @StateObject private var state: ScoutPageState
+  @StateObject private var opening: BotOpeningChat
   @State private var attempt = 0
-  /// The home that answered for the chat on screen (its fleet key).
-  @State private var openedHome: String?
-  /// The scout's own computer this page is dialing (`MachineFleet.ensureLive`):
-  /// "Connecting…" until it is live, "offline" once the wait is over.
-  @State private var connectingHome: String?
-  /// Why the last try to reach that computer failed.
-  @State private var connectFailure: String?
-  @State private var profileOpen = false
-  /// A tool a hand-off card in the chat opened.
-  @State private var openedTool: OpenedBotTool?
   @State private var heldTools = WorkHeldTools(kinds: ["browser", "screen"])
-  @State private var settingsOpen = false
-  /// Why "Set it up" (texting) couldn't reach the scout.
-  @State private var textingAskError: String?
   @State private var headerClip: BotAvatarState = .signature
   @State private var headerPlayKey = 0
 
-  init(botId: String, fixture: BotScreenFixture? = nil, onCloseColumn: (() -> Void)? = nil) {
+  /// `page` is kept by a page around this one that outlives a fold; without
+  /// one, the page has its own.
+  init(
+    botId: String, fixture: BotScreenFixture? = nil, onCloseColumn: (() -> Void)? = nil,
+    page: ScoutPageState? = nil, showsPanels: Bool = true
+  ) {
     self.botId = botId
     self.onCloseColumn = onCloseColumn
     self.fixture = fixture
-    let model = fixture?.model ?? BotPageModel(botId: botId)
-    model.isFixture = fixture != nil
-    _model = StateObject(wrappedValue: model)
-    if let fixture { _phase = State(initialValue: fixture.phase) }
+    self.showsPanels = showsPanels
+    _state = StateObject(wrappedValue: page ?? ScoutPageState(botId: botId, fixture: fixture))
+    _opening = StateObject(wrappedValue: BotOpeningChat(botId: botId, isFixture: fixture != nil))
   }
+
+  private var phase: BotScreenPhase {
+    get { state.phase }
+    nonmutating set { state.phase = newValue }
+  }
+
+  private var cloudStart: BotCloudStartController { state.cloudStart }
 
   private var bot: BotSummary? { fixture?.bot ?? store.bot(botId) }
 
   private func homeView(_ bot: BotSummary) -> BotHomeView {
-    fixture?.home ?? syncService.botHomeView(bot)
+    fixture?.home ?? syncService.presentedBotHomeView(bot)
+  }
+
+  /// `phase`, or the chat the page opens on until its load has said more.
+  private var shownPhase: BotScreenPhase {
+    guard phase == .loading, let summary = opening.summary else { return phase }
+    return .chat(summary)
+  }
+
+  /// A chat its home has opened stays on screen when that home goes away: it
+  /// is readable, the header says it is offline, and a send says why it can't go.
+  private var keepsChat: Bool {
+    guard state.openedHome != nil, case .chat = phase else { return false }
+    return true
   }
 
   var body: some View {
@@ -135,20 +220,24 @@ struct BotScreen: View {
         .toolbar { if onCloseColumn != nil { ScoutsRailToolbar() } }
       }
     }
+    .fills(dismiss)
     .adeAtmosphericBackground(.ambient, accent: bot?.look.tintColor)
     .environment(\.workPageBotId, botId)
+    .background {
+      if showsPanels { ScoutPagePanels(page: state, onGone: close) }
+    }
   }
 
-  /// Set up in the chat, so the profile or Settings closes.
-  private func textingAsk(_ bot: BotSummary, view: BotHomeView) -> ScoutTextingAsk {
-    if fixture != nil { return ScoutTextingAsk(run: {}) }
+  /// What the profile says about this page's chat.
+  private func header(_ bot: BotSummary, view: BotHomeView) -> ScoutPageState.Header {
     var sessionId: String?
     if case .chat(let summary) = phase { sessionId = summary.sessionId }
-    return ScoutTextingAsk(bot: bot, home: view, sessionId: sessionId) { sessionId in
-      profileOpen = false
-      settingsOpen = false
-      Task { textingAskError = await ScoutTextingAsk.send(sessionId, sync: syncService) }
-    }
+    return ScoutPageState.Header(
+      status: statusPhrase(bot, view: view),
+      working: live.turnActive,
+      liveStep: live.liveStep,
+      sessionId: sessionId
+    )
   }
 
   private func close() {
@@ -170,26 +259,25 @@ struct BotScreen: View {
         playKey: headerPlayKey,
         isColumn: onCloseColumn != nil,
         onBack: { dismiss() },
-        onProfile: { profileOpen = true },
-        onSettings: { settingsOpen = true }
+        onProfile: { state.profileOpen = true },
+        onSettings: { state.settingsOpen = true }
       ))
       .environment(\.ctoBotAvatar, CtoBotAvatarContext(name: bot.name, look: bot.look, cloudHome: view.kind == .cloud, homeOffline: view.offline))
       .environment(\.ctoLiveModel, live)
       .environment(\.workHeldTools, heldTools)
-      .modifier(BotToolPresenter(opened: $openedTool))
       .onAppear { setHeldTools(bot) }
       .onDisappear { heldTools.clear() }
       .task(id: loadKey(bot, view: view)) {
         wireLive(bot)
         await load(bot, view: view)
       }
-      .task(id: cloudStart.startPollKey(bot: bot, view: view, phase: phase, isActive: scenePhase == .active, store: store)) {
+      .activeSceneTask(id: cloudStart.startPollKey(bot: bot, view: view, phase: phase, isActive: true, store: store)) {
         guard fixture == nil else { return }
         await cloudStart.followBotStart(
           bot,
           view: view,
           phase: phase,
-          isActive: scenePhase == .active,
+          isActive: true,
           sync: syncService,
           store: store,
           machineFleet: machineFleet,
@@ -202,7 +290,10 @@ struct BotScreen: View {
         await store.markRead(bot)
       }
       .onAppear {
-        if fixture?.profileTab != nil { profileOpen = true }
+        if fixture?.profileTab != nil { state.profileOpen = true }
+      }
+      .onChange(of: header(bot, view: view), initial: true) { _, next in
+        if state.header != next { state.header = next }
       }
       .onChange(of: live.turnActive) { wasActive, active in
         // The header plays `done` or `failed` once when a turn ends.
@@ -210,62 +301,27 @@ struct BotScreen: View {
         headerClip = live.lastTurnFailed ? .failed : .done
         headerPlayKey += 1
       }
-      .alert("Couldn't ask \(bot.name)", isPresented: Binding(get: { textingAskError != nil }, set: { if !$0 { textingAskError = nil } })) {
-        Button("OK", role: .cancel) {}
-      } message: {
-        Text(textingAskError ?? "")
-      }
-      .sheet(isPresented: $profileOpen) {
-        BotProfileSheet(
-          bot: bot,
-          home: view,
-          model: model,
-          status: statusPhrase(bot, view: view) ?? (view.kind == .cloud ? Brand.cloudName : view.label),
-          working: live.turnActive,
-          liveStep: live.liveStep,
-          initialTab: fixture?.profileTab,
-          onOpenSettings: {
-            profileOpen = false
-            settingsOpen = true
-          }
-        )
-        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(ADEColor.pageBackground)
-        .environmentObject(syncService)
-        .environmentObject(machineFleet)
-      }
-      .sheet(isPresented: $settingsOpen) {
-        BotSettingsScreen(botId: bot.id, model: model, fixture: fixture, onDeleted: {
-          settingsOpen = false
-          close()
-        })
-        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
-        .environmentObject(syncService)
-        .environmentObject(machineFleet)
-      }
   }
 
   // MARK: Tools
 
   private func toolLaneId(_ bot: BotSummary) -> String? {
-    model.computer?.owner.flatMap { syncService.botToolLaneId(bot, seat: $0) }
+    state.model.computer?.owner.flatMap { syncService.botToolLaneId(bot, seat: $0) }
   }
 
   /// What the chat's hand-off cards open: the same live views as the Computer tab.
   private func setHeldTools(_ bot: BotSummary) {
     heldTools.laneId = {
       // The page reads the computer only when its Computer tab opens.
-      if toolLaneId(bot) == nil { await model.loadComputer(bot, sync: syncService) }
+      if toolLaneId(bot) == nil { await state.model.loadComputer(bot, sync: syncService) }
       return toolLaneId(bot)
     }
     heldTools.open = { facts in
-      openedTool = OpenedBotTool(
+      state.openedTool = OpenedBotTool(
         facts.kind == "browser" ? .browser : .screen,
-        laneId: await heldTools.laneId(), home: homeView(bot), snapshot: model.computer
+        laneId: await heldTools.laneId(), home: homeView(bot), snapshot: state.model.computer
       )
-      return openedTool != nil
+      return state.openedTool != nil
     }
   }
 
@@ -282,9 +338,9 @@ struct BotScreen: View {
         line: "No home yet",
         message: "Choose where this \(Brand.botNoun) lives in its settings.",
         actionTitle: "Settings",
-        action: { settingsOpen = true }
+        action: { state.settingsOpen = true }
       )
-    } else if isConnecting(view) {
+    } else if isConnecting(view), !keepsChat {
       CtoStateCard(
         look: legacy,
         name: bot.name,
@@ -292,20 +348,20 @@ struct BotScreen: View {
         line: "Connecting…",
         message: "Reaching \(view.label), where \(bot.name) lives."
       )
-    } else if view.offline {
+    } else if view.offline, !keepsChat {
       CtoStateCard(
         look: legacy,
         name: bot.name,
         state: .asleep,
         line: view.offlineLine,
-        message: connectFailure ?? (view.awake
+        message: state.connectFailure ?? (view.awake
           ? "\(bot.name) lives on \(view.label). That computer is on, but it isn't connected to this iPhone."
           : "\(bot.name) lives on \(view.label). It answers once that computer is back."),
         actionTitle: view.awake ? "Connect" : "Try again",
         action: { attempt += 1 }
       )
     } else {
-      switch phase {
+      switch shownPhase {
       case .loading:
         ADELoadingStateView(title: "Opening \(bot.name)…")
           .accessibilityLabel("\(bot.name), opening…")
@@ -313,7 +369,13 @@ struct BotScreen: View {
         if let thread = fixture?.thread {
           thread
         } else {
-          BotChatStage(summary: summary, botName: bot.name, isLive: view.live, sync: syncService)
+          // A cloud home that rests is not live; one dialed again after a
+          // return to the app still shows as it was.
+          BotChatStage(
+            summary: summary, botName: bot.name,
+            isLive: view.kind == .cloud ? view.live || syncService.chatHostShowsLive(sessionId: summary.sessionId) : !view.offline,
+            sync: syncService
+          )
             .equatable()
             .id("\(view.fleetKey ?? "none")|\(summary.sessionId)")
         }
@@ -349,7 +411,11 @@ struct BotScreen: View {
   // MARK: Loading
 
   private func loadKey(_ bot: BotSummary, view: BotHomeView) -> String {
-    "\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(store.hasHeldFirstMessage(for: bot.id))|\(attempt)"
+    // The home stays live through a short link drop. A held message that the
+    // drop cut off goes again on the next link.
+    let held = store.hasHeldFirstMessage(for: bot.id)
+    let link = held ? view.fleetKey.flatMap { syncService.botChatLink(machineKey: $0)?.generation } : nil
+    return "\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(held)|\(link ?? 0)|\(attempt)"
   }
 
   private func wireLive(_ bot: BotSummary) {
@@ -378,7 +444,7 @@ struct BotScreen: View {
         await connectHome(fleetKey)
         return
       }
-      connectingHome = nil
+      state.connectingHome = nil
       await ensure(bot, fleetKey: fleetKey)
     case .cloud:
       if view.live, let fleetKey = view.fleetKey {
@@ -425,19 +491,19 @@ struct BotScreen: View {
   /// then shows "offline" with Try again.
   @MainActor
   private func connectHome(_ fleetKey: String) async {
-    connectingHome = fleetKey
-    connectFailure = nil
+    state.connectingHome = fleetKey
+    state.connectFailure = nil
     let failure = await syncService.pairBotHomeIfNew(fleetKey: fleetKey)
-    guard !Task.isCancelled, connectingHome == fleetKey else { return }
+    guard !Task.isCancelled, state.connectingHome == fleetKey else { return }
     if let failure {
-      connectFailure = failure
-      connectingHome = nil
+      state.connectFailure = failure
+      state.connectingHome = nil
       return
     }
     machineFleet.ensureLive(machineKey: fleetKey)
     try? await Task.sleep(nanoseconds: Self.connectWaitNanoseconds)
-    guard !Task.isCancelled, connectingHome == fleetKey else { return }
-    connectingHome = nil
+    guard !Task.isCancelled, state.connectingHome == fleetKey else { return }
+    state.connectingHome = nil
   }
 
   private static let connectWaitNanoseconds: UInt64 = 15_000_000_000
@@ -445,7 +511,7 @@ struct BotScreen: View {
   /// True while this page dials the scout's computer and that dial can still
   /// answer (a machine that needs an update or the person never will).
   private func isConnecting(_ view: BotHomeView) -> Bool {
-    guard view.kind == .machine, view.offline, let key = view.fleetKey, connectingHome == key else { return false }
+    guard view.kind == .machine, view.offline, let key = view.fleetKey, state.connectingHome == key else { return false }
     switch machineFleet.connection(for: key)?.phase {
     case .some(.needsUpdate), .some(.needsAttention): return false
     default: return true
@@ -460,11 +526,12 @@ struct BotScreen: View {
   /// meanwhile waits for it (`BotsStore.chatOpening`).
   @MainActor
   private func ensure(_ bot: BotSummary, fleetKey: String) async {
-    if openedHome == fleetKey, case .chat(let current) = phase, current.botId == bot.id, syncService.botChatId(for: current.sessionId) == bot.id {
+    if state.openedHome == fleetKey, case .chat(let current) = phase, current.botId == bot.id, syncService.botChatId(for: current.sessionId) == bot.id {
       // Already open on this home.
+      if live.sessionId != current.sessionId { live.sessionId = current.sessionId }
       return
     }
-    openedHome = nil
+    state.openedHome = nil
     let heldPending = store.heldFirstMessage(for: bot.id)
     if heldPending == nil, let sessionId = nonEmptyTrimmed(bot.status?.sessionId) {
       show(botRegistrySummary(bot, sessionId: sessionId, resting: !syncService.botHomeView(bot).live), bot: bot, fleetKey: fleetKey)
@@ -477,6 +544,10 @@ struct BotScreen: View {
       let summary = try await store.openChat(bot, fleetKey: fleetKey, sync: syncService)
       guard !Task.isCancelled else { return }
       if store.hasHeldFirstMessage(for: bot.id) {
+        // Out again: no longer failed, and not to be put back meanwhile.
+        for held in store.heldFirstMessages(for: bot.id) where held.failureMessage != nil {
+          store.noteFirstMessageFailure(nil, for: bot.id, messageId: held.id)
+        }
         switch await cloudStart.deliverHeldMessages(bot: bot, summary: summary, sync: syncService, store: store) {
         case .delivered:
           break
@@ -490,7 +561,7 @@ struct BotScreen: View {
       }
       guard !Task.isCancelled else { return }
       show(summary, bot: bot, fleetKey: fleetKey)
-      openedHome = fleetKey
+      state.openedHome = fleetKey
     } catch {
       // A chat already on screen stays: it is readable, and a send says why it
       // can't go.
@@ -530,6 +601,85 @@ struct BotScreen: View {
   }
 }
 
+/// A scout's profile and settings, a tool of it on show, and what "Set it up"
+/// (texting) answers. On
+/// a Scouts page they sit outside the page itself (`ScoutsPageHost`), where a
+/// fold leaves an open one, and what is typed in it, alone.
+struct ScoutPagePanels: View {
+  @ObservedObject var page: ScoutPageState
+  /// The scout was deleted from its settings.
+  let onGone: () -> Void
+
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  private var syncService: SyncService { syncPublishes.service }
+  @EnvironmentObject private var machineFleet: MachineFleet
+  @ObservedObject private var store = BotsStore.shared
+
+  var body: some View {
+    if let bot = page.fixture?.bot ?? store.bot(page.botId) {
+      panels(bot, view: page.fixture?.home ?? syncService.presentedBotHomeView(bot))
+        .environment(\.workPageBotId, page.botId)
+    }
+  }
+
+  private func panels(_ bot: BotSummary, view: BotHomeView) -> some View {
+    Color.clear
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+      .alert(
+        "Couldn't ask \(bot.name)",
+        isPresented: Binding(get: { page.textingAskError != nil }, set: { if !$0 { page.textingAskError = nil } })
+      ) {
+        Button("OK", role: .cancel) {}
+      } message: {
+        Text(page.textingAskError ?? "")
+      }
+      .modifier(BotToolPresenter(opened: $page.openedTool))
+      .sheet(isPresented: $page.profileOpen) {
+        BotProfileSheet(
+          bot: bot,
+          home: view,
+          model: page.model,
+          status: page.header.status ?? (view.kind == .cloud ? Brand.cloudName : view.label),
+          working: page.header.working,
+          liveStep: page.header.liveStep,
+          initialTab: page.fixture?.profileTab,
+          onOpenSettings: {
+            page.profileOpen = false
+            page.settingsOpen = true
+          }
+        )
+        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
+        .voiceCallPillOnTop()
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(ADEColor.pageBackground)
+        .environmentObject(syncService)
+        .environmentObject(machineFleet)
+      }
+      .sheet(isPresented: $page.settingsOpen) {
+        BotSettingsScreen(botId: bot.id, model: page.model, fixture: page.fixture, onDeleted: {
+          page.settingsOpen = false
+          onGone()
+        })
+        .voiceCallPillOnTop()
+        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
+        .environmentObject(syncService)
+        .environmentObject(machineFleet)
+      }
+  }
+
+  /// Set up in the chat, so the profile or Settings closes.
+  private func textingAsk(_ bot: BotSummary, view: BotHomeView) -> ScoutTextingAsk {
+    if page.fixture != nil { return ScoutTextingAsk(run: {}) }
+    return ScoutTextingAsk(bot: bot, home: view, sessionId: page.header.sessionId) { sessionId in
+      page.profileOpen = false
+      page.settingsOpen = false
+      Task { page.textingAskError = await ScoutTextingAsk.send(sessionId, sync: syncService) }
+    }
+  }
+}
+
 /// The scout's chat, apart from the page: a status change of the scout (the
 /// header's line, its badges) re-renders the page, never the thread.
 private struct BotChatStage: View, Equatable {
@@ -548,7 +698,6 @@ private struct BotChatStage: View, Equatable {
       initialOpeningPrompt: nil,
       initialSession: makePersonalChatSessionStub(summary),
       initialChatSummary: summary,
-      transitionNamespace: nil,
       isLive: isLive,
       navigationChrome: .embedded,
       showsLaneActions: false,
@@ -581,10 +730,8 @@ struct BotPageChrome: ViewModifier {
   let onProfile: () -> Void
   let onSettings: () -> Void
 
+  @ObservedObject private var voice = VoicePreferencesStore.shared
   @Environment(\.duoLayout) private var duo
-  @Environment(\.duoRailRetired) private var retired
-  @State private var displayHasEdgeRail = false
-  @State private var displayHasSideRail = false
   @State private var columnWidth: CGFloat = 0
 
   private var shownStatus: String { status ?? (home.kind == .cloud ? Brand.cloudName : home.label) }
@@ -600,45 +747,51 @@ struct BotPageChrome: ViewModifier {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ScoutsRailToolbar()
-          if !retired {
-            if !pillHasRow { pillItem }
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            ToolbarItemGroup(placement: .topBarTrailing) {
-              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name)
-              settingsItem
-            }
+          if !pillHasRow { pillItem }
+          ToolbarSpacer(.fixed, placement: .topBarTrailing)
+          ToolbarItemGroup(placement: .topBarTrailing) {
+            CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name)
+            callItem
+            settingsItem
           }
         }
     } else {
       content
-        .onGeometryChange(for: [Bool].self) { proxy in
-          [workDisplayHasEdgeRail(proxy), workDisplayHasSideRail(proxy)]
-        } action: { next in
-          if displayHasEdgeRail != next[0] { displayHasEdgeRail = next[0] }
-          if displayHasSideRail != next[1] { displayHasSideRail = next[1] }
-        }
         .safeAreaInset(edge: .top, spacing: 0) { row }
         .navigationTitle("")
         .navigationBarBackButtonHidden(true)
+        .adeInteractiveSwipeBack()
         // With a rail, the bar's trailing items are the rail's top.
         .toolbar {
-          if displayHasSideRail {
+          if duo.hasSideRail {
             ToolbarItemGroup(placement: .topBarTrailing) {
               CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name)
               Button(action: onProfile) {
                 Label("\(bot.name) info", systemImage: "info.circle")
               }
+              callItem
               settingsItem
             }
           }
         }
         // The prompt box lines up with the rail's end, as in the other chats.
-        .environment(\.workCompactEdgeRail, displayHasEdgeRail)
-        .toolbar(displayHasEdgeRail ? .automatic : .hidden, for: .tabBar)
-        .toolbar(displayHasSideRail ? .automatic : .hidden, for: .navigationBar)
-        .adeRootTabBarHidden(!displayHasEdgeRail)
+        .environment(\.workCompactEdgeRail, duo.hasEdgeRail)
+        .toolbar(duo.hasEdgeRail ? .automatic : .hidden, for: .tabBar)
+        .toolbar(duo.hasSideRail ? .automatic : .hidden, for: .navigationBar)
+        .adeRootTabBarHidden(!duo.hasEdgeRail)
     }
   }
+
+  @ViewBuilder
+  private var callItem: some View {
+    if voice.value.enabled {
+      Button(action: call) {
+        Label("Call \(bot.name)", systemImage: "phone")
+      }
+    }
+  }
+
+  private func call() { VoiceCallCenter.shared.call(.scout(botId: bot.id), title: bot.name) }
 
   private var settingsItem: some View {
     Button(action: onSettings) {
@@ -687,8 +840,15 @@ struct BotPageChrome: ViewModifier {
       pill
         .layoutPriority(1)
 
-      if !displayHasSideRail {
+      if !duo.hasSideRail {
         CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, turnRunning: live.turnActive, displayName: bot.name)
+        if voice.value.enabled {
+          Button(action: call) {
+            WorkChatGlassCircleLabel(systemName: "phone", glyphSize: 17)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Call \(bot.name)")
+        }
         Button(action: onSettings) {
           WorkChatGlassCircleLabel(systemName: "gearshape", glyphSize: 17)
         }

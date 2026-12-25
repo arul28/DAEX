@@ -9,7 +9,11 @@ import type { RecentProjectRemote } from "../state/globalState";
 import { hasTable, openReadOnlyDatabase } from "./readOnlySqlite";
 import { readOriginRemoteUrlFromGitConfig } from "./repoProjectResolver";
 import { resolveGitMetadataDirectory, resolveGitMetadataDirectoryAsync, resolveWorktreeParentRef } from "./worktreeParent";
-import { canonicalGitOriginUrl } from "../github/githubSshAlias";
+import { canonicalGitOriginUrl, resolveCanonicalGitOrigin } from "../github/githubSshAlias";
+import {
+  mobileProjectRepositoryIdentityFromGitOrigin,
+  type SyncMobileProjectRepositoryIdentity,
+} from "../../../shared/syncMobileProjectIdentity";
 import { execFileAuto } from "../shared/offThreadSpawn";
 
 type RecentProjectEntry = {
@@ -782,6 +786,39 @@ export function readGitConfigOriginUrl(projectRoot: string): string | null {
  */
 export function readGitOriginUrl(projectRoot: string): string | null {
   return canonicalGitOriginUrl(readGitConfigOriginUrl(projectRoot));
+}
+
+/**
+ * Whether nobody can say now where a checkout's origin points: its folder or
+ * Git config can't be read, or ssh gave no answer for the host an alias names.
+ * "No origin" and another host are answers; this is none.
+ */
+function gitOriginIsUnknown(projectRoot: string, gitOriginUrl: string | null | undefined): boolean {
+  if (gitOriginUrl) return resolveCanonicalGitOrigin(gitOriginUrl, { lookup: "cached" }).lookupFailed;
+  try {
+    if (!fs.statSync(path.join(projectRoot, ".git"), { throwIfNoEntry: false })) {
+      return !fs.statSync(projectRoot).isDirectory();
+    }
+    const gitDir = resolveGitMetadataDirectory(projectRoot);
+    const text = gitDir ? readCheckoutGitConfig(gitDir).text : null;
+    return text == null || parseGitOriginUrlFromConfig(text) != null;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * What a project list may tell other clients about a checkout's repository.
+ * Nothing while the origin is unknown: they take null for "not on GitHub" and
+ * hide the PRs tab.
+ */
+export function checkoutRepositoryIdentity(
+  projectRoot: string,
+  gitOriginUrl: string | null | undefined,
+): Partial<SyncMobileProjectRepositoryIdentity> {
+  return gitOriginIsUnknown(projectRoot, gitOriginUrl)
+    ? {}
+    : mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl);
 }
 
 function remoteRecentSummary(entry: RecentProjectEntry): RecentProjectSummary {

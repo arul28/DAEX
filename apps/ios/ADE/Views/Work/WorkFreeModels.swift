@@ -403,6 +403,19 @@ func workFreeModelGroups(
   return ordered.map { WorkFreeModelGroup(source: $0, label: workFreeModelSourceLabel($0), models: bySource[$0] ?? []) }
 }
 
+extension WorkModelCatalogGroup {
+  /// The group as a provider's page lists it: DAEX Free Models run in OpenCode,
+  /// but they are not OpenCode's own, so their page is Free. Nil when it has
+  /// nothing else.
+  var withoutAdeFreeModels: WorkModelCatalogGroup? {
+    let kept = providers.compactMap { provider -> WorkModelProvider? in
+      let models = provider.models.filter { !workIsAdeFreeModel($0.id) }
+      return models.isEmpty ? nil : WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
+    }
+    return kept.isEmpty ? nil : WorkModelCatalogGroup(key: key, displayName: displayName, providers: kept)
+  }
+}
+
 /// ADE Cloud's own free marking of its models, by model id.
 func workCloudFreeEntries(_ catalog: CloudModelCatalog) -> [String: WorkFreeModelEntry] {
   var entries: [String: WorkFreeModelEntry] = [:]
@@ -1320,7 +1333,7 @@ struct WorkTrackingOffRecoverySheet: View {
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
         let sync = SyncMenuSafePublisher.shared.service
-        if sync.connectionState == .connected {
+        if sync.presentedLink.showsLive {
           SettingsProviderAccountsPage(syncService: sync)
         } else {
           ScrollView {
@@ -1600,17 +1613,26 @@ struct WorkFreeModelsChatNotice: View {
   }
 }
 
+/// Made once, not on every step of a download.
+@MainActor
+private enum WorkFreeModelsMegabytes {
+  static let bare = formatter(includesUnit: false)
+  static let withUnit = formatter(includesUnit: true)
+
+  private static func formatter(includesUnit: Bool) -> ByteCountFormatter {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    formatter.allowedUnits = [.useMB]
+    formatter.includesUnit = includesUnit
+    return formatter
+  }
+}
+
 /// "12 of 48 MB", or nil before the size is known.
+@MainActor
 func workFreeModelsProgressText(received: Double?, total: Double?) -> String? {
   guard let received, let total, total > 0 else { return nil }
-  let part = ByteCountFormatter()
-  part.countStyle = .file
-  part.allowedUnits = [.useMB]
-  part.includesUnit = false
-  let whole = ByteCountFormatter()
-  whole.countStyle = .file
-  whole.allowedUnits = [.useMB]
-  return "\(part.string(fromByteCount: Int64(received))) of \(whole.string(fromByteCount: Int64(total)))"
+  return "\(WorkFreeModelsMegabytes.bare.string(fromByteCount: Int64(received))) of \(WorkFreeModelsMegabytes.withUnit.string(fromByteCount: Int64(total)))"
 }
 
 /// The DAEX Free Models sheet a DAEX Cloud send opened (`submitOnCloud`),

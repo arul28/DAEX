@@ -75,9 +75,6 @@ describe("checkRemoteAdeCommand", () => {
     ["read", "making a lane share through actions", ["actions", "run", "lane_share.create", "--input-json", '{"laneId":"l"}']],
     ["read", "stopping a lane share through actions", ["actions", "run", "lane_share", "revoke"]],
     ["read", "`--help` swallowed as a flag's value", ["chat", "send", "x", "--project-root", "--help"]],
-    ["read", "setting the agents' paid extra disk", ["cloud", "limits", "--extra-disk", "10"]],
-    ["read", "setting a limit, = spelling", ["cloud", "limits", "--per-day=1"]],
-    ["read", "choosing a limits preset", ["cloud", "limits", "hands_off"]],
     ["read", "deleting an ADE Cloud lane", ["cloud", "lanes", "delete", "fix-login"]],
     ["read", "freeing an ADE Cloud lane behind a value flag", ["cloud", "lanes", "--project", "p", "free", "fix-login"]],
     ["read", "starting a lane's new computer", ["cloud", "lane", "start", "fix-login"]],
@@ -150,7 +147,7 @@ describe("checkRemoteAdeCommand", () => {
     ["read", ["chat", "launch-status", "l1", "--machine", "cloud"], ["chat", "launch-status", "l1", "--machine", "cloud"]],
     ["write", ["chat", "launch-cancel", "l1", "--machine", "cloud"], ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
     ["read", ["cloud", "hours", "--text"], ["cloud", "hours", "--text"]],
-    ["read", ["cloud", "limits", "--json"], ["cloud", "limits", "--json"]],
+    ["read", ["cloud", "always-allowed", "--json"], ["cloud", "always-allowed", "--json"]],
     ["read", ["cloud", "lanes", "--project", "github.com/o/r", "--stale", "--text"], ["cloud", "lanes", "--project", "github.com/o/r", "--stale", "--text"]],
     ["read", ["cloud", "lanes", "show", "fix-login"], ["cloud", "lanes", "show", "fix-login"]],
     ["read", ["cloud", "chats", "read", "c1", "--before=40"], ["cloud", "chats", "read", "c1", "--before=40"]],
@@ -227,7 +224,7 @@ describe("isMachineAgnosticDaexCall", () => {
   it("treats account-wide daex cloud commands and --machine cloud launches as machine-agnostic", () => {
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "status", "--json"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "lanes", "--stale", "--json"] })).toBe(true);
-    expect(isMachineAgnosticDaexCall({ args: ["cloud", "limits", "--json"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "always-allowed", "--json"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["chat", "create", "--machine", "cloud", "--prompt", "hi"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["lanes", "create", "--machine=cloud", "--name", "demo"] })).toBe(true);
     // Brain-local launch status/cancel must still target the brain that owns the launch.

@@ -65,7 +65,6 @@ struct DuoChatRail: ViewModifier {
   let actions: DuoChatRailActions
   @Environment(\.duoLayout) private var duo
   @Environment(\.duoWorkFamily) private var family
-  @Environment(\.duoRailRetired) private var retired
   /// The column's frame (global), so the title capsule can span the chat's
   /// own top and the pane's header can start at the hinge.
   /// Horizontal extent only, in whole points: a value that moved with the
@@ -144,21 +143,17 @@ struct DuoChatRail: ViewModifier {
     // The pane's controls (the PR's ⋯, a tool's rotate…) arrive as a
     // preference; on the edge bar the header row that shows them is the
     // bar's.
-    if retired {
-      titled
-    } else {
-      #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
-      if #available(iOS 27.1, *) {
-        titled.backgroundPreferenceValue(DuoPaneHeaderActionsKey.self) { paneActions in
-          Color.clear.toolbar { rail27(paneActions: paneActions) }
-        }
-      } else {
-        titled.toolbar { rail26 }
+    #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
+    if #available(iOS 27.1, *) {
+      titled.backgroundPreferenceValue(DuoPaneHeaderActionsKey.self) { paneActions in
+        Color.clear.toolbar { rail27(paneActions: paneActions) }
       }
-      #else
+    } else {
       titled.toolbar { rail26 }
-      #endif
     }
+    #else
+    titled.toolbar { rail26 }
+    #endif
   }
 
   /// On the edge bar, the open pane's header row, laid from the hinge to the

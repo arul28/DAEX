@@ -104,8 +104,13 @@
   <string>DAEX uses Face ID before it shows or copies a saved password.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Discover DAEX hosts on your local network and reconnect without rescanning.</string>
+  <!-- iOS opens the app with this to call from Recents, a contact card or Siri. -->
+  <key>NSUserActivityTypes</key>
+  <array>
+    <string>INStartCallIntent</string>
+  </array>
   <key>NSMicrophoneUsageDescription</key>
-  <string>DAEX uses the microphone to dictate prompts. Audio is transcribed on your device and is never uploaded.</string>
+  <string>DAEX uses the microphone for voice calls and dictation. A call sends your voice to the AI service that answers it. Dictation stays on your device.</string>
   <key>NSUserTrackingUsageDescription</key>
   <string>DAEX shares a one-way hash of your account email with Gravity, its ad partner, to show more relevant ads in DAEX Cloud chats. Ads still show if you say no.</string>
   <key>NSPhotoLibraryAddUsageDescription</key>
@@ -121,6 +126,7 @@
   <key>UIBackgroundModes</key>
   <array>
     <string>audio</string>
+    <string>voip</string>
     <string>remote-notification</string>
     <!--
       The Activity widget renders a cached App-Group snapshot. Without a
@@ -135,7 +141,12 @@
     <string>com.ade.ios.activity.refresh</string>
   </array>
   <key>UILaunchScreen</key>
-  <dict/>
+  <!-- LaunchBackground is `ADEColor.pageBackground`: with no colour iOS launches
+       on white or black, and the first screen came as a flash. -->
+  <dict>
+    <key>UIColorName</key>
+    <string>LaunchBackground</string>
+  </dict>
   <key>UIRequiredDeviceCapabilities</key>
   <array>
     <string>arm64</string>

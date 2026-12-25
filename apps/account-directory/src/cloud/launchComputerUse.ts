@@ -35,7 +35,7 @@ const USE_NOTED_STATES = ["joined", "waiting_for_sign_in", "running", "failed"] 
  * computer from then on). One that says `skipped` never ran: the launch was
  * stopped on the computer. One indexed write; never fails the report.
  */
-export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, now: number): Promise<void> {
+export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, now: number, states: readonly string[] = USE_NOTED_STATES): Promise<void> {
   try {
     await env.DB.prepare(`
       update cloud_launches set computer_used_at = ? where instance_id = ? and computer_used_at is null
@@ -44,7 +44,7 @@ export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, n
           select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
           where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
         )
-    `).bind(now, instanceId, JSON.stringify(USE_NOTED_STATES), LAUNCH_AGENT_STAGE).run();
+    `).bind(now, instanceId, JSON.stringify(states), LAUNCH_AGENT_STAGE).run();
   } catch (error) {
     reportCloudFailure("cloud.launch_computer_use_note_failed", { instanceId, message: error instanceof Error ? error.name : "unknown" });
   }
@@ -66,7 +66,8 @@ export async function launchComputerInUse(env: CloudEnv, row: LaunchComputerRow,
   // The launch's own chat: its first message's proof and any copy of it are not other use. Another chat's ad
   // proof rows count with their markers (`adPrice.ts` `notMarkerSql`): a message refused for room (`ref:`) or a
   // turn's send ask (`ask:`) is still a message the person's app sent in that chat on this computer, so the
-  // computer holds that chat. A meter mark (`fmr:`) names no computer.
+  // computer holds that chat. A meter mark (`fmr:`) names no computer. Not a chat still saved from another
+  // computer: its message waits here for the lane (`chatMessages.ts` `laneTargetOf`), and it never ran here.
   const ownChats = JSON.stringify([row.launch_id, row.continue_chat_id, row.session_id].filter((id): id is string => Boolean(id)));
   // Use in the sign-in wait's free window is use too: noted below like any found use, so the sweeps agree.
   let used = row.sign_in_used_at != null;
@@ -75,14 +76,15 @@ export async function launchComputerInUse(env: CloudEnv, row: LaunchComputerRow,
       const found = await env.DB.prepare(`
         select (
           exists (select 1 from cloud_chat_copies where user_id = ? and instance_id = ? and chat_id not in (select value from json_each(?)))
-          or exists (select 1 from cloud_ad_proofs where user_id = ? and instance_id = ? and chat_id not in (select value from json_each(?)))
+          or exists (select 1 from cloud_ad_proofs where user_id = ? and instance_id = ? and chat_id not in (select value from json_each(?))
+            and chat_id not in (select chat_id from cloud_chat_copies where user_id = ? and instance_id <> ?))
           or exists (select 1 from cloud_ad_targets where target = ? and user_id = ? and (outside_at is not null or full_work_at is not null))
           or exists (select 1 from cloud_computer_activity where instance_id = ? and running_agents > 0)
           or exists (select 1 from cloud_automation_runs where user_id = ? and instance_id = ? and run_id <> ? and created_at > ?)
         ) as used
       `).bind(
         row.user_id, row.instance_id, ownChats,
-        row.user_id, row.instance_id, ownChats,
+        row.user_id, row.instance_id, ownChats, row.user_id, row.instance_id,
         row.instance_id, row.user_id,
         row.instance_id,
         row.user_id, row.instance_id, row.launch_id, row.created_at,

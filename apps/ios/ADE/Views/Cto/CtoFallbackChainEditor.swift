@@ -74,13 +74,6 @@ func ctoFixtureModelCatalog(isFixture: Bool) -> CloudModelCatalog? {
   #endif
 }
 
-private func ctoChainDate(_ value: String?) -> Date? {
-  guard let value else { return nil }
-  let fractional = ISO8601DateFormatter()
-  fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-}
-
 @ViewBuilder
 func ctoChainNoteRow(_ text: String, systemImage: String) -> some View {
   HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -134,7 +127,7 @@ struct CtoFallbackChainStatus: View {
       let name = origin.label ?? origin.modelId.map(ctoChainModelName) ?? origin.model
       if let name { parts.append("Moved from \(name)") }
     }
-    if view.fallbackChain?.returnWhenReset == true, let back = ctoChainDate(view.fallbackChainState?.returnAt) {
+    if view.fallbackChain?.returnWhenReset == true, let back = workParsedDate(view.fallbackChainState?.returnAt) {
       parts.append("goes back \(back.formatted(.relative(presentation: .named)))")
     }
     return parts.isEmpty ? nil : parts.joined(separator: "; ")
@@ -143,7 +136,7 @@ struct CtoFallbackChainStatus: View {
 
 /// One step on the Brain page (read-only).
 struct CtoFallbackStepSummaryRow: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let step: AgentChatFallbackStep
   let index: Int
   let isActive: Bool
@@ -203,7 +196,7 @@ func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccoun
 /// and (Claude, Codex) account, what happens at the end, the return, and what
 /// moves it on. Saved through `chat.setFallbackChain` on the CTO's home.
 struct CtoFallbackChainEditor: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let view: AgentChatFallbackChainView
   let accent: Color
   let isFixture: Bool

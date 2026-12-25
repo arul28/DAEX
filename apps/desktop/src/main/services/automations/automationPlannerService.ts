@@ -1598,6 +1598,7 @@ export function createAutomationPlannerService({
         origin: normalized.origin,
         ...(normalized.scope ? { scope: normalized.scope } : {}),
         ...(safeTrim(normalized.originRequest) ? { originRequest: safeTrim(normalized.originRequest) } : {}),
+        ...(req.savedBy === "person" || req.savedBy === "agent" ? { savedBy: req.savedBy } : {}),
         ...(normalized.oneShot === true ? { oneShot: true } : {}),
         ...(normalized.maxRuns ? { maxRuns: normalized.maxRuns } : {}),
         mode: normalized.mode,

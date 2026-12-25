@@ -44,7 +44,6 @@
 .ade-acct-btn[data-tone="primary"]:hover:not(:disabled) { background: color-mix(in srgb, var(--color-fg) 86%, transparent); }
 .ade-acct-btn[data-variant="ghost"] { border-color: transparent; background: transparent; color: var(--kit-text-3); }
 .ade-acct-btn[data-variant="ghost"]:hover:not(:disabled) { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 6%, transparent); border-color: transparent; }
-.ade-acct-icon-btn { width: 28px; padding: 0; }
 
 /* A row's leading glyph tile. */
 .ade-acct-glyph {
@@ -73,33 +72,7 @@
   min-height: 60px;
   padding: 10px 10px 10px 8px;
 }
-.ade-acct-caret {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--kit-text-3);
-  cursor: pointer;
-}
-.ade-acct-caret:hover { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
-.ade-acct-caret svg { transition: transform 140ms ease; }
-.ade-acct-caret[aria-expanded="true"] svg { transform: rotate(90deg); }
 .ade-acct-caret-spacer { flex: none; width: 22px; }
-
-.ade-acct-presence {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 9px;
-  height: 9px;
-  border-radius: 999px;
-  box-shadow: 0 0 0 2px var(--color-bg);
-}
 .ade-acct-machine-body { min-width: 0; flex: 1; }
 .ade-acct-machine-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ade-acct-machine-name {
@@ -113,7 +86,6 @@
 }
 .ade-acct-machine-status { margin-top: 2px; font-size: 12px; color: var(--kit-text-3); line-height: 1.4; overflow-wrap: anywhere; }
 .ade-acct-machine-status[data-awake="true"] { color: var(--kit-ok); }
-.ade-acct-kebab[aria-expanded="true"] { background: color-mix(in srgb, var(--color-fg) 8%, transparent); color: var(--color-fg); }
 
 .ade-acct-rename { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ade-acct-rename input {
@@ -131,48 +103,6 @@
 }
 .ade-acct-rename input:focus { border-color: color-mix(in srgb, var(--color-accent) 60%, transparent); }
 
-.ade-acct-inventory {
-  border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent);
-  padding: 14px 16px 16px 86px;
-  background: color-mix(in srgb, var(--color-fg) 2%, transparent);
-}
-.ade-acct-inventory-label { display: flex; align-items: center; gap: 6px; }
-.ade-acct-inventory-empty { font-size: 12px; color: var(--kit-text-3); }
-
-/* Everything signed in on one computer: one list, providers then Custom. */
-.ade-acct-signed {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--kit-panel-edge);
-  background: color-mix(in srgb, var(--color-bg) 40%, transparent);
-}
-.ade-acct-signed-row {
-  display: grid;
-  grid-template-columns: 22px minmax(96px, auto) minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  min-height: 36px;
-  padding: 6px 12px;
-  font-size: 12px;
-}
-.ade-acct-signed-row + .ade-acct-signed-row { border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent); }
-.ade-acct-signed-row[data-custom] { background: color-mix(in srgb, var(--color-fg) 1.5%, transparent); }
-.ade-acct-signed-mark { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
-.ade-acct-signed-name { font-weight: 550; color: var(--color-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ade-acct-signed-who { display: flex; flex-direction: column; gap: 1px; min-width: 0; color: var(--kit-text-2); }
-.ade-acct-signed-account { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-acct-signed-dim { color: var(--kit-text-3); }
-.ade-acct-signed-count { font-size: 11px; color: var(--kit-text-3); white-space: nowrap; }
-
-@container modernpage (max-width: 560px) {
-  .ade-acct-inventory { padding-left: 16px; }
-  .ade-acct-signed-row { grid-template-columns: 22px minmax(0, 1fr) auto; }
-  .ade-acct-signed-who { grid-column: 2 / -1; }
-}
-
 .ade-acct-footnote {
   display: flex;
   align-items: center;
@@ -186,20 +116,6 @@
 }
 
 /* Forgotten computers: hidden from the list, still signed in. */
-.ade-acct-forgotten { border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent); padding: 8px 10px 8px 8px; }
-.ade-acct-caret-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--kit-text-3);
-  font-size: 12px;
-  cursor: pointer;
-}
-.ade-acct-caret-row:hover { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
 .ade-acct-forgotten-list { list-style: none; margin: 4px 0 0; padding: 0 0 0 26px; display: flex; flex-direction: column; gap: 4px; }
 .ade-acct-forgotten-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; font-size: 13px; }
 .ade-acct-forgotten-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--kit-text-2, var(--color-fg)); }
@@ -442,8 +358,6 @@
   text-overflow: ellipsis;
 }
 .ade-routes-note { font-size: 11.5px; color: var(--kit-text-3); }
-.ade-acct-inventory > .ade-acct-inventory-label { margin-bottom: 8px; }
-.ade-acct-inventory > .ade-acct-inventory-label:not(:first-child) { margin-top: 18px; }
 
 @container modernpage (max-width: 700px) {
   .ade-routes-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -461,112 +375,8 @@
 /* The provider pages' banner (providerPage.css), painted from the profile
    picture's own colours: the --ah-* stops come from useProfilePalette. */
 
-/* The banner itself is the kit's `.kit-hero`; it reads these stops. */
-.ade-ah {
-  --hero-deep: var(--ah-deep);
-  --hero-mid: var(--ah-mid);
-  --hero-bright: var(--ah-bright);
-  --hero-light: var(--ah-light);
-}
-.ade-ah > .ade-tool-picker-backdrop { z-index: 0; }
-.ade-ah > .ade-tool-picker-backdrop .ade-tool-picker-static { background: transparent; }
-
-/* The floating avatar coin. */
-.ade-ah-avatar { flex: none; position: relative; width: 88px; height: 88px; perspective: 600px; }
-.ade-ah-avatar-halo {
-  position: absolute;
-  inset: -18px;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, color-mix(in srgb, var(--ah-light) 60%, transparent), transparent 75%);
-  filter: blur(8px);
-  opacity: 0.75;
-}
-.ade-ah-avatar-floor {
-  position: absolute;
-  left: 14%;
-  right: 6%;
-  bottom: -12px;
-  height: 14px;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(0, 0, 0, 0.55), transparent);
-  filter: blur(3px);
-  animation: ade-ah-floor 6s ease-in-out 3;
-}
-.ade-ah-avatar-body {
-  position: absolute;
-  inset: 0;
-  transform-style: preserve-3d;
-  transform: rotateX(14deg) rotateY(-20deg);
-  /* Three floats, then rest: like the mesh behind it, which freezes after 20 s
-     idle. An endless loop redraws the window at the display's refresh rate. */
-  animation: ade-ah-float 6s ease-in-out 3;
-}
-.ade-ah-avatar-edge,
-.ade-ah-avatar-face,
-.ade-ah-avatar-gloss {
-  position: absolute;
-  inset: 6px;
-  border-radius: 999px;
-}
-.ade-ah-avatar-edge {
-  background: linear-gradient(160deg, var(--ah-light) 0%, var(--ah-bright) 40%, var(--ah-mid) 100%);
-}
-.ade-ah-avatar-face {
-  overflow: hidden;
-  box-shadow: inset 0 0 0 2.5px rgba(255, 255, 255, 0.92), inset 0 -5px 12px rgba(0, 0, 0, 0.18);
-  background: var(--ah-mid);
-}
-.ade-ah-avatar-face img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.ade-ah-avatar-monogram {
-  display: grid;
-  place-items: center;
-  width: 100%;
-  height: 100%;
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: #fff;
-  background: linear-gradient(140deg, var(--ah-light), var(--ah-mid));
-}
-.ade-ah-avatar-gloss {
-  pointer-events: none;
-  background: linear-gradient(150deg, rgba(255, 255, 255, 0.38) 0%, rgba(255, 255, 255, 0.06) 38%, transparent 55%);
-  mix-blend-mode: screen;
-}
-.ade-ah-avatar:hover .ade-ah-avatar-body,
-.ade-ah-avatar:hover .ade-ah-avatar-floor { animation-play-state: paused; }
-@keyframes ade-ah-float {
-  0%, 100% { transform: rotateX(14deg) rotateY(-20deg) translate3d(0, 0, 0); }
-  50% { transform: rotateX(8deg) rotateY(-10deg) translate3d(0, -5px, 0); }
-}
-@keyframes ade-ah-floor {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(0.86); opacity: 0.7; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .ade-ah-avatar-body, .ade-ah-avatar-floor { animation: none; }
-}
-
-.ade-ah-id { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
-.ade-ah-name {
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.12;
-  text-shadow: 0 1px 14px rgba(0, 0, 0, 0.3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ade-ah-email { font-size: 13px; opacity: 0.9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-ah-caption { font-size: 11.5px; opacity: 0.7; }
-.ade-ah-account-id { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.ade-ah-account-id .ade-net-mono { color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.ade-ah-account-id .ade-acct-icon-btn { color: inherit; width: 22px; height: 22px; }
-
-@container modernpage (max-width: 760px) {
-  .ade-ah .kit-hero-row { flex-wrap: wrap; padding: 18px; }
-}
+/* The list, then what is under it. */
+.ade-computers { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 
 /* ── account details ────────────────────────────────────────────────── */
 
@@ -586,14 +396,8 @@
   padding: 6px 8px 6px 14px;
 }
 .ade-acct-fact + .ade-acct-fact { border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent); }
-.ade-acct-fact dt { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--kit-text-3); }
-.ade-acct-fact dd { margin: 0; display: flex; align-items: center; gap: 10px; min-width: 0; }
-.ade-acct-fact-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--color-fg); }
-.ade-acct-fact-value.ade-net-mono { font-size: 12px; }
-.ade-acct-fact-note { min-width: 0; flex: 1 1 auto; font-size: 11.5px; color: var(--kit-text-3); }
-.ade-acct-fact dd > .ade-acct-fact-value + .ade-acct-fact-note { flex: 0 1 auto; }
-.ade-acct-signout { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 12px; padding: 0 2px; }
+.ade-acct-fact-label { font-size: 12px; color: var(--kit-text-3); }
+.ade-acct-fact-value { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 13px; color: var(--color-fg); overflow-wrap: anywhere; }
 @container modernpage (max-width: 560px) {
   .ade-acct-fact { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .ade-acct-signout { flex-direction: column; align-items: flex-start; }
 }

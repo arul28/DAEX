@@ -231,7 +231,7 @@ extension WorkNewChatScreen {
     }
 
     let reachable = phoneLaunchSource.answers(
-      wakeLane != nil || (remoteRepo.map { machineFleet.isLive($0.machineKey) } ?? syncService.canSendLiveRequests())
+      wakeLane != nil || (remoteRepo.map { machineFleet.isLive($0.machineKey) } ?? syncService.canAskForLiveRequests())
     )
     if reachable {
       await beginPhoneRun(request: request, target: target, files: files, existingLane: existingLane, wakeLane: wakeLane)

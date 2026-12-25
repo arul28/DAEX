@@ -660,6 +660,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       ...(machineNoWake ? { machineNoWake: true } : {}),
       // No --size stays null: the brain picks the person's saved size for new lanes.
       ...(cloudLane ? { cloudSize: sizeId, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}) } : {}),
+      ...(primary === "shell" && !usesWorkCopy && terminatorArgs?.length ? { machineShellArgv: terminatorArgs } : {}),
       ...(usesWorkCopy
         ? {
             machineWorkCopy: {
@@ -848,10 +849,14 @@ export function wakeProgressLine(progress: unknown): string | null {
   if (progress.state === "starting") {
     return `· ${name} is asleep: starting it${progress.mac === true ? " (a Mac takes a few minutes)" : ""}…`;
   }
+  if (progress.state === "settling") return `· ${name} doesn't take work right now. Trying again${typeof progress.budgetMs === "number" ? ` for up to ${Math.round(progress.budgetMs / 1000)} seconds` : ""}…`;
   if (progress.state === "waiting") return `· still starting ${name}… ${elapsed}`;
   if (progress.state === "online") return `· ${name} is up (${elapsed}).`;
   return null;
 }
+
+/** A cloud runner that isn't ready this soon is started or woken: the command says what it waits for. */
+const CLOUD_RUNNER_SAY_WAIT_AFTER_MS = 2_000;
 
 /** How often a long call to another machine says it is still waiting. */
 const REMOTE_WAIT_PROGRESS_EVERY_MS = 30_000;
@@ -909,7 +914,7 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
     try {
       return machineCallStartsComputer(step.method, step.params({}));
     } catch {
-      return false;
+      return true;
     }
   });
 }
@@ -989,8 +994,10 @@ export async function createMachineRemoteConnection(
    * cloud lane's computer is private to that lane; reading or messaging a chat
    * on a cloud lane does not pass through this guard. Fails closed when the
    * cloud computer list cannot be verified (except when the account has no
-   * DAEX Cloud access at all).
+   * DAEX Cloud access at all). The same read says which system runs there
+   * (`targetSystem`; null when the list does not say).
    */
+  let targetSystem: NeededSystem | null = null;
   let remoteWorkCloudCheck: Promise<void> | null = null;
   const assertNotCloudLaneForRemoteWork = (): Promise<void> => {
     if (!remoteWorkCloudCheck) {
@@ -999,7 +1006,6 @@ export async function createMachineRemoteConnection(
           socketClient.request("machines.list", { includeProjects: false }).catch(() => null),
           readCloudComputerKeysChecked(socketClient),
         ]);
-        if (cloudCheck.state === "no_cloud") return;
         const listed = isRecord(roster) && roster.state === "ok" && Array.isArray(roster.machines)
           ? roster.machines.filter(isRecord) as unknown as AdeAccountMachine[]
           : null;
@@ -1010,6 +1016,8 @@ export async function createMachineRemoteConnection(
         } catch {
           return;
         }
+        targetSystem = neededSystemOfPlatform(selected.platform);
+        if (cloudCheck.state === "no_cloud") return;
         if ((selected as unknown as Record<string, unknown>).isThisMachine === true) return;
         const key = selected.machineKey.toLowerCase();
         // A borrowed DAEX Cloud runner explicitly ensured for THIS chat is allowed;
@@ -1054,8 +1062,25 @@ export async function createMachineRemoteConnection(
   };
 
   /** The other machine's answer, and its display name when the brain says it. */
-  let targetName = machine;
+  let targetName = options.cloudRunner?.label ?? machine;
+  /**
+   * A computer's first command makes this chat's copy of its code there, which
+   * can take minutes. The command itself hasn't run then, so it is sent again
+   * until the copy is ready.
+   */
   const callRemoteAnswer = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
+    const giveUpAt = Date.now() + WORK_COPY_READY_WAIT_MS;
+    for (let told = false; ; told = true) {
+      try {
+        return await callRemoteAnswerOnce(method, params);
+      } catch (error) {
+        if (!isWorkCopyPreparing(error) || Date.now() >= giveUpAt) throw error;
+        if (!told) process.stderr.write(`· Copying this chat's code to ${targetName} for the first time. The command runs when it's there.\n`);
+        await new Promise((resolve) => setTimeout(resolve, WORK_COPY_READY_POLL_MS));
+      }
+    }
+  };
+  const callRemoteAnswerOnce = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
     // A verb that runs long there too (an iOS build, a Gradle install, a test
     // run): this brain waits that verb's own budget for it, so this end
     // waits longer still, and says on stderr that it is waiting.
@@ -1951,7 +1976,8 @@ export async function createMachineRemoteConnection(
         await assertNotCloudLaneForRemoteWork();
         // The checkout the command runs from: the lane worktree, or the project
         // --project-root names (whose remote picked the project there).
-        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null));
+        const windowsArgv = targetSystem === "windows" ? options.machineShellArgv ?? null : null;
+        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, windowsArgv));
         try {
           return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
@@ -2059,6 +2085,18 @@ function machineRefusal(error: unknown, machine: string): unknown {
     return new CliToolError(CLOUD_COMPUTER_SLEEPING_SENTENCE, { machine, code: CLOUD_COMPUTER_SLEEPING_CODE });
   }
   return new CliToolError(error.message, { machine, ...(error.data !== undefined ? { data: error.data as JsonObject } : {}) });
+}
+
+/** How long the first command on a computer waits for the copy of the chat's code there. */
+const WORK_COPY_READY_WAIT_MS = 15 * 60_000;
+const WORK_COPY_READY_POLL_MS = 5_000;
+
+/** `work_copy_preparing` (`adeRpcServer.ts`): nothing ran, and the copy goes on being made there. An older brain between them drops the code. */
+function isWorkCopyPreparing(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+  const data = details && isRecord(details.data) ? details.data : null;
+  return data?.code === "work_copy_preparing" || /^The copy of this chat's code on .+ is still being made/.test(error.message);
 }
 
 function isShellOrTerminalAction(params: JsonObject): boolean {
@@ -2541,14 +2579,22 @@ export async function ensureCloudRunnerTarget(
       };
     }
 
+    // A runner that is awake answers at once. A start or a wake can ask the person first, on a card in the chat.
+    const slow = setTimeout(() => {
+      process.stderr.write(
+        `· Getting this chat's ${BRAND.CLOUD_NAME} runner ready. If a card in the chat asks for approval, this command waits for the answer (up to 5 minutes).\n`,
+      );
+    }, CLOUD_RUNNER_SAY_WAIT_AFTER_MS);
     const answer = await client.request("cloud.call", {
       action: "runner_ensure",
       args: {
         os,
         ...(size ? { size } : {}),
         ...(projectOrigin ? { projectOrigin } : {}),
+        // Whose pick covers the start: "Where should iPhone work run?" and its siblings.
+        ...(deviceKind === "ios" || deviceKind === "android" ? { deviceKind } : os === "mac" && deviceKind ? { deviceKind: "mac" } : {}),
       },
-    });
+    }).finally(() => clearTimeout(slow));
     const payload = isRecord(answer) && isRecord(answer.result) ? answer.result : answer;
     const runner = isRecord(payload) ? payload : null;
     const machineKey = runner ? asString(runner.machineKey) : null;

@@ -413,7 +413,7 @@ struct PrDetailPreviewHost: View {
 struct PrDiffPreviewHost: View {
   var body: some View {
     NavigationStack {
-      PrFileDiffPage(files: PrFlatPreviewData.files, initialIndex: 1, canOpenFiles: true, onOpenFile: { _ in }, onCopyPath: { _ in })
+      PrFileDiffPage(files: PrFlatPreviewData.files, initialIndex: 1, canOpenFiles: true, diffs: PrDiffPlaces(), onOpenFile: { _ in }, onCopyPath: { _ in })
     }
   }
 }

@@ -1,13 +1,10 @@
 /**
  * The account's project list at service level: the store in
- * `src/accountProjects/store.ts` runs against a real SQLite engine (node:sqlite)
- * behind a D1-shaped adapter. The adapter keeps D1's rules the store depends on:
- * `batch` is one transaction that rolls back whole when a statement fails, and
- * a constraint failure surfaces as the same "UNIQUE constraint failed" error.
- * The fake D1 in `./fakeD1` does not model these tables, so it cannot run the
- * race and merge logic under test here.
+ * `src/accountProjects/store.ts` runs against the real schema on a real SQLite
+ * engine. The store depends on D1's own rules: `batch` is one transaction that
+ * rolls back whole when a statement fails, and a constraint failure is the same
+ * "UNIQUE constraint failed" error.
  */
-import { openMigratedMemoryDb } from "./sqliteD1";
 import { describe, expect, it } from "vitest";
 import {
   addProject,
@@ -17,86 +14,29 @@ import {
   type CopyPlanInput,
   type IdentityInput,
 } from "../src/accountProjects/store";
-
-/** The part of node:sqlite's `DatabaseSync` this test uses. The package's @types/node predates the module. */
-type SqliteEngine = {
-  exec(sql: string): void;
-  prepare(sql: string): { all(...params: unknown[]): unknown[]; run(...params: unknown[]): unknown };
-};
+import { sqliteD1 } from "./sqliteD1";
 
 const USER = "user-a";
 
-class SqliteStatement {
-  private params: unknown[] = [];
-
-  constructor(
-    private readonly engine: SqliteEngine,
-    private readonly sql: string,
-  ) {}
-
-  bind(...values: unknown[]): SqliteStatement {
-    this.params = values.map((value) => value ?? null);
-    return this;
-  }
-
-  private rows(): Record<string, unknown>[] {
-    return this.engine.prepare(this.sql).all(...(this.params as never[])) as Record<string, unknown>[];
-  }
-
-  private execute(): { results: Record<string, unknown>[]; success: true; meta: Record<string, never> } {
-    if (/^\s*select\b/i.test(this.sql)) return { results: this.rows(), success: true, meta: {} };
-    this.engine.prepare(this.sql).run(...(this.params as never[]));
-    return { results: [], success: true, meta: {} };
-  }
-
-  async first<T>(): Promise<T | null> {
-    return (this.rows()[0] ?? null) as T | null;
-  }
-
-  async all(): Promise<{ results: Record<string, unknown>[] }> {
-    return { results: this.rows() };
-  }
-
-  /** @internal Used by batch: runs inside the batch's transaction. */
-  _execute(): unknown {
-    return this.execute();
-  }
-}
-
-/** D1's `batch`: one transaction. A failing statement rolls the whole batch back and throws. */
-class SqliteD1 {
-  readonly engine = openMigratedMemoryDb();
-
-  prepare(sql: string): SqliteStatement {
-    return new SqliteStatement(this.engine, sql);
-  }
-
-  async batch(statements: SqliteStatement[]): Promise<unknown[]> {
-    const hook = this.beforeNextBatch;
-    this.beforeNextBatch = null;
-    hook?.();
-    this.engine.exec("begin");
-    try {
-      const results = statements.map((statement) => statement._execute());
-      this.engine.exec("commit");
-      return results;
-    } catch (error) {
-      this.engine.exec("rollback");
-      throw error;
-    }
-  }
-
-  /** One-shot: runs just before the next batch, as a purge from another request would. */
-  beforeNextBatch: (() => void) | null = null;
-
-  addMachine(userId: string, machineKey: string): void {
-    this.engine.prepare("insert into machines (user_id, machine_key, name, created_at, last_seen_at) values (?, ?, 'test', 0, 0)").run(userId, machineKey);
-  }
-}
-
 /** The D1 binding the store receives. */
-function openDb(): SqliteD1 {
-  return new SqliteD1();
+function openDb() {
+  const { DB, native, insert } = sqliteD1();
+  const db = {
+    ...DB,
+    engine: native,
+    /** One-shot: runs just before the next batch, as a purge from another request would. */
+    beforeNextBatch: null as (() => void) | null,
+    batch: (statements: D1PreparedStatement[]) => {
+      const hook = db.beforeNextBatch;
+      db.beforeNextBatch = null;
+      hook?.();
+      return DB.batch(statements);
+    },
+    addMachine: (userId: string, machineKey: string) => {
+      insert("machines", { user_id: userId, machine_key: machineKey, name: "test", created_at: 0, last_seen_at: 0 });
+    },
+  };
+  return db;
 }
 
 function repo(owner: string, name: string, repoId: number | null = null): IdentityInput {

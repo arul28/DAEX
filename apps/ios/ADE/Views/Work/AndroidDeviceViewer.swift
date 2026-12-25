@@ -54,7 +54,7 @@ struct AndroidDeviceViewer: View {
   @FocusState private var keyboardFocused: Bool
   /// One switch for both viewers: the person asked for the readout, not for
   /// one kind of device.
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// stream. The simulator viewer's Live Inspect, on the emulator's UI tree.
   @State private var inspect: LiveInspectMarkupModel?
@@ -422,9 +422,12 @@ struct AndroidDeviceViewer: View {
       .frame(width: rect.width, height: rect.height)
       .clipShape(RoundedRectangle(cornerRadius: corners, style: .continuous))
       .position(x: rect.midX, y: rect.midY)
-      .opacity(model.health.phase == .streaming || model.health.phase == .reconnecting ? 1 : 0.45)
+      .opacity(model.health.phase == .streaming || waitsForNewPicture ? 1 : 0.45)
       .allowsHitTesting(false)
   }
+
+  /// The last picture is up while a new dial is on its way.
+  private var waitsForNewPicture: Bool { hasRenderedPicture && model.health.isDialing }
 
   @ViewBuilder
   private var pictureContent: some View {
@@ -469,8 +472,12 @@ struct AndroidDeviceViewer: View {
             .transition(.opacity)
         }
         Spacer(minLength: 0)
-        if !showsPlaceholder, let message = model.overlayMessage {
-          statusOverlay(message)
+        if !showsPlaceholder {
+          if waitsForNewPicture {
+            LiveHeldPictureTag()
+          } else if let message = model.overlayMessage {
+            statusOverlay(message)
+          }
         }
         Spacer(minLength: 0)
         if !menuOpen, let hint {

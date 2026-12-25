@@ -95,38 +95,6 @@
 
 /* ── Storage ────────────────────────────────────────────────────────────── */
 
-.ade-health-bar { height: 8px; }
-
-.ade-health-hbars { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
-.ade-health-hbar {
-  display: grid;
-  grid-template-columns: minmax(0, 220px) minmax(0, 1fr) 76px;
-  align-items: center;
-  gap: 12px;
-  font-size: 12px;
-}
-.ade-health-hbar-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.ade-health-hbar-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-fg); }
-.ade-health-hbar-track { position: relative; height: 6px; border-radius: 999px; background: var(--kit-track); overflow: hidden; }
-.ade-health-hbar-track > span { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--kit-fill); }
-.ade-health-hbar-track > span[data-other] { opacity: 0.5; }
-.ade-health-hbar-value { text-align: right; font-size: 11.5px; color: var(--kit-text-2); }
-
-.ade-health-plan > .ade-health-plan-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 9px 14px;
-  font-size: 12.5px;
-  color: var(--color-fg);
-}
-.ade-health-plan > .ade-health-plan-row + .ade-health-plan-row { border-top: 1px solid var(--kit-rule); }
-.ade-health-plan-row[data-total="true"] { font-weight: 600; }
-.ade-health-plan-row[data-note="true"] { font-size: 12px; color: var(--kit-text-3); line-height: 1.45; }
-.ade-health-plan-count { color: var(--kit-text-3); font-size: 11px; }
-
-.ade-health-details { display: flex; flex-direction: column; gap: 20px; }
 .ade-health-detail-block { display: flex; flex-direction: column; gap: 8px; }
 .ade-health-detail-head { display: flex; flex-direction: column; gap: 2px; }
 .ade-health-detail-title { font-size: 13px; font-weight: 500; color: var(--color-fg); }
@@ -269,17 +237,3 @@
 @media (prefers-reduced-motion: reduce) {
   .ade-health-caret { transition: none; }
 }
-
-/* ── Service charts ─────────────────────────────────────────────────────── */
-
-.ade-health-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-.ade-health-chart-grid > .ade-health-chart-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.ade-health-chart-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.ade-health-chart-value { font-size: 13px; font-weight: 600; color: var(--color-fg); }
-.ade-health-quiet { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--kit-text-2); }
-.ade-health-quiet > svg { color: var(--kit-ok); }
-.ade-health-hbar[data-compact="true"] { grid-template-columns: minmax(0, 130px) minmax(0, 1fr) 44px; }
-
-/* Storage legend: two columns under the bar, with room between them so a
-   label never runs into the next column's values. */
-.ade-health-split .usage-split-legend { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 64px; }

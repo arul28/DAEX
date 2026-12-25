@@ -702,9 +702,11 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       threadKey: ChatThreadKey(machineKey: "mac-1", sessionId: "open-chat", scope: .project("p1")),
       botChatActive: false,
       connectionIsConnected: true,
-      connectionIsHostUnreachable: false,
-      transportHealth: .connected,
       hostReachable: true,
+      showsHostLive: true,
+      showsHostUnreachable: false,
+      hostIsConnecting: false,
+      transportHealth: .connected,
       shouldSuppressDomainHydrationNotices: false,
       remoteChatConnectionId: nil,
       hostDisplayName: "Studio",
@@ -746,8 +748,20 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       supportsSideChat: true,
       prsProjectionRevision: 1,
       prsRemoteRevision: 1,
+      cloudLanePrsRevision: 0,
       laneShareState: nil,
       laneShareMenuTarget: nil,
+      composer: WorkComposerSyncInputs(),
+      account: WorkDestinationAccountInputs(
+        isMuted: false,
+        freeModels: nil,
+        adsMayShow: false,
+        phoneOn: false,
+        livePhoneId: nil,
+        heldMessages: [],
+        laneState: nil,
+        sendBlockedReason: nil
+      ),
       capabilitiesMask: 0xFF
     )
     // Volatile preview & lastActivityAt changes do NOT alter WorkDestinationRemoteRosterMeta.

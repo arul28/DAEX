@@ -58,7 +58,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
   "sign-in": [
     "account.profile",
     "account.privateNetwork",
-    "account.computers",
+    "machines.list",
     "mcp.servers",
     "mcp.found",
     // Each quick setup adds a server with its keys or sign-in.
@@ -90,7 +90,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "passwords.secrets",
   ],
   money: [
-    // What cloud machines spent, what unattended agents may spend, the optional cap.
+    // What cloud machines spent, and who may start one without asking.
     "integrations.ade-cloud-spending",
     "integrations.ade-cloud-agent-limits",
     // The plan (the Stripe subscription) and the size new lanes start at (its hours rate).
@@ -139,6 +139,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "storage.archived-lanes",
     "storage.lane-build-output",
     "storage.session-lifecycle",
+    "lanes-git.release-settled",
     "storage.project-files",
   ],
 };

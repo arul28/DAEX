@@ -1,6 +1,7 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
 import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
+import { readClerkUser } from "./email";
 import { logCloud, type CloudEnv } from "./store";
 
 /**
@@ -11,7 +12,8 @@ import { logCloud, type CloudEnv } from "./store";
  *
  * Closed names and values only: no instance id, name, size in numbers, price,
  * message or Stripe id. The distinct id is the same account hash the apps
- * identify with. The uuid comes from the account, the action, a key and a
+ * identify with, and `is_internal` marks DAEX's own accounts
+ * (`sendAccountEvent`). The uuid comes from the account, the action, a key and a
  * time bucket, so a retry or a repeat inside the bucket stays one event.
  */
 
@@ -59,8 +61,8 @@ const CAPTURE_TIMEOUT_MS = 2_000;
 const HOUR_MS = 60 * 60_000;
 const MINUTE_MS = 60_000;
 
-/** What a capture reads: PostHog's token and host. */
-type AnalyticsEnv = Pick<CloudEnv, "POSTHOG_PROJECT_TOKEN" | "POSTHOG_HOST">;
+/** What a capture reads: PostHog's token and host, and Clerk's key for `is_internal`. */
+type AnalyticsEnv = Pick<CloudEnv, "POSTHOG_PROJECT_TOKEN" | "POSTHOG_HOST" | "CLERK_SECRET_KEY">;
 
 /** One event to PostHog's capture API; nothing without a token. Throws when PostHog can't be reached. */
 export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string, unknown>): Promise<void> {
@@ -76,12 +78,68 @@ export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string,
   if (!response.ok) logCloud("cloud.analytics_capture_failed", { status: response.status });
 }
 
+/** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
+const SERVER_DISTINCT_ID = "ade-cloud-server";
+
+const INTERNAL_KEPT_MS = 10 * MINUTE_MS;
+const INTERNAL_KEYS_MAX = 1_000;
+/**
+ * Answers this isolate keeps (no answer: a minute), so a client that retries in a loop costs Clerk one read.
+ * Settled answers only: a request never waits on I/O another request started, so overlapping events each read.
+ */
+const internalAccounts = new Map<string, { internal: boolean | null; until: number }>();
+
+function keptInternal(userId: string): { internal: boolean | null } | undefined {
+  const kept = internalAccounts.get(userId);
+  return kept && kept.until > Date.now() ? kept : undefined;
+}
+
+/** Whether the account is DAEX's own (`hasInternalFlag`), or null when Clerk gave no answer. */
+async function isInternalAccount(env: AnalyticsEnv, userId: string): Promise<boolean | null> {
+  const kept = keptInternal(userId);
+  if (kept) return kept.internal;
+  const user = await readClerkUser(env, userId).catch(() => null);
+  // A read with no answer never takes back what an overlapping one learned.
+  const internal = user ? user.internal : keptInternal(userId)?.internal ?? null;
+  if (internal === null) logCloud("cloud.analytics_internal_unread");
+  if (internalAccounts.size >= INTERNAL_KEYS_MAX) internalAccounts.clear();
+  internalAccounts.set(userId, { internal, until: Date.now() + (internal === null ? MINUTE_MS : INTERNAL_KEPT_MS) });
+  return internal;
+}
+
+/**
+ * One event on an account's distinct id, or on the server's (`userId` null).
+ * Adds `is_internal`, which the dashboards filter on, by the rule the sign-up
+ * uses. An event about the server, or with no answer from Clerk, goes without it.
+ */
+async function sendAccountEvent(
+  env: AnalyticsEnv,
+  userId: string | null,
+  event: { event: string; uuid: string; timestamp: string; properties: Record<string, unknown> },
+): Promise<void> {
+  const internal = userId ? await isInternalAccount(env, userId) : null;
+  await sendAnalyticsEvent(env, {
+    ...event,
+    distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
+    properties: { ...event.properties, ...(internal === null ? {} : { is_internal: internal }) },
+  });
+}
+
+/**
+ * The runtime's own `waitUntil`, from the Worker's entry (`index.ts`): a caller far from the request often has none,
+ * and an event nobody holds is cut off with the invocation. Unset in a benchmark, where nothing cuts it off.
+ */
+let runtimeWaitUntil: CloudWaitUntil;
+export function holdAnalyticsWith(waitUntil: NonNullable<CloudWaitUntil>): void {
+  runtimeWaitUntil = waitUntil;
+}
+
 function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
   // Analytics never fails a request or a tick.
   const quiet = work.catch((error: unknown) => {
     logCloud("cloud.analytics_capture_failed", { message: error instanceof Error ? error.name : "unknown" });
   });
-  if (waitUntil) waitUntil(quiet);
+  (waitUntil ?? runtimeWaitUntil)?.(quiet);
 }
 
 /**
@@ -95,9 +153,8 @@ export function captureCloudAction(env: CloudEnv, waitUntil: CloudWaitUntil, use
   const bucket = Math.floor(now / bucketMs) * bucketMs;
   const seedKey = event.action === "refused" ? `${event.refusal}` : key;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_action",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-action-v1:${userId}:${event.action}:${seedKey}:${bucket}`),
       timestamp: new Date(bucket).toISOString(),
       properties: {
@@ -157,9 +214,8 @@ export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const cap = (value: number) => Math.min(DAY_COUNT_CAP, Math.max(0, Math.floor(value)));
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_day",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-day-v1:${userId}:${day}`),
       timestamp: `${day}T12:00:00.000Z`,
       properties: {
@@ -201,9 +257,8 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_referral",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-referral-v1:${userId}:${event.step}:${event.result ?? ""}:${event.reason ?? ""}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -236,9 +291,8 @@ export function captureCloudPromo(env: CloudEnv, waitUntil: CloudWaitUntil, user
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_promo_code",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-promo-v1:${userId}:${event.step}:${event.code ?? ""}:${event.reason ?? ""}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -291,9 +345,8 @@ export function captureCloudFreePlan(env: CloudEnv, waitUntil: CloudWaitUntil, u
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const day = Math.floor(now / (24 * HOUR_MS)) * 24 * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_free_plan",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-free-plan-v1:${userId}:${step}:${day}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -338,9 +391,8 @@ export function captureGithubAppConnect(
 ): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_github_app_connect",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-github-app-connect-v1:${userId}:${event.step}:${signInId}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -383,9 +435,8 @@ export function captureCloudSignInStep(
 ): void {
   if (!waitUntil || !env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_sign_in_step",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-sign-in-step-v1:${userId}:${event.step}:${key}:${event.step === "code_sent" || event.step === "code_refused" ? now : ""}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -428,9 +479,8 @@ export function captureCloudIdleCleanup(env: CloudEnv, waitUntil: CloudWaitUntil
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_idle_cleanup",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-idle-cleanup-v1:${userId}:${event.step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -476,9 +526,6 @@ export type CloudSafetyExtra = {
   operation?: "hosted_create" | "cloud_create" | "free_model_turn";
 };
 
-/** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
-const SERVER_DISTINCT_ID = "ade-cloud-server";
-
 /** One `ade_cloud_safety` per account (or the server), step, `key` (hashed into the uuid, never sent) and hour. */
 export function captureCloudSafety(
   env: AnalyticsEnv,
@@ -492,9 +539,8 @@ export function captureCloudSafety(
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_safety",
-      distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -539,9 +585,8 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_phone",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-phone-v1:${userId}:${event.step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -577,9 +622,8 @@ export type ScoutTextsEvent = {
 export function captureScoutTexts(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: ScoutTextsEvent, key: string, now: number): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_scout_texts",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-scout-texts-v1:${userId}:${event.step}:${event.reason ?? ""}:${key}`),
       timestamp: new Date(now).toISOString(),
       properties: { client: "account", step: event.step, ...(event.reason ? { reason: event.reason } : {}), $geoip_disable: true },
@@ -599,9 +643,8 @@ export type UpstreamTaskStep = "github_connected" | "started" | "pull_open" | "m
 export function captureUpstreamTask(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, step: UpstreamTaskStep, launchId: string, now: number): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_upstream_task",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-upstream-task-v1:${userId}:${launchId}:${step}`),
       timestamp: new Date(now).toISOString(),
       properties: { client: "account", step, $geoip_disable: true },
@@ -669,9 +712,8 @@ export function captureFreeModelsRefusal(
       returning count
     `).bind(day, userId, freeModelsRefusalKind(event.code, event.scope)).first<{ count: number }>();
     if (!env.POSTHOG_PROJECT_TOKEN?.trim() || (counted?.count ?? Infinity) > FREE_MODELS_REFUSAL_EVENTS_PER_DAY) return;
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_free_models_refused",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-free-models-refused-v1:${userId}:${event.code}:${event.scope}:${minute}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -699,9 +741,8 @@ export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: C
 export function captureFreeModelsBar(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, event: FreeModelsBarEvent, now: number): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_free_models_bar",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-free-models-bar-v1:${userId}:${event.day}:${event.percent}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -768,9 +809,8 @@ export function captureUpdateControl(
   const bucketMs = event.action === "cloud_return_held" ? HOUR_MS : MINUTE_MS;
   const bucket = Math.floor(now / bucketMs) * bucketMs;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_update_control",
-      distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-update-control-v1:${userId ?? SERVER_DISTINCT_ID}:${event.action}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -824,9 +864,8 @@ export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, us
     return;
   }
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_jev_bonus",
-      distinct_id: await accountDistinctId(userId),
       uuid: refusalKey ? await uuidFromSeed(`ade-jev-bonus-v1:${refusalKey}`) : crypto.randomUUID(),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -867,8 +906,9 @@ export type DaexVoiceAnalyticsEvent = {
 
 /**
  * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
- * account, route, reason, and hour) or settled usage report. Closed fields
- * only: never transcripts, prompts, keys, or interaction IDs.
+ * account, route, reason, and hour), settled usage report, or failed web
+ * connect (`webrtc`, refusals only). Closed fields only: never transcripts,
+ * prompts, keys, or interaction IDs.
  */
 export function captureDaexVoice(
   env: AnalyticsEnv,
@@ -892,9 +932,8 @@ export function captureDaexVoice(
       ? `ade-daex-voice-v1:${userId}:${event.seedKey}`
       : null;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_daex_voice",
-      distinct_id: await accountDistinctId(userId),
       uuid: dedupeSeed ? await uuidFromSeed(dedupeSeed) : crypto.randomUUID(),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -962,9 +1001,8 @@ export function captureArtifactsEvent(
   const bucketMs = isDaily ? 24 * HOUR_MS : isMinute ? MINUTE_MS : HOUR_MS;
   const bucket = Math.floor(now / bucketMs) * bucketMs;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_artifacts",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-artifacts-v1:${userId}:${event.action}:${event.reason ?? ""}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {

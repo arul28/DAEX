@@ -14,7 +14,7 @@ together with the first release of that page.
 
 | Part | Path |
 |---|---|
-| Server | `apps/account-directory/src/cloud/upstream.ts` (routes, tasks, the join of a project, owner route), `upstreamGithub.ts` (GitHub's public API, kept in D1), `upstreamPublic.ts` (the website's two routes and the owner's email), `upstreamGithubAccount.ts` (Connect GitHub), `upstreamRules.ts` (the rules file, also read by the form), migrations `0145_cloud_upstream.sql`, `0147_cloud_upstream_public.sql`, `0148_upstream_github_sign_in.sql` |
+| Server | `apps/account-directory/src/cloud/upstream.ts` (routes, tasks, the join of a project, owner route), `upstreamGithub.ts` (GitHub's public API, kept in D1), `upstreamPublic.ts` (the website's two routes and the owner's email), `upstreamGithubAccount.ts` (Connect GitHub), `upstreamRules.ts` (the rules file, also read by the form), `store.ts` / `credits.ts` / `routes.ts` / `cron.ts` / `macProvider.ts` (monthly free Upstream cloud credits), migrations `0145_cloud_upstream.sql`, `0147_cloud_upstream_public.sql`, `0148_upstream_github_sign_in.sql`, `0151_cloud_upstream_file_watch.sql`, `0152_cloud_upstream_credits.sql` |
 | Contract | `CloudUpstream*` in `apps/account-directory/src/cloud/contract.ts` |
 | Page | `apps/desktop/src/renderer/components/upstream/`, shared by the desktop and the web app (`/upstream`, `/upstream/tasks`, `/upstream/add`, `/upstream/:owner/:name/:number`, and the chat of a task) |
 | Form for a project | `apps/desktop/src/shared/upstreamJoin/`, one form for the app (`UpstreamAdd.tsx`) and the website (`UpstreamPage.tsx`) |
@@ -54,6 +54,30 @@ together with the first release of that page.
   few tasks: drawn for each visit, so not everyone gets the same ones, and from
   as many projects as there are, so the page is never about one project. It
   offers them below a single active task too.
+- **Monthly free Upstream credits.** Every account in good standing gets 100
+  free cloud credits each month (`CLOUD_UPSTREAM_INCLUDED_MILLI = 10_000`
+  thousandths under Pricing v3, stored in `cloud_upstream_credits` keyed by
+  `(user_id, period_start)` so it resets automatically with the account's
+  period). Upstream cloud computers (any Linux size or Mac) draw from this
+  allowance first without touching the account's regular monthly plan credits,
+  and overflow seamlessly into the regular balance only once all 100 are spent.
+  Shared account-wide Cloud iPhones still draw from your regular balance.
+  Accounts without a free plan (`hasNoFreePlan`) receive 0. Exposed in
+  `CloudAccountState.upstream.credits` and shown in the Upstream start page,
+  issues header, and issue launch dock.
+- **OpenCode models on DAEX Cloud.** `GET /cloud/models` (`cloud/models.ts`)
+  lists OpenCode Go and paid OpenCode Zen models from the newest `models.dev`
+  snapshot (its `listings`: only the models OpenCode sells now, with their own
+  names and efforts) so web, desktop, and iPhone pickers can select them before
+  a computer exists; on desktop, `useUpstreamLaunchSetup` also merges non-local, non-free
+  OpenCode models from the local runtime catalog and buckets `providerRoute ===
+  "opencode"` under `"opencode"` auth.
+- **An open pull request is not work.** When the agent is done and the project
+  has the next word (`upstreamTaskWaitsForMerge`), the task leaves Working now.
+  It stands in the Merged card, and beside a chat on the folded shelf "Waiting
+  for merge", above "Finished". It moves on by itself when GitHub says that the
+  pull request is merged or closed. A draft stays with the active tasks: it
+  waits for the person.
 - **The contributions chart is the new-chat page's chart.** The same street,
   theme color and line of totals. A day counts the tasks started and the pull
   requests merged. Most days hold one or two, so `busyFloor` sets what a full
@@ -102,14 +126,16 @@ it, and it does not join their list of projects.
 about what is true now (`upstreamSay`), and the buttons are the answers. The
 order is: a task that needs the person, one that failed or could not start, a
 merge since the last visit, a task that is ready, work that goes on, a start, a
-closed pull request, work in review, a draft, and then the question what to
-fix. It says "merged" only after GitHub says so. While GitHub has not answered,
+closed pull request, work in review (for two days: after that it is no news), a
+draft, and then the question what to fix. It says "merged" only after GitHub says so. While GitHub has not answered,
 it says that, and not that nothing is open. A merge gets its confetti once on
 each computer (`ade.upstream.toldAt.v1`), and news older than seven days is not
 told.
 
 The otter is art of the bot avatars (`UPSTREAM_OTTER`), but no scout can pick
-it: the iPhone app does not have it.
+it: the iPhone app does not have it. It is drawn larger than any scout, so it is
+the one face with 320 px sheets and a 384 px still. A click starts its move at
+once and does not wait for the end of a loop.
 
 ## How a launch works
 
@@ -158,8 +184,8 @@ moment give one task.
 
 ## The rules file
 
-A project's owner writes `.github/upstream.yml` on the default branch, by a pull
-request:
+A project's owner writes `.github/upstream.yml` on the default branch, by a
+commit or by a pull request:
 
 ```yaml
 labels:
@@ -181,9 +207,24 @@ open-pull-requests: 3
   A project that never had one (`yoink-labs/split`) offers all of its issues.
 
 The form makes this text with `upstreamRulesText` and opens GitHub's own page
-for a new file with it. It writes nothing itself. The file comes by a pull
-request, and Submit works only after that pull request is merged: the server
-reads the default branch.
+for a new file with it. It writes nothing itself.
+
+- **It starts with every issue.** A label narrows the list only after the person
+  picks it, and each label shows how many open issues have it. The arrow in the
+  preview reads the issues again, and so does a return to the page.
+- **"Open GitHub" is the last thing to press.** The form reads the public file
+  and looks for the open pull request that adds it, when the person comes back
+  and now and then while the page is in front. Once the file is on the default
+  branch, the form sends the project by itself.
+- **A closed page loses nothing.** The first press sends the project's name, and
+  the server looks for the file for two weeks (`lookForRules`, each hour, less
+  often for an older one). The owner hears of a project only when its file is
+  there. The browser keeps the form for 30 days (`daex.upstream.join.v1`).
+- **A project that has the file already** gets its rules in the form. GitHub's
+  editor can't be filled in from a link, so for other rules the button copies
+  the text and opens the file.
+- GitHub gives a browser 60 reads an hour without a sign-in. When it does not
+  answer, "Submit project" lets the server look.
 
 ## Connect GitHub
 
@@ -218,14 +259,14 @@ only (`UPSTREAM_GITHUB_APP`).
 | Route | Answer |
 |---|---|
 | `GET /public/upstream` | The approved projects and their open issues, no person in it. Kept for 30 seconds, 30 reads a minute for one address |
-| `POST /public/upstream/projects` `{repo}` | `joined`, `no_rules` (with the branch it looked at), `refused` (with the sentence to show) or `sent`. 6 a minute for one address, 1,000 an hour for all together |
+| `POST /public/upstream/projects` `{repo}` | `joined`, `no_rules` (with the branch it looked at; the server looks for the file from then on), `refused` (with the sentence to show) or `sent`. 6 a minute for one address, 1,000 an hour for all together |
 
 The app sends the same form to `POST /cloud/upstream/projects`, with the same
 answers, for a signed-in person: 30 an hour for one account, apart from the
 website's count.
 
 A project that asks is only written down. The owner of DAEX sees it in
-`cloud-owner.mjs upstream` ("asks to join") and in at most one email a day, and
+`cloud-owner.mjs upstream` ("asks to join", or "no file yet") and in at most one email a day, and
 approves it by hand as before.
 
 ## Limits

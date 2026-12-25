@@ -59,7 +59,7 @@ import {
   resolvePermissionLevel,
   type PermissionLevel,
 } from "../../../shared/permissionLadder";
-import { isRemoteRuntimeConnectionError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
+import { isRemoteRuntimeConnectionError, isRuntimeTransportTimeoutError, errorMessage } from "../../../shared/runtimeErrors";
 import type {
   AgentChatCrossMachineDestinationPreflightResult,
   AgentChatCrossMachineBatchMoveArgs,
@@ -376,10 +376,6 @@ const IDLE_POLL_MS = 250;
 /** After the person denies an agent's move, the agent may not ask again for this long. */
 const AGENT_ASK_AFTER_DECLINE_MS = 2 * 60_000;
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function isDefinitiveCrossMachineReturnRefusal(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return isCodedError(error, CROSS_MACHINE_RETURN_REFUSED_CODE)
@@ -658,7 +654,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     try {
       machines = await listMachineOptions(inspection.originUrl);
     } catch (error) {
-      deps.logger.warn("agent_chat.cross_machine_handoff_machines_failed", { error: errorText(error) });
+      deps.logger.warn("agent_chat.cross_machine_handoff_machines_failed", { error: errorMessage(error) });
     }
     return {
       machines,
@@ -1133,7 +1129,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
           if (isCrossMachineSourceStaleError(error)) throw new StaleCapsuleError(persisted.record.targetMachineName, true);
           // The check itself failed (git, the lane): nothing is known about the
           // chat, so nothing is resent. Keep the capsule for a retry.
-          throw new UncheckedCapsuleError(errorText(error));
+          throw new UncheckedCapsuleError(errorMessage(error));
         }
       }
       if (prepared) {
@@ -1237,7 +1233,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
             returnRefused: {
               handoffId: persisted.record.handoffId,
               machineKey: persisted.record.targetMachineKey,
-              reason: errorText(error),
+              reason: errorMessage(error),
               at: now(),
             },
           });
@@ -1247,7 +1243,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
             "failed",
             // The destination's refusal says what happens next (a retry or a
             // new move starts it there as a new chat).
-            errorText(error),
+            errorMessage(error),
             { acceptanceStarted: false },
           );
           return;
@@ -1301,7 +1297,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         deps.logger.warn("agent_chat.cross_machine_handoff_mark_failed", {
           sessionId,
           handoffId: persisted.record.handoffId,
-          error: errorText(markError),
+          error: errorMessage(markError),
         });
       }
       persisted = write(sessionId, persisted, {
@@ -1364,7 +1360,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         );
         return;
       }
-      end(sessionId, current, "failed", errorText(error), { acceptanceStarted });
+      end(sessionId, current, "failed", errorMessage(error), { acceptanceStarted });
     }
   };
 
@@ -1446,7 +1442,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       // The check itself failed: whether the capsule still matches is
       // unknown, so neither resend it nor prepare a new one. Nothing changes.
       if (checkError) {
-        throw new Error(`Couldn't check the chat before retrying: ${errorText(checkError)}`);
+        throw new Error(`Couldn't check the chat before retrying: ${errorMessage(checkError)}`);
       }
       if (stale) {
         throw new StaleCapsuleError(persisted.record.targetMachineName, persisted.record.state === "unknown");

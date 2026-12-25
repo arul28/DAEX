@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
-import { routeLaneBackups } from "../src/cloud/laneBackups";
+import { deleteBackupsForLane, routeLaneBackups } from "../src/cloud/laneBackups";
+import { sealJson, userKeys } from "../src/cloud/seal";
 import type { CloudEnv } from "../src/cloud/store";
+import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
+import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -76,4 +79,40 @@ describe("a backup delete that an upload overtakes", () => {
     uploading = false;
     expect([await afterComputerDeleted(env, COMPUTER, true), await left()]).toEqual([true, []]);
   });
+
+  it("takes the lane's staged version along with a deleted lane, and leaves the branches no lane names and other lanes", async () => {
+    uploading = false;
+    for (const laneId of ["lane-1", stagedVersionId("lane-1"), stagedVersionId("lane-2"), unownedBranchId("/w/web", "old")]) {
+      exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, saved_at, updated_at) values ('user-1', 'key-b', ?, 'upload-0', ?, ?)", laneId, NOW, NOW);
+    }
+    const lanes = async () => (await env.DB.prepare("select lane_id from cloud_lane_backups").all<{ lane_id: string }>()).results.map((row) => row.lane_id).sort();
+    // A lane that moved to the person's own machine: a staged copy that is still here is one that machine couldn't take.
+    await deleteBackupsForLane(env, "user-1", "lane-1", false);
+    expect(await lanes()).toContain(stagedVersionId("lane-1"));
+    await deleteBackupsForLane(env, "user-1", "lane-1");
+    expect(await lanes()).toEqual([unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
+  });
+});
+
+it("a computer with more copies than one list holds reads them all, each with its branch's exact name", async () => {
+  const sealing = { ...env, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as CloudEnv;
+  const keys = (await userKeys(sealing, "user-1", NOW))!;
+  for (let index = 0; index < 201; index += 1) {
+    const laneId = `branch:${index}`;
+    const facts = await sealJson(keys, `ade.cloud.backup.facts.v1\0user-1\0key-b\0${laneId}`, { branchRef: `fix-${index}\u00a0`, headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 1 });
+    exec(
+      "insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, fingerprint, facts_sealed, saved_at, updated_at) values ('user-1', 'key-b', ?, 'upload-0', ?, ?, ?, ?)",
+      laneId, "c".repeat(64), facts, NOW + index, NOW,
+    );
+  }
+  const api = createCloudApiClient({
+    baseUrl: "https://directory.test",
+    accessToken: async () => "token",
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      return await routeLaneBackups(new Request(url), url, url.pathname, sealing, "user-1", NOW);
+    },
+  });
+  expect(new Set((await api.laneBackups(null, "key-b")).map((backup) => backup.branchRef)).size).toBe(201);
+  expect((await api.laneBackups("branch:0"))[0]!.branchRef).toBe("fix-0\u00a0");
 });

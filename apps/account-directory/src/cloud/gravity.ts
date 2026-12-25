@@ -1,5 +1,5 @@
 import { gravityAds, type ModelUsage } from "@gravity-ai/api";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import {
   CLOUD_PATHS,
   CLOUD_SPONSORED_CHOICES,

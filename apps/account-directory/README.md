@@ -68,7 +68,7 @@ path), stored by migration `0011` and returned on every row. A register that
 omits them keeps the stored values.
 
 Shown client text (`adeHome`, the device flow's `machine_name`) goes through
-`boundedDisplayText` (`src/displayText.ts`): it replaces control and format
+`boundedDisplayText` (`apps/worker-common/src/displayText.ts`): it replaces control and format
 characters, folds whitespace and cuts the length. It cleans, never refuses.
 
 ## A resting ADE Cloud computer in the machine list
@@ -333,10 +333,8 @@ D1 refuses every write, so the route can never fill it.
 ADE machines. ADE's model router reads it to rate each route (harness × model
 × effort). The Worker builds a new snapshot once a day.
 
-The contract is `src/modelRegistryContract.ts`. Its desktop copy is
-`apps/desktop/src/shared/routerRegistry.ts`, and
-`test/modelRegistryContract.test.ts` fails when the two disagree. The contract
-names each field and its units.
+The contract is `apps/desktop/src/shared/routerRegistry.ts`, which the desktop
+app and this Worker both import. It names each field and its units.
 
 | | |
 |---|---|
@@ -361,7 +359,12 @@ names each field and its units.
   `MODEL_REGISTRY_MEDIA_SCORES`. `modelSlug` names an LLM only on an exact
   name match.
 - `prices`: models.dev per-token prices for each channel in
-  `MODEL_REGISTRY_PRICE_CHANNELS`, with context tiers.
+  `MODEL_REGISTRY_PRICE_CHANNELS`, with context tiers. It keeps the models a
+  channel stopped selling.
+- `listings`: the models OpenCode Go and OpenCode Zen sell now, with their
+  names and effort levels. A `deprecated` or `alpha` model is not in it, as a
+  running OpenCode does not list it; a `beta` one is. A channel with no live
+  model is there and empty. `GET /cloud/models` reads this.
 - `sources`: per source (`artificialAnalysis`, `modelsDev`, `media`), the
   last read and whether it worked.
 
@@ -381,8 +384,9 @@ names each field and its units.
   owner accepted this risk. Set `MODEL_REGISTRY_REFRESH=0` to stop collection
   at once. Serving continues from stored snapshots.
 - **Cadence.** The minute cron refreshes when the newest snapshot is 24 hours
-  old. A one-row claim (`model_registry_refresh_claim`, 15 minutes) stops two
-  refreshes at once. A refresh that stores nothing waits ten minutes, doubling
+  old, or has no `listings`. A one-row claim (`model_registry_refresh_claim`,
+  15 minutes) stops two refreshes at once. A refresh that stores nothing, or
+  stores a snapshot that still has no `listings`, waits ten minutes, doubling
   per failure up to 24 hours (`failures`).
 - **Failure isolation.** A source that fails (HTTP error, fewer than 100
   variants, no agent rows, bad JSON, no channel) keeps its previous data with
@@ -450,7 +454,8 @@ that track.
 ## Staged update rollout rings and kill switch
 
 App-agnostic Traffic Cop control plane (`src/updates/`, DAEX host adapter in
-`src/daexUpdatesHost.ts`, migration `0112_update_rollout_rings.sql`) for
+`src/daexUpdatesHost.ts`, migrations `0112_update_rollout_rings.sql` and
+`0153_account_update_install_timing.sql`) for
 per-account staged rollouts (`founder` → `friends` → `default`), account-wide
 Beta/Stable alignment (`account_update_tracks`), and instant halts/revocations
 for both Beta and Stable without waiting on GitHub CDN caching.
@@ -459,8 +464,9 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
 | `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus a signed-in `layerOffer` on `darwin` / `win32` from the answering pin: a named ring's own pin, or the `default` pin (unassigned accounts, and named rings that fall back to `default`) for accounts whose stable SHA-256 bucket (`<appId>:<track>:layer-rollout:<userId>` mod 100) is under the track's `layerRolloutPercent` (100 on beta, 0 on stable unless set). Always `null` for signed-out callers, the upstream feed, halts, and revocations. |
-| `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
+| `GET /updates/policy` | Required account bearer | Account's canonical `track`, `installTiming` (null until the person picks one), `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
+| `PUT /updates/install-timing` | Required account bearer | Sets when a downloaded update installs on the account's computers (`account_update_install_timing`): `when-idle`, `when-ready` or `manual`. |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
 | `POST /updates/health` | Required account bearer + `x-ade-machine-key` of a registered machine | One machine's update health check-in (`healthy`, `rolled_back`, `failed`, closed `failureReason` slug). Deduplicated per machine; a failing check-in runs the auto-brake at once. |
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
@@ -1115,7 +1121,7 @@ headers `authorization, content-type`.
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
 | `PUT /cloud/sign-ins/:id` | web | Saves a key (`{ key }`) to the account vault; for `claude`, a Claude pass (`sk-ant-oat…`). |
 | `DELETE /cloud/sign-ins/:id` | web | Removes it (for `claude`, every pass). |
-| `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. |
+| `GET /cloud/models` | web, phone | Models per provider with a default, for a picker before any computer exists. OpenCode's are the live ones of the newest [model registry](#model-registry) snapshot (`listings`). |
 | `PUT /cloud/launches/:id/files/:file` | web, phone, desktop | A file for a launch or a queued message (`src/cloud/launchFiles.ts`, at most 10 of 25 MB per draft). An account holds at most 300 open drafts and 2 GB in them; the upload reserves its size before its body is read (migration 0068). 429 `uploads_full` past either, 410 `files_expired` for an expired draft. |
 
 The launch flow (files, start, Git check, join, run, sign-in, queued
@@ -1153,11 +1159,11 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
-| `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane. A PUT with an older `checkedAt` answers `kept: false`. | |
-| `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files. A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
+| `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane, with the lane's pull requests (`prs`: number, title, state, branches and chat links). A PUT with an older `checkedAt` answers `kept: false`. A PUT with no `prs` (an older computer, or a failed read) keeps the saved list; an empty list removes it. | 500 changed files; 10 pull requests |
+| `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files; `part=models` answers only the models, compact (`{ savedAt, models }`, `shared/cloudSavedModels.ts`: about 9 KB for 184 models). A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
 | `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
-| `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. One fixed set of indexed reads, no provider call. | |
+| `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. Each lane has its pull requests (`lanes[].prs`, at most 10; the Git summaries here leave them out) from three sources: its Git summary, its Upstream task (also a pull request from a fork, which comes first so a full saved list never drops it, and a merge while the computer sleeps), and the number in the account lane index when the summary has no `prs`. One fixed set of indexed reads, no provider call. | |
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
@@ -1256,7 +1262,7 @@ online.
 
 | Route | What it does | Errors |
 | --- | --- | --- |
-| `GET/PUT /cloud/limits` (`limits.ts`) | The agent limits from the account vault. PUT takes `{ limits, ifRevision }` and writes conditionally. | 409 `limits_changed`, `limits_unreadable` |
+| `GET/PUT /cloud/limits` (`alwaysAllow.ts`) | The always-allow rules from the account vault (an older app's agent limits only pass through). PUT takes `{ limits, ifRevision }` and writes conditionally. | 409 `limits_changed`, `limits_unreadable` |
 | `GET /cloud/account-secrets?kind=&origin=` (`accountSecrets.ts`) | Saved secret names and times, never a value. Only the kinds `secret`, `provider_api_key`, `provider_key`, `integration` and `project_secret`. | |
 | `GET /cloud/cto?origin=` (`ctoCopy.ts`) | The CTO account copy (at most 1 MB decoded, notes 20,000 characters, 50 routines). | `cloud.cto_copy_unreadable` in the log |
 | `POST /cloud/integrations/linear/query` (`integrations.ts`) | Fixed Linear documents only, with the account's Linear sign-in. The server renews a sign-in made with ADE's own Linear app (`linearRenewal.ts`, migration `0041`, off with `CLOUD_LINEAR_RENEWAL=0`). | 409 `linear_renewing`, `linear_needs_renewal`, `linear_not_connected` |
@@ -1555,6 +1561,10 @@ account texts one scout over Photon's shared iMessage lines. How it works:
 
 - Off until the var `SCOUT_TEXTS` is set (`all`, or user ids with commas).
   `SCOUT_TEXTS_SEATS` caps the people (25).
+- `SCOUT_CALL_CARDS` = `on` puts the scout's call address and a “Call in DAEX”
+  link on the contact card it texts. Leave it off until the iPhone app that
+  opens call links is out: an older app lands on a broken link. A card already
+  saved on a phone never changes.
 - Secrets: `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `PHOTON_WEBHOOK_SECRET` (the
   destination's `whsec_…`, shown once when it is made). Also needs the
   `WEBHOOK_RELAY` binding and `CLOUD_CHAT_MASTER_KEY`.
@@ -1820,7 +1830,7 @@ policy's Retention section lists what stays; change it with this code.
 
 Only `production` reports: `env.production` sets `SENTRY_ENVIRONMENT`, and
 anything else (this development Worker, `wrangler dev`) is `development`,
-which `src/sentry.ts` never sends. The minute cron checks in to one Sentry
+which `apps/worker-common/src/sentry.ts` never sends. The minute cron checks in to one Sentry
 cron monitor, `account-directory-cleanup` (`CLEANUP_MONITOR_CONFIG` in
 `src/index.ts`); change its schedule with `triggers.crons`.
 

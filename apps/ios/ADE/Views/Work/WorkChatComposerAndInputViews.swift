@@ -508,59 +508,28 @@ struct WorkComposerControlsRow: View {
       .contentShape(Rectangle())
   }
 
-  @ViewBuilder
   private func modelPill(tight: Bool) -> some View {
     let reasoning = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-    let reasoningLabel = tight ? nil : workReasoningChipLabel(reasoning)
     // The largest text sizes: the name wraps instead of being cut, and the
     // capsule becomes a rounded box around its lines.
     let large = dynamicTypeSize.isAccessibilitySize
     let shape = RoundedRectangle(cornerRadius: large ? 12 : 999, style: .continuous)
-    Button {
+    return Button {
       onOpenModelPicker?()
     } label: {
-      HStack(spacing: 6) {
-        if let preset {
-          WorkHarnessPresetMark(logo: preset.logo, accentColor: preset.accentColor, size: 16)
+      Group {
+        if startMode != nil || large {
+          modelPillContent(tight: tight, large: large)
         } else {
-          WorkProviderLogo(
-            provider: modelBrandKey ?? provider,
-            fallbackSymbol: providerIcon(modelBrandKey ?? provider),
-            tint: providerTint(modelBrandKey ?? provider),
-            size: 16
-          )
+          // Beside Stop, Send and the context ring a name can be left with room
+          // for a letter: it goes whole then, and after it the effort.
+          ViewThatFits(in: .horizontal) {
+            modelPillContent()
+            modelPillContent(nameRoom: 44)
+            modelPillContent(showsName: false)
+            modelPillContent(tight: true, showsName: false)
+          }
         }
-        Text(modelDisplayName)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(large ? 3 : 1)
-          .minimumScaleFactor(tight ? 0.85 : 1)
-          .truncationMode(.tail)
-          .fixedSize(horizontal: false, vertical: large)
-        if let reasoningLabel {
-          Text("·")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted.opacity(0.5))
-          // Short ("High"): the model name gives way first.
-          Text(reasoningLabel)
-            .font(.system(size: markSize, weight: .medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-            .fixedSize()
-        }
-        if fastModeEnabled {
-          Image(systemName: "bolt.fill")
-            .font(.system(size: markSize, weight: .bold))
-            .foregroundStyle(ADEColor.warning)
-        } else if !fastModeAllowed {
-          // Locked for this account: a muted, slashed bolt. No text, no banner.
-          Image(systemName: "bolt.slash.fill")
-            .font(.system(size: markSize, weight: .semibold))
-            .foregroundStyle(ADEColor.textMuted.opacity(0.45))
-        }
-        Image(systemName: "chevron.down")
-          .font(.system(size: chevronSize, weight: .bold))
-          .foregroundStyle(ADEColor.textMuted)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 5)
@@ -570,6 +539,64 @@ struct WorkComposerControlsRow: View {
     .buttonStyle(.plain)
     .disabled(onOpenModelPicker == nil)
     .accessibilityLabel("Model: \(modelDisplayName)\(reasoning.isEmpty ? "" : ", reasoning \(reasoning)"). Tap to switch.")
+  }
+
+  /// `nameRoom`: the least of the name worth showing, for `ViewThatFits`.
+  private func modelPillContent(
+    tight: Bool = false,
+    large: Bool = false,
+    showsName: Bool = true,
+    nameRoom: CGFloat? = nil
+  ) -> some View {
+    let reasoningLabel = tight ? nil : workReasoningChipLabel(reasoningEffort)
+    return HStack(spacing: 6) {
+      if let preset {
+        WorkHarnessPresetMark(logo: preset.logo, accentColor: preset.accentColor, size: 16)
+      } else {
+        WorkProviderLogo(
+          provider: modelBrandKey ?? provider,
+          fallbackSymbol: providerIcon(modelBrandKey ?? provider),
+          tint: providerTint(modelBrandKey ?? provider),
+          size: 16
+        )
+      }
+      if showsName {
+        Text(modelDisplayName)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(large ? 3 : 1)
+          .minimumScaleFactor(tight ? 0.85 : 1)
+          .truncationMode(.tail)
+          .fixedSize(horizontal: false, vertical: large)
+          .frame(idealWidth: nameRoom)
+      }
+      if let reasoningLabel {
+        if showsName {
+          Text("·")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted.opacity(0.5))
+        }
+        // Short ("HI"): the model name gives way first.
+        Text(reasoningLabel)
+          .font(.system(size: markSize, weight: .medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+          .fixedSize()
+      }
+      if fastModeEnabled {
+        Image(systemName: "bolt.fill")
+          .font(.system(size: markSize, weight: .bold))
+          .foregroundStyle(ADEColor.warning)
+      } else if !fastModeAllowed {
+        // Locked for this account: a muted, slashed bolt. No text, no banner.
+        Image(systemName: "bolt.slash.fill")
+          .font(.system(size: markSize, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted.opacity(0.45))
+      }
+      Image(systemName: "chevron.down")
+        .font(.system(size: chevronSize, weight: .bold))
+        .foregroundStyle(ADEColor.textMuted)
+    }
   }
 }
 
@@ -626,8 +653,8 @@ func workPendingSettingsAfterBackgroundShortLabel(_ settings: [String]?) -> Stri
 }
 
 /// A setting change the host holds until the chat's background work ends
-/// (desktop's "Effort pending" composer chip). Read-only status that floats
-/// just above the prompt box in the Compact first pill's style, so the narrow
+/// (desktop's "Effort pending" composer chip). Read-only status in the pill row
+/// above the prompt box, in the Compact first pill's style, so the narrow
 /// control strip never scrolls it out of view.
 struct WorkPendingSettingsChip: View {
   let model: WorkPendingSettingsChipModel
@@ -642,13 +669,12 @@ struct WorkPendingSettingsChip: View {
     }
     .foregroundStyle(ADEColor.textSecondary)
     .padding(.horizontal, 10)
-    .padding(.vertical, 6)
+    .frame(minHeight: workChatComposerChipRowHeight)
     .workChatGlass(in: Capsule(style: .continuous))
     .overlay(
       Capsule(style: .continuous)
         .stroke(ADEColor.textSecondary.opacity(0.22), lineWidth: 0.75)
     )
-    .padding(.bottom, 8)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(model.spoken)
     .accessibilityIdentifier("Work.Chat.Composer.PendingSettingsChip")
@@ -660,7 +686,9 @@ struct WorkPendingSettingsChip: View {
 /// shape (`providerSignInSlot.css`), a tab on the box in the newer model's
 /// tint, with Switch and ×. Only a suggestion: ADE never changes the model
 /// itself. With Fast on and no Fast on the newer model (Opus 5.5 to 5.6), the
-/// sentence ends "without Fast", since switching turns it off.
+/// sentence ends "without Fast", since switching turns it off. In an open chat
+/// it is a pill in the pill row (`inRow`): it comes after the machine's model
+/// list and leaves for each turn, and there neither moves the thread.
 struct WorkModelUpgradeStrip: View {
   let upgrade: WorkModelUpgrade
   var isBusy = false
@@ -668,6 +696,7 @@ struct WorkModelUpgradeStrip: View {
   var fastOn = false
   /// The chat's provider, for the Fast lookups.
   var provider = ""
+  var inRow = false
   let onSwitch: () -> Void
   let onDismiss: () -> Void
 
@@ -693,10 +722,12 @@ struct WorkModelUpgradeStrip: View {
       .accessibilityHidden(true)
       // Narrow: "Fable 5.2 is out".
       ViewThatFits(in: .horizontal) {
-        HStack(spacing: 0) {
-          Text("A newer version is out: ").foregroundStyle(ADEColor.textSecondary)
-          Text(upgrade.toName).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
-          Text(losesFast ? ", without Fast." : ".").foregroundStyle(ADEColor.textSecondary)
+        if !inRow {
+          HStack(spacing: 0) {
+            Text("A newer version is out: ").foregroundStyle(ADEColor.textSecondary)
+            Text(upgrade.toName).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
+            Text(losesFast ? ", without Fast." : ".").foregroundStyle(ADEColor.textSecondary)
+          }
         }
         Text("\(upgrade.toName) is out\(losesFast ? ", without Fast" : "")")
           .foregroundStyle(ADEColor.textSecondary)
@@ -704,7 +735,7 @@ struct WorkModelUpgradeStrip: View {
       }
       .font(.caption)
       .lineLimit(1)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: inRow ? nil : .infinity, alignment: .leading)
       .accessibilityElement(children: .combine)
       Button(action: onSwitch) {
         Text("Switch")
@@ -733,10 +764,26 @@ struct WorkModelUpgradeStrip: View {
     }
     .padding(.leading, 10)
     .padding(.trailing, 4)
-    .frame(height: Self.height)
-    .modifier(WorkComposerTabSurface(tint: tint))
+    .frame(height: inRow ? workChatComposerChipRowHeight : Self.height)
+    .modifier(WorkComposerUpgradeSurface(tint: tint, inRow: inRow))
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("Work.Composer.ModelUpgrade")
+  }
+}
+
+private struct WorkComposerUpgradeSurface: ViewModifier {
+  let tint: Color
+  let inRow: Bool
+
+  func body(content: Content) -> some View {
+    if inRow {
+      content
+        .background(tint.opacity(0.07), in: Capsule(style: .continuous))
+        .workChatGlass(in: Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.24), lineWidth: 0.75))
+    } else {
+      content.modifier(WorkComposerTabSurface(tint: tint))
+    }
   }
 }
 
@@ -776,6 +823,23 @@ struct WorkComposerTabEdge: Shape {
   }
 }
 
+/// Offers its one view `room` less than there is.
+private struct WorkLeavesRoom: Layout {
+  let room: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    subviews.first?.sizeThatFits(less(proposal)) ?? .zero
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(at: bounds.origin, proposal: less(proposal))
+  }
+
+  private func less(_ proposal: ProposedViewSize) -> ProposedViewSize {
+    ProposedViewSize(width: proposal.width.map { max(0, $0 - room) }, height: proposal.height)
+  }
+}
+
 /// Compact horizontal strip matching the desktop composer toolbar: small
 /// single-line pills for access, model, pending status chips,
 /// and nothing else. Reasoning is summarized in the model chip and changed
@@ -786,15 +850,19 @@ struct WorkComposerChipStrip: View {
   let codexFastModeOverride: Bool?
   let onOpenModelPicker: (() -> Void)?
   let onSelectRuntimeMode: ((String) -> Void)?
+  /// Left free for the control after it, which gives way first.
+  var roomAfter: CGFloat = 0
 
   var body: some View {
     // Its own width when it fits, so the controls after it (the computer
     // tag) get the free room on a wide composer. When narrow (or at a large
-    // text size) the model name ends in "…" instead of scrolling out of view.
-    ViewThatFits(in: .horizontal) {
-      chips.fixedSize(horizontal: true, vertical: false)
-      chips
-        .frame(maxWidth: .infinity, alignment: .leading)
+    // text size) the model name ends in "…" or goes, and what that frees is
+    // for the controls after it too.
+    WorkLeavesRoom(room: roomAfter) {
+      ViewThatFits(in: .horizontal) {
+        chips.fixedSize(horizontal: true, vertical: false)
+        chips
+      }
     }
     .disabled(settingsMutationInFlight)
     .opacity(settingsMutationInFlight ? 0.72 : 1)
@@ -1334,16 +1402,18 @@ struct WorkStructuredQuestionCard: View {
   /// sits *inside* the transcript, so `workInlinePendingInputMaxHeight` budgets
   /// it from the viewport with no such feedback path.
   var maxCardHeight: CGFloat = 0
-  /// Optional override for opening "What agents may do" (used by previews);
-  /// defaults to presenting `CloudLimitsSheet` backed by `SyncService.shared`.
-  var onOpenCloudLimits: (() -> Void)? = nil
+  /// Optional override for opening the always-allowed list (used by previews);
+  /// defaults to presenting `CloudAlwaysAllowedSheet` backed by `SyncService.shared`.
+  var onOpenAlwaysAllowed: (() -> Void)? = nil
   /// The chat's last error, for the Apple plan card's expired-options state.
   var answerError: String? = nil
   /// The Apple plan card's Refresh options: closes the card, then asks the
   /// chat for that card's fresh choices.
   var onRefreshApplePlan: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
+  /// Closes a "where should it run" card with no answer, which is not a No.
+  var onCloseApplePlan: (@MainActor () async -> Bool)? = nil
 
-  @State private var showingCloudLimits = false
+  @State private var showingAlwaysAllowed = false
 
   /// In a scout's chat the card is the scout's: its face and its name.
   @Environment(\.ctoBotAvatar) private var scoutAvatar
@@ -1358,9 +1428,11 @@ struct WorkStructuredQuestionCard: View {
     workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
   }
 
-  /// An agent's card wears its color; a scout's keeps DAEX's.
-  private var agentColor: WorkAgentCardColor? { scoutAvatar == nil ? .of(resolvedProvider) : nil }
-  private var cardAccent: Color { agentColor?.fill(colorScheme) ?? ADEColor.accent }
+  /// The asking agent's color, or a scout's. The card is dark in either theme.
+  private var askerColor: WorkAgentCardColor { scoutAvatar == nil ? .of(resolvedProvider) : .scout }
+  private var answerTint: Color {
+    scoutAvatar == nil ? settingsProviderHexColor(askerColor.light).mix(with: WorkSkyCard.ink, by: 0.18) : settingsProviderHexColor(0x6A3FD0)
+  }
   @Environment(\.colorScheme) private var colorScheme
 
   @State private var currentPage: Int = 0
@@ -1429,18 +1501,24 @@ struct WorkStructuredQuestionCard: View {
   /// chase each other.
   private var isTight: Bool { freeformFocused || (maxCardHeight > 0 && maxCardHeight < 320) }
 
-  /// The question is on the banner, where it is read first, unless it is too
+  /// The question is pinned on top, where it is read first, unless it is too
   /// long to be pinned (past about two lines where there is little room): then
   /// it opens the scrolling part. It is never cut.
   private var asksOnBanner: Bool {
     activeQuestion.question.count <= (isTight ? 64 : 140) && !dynamicTypeSize.isAccessibilitySize
   }
 
-  private func openCloudLimits() {
-    if let onOpenCloudLimits {
-      onOpenCloudLimits()
+  /// What the person decides on goes right under the question, or scrolls with
+  /// the answers where it is long.
+  private var factsOnBanner: Bool {
+    asksOnBanner && !isTight && activeQuestion.question.count + facts.reduce(0) { $0 + $1.count } <= 260
+  }
+
+  private func openAlwaysAllowed() {
+    if let onOpenAlwaysAllowed {
+      onOpenAlwaysAllowed()
     } else {
-      showingCloudLimits = true
+      showingAlwaysAllowed = true
     }
   }
 
@@ -1460,7 +1538,7 @@ struct WorkStructuredQuestionCard: View {
           onDecline: {
             _ = await onDecline()
           },
-          onOpenLimits: openCloudLimits,
+          onOpenAlwaysAllowed: openAlwaysAllowed,
           maxCardHeight: maxCardHeight
         )
       } else if let planCard = question.applePlanCard {
@@ -1470,6 +1548,7 @@ struct WorkStructuredQuestionCard: View {
           maxCardHeight: maxCardHeight,
           onAnswer: { answers in await onSubmitAll(answers, nil) },
           onDecline: { await onDecline() },
+          onClose: onCloseApplePlan,
           answerError: answerError,
           onRefresh: onRefreshApplePlan,
           requestId: question.id,
@@ -1481,8 +1560,8 @@ struct WorkStructuredQuestionCard: View {
         standardQuestionBody
       }
     }
-    .sheet(isPresented: $showingCloudLimits) {
-      CloudLimitsSheet(syncService: SyncService.shared ?? SyncService())
+    .sheet(isPresented: $showingAlwaysAllowed) {
+      CloudAlwaysAllowedSheet(syncService: SyncService.shared ?? SyncService())
     }
   }
 
@@ -1530,20 +1609,20 @@ struct WorkStructuredQuestionCard: View {
       if question.isCloudApproval {
         Button {
           ADEHaptics.light()
-          openCloudLimits()
+          openAlwaysAllowed()
         } label: {
           HStack(spacing: 4) {
             Image(systemName: "gearshape")
               .font(.caption2)
-            Text("What agents may do")
+            Text("Always allowed")
               .font(.caption.weight(.medium))
           }
-          .foregroundStyle(ADEColor.textSecondary)
+          .foregroundStyle(.white.opacity(0.88))
         }
         .buttonStyle(.plain)
       }
     }
-    .workPromptCard(padding: Self.cardPadding)
+    .workSkyCard(padding: Self.cardPadding, glow: scoutAvatar == nil ? askerColor.fill(.dark) : nil)
     .onPreferenceChange(WorkQuestionTopChromeHeightKey.self) { height in
       guard height > 0, abs(topChromeHeight - height) > 0.5 else { return }
       topChromeHeight = height
@@ -1571,19 +1650,19 @@ struct WorkStructuredQuestionCard: View {
       guard didRestoreDrafts else { return }
       persistDrafts()
     }
-    .environment(\.workAgentCardColor, agentColor)
-    .tint(cardAccent)
+    .environment(\.workAgentCardColor, askerColor)
+    .tint(askerColor.fill(.dark))
     .sheet(item: $lookingAt) { option in
       WorkQuestionPictureSheet(
         question: activeQuestion,
         picks: selections[activeQuestion.questionId] ?? [],
-        accent: WorkPromptCard.mainInk(colorScheme, agent: agentColor),
+        accent: WorkPromptCard.mainInk(colorScheme, agent: askerColor),
         onPick: { picked in
           if selections[activeQuestion.questionId]?.contains(picked.value) != true { tapOption(picked, in: activeQuestion) }
         },
         shown: option
       )
-      .environment(\.workAgentCardColor, agentColor)
+      .environment(\.workAgentCardColor, askerColor)
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(askerLine). \(activeQuestion.question)")
@@ -1656,14 +1735,15 @@ struct WorkStructuredQuestionCard: View {
     }
   }
 
-  /// Pinned above the scroll region: who asks and what, on their own sky. Its
-  /// height is bounded, since a long question goes to the scrolling part.
+  /// Pinned above the scroll region: who asks what. Its height is bounded,
+  /// since a long question or long facts go to the scrolling part.
   private var topChrome: some View {
     WorkQuestionBanner(
       asker: askerLine,
       provider: resolvedProvider,
       chips: bannerChips,
       question: asksOnBanner ? activeQuestion.question : nil,
+      facts: factsOnBanner ? facts : [],
       isAnswered: isQuestionAnswered(activeQuestion),
       isTight: isTight
     ) {
@@ -1689,24 +1769,25 @@ struct WorkStructuredQuestionCard: View {
     VStack(alignment: .leading, spacing: 10) {
       if !asksOnBanner {
         Text(activeQuestion.question)
-          .font(.headline)
-          .foregroundStyle(ADEColor.textPrimary)
+          .font(.callout.weight(.semibold))
+          .foregroundStyle(.white)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      ForEach(requestWords, id: \.self) { words in
-        Text(words)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      if !factsOnBanner { ForEach(facts, id: \.self) { WorkQuestionFact(text: $0) } }
       questionPage(activeQuestion)
     }
   }
 
   private var hasScrollableBody: Bool {
     let q = activeQuestion
-    return !asksOnBanner || !requestWords.isEmpty || !q.options.isEmpty || !(q.impact ?? "").isEmpty || !(q.defaultAssumption ?? "").isEmpty
+    return !asksOnBanner || !q.options.isEmpty || (!factsOnBanner && !facts.isEmpty)
+  }
+
+  /// The request's own words, what a yes does or where it runs, and what
+  /// happens with no answer.
+  private var facts: [String] {
+    let assumption = activeQuestion.defaultAssumption.flatMap { $0.isEmpty ? nil : "Default: \($0)" }
+    return requestWords + [activeQuestion.impact, assumption].compactMap { $0 }.filter { !$0.isEmpty }
   }
 
   /// The request's own headline and words, where they add something to the question.
@@ -1714,6 +1795,7 @@ struct WorkStructuredQuestionCard: View {
     var said = Set(question.questions.map { normalizedText($0.question) })
     said.insert(normalizedText(question.title ?? ""))
     said.insert(normalizedText(askerLine))
+    said.formUnion(question.questions.compactMap(\.impact).map(normalizedText))
     return [scoutAvatar == nil ? question.cardHeadline : nil, isPaged ? nil : question.body].compactMap { words in
       guard let words, !words.isEmpty, !Self.saysOnlyThatItAsks(words), said.insert(normalizedText(words)).inserted else { return nil }
       return words
@@ -1748,7 +1830,7 @@ struct WorkStructuredQuestionCard: View {
   /// Allow or Deny and nothing to type: a tap on either answers, so Decline
   /// and Send would only repeat them.
   private var answersByTap: Bool {
-    !isPaged && !activeQuestion.multiSelect && !activeQuestion.allowsFreeform && onDismiss == nil
+    sendsOnTap(activeQuestion) && !activeQuestion.allowsFreeform && onDismiss == nil
       && activeQuestion.options.contains { $0.value == "deny" }
   }
 
@@ -1769,31 +1851,6 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func questionPage(_ q: WorkPendingQuestion) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if let impact = q.impact, !impact.isEmpty, scoutAvatar != nil || answersByTap {
-        // Where it runs, quiet, as on the desktop.
-        Text(impact)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .fixedSize(horizontal: false, vertical: true)
-      } else if let impact = q.impact, !impact.isEmpty {
-        WorkStructuredQuestionMetaRow(
-          icon: "exclamationmark.triangle",
-          label: "Impact",
-          value: impact,
-          tint: ADEColor.warning
-        )
-      }
-
-      if let assumption = q.defaultAssumption, !assumption.isEmpty {
-        WorkStructuredQuestionMetaRow(
-          icon: "wand.and.stars",
-          label: "Default",
-          value: assumption,
-          tint: ADEColor.accent
-        )
-      }
-
       if answersByTap, q.options.count <= 3, q.options.allSatisfy({ ($0.description ?? "").isEmpty && ($0.preview ?? "").isEmpty }) {
         decisionButtons(q)
       } else if !q.options.isEmpty {
@@ -1802,7 +1859,9 @@ struct WorkStructuredQuestionCard: View {
           picks: selections[q.questionId] ?? [],
           multiSelect: q.multiSelect,
           asker: scoutAvatar == nil && resolvedProvider == nil ? nil : workCardAskerName(scoutAvatar, provider: resolvedProvider),
-          accent: WorkPromptCard.mainInk(colorScheme, agent: agentColor),
+          accent: WorkPromptCard.mainInk(.dark, agent: askerColor),
+          tint: answerTint,
+          marks: !sendsOnTap(q),
           edge: Self.cardPadding,
           onTap: { tapOption($0, in: q) },
           onLookCloser: { lookingAt = $0 }
@@ -1908,15 +1967,18 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func freeformRow(for q: WorkPendingQuestion) -> some View {
     let binding = freeformBinding(for: q)
-    let placeholder = q.notePlaceholder(hasPick: !(selections[q.questionId] ?? []).isEmpty)
+    let hasPick = !(selections[q.questionId] ?? []).isEmpty
+    // Next to both buttons there is room for two words.
+    let placeholder = q.notePlaceholder(hasPick: hasPick, isNarrow: repliesOnOneRow && !sendsOnTap(q))
+    let prompt = Text(placeholder).foregroundStyle(ADEColor.textSecondary)
     // Nothing to pick: the field is the answer, so it gets the room.
     let isOpen = q.options.isEmpty && !q.isSecret
     let shape = RoundedRectangle(cornerRadius: isOpen ? 16 : 22, style: .continuous)
     Group {
       if q.isSecret {
-        SecureField(placeholder, text: binding)
+        SecureField(placeholder, text: binding, prompt: prompt)
       } else {
-        TextField(placeholder, text: binding, axis: .vertical)
+        TextField(placeholder, text: binding, prompt: prompt, axis: .vertical)
           .lineLimit(isOpen && !isTight ? 2...5 : 1...4)
           .adePromptInputTraits()
       }
@@ -1927,10 +1989,12 @@ struct WorkStructuredQuestionCard: View {
     .padding(.horizontal, 14)
     .padding(.vertical, 11)
     .frame(minHeight: 44)
-    .background(WorkPromptCard.field, in: shape)
-    .overlay(shape.strokeBorder(freeformFocused ? cardAccent : WorkApplePlanInk.hair2, lineWidth: freeformFocused ? 1.5 : 1))
+    .background(ADEColor.cardBackground, in: shape)
+    .overlay(shape.strokeBorder(freeformFocused ? askerColor.fill(.dark) : .white.opacity(0.16), lineWidth: freeformFocused ? 2 : 1))
     .contentShape(shape)
     .onTapGesture { freeformFocused = true }
+    // Solid, in the app's own theme.
+    .environment(\.colorScheme, colorScheme)
     // Standard iOS escape hatch from a multi-line field: the vertical-axis
     // TextField swallows Return as a newline, so without an explicit Done there
     // is no way to lower the keyboard.
@@ -2003,7 +2067,7 @@ struct WorkStructuredQuestionCard: View {
           .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
           .disabled(busy)
           .accessibilityLabel("\(left) left to answer")
-      } else {
+      } else if !sendsOnTap(activeQuestion) || canSubmit {
         sendButton(wide: wide)
       }
     }
@@ -2038,9 +2102,9 @@ struct WorkStructuredQuestionCard: View {
       } label: {
         Image(systemName: "keyboard.chevron.compact.down")
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
+          .foregroundStyle(.white)
           .frame(width: 36, height: 36)
-          .background(WorkPromptCard.choice, in: Circle())
+          .background(WorkSkyCard.button, in: Circle())
       }
       .buttonStyle(.plain)
       .accessibilityLabel("Dismiss keyboard")
@@ -2141,10 +2205,11 @@ struct WorkStructuredQuestionCard: View {
   }
 
   /// Tap-to-submit is intentional ONLY for a single question with one answer to
-  /// pick. Paged cards collect answers and send them together, and choices with
-  /// a picture are looked at first: there a tap marks, and Send sends.
+  /// pick. Paged cards collect answers and send them together, choices with a
+  /// picture are looked at first, and one that deletes is not a slip of the
+  /// thumb away: there a tap marks, and Send sends.
   private func sendsOnTap(_ q: WorkPendingQuestion) -> Bool {
-    !isPaged && !q.multiSelect && !q.options.isEmpty && !q.options.contains(where: \.isPictured)
+    !isPaged && !q.multiSelect && !q.options.isEmpty && !q.options.contains { $0.isPictured || $0.deletes }
   }
 
   private func tapOption(_ option: WorkPendingQuestionOption, in q: WorkPendingQuestion) {
@@ -2165,32 +2230,6 @@ struct WorkStructuredQuestionCard: View {
           clearQuestionDrafts()
         }
       }
-    }
-  }
-}
-
-private struct WorkStructuredQuestionMetaRow: View {
-  let icon: String
-  let label: String
-  let value: String
-  let tint: Color
-
-  var body: some View {
-    HStack(alignment: .top, spacing: 8) {
-      Image(systemName: icon)
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(tint)
-        .frame(width: 18, height: 18)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(label.uppercased())
-          .font(.caption2.weight(.bold))
-          .tracking(0.6)
-          .foregroundStyle(ADEColor.textMuted)
-        Text(value)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-      }
-      Spacer(minLength: 0)
     }
   }
 }
@@ -2508,7 +2547,7 @@ struct WorkPermissionCard: View {
 ///
 /// The three always-allow choices sit inside a native SwiftUI `Menu` (which
 /// repositions around iPhone Duo's fold and reserved regions), beside a link
-/// that opens `CloudLimitsScreen` ("What agents may do").
+/// that opens the always-allowed list in a small sheet (`CloudAlwaysAllowedSheet`).
 struct WorkCloudLaneApprovalCard: View {
   let card: WorkCloudLaneApprovalCardModel
   let askerLine: String
@@ -2516,7 +2555,7 @@ struct WorkCloudLaneApprovalCard: View {
   let busy: Bool
   let onPick: @MainActor (String) async -> Void
   let onDecline: @MainActor () async -> Void
-  let onOpenLimits: () -> Void
+  let onOpenAlwaysAllowed: () -> Void
   /// The room the card has, as on `WorkStructuredQuestionCard`. 0 until measured.
   var maxCardHeight: CGFloat = 0
 
@@ -2676,9 +2715,9 @@ struct WorkCloudLaneApprovalCard: View {
             Section {
               Button {
                 ADEHaptics.light()
-                onOpenLimits()
+                onOpenAlwaysAllowed()
               } label: {
-                Label("What agents may do", systemImage: "gearshape")
+                Label("Always allowed", systemImage: "gearshape")
               }
             }
           } label: {
@@ -2700,10 +2739,10 @@ struct WorkCloudLaneApprovalCard: View {
 
         Button {
           ADEHaptics.light()
-          onOpenLimits()
+          onOpenAlwaysAllowed()
         } label: {
           HStack(spacing: 3) {
-            Text("What agents may do")
+            Text("Always allowed")
               .font(.caption)
             Image(systemName: "chevron.right")
               .font(.caption2.weight(.semibold))

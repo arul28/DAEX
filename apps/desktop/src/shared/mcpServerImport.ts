@@ -15,6 +15,7 @@
 
 import { parseJsonc } from "./theme/jsonc";
 import { isValidMcpFieldName, type McpRegistryTransport } from "./mcpRegistry";
+import { isRecord } from "./guards";
 
 /** One server as a config file states it. Not validated as a registry server yet. */
 export type McpServerDefinition = {
@@ -29,10 +30,6 @@ export type McpServerDefinition = {
   /** Headers for an `http` / `sse` server. The values are secrets. */
   headers: Record<string, string>;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function stringMap(value: unknown): Record<string, string> {
   if (!isRecord(value)) return {};

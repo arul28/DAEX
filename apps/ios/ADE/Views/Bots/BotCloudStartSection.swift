@@ -590,7 +590,16 @@ final class BotCloudStartController: ObservableObject {
     let view = sync.botHomeView(bot)
     let woke: Bool
     if let fleetKey = view.fleetKey {
-      woke = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userMessage)
+      // Its own task: a wake that is cut short by a fold reads as a failed one.
+      let wake = Task { @MainActor in
+        await Self.waitForComputerList(naming: fleetKey)
+        // Its computer may be newer than this phone's list of cloud computers.
+        if !sync.cloudMachineFleetKeys.contains(fleetKey) { await sync.refreshCloudServerInstances() }
+        // Taken back meanwhile: nothing to wake it for.
+        guard store.hasHeldFirstMessage(for: bot.id) else { return false }
+        return await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userMessage)
+      }
+      woke = await wake.value
     } else {
       woke = false
     }
@@ -604,6 +613,26 @@ final class BotCloudStartController: ObservableObject {
   }
 
   // MARK: Private helpers
+
+  /// A launch opens the page before the account and its computers are read,
+  /// and without them no computer can be woken.
+  private static func waitForComputerList(naming fleetKey: String) async {
+    let account = AccountService.shared
+    let clock = ContinuousClock()
+    let end = clock.now + .seconds(15)
+    while clock.now < end {
+      switch account.phase {
+      case .loading:
+        break
+      case .signedIn where account.machine(forFleetKey: fleetKey) == nil
+        && (account.machinesState == .idle || account.machinesState == .loading):
+        break
+      default:
+        return
+      }
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+  }
 
   private func cancelLaunchOrReport(_ launchId: String, sync: SyncService) async -> Bool {
     guard let client = await sync.cloudServerClient() else { return true }

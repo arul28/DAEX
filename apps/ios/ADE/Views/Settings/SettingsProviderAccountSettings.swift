@@ -323,7 +323,7 @@ struct ProviderAccountCompactionPage: View {
 /// its own, so Claude's logins were two taps and one more picker away from
 /// Claude's state. Now the provider's page holds both.
 struct ProviderAccountsInlineSection: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let provider: ProviderAccountProvider
   @ObservedObject var machine: ProviderAccountsMachine
   @ObservedObject var store: ProviderAccountsStore
@@ -411,7 +411,6 @@ struct ProviderAccountsInlineSection: View {
       if !store.loaded { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
-    .animation(.snappy, value: store.accounts)
     .adeToast($toast)
     .sheet(item: $signIn) { route in
       ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in

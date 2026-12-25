@@ -447,6 +447,7 @@ final class GitHubDirectClient {
   private static let sublistMaxPages = 3
   private static let lowRateLimitShare = 0.1
   private static let diagnosisTTL: TimeInterval = 5 * 60
+  private static let restingPullFloor: TimeInterval = 60
 
   private struct CachedPage {
     let etag: String
@@ -486,6 +487,8 @@ final class GitHubDirectClient {
   /// (`useExistingEmptyRepository`), each with its original repo id and init marker.
   private var firstCommitsSent: [String: PendingEmptyRepoInit] = [:]
   private var blockedUntil: Date?
+  /// The last read of each pull request for a resting chat (`restingPull`).
+  private var restingPulls: [String: (at: Date, read: Task<Result<GitHubDirectPullDetail, GitHubDirectError>, Never>)] = [:]
   private let session: URLSession
 #if DEBUG
   /// Fixture screens: canned answers instead of requests
@@ -788,6 +791,7 @@ final class GitHubDirectClient {
     batchDiagnoses = [:]
     firstCommitsSent = [:]
     blockedUntil = nil
+    restingPulls = [:]
     // The rate limit belongs to the GitHub user of the sign-in that ends here.
     rateLimit = nil
   }
@@ -827,15 +831,29 @@ final class GitHubDirectClient {
     }
   }
 
-  func getPull(_ repo: GitHubDirectRepoRef, number: Int) async -> Result<GitHubDirectPullDetail, GitHubDirectError> {
+  func getPull(_ repo: GitHubDirectRepoRef, number: Int, background: Bool = false) async -> Result<GitHubDirectPullDetail, GitHubDirectError> {
     #if DEBUG
     if let preview { return preview.getPull(number) }
     #endif
-    return await read(repo: repo, background: false) { token, scope in
+    return await read(repo: repo, background: background) { token, scope in
       let body = try await self.single(path: "/repos/\(repo.owner)/\(repo.name)/pulls/\(number)", token: token, scope: scope, repo: repo)
       guard let detail = Self.pullDetail(body) else { return .failure(GitHubDirectError(kind: .notFound)) }
       return .success(detail)
     }
+  }
+
+  /// The pull request of a chat whose computer rests. Every sync change asks
+  /// for it, so GitHub is read at most once every 60 s for each pull request.
+  /// In between, the last answer, also a failed one, comes back with no
+  /// request. `force`: the person asks, which always reads. The read is not
+  /// part of the caller's task: the next sync change cancels that one.
+  func restingPull(_ repo: GitHubDirectRepoRef, number: Int, force: Bool, now: Date = Date()) async -> Result<GitHubDirectPullDetail, GitHubDirectError> {
+    restingPulls = restingPulls.filter { now.timeIntervalSince($0.value.at) < Self.restingPullFloor }
+    let key = "\(repo.key)#\(number)"
+    if !force, let last = restingPulls[key] { return await last.read.value }
+    let read = Task { await self.getPull(repo, number: number, background: !force) }
+    restingPulls[key] = (now, read)
+    return await read.value
   }
 
   func listChecks(_ repo: GitHubDirectRepoRef, sha: String) async -> Result<GitHubDirectChecks, GitHubDirectError> {

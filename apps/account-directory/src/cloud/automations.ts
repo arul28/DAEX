@@ -1,6 +1,7 @@
 import { isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
-import { connectGitHubSentence, DEFAULT_AGENT_LIMITS, githubRepoVisibility, notifyAccount, readVaultFacts, type CloudAgentLimits, type RelayEnv, type VaultFacts } from "./accountVault";
+import { readBoundedBody } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex, toHex } from "../../../worker-common/src/crypto";
+import { connectGitHubSentence, githubRepoVisibility, notifyAccount, readVaultGit, type RelayEnv, type VaultGit } from "./accountVault";
 import { isTimeZone, nextFireAt, parseCron } from "./automationSchedule";
 import {
   AUTOMATION_WEBHOOK_UNTRUSTED_NOTICE,
@@ -48,8 +49,8 @@ import { deleteComputer, logCloud, ownedComputer, reportCloudFailure } from "./s
  * - Run now.
  *
  * Each run is one server launch (`startServerLaunch`, launch id = run id,
- * made by `automation`), under the person's agent limits. One run at a time
- * per rule with at most one waiting, a storm stop (`max_runs_per_hour`), and
+ * made by `automation`): saving the rule was the person's yes. One run at a
+ * time per rule with at most one waiting, a storm stop (`max_runs_per_hour`), and
  * after the run its computer is freed (work pushed, the lane kept as a lane
  * without a computer) unless the rule keeps it. A run that can't start fails
  * before anything is made, says why, and tells the person.
@@ -66,10 +67,10 @@ const MAX_RUNS_PER_HOUR_CAP = 60;
 /**
  * History kept per rule; older ended runs go when a new one is recorded. A
  * run (not a skipped trigger) younger than `RUNS_COUNTED_MS` always stays:
- * the storm stop and the daily computer limit count those rows.
+ * the storm stop counts those rows.
  */
 const RUNS_KEPT_PER_RULE = 50;
-const RUNS_COUNTED_MS = 25 * 60 * 60_000;
+const RUNS_COUNTED_MS = 2 * 60 * 60_000;
 const RUNS_LISTED = 20;
 /** A schedule missed by less than this gets one catch-up run; older is skipped and recorded. */
 const CATCH_UP_MS = 60 * 60_000;
@@ -106,7 +107,6 @@ type RuleRow = {
   starts_at: number;
   hook_id: string | null;
   hook_salt: string | null;
-  limits_json: string | null;
   git_ok: number | null;
   repo_visibility: string | null;
   max_runs_per_hour: number;
@@ -280,20 +280,6 @@ function specOf(row: RuleRow): CloudAutomationSpec | null {
   return checked.spec;
 }
 
-/**
- * The agent limits the vault gave at the last registration, or null when
- * they are unknown (the vault never answered): then nothing unattended spends.
- */
-function limitsOf(row: RuleRow): CloudAgentLimits | null {
-  if (!row.limits_json) return null;
-  try {
-    return { ...DEFAULT_AGENT_LIMITS, ...(JSON.parse(row.limits_json) as Partial<CloudAgentLimits>) };
-  } catch (error) {
-    reportCloudFailure("cloud.automation_limits_unreadable", { ruleId: row.rule_id, error: error instanceof Error ? error.name : "unknown" });
-    return null;
-  }
-}
-
 const PROMPT_VARIABLE = /\{\{\s*([^}\s]+)\s*\}\}/g;
 
 /** Every `{{variable}}` a prompt names. */
@@ -433,8 +419,6 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-const toHex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-
 async function hmacHex(key: Uint8Array<ArrayBuffer>, message: string): Promise<string> {
   const imported = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return toHex(await crypto.subtle.sign("HMAC", imported, new TextEncoder().encode(message)));
@@ -475,13 +459,6 @@ async function hookKey(env: RelayEnv, row: Pick<RuleRow, "user_id" | "rule_id" |
   return key;
 }
 
-function sameText(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let index = 0; index < a.length; index += 1) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return diff === 0;
-}
-
 /** The forward the relay needs, for a rule with a webhook trigger. */
 async function forwardOf(env: RelayEnv, row: RuleRow, origin: string): Promise<CloudAutomationRegistered["forward"]> {
   const key = await hookKey(env, row);
@@ -501,8 +478,8 @@ async function forwardOf(env: RelayEnv, row: RuleRow, origin: string): Promise<C
  * What the vault says now, read with the registering brain's own token, as
  * the row's columns. A read that isn't answered keeps what was known.
  */
-async function vaultColumns(facts: VaultFacts, origin: string, existing: RuleRow | null): Promise<Pick<RuleRow, "git_ok" | "limits_json" | "repo_visibility">> {
-  const gitOk = facts.git === "ok" ? 1 : facts.git === "none" ? 0 : existing?.git_ok ?? null;
+async function vaultColumns(git: VaultGit, origin: string, existing: RuleRow | null): Promise<Pick<RuleRow, "git_ok" | "repo_visibility">> {
+  const gitOk = git === "ok" ? 1 : git === "none" ? 0 : existing?.git_ok ?? null;
   // Never send a private hosted slug to GitHub or inherit another repository's visibility.
   let visibility = existing?.project_origin === origin ? existing.repo_visibility : null;
   if (GIT_ORIGIN.test(origin)) visibility = null;
@@ -510,7 +487,7 @@ async function vaultColumns(facts: VaultFacts, origin: string, existing: RuleRow
     const checked = await githubRepoVisibility(origin);
     if (checked !== "unknown") visibility = checked;
   }
-  return { git_ok: gitOk, repo_visibility: visibility, limits_json: facts.limits ? JSON.stringify(facts.limits) : existing?.limits_json ?? null };
+  return { git_ok: gitOk, repo_visibility: visibility };
 }
 
 async function handleRegister(request: Request, env: RelayEnv, userId: string, ruleId: string, now: number): Promise<Response> {
@@ -533,9 +510,9 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
     return json({ ruleId, changed: false, current: false, nextFireAt: newerTwin.next_fire_at, forward: await forwardOf(env, newerTwin, origin) } satisfies CloudAutomationRegistered);
   }
   // Read on every registration (each version a brain sends, and each brain start), so a change of the
-  // agent limits or the GitHub sign-in reaches rules that didn't change.
-  const facts = await readVaultFacts(env, request.headers.get("authorization"));
-  // The vault wants a renewed token: asked for before anything is written, so the retry registers the rule with its limits.
+  // GitHub sign-in reaches rules that didn't change.
+  const git = await readVaultGit(env, request.headers.get("authorization"));
+  // The vault wants a renewed token: asked for before anything is written, so the retry registers the rule with what the vault says.
   if (env.relayCaller?.tokenStale) return accountTokenStaleResponse();
   for (const twin of twins) await dropRule(env, userId, twin.rule_id);
   if (twins.length) logCloud("cloud.automation_alias_twin_dropped", { userId, ruleId, dropped: twins.length });
@@ -545,7 +522,7 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
   const spec: CloudAutomationSpec = sameVersion && existing && specOf(existing)?.channel === "beta" && registration.spec.channel !== "beta"
     ? { ...registration.spec, channel: "beta" }
     : registration.spec;
-  const vault = await vaultColumns(facts, spec.project.origin, existing);
+  const vault = await vaultColumns(git, spec.project.origin, existing);
   // The update track is not part of what the rule is: a track change alone is never an edit
   // (that would reschedule it), and it is stored on its own below.
   const { channel: _channel, ...specWithoutTrack } = spec;
@@ -563,11 +540,11 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
     }
     // Nothing of the rule changed. A newer version is still recorded, so the same version sent again
     // later (a brain's restart) never reads as a save that lifts a storm pause.
-    if (newer || vault.git_ok !== existing.git_ok || vault.limits_json !== existing.limits_json || vault.repo_visibility !== existing.repo_visibility) {
+    if (newer || vault.git_ok !== existing.git_ok || vault.repo_visibility !== existing.repo_visibility) {
       await env.DB.prepare(`
-        update cloud_automations set git_ok = ?, limits_json = ?, repo_visibility = ?, rule_version = max(rule_version, ?), updated_at = ?
+        update cloud_automations set git_ok = ?, repo_visibility = ?, rule_version = max(rule_version, ?), updated_at = ?
         where user_id = ? and rule_id = ?
-      `).bind(vault.git_ok, vault.limits_json, vault.repo_visibility, registration.ruleVersion, now, userId, ruleId).run();
+      `).bind(vault.git_ok, vault.repo_visibility, registration.ruleVersion, now, userId, ruleId).run();
       logCloud("cloud.automation_facts_updated", { userId, ruleId });
     }
     return json({ ruleId, changed: false, current: true, nextFireAt: existing.next_fire_at, forward: await forwardOf(env, existing, origin) } satisfies CloudAutomationRegistered);
@@ -587,8 +564,8 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
   try {
     await env.DB.prepare(`
       insert into cloud_automations (user_id, rule_id, enabled, project_origin, name, spec_json, rule_version, spec_digest, cron, timezone, next_fire_at,
-        starts_at, hook_id, hook_salt, limits_json, git_ok, repo_visibility, max_runs_per_hour, keep_computer, paused_reason, paused_at, created_at, updated_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, ?, ?)
+        starts_at, hook_id, hook_salt, git_ok, repo_visibility, max_runs_per_hour, keep_computer, paused_reason, paused_at, created_at, updated_at)
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, ?, ?)
       on conflict (user_id, rule_id) do update set project_origin = excluded.project_origin, name = excluded.name,
         -- Within one version the track only moves up: a Stable brain's write racing a Beta brain's keeps Beta (same rule above, in the read).
         spec_json = case
@@ -599,7 +576,7 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
           else excluded.spec_json end,
         rule_version = excluded.rule_version, spec_digest = excluded.spec_digest, cron = excluded.cron,
         timezone = excluded.timezone, next_fire_at = excluded.next_fire_at, starts_at = excluded.starts_at, hook_id = excluded.hook_id,
-        hook_salt = excluded.hook_salt, limits_json = excluded.limits_json, git_ok = excluded.git_ok, repo_visibility = excluded.repo_visibility,
+        hook_salt = excluded.hook_salt, git_ok = excluded.git_ok, repo_visibility = excluded.repo_visibility,
         max_runs_per_hour = excluded.max_runs_per_hour, keep_computer = excluded.keep_computer,
         -- A storm pause holds until a newer version (a real save) comes.
         enabled = case when cloud_automations.paused_reason is not null and excluded.rule_version <= cloud_automations.rule_version then 0 else excluded.enabled end,
@@ -609,7 +586,7 @@ async function handleRegister(request: Request, env: RelayEnv, userId: string, r
       where cloud_automations.rule_version <= excluded.rule_version
     `).bind(
       userId, ruleId, registration.enabled ? 1 : 0, spec.project.origin, spec.name, JSON.stringify(spec), registration.ruleVersion, digest,
-      schedule?.cron ?? null, schedule?.timezone ?? null, nextFire, startsAt, hook?.hookId ?? null, hookSalt, vault.limits_json, vault.git_ok, vault.repo_visibility,
+      schedule?.cron ?? null, schedule?.timezone ?? null, nextFire, startsAt, hook?.hookId ?? null, hookSalt, vault.git_ok, vault.repo_visibility,
       perHour, spec.limits?.keepComputer ? 1 : 0, now, now,
     ).run();
   } catch (error) {
@@ -659,8 +636,8 @@ async function dropRule(env: RelayEnv, userId: string, ruleId: string): Promise<
 /* ---- Runs ---- */
 
 async function pruneRuns(env: RelayEnv, userId: string, ruleId: string, now: number): Promise<void> {
-  // A run younger than `RUNS_COUNTED_MS` stays whatever the history cap says: the storm stop and the
-  // daily computer limit count it. Skipped triggers (a storm makes many) don't count, so they can go.
+  // A run younger than `RUNS_COUNTED_MS` stays whatever the history cap says: the storm stop counts it.
+  // Skipped triggers (a storm makes many) don't count, so they can go.
   await env.DB.prepare(`
     delete from cloud_automation_runs where user_id = ? and rule_id = ? and state not in ${OPEN_STATES}
       and (state = 'skipped' or created_at < ?)
@@ -690,12 +667,11 @@ async function failRun(
   runId: string,
   reason: string,
   now: number,
-  options: { email?: boolean; states?: string; unclaimDay?: boolean } = {},
+  options: { email?: boolean; states?: string } = {},
 ): Promise<void> {
   const { user_id: userId, rule_id: ruleId } = "rule" in owner ? owner.rule : owner.run;
-  // `unclaimDay`: no computer was made, so the run gives back the day's computer it claimed.
-  const startedAt = options.unclaimDay ? "case when instance_id is null then null else started_at end" : "started_at";
-  await env.DB.prepare(`update cloud_automation_runs set state = 'failed', reason = ?, started_at = ${startedAt}, ended_at = ?, updated_at = ? where run_id = ? and state in ${options.states ?? OPEN_STATES}`)
+  // With no computer the run never started, whatever its claim said.
+  await env.DB.prepare(`update cloud_automation_runs set state = 'failed', reason = ?, started_at = case when instance_id is null then null else started_at end, ended_at = ?, updated_at = ? where run_id = ? and state in ${options.states ?? OPEN_STATES}`)
     .bind(reason, now, now, runId).run();
   logCloud("cloud.automation_run_failed", { userId, ruleId, runId });
   if ("rule" in owner) await tell(env, owner.rule, `"${owner.rule.name}" didn't run on DAEX Cloud`, reason, now, options.email === true);
@@ -731,23 +707,11 @@ function triggerJsonOf(trigger: TriggerFacts): string | null {
   return JSON.stringify({ body: trigger.body ?? null, method: trigger.method ?? null, ...(fields ? { fields } : {}), firedAt: trigger.firedAt });
 }
 
-/** Whether a size fits the agent limits' largest (`4x16`: up to 4 CPU and 16 GB). */
-function withinShape(sizeId: CloudTierId, maxShape: string): boolean {
-  const size = cloudSizeForTier(sizeId);
-  const [cpu, memory] = maxShape.split("x").map(Number);
-  return Boolean(size && cpu && memory && size.cpu <= cpu && size.memoryGb <= memory);
-}
-
-function dayStart(now: number): number {
-  const date = new Date(now);
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
-}
-
 const TRIGGER_WORDS: Record<CloudAutomationTrigger["kind"], string> = { schedule: "Schedule", webhook: "Webhook", manual: "Run now" };
 
 /**
- * Makes a run's computer, as an unattended agent: the agent limits answer,
- * then the launcher's own checks (hours, computers, disk). A refusal fails
+ * Makes a run's computer. The person said yes when they saved the rule, so
+ * only the launcher's own checks answer (hours, computers, disk). A refusal fails
  * the run before anything is made and tells the person. ADE Cloud being
  * briefly unable to make computers (no provider, a 503) leaves the run
  * `starting` for the cron to try again, for up to `START_GIVE_UP_MS`.
@@ -757,36 +721,18 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
   const spec = specOf(rule);
   if (!spec) return failRun(env, { rule }, run.run_id, "DAEX Cloud can't read this rule. Change it and save it on one of your computers.", now);
   if (isAdeFreeModelId(spec.chat.modelId)) return failRun(env, { rule }, run.run_id, FREE_MODEL_AUTOMATION_REFUSAL, now, { email: true });
-  const limits = limitsOf(rule);
-  if (!limits) {
-    return failRun(env, { rule }, run.run_id, "DAEX Cloud couldn't read your agent limits, so it didn't start an unattended run. It reads them again the next time DAEX opens this project on one of your computers.", now, { email: true });
-  }
-  if (!limits.unattendedSpend) {
-    return failRun(env, { rule }, run.run_id, "Your agent limits say unattended agents ask before anything that uses credits, so DAEX Cloud didn't start this run. Change it in Settings › DAEX Cloud.", now, { email: true });
-  }
-  if (!withinShape(spec.sizeId, limits.maxShape)) {
-    return failRun(env, { rule }, run.run_id, `This rule's computer is bigger than your agent limits allow (${limits.maxShape.replace("x", " CPU, ")} GB). Pick a smaller size or raise the limit in Settings › DAEX Cloud.`, now, { email: true });
-  }
   const origin = await cloneOriginOf(env.DB, rule.user_id, spec.project.origin) ?? spec.project.origin;
   if (!GIT_ORIGIN.test(origin) && rule.git_ok === 0 && rule.repo_visibility === "private") {
     return failRun(env, { rule }, run.run_id, connectGitHubSentence(origin), now, { email: true });
   }
-  // The day's computers, claimed in one conditional write (`started_at` is the claim): two runs of
-  // the account at once can't both take the last one. A start tried again keeps the claim it made,
-  // across midnight too: it counts on the day it first claimed. Claiming again there could fail a
-  // run whose computer the provider already made (its answer lost), before the launch finds it.
+  // One conditional write claims the first start (`started_at`), so two ticks at once can't both make
+  // it. A start tried again keeps its claim: the launch id finds a computer whose answer was lost.
   if (run.started_at == null) {
-    const today = dayStart(now);
     const claimed = await env.DB.prepare(`
       update cloud_automation_runs set started_at = ?, updated_at = ? where run_id = ? and state = 'starting' and started_at is null
-        and (select count(*) from cloud_automation_runs where user_id = ? and started_at >= ? and run_id <> ?) < ?
-    `).bind(now, now, run.run_id, rule.user_id, today, run.run_id, limits.machinesPerDay).run();
-    if ((claimed.meta?.changes ?? 0) !== 1) {
-      const latest = await readRun(env, run.run_id);
-      // Another tick claimed it (or the run moved on): that one goes on with it.
-      if (!latest || latest.state !== "starting" || latest.started_at != null) return;
-      return failRun(env, { rule }, run.run_id, `Your agent limits allow ${limits.machinesPerDay} new computer${limits.machinesPerDay === 1 ? "" : "s"} a day for unattended agents, and today's are used. Raise the limit in Settings › DAEX Cloud.`, now, { email: true });
-    }
+    `).bind(now, now, run.run_id).run();
+    // Another tick claimed it, or the run moved on.
+    if ((claimed.meta?.changes ?? 0) !== 1) return;
   }
   const waitOrGiveUp = async (why: string): Promise<void> => {
     // A queued run's clock starts when it left the queue (`not_before`).
@@ -795,7 +741,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
       logCloud("cloud.automation_run_start_waiting", { runId: run.run_id, why });
       return;
     }
-    await failRun(env, { rule }, run.run_id, "DAEX Cloud couldn't make this run's computer for an hour, so it gave up on this run.", now, { unclaimDay: true });
+    await failRun(env, { rule }, run.run_id, "DAEX Cloud couldn't make this run's computer for an hour, so it gave up on this run.", now);
   };
   if (!deps.provider) return waitOrGiveUp("no_provider");
   let trigger: TriggerFacts = { kind: run.trigger_kind, summary: run.trigger_summary, firedAt: run.created_at };
@@ -848,8 +794,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
   }
   const refusal = await response.json().catch(() => null) as { error?: { message?: unknown } } | null;
   const message = typeof refusal?.error?.message === "string" ? refusal.error.message : "DAEX Cloud couldn't make this run's computer.";
-  // Refused before anything was made: the day's computer it claimed is free again.
-  await failRun(env, { rule }, run.run_id, message, now, { email: true, unclaimDay: true });
+  await failRun(env, { rule }, run.run_id, message, now, { email: true });
 }
 
 /**
@@ -1073,7 +1018,7 @@ async function moveRunOn(env: RelayEnv, row: CronRow, deps: AutomationDeps): Pro
   const rule = await readRule(env, run.user_id, run.rule_id);
   // A blocked account's waiting or starting run never makes a computer. No email: the account is blocked.
   if ((run.state === "queued" || run.state === "starting") && await isCloudBlocked(env, run.user_id)) {
-    return failRun(env, { run }, run.run_id, "DAEX Cloud is turned off for this account.", now, { unclaimDay: true });
+    return failRun(env, { run }, run.run_id, "DAEX Cloud is turned off for this account.", now);
   }
   if (run.state === "queued") {
     if (!rule) {
@@ -1146,7 +1091,7 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
   if (!row || row.hook_id !== hookId) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
   const key = await hookKey(env, row);
   if (!key) return fail("unavailable", "DAEX Cloud can't check deliveries right now.", 503);
-  const rule: RuleRow | null = sameText(await hmacHex(key, `${timestamp}.${text}`), signature) ? row : null;
+  const rule: RuleRow | null = constantTimeEqual(await hmacHex(key, `${timestamp}.${text}`), signature) ? row : null;
   if (!rule) {
     logCloud("cloud.automation_delivery_refused", { ruleId });
     return refused();

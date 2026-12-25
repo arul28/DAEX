@@ -15,8 +15,7 @@ extension WorkChatSessionView {
   @ViewBuilder
   func timelineRenderEntryView(
     for entry: WorkTimelineRenderEntry,
-    streamingAssistantMessageId: String?,
-    maxUserBubbleWidth: CGFloat?
+    streamingAssistantMessageId: String?
   ) -> some View {
     let isReplyHighlighted = highlightedReplyEntryId == entry.sourceEntryId
     Group {
@@ -24,8 +23,7 @@ extension WorkChatSessionView {
       case .entry(let timelineEntry):
         timelineEntryView(
           for: timelineEntry,
-          streamingAssistantMessageId: streamingAssistantMessageId,
-          maxUserBubbleWidth: maxUserBubbleWidth
+          streamingAssistantMessageId: streamingAssistantMessageId
         )
       case .assistantMarkdownBlock(let model):
         WorkAssistantMarkdownBlockRow(
@@ -38,7 +36,6 @@ extension WorkChatSessionView {
       case .userSegment(let model):
         WorkChatMessageBubble(
           message: model.message,
-          maxUserBubbleWidth: maxUserBubbleWidth,
           userSegment: model.segment,
           onRunUnprocessed: onRunUnprocessedMessage,
           onEditUnprocessed: onEditUnprocessedMessage,
@@ -120,7 +117,7 @@ extension WorkChatSessionView {
     // First reveal any already-loaded buffered entries above the current paging window.
     if hiddenTimelineCount > 0 {
       let revealCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + hiddenTimelineCount
-      olderRevealRequestedCount = revealCount
+      olderRevealRequested = OlderRowsReveal(visibleCount: revealCount, before: timelinePresentation)
       thread.updateOverlays { $0.visibleTimelineCount = revealCount }
       return
     }
@@ -142,6 +139,9 @@ extension WorkChatSessionView {
           reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
           return
         }
+        // The page has it, but the transcript does not have the page's rows
+        // yet: the jump runs when they are in (`resolvePendingReplyJumpIfLoaded`).
+        if replyTargetMatch(for: requestedTargetKey) != nil { return }
         continuePendingReplyJump()
       }
       return
@@ -394,15 +394,13 @@ extension WorkChatSessionView {
   @ViewBuilder
   func timelineEntryView(
     for entry: WorkTimelineEntry,
-    streamingAssistantMessageId: String?,
-    maxUserBubbleWidth: CGFloat?
+    streamingAssistantMessageId: String?
   ) -> some View {
     switch entry.payload {
     case .message(let message):
       WorkChatMessageBubble(
         message: withAssistantReactionOverride(message),
         isStreaming: message.id == streamingAssistantMessageId,
-        maxUserBubbleWidth: maxUserBubbleWidth,
         onRunUnprocessed: onRunUnprocessedMessage,
         onEditUnprocessed: onEditUnprocessedMessage,
         onDismissUnprocessed: onDismissUnprocessedMessage,
@@ -431,6 +429,9 @@ extension WorkChatSessionView {
       } else if let link = card.phoneLink {
         // The link a plan card answered here came back with: one tap opens it.
         WorkApplePhoneLinkCard(card: card, link: link, sessionId: session.id)
+      } else if let pick = card.devicePick {
+        // Where iPhone, Android or Mac app work runs in this chat, with Change.
+        WorkDevicePickLine(facts: pick, sessionId: session.id, canChange: providerSignInAllowed)
       } else if card.toolHold != nil {
         // A person's hold on one of the chat's tools: Take over / Done — hand back.
         WorkToolHandoffCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
@@ -454,7 +455,8 @@ extension WorkChatSessionView {
                 Task { await onForkChatInLane?() }
               }
             }
-            : nil
+            : nil,
+          isAtRest: workAdeCardIsAtRest(card, computerAtRest: cloudComputerAtRest)
         )
         .equatable()
       }
@@ -507,10 +509,13 @@ extension WorkChatSessionView {
       // The CTO thread draws its state changes as chips; every other tool
       // call stays behind the working line and the activity sheet. A group
       // with no chip is not a row at all (`ctoThreadEntries`).
-      let suppressed = group.turnId.flatMap { ctoTurnTrackedSpawns.suppressedSessionIdsByTurn[$0] }
-      let tracked = group.turnId.flatMap { ctoTurnTrackedSpawns.trackedByTurnAndSession[$0] } ?? [:]
+      let spawns = ctoTurnTrackedSpawns
+      let suppressed = group.turnId.flatMap { spawns.suppressedSessionIdsByTurn[$0] }
+      let tracked = group.turnId.flatMap { spawns.trackedByTurnAndSession[$0] } ?? [:]
       // A turn line holds its tools: its chips come with the turn's end, not twice.
-      let chips = group.toolsOnTurnLine ? [] : ctoChips(for: group.members, suppressedTrackedSessionIds: suppressed)
+      let chips = group.toolsOnTurnLine
+        ? []
+        : ctoVisibleEntriesCache.chips(forGroupId: group.id, members: group.members, suppressedTrackedSessionIds: suppressed)
       VStack(alignment: .leading, spacing: 8) {
         if !chips.isEmpty {
           CtoToolChipsRow(chips: chips, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, onOpenRemote: onOpenRemoteSpawnedChat, trackedBySessionId: tracked)
@@ -525,9 +530,14 @@ extension WorkChatSessionView {
       timelineProof(artifacts)
     case .turnEndMarker(let marker) where ctoLive != nil:
       // The CTO thread: no time or token line, only what changed.
-      let suppressed = ctoTurnTrackedSpawns.suppressedSessionIdsByTurn[marker.turnId]
-      let tracked = ctoTurnTrackedSpawns.trackedByTurnAndSession[marker.turnId] ?? [:]
-      let chips = ctoChips(for: turnToolActivity.completedByTurnId[marker.turnId]?.members ?? [], suppressedTrackedSessionIds: suppressed)
+      let spawns = ctoTurnTrackedSpawns
+      let suppressed = spawns.suppressedSessionIdsByTurn[marker.turnId]
+      let tracked = spawns.trackedByTurnAndSession[marker.turnId] ?? [:]
+      let chips = ctoVisibleEntriesCache.chips(
+        forTurnId: marker.turnId,
+        members: turnToolActivity.completedByTurnId[marker.turnId]?.members ?? [],
+        suppressedTrackedSessionIds: suppressed
+      )
       if !chips.isEmpty {
         CtoToolChipsRow(chips: chips, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, onOpenRemote: onOpenRemoteSpawnedChat, trackedBySessionId: tracked)
       }
@@ -598,16 +608,11 @@ extension WorkChatSessionView {
         onDismiss: timelineQuestionDismissHandler(question.id, dismissible: question.dismissible),
         onFreeformFocusChange: { focused in
           guard focused else { return }
-          // Wait for the keyboard to start animating in so the transcript's
-          // bottom inset is updated before we ask it to bring the focused card
-          // above the keyboard.
-          Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            transcriptScroller.scrollRowIntoView(
-              id: entry.id,
-              reason: "question-freeform-focus"
-            )
-          }
+          transcriptScroller.scrollRowIntoView(
+            id: entry.id,
+            forKeyboard: true,
+            reason: "question-freeform-focus"
+          )
         },
         fallbackProvider: chatSummaryContext.provider,
         applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
@@ -615,7 +620,8 @@ extension WorkChatSessionView {
           ? workInlinePendingInputMaxHeight(transcriptViewportHeight: transcriptVisibleHeight)
           : max(240, transcriptVisibleHeight * 0.85),
         answerError: errorMessage,
-        onRefreshApplePlan: applePlanRefreshHandler(question.id)
+        onRefreshApplePlan: applePlanRefreshHandler(question.id),
+        onCloseApplePlan: cardCloseHandler(question.id)
       )
       .id("pending-question-\(question.id)")
     case .pendingPermission(let permission):
@@ -739,6 +745,8 @@ extension WorkChatSessionView {
         isExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggle: { toggleCard(card.id, entryId: entryId) }
       )
+    } else if card.kind == "question", let info = card.questionModel?.applePlanCard?.asksWhere, let resolution = nonEmptyTrimmed(card.resolution) {
+      WorkDevicePickReceipt(info: info, resolution: resolution.lowercased(), sessionId: session.id, canChange: providerSignInAllowed)
     } else if card.kind == "question" {
       WorkResolvedQuestionCard(card: card, fallbackProvider: chatSummaryContext.provider)
     } else if card.kind == "planApproval" {
@@ -1296,6 +1304,16 @@ extension WorkChatSessionView {
     }
   }
 
+  /// Closes a card with no answer (`cancel`): the agent waits, and nothing was refused.
+  private func cardCloseHandler(_ itemId: String) -> (@MainActor () async -> Bool)? {
+    guard let respond = onAnswerAgentCard else { return nil }
+    return {
+      await dispatchPendingInputAnswer(itemId: itemId) {
+        await respond(itemId, .cancel, nil, nil)
+      }
+    }
+  }
+
   /// Same as above for the consolidated pending-input strip, where the answer
   /// goes through the optimistic dispatch path.
   private func pendingQuestionDismissHandler(
@@ -1427,7 +1445,8 @@ extension WorkChatSessionView {
         applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
         maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
         answerError: errorMessage,
-        onRefreshApplePlan: applePlanRefreshHandler(model.id)
+        onRefreshApplePlan: applePlanRefreshHandler(model.id),
+        onCloseApplePlan: cardCloseHandler(model.id)
       )
     case .modelSelection(let model):
       WorkModelSelectionPendingCard(

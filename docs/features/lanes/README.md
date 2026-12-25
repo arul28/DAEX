@@ -61,7 +61,7 @@ Renderer (`apps/desktop/src/renderer/`):
 | `components/lanes/LanesPage.tsx` | Page, selection, deep links, branch switch dialog. |
 | `components/lanes/useLanesPageMachines.ts`, `state/laneMachineRouting.ts`, `state/projectMachines.ts` | One lane list across machines; fail-closed routing (`resolveLaneTarget`). |
 | `state/crossMachineLanes.ts` | The cross-machine union: other machines' lanes, sessions and PRs; reachability, the "reconnecting" set. |
-| `state/crossMachineLaneMemory.ts` | Other machines' slices kept in memory per repository (a project switch back) and saved per account for the next launch; the "Reconnecting... - updated N min ago" line. |
+| `state/crossMachineLaneMemory.ts` | Other machines' slices kept in memory per repository (a project switch back) and saved per account for the next launch (lanes, and their pull requests as bookmarks); the "Reconnecting... - updated N min ago" line. |
 | `state/crossMachineSessionFeeds.ts` | Other machines' session and chat events, the narrow session reads they trigger, and feed health. |
 | `state/persistedLaneCache.ts` | Each tab's lane list saved for the next launch; another machine's list carries its account. None on the web client. |
 | `components/lanes/lanePinKeyedState.ts`, `laneAgents.ts`, `overview/useLaneOverviewData.ts`, `laneGitListCache.ts` | Per-copy caches (by pin key) for PR chips, the agent roster, lane detail and the Git pane's lists, so a remount paints at once. |
@@ -109,7 +109,7 @@ in one folder at a time.
 
 ### Branch names
 
-The pattern (Settings > Lanes > New lanes > Branch names) defaults to
+The pattern (Settings > Lanes & pull requests > Branch names) defaults to
 `daex/{slug}` (`DEFAULT_LANE_BRANCH_PATTERN`). Only the default changed at the
 rename: a project with a saved pattern keeps it (`ade/{slug}` stays a preset,
 `LEGACY_LANE_BRANCH_PATTERN`), and existing branches are never renamed. Code
@@ -344,8 +344,8 @@ while git still registers it, else `DeleteLaneResult.leftoverWorktree` names
 the folder for the user to reveal or delete. Never the project root, the main
 checkout or `.ade/worktrees` itself, and never through a symlink.
 
-- A failed removal falls back to deleting the folder and pruning; then `worktreeResidualCleanup` retries later.
-- **Rename aside:** the folder is renamed aside (`.<name>.ade-deleting-<hex>`), pruned and removed in the background, so the worktree queue (every create and delete in the project) is held for milliseconds, not the 16-28 s a large `git worktree remove` took on macOS. Off Windows this is only for a direct child of `.ade/worktrees`, and only that worktree's own record is removed (`findOwnWorktreeRecord`: found from its `.git` pointer before the move, under this project's git dir, pointing back at the folder): a whole `git worktree prune` would also drop another lane whose folder is missing at that moment, and the reconcile then its row. A record it cannot recognize falls back to the prune only while no other worktree is missing, else to `git worktree remove`. Windows renames any registered lane folder, waiting for handles to close, and prunes.
+- A failed removal falls back to deleting the folder and dropping its git record; then `worktreeResidualCleanup` retries later.
+- **Rename aside:** the folder is renamed aside (`.<name>.ade-deleting-<hex>`), its git record is dropped, and it is removed in the background, so the worktree queue (every create and delete in the project) is held for milliseconds, not the 16-28 s a large `git worktree remove` took on macOS. Off Windows this is only for a direct child of `.ade/worktrees`. Lane deletes, archives and failed creates never run `git worktree prune`: it would also drop another lane whose folder is missing at that moment (an unplugged drive), and the reconcile then its row. They drop one record: the lane's own (`findOwnWorktreeRecord`: found from its `.git` pointer before the move, under this project's git dir, pointing back at the folder), or by its path through git once the folder has left it (`dropGoneWorktreeRecord`). Windows renames any registered lane folder, waiting for handles to close. A brain that stopped during the removal leaves the rest; the next delete finishes it (`sweepLaneDeletingTrash`), or 90 s after the project opens `sweepLaneTrashLeftBefore`, which takes only what was there at the open.
 - Every whole-folder removal runs in a child process (`removeTreeOffProcess`): a recursive `fs.rm` in the brain blocked its I/O threads for 30 s on a large folder.
 - A delete on another machine answers once its checks pass (`background`) and the window follows `lane.listDeleteProgress`.
 

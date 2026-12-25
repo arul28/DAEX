@@ -149,7 +149,7 @@ final class ProviderAccountSignInController: ObservableObject {
 }
 
 struct ProviderAccountSignInSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var controller: ProviderAccountSignInController
   let onDone: (String?) -> Void
   @Environment(\.dismiss) private var dismiss

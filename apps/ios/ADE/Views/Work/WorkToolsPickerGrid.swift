@@ -299,7 +299,6 @@ struct WorkDrawerGitTabView: View {
         laneId: laneId,
         initialSnapshot: snapshot,
         allLaneSnapshots: resolved.all,
-        initialSection: .git,
         showsBackButton: false,
         embedded: true,
         machineName: machineName.isEmpty ? nil : machineName,
@@ -762,7 +761,7 @@ struct WorkToolsPickerGridView: View {
       case .macDesktop(_, let remote, _):
         return externalHost(remote)
       case .appControl:
-        return nil
+        return externalHost(stream.chip?.remote?.machineName)
       }
     }
     switch tab {

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   AppWelcomeVideoState,
-  AutoUpdatePreferences,
+  AutoUpdateSwitches,
   KeepAwakePreferences,
   OpenProjectBinding,
   PendingInstallHandoffStep,
@@ -237,7 +237,7 @@ export type GlobalState = {
    * permanently across restarts and future updates.
    */
   autoUpdateDefaultOnMigratedV1?: boolean;
-  autoUpdatePreferences?: AutoUpdatePreferences;
+  autoUpdatePreferences?: AutoUpdateSwitches;
   /** Whether ADE may hold this machine awake while agents run. Default: never. */
   keepAwakePreferences?: KeepAwakePreferences;
   welcomeVideo?: AppWelcomeVideoState;

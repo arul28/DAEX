@@ -497,3 +497,46 @@ export function findRenewableExpiredMcpServers(args: {
   }
   return out;
 }
+
+/** The longest a chat's start waits for expired MCP sign-ins to renew. */
+const MCP_RENEWAL_WAIT_MS = 10_000;
+/** After a renewal that failed slowly or gave no answer in time, no start waits for that server again for this long. */
+const MCP_RENEWAL_PAUSE_MS = 5 * 60_000;
+/** A renewal that fails sooner held nobody up (the network was away for a moment): the next start waits for it again. */
+const MCP_RENEWAL_SLOW_MS = 2_000;
+/** By server URL. */
+const mcpRenewalPausedUntil = new Map<string, number>();
+
+/**
+ * Renews the expired sign-ins a chat's start found (`findRenewableExpiredMcpServers`).
+ * Each one is tried at every start, but a start waits only for those not paused:
+ * a server that doesn't answer would hold up every start. One that renews ends its pause.
+ */
+export async function renewMcpSignInsForLaunch(
+  servers: ReadonlyArray<{ name: string; url: string }>,
+  renew: (server: { name: string; url: string }) => Promise<{ accessToken?: string }>,
+): Promise<void> {
+  await Promise.all(servers.map((server) => {
+    const from = Date.now();
+    const paused = from < (mcpRenewalPausedUntil.get(server.url) ?? 0);
+    const pause = () => {
+      if (Date.now() - from >= MCP_RENEWAL_SLOW_MS) mcpRenewalPausedUntil.set(server.url, Date.now() + MCP_RENEWAL_PAUSE_MS);
+    };
+    const renewal = renew(server).then((answer) => {
+      if (answer.accessToken) mcpRenewalPausedUntil.delete(server.url);
+      else pause();
+    }, pause);
+    if (paused) return undefined;
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        pause();
+        resolve();
+      }, MCP_RENEWAL_WAIT_MS);
+      timer.unref?.();
+      void renewal.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }));
+}

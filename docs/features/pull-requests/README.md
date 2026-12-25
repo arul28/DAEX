@@ -43,8 +43,9 @@ GitHub access (`apps/desktop/src/main/services/github/` unless noted):
 
 | File | Owns |
 |---|---|
-| `githubService.ts`, `apps/ade-cli/src/headlessLinearServices.ts` | Desktop and daemon request paths: credential chain, retries, transport-failure recording, `getStatus`, `getRequestBudget`. Keep both in step. |
-| `gitConfigOrigin.ts` | Both services ask Git for the effective `origin`, including rewrites, includes and worktree settings. They can reuse a verified answer for an unchanged, simple checkout. A write that uses `getRepoOrThrow` checks Git again. If Git cannot answer, the PR list keeps its previous contents and the write is refused until you retry. Explicit PR targets still win. A new chat can start while Git checks the owner. The GitHub CLI helper routes a pending lookup to that chat’s project. |
+| `githubService.ts` | The request path of the desktop and the daemon: credential chain, retries, transport-failure recording, `getStatus`, `getRequestBudget`. |
+| `desktopGithubService.ts`, `apps/ade-cli/src/headlessLinearServices.ts` | What each app supplies to it (`GithubServiceHost`): the saved token, the `gh` login, the status cache, and the named rules where the two differ. |
+| `gitConfigOrigin.ts` | Asks Git for the effective `origin`, including rewrites, includes and worktree settings. It can reuse a verified answer for an unchanged, simple checkout. A write that uses `getRepoOrThrow` checks Git again. If Git cannot answer, the PR list keeps its previous contents and the write is refused until you retry. Explicit PR targets still win. A new chat can start while Git checks the owner. The GitHub CLI helper routes a pending lookup to that chat’s project. |
 | `githubCredentialHealth.ts`, `githubRateLimit.ts` | Per-token health, cooldowns, rate-limit resets, the 500-request reserve, failure classification; which credentials are the same GitHub user (`knownSameGithubUser`, `knownDifferentGithubUsers`). |
 | `githubReadWatch.ts` | What GitHub did during one read: the refusals it met and which credentials it answered or refused, handed to every caller that joins a shared read. |
 | `githubRequestGate.ts`, `githubRequestAccounting.ts` | Six requests in flight per process; background work capped at 30 counted requests a minute; a usage summary log every 10 minutes. |
@@ -115,7 +116,7 @@ githubUrl, adeUrl }`; `pr_*` tools), `apps/ade-cli/src/prEventFanout.ts`.
 - **Count lane provenance before the delete cascade**, or the counts freeze at zero.
 - **One effect follows the URL.** In `PRsPage.tsx` only the URL reader applies the URL to the selection, and it reads the page's own router location (path, search and hash), never `window.location`. The writer that puts the selection into the URL never runs in a render where the URL moved. A second reader, or a writer that ignores a moved URL, makes the two overwrite each other until the browser's navigation guard stops them, reloading the PR every time.
 - **The detail pane is keyed on repository, PR number and the reader's pin**, not on the row's lane owner. A new pane load goes through `readPrDetailLive`, so a remount joins the load already running.
-- **A refused request is not retried on another credential of the same user.** After GitHub reports a user's quota spent, `githubService` tries only a credential known to be a different user (`knownDifferentGithubUsers`).
+- **A refused request is not retried on another credential of the same user.** After GitHub reports a user's quota spent, `githubService` tries only a credential known to be a different user (`knownDifferentGithubUsers`). Only the desktop has this rule (`userQuotaIsShared`).
 - **The PRs page stays mounted while its project is parked, and must be inert then** (see [Architecture › Kept project pages](../../ARCHITECTURE.md#kept-project-pages)).
 
 ## Where this runs
@@ -158,6 +159,45 @@ The direct list (`lib/accountGithubReadStore.ts`) shares one read per request,
 refreshes every 60 s only while shown and visible, uses ETags, skips timed
 refreshes under 10 % rate limit, waits 5 minutes on a state only a person can
 fix, and drops stored data when the DAEX account changes.
+
+One pull request (`useAccountGithubPull`) uses the same store. A merged or
+closed one is read once and gets no timer. A hidden pane asks nothing and still
+shows the last answer.
+
+**A resting lane's PR** comes from the account, never from the computer:
+
+- The project overview carries `prs` per lane. The saved-chats sync puts them on
+  the resting computer's slice as `unmapped` rows (`state/savedPullRequests.ts`),
+  with checks `none`, and fills the lane's empty branch. A computer that is live
+  here keeps its own rows. A merge is never taken back, and a server that sends
+  no `prs` changes nothing. A row the computer saved replaces the chat links; a
+  number-only one (Upstream task, lane index) keeps the links this window has,
+  and shows on its lane with no branch to match.
+- `crossMachineLaneMemory.ts` keeps the rows' facts on disk per account, at most
+  100 per machine, so the badge shows at once after a restart. When the copy is
+  too large, the pull requests of the oldest repositories go before any lane. A
+  sign-out drops them all.
+- One rule puts GitHub's word on a saved row (`savedPullRequests.ts`): an older
+  answer never replaces a later row, a merge is final, and a closed one opens
+  again only by a later answer. The Work row takes it from the GitHub list by
+  number, forks included, and from the chat's own read (`useRestingPull`).
+- `ChatGitToolbar` shows them when the live read fails or the machine is
+  offline. For an open or draft one it asks GitHub for that number, at most once
+  a minute and only while the header is on screen (`restingPr` puts the answer
+  on top).
+- `ChatPrPane` uses its resting view for an asleep computer and for every
+  account-answered pin (a deleted computer too). A PR known by number wins over
+  a branch match, and it asks an online machine for its list only when GitHub
+  gives no answer. Only a lane with no known number lists pull requests by branch
+  (`useWindowMachineGithubPrs`): through the `machine` reader, else one direct
+  page, without those whose head repository GitHub no longer names, and without
+  those this chat unlinked or another chat claimed. "No pull request found"
+  needs a whole list; a cut one says an older pull request can still exist. With
+  GitHub silent the row says "Saved" and when.
+- iPhone: a resting chat's header asks GitHub directly for its open pull request
+  (`GitHubDirectClient.restingPull`), at most once in 60 s for each one. The read
+  has the `background` flag, so it is skipped while the rate limit is low. A pull
+  to refresh reads at once.
 
 **Lane chips** come from one read of the account lane index (`GET
 /account/lanes`, `useLaneMentionsByPr`) per list open. A lane on an online
@@ -284,7 +324,10 @@ has no "map" or "unmap" words. The link decides only:
 
 Everything else (merge, close, reopen, comments, reviews, labels, re-run,
 graph, logs, branch cleanup) is a GitHub call through `resolvePrTarget`.
-`cleanupBranch` refuses fork PRs and PRs outside this project's repository.
+`cleanupBranch` refuses fork PRs and PRs outside this project's repository. A
+lane's row does not store the head's repository, so every branch delete
+(`cleanupBranch`, `runPostMergeCleanup`, `land`) asks GitHub first
+(`sameRepoHeadBranch`); no answer keeps the branch.
 The one offer is **Open as lane**, hidden for terminal PRs and where a lane
 exists.
 
@@ -403,8 +446,8 @@ Each PR is handled once. A first-sight merge (backfill, first snapshot after
 restart) files silently with no toast. Chats reach `linked` for PRs opened
 outside DAEX through auto-map (up to three agent sessions open when the PR was
 created) and `prShellLinkWatcher.ts`, which reads `gh pr create` / `gh pr merge`
-in a chat's shell commands; GitHub must confirm the PR is this repo's, not a
-fork, with the lane's branch as head.
+in a chat's shell commands; GitHub must confirm the PR is this repo's, with the
+lane's branch as head. A PR from a fork is linked only by its own `gh pr create`.
 
 **PR text repair.** When a chat writes PR text with `gh pr create` or
 `gh pr edit --body`, the watcher reads it back, restores the "Open in DAEX"
@@ -488,7 +531,7 @@ unbounded hour would spend the 5,000/hour quota.
 - **The background sweep rethrows only a GitHub-wide failure** (`isGithubWideFailure`), so one row that permanently 404s cannot pin the poller at max backoff.
 - **The brain shares GitHub reads per PR** (`prGithubReadCache.ts`), for every caller: any window, any pin, the web client. A read in flight is joined, so many callers send one request. Files, the commit list and the compare are kept while the pull's own record is unchanged. Action runs and status are shared for 5 s. Each caller gets its own copy.
 - **A saved answer on a refusal, only when it is safe.** While GitHub refuses for a spent quota, the last good answer of a PR read is replayed only when all three hold: GitHub is refusing the same GitHub user who read it (`knownSameGithubUser`), the pull is still at the version (head and base sha) it was read at, and it is under an hour old. Otherwise the read fails with the rate-limit notice. A second refusal sends nothing more to GitHub. An answer a refusal degraded is never saved. A write through DAEX or an explicit Refresh drops the repo's saved answers (`forgetRepo`).
-- **No retry across one user's credentials.** A refusal for a spent quota is not retried on another credential of the same user; only a credential known to be someone else is tried (`githubService.ts`).
+- **No retry across one user's credentials.** A refusal for a spent quota is not retried on another credential of the same user; only a credential known to be someone else is tried (`githubService.ts`). Only the desktop has this rule (`GithubServiceHost.rules.userQuotaIsShared`).
 - **The list stays on screen when rate limited.** The PRs list shows "GitHub is rate limited until <time>. Showing what DAEX read last." and keeps the rows it already had.
 - **Every PR surface says so** (`shared/GithubRateLimitNotice.tsx`): the PR detail pane, the GitHub tab, the chat PR pane and the Work PR hover card show the same line while GitHub refuses, or "GitHub requests are almost used up until <time>, so DAEX is not refreshing in the background" while the 500 reserve holds background reads back. One zero-network budget read per machine answers every surface on screen.
 - **Abandoned reads stop.** A client that stops waiting on a call (its budget ran out, the brain said it was not running it) sends `ade/requests/cancel` for it; the JSON-RPC server aborts the call's caller signal (`callerScope.ts`), and every GitHub read that call still had queued or on the wire is cancelled. Reads shared with another caller (`joinGithubRead`) stop only when every caller has left. Writes (REST writes, GraphQL mutations) always run to their real outcome. A cancelled read is not a GitHub failure: it moves neither the backoff ladder nor credential health.
@@ -609,6 +652,7 @@ The PR companion panel answers "what is true now" (opens only by toggle). An
 transcript path so cards replay after restart and sync to mobile.
 
 - CI cards key on `prId + headSha + runAttempt` and update in place; at most three failure-first rows, CI and Other split by `isCiProducerCheck`. A failed read sets `degradedReason` with Retry, never a false status.
+- A live `pr_ci` card whose computer is asleep, away or gone, or whose last update is 6 hours old, shows "CI was running" and "last update 3:12 PM" in a neutral tone (`LiveCiCard` in `AdeCard.tsx`). It runs no clock and reads nothing. The transcript keeps the live card, so the next read after a wake updates it.
 - `pr_conflict` is one quiet line.
 
 ### PR Watch / Ship: waking the chat
@@ -622,7 +666,7 @@ changes. Sources: `shared/prWatch.ts`, `prChatWatchStore.ts`,
 - **Nothing old is told.** News waits while the chat is mid-turn (and, for Ship, until the head is settled), so `reconcilePrWatchChanges` compares everything held or new with the PR as it reads now, before every delivery in both modes. A conflict goes once the PR merges cleanly; a failed check stays only while it fails on the current head; "all checks passed", "no CI" and "left the merge queue" go once untrue. A comment goes when it is deleted, its thread is resolved, or, for a bot, its diff hunk is outdated or its own edit marks it handled (CodeRabbit's "✅ Addressed in commit …"). A person's comment on an outdated hunk stays. Thread state is one small GraphQL read (`getReviewThreadStates`), made only while an inline comment is new or held. A check failure or conflict that comes back is news again; a reopened thread is not.
 - **A pass tells only what it read.** Anything GitHub didn't answer (checks, rollup, conflict, queue, comments) stays held for a pass that can check it. Comments and reviews count as read only when the whole list came back, since the newest one told moves the mark past an older one missing. Ship holds all its news until then, except a conflict or the no-CI warning: "checks passed" without the comments would look ready to merge. A check list GitHub gives only in part, or threads it does not give, get ten minutes with the chat idle (`PR_WATCH_INCOMPLETE_LIMIT_MS`), since some sign-ins may never read them; then Ship goes by the checks it has, and inline comments are told as open. The last wake of a merged or closed PR tells the comments still open, and those it couldn't look up as they were found; an unreadable PR's tells everything held.
 - **The checks name their commit.** `getHeadChecks` returns the head its checks ran on, which the PR row can lag by a push. The pass uses that head, and the row's rollup and conflict answer count only when they are from this pass and this commit. When the checks can't be read, the pass uses the row's head, unless the checks had already named a newer one: then the watch stays on that, so one failure isn't told twice.
-- Armed from the header pill menu, `daex prs watch|ship|unwatch <pr>` (default `$ADE_CHAT_SESSION_ID`), or the CTO tool `watchPullRequest`. Actions `pr.setChatWatch` (`mode: null` stops) and `pr.getChatWatches` on IPC, preload, web and sync. Only a DAEX chat. A PR attached to a lane here is watched by its row, and watching links the chat; unlinking stops the watch. An open PR of this project's repository with no row here (its lane is on another machine, or outside DAEX) is watched by its `gh:` id (owner and repository in lower case, so every form names one watch): each pass reads it from GitHub (`getUnmappedPrSummary`, checks only for the head it reports) and links nothing; DAEX's own comments on it are recorded under that id. Before the first read answers, rest snapshots and deadlines use a stub from the id and the watch's recorded head. A PR GitHub refuses for good (404, 410, no access) goes through the unreadable-PR policy (a grace, then a last wake), not a silent stop. Once the PR gets a row here, stopping or arming by either id ends the `gh:` watch, so one PR never wakes a chat twice; arming by the row carries what the `gh:` watch had already told. Any form that names another repository is refused.
+- Armed from the header pill menu, `daex prs watch|ship|unwatch <pr>` (default `$ADE_CHAT_SESSION_ID`; `unwatch` with no `<pr>` stops every watch of the chat), or the CTO tool `watchPullRequest`. Actions `pr.setChatWatch` (`mode: null` stops) and `pr.getChatWatches` on IPC, preload, web and sync. Only a DAEX chat. A PR attached to a lane here is watched by its row, and watching links the chat; unlinking stops the watch. An open PR of this project's repository with no row here (its lane is on another machine, or outside DAEX) is watched by its `gh:` id (owner and repository in lower case, so every form names one watch): each pass reads it from GitHub (`getUnmappedPrSummary`, checks only for the head it reports) and links nothing; DAEX's own comments on it are recorded under that id. Before the first read answers, rest snapshots and deadlines use a stub from the id and the watch's recorded head. A PR GitHub refuses for good (404, 410, no access) goes through the unreadable-PR policy (a grace, then a last wake), not a silent stop. Once the PR gets a row here, stopping or arming by either id ends the `gh:` watch, so one PR never wakes a chat twice; arming by the row carries what the `gh:` watch had already told. Any form that names another repository is refused.
 - **Wakes on**: each failing check; required checks passing; new comments and reviews from people and agent reviewers (not deploy/CI/dependency bots); a review bot editing its comment; a new conflict; merge or close; no CI on a head for 10 minutes (`PR_WATCH_NO_CHECKS_GRACE_MS`); removal from the merge queue. Comments DAEX posted (`pull_request_ade_comments`) never wake it.
 - **Duplicate updates** spend no wake when a review bot changes only the timestamp on its top-level summary for the same commit. A new body, inline finding or changed commit remains eligible. For a DAEX thread reply, the watcher also ignores the matching empty review wrapper if GitHub supplies its author and submission time.
 - **Ship** holds news until every check on the head is terminal and an agent reviewer has spoken or 12 minutes passed (`PR_SHIP_REVIEW_BOT_GRACE_MS`); a conflict releases at once. Its wake text carries standing orders (fix CI and review in one push, answer threads, merge when green).

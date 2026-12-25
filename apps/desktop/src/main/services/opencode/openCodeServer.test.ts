@@ -1,11 +1,17 @@
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import type { OpenCodeClient } from "@opencode/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as OnDemand from "../../../../../ade-cli/src/services/tools/onDemand";
 import type * as OffThreadSpawn from "../shared/offThreadSpawn";
+import type * as BinaryManager from "./openCodeBinaryManager";
 import { resolveAdeOpenCodeIsolationPaths } from "../../../shared/opencodeDataHome";
 import {
+  acquireOpenCodeServer,
   classifyOpenCodeLaunchFailure,
   OpenCodeLaunchError,
   renderOpenCodeDiagnostic,
@@ -36,6 +42,15 @@ vi.mock("../shared/offThreadSpawn", async (importOriginal) => ({
     const result = spawnSyncMock(command, args, { encoding: "utf8", windowsHide: true, maxBuffer: options.maxBuffer });
     return { exitCode: result.status ?? null, stdout: String(result.stdout ?? ""), stderr: "", error: result.error ?? null };
   },
+}));
+
+vi.mock("./openCodeBinaryManager", async (importOriginal) => ({
+  ...(await importOriginal<typeof BinaryManager>()),
+  resolveOpenCodeBinaryPath: () => "C:\\ADE\\opencode.exe",
+}));
+vi.mock("../../../../../ade-cli/src/services/tools/onDemand", async (importOriginal) => ({
+  ...(await importOriginal<typeof OnDemand>()),
+  pinnedToolDownload: () => null,
 }));
 
 let adeHome = "";
@@ -166,6 +181,49 @@ describe("OpenCode server diagnostics", () => {
     expect(spawnSyncMock.mock.calls.some(([command]) => String(command).toLowerCase().includes("taskkill"))).toBe(false);
     expect(fs.existsSync(configFile)).toBe(true);
     expect(fs.existsSync(path.join(paths.runtimeDir, "servers", "42424.json"))).toBe(true);
+  });
+});
+
+describe("OpenCode shared server idle window", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const startServer = async (key: string, oneOff: boolean) => {
+    vi.mocked(spawn).mockImplementationOnce(((_command: string, args: string[]) => {
+      const stdout = new PassThrough();
+      const port = args.join(" ").match(/--port=(\d+)/)?.[1];
+      setImmediate(() => stdout.write(`server listening on http://127.0.0.1:${port}\n`));
+      return Object.assign(new EventEmitter(), { stdout, stderr: new PassThrough(), pid: undefined, exitCode: null, signalCode: null, kill: () => true });
+    }) as unknown as typeof spawn);
+    return await acquire(key, oneOff);
+  };
+  const acquire = (key: string, oneOff: boolean) =>
+    acquireOpenCodeServer({ profile: { key, isolated: false, shared: true }, ownerKind: "auth", oneOff });
+
+  it("stops a server only one-off work used soon, but not before a login renewal can land", async () => {
+    const lease = await startServer("one-off", true);
+    vi.useFakeTimers();
+    lease.release();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(lease.isAlive()).toBe(true);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(lease.isAlive()).toBe(false);
+  });
+
+  it("keeps the full window for a server a chat used, whoever started it or left last", async () => {
+    const carry = await startServer("chat", true);
+    vi.useFakeTimers();
+    const chat = await acquire("chat", false);
+    carry.release();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(chat.isAlive()).toBe(true);
+    chat.release();
+    (await acquire("chat", true)).release();
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(chat.isAlive()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(chat.isAlive()).toBe(false);
   });
 });
 

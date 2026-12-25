@@ -46,7 +46,7 @@ import { Banner, type NoticeAction } from "../../ui/notice";
 import { cloudFreeGithubHeroLine } from "./CloudFreeGithubNotice";
 import { FreeModelsDayBar, freeModelsUsageInCards } from "../../usage/FreeModelsDayBar";
 import { usageLeftLevel } from "../../usage/usageDesign";
-import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
+import { CloudAlwaysAllowCard } from "../CloudAlwaysAllowCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, decodeSettingsHash } from "../settingsHash";
 import { CloudLookInside } from "./CloudLookInside";
@@ -94,7 +94,7 @@ import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel"
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
 import { BRAND } from "../../../../shared/brand";
-import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
+import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
 /** The dashboard's element id; also looked up by `PendingInviteRedeemer`, which must not load this page. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
@@ -139,8 +139,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   // sign-ins; with all of them offline the account's cards show instead.
   const ownComputerOn = useOwnWebComputers().some((machine) => machine.status === "live");
   const ownComputer = useHasOwnComputer() && (!isWebClientMode() || ownComputerOn);
-  // ADE Web with no computer of its own still reads and sets the agent limits
-  // through a connected ADE Cloud computer, when one is connected.
+  // ADE Web with no computer of its own still reads and changes the
+  // always-allowed list through a connected ADE Cloud computer, when one is connected.
   const connectedMachine = useWebMachines().some((machine) => machine.status === "live");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [insideKey, setInsideKey] = useState<string | null>(null);
@@ -156,7 +156,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     if (!element) return;
     element.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     element.classList.add("ade-settings-flash");
-    const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
+    const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), SETTINGS_FLASH_MS);
     // A link to one lane (`?lane=`) ends on its row (`selectRow`), not the card's top.
     const stopSettling = new URLSearchParams(search).has("lane")
       ? () => undefined
@@ -359,6 +359,9 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
           Lanes and computers
           <span className="kit-card-head-count">{lanes.length}</span>
           <span className="adecd-head-note">{`${computers.total} of ${computers.limit} computers`} · {account.computers.awake} awake</span>
+          {lanes.length > 0 ? (
+            <button type="button" className="ade-modern-btn" data-size="sm" style={{ marginLeft: "auto" }} onClick={() => setFreeing(true)}>Free up space</button>
+          ) : null}
         </header>
         <div className="kit-card-body" data-flush="true" ref={tableRef}>
           {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}
@@ -412,11 +415,11 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       <CloudPlans account={account} onChanged={refresh} newPlanId={moment?.planId ?? null} />
 
       {/* Two columns of about the same height: sign-ins with the invite card
-          under them, then agent limits with DAEX Free Models (B14-2). */}
+          under them, then the always-allowed list with DAEX Free Models (B14-2). */}
       {/* With no computer of the person's own (ADE Web), the sign-ins show as
           "Providers on ADE Cloud" below this page instead. The web app reads
-          the agent limits from the account; on a server without that route
-          they need a connected computer (an ADE Cloud one will do). */}
+          the always-allowed list from the account; on a server without that
+          route it needs a connected computer (an ADE Cloud one will do). */}
       <CloudSavedLaneWorkCard shownLaneIds={shownLaneIds} liveMachineKeys={liveMachineKeys} />
       {ownComputer ? (
         <div className="adecd-pair">
@@ -425,13 +428,13 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
             <CloudInviteCard account={account} onChanged={refresh} />
           </div>
           <div className="adecd-stack">
-            <CloudAgentLimitsCard />
+            <CloudAlwaysAllowCard />
             <CloudFreeModelsCard account={account} onChanged={refresh} />
           </div>
         </div>
       ) : (
         <div className="adecd-stack">
-          {connectedMachine || isWebClientMode() ? <CloudAgentLimitsCard /> : null}
+          {connectedMachine || isWebClientMode() ? <CloudAlwaysAllowCard /> : null}
           <CloudFreeModelsCard account={account} onChanged={refresh} />
           <CloudInviteCard account={account} onChanged={refresh} />
         </div>

@@ -242,9 +242,9 @@ function posixPidLooksLikeRecord(record: ClaudeSubprocessRecord, info: PosixProc
  */
 function readPosixProcessInfoSync(pid: number): PosixProcessInfo | null {
   try {
-    // Bare `ps` off PATH, matching `ptyService.ts` and
-    // `orphanedAgentProcessReaper.ts`: it lives in /bin on macOS and /usr/bin on
-    // several Linux distributions, so an absolute path is the portability bug.
+    // Bare `ps` off PATH, matching `ptyService.ts`: it lives in /bin on macOS
+    // and /usr/bin on several Linux distributions, so an absolute path is the
+    // portability bug.
     // `etime` rather than `lstart`: it is whole tokens on both macOS and Linux,
     // where `lstart` is a five-word date this would have to reassemble.
     const result = spawnSync("ps", ["-o", "pgid=,etime=,command=", "-p", String(pid)], {
@@ -901,6 +901,17 @@ export function createClaudeSubprocessReaper(args: {
       });
       if (!lines.length) return null;
       return lines.join("\n").slice(-STDERR_TAIL_REPORT_CHARS);
+    },
+    /** Counts the bytes this chat's Claude process writes from now on. Returns what ends the count. */
+    watchOutput: (sessionId: string, onBytes: (bytes: number) => void): (() => void) => {
+      const onData = (chunk: Buffer | string): void => onBytes(chunk.length);
+      const streams = [...live.values()]
+        .filter((entry) => entry.record.sessionId === sessionId)
+        .map((entry) => entry.process.stdout);
+      for (const stream of streams) stream?.on("data", onData);
+      return () => {
+        for (const stream of streams) stream?.off("data", onData);
+      };
     },
     liveRecords: (): ClaudeSubprocessRecord[] => [...live.values()].map((entry) => ({ ...entry.record })),
     /**

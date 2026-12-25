@@ -38,6 +38,9 @@ struct WorkAgentCardColor: Equatable {
   let light: UInt32
   let dark: UInt32
 
+  /// A scout's question: the sun's, low on DAEX's own sky.
+  static let scout = WorkAgentCardColor(light: 0xFFB45E, dark: 0xFFB45E)
+
   static func of(_ provider: String?) -> WorkAgentCardColor {
     switch ADESharedTheme.providerFamilyKey(for: provider ?? "") {
     case "claude", "anthropic": return .init(light: 0xB95B3A, dark: 0xD97757)
@@ -64,14 +67,52 @@ struct WorkAgentCardColor: Equatable {
     WorkCardContrast.ratio(0xFFFFFF, scheme == .dark ? dark : light) >= 4.5 ? .white : settingsProviderHexColor(0x1B1512)
   }
 
-  /// The sky the question is written on. The clouds lighten it, so the color
-  /// under them leaves white words more room than they need, as on desktop.
-  var sky: Color { settingsProviderHexColor(WorkCardContrast.deepened(light, whiteAt: 6.4)) }
+}
+
+/// The whole card as the sky, for a question and its answers (desktop
+/// `.ade-pc[data-scene]`): the same in light and dark, its answers white paper.
+enum WorkSkyCard {
+  static let night = settingsProviderHexColor(0x17123F)
+  static let button = settingsProviderHexColor(0x302866)
+  static let edge = Color.white.opacity(0.2)
+  static let ink = settingsProviderHexColor(0x1D1830)
+  static let about = settingsProviderHexColor(0x5B5570)
+  static let line = settingsProviderHexColor(0x1D1830).opacity(0.1)
+}
+
+private struct WorkSkyBackground: View {
+  /// The asking agent's color, in the clouds; a scout's sky keeps DAEX's own.
+  let glow: Color?
+
+  var body: some View {
+    TextingSky()
+      .overlay {
+        if let glow {
+          LinearGradient(colors: [glow, glow.opacity(0)], startPoint: UnitPoint(x: 0.5, y: 0.9), endPoint: UnitPoint(x: 0.5, y: 0.22))
+            .blendMode(.color)
+            .opacity(0.5)
+        }
+      }
+      // Dark where the words are.
+      .overlay(alignment: .top) {
+        LinearGradient(stops: [
+          .init(color: settingsProviderHexColor(0x130E36).opacity(0.78), location: 0),
+          .init(color: settingsProviderHexColor(0x130E36).opacity(0.44), location: 0.5),
+          .init(color: settingsProviderHexColor(0x130E36).opacity(0.12), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
+        .frame(height: 190)
+      }
+      .clipped()
+      .compositingGroup()
+      .accessibilityHidden(true)
+  }
 }
 
 extension EnvironmentValues {
   /// Set by an agent's own card; a scout's card and DAEX's own keep DAEX's color.
   @Entry var workAgentCardColor: WorkAgentCardColor?
+  /// The card is the sky: its buttons are solid on it.
+  @Entry var workCardIsSky = false
 }
 
 extension View {
@@ -85,6 +126,21 @@ extension View {
       .background(ADEColor.cardBackground, in: shape)
       .overlay(shape.strokeBorder(ADEColor.glassBorder, lineWidth: 1))
       .shadow(color: .black.opacity(raised ? 0.18 : 0), radius: raised ? 14 : 0, y: raised ? 8 : 0)
+  }
+}
+
+extension View {
+  /// A question's card: the sky, dark in either theme.
+  func workSkyCard(padding: CGFloat, glow: Color?) -> some View {
+    let shape = RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous)
+    return self
+      .padding(padding)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background { WorkSkyBackground(glow: glow).clipShape(shape) }
+      .overlay(shape.strokeBorder(.white.opacity(0.14), lineWidth: 1))
+      .shadow(color: .black.opacity(0.22), radius: 14, y: 8)
+      .environment(\.colorScheme, .dark)
+      .environment(\.workCardIsSky, true)
   }
 }
 
@@ -134,7 +190,7 @@ struct WorkPromptScene<Art: View>: View {
   @Environment(\.workAgentCardColor) private var agentColor
 
   var body: some View {
-    TextingSky(tint: agentColor.map { settingsProviderHexColor($0.dark) })
+    TextingSky(image: "TextingSkyStrip", tint: agentColor.map { settingsProviderHexColor($0.dark) })
       .frame(height: WorkPromptCard.sceneHeight)
       .overlay(alignment: .trailing) {
         art
@@ -171,24 +227,32 @@ struct WorkPromptButtonStyle: ButtonStyle {
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.workAgentCardColor) private var agentColor
+  @Environment(\.workCardIsSky) private var isSky
 
   func makeBody(configuration: Configuration) -> some View {
     let main = WorkPromptCard.mainInk(colorScheme, agent: agentColor)
-    let ink = kind == .primary ? main.label : kind == .danger ? ADEColor.danger : ADEColor.textPrimary
+    let danger = isSky ? settingsProviderHexColor(0xC0262D) : ADEColor.danger
+    let ink = kind == .primary ? main.label : kind == .danger ? danger : ADEColor.textPrimary
     return configuration.label
       .font(.subheadline.weight(.semibold))
       .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
       .multilineTextAlignment(.center)
-      .foregroundStyle(isEnabled ? ink : WorkApplePlanInk.offInk)
+      .foregroundStyle(isEnabled ? ink : isSky ? .white.opacity(0.6) : WorkApplePlanInk.offInk)
       .frame(maxWidth: wide ? .infinity : nil)
       .padding(.horizontal, 17)
       .padding(.vertical, 6)
       .frame(minHeight: 44)
-      .background(kind != .primary ? .clear : main.fill.opacity(isEnabled ? 1 : 0.28), in: Capsule())
-      .overlay { if kind != .primary { Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1) } }
+      .background(ground(main.fill), in: Capsule())
+      .overlay { if kind != .primary { Capsule().strokeBorder(isSky ? WorkSkyCard.edge : WorkApplePlanInk.hair2, lineWidth: 1) } }
       .contentShape(Capsule())
       .opacity(configuration.isPressed ? 0.7 : 1)
       .animation(.smooth(duration: 0.12), value: configuration.isPressed)
+  }
+
+  private func ground(_ main: Color) -> Color {
+    guard isSky else { return kind != .primary ? .clear : main.opacity(isEnabled ? 1 : 0.28) }
+    if !isEnabled || kind == .secondary { return WorkSkyCard.button }
+    return kind == .danger ? .white : main
   }
 }
 
@@ -371,10 +435,39 @@ struct WorkCloudComputerArt: View {
   }
 }
 
-/// The person's iPhone coming up over the card, with what goes on it: Apple's
-/// logo, or the TestFlight icon for a build on its way there.
+/// Whoever asks: the scout looking up over the card, else the provider's logo
+/// as an app icon.
+struct WorkAskerArt: View {
+  let provider: String?
+  @Environment(\.ctoBotAvatar) private var scoutAvatar
+
+  var body: some View {
+    if let scoutAvatar {
+      BotAvatarView(look: scoutAvatar.look, size: 104, state: .idle, offline: scoutAvatar.homeOffline)
+        .offset(y: 14)
+    } else {
+      RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .fill(.white)
+        .overlay {
+          WorkProviderBareLogo(
+            provider: provider,
+            fallbackSymbol: providerIcon(provider ?? ""),
+            tint: ADEColor.providerChatAccent(for: provider),
+            size: 36
+          )
+          .environment(\.colorScheme, .light)
+        }
+        .frame(width: 60, height: 60)
+        .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
+    }
+  }
+}
+
+/// The person's phone coming up over the card, with what goes on it: Apple's or
+/// Android's logo, or the TestFlight icon for a build on its way there.
 struct WorkIphoneArt: View {
-  let testFlight: Bool
+  var testFlight = false
+  var android = false
 
   var body: some View {
     RoundedRectangle(cornerRadius: 17, style: .continuous)
@@ -386,6 +479,8 @@ struct WorkIphoneArt: View {
         Group {
           if testFlight {
             WorkTestFlightIcon(size: 38)
+          } else if android {
+            Image("AndroidLogo").resizable().scaledToFit().frame(width: 40, height: 40).foregroundStyle(ink(0x2F9E60))
           } else {
             Image(systemName: "apple.logo").font(.system(size: 36)).foregroundStyle(ink(0x17161F))
           }
@@ -396,6 +491,22 @@ struct WorkIphoneArt: View {
       .rotationEffect(.degrees(-5))
       .shadow(color: ink(0x0C0832).opacity(0.5), radius: 7, y: 5)
       .offset(y: 30)
+  }
+}
+
+/// A Mac with Apple's logo on its screen, for work on a Mac app.
+struct WorkMacArt: View {
+  var body: some View {
+    VStack(spacing: 0) {
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .fill(ink(0x17161F))
+        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(ink(0x6E63D9)).padding(4))
+        .overlay(Image(systemName: "apple.logo").font(.system(size: 26)).foregroundStyle(.white))
+        .frame(width: 108, height: 64)
+      Rectangle().fill(ink(0xA9AEBD)).frame(width: 20, height: 8)
+      Capsule().fill(ink(0xCFD3DD)).frame(width: 42, height: 5)
+    }
+    .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
   }
 }
 
@@ -648,7 +759,7 @@ struct WorkPromptCardsFixture: View {
               "If this repository's setup needs more than 4 GB, \(Brand.name) uses Medium (it uses 1 credit an hour) instead.", "Start it"),
         cloud("mac", "Start a lane on a \(Brand.cloudName) Mac?", "6 CPU, 8 GB, 20 GB drive · 5 credits a minute · 4 with ads", nil, "Start the Mac"),
         cloud("iphone", "Start the \(Brand.cloudName) iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", nil, "Start the iPhone",
-              notice: "Your agents reached today's limit of 20 new computers a day."),
+              notice: "\(Brand.name) couldn't verify your \(Brand.cloudName) credits right now, so it asked first."),
       ]
     case "delete":
       return [WorkPendingQuestionModel(id: "fixture-delete", questions: [
@@ -656,7 +767,20 @@ struct WorkPromptCardsFixture: View {
           option("Allow once", value: "allow_once"), option("Always allow this action", value: "always_allow_action"),
           option("Deny", value: "deny", recommended: true),
         ], allowsFreeform: false, impact: "Account: sam@acme.com"),
+      ], source: "claude"), WorkPendingQuestionModel(id: "fixture-delete-or-deny", questions: [
+        WorkPendingQuestion(questionId: "q", question: "Delete the old backups?", options: [
+          option("Delete", value: "delete"), option("Deny", value: "deny"),
+        ], allowsFreeform: false),
       ], source: "claude")]
+    case "agent-lane-delete", "lane-delete":
+      return [("Checkout version check", "All its work is on GitHub."), ("Search experiment", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed")].map { lane, work in
+        WorkPendingQuestionModel(id: "fixture-\(lane)", questions: [
+          WorkPendingQuestion(questionId: "decision", question: "Delete \(lane)?", options: [
+            option("Delete lane", "Its computer, files and 1 saved chat go for good. Its branch on GitHub stays.", value: "yes"),
+            option("Keep for later", "Pushes its work to GitHub and removes only the computer.", value: "alternative"),
+          ], allowsFreeform: false, header: Brand.cloudName, impact: work),
+        ], source: "claude")
+      }
     case "agent-multi":
       return ["claude", "codex"].map { (source: String) in
         WorkPendingQuestionModel(id: "fixture-agent-multi-\(source)", questions: [
@@ -781,7 +905,7 @@ struct WorkPromptCardsFixture: View {
           WorkStructuredQuestionCard(
             question: card, busy: false,
             onSelectOption: { _, _ in true }, onSubmitAll: { _, _ in true }, onDecline: { true },
-            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
+            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenAlwaysAllowed: {}
           )
         }
       }

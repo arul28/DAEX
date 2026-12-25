@@ -762,6 +762,8 @@ export type AutomationValidateDraftResult = {
 export type AutomationSaveDraftRequest = {
   draft: AutomationRuleDraft;
   confirmations?: string[];
+  /** Host-stamped by the RPC server from caller identity; never trusted from agent args. */
+  savedBy?: "person" | "agent";
 };
 
 export type AutomationSaveDraftResult = {

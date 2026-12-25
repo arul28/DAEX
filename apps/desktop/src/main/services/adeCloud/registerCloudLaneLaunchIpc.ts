@@ -2,7 +2,7 @@ import { currentRepositoryAddressHere, sameRepositoryHere } from "../../../../..
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
-import { parseCloudLaneLaunchAttachmentSources, type CloudLaneLaunchCallRequest, type CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
+import { parseCloudLaneLaunchAttachmentSources, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchCallRequest, type CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { IPC } from "../../../shared/ipc";
 import type {
@@ -16,8 +16,9 @@ import type {
   ChatLaunchSnapshot,
   OpenProjectBinding,
 } from "../../../shared/types";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import type { RuntimeBridgeRegistration } from "../ipc/runtimeBridge";
-import { resolveProjectRepoOrigin } from "../projects/projectRepoOrigin";
+import { resolveProjectRepoOrigin, type ProjectRepoOrigin } from "../projects/projectRepoOrigin";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import type { Logger } from "../logging/logger";
 import { isRecord } from "../shared/utils";
@@ -125,7 +126,7 @@ export function registerCloudLaneLaunchIpc(args: {
   // the origin the launch carries (what the composer checked before Send),
   // else the tab's stamped origin, this computer's copy (the file, then git
   // itself), or the machine that holds the copy (`resolveProjectRepoOrigin`).
-  const readOrigin = async (request: Partial<CloudLaneLaunchCallRequest>): Promise<string | null> => {
+  const readOrigin = async (request: Partial<CloudLaneLaunchCallRequest>): Promise<ProjectRepoOrigin> => {
     const source = isRecord(request.source) ? request.source : null;
     const carried = isRecord(request.args) && isRecord(request.args.cloud) && typeof request.args.cloud.originUrl === "string"
       ? request.args.cloud.originUrl.trim() || null
@@ -219,7 +220,10 @@ export function registerCloudLaneLaunchIpc(args: {
           ...(launchArgs.chat?.message?.attachments ?? []),
         ])
         : {};
-      const originUrl = await readOrigin(request);
+      const origin = await readOrigin(request);
+      // A launch this app holds already is answered with what it is.
+      if (copying && origin.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
+      const originUrl = origin.url;
       return {
         owned: true,
         result: await service.start({ args: launchArgs, originUrl, localCopies }),
@@ -259,7 +263,7 @@ export function registerCloudLaneLaunchIpc(args: {
         }
       }
       case "list": {
-        const projectIdentity = currentRepositoryAddressHere(normalizeGitRemoteIdentity(await readOrigin(request)));
+        const projectIdentity = currentRepositoryAddressHere(normalizeGitRemoteIdentity((await readOrigin(request)).url));
         // No project, or one with no origin: it has no cloud launches.
         return {
           owned: true,

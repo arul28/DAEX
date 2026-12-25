@@ -1,4 +1,5 @@
 import CryptoKit
+import ImageIO
 import SwiftUI
 import os
 import UIKit
@@ -878,8 +879,10 @@ enum ADEListRowMetrics {
 }
 
 enum ADEMotion {
+  /// Control Center and the app switcher leave the page on screen, so a loop
+  /// keeps running there: stopping it would swap the view under the person.
   static func allowsAnimation(reduceMotion: Bool, scenePhase: ScenePhase) -> Bool {
-    !reduceMotion && scenePhase == .active
+    !reduceMotion && scenePhase != .background
   }
 
   static func animation(_ animation: Animation, reduceMotion: Bool, scenePhase: ScenePhase) -> Animation? {
@@ -907,6 +910,11 @@ enum ADEMotion {
   }
 }
 
+/// Pictures the app downloaded, as bytes (memory, then disk) and decoded.
+///
+/// A view takes what is in memory with `peek`, in its first frame, and awaits
+/// `decodedImage` for the rest: nothing that reads the disk or decodes belongs
+/// on the main thread. Faces and workspace logos go through `ADEAvatarImage`.
 final class ADEImageCache {
   static let shared = ADEImageCache()
 
@@ -921,6 +929,9 @@ final class ADEImageCache {
   private let fileManager: FileManager
   /// Counts the wipes. A download that started before a wipe does not save.
   private let wipeCount = OSAllocatedUnfairLock(initialState: 0)
+  /// The bounded sizes `decodedImage` made, so new bytes for a key drop them all.
+  private let boundedSizes = OSAllocatedUnfairLock(initialState: Set<Int>())
+  private let faces = OSAllocatedUnfairLock(uncheckedState: FaceMemory())
 
   private static func decodedCost(_ image: UIImage) -> Int {
     let pixels = Int(image.size.width * image.size.height * image.scale * image.scale)
@@ -934,6 +945,11 @@ final class ADEImageCache {
         .appendingPathComponent("ADEImageCache", isDirectory: true)
     self.cacheDirectory = resolvedDirectory
     try? fileManager.createDirectory(at: resolvedDirectory, withIntermediateDirectories: true, attributes: nil)
+    NotificationCenter.default.addObserver(
+      forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+    ) { [weak self] _ in
+      self?.faces.withLockUnchecked { $0.drop() }
+    }
   }
 
   func cachedData(for key: String) -> Data? {
@@ -957,12 +973,60 @@ final class ADEImageCache {
     return image
   }
 
+  /// The decoded picture, only when it is in memory already: no disk, no
+  /// decoding, so a view may ask from its init or its body.
+  func peek(_ key: String, maxPixel: CGFloat? = nil) -> UIImage? {
+    decodedImageCache.object(forKey: Self.decodedKey(key, maxPixel: maxPixel))
+  }
+
+  /// A saved picture, read and decoded off the main thread and ready to draw.
+  /// Nil when this phone has no readable bytes for the key. `maxPixel` bounds
+  /// the longer side; `peek` finds the result under the same `maxPixel`.
+  func decodedImage(for key: String, maxPixel: CGFloat? = nil) async -> UIImage? {
+    if let known = peek(key, maxPixel: maxPixel) { return known }
+    let wipesAtStart = wipeCount.withLock { $0 }
+    return await Task.detached(priority: .userInitiated) { [self] () -> UIImage? in
+      guard let data = cachedData(for: key),
+            let image = Self.decoded(data, maxPixel: maxPixel) else { return nil }
+      if let maxPixel { boundedSizes.withLock { _ = $0.insert(Int(maxPixel)) } }
+      if wipeCount.withLock({ $0 }) == wipesAtStart {
+        decodedImageCache.setObject(
+          image, forKey: Self.decodedKey(key, maxPixel: maxPixel), cost: Self.decodedCost(image)
+        )
+      }
+      return image
+    }.value
+  }
+
+  private static func decodedKey(_ key: String, maxPixel: CGFloat?) -> NSString {
+    guard let maxPixel else { return key as NSString }
+    return "\(key)#\(Int(maxPixel))px" as NSString
+  }
+
+  private static func decoded(_ data: Data, maxPixel: CGFloat?) -> UIImage? {
+    guard let maxPixel else {
+      guard let image = UIImage(data: data) else { return nil }
+      return image.preparingForDisplay() ?? image
+    }
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+      return nil
+    }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary).map(UIImage.init(cgImage:))
+  }
+
   /// An account left this phone: the pictures its screens loaded (people and
   /// repositories of its pull requests) go from memory and disk.
   func removeAll() {
     wipeCount.withLock { $0 += 1 }
     memoryCache.removeAllObjects()
     decodedImageCache.removeAllObjects()
+    faces.withLockUnchecked { $0.drop() }
     let files = (try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
     for file in files { try? fileManager.removeItem(at: file) }
   }
@@ -970,10 +1034,10 @@ final class ADEImageCache {
   func store(_ data: Data, for key: String) {
     let nsKey = key as NSString
     memoryCache.setObject(data as NSData, forKey: nsKey)
-    if let image = UIImage(data: data) {
-      decodedImageCache.setObject(image, forKey: nsKey, cost: Self.decodedCost(image))
-    } else {
-      decodedImageCache.removeObject(forKey: nsKey)
+    // Whoever draws the new bytes decodes them: here it would be on the caller's thread.
+    decodedImageCache.removeObject(forKey: nsKey)
+    for size in boundedSizes.withLock({ $0 }) {
+      decodedImageCache.removeObject(forKey: Self.decodedKey(key, maxPixel: CGFloat(size)))
     }
     let url = cacheDirectory.appendingPathComponent(diskFilename(for: key))
     try? data.write(to: url, options: .atomic)
@@ -1004,7 +1068,203 @@ final class ADEImageCache {
   }
 
   func diskFilename(for key: String) -> String {
-    SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    let digits = Array("0123456789abcdef".utf8)
+    var name: [UInt8] = []
+    name.reserveCapacity(64)
+    for byte in SHA256.hash(data: Data(key.utf8)) {
+      name.append(digits[Int(byte >> 4)])
+      name.append(digits[Int(byte & 0x0f)])
+    }
+    return String(decoding: name, as: UTF8.self)
+  }
+
+  // MARK: Faces
+
+  /// People's and workspaces' pictures, held apart from the other pictures: a
+  /// long list must have every face it drew in its first frame, so the system
+  /// may not take them one by one, and each is small.
+  private struct FaceMemory {
+    struct Face {
+      let image: UIImage
+      var checkedAt: Date
+    }
+    /// By file name, so a launch can fill it from the files alone.
+    var known: [String: Face] = [:]
+    /// Oldest first.
+    var order: [String] = []
+    var loads: [String: Task<UIImage?, Never>] = [:]
+
+    mutating func keep(_ face: Face, for name: String) {
+      if known.updateValue(face, forKey: name) == nil { order.append(name) }
+      if order.count > ADEImageCache.faceLimit { known[order.removeFirst()] = nil }
+    }
+
+    mutating func drop() {
+      known = [:]
+      order = []
+    }
+  }
+
+  /// The largest avatar on screen, 46 points at 3x.
+  private static let facePixels: CGFloat = 138
+  /// About 15 MB at most.
+  private static let faceLimit = 200
+  /// How old a saved face may be before a new copy is asked for.
+  private static let faceMaxAge: TimeInterval = 24 * 60 * 60
+
+  private static let facePrefix = "face-"
+
+  private func faceName(_ url: URL) -> String {
+    Self.facePrefix + diskFilename(for: url.absoluteString)
+  }
+
+  private func faceFile(_ name: String) -> URL {
+    cacheDirectory.appendingPathComponent(name)
+  }
+
+  private static func savedAt(_ file: URL) -> Date {
+    (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+  }
+
+  /// Reads the newest saved faces at launch, so the list the app opens on has
+  /// them in its first frame.
+  func warmFaces() {
+    let wipesAtStart = wipeCount.withLock { $0 }
+    Task.detached(priority: .userInitiated) { [self] in
+      let files = (try? fileManager.contentsOfDirectory(
+        at: cacheDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
+      )) ?? []
+      let newest = files
+        .filter { $0.lastPathComponent.hasPrefix(Self.facePrefix) }
+        .map { (file: $0, savedAt: Self.savedAt($0)) }
+        .sorted { $0.savedAt > $1.savedAt }
+        .prefix(60)
+      for (file, savedAt) in newest {
+        let name = file.lastPathComponent
+        guard faces.withLockUnchecked({ $0.known[name] == nil }), let data = try? Data(contentsOf: file),
+              let image = Self.decoded(data, maxPixel: Self.facePixels) else { continue }
+        guard keepFace(image, name: name, checkedAt: savedAt, wipesAtStart: wipesAtStart) else { return }
+      }
+    }
+  }
+
+  /// The face when it is in memory already. Safe from a view's init or body.
+  func peekFace(_ url: URL) -> UIImage? {
+    let name = faceName(url)
+    return faces.withLockUnchecked { $0.known[name]?.image }
+  }
+
+  /// The face from memory, else from the disk, else downloaded; all but the
+  /// first off the main thread. Rows that ask for the same one share the load.
+  func face(_ url: URL) async -> UIImage? {
+    if let known = peekFace(url) {
+      refreshFaceIfOld(url)
+      return known
+    }
+    let name = faceName(url)
+    let load = faces.withLockUnchecked { memory -> Task<UIImage?, Never> in
+      if let running = memory.loads[name] { return running }
+      let load = Task.detached(priority: .userInitiated) { [self] () -> UIImage? in
+        let image = await loadFace(url)
+        faces.withLockUnchecked { $0.loads[name] = nil }
+        return image
+      }
+      memory.loads[name] = load
+      return load
+    }
+    return await load.value
+  }
+
+  private func loadFace(_ url: URL) async -> UIImage? {
+    let wipesAtStart = wipeCount.withLock { $0 }
+    let name = faceName(url)
+    let file = faceFile(name)
+    if let data = try? Data(contentsOf: file), let image = Self.decoded(data, maxPixel: Self.facePixels) {
+      keepFace(image, name: name, checkedAt: Self.savedAt(file), wipesAtStart: wipesAtStart)
+      refreshFaceIfOld(url)
+      return image
+    }
+    return await downloadFace(url, wipesAtStart: wipesAtStart)
+  }
+
+  /// A face can change on its site. The new copy is for the next time it is
+  /// drawn; the one on screen does not change under the person.
+  private func refreshFaceIfOld(_ url: URL) {
+    let name = faceName(url)
+    let isDue = faces.withLockUnchecked { memory -> Bool in
+      guard let face = memory.known[name], -face.checkedAt.timeIntervalSinceNow > Self.faceMaxAge else { return false }
+      memory.known[name]?.checkedAt = Date()
+      return true
+    }
+    guard isDue else { return }
+    let wipesAtStart = wipeCount.withLock { $0 }
+    Task.detached(priority: .utility) { [self] in _ = await downloadFace(url, wipesAtStart: wipesAtStart) }
+  }
+
+  private func downloadFace(_ url: URL, wipesAtStart: Int) async -> UIImage? {
+    guard let (data, _) = try? await URLSession.shared.data(from: url),
+          let image = Self.decoded(data, maxPixel: Self.facePixels) else { return nil }
+    let name = faceName(url)
+    guard keepFace(image, name: name, checkedAt: Date(), wipesAtStart: wipesAtStart) else { return image }
+    let file = faceFile(name)
+    try? data.write(to: file, options: .atomic)
+    // The account left while the file was written.
+    if wipeCount.withLock({ $0 }) != wipesAtStart { try? fileManager.removeItem(at: file) }
+    return image
+  }
+
+  /// False when the account left since the load began: nothing is kept.
+  @discardableResult
+  private func keepFace(_ image: UIImage, name: String, checkedAt: Date, wipesAtStart: Int) -> Bool {
+    faces.withLockUnchecked { memory in
+      guard wipeCount.withLock({ $0 }) == wipesAtStart else { return false }
+      memory.keep(FaceMemory.Face(image: image, checkedAt: checkedAt), for: name)
+      return true
+    }
+  }
+}
+
+/// A person's or workspace's picture, filling the frame the caller gives it.
+/// A face this phone knows is in the first frame. A new one takes the
+/// fallback's place once, with no fade; `fallback` stays when there is none.
+struct ADEAvatarImage<Fallback: View>: View {
+  private let url: URL?
+  private let fallback: Fallback
+  @State private var loaded: Loaded?
+
+  private struct Loaded {
+    let url: URL
+    let image: UIImage
+  }
+
+  init(url: URL?, @ViewBuilder fallback: () -> Fallback) {
+    self.url = url
+    self.fallback = fallback()
+    _loaded = State(initialValue: Self.known(url))
+  }
+
+  private static func known(_ url: URL?) -> Loaded? {
+    guard let url, let image = ADEImageCache.shared.peekFace(url) else { return nil }
+    return Loaded(url: url, image: image)
+  }
+
+  private var image: UIImage? {
+    if let loaded, loaded.url == url { return loaded.image }
+    return Self.known(url)?.image
+  }
+
+  var body: some View {
+    ZStack {
+      if let image {
+        Image(uiImage: image).resizable().scaledToFill()
+      } else {
+        fallback
+      }
+    }
+    .task(id: url) {
+      guard let url, let image = await ADEImageCache.shared.face(url), !Task.isCancelled else { return }
+      if loaded?.url != url { loaded = Loaded(url: url, image: image) }
+    }
   }
 }
 
@@ -1133,33 +1393,6 @@ struct ADENoticeCard: View {
       Button(secondaryActionTitle, action: secondaryAction)
         .buttonStyle(ADEKitButtonStyle())
     }
-  }
-}
-
-/// One shared "these rows are not live" marker. While the machine's project
-/// services are still starting, every tab keeps showing its cached rows — this
-/// says so once, above them, instead of four bespoke banners.
-struct ADEStaleContentMarker: View {
-  /// Plural noun for the rows below: "chats", "lanes", "files", "pull requests".
-  let noun: String
-
-  var body: some View {
-    HStack(spacing: 8) {
-      line
-      Text("\(noun) (may be out of date)")
-        .font(.caption)
-        .foregroundStyle(ADEColor.textMuted)
-        .fixedSize(horizontal: false, vertical: true)
-      line
-    }
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("These \(noun) may be out of date")
-  }
-
-  private var line: some View {
-    Rectangle()
-      .fill(ADEColor.border.opacity(0.6))
-      .frame(height: 1)
   }
 }
 
@@ -1673,8 +1906,6 @@ struct ADEEmptyStateView<Actions: View>: View {
   var tint: Color
   var centered: Bool
   let actions: Actions
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var appeared = false
 
   init(
     symbol: String, title: String, message: String,
@@ -1701,11 +1932,6 @@ struct ADEEmptyStateView<Actions: View>: View {
   var body: some View {
     VStack(spacing: 16) {
       ADEStateMedallion(tint: tint, diameter: 56, symbol: symbol)
-        .scaleEffect(appeared || reduceMotion ? 1 : 0.94)
-        .opacity(appeared || reduceMotion ? 1 : 0.6)
-        .onAppear {
-          withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) { appeared = true }
-        }
       ADEStateText(title: title, subtitle: message)
       actions
     }
@@ -1811,6 +2037,9 @@ struct ADERootTabBarHiddenPreferenceKey: PreferenceKey {
   }
 }
 
+/// The Work composer's and chat's card. It scrolls with the thread, so it is a
+/// solid fill with a hairline: glass there would sample what moves behind it
+/// on every frame.
 private struct ADEGlassCardModifier: ViewModifier {
   let cornerRadius: CGFloat
   let padding: CGFloat
@@ -1819,8 +2048,7 @@ private struct ADEGlassCardModifier: ViewModifier {
     content
       .padding(padding)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(ADEColor.glassBackground, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-      .glassEffect(in: .rect(cornerRadius: cornerRadius))
+      .background(ADEKit.surface, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
       .overlay(
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
           .stroke(ADEColor.glassBorder, lineWidth: 0.75)
@@ -1836,7 +2064,6 @@ private struct ADEInsetFieldModifier: ViewModifier {
     content
       .padding(padding)
       .background(ADEColor.recessedBackground.opacity(0.78), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-      .glassEffect(in: .rect(cornerRadius: cornerRadius))
       .overlay(
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
           .stroke(ADEColor.glassBorder, lineWidth: 0.5)

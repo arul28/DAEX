@@ -201,6 +201,7 @@ extension WorkSessionDestinationContent {
     // with the held message (the computer has no live link to upload to).
     var cloudFiles: [CloudQueuedFile] = []
     let sendsThroughCloudAccount = !useSteer && syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    let computerWasLive = showsHostLive
     do {
       if sendsThroughCloudAccount {
         attachmentRefs = []
@@ -217,7 +218,9 @@ extension WorkSessionDestinationContent {
       WorkPendingUploadPreviewStore.shared.release(pendingUploadRefs)
       localEchoMessages.removeAll { $0.id == echoId }
       ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      errorMessage = sendsThroughCloudAccount
+        ? error.localizedDescription
+        : unsentMessageText(error, computerWasLive: computerWasLive)
       return false
     }
     // Swap placeholders for host paths before the send: the echo's dedupe key
@@ -426,9 +429,23 @@ extension WorkSessionDestinationContent {
       localEchoMessages.removeAll { echo in
         echo.id == echoId
       }
-      errorMessage = error.localizedDescription
+      errorMessage = sendsThroughCloudAccount
+        ? error.localizedDescription
+        : unsentMessageText(error, computerWasLive: computerWasLive)
       return false
     }
+  }
+
+  /// A computer out of reach is said by name, as the desktop does. Any other
+  /// failure keeps its own words, a link lost in the middle of the send too:
+  /// the computer may have the message.
+  private func unsentMessageText(_ error: Error, computerWasLive: Bool) -> String {
+    let neverSent = (error as NSError).userInfo["ADEErrorCode"] as? String == "not_connected"
+    guard neverSent || !computerWasLive else { return error.localizedDescription }
+    let name = syncService.isCloudFleetKey(sessionCloudMachineKey)
+      ? ADECloudMachine.name
+      : syncService.chatMachineName(sessionId: sessionId) ?? "this computer"
+    return "Can’t reach \(name), so the message was not sent. It is back in the composer."
   }
 
   /// The chat's deleted ADE Cloud computer was replaced, and the new one
@@ -1480,11 +1497,10 @@ extension WorkSessionDestinationContent {
       setArtifactContent(content, for: artifact.id, uri: artifact.uri)
     }
 
-    let cacheKey = "work-artifact::\(artifact.id)::\(artifact.uri)"
+    let cacheKey = workProofImageCacheKey(artifact)
     let isVideo = workArtifactIsVideo(artifact)
 
-    if !isVideo, let cached = ADEImageCache.shared.cachedData(for: cacheKey),
-       let cachedImage = workDecodedProofImage(cached) {
+    if !isVideo, let cachedImage = await workSavedProofImage(cacheKey) {
       publish(.image(cachedImage))
       return
     }
@@ -1500,7 +1516,8 @@ extension WorkSessionDestinationContent {
       } else {
         do {
           let image = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
-          publish(.image(image))
+          // Decoded here, off the main thread, not at its first draw.
+          publish(.image(await workSavedProofImage(cacheKey) ?? image))
         } catch is CancellationError {
           // Scrolling a LazyVStack tile off screen cancels its preview task;
           // leave content unset so scrolling back starts a fresh load cleanly.
@@ -1570,12 +1587,10 @@ extension WorkSessionDestinationContent {
 
     do {
       let blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
-      let data: Data?
-      if blob.isBinary {
-        data = Data(base64Encoded: blob.content)
-      } else {
-        data = blob.content.data(using: .utf8)
-      }
+      // Up to 8 MiB of base64: not on the main thread.
+      let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+        blob.isBinary ? Data(base64Encoded: blob.content) : blob.content.data(using: .utf8)
+      }.value
 
       guard let data else {
         publish(.error("The machine returned an artifact payload that could not be decoded."))
@@ -1585,8 +1600,7 @@ extension WorkSessionDestinationContent {
       if isVideo {
         try data.write(to: videoURL, options: .atomic)
         publish(.video(cachedVideo(videoURL)))
-      } else if let image = workDecodedProofImage(data) {
-        ADEImageCache.shared.store(data, for: cacheKey)
+      } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
         publish(.image(image))
       } else {
         publish(.text(blob.content))
@@ -1624,11 +1638,10 @@ extension WorkSessionDestinationContent {
       to: file,
       shouldContinue: { scope.isActive }
     )
-    let data = try Data(contentsOf: file)
-    guard let image = workDecodedProofImage(data) else {
+    let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
+    guard let image = await workStoredProofImage(data, cacheKey: cacheKey) else {
       throw NSError(domain: "ADE", code: 8, userInfo: [NSLocalizedDescriptionKey: "The machine returned an unreadable image preview."])
     }
-    ADEImageCache.shared.store(data, for: cacheKey)
     return image
   }
 
@@ -2244,7 +2257,8 @@ extension WorkSessionDestinationContent {
         lane: resolvedLane,
         pullRequests: localItems,
         remoteSummary: nil,
-        githubPrs: cachedGithubItems
+        githubPrs: cachedGithubItems,
+        saved: restingLanePrs
       )
       if let cachedTag = cachedResolution.tag {
         lanePrTag = cachedTag
@@ -2252,25 +2266,29 @@ extension WorkSessionDestinationContent {
       }
     }
 
-    let canQueryLanePr = hostReachable
+    // Asked by hand while the app returns, the question waits for the dial.
+    let canQueryLanePr = (forceGithubRefresh ? showsHostLive : hostReachable)
       && syncService.supportsChatRemoteAction("prs.getForLane", sessionId: sessionId)
-    let shouldRefreshGithub = sameRepoAsActive && syncService.connectionState == .connected
+    let shouldRefreshGithub = sameRepoAsActive
+      && (forceGithubRefresh ? syncService.canAskForLiveRequests() : syncService.connectionState == .connected)
 
-    async let remoteSummaryTask: PrSummary? = canQueryLanePr
-      ? (try? await syncService.fetchPullRequestForLane(laneId: trimmed, sessionId: sessionId))
-      : nil
+    async let remoteAnswerTask: (summary: PrSummary?, failed: Bool) = canQueryLanePr
+      ? askMachineForLanePr(laneId: trimmed)
+      : (nil, !hostReachable)
     async let githubRefreshTask: Void = shouldRefreshGithub
       ? syncService.refreshLaneGithubPrItems(force: forceGithubRefresh)
       : ()
 
-    let (remoteSummary, _) = await (remoteSummaryTask, githubRefreshTask)
+    let (remoteAnswer, _) = await (remoteAnswerTask, githubRefreshTask)
+    let remoteSummary = remoteAnswer.summary
 
     let latestGithubItems = sameRepoAsActive ? syncService.laneGithubPrItems : []
     let resolution = workChatResolveLanePr(
       lane: resolvedLane,
       pullRequests: localItems,
       remoteSummary: remoteSummary,
-      githubPrs: latestGithubItems
+      githubPrs: latestGithubItems,
+      saved: restingLanePrs
     )
 
     let stillCurrent = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
@@ -2281,9 +2299,20 @@ extension WorkSessionDestinationContent {
     let ownsWrites = ownershipToken == nil || ownershipToken == prDetailsRequestToken
     guard !Task.isCancelled, stillCurrent, ownsWrites else { return }
     lastResolvedPrLaneId = trimmed
-    if lanePrSummary != resolution.summary { lanePrSummary = resolution.summary }
-    if lanePrTag != resolution.tag { lanePrTag = resolution.tag }
-    if laneOpenPr != resolution.mappedPr { laneOpenPr = resolution.mappedPr }
+    // No answer from the machine is not "no pull request": what this lane
+    // already shows stays until there is one, but not one the account knows and
+    // this chat does not show.
+    let hidesShownPr = lanePrTag.map { restingLanePrs?.hides(address: $0.githubUrl) == true } ?? false
+    let keepsShownPr = remoteAnswer.failed && !laneChanged && lanePrTag != nil
+      && (lanePrSummary != nil || (resolution.tag == nil && !hidesShownPr))
+    if !keepsShownPr {
+      if lanePrSummary != resolution.summary { lanePrSummary = resolution.summary }
+      let nextTag = savedCloudCopyAccountKey != nil && !laneChanged
+        ? workChatRestingPrTag(shown: lanePrTag, next: resolution.tag)
+        : resolution.tag
+      if lanePrTag != nextTag { lanePrTag = nextTag }
+      if laneOpenPr != resolution.mappedPr { laneOpenPr = resolution.mappedPr }
+    }
 
     // Every PR this chat is linked to, not just the one the badge shows.
     let chatPrs = workChatPullRequests(
@@ -2298,6 +2327,84 @@ extension WorkSessionDestinationContent {
     if let picked = selectedChatPrId, !chatPrs.contains(where: { $0.id == picked }) {
       selectedChatPrId = nil
     }
+    rememberLanePr()
+    await refreshRestingLanePr(laneId: trimmed, force: forceGithubRefresh)
+  }
+
+  /// The pull requests the account saved for this chat's lane, while its DAEX
+  /// Cloud computer has no live link; nil for every other chat.
+  @MainActor
+  var restingLanePrs: WorkSavedLanePrs? {
+    guard !personalChat, let accountKey = savedCloudCopyAccountKey,
+          let laneId = (session ?? initialSession)?.laneId else { return nil }
+    let headerLaneId = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    return WorkSavedLanePrs.read(
+      accountKey: accountKey,
+      laneId: laneId,
+      sessionId: sessionId,
+      lane: lanes.first { $0.id == headerLaneId }
+    )
+  }
+
+  /// GitHub's own state of the pull request on screen while the chat's
+  /// computer rests, read from the phone: no request goes to the computer, so
+  /// none wakes it. With no answer the saved state stays. A merge is final; a
+  /// closed one is read again only when the person asks (`force`), and any
+  /// other at most once a minute (`restingPull`).
+  @MainActor
+  private func refreshRestingLanePr(laneId: String, force: Bool) async {
+    guard !personalChat, savedCloudCopyAccountKey != nil,
+          let asked = lanePrTag, asked.state != "merged", force || asked.state != "closed",
+          let ref = prGitHubCoordinates(fromUrl: asked.githubUrl),
+          let repo = GitHubDirectRepoRef(owner: ref.repoOwner, name: ref.repoName)
+    else { return }
+    // The answer is about one pull request, not about this lookup: it counts for
+    // as long as that one shows, also when a newer lookup cancelled this task.
+    guard case .success(let detail) = await GitHubDirectClient.shared.restingPull(repo, number: ref.githubPrNumber, force: force),
+          headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == laneId,
+          savedCloudCopyAccountKey != nil,
+          let shown = lanePrTag, shown.githubUrl == asked.githubUrl
+    else { return }
+    let candidate = workChatLanePrTag(shown, updatedFrom: detail.pull)
+    // Never let an older in-flight GitHub read overwrite a newer state or undo a merge.
+    guard !workChatPrTagIsNewer(shown, than: candidate) else { return }
+    let fresh = candidate
+    if lanePrTag != fresh { lanePrTag = fresh }
+    // The rows the tag came from say the same, or the next list puts it back.
+    if var row = laneOpenPr, row.githubPrNumber == fresh.githubPrNumber, row.state != fresh.state {
+      row.state = fresh.state
+      laneOpenPr = row
+    }
+    if var summary = lanePrSummary, summary.githubPrNumber == fresh.githubPrNumber, summary.state != fresh.state {
+      summary.state = fresh.state
+      lanePrSummary = summary
+    }
+    rememberLanePr()
+  }
+
+  private func askMachineForLanePr(laneId: String) async -> (summary: PrSummary?, failed: Bool) {
+    do {
+      return (try await syncService.fetchPullRequestForLane(laneId: laneId, sessionId: sessionId), false)
+    } catch {
+      return (nil, true)
+    }
+  }
+
+  /// The pull request on screen, for the first frame of the next open.
+  @MainActor
+  func rememberLanePr() {
+    guard resolvesLanePr, let laneId = lastResolvedPrLaneId, !laneId.isEmpty else { return }
+    ScreenMemory.shared.store(
+      WorkChatLanePrMemory(
+        laneId: laneId,
+        tag: lanePrTag,
+        openPr: laneOpenPr,
+        summary: lanePrSummary,
+        chatPrs: laneChatPrs
+      ),
+      WorkChatLanePrMemory.screen(sessionId: sessionId),
+      scope: syncService.screenScope
+    )
   }
 
   /// The pull request every chat PR surface is currently showing: the user's
@@ -2383,10 +2490,10 @@ extension WorkSessionDestinationContent {
     return pr
   }
 
-  /// Reload key: the chat, the PR on screen, and the PR projection revision, so
-  /// a PR update (when Watch / Ship tells the agent something) refreshes it.
+  /// Reload key: the chat, the PR on screen, the socket, and the PR revisions,
+  /// so a PR update (when Watch / Ship tells the agent something) refreshes it.
   var prChatWatchTaskKey: String {
-    "\(sessionId)|\(chatPrWatchTarget?.id ?? "")|\(syncService.prsProjectionRevision)"
+    "\(sessionId)|\(chatPrWatchTarget?.id ?? "")|\(hostReachable)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)"
   }
 
   var chatPrWatchModel: WorkChatPrWatchModel? {
@@ -2414,6 +2521,9 @@ extension WorkSessionDestinationContent {
       prChatWatchUnknown = false
       return
     }
+    // The dial after a return to the app: what is shown stays, and this runs
+    // again once the link is back.
+    guard hostReachable || !showsHostLive else { return }
     let session = sessionId
     let watches: [PrChatWatchSummary]
     do {
@@ -2627,7 +2737,7 @@ extension WorkSessionDestinationContent {
       && !isWorkRemoteLaneId(headerMenuLaneId)
     guard isLocalProjectRow else { return }
 
-    if hostReachable {
+    if force ? showsHostLive : hostReachable {
       do {
         try await syncService.refreshPullRequestSnapshots(prId: prId)
         let items = (try? await syncService.fetchPullRequestListItems(laneId: headerMenuLaneId)) ?? []
@@ -2703,18 +2813,24 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func loadPrCreateCapabilitiesIfNeeded() async {
-    guard hostReachable else {
+    guard showsHostLive else {
       prCreateCapabilities = nil
       return
     }
     do {
       let snapshot = try await syncService.fetchPrMobileSnapshot()
       guard !Task.isCancelled else { return }
+      ScreenMemory.shared.store(
+        snapshot.createCapabilities,
+        WorkSessionDestinationOpening.prCreateScreen,
+        scope: syncService.screenScope
+      )
       if prCreateCapabilities != snapshot.createCapabilities {
         prCreateCapabilities = snapshot.createCapabilities
       }
     } catch {
-      guard !Task.isCancelled else { return }
+      // Not an answer when the app left in the middle of it.
+      guard !Task.isCancelled, hostReachable || !showsHostLive else { return }
       prCreateCapabilities = nil
     }
   }
@@ -2731,7 +2847,7 @@ extension WorkSessionDestinationContent {
     strategy: String?
   ) async -> Bool {
     let presentationToken = createPrPresentationToken
-    guard hostReachable else {
+    guard showsHostLive else {
       errorMessage = "Connect to your desktop to create a pull request."
       return false
     }
@@ -2788,21 +2904,29 @@ struct WorkChatPrResolution {
   var summary: PrSummary?
 }
 
+/// `saved`: the account's own record of the lane while its computer rests; nil
+/// while it is awake, when only live answers count.
 func workChatResolveLanePr(
   lane: LaneSummary?,
   pullRequests: [PullRequestListItem],
   remoteSummary: PrSummary?,
-  githubPrs: [GitHubPrListItem]
+  githubPrs: [GitHubPrListItem],
+  saved: WorkSavedLanePrs? = nil
 ) -> WorkChatPrResolution {
-  let tag: LanePrTag?
+  var tag: LanePrTag?
   if let remoteSummary {
     tag = workChatLanePrTag(from: remoteSummary)
   } else if let lane {
-    tag = selectLaneTabPrTag(lane: lane, pullRequests: pullRequests, githubPrs: githubPrs)
+    tag = selectLaneTabPrTag(
+      lane: lane,
+      pullRequests: pullRequests,
+      githubPrs: saved?.candidates(githubPrs, laneRows: pullRequests) ?? githubPrs
+    )
   } else if let pr = pullRequests.sorted(by: lanePrTagPrecedes).first {
     tag = workChatLanePrTag(from: pr)
-  } else {
-    tag = nil
+  }
+  if tag == nil, let savedPr = saved?.shown {
+    tag = workChatLanePrTag(from: savedPr)
   }
   return WorkChatPrResolution(
     tag: tag,
@@ -2837,6 +2961,136 @@ func workChatLanePrTag(from pr: PrSummary) -> LanePrTag {
     updatedAt: pr.updatedAt,
     stack: pr.stack
   )
+}
+
+extension CloudLanePr: LanePrComparable {
+  /// The lane index knows a number and no state: open until GitHub says more.
+  var lanePrState: String { state ?? "open" }
+  var lanePrUpdatedAt: String {
+    updatedAt.map { Date(timeIntervalSince1970: $0 / 1000).formatted(.iso8601) } ?? ""
+  }
+  var lanePrNumber: Int { number }
+}
+
+/// What the account saved about the pull requests of one chat's lane.
+struct WorkSavedLanePrs: Hashable {
+  let prs: [CloudLanePr]
+  /// The branch the lane is on; nil when nothing says.
+  let laneBranch: String?
+  let sessionId: String
+
+  /// `laneId` can be the id of any machine. `lane`: this phone's own row, for
+  /// an account that does not know the branch.
+  @MainActor
+  static func read(accountKey: String, laneId: String, sessionId: String, lane: LaneSummary? = nil) -> WorkSavedLanePrs {
+    let store = CloudAtRestStore.shared
+    let laneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    return WorkSavedLanePrs(
+      prs: store.lanePrs(machineKey: accountKey, laneId: laneId, sessionId: sessionId),
+      laneBranch: store.laneBranch(machineKey: accountKey, laneId: laneId) ?? lane?.branchRef,
+      sessionId: sessionId
+    )
+  }
+
+  /// The one the chat shows.
+  var shown: CloudLanePr? { workChatSavedLanePr(prs, sessionId: sessionId, laneBranch: laneBranch) }
+
+  /// The GitHub pull requests that can be this chat's. The list ties them to
+  /// the lane by the branch name alone, and another one can have used that
+  /// name: only the saved one counts, or, with none to show, each one that is
+  /// not hidden. A lane's own row (`laneRows`) keeps its newer GitHub state.
+  func candidates(_ githubPrs: [GitHubPrListItem], laneRows: [PullRequestListItem]) -> [GitHubPrListItem] {
+    let shown = self.shown
+    return githubPrs.filter { item in
+      func isItem(_ owner: String, _ name: String, _ number: Int) -> Bool {
+        number == item.githubPrNumber
+          && owner.caseInsensitiveCompare(item.repoOwner) == .orderedSame
+          && name.caseInsensitiveCompare(item.repoName) == .orderedSame
+      }
+      if laneRows.contains(where: { isItem($0.repoOwner, $0.repoName, $0.githubPrNumber) }) { return true }
+      if let shown { return isItem(shown.repoOwner, shown.repoName, shown.number) }
+      return !hides { isItem($0.repoOwner, $0.repoName, $0.number) }
+    }
+  }
+
+  /// Whether the account knows the pull request at a GitHub address and this
+  /// chat does not show it: unlinked here, another chat's, or an old branch's.
+  func hides(address: String) -> Bool {
+    guard let ref = prGitHubCoordinates(fromUrl: address) else { return false }
+    return hides {
+      $0.number == ref.githubPrNumber
+        && $0.repoOwner.caseInsensitiveCompare(ref.repoOwner) == .orderedSame
+        && $0.repoName.caseInsensitiveCompare(ref.repoName) == .orderedSame
+    }
+  }
+
+  private func hides(_ matches: (CloudLanePr) -> Bool) -> Bool {
+    prs.contains { matches($0) && !workChatShowsSavedPr($0, sessionId: sessionId, laneBranch: laneBranch) }
+  }
+}
+
+/// Whether one chat can show a saved pull request, by the rules of
+/// `scopeLaneChatPrsByLinks`: its own link always counts, also when the lane
+/// moved to another branch, and one it unlinked or another chat on the lane
+/// claimed never does. The rest is every chat's of the lane, but only for the
+/// current branch, or the header shows old work. No known branch (the lane
+/// index has none) is not another branch.
+private func workChatShowsSavedPr(_ pr: CloudLanePr, sessionId: String, laneBranch: String?) -> Bool {
+  if pr.dismissedChatSessionIds?.contains(sessionId) == true { return false }
+  let linked = Set(pr.chatSessionIds ?? [])
+  let crossLane = Set(pr.crossLaneChatSessionIds ?? [])
+  if linked.contains(sessionId) || crossLane.contains(sessionId) { return true }
+  guard linked.isSubset(of: crossLane) else { return false }
+  guard let head = nonEmptyTrimmed(pr.headBranch) else { return true }
+  return normalizedPrBranchName(head) == normalizedPrBranchName(laneBranch)
+}
+
+/// The saved pull request one chat shows. `laneBranch`: the lane's current one.
+func workChatSavedLanePr(_ prs: [CloudLanePr], sessionId: String, laneBranch: String?) -> CloudLanePr? {
+  prs.filter { workChatShowsSavedPr($0, sessionId: sessionId, laneBranch: laneBranch) }
+    .min(by: lanePrTagPrecedes)
+}
+
+func workChatLanePrTag(from pr: CloudLanePr) -> LanePrTag {
+  LanePrTag(
+    source: .github,
+    prId: nil,
+    githubPrNumber: pr.number,
+    githubUrl: prGitHubUrl(repoOwner: pr.repoOwner, repoName: pr.repoName, githubPrNumber: pr.number)?.absoluteString ?? "",
+    title: pr.title ?? "",
+    state: pr.lanePrState,
+    headBranch: pr.headBranch ?? "",
+    updatedAt: pr.lanePrUpdatedAt
+  )
+}
+
+/// `tag` with what GitHub answers about that pull request now.
+func workChatLanePrTag(_ tag: LanePrTag, updatedFrom pull: GitHubDirectPull) -> LanePrTag {
+  var next = tag
+  next.title = nonEmptyTrimmed(pull.title) ?? tag.title
+  next.state = pull.merged ? "merged" : pull.state == "open" && pull.draft ? "draft" : pull.state
+  next.headBranch = nonEmptyTrimmed(pull.headRef) ?? tag.headBranch
+  next.updatedAt = pull.updatedAt ?? tag.updatedAt
+  return next
+}
+
+/// Whether `shown` is a newer reading of the same pull request than `other`.
+/// A merge is final, whatever the times say.
+func workChatPrTagIsNewer(_ shown: LanePrTag?, than other: LanePrTag?) -> Bool {
+  guard let shown, let other,
+        shown.githubUrl.caseInsensitiveCompare(other.githubUrl) == .orderedSame else { return false }
+  if shown.state == "merged" || other.state == "merged" { return shown.state == "merged" }
+  guard let shownAt = workParsedDate(shown.updatedAt) else { return false }
+  return workParsedDate(other.updatedAt).map { shownAt > $0 } ?? true
+}
+
+/// The tag a resting chat shows next. Nothing the phone lists is live then, so
+/// `shown`, which can be GitHub's own answer, stays until there is another pull
+/// request or a newer reading of the same one.
+func workChatRestingPrTag(shown: LanePrTag?, next: LanePrTag?) -> LanePrTag? {
+  guard let shown, let next, shown.githubUrl.caseInsensitiveCompare(next.githubUrl) == .orderedSame else { return next }
+  let staysCurrent = workChatPrTagIsNewer(shown, than: next) || !workChatPrTagIsNewer(next, than: shown)
+  return staysCurrent ? shown : next
 }
 
 func workChatMappedPullRequest(

@@ -70,7 +70,8 @@ struct BotProfileSheet: View {
     .adeAtmosphericBackground(.sheet, accent: bot.look.tintColor)
     .scrollBounceBehavior(.basedOnSize)
     .onAppear { if let initialTab { tab = initialTab } }
-    .task(id: tab) { await load(tab) }
+    // Read again when its computer comes up: until then a read answers nothing.
+    .task(id: "\(tab)|\(home.live)") { await load(tab) }
     // What it has open changes with its steps: read it again a moment after each.
     .task(id: "\(tab == .computer)|\(liveStep ?? "")") {
       guard tab == .computer, liveStep != nil else { return }
@@ -94,9 +95,9 @@ struct BotProfileSheet: View {
     switch tab {
     case .activity:
       async let texting: Void = readTexting()
-      await model.loadActivity(bot, sync: syncService)
-      await model.loadMemory(bot, sync: syncService)
-      await texting
+      async let activity: Void = model.loadActivity(bot, sync: syncService)
+      async let memory: Void = model.loadMemory(bot, sync: syncService)
+      _ = await (texting, activity, memory)
     case .memory:
       await model.loadMemory(bot, sync: syncService)
     case .computer:
@@ -125,7 +126,10 @@ struct BotProfileSheet: View {
     } else {
       BotTextingNote(bot: bot, texts: model.texting.texts)
       CtoSectionTitle(title: "Now")
-      let open = model.children.filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
+      // While its computer rests, what the last read said is over.
+      let needs = home.resting ? [] : model.needs
+      let open = (home.resting ? [] : model.children)
+        .filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
       if working {
         HStack(spacing: 10) {
           BotAvatarView(look: bot.look, size: 36)
@@ -155,10 +159,12 @@ struct BotProfileSheet: View {
             .frame(minHeight: 44)
           }
         }
-      } else if let readError = model.errors["children"], !working {
+      } else if let readError = model.errors["children"], !working, !home.resting {
         BotReadFailedLine(what: "what's running", error: readError) { await model.loadActivity(bot, sync: syncService) }
       } else if !working {
-        if model.loading.contains("children") {
+        // Also while its computer is still being dialed: not known yet is not
+        // "nothing".
+        if home.kind != .none && !home.resting && !model.knows("children") {
           ADESettingsLoadingRow(title: "Loading activity…").adeKitCard(padding: nil)
         } else {
           ADEEmptyStateView(
@@ -172,13 +178,13 @@ struct BotProfileSheet: View {
           }
         }
       }
-      if model.needs.isEmpty, model.errors["children"] == nil, let readError = model.errors["needs"] {
+      if needs.isEmpty, !home.resting, model.errors["children"] == nil, let readError = model.errors["needs"] {
         BotReadFailedLine(what: "what's waiting on you", error: readError) { await model.loadActivity(bot, sync: syncService) }
       }
-      if !model.needs.isEmpty {
-        CtoSectionTitle(title: "Waiting on you", count: model.needs.count)
+      if !needs.isEmpty {
+        CtoSectionTitle(title: "Waiting on you", count: needs.count)
         ADESettingsRows {
-          ForEach(model.needs) { need in
+          ForEach(needs) { need in
             VStack(alignment: .leading, spacing: 2) {
               Text(need.line)
                 .font(.subheadline)
@@ -200,7 +206,7 @@ struct BotProfileSheet: View {
         let items = (model.memory?.openWork ?? []).filter { $0.doneAt == nil }
         if model.memory == nil, let readError = model.errors["memory"] {
           BotReadFailedLine(what: "open work", error: readError) { await model.loadMemory(bot, sync: syncService) }
-        } else if model.memory == nil && model.loading.contains("memory") {
+        } else if model.memory == nil {
           ADESettingsLoadingRow(title: "Loading open work…").adeKitCard(padding: nil)
         } else if items.isEmpty {
           Label("Nothing open", systemImage: "checkmark.circle")
@@ -316,7 +322,7 @@ struct BotProfileSheet: View {
         .map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : $0 }
       if model.memory == nil, let readError = model.errors["memory"] {
         BotReadFailedLine(what: "notes", error: readError) { await model.loadMemory(bot, sync: syncService) }
-      } else if lines.isEmpty && model.loading.contains("memory") {
+      } else if model.memory == nil {
         ADELoadingStateView(title: "Loading memory…")
       } else if lines.isEmpty {
         ADEEmptyStateView(
@@ -384,6 +390,7 @@ struct BotProfileSheet: View {
             homeLabel: home.label,
             screen: screen,
             machineKey: syncService.botScreenMachineKey(bot),
+            isLinkUp: isScreenLinkUp,
             fixture: model.isFixture
           )
           // A rebuilt screen (another owner, a new size) is a new viewer.
@@ -397,6 +404,12 @@ struct BotProfileSheet: View {
     } else {
       ADELoadingStateView(title: "Loading computer…")
     }
+  }
+
+  /// The socket to its computer is up this instant (its page says "live" also
+  /// while that link is dialed again after a return to the app).
+  private var isScreenLinkUp: Bool {
+    home.fleetKey.map { MachineDesktopHost(key: $0).connected(syncService) } ?? false
   }
 
   private var emptyComputer: some View {
@@ -449,6 +462,17 @@ struct BotProfileSheet: View {
         .padding(.horizontal, ADEKit.inset)
         .frame(minHeight: 48)
       }
+    }
+  }
+}
+
+/// Marks the last picture while the stream is away.
+private struct BotScreenHeldPictureTag: View {
+  @ObservedObject var session: MacDesktopLiveSession
+
+  var body: some View {
+    if session.hasFrame, session.phase == .connecting || session.phase == .waitingForKeyframe {
+      LiveHeldPictureTag()
     }
   }
 }
@@ -615,14 +639,17 @@ private struct BotToolRows: View {
 
 /// The scout's screen on a home that predates `bots.toolCall`: its windows, and Watch for the live view.
 /// Watching never starts a screen (the home refuses one with none open); the
-/// viewer unsubscribes when this leaves the screen or the app goes to the
-/// background, and subscribes again when it comes back while still watching.
+/// viewer unsubscribes when this leaves the screen, the app goes to the
+/// background or the link drops. Still watching, it keeps the last picture,
+/// marked as not live, and subscribes again once it can.
 private struct BotScreenWatchSection: View {
   let bot: BotSummary
   let homeLabel: String
   let screen: BotComputerScreen
   /// The home's live link; nil while it can't be reached.
   let machineKey: String?
+  /// Its socket is up: a stream ends with it and starts again on the next one.
+  let isLinkUp: Bool
   /// The preview screens: Watch shows, nothing is called.
   var fixture = false
 
@@ -663,8 +690,9 @@ private struct BotScreenWatchSection: View {
         Group {
           if let session {
             MacDesktopLivePicture(session: session)
+              .overlay(alignment: .topTrailing) { BotScreenHeldPictureTag(session: session).padding(8) }
           } else {
-            // Paused while the app is away; it picks up again on return.
+            // No picture yet to keep while the app is away.
             RoundedRectangle(cornerRadius: 12, style: .continuous)
               .fill(Color.black.opacity(0.12))
               .aspectRatio(screen.height > 0 ? CGFloat(screen.width) / CGFloat(screen.height) : 16 / 9, contentMode: .fit)
@@ -740,13 +768,19 @@ private struct BotScreenWatchSection: View {
       if phase == .active {
         if watching { startSession() }
       } else if phase == .background {
-        stopSession()
+        pauseSession()
       }
     }
+    .onChange(of: isLinkUp) { _, up in
+      if !up { pauseSession() } else if watching { startSession() }
+    }
     .onChange(of: machineKey) { _, _ in
-      // The home's link changed (a new socket or none): watch again on the new one.
+      // Another computer has the screen now: watch it there.
       stopSession()
       if watching { startSession() }
+    }
+    .dropsHeldPicture(using: syncService) {
+      if session?.isPaused == true { stopSession() }
     }
   }
 
@@ -762,7 +796,11 @@ private struct BotScreenWatchSection: View {
   }
 
   private func startSession() {
-    guard !fixture, session == nil, scenePhase == .active, let machineKey else { return }
+    guard !fixture, scenePhase == .active, let machineKey else { return }
+    if let session {
+      if session.isPaused { Task { await session.start(using: syncService) } }
+      return
+    }
     let mounted = mountBotScreenLiveSession(
       screen: .init(botId: bot.id, machineKey: machineKey, width: screen.width, height: screen.height),
       ownerId: screen.ownerId,
@@ -772,6 +810,11 @@ private struct BotScreenWatchSection: View {
     )
     session = mounted
     Task { await mounted.start(using: syncService) }
+  }
+
+  private func pauseSession() {
+    guard let session, session.hasFrame else { return stopSession() }
+    session.pause(using: syncService)
   }
 
   private func stopSession() {

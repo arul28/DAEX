@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handCopyJoinCommand } from "../src/cloud/computerCommands";
+import { recordActivity } from "../src/cloud/computerStatus";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import type { CloudProvider } from "../src/cloud/provider";
 import { linuxTimedWakeCheck, prWakeComputer } from "../src/cloud/routes";
@@ -29,6 +30,7 @@ import { sqliteD1 } from "./sqliteD1";
 
 const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const ID = "abcde12345";
 
 let env: CloudEnv;
@@ -204,6 +206,71 @@ describe("a wake update whose computer went to rest", () => {
     expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ ...settled, status: "sleeping", update_started_at: null, signed_out_at: NOW + askedAt.at(-1)! * MINUTE + 1 });
   });
 
+  // A real computer on 2026-12-24: 61 hours awake on an old version, for a five-minute timer that could do nothing.
+  // The reports are [hours ago, agents at work]: an open agent CLI sends the same one again every ten minutes.
+  it.each([
+    ["only a timer keeps awake takes its update", { reasons: ["schedule"] }, [[7, 0]], ["ade@70"]],
+    ["only a timer keeps awake with an agent CLI open takes its update", { reasons: ["schedule"] }, [[7, 0], [0, 0]], ["ade@70"]],
+    ["runs a command keeps its version", { reasons: ["schedule", "terminal"] }, [[7, 0]], []],
+    ["has a question open to its person keeps its version", { reasons: ["schedule"], waitingOnPerson: true }, [[7, 0]], []],
+    ["had an agent at work in the last hours isn't asked", null, [[7, 0], [6, 1], [5, 0], [0, 0]], []],
+    ["has a disk that grows keeps its version", { reasons: ["schedule"] }, [[7, 0]], [], `update cloud_computers set disk_gb = 8, disk_reserved_at = ${NOW}`],
+    ["was woken by its person a moment ago keeps its version", { reasons: ["schedule"] }, [[7, 0]], [],
+      `insert into cloud_power_log (instance_id, user_id, action, reason, created_at) values ('${ID}', 'user_1', 'wake', 'user', ${NOW - 1_000})`],
+  ])("a computer that never rests and %s", async (_label, says, reports, expected, first = "") => {
+    await setStatus("running", NOW - 30 * HOUR, "seen_by_tick");
+    await run("insert into machines (user_id, machine_key, name, last_seen_at) select user_id, 'machine-1', 'Lane', ? from cloud_computers", NOW);
+    await run("update cloud_computers set machine_key = 'machine-1'");
+    for (const [hoursAgo, runningAgents] of reports) {
+      await recordActivity(env, { instance_id: ID, provider: "agent37" }, { busy: true, idleSince: null, sleepsAt: null, runningAgents, reportedAt: NOW - hoursAgo * HOUR }, NOW);
+    }
+    if (first) await run(first);
+    let asked = 0;
+    await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+      now: NOW,
+      provider: {
+        ...provider,
+        listInstances: async () => [{ id: ID, status: "running", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        getInstance: async () => ({ id: ID, status: "running" }),
+        billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+        exec: async () => {
+          asked += 1;
+          return { exitCode: 0, stdout: JSON.stringify({ v: 1, busy: true, ...says }), stderr: "" };
+        },
+      } as unknown as CloudProvider,
+    });
+    expect([asked, updates]).toEqual([says ? 1 : 0, expected]);
+    expect(await computer()).toMatchObject({ template_version: expected[0] ?? "ade@60" });
+  });
+
+  it("an update's minutes stay free on a computer that is still awake when their day is settled", async () => {
+    await run(`insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
+      values ('user_1', 'pro', 100000, ?, ?, ?, ?)`, NOW - 48 * HOUR, NOW + 480 * HOUR, NOW, NOW);
+    await run("insert into cloud_settings (key, value, updated_at) values ('last_daily_day', '2026-12-22', ?)", NOW);
+    await setStatus("running", NOW - HOUR, "user");
+    await startCloudUpdate(env, provider, await computer(), { reason: "idle", target: "ade@70", expectsReport: true, now: NOW });
+    await recordBootReport(env, await computer(), "1.2.3", NOW + 10 * MINUTE, { health: { dbHealthy: true } });
+    const read = await computer();
+    // It ran from 11:00 to the end of the day: 13 hours at the provider, 10 minutes of them for the update.
+    await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+      now: NOW + 14 * HOUR + 5 * MINUTE,
+      provider: {
+        ...provider,
+        listInstances: async () => [{ id: ID, status: "running", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        getInstance: async () => ({ id: ID, status: "running" }),
+        billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+        usage: async ({ from }: { from: string }) => ({ instances: from === "2026-12-22" ? [{ id: ID, awakeMinutes: 13 * 60, costMicros: 10_000 }] : [] }),
+      } as unknown as CloudProvider,
+    });
+    const day = () => env.DB.prepare("select metered_ms, free_ms, provider_minutes, corrected_milli from cloud_computer_days where day = '2026-12-22'").first();
+    const settled = { metered_ms: 13 * HOUR - 10 * MINUTE, free_ms: 10 * MINUTE, provider_minutes: 13 * 60, corrected_milli: 0 };
+    expect(await day()).toEqual(settled);
+    // A sleep that read the free window before the day was settled doesn't write it again.
+    await env.DB.batch(statusChangeStatements(env, { ...read, awake_since: (await computer()).awake_since }, "sleeping", NOW + 15 * HOUR, "user"));
+    expect(await day()).toEqual(settled);
+    expect(await computer()).toMatchObject({ status: "sleeping", awake_since: null });
+  });
+
   it("the sign-in it is handed goes through on an old DAEX that a dead brain's lock blocks, and a lock in use stays", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sign-in-"));
     try {
@@ -291,6 +358,71 @@ describe("a wake update whose computer went to rest", () => {
     expect(recovered).toMatchObject({ template_version: "ade@60", update_failed_template: "ade@70", update_started_at: null });
     expect(needsFailedUpdateRollbackOnWake(recovered)).toBe(false);
     expect(automaticUpdateTarget(recovered, await readUpdateTargets(env), NOW + 30 * MINUTE)).toBeNull();
+  });
+
+  it("is never started on its old image by a second wake between the claim and the provider's answer, and rests again when the claim fails", async () => {
+    let asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") asked.push(String(url).split("/").pop()!);
+      return Response.json({ status: "running" });
+    });
+    let failsAfterClaim = false;
+    /** Right after a claim, before anything else is written: a second wake, and then maybe a database that fails. */
+    const racing = () => {
+      let second = true;
+      return {
+        batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+        prepare: (sql: string) => {
+          const statement = env.DB.prepare(sql);
+          if (!second || !sql.includes("insert into cloud_computer_update_meta")) return statement;
+          return { bind: (...params: unknown[]) => ({ run: async () => {
+            second = false;
+            // The first wake can still fail: "awake" would drop the pull request's change.
+            expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW)).toBe("refused:computer_updating");
+            expect(asked).toEqual([]);
+            if (failsAfterClaim) throw new Error("database");
+            return await statement.bind(...params).run();
+          } }) };
+        },
+      } as unknown as CloudEnv["DB"];
+    };
+    const racedWake = async (now: number) => {
+      asked = [];
+      await prWakeComputer({ ...env, DB: racing(), AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), now);
+      return asked;
+    };
+    failsAfterClaim = true;
+    // The wake goes on without the update.
+    expect(await racedWake(NOW)).toEqual(["start"]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60", update_state: null });
+    await setStatus("sleeping", NOW + 5 * MINUTE, "user");
+    failsAfterClaim = false;
+    const later = NOW + 90 * MINUTE;
+    expect(await racedWake(later)).toEqual(["update"]);
+    // The same for a wake that goes back to the version before.
+    await setStatus("sleeping", later + 12 * MINUTE, "seen_by_tick");
+    await run("update cloud_computers set update_state = 'failed', update_failed_template = 'ade@70', update_started_at = null");
+    expect(await racedWake(later + 60 * MINUTE)).toEqual(["update"]);
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
+  });
+
+  it("keeps a pull request's change when another wake took the update after this one read the computer", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ status: "sleeping" }));
+    let taken = false;
+    const DB = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (taken || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          taken = true;
+          await run("update cloud_computers set status = 'updating', update_state = 'updating', update_reason = 'wake', update_started_at = ?", NOW);
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    const outcome = await prWakeComputer({ ...env, DB, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+    expect([taken, outcome]).toEqual([true, "refused:computer_updating"]);
   });
 
   it("goes back first, then tries a newer image, and ends usable on the version before", async () => {

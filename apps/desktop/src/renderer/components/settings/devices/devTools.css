@@ -184,15 +184,7 @@ button.ade-dev-space-key:focus-visible { outline: 2px solid color-mix(in srgb, v
   background: var(--kit-panel-bg);
   overflow: hidden;
 }
-/* Inside a card the list sits flush under the bar. */
-.ade-dev-card .ade-dev-list-flat {
-  border: 0;
-  border-top: 1px solid var(--kit-rule);
-  border-radius: 0;
-  background: transparent;
-}
 /* No bar above it (sizes not measured yet): the card's own edge is enough. */
-.ade-dev-card .ade-dev-list-flat[data-first="true"] { border-top: 0; }
 .ade-dev-row {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) auto auto;

@@ -765,7 +765,7 @@ function connectionProblem(status: SyncRoleSnapshot, host: boolean): string | nu
     if (status.routeHealth?.accountDirectory?.state === "sync_not_started") {
       return `No ${BRAND.NAME} on this computer is hosting sync right now`;
     }
-    return `This machine connects through your main ${BRAND.NAME} host`;
+    return `This computer connects through your main ${BRAND.NAME} host`;
   }
   // The CRDT failure renders as its own alert block below, with the runtime's
   // full explanation — repeating a one-liner here would just duplicate it.
@@ -1101,6 +1101,41 @@ function ScopedListTitle({ title, sync }: { title: string; sync: SyncConnections
   );
 }
 
+function PhoneScreenAccess() {
+  const [access, setAccess] = useState<"off" | "view" | "control" | null>(null);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void window.ade.app.screenSharingStatus?.().then(
+        (value) => { if (active) setAccess(value); },
+        () => { if (active) setAccess(null); },
+      );
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [revision]);
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+      <button type="button" style={outlineButton({ width: "fit-content", height: 30, padding: "0 11px" })}
+        onClick={async () => {
+          await window.ade.app.manageScreenSharing?.();
+          setRevision((value) => value + 1);
+        }}>
+        Screen Sharing…
+      </button>
+      {access && <span style={helperTextStyle}>
+        {{ off: "Off", view: "View only", control: "View and control" }[access]} on this computer
+      </span>}
+    </div>
+  );
+}
+
 export function PhoneConnectionsTab({
   sync,
   confirmRevoke,
@@ -1109,8 +1144,16 @@ export function PhoneConnectionsTab({
   confirmRevoke: RevokeConfirm;
 }) {
   const { status } = sync;
-  if (sync.loading) return <div style={helperTextStyle}>Getting connection details…</div>;
-  if (!status) return <div style={helperTextStyle}>Open a project in {BRAND.NAME} before connecting a phone.</div>;
+  const access = !sync.isRemoteBound && !isWebClientMode() && window.ade.app.manageScreenSharing &&
+    ["darwin", "win32"].includes(window.ade.app.runtimeTarget?.platform ?? "") ? <PhoneScreenAccess /> : null;
+  if (sync.loading || !status) return (
+    <div style={{ display: "grid", gap: 10 }}>
+      {access}
+      <div style={helperTextStyle}>
+        {sync.loading ? "Getting connection details…" : `Open a project in ${BRAND.NAME} before connecting a phone.`}
+      </div>
+    </div>
+  );
 
   const host = isSyncHost(status);
   const phones = sync.devices.filter((device) => !device.isLocal && device.deviceType === "phone");
@@ -1119,6 +1162,7 @@ export function PhoneConnectionsTab({
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "grid", gap: 10 }}>
         <ScopedListTitle title="Paired phones" sync={sync} />
+        {access}
         <DeviceList
           devices={phones}
           busy={sync.busy}

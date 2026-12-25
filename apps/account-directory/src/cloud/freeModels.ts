@@ -6,7 +6,8 @@ import {
   adeFreeModelById,
   type AdeFreeModel,
 } from "../../../desktop/src/shared/adeFreeModels";
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { captureFreeModelsRefusal, type CloudWaitUntil, type FreeModelsRefusalCode, type FreeModelsRefusalEvent, type FreeModelsRefusalScope } from "./analytics";
 import {
   CLOUD_FREE_MODELS_CHAT_HEADER,

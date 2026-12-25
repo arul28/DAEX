@@ -18,7 +18,7 @@ import {
 } from "../../../desktop/src/shared/updateHealth";
 import { updateTrackOfVersion } from "../../../desktop/src/shared/updateTrack";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import {
   DEFAULT_APP_ID,
   RingValidationError,

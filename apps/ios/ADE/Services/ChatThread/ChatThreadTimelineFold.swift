@@ -88,6 +88,8 @@ struct ChatThreadTimelineFold {
 
     var approvals: [String: String?] = [:]
     var questions: [String: String?] = [:]
+    var outlivesTurnStartItemIds: Set<String> = []
+    var devicePickItemIds: Set<String> = []
     var swept: Set<String> = []
     /// First-seen order of candidate request itemIds (matches `seen` in
     /// `deriveWorkPendingInputQueue`).
@@ -107,6 +109,16 @@ struct ChatThreadTimelineFold {
           questions.updateValue(turnId, forKey: itemId)
         } else {
           approvals.updateValue(turnId, forKey: itemId)
+        }
+        if workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: question) {
+          outlivesTurnStartItemIds.insert(itemId)
+        } else {
+          outlivesTurnStartItemIds.remove(itemId)
+        }
+        if workApprovalIsDevicePickCard(detail: detail, parsedQuestion: question) {
+          devicePickItemIds.insert(itemId)
+        } else {
+          devicePickItemIds.remove(itemId)
         }
         swept.remove(itemId)
         if firstRequestById[itemId] == nil {
@@ -143,6 +155,8 @@ struct ChatThreadTimelineFold {
         }
       case .structuredQuestion(let question, let options, let itemId, let turnId):
         questions.updateValue(turnId, forKey: itemId)
+        outlivesTurnStartItemIds.remove(itemId)
+        devicePickItemIds.remove(itemId)
         swept.remove(itemId)
         if firstRequestById[itemId] == nil {
           let entry = WorkPendingQuestion(
@@ -165,6 +179,8 @@ struct ChatThreadTimelineFold {
               let question = pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId)
         else { return }
         questions.updateValue(turnId, forKey: itemId)
+        outlivesTurnStartItemIds.remove(itemId)
+        devicePickItemIds.remove(itemId)
         swept.remove(itemId)
         if firstRequestById[itemId] == nil {
           firstRequestOrder.append(itemId)
@@ -178,11 +194,27 @@ struct ChatThreadTimelineFold {
       case .pendingInputResolved(let itemId, _, _):
         approvals.removeValue(forKey: itemId)
         questions.removeValue(forKey: itemId)
+        outlivesTurnStartItemIds.remove(itemId)
+        devicePickItemIds.remove(itemId)
         swept.remove(itemId)
       case .toolResult(_, _, let itemId, _, _, _, _, _),
            .command(_, _, _, _, let itemId, _, _, _),
            .fileChange(_, _, _, _, let itemId, _):
         sweep(itemId)
+      case .status(let turnStatus, _, let turnId):
+        if turnStatus == "started", envelope.statusSilentTurn != true {
+          let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
+          for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+            if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+              sweep(itemId)
+            }
+          }
+          for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+            if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+              sweep(itemId)
+            }
+          }
+        }
       case .done(let status, _, _, let turnId, _, _, _):
         if status == "completed" {
           for (itemId, itemTurnId) in approvals where itemTurnId == turnId {
@@ -190,8 +222,8 @@ struct ChatThreadTimelineFold {
             sweep(itemId)
           }
         } else {
-          for itemId in approvals.keys { sweep(itemId) }
-          for itemId in questions.keys { sweep(itemId) }
+          for itemId in approvals.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
+          for itemId in questions.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
         }
       default:
         break

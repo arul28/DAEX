@@ -3,6 +3,7 @@ import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
 import {
   CLOUD_CHAT_MESSAGE_MAX_CHARS,
+  CLOUD_CHAT_NOT_RESTORED_ERROR,
   CLOUD_CHAT_MESSAGE_PRUNE_MS,
   CLOUD_CHAT_MESSAGE_TTL_MS,
   CLOUD_CHAT_MESSAGES_LIST_MAX,
@@ -33,6 +34,7 @@ import { BOT_ASK_MAX_HOPS, isBotId } from "../../../desktop/src/shared/types/bot
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { launchOriginOf, ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { addLaunchMessage, cancelLaunchMessageStatement, LAUNCH_MESSAGE_ID, launchMessageOf } from "./launchMessages";
+import { noteLaunchComputerUse } from "./launchComputerUse";
 import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
@@ -83,6 +85,10 @@ const OPEN_STATES = "('queued', 'sending', 'waiting_for_sign_in')";
  */
 const CONTROLS_FEATURE = "chat_controls";
 const REMOTE_WAKE_FEATURE = "remote_wake";
+/** It restores a chat it doesn't have into its lane there before the send (`laneTargetOf`). */
+const CHAT_RESTORE_FEATURE = "chat_restore";
+/** How long after a launch's last change its checkout stage stands in for the lane index, which comes up to 30 s later. */
+const LANE_INDEX_LAG_MS = 2 * 60_000;
 const REMOTE_WAKE_MAX_BYTES = 32_000;
 const REMOTE_WAKE_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't accept queued child wakes yet.";
 const CONTROLS_NOT_CARRIED_MESSAGE = "DAEX Cloud can't carry the access level you picked with a queued message.";
@@ -642,6 +648,68 @@ async function queueComputerOf(
   return { computer, held: false, landsOn: null };
 }
 
+/**
+ * The live computer that already holds the lane of a chat whose own computer
+ * is gone: a cancelled continue whose computer the person used keeps it, and a
+ * second computer for the lane would split its work. The message goes there,
+ * and that computer restores the chat first. Only one that says it can
+ * (`chat_restore`) and that has the lane: its own lane index names it, or its
+ * launch still makes it (the message waits there for it), or reported the
+ * checkout done moments ago (`LANE_INDEX_LAG_MS`). Later
+ * only the index counts: a lane deleted there leaves it, but never the
+ * computer's row or its launch's stages. Otherwise null, and a launch makes a new computer (`sendThroughLaunch`).
+ * Never while a launch continues this chat (it takes the message), never a
+ * CLI, never a computer where a message of this chat already failed (it would
+ * fail there each time: the next one gets a new computer), and never a scout's computer, which has one chat. The answer is the
+ * address to route by: that computer's, so a move of it holds the message too.
+ */
+async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, now: number): Promise<QueueTarget | null> {
+  if (!chat.lane_id || chat.kind !== "chat" || chat.bare) return null;
+  const found = await env.DB.prepare(`
+    select c.* from cloud_computers c
+    where c.user_id = ? and c.lane_id = ? and c.deleted_at is null and c.mac_delete_after_save_at is null
+      and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.launched = 1)
+      and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state = 'failed' and m.user_id = c.user_id and m.chat_id = ?)
+      and (
+        exists (select 1 from account_lane_index i where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id)
+        or exists (
+          select 1 from cloud_launches l
+          where l.user_id = c.user_id and l.instance_id = c.instance_id and l.lane_id = c.lane_id and (
+            l.state not in ('failed', 'cancelled', 'done')
+            or (l.updated_at > ? and exists (
+              select 1 from json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end) s
+              where json_extract(s.value, '$.id') = 'checkout' and json_extract(s.value, '$.status') in ('done', 'warning')
+            ))
+          )
+        )
+      )
+    order by c.created_at desc
+  `).bind(userId, chat.lane_id, chat.chat_id, now - LANE_INDEX_LAG_MS).all<ComputerRow>();
+  const holder = (found.results ?? []).find((computer) => namesFeature(computer.ade_features, CHAT_RESTORE_FEATURE));
+  if (!holder || await activeContinueLaunch(env, userId, chat.lane_id, chat.chat_id)) return null;
+  if (await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) return null;
+  return { ...chat, machine_key: holder.machine_key ?? chat.machine_key, instance_id: holder.instance_id };
+}
+
+/**
+ * Whether the chat's saved copy is filed under a computer that could not
+ * restore the chat (its restore moves the copy first): the chat is not there,
+ * so for a message its computer is gone. Its newest settled message says so,
+ * unless the chat's saved copy changed there since: then it came back after
+ * all (a restore can move the copy and save nothing new). Settling the chat
+ * changes the copy too: at most one more send fails there then.
+ */
+async function notRestoredOn(env: CloudEnv, userId: string, chatId: string, instanceId: string): Promise<boolean> {
+  const last = await env.DB.prepare(`
+    select error, exists (
+      select 1 from cloud_chat_copies c where c.user_id = m.user_id and c.chat_id = m.chat_id and c.instance_id = m.instance_id and c.updated_at > m.updated_at
+    ) as came_back
+    from cloud_chat_messages m where instance_id = ? and state in ('delivered', 'failed') and user_id = ? and chat_id = ?
+    order by updated_at desc limit 1
+  `).bind(instanceId, userId, chatId).first<{ error: string | null; came_back: number }>();
+  return last?.error === CLOUD_CHAT_NOT_RESTORED_ERROR && !last.came_back;
+}
+
 export async function routeChatMessages(
   request: Request,
   env: CloudEnv,
@@ -817,9 +885,10 @@ type Inserted = { row: ChatMessageRow; created: boolean };
  * Queues one message. With `copyAt`, only while the chat's or CLI's saved
  * copy is still at this address, read in the insert itself: a move that took
  * the copy since `resolveTarget` read it leaves nothing queued here, where no
- * computer would drain it. Null then.
+ * computer would drain it. Null then. `onlyLive`: nor when the computer it
+ * names was deleted since it was picked.
  */
-async function insertRow(env: CloudEnv, keys: UserKeys, userId: string, chat: Pick<QueueTarget, "machine_key" | "chat_id">, input: SendInput, where: InsertWhere & { copyAt: QueueTarget["kind"] }, now: number): Promise<Inserted | null>;
+async function insertRow(env: CloudEnv, keys: UserKeys, userId: string, chat: Pick<QueueTarget, "machine_key" | "chat_id">, input: SendInput, where: InsertWhere & { copyAt: QueueTarget["kind"]; onlyLive?: boolean }, now: number): Promise<Inserted | null>;
 async function insertRow(env: CloudEnv, keys: UserKeys, userId: string, chat: Pick<QueueTarget, "machine_key" | "chat_id">, input: SendInput, where: InsertWhere, now: number): Promise<Inserted>;
 async function insertRow(
   env: CloudEnv,
@@ -827,7 +896,7 @@ async function insertRow(
   userId: string,
   chat: Pick<QueueTarget, "machine_key" | "chat_id">,
   input: SendInput,
-  where: InsertWhere & { copyAt?: QueueTarget["kind"] },
+  where: InsertWhere & { copyAt?: QueueTarget["kind"]; onlyLive?: boolean },
   now: number,
 ): Promise<Inserted | null> {
   const sealed = await sealJson(keys, bodyAad({ user_id: userId, message_id: input.messageId }), {
@@ -841,10 +910,13 @@ async function insertRow(
     : where.copyAt === "chat"
       ? "where exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ?)"
       : "";
+  const live = copyHere && where.onlyLive
+    ? "and exists (select 1 from cloud_computers where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null)"
+    : "";
   const insert = () => env.DB.prepare(`
     insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, launch_id, via_launch, seq, body_sealed, provider, model_id, state, created_at, updated_at)
     select ?, ?, ?, ?, ?, ?, ?, coalesce((select max(seq) from cloud_chat_messages where user_id = ? and machine_key = ? and chat_id = ?), 0) + 1, ?, ?, ?, 'queued', ?, ?
-    ${copyHere}
+    ${copyHere} ${live}
     on conflict (user_id, machine_key, chat_id, message_id) do nothing
     returning *
   `).bind(
@@ -852,6 +924,7 @@ async function insertRow(
     userId, chat.machine_key, chat.chat_id,
     sealed, input.provider, input.modelId, now, now,
     ...(copyHere ? [userId, chat.machine_key, chat.chat_id] : []),
+    ...(live ? [where.instanceId] : []),
   ).all<ChatMessageRow>();
   let inserted: ChatMessageRow | null;
   try {
@@ -918,9 +991,10 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   ]);
   if (!keys) return unavailable();
 
-  // The same id again is the same message: its answer, with no second wake.
+  // The same id again is the same message: its answer, with no second wake. Its row names the computer it went to,
+  // which can be the one that has the lane (`laneTargetOf`).
   if (repeat) {
-    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, chat);
+    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, { ...chat, instance_id: repeat.instance_id ?? chat.instance_id });
     const wake: CloudWakeOutcome = repeat.via_launch
       ? { state: "launching", launchId: repeat.launch_id }
       : routed?.held
@@ -959,7 +1033,11 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     restoresLastSize: knowsPricingV3(request), botAsk,
   };
   // The chat's computer, or the one a move took its lane to; `held` while a move of it runs.
-  const { computer, held, landsOn } = botTarget ?? await queueComputerOf(env, userId, chat);
+  let own = botTarget ?? await queueComputerOf(env, userId, chat);
+  if (own.computer && !own.held && !botAsk && await notRestoredOn(env, userId, chat.chat_id, own.computer.instance_id)) own = { computer: null, held: false, landsOn: null };
+  // Its own is gone: the live computer that has its lane, before a new one is made.
+  const onLane = own.computer || own.held || botAsk ? null : await laneTargetOf(env, userId, chat, now);
+  const { computer, held, landsOn } = onLane ? await queueComputerOf(env, userId, onLane) : own;
   if (held && !computer) return fail("computer_busy", "This chat's computer is moving to a new one. Send the message again in a minute.", 409);
   // Required controls, for a computer whose last boot report said it can't apply them: the app wakes it and sends
   // itself, before any wake check (a proof) runs. No report yet, or a held send (the new computer's report is
@@ -982,18 +1060,21 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     if (input.botAsk && !await takeRequest(env, userId, "bot_queue_asks", now)) {
       return fail("rate_limited", `Your ${BRAND.BOTS_NOUN} asked each other too many times today. Try again tomorrow.`, 429);
     }
+    // A failed launch's computer is the person's from here: no sweep deletes it under the message. Not a running
+    // one's: should that launch fail or be cancelled, its computer goes as before, and the message can be sent again.
+    if (onLane) await noteLaunchComputerUse(env, computer.instance_id, now, ["failed"]);
     const where: InsertWhere = { instanceId: computer.instance_id, launchId: null, viaLaunch: false };
     // A chat with no saved copy has none for the insert to find.
     const inserted = chat.bare
       ? await insertRow(env, keys, userId, chat, input, where, now)
-      : await insertRow(env, keys, userId, chat, input, { ...where, copyAt: chat.kind }, now);
-    // The chat moved to another machine since it was read: nothing is queued, and a send again reaches it there.
+      : await insertRow(env, keys, userId, chat, input, { ...where, copyAt: chat.kind, onlyLive: onLane != null }, now);
+    // The chat moved to another machine since it was read (or its lane's computer was deleted): nothing is queued, and a send again reaches it there.
     if (!inserted) return fail("chat_moved", "This chat moved to another machine just as the message was sent. Send it again.", 409);
     const { row, created } = inserted;
     // Pricing v3: an outside agent's work gives the computer the full price (`adPrice.ts`).
     if (input.outsideAgent && created) await noteOutsideAgentWork(env as GravityEnv, computer, now);
     // A move holds it: nothing wakes the old computer or asks it to send, and the move hands it on.
-    const askTo = held ? await computerAfterHold(env, userId, chat, computer, now) : computer;
+    const askTo = held ? await computerAfterHold(env, userId, onLane ?? chat, computer, now) : computer;
     if (askTo) {
       const work = deps.wake.wakeAndDrain(askTo).catch((error: unknown) => {
         logCloud("cloud.chat_message_wake_failed", { userId, instanceId: askTo.instance_id, error: error instanceof Error ? error.message : "unknown" });

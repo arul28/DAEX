@@ -14,7 +14,7 @@ import { githubAppRuntime, loadGrant, overLimit, UPSTREAM_GITHUB_APP, type Githu
 import { GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN } from "../githubApp/contract";
 import { parseReturnTo } from "../githubApp/signInHelpers";
 import { trustedWebClientOrigins } from "../trustedOrigin";
-import { readVaultFacts, type RelayEnv } from "./accountVault";
+import { readVaultGit, type RelayEnv } from "./accountVault";
 import { CLOUD_PATHS, type CloudUpstreamGithub, type CloudUpstreamGithubSignIn, type CloudUpstreamGithubStart, type CloudUpstreamGithubStarted } from "./contract";
 import { badRequest, fail, json, readJson, tooManyRequests } from "./http";
 import type { CloudEnv } from "./store";
@@ -27,10 +27,10 @@ export async function routeUpstreamGithub(
   const route = `${request.method} ${path}`;
   const rt = await githubAppRuntime(env as GithubAppEnv, UPSTREAM_GITHUB_APP);
   if (route === `GET ${CLOUD_PATHS.upstreamGithub}`) {
-    const [facts, grant] = await Promise.all([readVaultFacts(env as RelayEnv, request.headers.get("authorization")), rt ? loadGrant(rt, userId) : null]);
-    const state: CloudUpstreamGithub["state"] = facts.git === "ok" ? "own"
+    const [git, grant] = await Promise.all([readVaultGit(env as RelayEnv, request.headers.get("authorization")), rt ? loadGrant(rt, userId) : null]);
+    const state: CloudUpstreamGithub["state"] = git === "ok" ? "own"
       : grant ? (grant.state === "active" ? "connected" : "ended")
-        : rt && facts.git === "none" ? "none" : "unknown";
+        : rt && git === "none" ? "none" : "unknown";
     const shown = state === "own" ? null : grant;
     return json({ state, login: shown?.github_login ?? null, githubId: shown?.github_user_id ?? null } satisfies CloudUpstreamGithub);
   }

@@ -104,6 +104,8 @@ const MACHINE_CHAT_PAGES = 20;
 const STALE_MS = 7 * 24 * 60 * 60_000;
 /** A server move's states once it is over. */
 const MOVE_ENDED: ReadonlySet<string> = new Set(["done", "failed", "cancelled"]);
+/** What a saved copy with no lane has in place of a lane's id: a branch, or a lane's staged version. */
+const LANELESS_WORK_ID = /^(?:branch|staged):[0-9a-f]{32}$/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Where the person does it in ADE, when the caller has no chat to ask in. */
 const PERSON_PLACE = `Do it in ${BRAND.NAME}: the lane's row in Work or Lanes, or Settings › ${BRAND.CLOUD_NAME}. Or ask for it in a ${BRAND.NAME} chat, where ${BRAND.NAME} can ask you.`;
@@ -368,9 +370,12 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     return { lane: matches[0]!, chatRows: read.chatRows, keptIds: read.keptIds, creditScale: read.creditScale };
   };
 
-  /** A delete card's line on what goes: the lane, its computer, its files and its saved chats. */
-  const goesLine = (count: number): string =>
-    count > 0 ? `The lane, its computer, its files and its ${plural(count, "saved chat")} go.` : "The lane, its computer and its files go.";
+  /** The branch itself is the person's, pushed or not. */
+  const branchLine = (branch: string | null | undefined): string | undefined => (branch ? "Its branch on GitHub stays." : undefined);
+
+  /** On the delete answer itself: what goes with the lane. No chats counted can also mean they couldn't be read. */
+  const goesLine = (lane: CloudLaneEntry): string =>
+    [`Its computer, ${lane.chats > 0 ? `files and ${plural(lane.chats, "saved chat")}` : "files and any saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
 
   /** What a delete would lose, from the work check (no wake for an asleep computer saved at rest). */
   const workBody = (work: CloudLaneWorkState): string => {
@@ -542,9 +547,9 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           action: "delete",
           title: `Delete lane "${lane.name}"`,
           question: `Delete ${lane.name}?`,
-          body: `${lane.chats > 0 ? `Its ${plural(lane.chats, "saved chat")}` : "Its saved chats"}${saved} go for good.${lane.branch ? ` ${BRAND.NAME} doesn't delete its branch ${lane.branch} on GitHub.` : ""}`,
+          body: `${lane.chats > 0 ? `Its ${plural(lane.chats, "saved chat")}` : "Its saved chats"}${saved} go for good. Its computer is already gone.`,
           confirm: "Delete lane",
-          confirmDetail: `Its computer is already gone; nothing of the lane is left in ${BRAND.NAME} after this.`,
+          confirmDetail: branchLine(lane.branch),
           personPlace: PERSON_PLACE,
         });
         const kept = keptIds.has(lane.laneId);
@@ -591,7 +596,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         action: "delete",
         title: `Delete lane "${lane.name}"`,
         question: `Delete ${lane.name}?`,
-        // One line on what goes, then the work check.
+        // The work check. What goes is on the answer.
         body: async () => {
           work = await account.workState({ instanceId, instance });
           // Work not checked (a stopped Mac, a check that failed): what the account saved of the lane, which goes with it.
@@ -600,13 +605,13 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
               ? workLine({ ahead: lane.backup.commits, dirty: lane.backup.files > 0, files: lane.backup.files })
               : "no unpushed commits or changed files"}); that saved copy goes with the lane.`
             : null;
-          return [goesLine(lane.chats), workBody(work), saved].filter(Boolean).join("\n");
+          return [workBody(work), saved].filter(Boolean).join("\n");
         },
         confirm: "Delete lane",
-        confirmDetail: `The lane, its computer, its files and its saved chats go for good.${lane.branch ? ` ${BRAND.NAME} doesn't delete its branch ${lane.branch} on GitHub.` : ""}`,
+        confirmDetail: goesLine(lane),
         alternative: {
           label: "Keep for later",
-          detail: `${BRAND.NAME} pushes its work to GitHub and removes only its computer. The lane and its chats stay; your next message makes a new computer.`,
+          detail: "Pushes its work to GitHub and removes only the computer.",
         },
         // Never answered alone, not even for a computer this chat made: the lane's saved chats go with it.
         personPlace: PERSON_PLACE,
@@ -659,7 +664,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         question: `Keep ${lane.name} for later?`,
         body: `${BRAND.NAME} pushes its work to GitHub, removes its computer, and keeps the lane and its chats.`,
         confirm: "Keep for later",
-        confirmDetail: "Your next message in the lane makes a new computer on the same branch.",
+        confirmDetail: "Your next message there makes a new computer.",
         madeByThisChat: chatSessionId != null && metadata[CLOUD_MADE_BY_CHAT_METADATA] === chatSessionId,
         personPlace: PERSON_PLACE,
       });
@@ -803,7 +808,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     /** Deletes a lane's saved work for good (`ade cloud backups forget <lane id>`). The server refuses it while the lane's computer still has the work. */
     async backup_forget(rawArgs?: unknown) {
       const args = record(rawArgs);
-      const laneId = UUID.exec(text(args, "laneId") ?? "")?.[0]?.toLowerCase() ?? null;
+      const laneId = [UUID, LANELESS_WORK_ID].map((id) => id.exec(text(args, "laneId") ?? "")?.[0]).find(Boolean)?.toLowerCase() ?? null;
       if (!laneId) throw new AdeExpectedError("Pass the lane id (ade cloud backups).", "user");
       const api = requireApi();
       const machineKey = text(args, "machineKey");

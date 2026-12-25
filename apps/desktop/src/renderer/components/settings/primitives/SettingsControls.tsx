@@ -387,6 +387,7 @@ export function SettingsSlider({
   id,
   ariaLabel,
   valueLabel,
+  disabled,
 }: {
   value: number;
   onChange: (value: number) => void;
@@ -396,6 +397,7 @@ export function SettingsSlider({
   id?: string;
   ariaLabel?: string;
   valueLabel?: string;
+  disabled?: boolean;
 }) {
   const fallbackId = useId();
   return (
@@ -408,10 +410,13 @@ export function SettingsSlider({
         max={max}
         step={step}
         value={value}
+        disabled={disabled}
         onChange={(event) => onChange(Number(event.target.value))}
         className="ade-settings-slider"
         style={{
           flex: 1,
+          opacity: disabled ? 0.45 : 1,
+          cursor: disabled ? "not-allowed" : undefined,
           // The filled part of the track, as a percentage for the CSS gradient.
           ["--fill" as string]: `${max > min ? ((value - min) / (max - min)) * 100 : 0}%`,
         } as React.CSSProperties}

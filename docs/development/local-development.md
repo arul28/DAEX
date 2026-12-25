@@ -160,8 +160,13 @@ Rules (`AGENTS.md` and the context skill link here):
   `NO_DEVTOOLS=1` itself.
 - **Stop what you started, brain included.** Stop the dev app's process group
   (the pid `dev-detached.mjs` printed), then confirm its brain exited:
-  `pgrep -fl "<your socket>"`. A full desktop typecheck takes an 8 GB heap; do
-  not run two at once.
+  `pgrep -fl "<your socket>"`.
+- **Run typechecks one at a time on memory-constrained machines.** Desktop
+  and CLI use native TypeScript 7. The runner sets Go's soft memory limit
+  from RAM and swap. Set `GOMEMLIMIT` to override it. The compiler can exceed
+  that target if the project needs more memory. Each app reuses its own
+  `.tsbuildinfo` file in `.ade/cache/`. For a full check, run
+  `npm run typecheck -- --incremental false` in the app directory.
 
 Run from a lane worktree under `.ade/worktrees/`, these commands run that
 lane's code but open the primary checkout's project data by default
@@ -554,7 +559,7 @@ apps/desktop/release-alpha/ADE-Alpha-local.zip
 ```
 
 Beta is not a local build; it is an update track of the normal install
-(Settings > About > Updates), built by `.github/workflows/beta.yml`. To build one
+(Settings > Updates, on the first page), built by `.github/workflows/beta.yml`. To build one
 branch once: `gh workflow run beta.yml -f preview_ref=<branch>`. See
 [Update tracks](../features/onboarding-and-settings/desktop-auto-update.md#update-tracks-stable-and-beta).
 

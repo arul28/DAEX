@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct SettingsPinSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.dismiss) private var dismiss
 
   let preset: PinPreset

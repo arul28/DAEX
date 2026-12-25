@@ -273,7 +273,7 @@ export function SessionLaunchModelControls({
   /** Which models the picker lists, for a launch that does not run on this window's machine (DAEX Cloud). */
   pickerProps?: Pick<
     ModelPickerProps,
-    "availableModelIds" | "constrainToAvailableModelIds" | "skipRuntimeCatalogFilter" | "providerAuthStatus" | "offersAdeFreeModels" | "openCodeAssumed" | "emptyLabel"
+    "availableModelIds" | "constrainToAvailableModelIds" | "skipRuntimeCatalogFilter" | "providerAuthStatus" | "offersAdeFreeModels" | "modelsFromAccount" | "emptyLabel"
   >;
   /** Opens Settings › Providers › Custom from the Custom empty state. */
   onOpenHarnessSettings?: () => void;

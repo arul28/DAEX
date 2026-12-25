@@ -15,7 +15,7 @@ DAEX's `ask_user` and approval-gated built-ins.
 | `apps/desktop/src/main/services/ai/tools/toolDeadline.ts` | Tool budgets and timeouts (`runAdeToolWithDeadline`, the `*_MS` constants). |
 | `apps/desktop/src/main/services/ai/tools/systemPrompt.ts` | `buildCodingAgentSystemPrompt`: the harness prompt; `normalizeToolName`; `PR_ISSUE_TOOL_NAMES`. |
 | `apps/desktop/src/main/services/ai/tools/macDesktopPrompt.ts` | `buildMacDesktopDirective` and the per-OS screen lines. |
-| `apps/desktop/src/main/services/ai/tools/universalTools.ts` | `createUniversalToolSet` (read/edit/write/bash/grep/glob/web/todo/askUser) and shared types (`PermissionMode`, `AskUserToolInput`). No production chat path calls `createUniversalToolSet` today; only the types are used. |
+| `apps/desktop/src/main/services/ai/tools/universalTools.ts` | `createUniversalToolSet` (read/edit/write/grep/glob/web/todo/askUser) and shared types (`PermissionMode`, `AskUserToolInput`). No production chat path calls `createUniversalToolSet` today; only the types are used. |
 | `apps/desktop/src/main/services/chat/piSdkUiBridge.ts` | Pi's `ask_user` (`createPiAskUserTool`), the approval gate (`createPiApprovalGate`), `withPiApproval`. |
 | `apps/desktop/src/shared/cliLaunch.ts` | `piToolsForPermissionMode` (Pi CLI allowlist) and `piSdkToolPolicyForPermissionMode` (Pi chat policy). |
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | `createCtoRuntimeToolMap`, `createCtoAdvertisedToolMap`, `HTTP_MCP_TOOL_SETS`, `buildClaudeSdkMcpServer`, `refreshCodexDynamicTools`, `ensureHttpMcpLeases`, `executeAdeTool`. |
@@ -66,6 +66,10 @@ dropped from the sync wire. Clients read typed fields.
   the worker logs that once. The Pi worker's environment keeps `ProgramFiles`,
   which Pi needs to find Git Bash itself. A Pi CLI in a DAEX terminal gets the
   full environment and has no shell flag, so it picks the same Git Bash.
+- On Windows, a Claude chat gets the same Git Bash in
+  `CLAUDE_CODE_GIT_BASH_PATH`, unless the person set that variable. Claude Code
+  finds Git in Program Files and on `PATH` itself; this adds a Git installed for
+  one user only. Its PowerShell tool stays available.
 - DAEX's `default` mode in Pi means "ask before changing the workspace", not
   read-only.
 - A tool whose factory a Pi build does not export is withheld and reported as

@@ -167,9 +167,6 @@ struct CtoRoutineRow: View {
     .padding(.vertical, 10)
     .frame(minHeight: 56)
     .opacity(pending ? 1 : 0.6)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: running)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: failing)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: off)
     .contentShape(Rectangle())
     .adeContextMenu {
       if pending, canRunNow {
@@ -208,6 +205,9 @@ struct CtoRoutineRow: View {
             .transition(.scale.combined(with: .opacity))
         }
       }
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: running)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: failing)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: off)
       .accessibilityHidden(true)
   }
 
@@ -508,11 +508,7 @@ struct CtoOpenWorkList: View {
 
   /// Whether an ISO time falls on today's local date.
   static func isToday(_ iso: String?) -> Bool {
-    guard let iso, !iso.isEmpty else { return false }
-    let withFraction = ISO8601DateFormatter()
-    withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    guard let date = withFraction.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return false }
-    return Calendar.current.isDateInToday(date)
+    workParsedDate(iso).map { Calendar.current.isDateInToday($0) } ?? false
   }
 
   private func submit() {

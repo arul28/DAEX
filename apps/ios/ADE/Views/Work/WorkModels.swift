@@ -1470,6 +1470,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
     "cloud_disk_grow",
     "cloud_disk_limit",
     "tool_handoff",
+    WorkDevicePickFacts.variant,
   ]
 
   let id: String
@@ -1496,6 +1497,9 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   /// bottom on every progress emit. Stamped by `buildWorkAdeCards` from the
   /// envelope, so the decoders that have no envelope context can leave it.
   var timestamp: String = ""
+  /// Timestamp of the NEWEST envelope carrying this `cardId`, stamped beside
+  /// `timestamp`: when the card last heard from its computer.
+  var lastUpdateAt: String = ""
   /// PR Watch / Ship wake: the exact message ADE sent the agent. The wake is a
   /// `user_message` the user did not write, so it renders as this card with the
   /// text folded underneath. Nil for every ordinary card.
@@ -1505,6 +1509,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   var toolHold: WorkToolHoldFacts? = nil
   /// `apple_phone_link`: the checked link "Open on this iPhone" opens; nil otherwise.
   var phoneLink: WorkApplePhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in this chat; nil otherwise.
+  var devicePick: WorkDevicePickFacts? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1553,9 +1559,11 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       fallbackText: incoming.fallbackText.isEmpty ? fallbackText : incoming.fallbackText,
       turnId: incoming.turnId ?? turnId,
       timestamp: timestamp,
+      lastUpdateAt: lastUpdateAt,
       wakeText: incoming.wakeText ?? wakeText,
       toolHold: incoming.toolHold ?? toolHold,
-      phoneLink: incoming.phoneLink ?? phoneLink
+      phoneLink: incoming.phoneLink ?? phoneLink,
+      devicePick: incoming.devicePick ?? devicePick
     )
   }
 }
@@ -2074,8 +2082,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
     var isOpen: Bool { self == .running || self == .standby }
   }
 
-  let taskId: String
-  let agentId: String?
+  var taskId: String
+  var agentId: String?
   let agentType: String?
   var provider: String? = nil
   let parentToolUseId: String?
@@ -2745,6 +2753,37 @@ func workDecodedProofImage(_ data: Data) -> UIImage? {
   return UIImage(cgImage: image)
 }
 
+func workDecodedProofImageOffMain(_ data: Data) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { workDecodedProofImage(data) }.value
+}
+
+func workProofImageCacheKey(_ artifact: ComputerUseArtifactSummary) -> String {
+  "work-artifact::\(artifact.id)::\(artifact.uri)"
+}
+
+/// The decoded picture if it is still in memory. No disk and no decoding, so a
+/// row may ask for its first frame.
+func workKeptProofImage(_ cacheKey: String) -> UIImage? {
+  ADEImageCache.shared.peek(cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// A picture this phone saved before, read and decoded off the main thread.
+func workSavedProofImage(_ cacheKey: String) async -> UIImage? {
+  await ADEImageCache.shared.decodedImage(for: cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// Saves a proof's bytes and decodes them, off the main thread. Nil, and
+/// nothing saved, when they are not a picture.
+func workStoredProofImage(_ data: Data, cacheKey: String) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { () -> UIImage? in
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) > 0
+    else { return nil }
+    ADEImageCache.shared.store(data, for: cacheKey)
+    return await workSavedProofImage(cacheKey) ?? workDecodedProofImage(data)
+  }.value
+}
+
 /// A fresh temp file for one load of a stored video. Each load gets its own,
 /// so a stale load that deletes its file never deletes the one on screen.
 func workArtifactVideoTempURL(artifactId: String, fileExtension: String) -> URL {
@@ -2875,6 +2914,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageAdeReasonLabel: String? = nil
   /// True on a `status` event while a silent background wake has not produced visible work yet.
   var statusSilentTurn: Bool? = nil
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
   /// True on events emitted during a Lead's quiet background wake.

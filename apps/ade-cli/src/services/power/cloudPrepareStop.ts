@@ -12,7 +12,8 @@
  * not confirmed, because then the server keeps the computer. Before the
  * person's Sleep (`forSleep`) it freezes new work the same way, for a short
  * time: the server counts the lanes' backups for a move with no wake only
- * when no work could start after them (`frozen`).
+ * when no work could start after them (`frozen`). A chat that waits on an open
+ * card keeps it through that sleep: the person answers it after the wake.
  */
 
 import type { CloudBackupSaveSummary } from "../../../../account-directory/src/cloud/contract";
@@ -46,8 +47,11 @@ function prepareConfirmed(result: Pick<CloudPrepareStopResult, "stillRunning" | 
   return result.stillRunning === 0 && result.chatsNotUploaded === 0 && !result.timedOut;
 }
 
-function stillBusy(runtimes: readonly AdeRuntime[]): number {
-  return runtimes.reduce((total, runtime) => total + (runtime.agentChatService?.listBusyFacts?.().length ?? 0), 0);
+/** The chats with work in hand; with `keepCards`, one that waits on an open card is `kept`, not `running`. */
+function busyChats(runtimes: readonly AdeRuntime[], keepCards: boolean): { running: number; kept: number } {
+  const facts = runtimes.flatMap((runtime) => runtime.agentChatService?.listBusyFacts?.() ?? []);
+  const kept = keepCards ? facts.filter((fact) => fact.waitingOnPerson).length : 0;
+  return { running: facts.length - kept, kept };
 }
 
 export async function prepareCloudComputerToStop(args: {
@@ -77,8 +81,12 @@ export async function prepareCloudComputerToStop(args: {
     // Frozen means no work could start after the save: not when the freeze ran out (or was lifted) before the save ended.
     const result = prepared.frozen && !cloudFreezeHolds(args.forDelete ? "delete" : "sleep") ? { ...prepared, frozen: false } : prepared;
     if ((args.forDelete || forSleep) && !result.frozen) lift();
-    // Counted from the answer, so a prepare that ran long still covers the sleep that follows.
-    else if (forSleep) freezeCloudComputerForSleep();
+    // Counted from the answer, so a prepare that ran long still covers the sleep that follows, and one that was
+    // quick doesn't leave its unused time on the freeze: a computer woken again within seconds refuses messages for it.
+    else if (forSleep) {
+      liftCloudSleepFreeze();
+      freezeCloudComputerForSleep();
+    }
     args.logger?.info("cloud.prepare_stop", result);
     return result;
   } catch (error) {
@@ -90,9 +98,13 @@ export async function prepareCloudComputerToStop(args: {
 
 async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): Promise<CloudPrepareStopResult> {
   const deadline = Date.now() + Math.max(1_000, args.timeoutMs);
+  const keepCards = args.forSleep === true;
+  // Noted when a chat is left alone, not read later: its card can be answered while the backups are saved,
+  // and work behind it (a dev server) can go on writing.
+  let keptCard = false;
   const counts: Array<{ chats: number; clis: number }> = args.keepTurns ? [] : await Promise.all(args.runtimes.map(async (runtime) => {
     // Each chat is marked before its stop, so the upload its end starts already reads Stopped.
-    const chats = await runtime.agentChatService?.interruptRunningTurns?.({ onStopping: noteCloudChatStoppedForRest }).catch((error: unknown) => {
+    const chats = await runtime.agentChatService?.interruptRunningTurns?.({ onStopping: noteCloudChatStoppedForRest, ...(keepCards ? { keepWaitingOnPerson: () => { keptCard = true; } } : {}) }).catch((error: unknown) => {
       args.logger?.warn("cloud.prepare_stop_chats_failed", { error: error instanceof Error ? error.message : String(error) });
       return 0;
     }) ?? 0;
@@ -103,11 +115,14 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
 
   // Turns take a moment to wind down and record that they were stopped.
   const waitUntil = deadline - FLUSH_RESERVE_MS;
-  while (!args.keepTurns && stillBusy(args.runtimes) > 0 && Date.now() < waitUntil) {
+  while (!args.keepTurns && busyChats(args.runtimes, keepCards).running > 0 && Date.now() < waitUntil) {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
   // Kept turns run on through the restart by design: they aren't left over.
-  const remaining = args.keepTurns ? 0 : stillBusy(args.runtimes);
+  const busy = busyChats(args.runtimes, keepCards);
+  const remaining = args.keepTurns ? 0 : busy.running;
+  // A turn that didn't stop can open its card only now.
+  if (busy.kept > 0) keptCard = true;
 
   const flushMs = Math.max(2_000, deadline - Date.now());
   const flush = await uploadPendingCloudChats(flushMs).catch((error: unknown) => {
@@ -137,7 +152,8 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
     chatsUploaded: flush.uploaded,
     sessionsSaved: rest.sessions,
     gitSaved: rest.git,
-    backups: rest.backups ?? null,
+    // So the computer sleeps, but its saved work never counts as complete: a move wakes it first.
+    backups: keptCard ? null : rest.backups ?? null,
     frozen: (args.forDelete === true || args.forSleep === true) && prepareConfirmed(counted),
   };
 }

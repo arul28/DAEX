@@ -14,7 +14,7 @@ private let settingsGeneralLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// The page. `ConnectionSettingsView` owns the connection state and the pages
 /// the rows open, and hands them in.
 struct SettingsGeneralPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   let machines: [SettingsMachine]
   let onSignIn: () -> Void
@@ -38,15 +38,37 @@ struct SettingsGeneralPage: View {
   @ObservedObject private var github = GitHubAccountConnection.shared
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
   @Environment(\.openURL) private var openURL
-  @State private var aiStatus: SettingsAiStatus?
-  @State private var aiLoading = false
-  @State private var weekTotals: [Int]?
-  @State private var weekLoading = true
+  /// What this page last read from one computer, kept in `ScreenMemory` so
+  /// its rows open with their values.
+  private struct Known {
+    var scope: String
+    var aiStatus: SettingsAiStatus?
+    var weekTotals: [Int]?
+  }
+
+  /// Read since the page opened. `shown` is what the rows draw.
+  @State private var read: Known?
+  /// Whether each question was answered, with or without a value, since it was
+  /// last asked. Until then a row without a value says it is loading.
+  @State private var aiAnswered = false
+  @State private var weekAnswered = false
+  /// The computer and project the two answers above are for.
+  @State private var answeredScope: String?
   /// The page an attention row opened. Set only for the rows that lead to a
   /// page; an app update opens the store instead.
   @State private var attentionTarget: SettingsAttentionTarget?
 
-  private var connected: Bool { syncService.connectionState == .connected }
+  /// For drawing: a link that only dials again after a return to the app
+  /// keeps the page as it was.
+  private var showsConnected: Bool { syncService.presentedLink.showsLive }
+
+  /// The computer in front's values, never another's.
+  private var shown: Known {
+    let scope = syncService.settingsScope
+    if let read, read.scope == scope { return read }
+    return ScreenMemory.shared.value("settings-general", scope: scope) ?? Known(scope: scope)
+  }
+
   private var primary: SettingsMachine? { machines.first(where: \.isPrimary) }
 
   var body: some View {
@@ -169,13 +191,7 @@ struct SettingsGeneralPage: View {
 
   @ViewBuilder
   private var weekValue: some View {
-    if weekLoading && connected {
-      HStack {
-        ADESkeletonView(width: 76, height: 14)
-      }
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Loading usage…")
-    } else if let weekTotals {
+    if let weekTotals = shown.weekTotals {
       let total = adeUsageCompact(weekTotals.reduce(0, +))
       HStack(spacing: 10) {
         if weekTotals.count >= 2 {
@@ -190,6 +206,10 @@ struct SettingsGeneralPage: View {
       }
       .accessibilityElement(children: .ignore)
       .accessibilityLabel("\(total) tokens")
+    } else if showsConnected && !weekAnswered {
+      ADESkeletonView(width: 76, height: 14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading usage…")
     } else {
       Text("Unavailable")
         .font(.footnote)
@@ -241,13 +261,12 @@ struct SettingsGeneralPage: View {
 
   // MARK: Providers
 
-  private var providerCounts: (detected: Int, signedIn: Int)? { aiStatus?.signInCounts }
+  private var providerCounts: (detected: Int, signedIn: Int)? { shown.aiStatus?.signInCounts }
 
   /// The machine's providers in a few words; nil while the first check runs.
   private var providerSummary: (text: String, tone: ADEKitTone)? {
-    guard connected else { return ("Not connected", .neutral) }
-    if aiLoading && aiStatus == nil { return nil }
-    guard let counts = providerCounts else { return ("Unknown", .neutral) }
+    guard showsConnected else { return ("Not connected", .neutral) }
+    guard let counts = providerCounts else { return aiAnswered ? ("Unknown", .neutral) : nil }
     if counts.detected == 0 { return ("None found", .neutral) }
     let needSignIn = counts.detected - counts.signedIn
     if needSignIn > 0 { return ("\(needSignIn) need\(needSignIn == 1 ? "s" : "") sign-in", .warn) }
@@ -271,7 +290,7 @@ struct SettingsGeneralPage: View {
         target: appUpdateAdvisor.storeURL.map(SettingsAttentionTarget.appUpdate)
       ))
     }
-    if !connected, let primary {
+    if !showsConnected, let primary {
       // The phone can be off this computer and still working, on another of
       // the account's. Saying only "Not connected" there reads as cut off.
       let live = liveOtherMachines
@@ -286,7 +305,7 @@ struct SettingsGeneralPage: View {
         target: .machines
       ))
     }
-    if connected, syncService.hostCompatibilityMode == .limited, let name = primary?.name {
+    if showsConnected, syncService.hostCompatibilityMode == .limited, let name = primary?.name {
       items.append(.init(text: "\(name) runs an older \(Brand.name)", tone: .warn, target: .machines))
     }
     if case .needsReauth = github.state {
@@ -296,7 +315,7 @@ struct SettingsGeneralPage: View {
         target: integrationsPage == nil ? nil : .integrations(anchor: "github")
       ))
     }
-    if let counts = providerCounts, counts.detected > counts.signedIn {
+    if showsConnected, let counts = providerCounts, counts.detected > counts.signedIn {
       let count = counts.detected - counts.signedIn
       items.append(.init(
         text: "\(count) \(count == 1 ? "provider needs" : "providers need") sign-in",
@@ -329,37 +348,55 @@ struct SettingsGeneralPage: View {
 
   /// This week's tokens and the machine's providers, both from the machine the
   /// phone works on. Each is optional: an older machine answers neither.
+  /// A failed read keeps the value of an earlier one.
   private func load() async {
-    // Another machine's numbers never stay up while this one's load.
-    aiStatus = nil
-    weekTotals = nil
-    weekLoading = connected && syncService.supportsRemoteAction("usage.getAdeStats")
-    aiLoading = false
-    guard connected else { return }
-    // Tokens first: they answer at once, the provider check can take 30 s.
-    if weekLoading {
+    let scope = syncService.settingsScope
+    // A link that only dials again after a return to the app keeps its
+    // answers: a row that said "Unavailable" must not go back to loading.
+    if !showsConnected || answeredScope != scope {
+      aiAnswered = false
+      weekAnswered = false
+      answeredScope = scope
+    }
+    guard syncService.connectionState == .connected else { return }
+    // Side by side: the tokens answer at once, the provider check can take 30 s.
+    async let week: Void = loadWeek(scope)
+    async let providers: Void = loadProviders(scope)
+    _ = await (week, providers)
+  }
+
+  private func loadWeek(_ scope: String) async {
+    if syncService.supportsRemoteAction("usage.getAdeStats") {
       do {
         let week = try await syncService.fetchAdeUsageStats(preset: "7d")
-        guard !Task.isCancelled else { return }
-        weekTotals = week.daily.map { $0.totalTokens ?? 0 }
+        keep(scope) { $0.weekTotals = week.daily.map { $0.totalTokens ?? 0 } }
       } catch {
         guard !Task.isCancelled else { return }
         settingsGeneralLog.warning("This week's usage read failed: \(error.localizedDescription, privacy: .public)")
       }
-      weekLoading = false
     }
+    if !Task.isCancelled { weekAnswered = true }
+  }
+
+  private func loadProviders(_ scope: String) async {
     if syncService.supportsRemoteAction("ai.getStatus") {
-      aiLoading = true
       do {
         let status = try await syncService.fetchAiSettingsStatus()
-        guard !Task.isCancelled else { return }
-        aiStatus = status
+        keep(scope) { $0.aiStatus = status }
       } catch {
         guard !Task.isCancelled else { return }
         settingsGeneralLog.warning("Provider status read failed: \(error.localizedDescription, privacy: .public)")
       }
-      aiLoading = false
     }
+    if !Task.isCancelled { aiAnswered = true }
+  }
+
+  private func keep(_ scope: String, _ change: (inout Known) -> Void) {
+    guard !Task.isCancelled, syncService.settingsScope == scope else { return }
+    var next = shown
+    change(&next)
+    read = next
+    ScreenMemory.shared.store(next, "settings-general", scope: scope)
   }
 }
 

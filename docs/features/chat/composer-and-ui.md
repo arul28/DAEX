@@ -165,7 +165,7 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
   branch pattern's custom `{variables}`, typed or filled by **Auto-fill**,
   which runs `agentChat.resolveBranchVars` on the lane's machine). An agent
   variable left empty stays the lane agent's to fill. The dialog's quiet
-  **Change naming pattern…** link closes it and opens Settings › Lanes › New
+  **Change naming pattern…** link closes it and opens Settings › Lanes & pull requests › New
   lanes › Branch names (`lanes-git.new-lane-branch-pattern`).
 - Shelf chrome is `.ade-chat-launch-shelf` in `renderer/index.css`. Keep its
   margin and padding in that CSS rule (Tailwind arbitrary values with CSS vars
@@ -700,11 +700,14 @@ it.
   ids `opencode/ade-free/<alias>`), free because their chats show sponsored
   ads, on any plan. They come from the account (`CloudAccountState.freeModels`),
   not the machine, so every machine, DAEX Cloud and the web list them under
-  **DAEX Free Models** with the **Ad-supported** badge while `available`.
+  **DAEX Free Models** with the **Ad-supported** badge while `available`:
+  on the picker's Free page and in Search, Favorites and Recents, never on
+  the OpenCode page, which keeps OpenCode's own free models.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
-  composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
-  the chat's machine. Outside the US, Canada, the UK and Australia they are not listed.
+  composer, a parallel set, Cursor Cloud, the CTO or an Upstream chat. They
+  run in OpenCode on the chat's machine. Outside the US, Canada, the UK and
+  Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
     isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
@@ -749,7 +752,7 @@ it.
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
-  `openCodeAssumed`, so the tab's machine is never probed, and the sign-in
+  `modelsFromAccount`, so the tab's machine is never probed, and the sign-in
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
@@ -790,8 +793,10 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
    switches between engines when the preferred engine is unavailable.
 
 - Shown when "Voice button in chats" is on, either DAEX Voice or Codex is ready,
-  and the composer is not a grid tile, parallel launch, resting Cloud Scout, or
-  hosted web client.
+  and the composer is not a grid tile or parallel launch. A grid tile does show
+  the call its chat is already on. The hosted web client also needs a computer
+  that supports calls. Calling a sleeping Cloud Scout wakes it first
+  (`scoutCallWake.ts`).
 - Voice chat actions (`startCodexRealtime`, `stopCodexRealtime`,
   `getCodexRealtimeState`, `startGeminiVoice`, `executeGeminiVoiceTool`,
   `syncGeminiVoiceState`, `stopGeminiVoice`) are `ADE_ACTION_USER_ONLY` and
@@ -811,15 +816,40 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
   isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
-- Connection-owned sync heartbeats, 30-second idle hangup (paused only while
-  following a turn started during the call, with a 10-minute silent ceiling),
-  and OS sleep/screen-lock hangup (`powerMonitor` → `IPC.voiceSystemSuspend`)
-  stay attached across tab/pane switches (`retainedInWindowCalls`).
+- Connection-owned loops (`voiceCallConnection.ts`) stay attached across
+  tab/pane switches (`retainedInWindowCalls`). A call ends:
+  - after 30 seconds of real silence. Quiet speech, the voice speaking, a
+    running lookup, a followed turn and a reconnect hold it off; a muted
+    microphone with nothing else running does not (unmuting resets it). One soft
+    tone marks the last 10 seconds.
+  - after 10 minutes, always (`VOICE_CALL_LIMIT_MS`). At 9 minutes the voice
+    says so, and the call bar counts "Ends in 42s" in place of the time. A brain
+    that sends `limitMs` warns and ends the call itself; the client only backs
+    it up 5 seconds later. For an older brain the client does both (on ChatGPT
+    the bar alone warns). It is a normal end (`ceiling_timeout`).
+  - when the chat's computer stays unreachable (20 seconds DAEX, 15 Codex) or
+    the microphone is unplugged. A shorter drop shows "Reconnecting", on the web
+    too: the audio does not go through that computer.
+  - on OS sleep, screen lock, sign-out or an account change
+    (`IPC.voiceSystemSuspend`; on the web only sign-out). Each call and each
+    start listens for itself, with the pin of the account that pays for it.
+- While the call bar is off screen (another page, tab or project, a chat hidden
+  behind another), the top bar and a pop-out's header show the call:
+  name, time, Mute, End (`VoiceCallPill.tsx`, fed by `useLiveVoiceCall`). The
+  bar reports its own visibility, so a mounted but hidden chat counts as off
+  screen. The name goes back to the chat or Scout.
+- `navigate_ui` runs in the chat's own project and beside the chat, which comes
+  on screen first (`executeVoiceUiAction`). What did not open goes back to the
+  voice as an error, never as "done". A Scout's call opens only web pages, a
+  call on the web opens none, and a pop-out opens files, pull requests and lanes
+  in the main window but no tools.
 - A finished session leaves a `system_notice` `status: "voice_session"`
   (`VoiceSessionCard`) summarizing duration, lookups, handoffs, end reason, and
   expandable transcript.
-- One live call at a time per window; starting a new call cleanly ends any
-  parked call on another chat.
+- One live call at a time per window. A second one asks first ("You're on a call
+  with Ada. End it and call Bob?"), from a button or a link
+  (`confirmVoiceCallSwitch`). It ends the other one only once it is ready, so a
+  failed start costs nothing.
 
 ## Chips
 
@@ -1102,6 +1132,11 @@ what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
   navigation after its own first load.
 - **The real thing it names:** a color code becomes a swatch, a model or its
   maker that provider's logo, a known tool its own logo. Nothing is guessed.
+  Where every choice is something to do (Delete, Keep, Retry), each wears its
+  action's icon.
+- **On the iPhone** a tap on one answer sends it, except where there is more to
+  do first: several questions or picks, a preview to look at, or a choice that
+  deletes. There a tap marks and **Send** sends, as always on desktop.
 - **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
   `recommended` and shown as "Claude's pick".
 

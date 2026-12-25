@@ -398,6 +398,12 @@ export type AppControlObservationArgs = AppControlSessionTargetArgs & {
   includeElementMap?: boolean;
   includeDiagnostics?: boolean;
   maxElements?: number | null;
+  /**
+   * A look that must not disturb the agent's own observations: nothing is
+   * saved, so there is no file, no element handle and no element map, and no
+   * older observation is pruned. `dataUrl` is a JPEG.
+   */
+  ephemeral?: boolean;
 };
 
 export type AppControlObservationCleanup = {

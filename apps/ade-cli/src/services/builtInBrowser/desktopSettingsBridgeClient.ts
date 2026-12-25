@@ -1,7 +1,8 @@
-import { DesktopSettingsDisconnected, type DesktopAppSettingsPort, type DesktopAppSettingValue } from "../../../../desktop/src/shared/desktopAppSettings";
+import { DesktopSettingsDisconnected, DesktopSettingUnknown, type DesktopAppSettingsPort, type DesktopAppSettingValue } from "../../../../desktop/src/shared/desktopAppSettings";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { resolveDesktopGlobalStatePath } from "../runtime/updatePolicyStore";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
+import { JsonRpcErrorCode } from "../../jsonrpc";
 import { JsonRpcResponseError, RpcRequestTimeoutError } from "../../lib/jsonRpcClient";
 import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
 
@@ -17,6 +18,7 @@ export function createDesktopSettingsBridgeClient(args: { socketPath: string }):
     try {
       return await connection.request<T>(`${DESKTOP_SETTINGS_BRIDGE_PREFIX}${method}`, params, TIMEOUT_MS);
     } catch (error) {
+      if (error instanceof JsonRpcResponseError && error.rpcCode === JsonRpcErrorCode.methodNotFound) throw new DesktopSettingUnknown(error.message);
       // Anything but the app's own answer means no app is there to ask.
       if (error instanceof JsonRpcResponseError || error instanceof RpcRequestTimeoutError) throw new AdeExpectedError(error.message, "environment");
       throw new DesktopSettingsDisconnected();
