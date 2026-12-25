@@ -280,17 +280,18 @@ export function SettingsNumber({
     const next = parse(draft);
     if (next != null && next !== value) onChange(next);
   };
+  const decimalText = commitOnBlur && step < 1;
   return (
     <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
       <input
         id={id}
-        type="number"
-        inputMode="numeric"
+        type={decimalText ? "text" : "number"}
+        inputMode={step < 1 ? "decimal" : "numeric"}
         aria-label={ariaLabel}
         value={draft ?? String(value)}
-        min={min}
-        max={max}
-        step={step}
+        min={decimalText ? undefined : min}
+        max={decimalText ? undefined : max}
+        step={decimalText ? undefined : step}
         disabled={disabled}
         onChange={(event) => {
           if (commitOnBlur) {

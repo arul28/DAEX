@@ -7,6 +7,20 @@
 .ade-lead { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .ade-lead[data-beside="true"] { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; align-items: center; }
 
+/* Gentle top scrim over the sky backdrop so page headers and muted descriptions keep >= 4.5:1 contrast. */
+.ade-settings-sky[data-picture]::after,
+.ade-settings-sky:not([data-picture])::after {
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--color-bg) 75%, transparent) 0%, color-mix(in srgb, var(--color-bg) 42%, transparent) 44%, transparent 100%),
+    radial-gradient(70% 120% at 82% -10%, color-mix(in oklab, var(--page-tone) 30%, transparent), transparent 72%);
+}
+[data-theme="light"] .ade-settings-sky[data-picture]::after,
+[data-theme="light"] .ade-settings-sky:not([data-picture])::after {
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--color-bg) 75%, transparent) 0%, color-mix(in srgb, var(--color-bg) 44%, transparent) 46%, transparent 100%),
+    radial-gradient(70% 120% at 82% -10%, color-mix(in oklab, var(--page-tone) 26%, transparent), transparent 72%);
+}
+
 /* One card with a window onto the sky on its left. */
 .ade-lead[data-window="true"] {
   display: grid;
@@ -16,7 +30,7 @@
   padding: 8px;
   border: 1px solid var(--kit-panel-edge);
   border-radius: calc(var(--radius-lg) + 4px);
-  background: color-mix(in srgb, var(--color-card) 82%, transparent);
+  background: color-mix(in srgb, var(--color-card) 88%, transparent);
 }
 .ade-lead[data-window="true"] > .ade-sky-window { min-height: 124px; }
 .ade-lead[data-window="true"] .ade-lead-text { padding: 12px 10px 12px 20px; }
@@ -34,7 +48,7 @@
   color: var(--color-fg);
   overflow-wrap: anywhere;
 }
-.ade-lead-sub { margin-top: 3px; font-size: 13px; line-height: 1.45; color: var(--kit-text-3); }
+.ade-lead-sub { margin-top: 3px; font-size: 13px; line-height: 1.45; color: var(--kit-text-2); }
 .ade-lead-action { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: wrap; }
 
 /* A picture that needs its own ground. */
@@ -47,7 +61,7 @@
 }
 
 .ade-more { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.ade-more-title { margin: 0 2px; font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--kit-text-3); }
+.ade-more-title { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--kit-text-3); }
 .ade-more-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 24px; }
 .ade-more-aside { display: flex; align-items: center; gap: 8px; flex: none; }
 .ade-more-note { font-size: 12px; color: var(--kit-text-3); }
@@ -96,7 +110,7 @@
 .ade-more-row > .ade-ap-rowcard { border: 0; }
 
 /* On a page with this shape every group heading is as quiet as "More". */
-:is(.ade-settings-stack, .ade-mx) :is(.ade-ap-head h2, .ade-mx-group-title) { margin: 0 2px; font-size: 12.5px; font-weight: 500; line-height: 18px; letter-spacing: 0; color: var(--kit-text-3); text-transform: none; font-family: inherit; }
+:is(.ade-settings-stack, .ade-mx) :is(.ade-ap-head h2, .ade-mx-group-title) { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 18px; letter-spacing: 0; color: var(--kit-text-3); text-transform: none; font-family: inherit; }
 .ade-settings-stack .ade-ap-section { gap: 8px; }
 
 @container (max-width: 640px) {

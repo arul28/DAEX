@@ -224,6 +224,7 @@ struct LaneMachineChip: Equatable {
 /// The machine of every lane in a list that spans machines, by lane id.
 struct LaneMachineChips: Equatable {
   var focused: LaneMachineChip?
+  var focusedMachineKey: String?
   var byMachineKey: [String: LaneMachineChip] = [:]
   /// By lane id: the first shown row of each computer that is dialed again.
   var reconnectNotes: [String: LaneReconnectNote] = [:]
@@ -233,8 +234,9 @@ struct LaneMachineChips: Equatable {
   /// Nil when the list shows one machine only.
   func chip(forLaneId laneId: String) -> LaneMachineChip? {
     guard !byMachineKey.isEmpty else { return nil }
-    if let remote = workParseRemoteLaneId(laneId) { return byMachineKey[remote.machineKey] }
-    return focused
+    guard let remote = workParseRemoteLaneId(laneId) else { return focused }
+    // Another checkout on the open computer is on that computer too.
+    return byMachineKey[remote.machineKey] ?? (remote.machineKey == focusedMachineKey ? focused : nil)
   }
 }
 

@@ -65,15 +65,47 @@ export function caretChordIsClaimed(target: EventTarget | null): boolean {
  * bridge) run first; they check this and stand aside, so pressing ⌥⌘3 to
  * record it does not also run Quick slot 3.
  */
-let keyCaptureDepth = 0;
+export interface KeyCaptureOptions {
+  /** Called if another shortcut recorder starts while this one is active. */
+  onCancel?: () => void;
+  /** Ask Electron to stop intercepting menu shortcuts (Cmd+W, Cmd+Q, etc.) while recording. */
+  ignoreMenuShortcuts?: boolean;
+}
 
-export function beginKeyCapture(): () => void {
+let keyCaptureDepth = 0;
+let ignoreMenuDepth = 0;
+let activeCaptureOwner: { cancel?: () => void } | null = null;
+
+function setIgnoreMenuShortcuts(ignore: boolean): void {
+  const menu = typeof window !== "undefined" ? window.ade?.app?.setIgnoreMenuShortcuts : undefined;
+  void menu?.(ignore)?.catch?.(() => {});
+}
+
+export function beginKeyCapture(options: KeyCaptureOptions = {}): () => void {
+  const previous = activeCaptureOwner;
+  const owner: { cancel?: () => void } = { cancel: options.onCancel };
+  activeCaptureOwner = owner;
   keyCaptureDepth += 1;
+  const ignoreMenu = options.ignoreMenuShortcuts === true;
+  if (ignoreMenu) {
+    ignoreMenuDepth += 1;
+    if (ignoreMenuDepth === 1) setIgnoreMenuShortcuts(true);
+  }
+  // Cancel any earlier recorder after raising depths so native menu shortcuts
+  // stay ignored across the handoff without a false->true flicker.
+  if (previous && previous !== owner) {
+    previous.cancel?.();
+  }
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
+    if (activeCaptureOwner === owner) activeCaptureOwner = null;
     keyCaptureDepth = Math.max(0, keyCaptureDepth - 1);
+    if (ignoreMenu) {
+      ignoreMenuDepth = Math.max(0, ignoreMenuDepth - 1);
+      if (ignoreMenuDepth === 0) setIgnoreMenuShortcuts(false);
+    }
   };
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowClockwise, Check, Minus, X } from "@phosphor-icons/react";
+import { ArrowCircleUp, ArrowClockwise, Check, Minus, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type {
   AndroidEmulatorStatus,
@@ -74,7 +74,9 @@ export function AndroidDevicesSection() {
 
   useEffect(() => {
     setStatus(null);
+    setError(null);
     void read();
+    return () => { readSeq.current += 1; };
   }, [read, pinKey]);
 
   useEffect(() => {
@@ -109,7 +111,9 @@ export function AndroidDevicesSection() {
 
 /* ── SDK setup & details ─────────────────────────────────────────────── */
 
-function SdkStatusGlyph({ ok }: { ok: ChecklistRow["ok"] }) {
+type SetupChecklistRow = ChecklistRow & { outdated?: boolean };
+
+function SdkStatusGlyph({ ok, outdated }: { ok: ChecklistRow["ok"]; outdated?: boolean }) {
   if (ok === "working") {
     return (
       <span className="ade-dev-sdk-icon" data-state="working" aria-label="Installing">
@@ -128,6 +132,18 @@ function SdkStatusGlyph({ ok }: { ok: ChecklistRow["ok"] }) {
     return (
       <span className="ade-dev-sdk-icon" data-state="unknown" aria-label="Not checked yet">
         <Minus size={13} weight="bold" />
+      </span>
+    );
+  }
+  if (outdated) {
+    return (
+      <span
+        className="ade-dev-sdk-icon"
+        data-state="outdated"
+        aria-label="Update available"
+        style={{ color: "var(--kit-warn)" }}
+      >
+        <ArrowCircleUp size={13} weight="bold" />
       </span>
     );
   }
@@ -171,7 +187,11 @@ function AndroidSdkPageBody({
   };
   const setup = useAndroidSdkSetup(pin, "settings");
   const { plan, install } = setup;
+  const pinKey = pin?.key ?? null;
   const [reviewing, setReviewing] = useState(false);
+  useEffect(() => {
+    setReviewing(false);
+  }, [pinKey]);
   const running = install.state === "running";
 
   // Refresh the page status once when a running install finishes, including after a remount.
@@ -213,6 +233,17 @@ function AndroidSdkPageBody({
     && !noSpace
     && install.state !== "failed",
   );
+  // Keep a found SDK folded under More while its setup plan is still loading so ready machines never flash and jump.
+  const checkingReadySdk = Boolean(
+    sdk.found
+    && !plan
+    && setup.loading
+    && !setup.error
+    && accelUsable
+    && !running
+    && install.state !== "failed",
+  );
+  const foldSdkIntoMore = sdkReady || checkingReadySdk;
 
   const queue = running ? parts.filter((part) => part.missing) : [];
   const partOk = (part: AndroidSdkSetupPart): ChecklistRow["ok"] => {
@@ -221,7 +252,7 @@ function AndroidSdkPageBody({
     return at < install.partIndex ? true : at === install.partIndex ? "working" : false;
   };
 
-  const rows: ChecklistRow[] = [
+  const rows: SetupChecklistRow[] = [
     accelerationRow(sdk, plan),
     {
       id: "sdk",
@@ -231,14 +262,18 @@ function AndroidSdkPageBody({
       detail: null,
     },
     ...(plan && !plan.repositoryError
-      ? required.map((part) => ({
-          id: part.id,
-          label: part.label,
-          ok: partOk(part),
-          value: partValue(part),
-          size: partOk(part) === true ? null : partSize(part),
-          detail: null,
-        }))
+      ? required.map((part) => {
+          const ok = partOk(part);
+          return {
+            id: part.id,
+            label: part.label,
+            ok,
+            outdated: ok === false && Boolean(part.installedVersion),
+            value: partValue(part),
+            size: ok === true ? null : partSize(part),
+            detail: null,
+          };
+        })
       : statusRows(sdk)),
   ];
 
@@ -276,7 +311,9 @@ function AndroidSdkPageBody({
     : hostUnsupported
       ? "Android emulator isn't supported here"
       : sdk.found && plan && !requiredMissing
-        ? "Android SDK is ready"
+        ? !accelUsable
+          ? "Emulator acceleration is off"
+          : "Android SDK is ready"
         : !plan && setup.loading
           ? "Checking Android SDK…"
           : (setup.error || plan?.repositoryError)
@@ -316,78 +353,99 @@ function AndroidSdkPageBody({
             data-android-setup-row={row.id}
             data-android-setup-ok={row.ok === null ? "unknown" : row.ok === "working" ? "working" : row.ok ? "true" : "false"}
             className="ade-ap-rowcard"
+            style={{ alignItems: "flex-start", gap: 10 }}
           >
-            <div style={{ minWidth: 0, flex: "1 1 200px" }}>
-              <div className="ade-ap-rowtitle">
-                <span className="ade-dev-sdk-row-title">
-                  <SdkStatusGlyph ok={row.ok} />
-                  <span>{row.label}</span>
+            <span style={{ display: "inline-flex", alignItems: "center", height: 20, flex: "none" }}>
+              <SdkStatusGlyph ok={row.ok} outdated={row.outdated} />
+            </span>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "baseline",
+                justifyContent: "space-between",
+                gap: "4px 16px",
+                flex: "1 1 0%",
+                minWidth: 0,
+              }}
+            >
+              <div style={{ minWidth: 0, flex: "0 1 auto" }}>
+                <div className="ade-ap-rowtitle" style={{ lineHeight: "20px" }}>{row.label}</div>
+                {row.detail ? <div className="ade-ap-rowhint">{row.detail}</div> : null}
+              </div>
+              <div className="ade-ap-rowcontrol" style={{ minWidth: 0, maxWidth: "100%", flex: "0 1 auto" }}>
+                <span className="ade-dev-sdk-meta" style={{ justifyContent: "flex-start", lineHeight: "20px" }}>
+                  <span className="ade-dev-sdk-value" data-emphasis={row.ok === false || row.ok === "working" ? "true" : undefined} title={row.value}>
+                    {row.value}
+                  </span>
+                  {row.size ? <span className="ade-dev-sdk-size">{row.size}</span> : null}
+                  {row.id === "acceleration" && row.ok === false ? (
+                    <a href={ACCEL_HELP_URL} target="_blank" rel="noreferrer" className="ade-dev-sdk-link">
+                      How to fix
+                    </a>
+                  ) : null}
                 </span>
               </div>
-              {row.detail ? <div className="ade-ap-rowhint">{row.detail}</div> : null}
-            </div>
-            <div className="ade-ap-rowcontrol">
-              <span className="ade-dev-sdk-meta">
-                <span className="ade-dev-sdk-value" data-emphasis={row.ok === false || row.ok === "working" ? "true" : undefined} title={row.value}>
-                  {row.value}
-                </span>
-                {row.size ? <span className="ade-dev-sdk-size">{row.size}</span> : null}
-                {row.id === "acceleration" && row.ok === false ? (
-                  <a href={ACCEL_HELP_URL} target="_blank" rel="noreferrer" className="ade-dev-sdk-link">
-                    How to fix
-                  </a>
-                ) : null}
-              </span>
             </div>
           </div>
         ))}
         {cli ? (
-          <div data-android-setup-row="android-cli" className="ade-ap-rowcard">
-            <div style={{ minWidth: 0, flex: "1 1 200px" }}>
-              <div className="ade-ap-rowtitle">
-                <span className="ade-dev-sdk-row-title">
-                  {cli.installedVersion ? (
-                    <SdkStatusGlyph ok={true} />
-                  ) : (
-                    <SdkStatusGlyph ok={null} />
-                  )}
-                  <span>Android CLI</span>
-                </span>
-              </div>
-              {!cli.installedVersion && cli.detail ? (
-                <div className="ade-ap-rowhint">
-                  {cli.detail}
-                  {cli.downloadBytes > 0 ? ` · ${formatAndroidBytes(cli.downloadBytes)}` : ""}
-                </div>
-              ) : null}
-            </div>
-            <div className="ade-ap-rowcontrol" style={{ display: "flex", alignItems: "center", gap: 8, flex: "none" }}>
+          <div data-android-setup-row="android-cli" className="ade-ap-rowcard" style={{ alignItems: "flex-start", gap: 10 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", height: 20, flex: "none" }}>
               {cli.installedVersion ? (
-                <span className="ade-dev-sdk-meta">
-                  <span className="ade-dev-sdk-value">{cli.installedVersion}</span>
-                </span>
+                <SdkStatusGlyph ok={true} />
               ) : (
-                <>
-                  {sdkReady && setup.includeAndroidCli && canInstall ? (
-                    <button
-                      type="button"
-                      className="ade-modern-btn"
-                      data-size="sm"
-                      data-tone="primary"
-                      disabled={setup.starting}
-                      onClick={() => setReviewing(true)}
-                    >
-                      Install CLI
-                    </button>
-                  ) : null}
-                  <SettingsToggle
-                    label="Also install the Android CLI"
-                    checked={setup.includeAndroidCli}
-                    disabled={running || cli.downloadBytes === 0}
-                    onChange={setup.setIncludeAndroidCli}
-                  />
-                </>
+                <SdkStatusGlyph ok={null} />
               )}
+            </span>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "6px 16px",
+                flex: "1 1 0%",
+                minWidth: 0,
+              }}
+            >
+              <div style={{ minWidth: 0, flex: "1 1 180px" }}>
+                <div className="ade-ap-rowtitle" style={{ lineHeight: "20px" }}>Android CLI</div>
+                {!cli.installedVersion && cli.detail ? (
+                  <div className="ade-ap-rowhint">
+                    {cli.detail}
+                    {cli.downloadBytes > 0 ? ` · ${formatAndroidBytes(cli.downloadBytes)}` : ""}
+                  </div>
+                ) : null}
+              </div>
+              <div className="ade-ap-rowcontrol" style={{ display: "flex", alignItems: "center", gap: 8, flex: "none" }}>
+                {cli.installedVersion ? (
+                  <span className="ade-dev-sdk-meta" style={{ justifyContent: "flex-start", lineHeight: "20px" }}>
+                    <span className="ade-dev-sdk-value">{cli.installedVersion}</span>
+                  </span>
+                ) : (
+                  <>
+                    {sdkReady && setup.includeAndroidCli && canInstall ? (
+                      <button
+                        type="button"
+                        className="ade-modern-btn"
+                        data-size="sm"
+                        data-tone="primary"
+                        disabled={setup.starting}
+                        onClick={() => setReviewing(true)}
+                      >
+                        Install CLI
+                      </button>
+                    ) : null}
+                    <SettingsToggle
+                      label="Also install the Android CLI"
+                      checked={setup.includeAndroidCli}
+                      disabled={running || cli.downloadBytes === 0}
+                      onChange={setup.setIncludeAndroidCli}
+                    />
+                  </>
+                )}
+              </div>
             </div>
           </div>
         ) : null}
@@ -563,6 +621,19 @@ function AndroidSdkPageBody({
           ) : null}
         </SettingsLead>
 
+        {statusError ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "android-sdk-status-error",
+              tone: "warning",
+              title: "Could not refresh the Android SDK",
+              detail: statusError.sentence,
+              error: statusError.detail ?? undefined,
+              actions: [{ label: "Retry", onClick: onRefresh }],
+            }}
+          />
+        ) : null}
         {setup.error ? (
           <Banner
             layout="inline"
@@ -651,7 +722,7 @@ function AndroidSdkPageBody({
       </div>
       )}
 
-      {status && !sdkReady ? (
+      {status && !foldSdkIntoMore ? (
         <ModernSection group="Android devices" title="What the emulator needs">
           {checklistContent}
         </ModernSection>
@@ -659,10 +730,15 @@ function AndroidSdkPageBody({
 
       <AndroidEmulatorsSection />
 
-      {status && sdkReady ? (
+      {status && foldSdkIntoMore ? (
         <SettingsMore>
-          <SettingsMoreRow title="SDK components and folders" value={moreSummary || undefined}>
-            {checklistContent}
+          <SettingsMoreRow
+            title="SDK components and folders"
+            value={checkingReadySdk ? "Checking…" : moreSummary || undefined}
+          >
+            {checkingReadySdk ? (
+              <p className="ade-modern-muted">Checking SDK components on {machineLabel}…</p>
+            ) : checklistContent}
           </SettingsMoreRow>
         </SettingsMore>
       ) : null}

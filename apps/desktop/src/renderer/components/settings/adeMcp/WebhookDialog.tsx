@@ -35,7 +35,11 @@ export function WebhookDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; reportable: boolean } | null>(null);
   const urlRef = useRef<HTMLInputElement | null>(null);
-  const keepingSavedSecret = Boolean(existing?.hasSecret && url.trim() === existing.url);
+  const keepingSavedSecret = Boolean(
+    existing?.hasSecret
+    && url.trim() === existing.url
+    && authMode === existing.authMode,
+  );
 
   const submit = async () => {
     if (busy) return;

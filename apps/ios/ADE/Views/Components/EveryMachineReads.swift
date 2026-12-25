@@ -7,20 +7,24 @@ import SwiftUI
 
 // MARK: - Machines
 
-/// One machine's copy of the open project, for a list read from every machine.
-/// `projectId`/`rootPath` are nil for the focused machine (the default route).
-/// For another machine they are its machine-marked project, so every call for
-/// one of its rows goes over that machine's own link.
+/// One copy of the open project, for a list read from every machine: a machine
+/// with several checkouts of it has one entry each.
+/// `projectId`/`rootPath` are nil for the open project (the default route).
+/// For another copy they are its machine-marked project, so every call for
+/// one of its rows goes over that machine's own link, to that checkout.
 struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
   let id: String
-  let name: String
+  private(set) var name: String
   let projectId: String?
   let rootPath: String?
+  /// The machine it is on. Nil for the open project.
+  var machineKey: String? = nil
 
+  /// The open project, not another copy of it.
   var isFocused: Bool { id.isEmpty }
 
-  /// The focused machine while the phone is connected to it, then every live
-  /// machine with a copy of the open repository, from the same source as the
+  /// The open project and the focused machine's other checkouts while the phone
+  /// is connected to it, then every checkout on each live machine with a copy of the open repository, from the same source as the
   /// Lanes tab's other-machine rows. A machine that is not live (offline, or an
   /// ADE Cloud computer that is asleep) is left out, so reading the list never
   /// wakes it. One whose link is only dialed again after a return to the app
@@ -31,22 +35,41 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
     if sync.presentedLink.showsLive {
       machines.append(ProjectCopyMachine(id: "", name: sync.focusedMachineDisplayName, projectId: nil, rootPath: nil))
     }
-    for repo in sync.listedRemoteReposForActiveProject() where sync.machineFleet?.isLive(repo.machineKey) == true {
-      machines.append(ProjectCopyMachine(
-        id: repo.machineKey,
-        name: repo.machineName,
-        projectId: repo.markedProjectId,
-        rootPath: repo.rootPath
-      ))
+    var named = Set([sync.focusedMachineKey].compactMap { $0 })
+    let others = sync.presentedLink.showsLive ? sync.focusedMachineOtherCheckouts() : []
+    let remote = sync.listedRemoteReposForActiveProject().filter { sync.machineFleet?.isLive($0.machineKey) == true }
+    for repo in others + remote {
+      var copy = ProjectCopyMachine(repo: repo)
+      // A machine's second checkout says which folder it is.
+      if !named.insert(repo.machineKey).inserted, let root = repo.rootPath {
+        copy.name += " (\(root.split(separator: "/").suffix(2).joined(separator: "/")))"
+      }
+      machines.append(copy)
     }
     return machines
+  }
+
+  init(id: String, name: String, projectId: String?, rootPath: String?, machineKey: String? = nil) {
+    self.id = id
+    self.name = name
+    self.projectId = projectId
+    self.rootPath = rootPath
+    self.machineKey = machineKey
+  }
+
+  /// One checkout other than the open project.
+  init(repo: WorkRemoteMachineRepo) {
+    self.init(
+      id: repo.id, name: repo.machineName, projectId: repo.markedProjectId, rootPath: repo.rootPath,
+      machineKey: repo.machineKey
+    )
   }
 
   /// A lane id the phone can navigate to and route by: another machine's
   /// lanes carry their machine (`workRemoteLaneId`).
   func navigationLaneId(_ laneId: String) -> String {
-    guard !isFocused, !isWorkRemoteLaneId(laneId) else { return laneId }
-    return workRemoteLaneId(machineKey: id, laneId: laneId)
+    guard let machineKey, !isWorkRemoteLaneId(laneId) else { return laneId }
+    return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
   }
 }
 

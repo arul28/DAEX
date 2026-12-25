@@ -738,11 +738,21 @@ export function createLaneShareHostService(options: {
       const stored = options.store.get(grantId);
       const keptEndsAt = endsAt !== undefined ? endsAt : stored ? stored.rights.limits.endsAt ?? null : asked.limits.endsAt;
       const rights = { ...asked, limits: { ...asked.limits, endsAt: keptEndsAt } };
+      // Another clone of the repository on this computer can hold the lane, and
+      // the guest is enforced there: rights stored here change nothing. Older
+      // versions stored such rights, so a stored record is checked too.
+      const refuseLaneOfAnotherClone = (laneId: string): void => {
+        if (options.store.laneState(laneId) === "missing") {
+          throw new LaneShareHostError("not_found", "That lane isn't in this project.");
+        }
+      };
+      if (stored) refuseLaneOfAnotherClone(stored.laneId);
       let record = stored ? options.store.updateRights(grantId, rights) : null;
       if (!record) {
         // "Needs rights": a live grant of this machine that holds no rights here.
         const grant = await givenGrant(grantId);
         if (!grant) throw new LaneShareHostError("not_found", "This computer has no live lane share with that id.");
+        refuseLaneOfAnotherClone(grant.laneId);
         record = options.store.put({ grantId, laneId: grant.laneId, receiverEmail: grant.receiverEmail, rights });
       }
       if (typeof args.endsWhenPrMerges === "boolean") options.store.setEndsOnPrMerge(grantId, args.endsWhenPrMerges);

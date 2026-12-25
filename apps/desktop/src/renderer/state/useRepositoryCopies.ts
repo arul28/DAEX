@@ -42,7 +42,7 @@ import { isWebClientMode } from "../lib/webClientMode";
 import { adeCloudMachineLabel, adeCloudLaneComputerForMachine, useAdeCloudLaneComputers } from "./adeCloudLaneIndex";
 import { useAdeCloudEnabled } from "./cloudAccess";
 import { useStableBinding } from "./laneMachineRouting";
-import { readThisComputerCatalog, useThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
+import { readThisComputerCatalog, useLiveThisComputerCatalog, useThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { useRemoteConnectionSnapshot } from "./projectMachines";
 import { readWebAccountMachineKeys, subscribeWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { readThisMachineKey, thisMachineKeyNow, useAccountProjectList } from "./accountProjectListStore";
@@ -90,6 +90,7 @@ function useThisComputer(active: boolean): ThisComputer | null {
   const web = isWebClientMode();
   const [machineKey, setMachineKey] = useState<string | null>(thisMachineKeyNow());
   const [localProjects, setLocalProjects] = useState<readonly RecentProjectSummary[]>(NO_RECENTS);
+  useLiveThisComputerCatalog(active);
 
   useEffect(() => {
     if (!active || web) return undefined;
@@ -100,7 +101,6 @@ function useThisComputer(active: boolean): ThisComputer | null {
       void readThisMachineKey().then((key) => {
         if (!cancelled && key) setMachineKey(key);
       });
-      readThisComputerCatalog();
       if (typeof listRecent !== "function") return;
       const readId = ++latestRead;
       void listRecent().then(
@@ -121,7 +121,9 @@ function useThisComputer(active: boolean): ThisComputer | null {
     // A clone on this computer just finished: its copy is new to the recents,
     // and a tab on ADE Cloud moves to it (`useAdeCloudTabFollowsCopy`).
     const unsubscribeReady = subscribeCopyJobReady((job) => {
-      if (job.machine.targetId == null) read();
+      if (job.machine.targetId != null) return;
+      void readThisComputerCatalog(job);
+      read();
     });
     return () => {
       cancelled = true;
@@ -206,9 +208,9 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
   const givenKey = given?.machineKey ?? null;
   const desktop = active && !isWebClientMode();
   // Given recents that change (an open, a forget, a remove) change the
-  // catalog too; the own path reads it with the recents.
+  // catalog too; the own path keeps it live (`useThisComputer`).
   useEffect(() => {
-    if (desktop && hasGiven) readThisComputerCatalog();
+    if (desktop && hasGiven) void readThisComputerCatalog(givenRecents);
   }, [desktop, givenRecents, hasGiven]);
   const catalog = useThisComputerCatalog(desktop);
   const accountProjects = list.state === "ready" ? list.projects : null;

@@ -280,7 +280,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var routedRemoteMachineKey: String?
   var remoteChatMachineKey: String?
   var isRemoteMachineChat: Bool
-  var isRemoteMachineChatOfOpenProject: Bool
+  var isOtherCheckoutChatOfOpenProject: Bool
   var chatMachineName: String?
   var threadKey: ChatThreadKey?
   var botChatActive: Bool
@@ -362,12 +362,13 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       ownerIsActive: isActiveProjectForContext
     )
     let isRemoteOnlyChat = isCrossProject || personalChat
-    let isRemoteMachineChatOfOpenProject: Bool = {
-      guard isRemoteMachineChat, let context = chatContext, let machineKey = context.machineKey,
-            let repo = syncService.remoteLaneRepo(machineKey: machineKey) else { return false }
-      if repo.projectId == context.projectId { return true }
-      guard let root = context.projectRootPath, !root.isEmpty else { return false }
-      return root == repo.rootPath
+    let isOtherCheckoutChatOfOpenProject: Bool = {
+      guard isCrossProject, let context = chatContext, let machineKey = context.machineKey ?? focusedMachineKey else { return false }
+      return syncService.isCheckoutOfActiveProject(
+        machineKey: machineKey,
+        projectId: context.projectId,
+        rootPath: context.projectRootPath
+      )
     }()
     let threadKey = syncService.chatThreadKey(for: sessionId)
     let savedCloudCopyAccountKey = threadKey.flatMap { syncService.savedCloudChatAccountKey(forThreadKey: $0) }
@@ -410,8 +411,14 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let trimmedLaneId = rawLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     let shareLaneId: String? = {
       guard !personalChat, showsLaneActions, !trimmedLaneId.isEmpty else { return nil }
-      if isRemoteOnlyChat && !isRemoteMachineChatOfOpenProject { return nil }
-      let remoteKey = remoteChatMachineKey ?? (isRemoteMachineChat ? chatContext?.machineKey : nil)
+      if isRemoteOnlyChat && !isOtherCheckoutChatOfOpenProject { return nil }
+      let remoteKey = workChatLaneMachineKey(
+        registered: remoteChatMachineKey,
+        context: chatContext,
+        isRemoteMachineChat: isRemoteMachineChat,
+        isOtherCheckout: isOtherCheckoutChatOfOpenProject,
+        focusedMachineKey: focusedMachineKey
+      )
       if let remoteKey {
         if let tagged = workParseRemoteLaneId(trimmedLaneId) {
           return tagged.machineKey == remoteKey ? trimmedLaneId : nil
@@ -511,7 +518,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       routedRemoteMachineKey: routedRemoteMachineKey,
       remoteChatMachineKey: remoteChatMachineKey,
       isRemoteMachineChat: isRemoteMachineChat,
-      isRemoteMachineChatOfOpenProject: isRemoteMachineChatOfOpenProject,
+      isOtherCheckoutChatOfOpenProject: isOtherCheckoutChatOfOpenProject,
       chatMachineName: syncService.chatMachineName(sessionId: sessionId),
       threadKey: threadKey,
       botChatActive: syncService.botChatId(for: sessionId) != nil,
@@ -710,8 +717,13 @@ struct WorkSessionDestinationOpening {
     let laneId = workChatHeaderLaneId(
       session: session,
       lanes: lanes,
-      remoteMachineKey: inputs.remoteChatMachineKey
-        ?? (inputs.isRemoteMachineChat ? chatContext?.machineKey : nil)
+      machineKey: workChatLaneMachineKey(
+        registered: inputs.remoteChatMachineKey,
+        context: chatContext,
+        isRemoteMachineChat: inputs.isRemoteMachineChat,
+        isOtherCheckout: inputs.isOtherCheckoutChatOfOpenProject,
+        focusedMachineKey: inputs.focusedMachineKey
+      )
     ).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return }
     if let kept: WorkChatLanePrMemory = ScreenMemory.shared.value(
@@ -722,7 +734,7 @@ struct WorkSessionDestinationOpening {
       return
     }
     // The open project's repo only: its saved list says nothing about another.
-    guard !personalChat, !isRemoteOnly || inputs.isRemoteMachineChatOfOpenProject,
+    guard !personalChat, !isRemoteOnly || inputs.isOtherCheckoutChatOfOpenProject,
           let lane = lanes.first(where: { $0.id == laneId }),
           let tag = workChatResolveLanePr(
             lane: lane,
@@ -738,15 +750,34 @@ struct WorkSessionDestinationOpening {
   }
 }
 
-/// The lane a chat's header acts on, as an id of the machine that has the chat.
+/// The lane a chat's header acts on, as an id of the checkout that has the chat.
+/// `machineKey` is `workChatLaneMachineKey`: that lane keeps its own id, since
+/// `lanes` can hold a lane of the open project with the same name.
 func workChatHeaderLaneId(
   session: TerminalSessionSummary,
   lanes: [LaneSummary],
-  remoteMachineKey: String?
+  machineKey: String?
 ) -> String {
-  let resolved = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
-  guard let remoteMachineKey, !resolved.isEmpty, workParseRemoteLaneId(resolved) == nil else { return resolved }
-  return workRemoteLaneId(machineKey: remoteMachineKey, laneId: resolved)
+  guard let machineKey, !session.laneId.isEmpty else {
+    return resolvedWorkNavigationLaneId(for: session, lanes: lanes)
+  }
+  guard workParseRemoteLaneId(session.laneId) == nil else { return session.laneId }
+  return workRemoteLaneId(machineKey: machineKey, laneId: session.laneId)
+}
+
+/// The machine a chat's lane id names: another machine's, or the focused one's
+/// for a chat of its other checkout of the open project. Nil for a chat of the
+/// open project, whose lane ids are plain.
+private func workChatLaneMachineKey(
+  registered: String?,
+  context: WorkChatCrossProjectContext?,
+  isRemoteMachineChat: Bool,
+  isOtherCheckout: Bool,
+  focusedMachineKey: String?
+) -> String? {
+  if let registered { return registered }
+  if isRemoteMachineChat { return context?.machineKey }
+  return isOtherCheckout ? focusedMachineKey : nil
 }
 
 /// Non-observed throttle timestamp box so updating background refresh watermarks
@@ -1092,6 +1123,7 @@ struct WorkSessionDestinationContent: View {
       parentId: sessionId,
       sessions: combined,
       chatSummaries: scopedSummaries,
+      focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     )
     if mergedChatChildRoster != next {
@@ -1976,15 +2008,24 @@ struct WorkSessionDestinationContent: View {
     return workChatHeaderLaneId(
       session: session,
       lanes: lanes,
-      remoteMachineKey: syncService.remoteChatMachineKey(sessionId: session.id)
-        ?? (isRemoteMachineChat ? chatContext?.machineKey : nil)
+      machineKey: laneMachineKey(sessionId: session.id)
     )
   }
 
-  /// True when this chat shares the active project's repo (either on the focused
-  /// machine or on another paired machine holding a checkout of the same repo).
+  private func laneMachineKey(sessionId: String) -> String? {
+    workChatLaneMachineKey(
+      registered: syncService.remoteChatMachineKey(sessionId: sessionId),
+      context: chatContext,
+      isRemoteMachineChat: isRemoteMachineChat,
+      isOtherCheckout: isOtherCheckoutChatOfOpenProject,
+      focusedMachineKey: syncService.focusedMachineKey
+    )
+  }
+
+  /// True when this chat shares the active project's repo: in the open project,
+  /// or in another checkout of it on this or another paired machine.
   var sharesActiveProjectRepo: Bool {
-    !personalChat && (!isRemoteOnlyChat || isRemoteMachineChatOfOpenProject)
+    !personalChat && (!isRemoteOnlyChat || isOtherCheckoutChatOfOpenProject)
   }
 
   var headerMenuPrLookupKey: String {
@@ -1994,7 +2035,7 @@ struct WorkSessionDestinationContent: View {
     // refreshes it mid-task, which would otherwise cancel and double-fire the
     // RPC on cold open. Reactive updates from external PRs-tab refreshes are
     // handled directly via `.onChange(of: syncService.laneGithubPrItems)`.
-    return "\(laneId)|\(laneBranch)|\(hostReachable)|\(syncService.connectionState == .connected)|\(isRemoteMachineChatOfOpenProject)|\(liveTurnActiveHint == true)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)|\(syncInputs.cloudLanePrsRevision)"
+    return "\(laneId)|\(laneBranch)|\(hostReachable)|\(syncService.connectionState == .connected)|\(isOtherCheckoutChatOfOpenProject)|\(liveTurnActiveHint == true)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)|\(syncInputs.cloudLanePrsRevision)"
   }
 
   /// The lane whose sharing the header shows: a lane-backed session of the
@@ -2003,14 +2044,12 @@ struct WorkSessionDestinationContent: View {
   /// the open project; a quick look into another project never does.
   var chatLaneShareLaneId: String? {
     guard !personalChat, showsLaneActions, let current = session ?? initialSession else { return nil }
-    if isRemoteOnlyChat && !isRemoteMachineChatOfOpenProject { return nil }
+    if isRemoteOnlyChat && !isOtherCheckoutChatOfOpenProject { return nil }
     let laneId = current.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return nil }
-    // A chat another machine serves: its lane is that machine's, never a
-    // lane of the focused machine with the same id or name.
-    let remoteMachineKey = syncService.remoteChatMachineKey(sessionId: current.id)
-      ?? (isRemoteMachineChat ? chatContext?.machineKey : nil)
-    if let machineKey = remoteMachineKey {
+    // A chat of another checkout: its lane is that checkout's, never a lane of
+    // the open project with the same id or name.
+    if let machineKey = laneMachineKey(sessionId: current.id) {
       if let tagged = workParseRemoteLaneId(laneId) {
         return tagged.machineKey == machineKey ? laneId : nil
       }
@@ -2019,14 +2058,16 @@ struct WorkSessionDestinationContent: View {
     return laneId
   }
 
-  /// A chat on another machine in that machine's copy of the open project
-  /// (the Lanes and Work rows of another machine), not another project.
-  var isRemoteMachineChatOfOpenProject: Bool {
-    guard isRemoteMachineChat, let context = chatContext, let machineKey = context.machineKey,
-          let repo = syncService.remoteLaneRepo(machineKey: machineKey) else { return false }
-    if repo.projectId == context.projectId { return true }
-    guard let root = context.projectRootPath, !root.isEmpty else { return false }
-    return root == repo.rootPath
+  /// A chat in another checkout of the open project (another machine's, or
+  /// another folder on this one), not a chat of another project.
+  var isOtherCheckoutChatOfOpenProject: Bool {
+    guard isCrossProject, let context = chatContext,
+          let machineKey = context.machineKey ?? syncService.focusedMachineKey else { return false }
+    return syncService.isCheckoutOfActiveProject(
+      machineKey: machineKey,
+      projectId: context.projectId,
+      rootPath: context.projectRootPath
+    )
   }
 
   /// The chat's lane for the ⋯ menu's "Share lane…" (the main checkout too),
@@ -2063,7 +2104,9 @@ struct WorkSessionDestinationContent: View {
 
   /// True when this chat can use Work Tools (Unified Tools Drawer, LiveStage
   /// streams, and device source switching). Disabled for personal chats, side
-  /// chats, and read-only cross-project chats on the active host.
+  /// chats, and read-only cross-project chats on the active host. That includes
+  /// the focused machine's other checkout, until its live streams are proven to
+  /// run on the focused link for a project other than the open one.
   var canUseWorkTools: Bool {
     !personalChat && sideChatParentSessionId == nil && (!isCrossProject || isRemoteMachineChat)
   }
@@ -3807,7 +3850,7 @@ struct WorkSessionDestinationContent: View {
 
   private func lookUpHeaderMenuPr() async {
     guard !personalChat,
-          !isRemoteOnlyChat || isRemoteMachineChat
+          !isRemoteOnlyChat || isRemoteMachineChat || isOtherCheckoutChatOfOpenProject
     else { return }
     guard resolvesLanePr else { return }
     await resolveLaneOpenPr(for: headerMenuLaneId)
@@ -5708,9 +5751,7 @@ struct WorkSessionDestinationContent: View {
       sessionId: childId,
       preferredMachineKey: registeredRemoteMachineKey ?? syncService.remoteMachineChat(sessionId: sessionId)?.machineKey
     ) {
-      laneId = location.machineKey == syncService.focusedMachineKey
-        ? location.chat.laneId
-        : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
+      laneId = syncService.navigationLaneId(of: location)
     } else if !isRemoteMachineChat,
               syncService.remoteMachineChat(sessionId: sessionId) == nil,
               syncService.remoteMachineChat(sessionId: childId) == nil {

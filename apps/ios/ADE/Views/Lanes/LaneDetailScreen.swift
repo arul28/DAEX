@@ -802,22 +802,36 @@ private struct LaneDetailContent: View, Equatable {
 
   // MARK: - New lane with these changes
 
-  /// The lanes of this lane's machine (namespaced ids for another machine):
+  /// The lanes of this lane's checkout (namespaced ids for another machine):
   /// the new lane goes there, and this lane is where the changes are copied from.
   private var sameMachineLanes: [LaneSummary] {
     let machineKey = workParseRemoteLaneId(laneId)?.machineKey
     var lanes = allLaneSnapshots.map(\.lane).filter { workParseRemoteLaneId($0.id)?.machineKey == machineKey }
+    if let machineKey, let checkout = sync.remoteLaneRepo(laneId: laneId) {
+      let checkouts = (sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject())
+        .filter { $0.machineKey == machineKey }
+      // A machine with one checkout has no other one to leave out.
+      if checkouts.count > 1 {
+        lanes = lanes.filter { lane in
+          let holder = workCheckout(
+            holdingLane: workParseRemoteLaneId(lane.id)?.laneId ?? lane.id,
+            in: checkouts,
+            answeredBy: SyncLaneCheckouts.shared.projectId(laneId: lane.id)
+          )
+          return (holder ?? checkouts.first)?.id == checkout.id
+        }
+      }
+    }
     if !lanes.contains(where: { $0.id == laneId }) {
       lanes.append(currentSnapshot.lane)
     }
     return lanes
   }
 
-  /// Where `lanes.create` goes: nil for the focused machine, else this lane's
-  /// machine's checkout of the project.
+  /// Where `lanes.create` goes: nil for the open project, else this lane's
+  /// own checkout.
   private var newLaneTarget: LaneCreateTarget? {
-    guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
-          let repo = sync.remoteLaneRepo(machineKey: machineKey) else { return nil }
+    guard let repo = sync.remoteLaneRepo(laneId: laneId) else { return nil }
     return LaneCreateTarget(projectId: repo.markedProjectId, rootPath: repo.rootPath)
   }
 
