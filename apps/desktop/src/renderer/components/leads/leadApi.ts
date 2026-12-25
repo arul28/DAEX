@@ -487,6 +487,8 @@ export type LeadCrewSummary = {
   activeThreads: readonly TerminalSessionSummary[];
   /** The first child chat that waits for the person. */
   waitingThread: TerminalSessionSummary | null;
+  /** How many child chats wait for the person. */
+  waitingThreadCount: number;
   needsYou: boolean;
   /** Something failed and nobody works on: a crew at work outranks an old failure. */
   hasFailed: boolean;
@@ -517,12 +519,14 @@ export function summarizeLeadCrew(
 
   const activeThreads: TerminalSessionSummary[] = [];
   let waitingThread: TerminalSessionSummary | null = null;
+  let waitingThreadCount = 0;
   let anyFailed = phase === "failed";
   for (const child of children) {
     const input = canonicalInputFromSummary(child, nowMs);
     const childPhase = sessionCanonicalUiState(input).phase;
     if (childPhase === "needs_you" || sessionNeedsYou(input)) {
       waitingThread ??= child;
+      waitingThreadCount += 1;
       continue;
     }
     if (childPhase === "failed") anyFailed = true;
@@ -546,6 +550,7 @@ export function summarizeLeadCrew(
     totalCrewCount: children.length,
     activeThreads,
     waitingThread,
+    waitingThreadCount,
     needsYou,
     hasFailed,
     isDone: !atWork && !needsYou && !hasFailed && !isWaiting

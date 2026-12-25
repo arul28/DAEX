@@ -3669,10 +3669,13 @@ struct WorkLeadWorkingFooter: View {
   let seed: String
   /// What goes on, or the title of the thread that needs the person.
   let status: String
-  let needsYou: Bool
+  /// How many threads need the person; `status` names the first.
+  let waitingCount: Int
+  let hint: String
   var onOpen: (() -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The line on screen. Quick tool calls would swap it several times a
   /// second, so each one stays at least `holdSeconds`.
   @State private var held: (line: String, at: Date)?
@@ -3680,7 +3683,9 @@ struct WorkLeadWorkingFooter: View {
   private static let holdSeconds: TimeInterval = 1.5
 
   private var line: String { needsYou ? status : held?.line ?? status }
-  private var spoken: String { needsYou ? "\(status) needs you" : line }
+  private var needsYou: Bool { waitingCount > 0 }
+  private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
+  private var spoken: String { needsYou ? "\(status) \(ask)" : line }
 
   var body: some View {
     Button {
@@ -3693,28 +3698,36 @@ struct WorkLeadWorkingFooter: View {
           appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
           size: 30
         )
-        HStack(spacing: 4) {
+        HStack(alignment: .lastTextBaseline, spacing: 4) {
           Text(line)
             .truncationMode(.tail)
             .contentTransition(.opacity)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
+            // The phone has no tooltip, so large text gets a second line.
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            .multilineTextAlignment(.leading)
           if needsYou {
             // Never clipped: it is what asks the person to act.
-            Text("needs you").fixedSize()
+            Text(ask)
+              .foregroundStyle(ADEColor.activityText(for: .amber))
+              .fixedSize()
           }
         }
-          .font(.footnote.weight(.medium))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
       }
       .padding(.leading, 4)
       .padding(.trailing, 14)
       .padding(.vertical, 3)
       .workChatGlass(in: Capsule(style: .continuous))
-      .contentShape(Capsule(style: .continuous))
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .allowsHitTesting(onOpen != nil)
+    // The 44 pt tap area reaches into the gaps above and below, not the layout.
+    .padding(.vertical, -4)
+    .dynamicTypeSize(...workComposerMaxDynamicType)
     .frame(maxWidth: .infinity, alignment: .leading)
     .task(id: needsYou ? nil : status) {
       guard !needsYou else { held = nil; return }
@@ -3725,7 +3738,10 @@ struct WorkLeadWorkingFooter: View {
       if held?.line != status { held = (status, Date()) }
     }
     .accessibilityLabel(spoken)
-    .accessibilityHint(needsYou ? "Opens the thread" : "")
+    .accessibilityHint(onOpen == nil ? "" : hint)
+    .onChange(of: needsYou ? spoken : nil, initial: true) { _, request in
+      if let request { AccessibilityNotification.Announcement(request).post() }
+    }
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

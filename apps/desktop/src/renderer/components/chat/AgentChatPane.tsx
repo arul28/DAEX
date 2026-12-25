@@ -26445,6 +26445,7 @@ function AgentChatPaneContent({
     lead: chatLead,
     activeCrewCount: chatLeadCrewCount,
     waitingThread: chatLeadWaitingThread,
+    waitingThreadCount: chatLeadWaitingThreadCount,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
     onlyThreadNote: chatLeadOnlyThreadNote,
   } = chatLeadStatus;
@@ -26466,6 +26467,7 @@ function AgentChatPaneContent({
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
+          others: chatLeadWaitingThreadCount - 1,
           onOpen: () => {
             const targetBinding = chatLeadWaitingThreadBinding
               ?? Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
@@ -26476,7 +26478,7 @@ function AgentChatPaneContent({
         }
       : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;

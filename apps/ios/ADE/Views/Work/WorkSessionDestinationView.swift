@@ -3796,7 +3796,7 @@ struct WorkSessionDestinationContent: View {
         guard !column.wrappedValue.isRemoteOnlyChat else { return }
         column.wrappedValue.refreshLiveLeadChildren()
         guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else {
-          column.wrappedValue.refreshLeadStatusNoteFromLocalStore()
+          column.wrappedValue.refreshLeadFieldsFromLocalStore()
           return
         }
         Task { await column.wrappedValue.refreshSessionRowFromLocalStore() }
@@ -4689,6 +4689,7 @@ struct WorkSessionDestinationContent: View {
     actions.onBackgroundCommand = backgroundCommandAction
     actions.onSelectSubagent = { snapshot in await handleSubagentSelection(snapshot) }
     actions.onOpenRemoteSpawnedChat = { spawn in openRemoteSpawnedChat(spawn) }
+    actions.onOpenLeadThread = { snapshot in openLeadThread(snapshot) }
     actions.onOpenSubagentDetail = { snapshot in await openSubagentDetail(snapshot) }
     actions.childChatTitle = { childId in childChatTitle(childId) }
     actions.onApproveRequest = approveRequest
@@ -4870,7 +4871,6 @@ struct WorkSessionDestinationContent: View {
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
     chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
-    chatView.onOpenLeadThread = openLeadThread
     chatView.leadPromotion = leadPromotion
     chatView.canPageOlderHistoryWhileOffline = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     chatView.livePillStore = livePillStore
@@ -5469,15 +5469,19 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
-  /// A Lead's status line lands a moment after its turn ends, inside the idle
-  /// wait between row reads, and nothing may change after it.
+  /// A Lead's status line, look or role can change inside the idle wait
+  /// between row reads, and nothing may change after it.
   @MainActor
-  func refreshLeadStatusNoteFromLocalStore() {
-    guard var row = session, row.lead != nil,
-          let stored = syncService.localSession(id: sessionId), stored.statusNote != row.statusNote
+  func refreshLeadFieldsFromLocalStore() {
+    guard var row = session ?? initialSession, let stored = syncService.localSession(id: sessionId),
+          row.lead != nil || stored.lead != nil,
+          stored.lead != row.lead || stored.statusNote != row.statusNote
     else { return }
+    let leadChanged = stored.lead != row.lead
+    row.lead = stored.lead
     row.statusNote = stored.statusNote
     session = row
+    if leadChanged { refreshLiveLeadChildren() }
   }
 
   /// After a chat action: summary, session row and proof artifacts. The
@@ -5497,6 +5501,7 @@ struct WorkSessionDestinationContent: View {
         )
         followRemoteRosterLead(snapshot)
         followRemoteRosterStatusNote()
+        refreshLiveLeadChildren()
       }
     } else if let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
       session = refreshedSession

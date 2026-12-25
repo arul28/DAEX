@@ -4187,7 +4187,8 @@ struct WorkChatInfoDetailsSheet: View {
     var earlier: [WorkSubagentSnapshot] = []
     var clearedCount = 0
     for item in items {
-      if pinned.contains(item.taskId) {
+      // A thread that asks again comes back after a Clear.
+      if pinned.contains(item.taskId) || item.needsInput {
         active.append(item)
       } else if cleared.contains(item.taskId) {
         clearedCount += 1
@@ -4241,10 +4242,10 @@ struct WorkChatInfoDetailsSheet: View {
     let backgroundPartition = partitionScheduled(backgroundItems, section: "background", isEarlier: workBackgroundItemIsEarlier)
     let schedulePartition = partitionScheduled(scheduleItems, section: "schedule", isEarlier: workScheduleItemIsEarlier)
     let visibleSubagents = capped(subagentPartition.active, cap: subagentsCap, showAll: showAllSections.contains("subagents")) {
-      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+      $0.needsInput || $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleManaged = capped(managedPartition.active, cap: subagentsCap, showAll: showAllSections.contains("managing")) {
-      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+      $0.needsInput || $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleBackground = capped(backgroundPartition.active, cap: backgroundCap, showAll: showAllSections.contains("background")) {
       $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"

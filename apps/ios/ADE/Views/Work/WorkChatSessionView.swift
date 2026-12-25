@@ -1120,6 +1120,8 @@ final class WorkChatSessionActions {
   var onBackgroundCommand: (@MainActor (String) async -> Void)?
   var onSelectSubagent: (@MainActor (WorkSubagentSnapshot) async -> Void)?
   var onOpenRemoteSpawnedChat: (@MainActor (CtoRemoteSpawn) -> Void)?
+  /// Opens a Lead's child chat, or Chat Info on it when the phone can't route to it.
+  var onOpenLeadThread: (@MainActor (WorkSubagentSnapshot) -> Void)?
   var onOpenSubagentDetail: (@MainActor (WorkSubagentSnapshot) async -> Void)?
   var childChatTitle: (@MainActor (String) -> String?)?
   var onApproveRequest: @MainActor (String, AgentChatApprovalDecision, String?) async -> Void
@@ -1624,8 +1626,6 @@ struct WorkChatSessionView: View, Equatable {
   var leadConfig: SessionLeadConfig? = nil
   /// The Lead's own status line, for its footer.
   var leadStatusNote: String? = nil
-  /// Opens a Lead's child chat, or Chat Info on it when the phone can't route to it.
-  var onOpenLeadThread: ((WorkSubagentSnapshot) -> Void)? = nil
   /// Set when this chat runs enough threads to be offered to become a Lead.
   var leadPromotion: WorkLeadPromotionOffer? = nil
   /// True when older transcript history can be paged from the account server
@@ -3797,9 +3797,9 @@ struct WorkChatSessionView: View, Equatable {
     return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput }
   }
 
-  /// A child chat of the Lead that waits for the person.
-  private var leadWaitingThread: WorkSubagentSnapshot? {
-    subagentSnapshots.first { $0.needsInput && workChatInfoChildSessionId($0) != nil }
+  /// The Lead's child chats that wait for the person.
+  private var leadWaitingThreads: [WorkSubagentSnapshot] {
+    subagentSnapshots.filter { $0.needsInput && workChatInfoChildSessionId($0) != nil }
   }
 
   /// One quiet line above the composer while the Lead or its crew works. Not
@@ -3807,29 +3807,33 @@ struct WorkChatSessionView: View, Equatable {
   @ViewBuilder
   private var leadWorkingFooter: some View {
     if let leadConfig, !pendingInputs.contains(where: \.blocksComposer) {
-      let waiting = leadWaitingThread
-      if let status = waiting.map({ ctoClipWords(workSubagentMeaningfulName($0), max: 42) }) ?? workLeadStatusLine(
+      let waiting = leadWaitingThreads
+      if let status = waiting.first.map(workSubagentMeaningfulName) ?? workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
         step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
         statusNote: leadStatusNote,
         crew: leadActiveCrew
       ) {
+        let tap = leadFooterTap(waiting: waiting)
         WorkLeadWorkingFooter(
           lead: leadConfig,
           seed: session.id,
           status: status,
-          needsYou: waiting != nil,
-          onOpen: leadFooterAction(waiting: waiting)
+          waitingCount: waiting.count,
+          hint: tap.hint,
+          onOpen: tap.action
         )
         .transition(.opacity)
       }
     }
   }
 
-  private func leadFooterAction(waiting: WorkSubagentSnapshot?) -> (() -> Void)? {
-    if let waiting { return { onOpenLeadThread?(waiting) } }
-    if isStreamingTurn, turnToolActivity.active != nil { return { toolActivitySheet = .active } }
-    return onOpenChatInfo
+  private func leadFooterTap(waiting: [WorkSubagentSnapshot]) -> (hint: String, action: (() -> Void)?) {
+    if waiting.count == 1 { return ("Opens the thread", { actions.onOpenLeadThread?(waiting[0]) }) }
+    if waiting.isEmpty, isStreamingTurn, turnToolActivity.active != nil {
+      return ("Shows the steps", { toolActivitySheet = .active })
+    }
+    return ("Opens Chat Info", onOpenChatInfo)
   }
 
   /// No turn runs yet, but a message DAEX Cloud holds is on its way (the
