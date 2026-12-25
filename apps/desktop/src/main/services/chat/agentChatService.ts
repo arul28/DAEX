@@ -65677,6 +65677,12 @@ export function createAgentChatService(args: {
     }
   }
 
+  const isCrossMachineMovedCopy = (id: string): boolean => {
+    const move = readCrossMachineMove(id)?.record;
+    // `unknown`: the other machine may hold the chat. A failed or undone move left it here.
+    return move?.state === "unknown" || crossMachineMoveHoldsDelivery(move);
+  };
+
   /** Deleting a chat deletes its subagents (`chatDeleteCascade.ts`). */
   const deleteCascade = createChatDeleteCascade({
     candidatesOf: (parentSessionId) => {
@@ -65692,12 +65698,8 @@ export function createAgentChatService(args: {
       // The chat's own state decides; the index only names candidates.
       return isChatToolType(row?.toolType) ? managed?.session ?? readPersistedState(id) : row;
     },
-    isWorkOfItsOwn: (id) => {
-      if (sessionIdentityKeyNow(id)) return true;
-      const move = readCrossMachineMove(id)?.record;
-      // `unknown`: the other machine may hold the chat. A failed or undone move left it here.
-      return move?.state === "unknown" || crossMachineMoveHoldsDelivery(move);
-    },
+    isWorkOfItsOwn: (id) => Boolean(sessionIdentityKeyNow(id)) || isCrossMachineMovedCopy(id),
+    shouldCancelProvisioningOnOwnDelete: (id) => Boolean(sessionIdentityKeyNow(id)) && !isCrossMachineMovedCopy(id),
     exists: (id) => Boolean(sessionService.get(id)),
     indexLineage: () => ensureSpawnLineageIndexed(
       { sessionService, agentChatService: { readSpawnLineage }, logger },
@@ -65716,6 +65718,7 @@ export function createAgentChatService(args: {
     },
     awaitStep: (id, step, work, timeoutMs) => awaitDeleteStep(id, step, work, timeoutMs),
     deleteSubagentsElsewhere: (ids) => getExternalParentRouter()?.deleteSubagentsElsewhere?.(ids),
+    cancelProvisioningForDeletedParents: (ids) => getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(ids),
     logger,
   });
 
@@ -67534,6 +67537,19 @@ export function createAgentChatService(args: {
   const MAX_EXTERNAL_CARDS_SHOWN_COLD = 256;
   const coldShownCardKey = (parentSessionId: string, mirroredId: string): string => `${parentSessionId}\0${mirroredId}`;
 
+  const rememberExternalCardShownCold = (
+    parentSessionId: string,
+    mirroredId: string,
+    entry: ExternalMirroredChildCard,
+  ): void => {
+    const coldKey = coldShownCardKey(parentSessionId, mirroredId);
+    externalCardsShownCold.delete(coldKey);
+    externalCardsShownCold.set(coldKey, entry);
+    while (externalCardsShownCold.size > MAX_EXTERNAL_CARDS_SHOWN_COLD) {
+      externalCardsShownCold.delete(externalCardsShownCold.keys().next().value!);
+    }
+  };
+
   /** Forgets an external card this parent shows; null when it shows none by that id. */
   const takeExternalMirroredCard = (parentSessionId: string, mirroredId: string): ExternalMirroredChildCard | null => {
     const coldKey = coldShownCardKey(parentSessionId, mirroredId);
@@ -67656,6 +67672,12 @@ export function createAgentChatService(args: {
     if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
   };
 
+  /** Same for a cold coordinator (Lead or Scout/CTO not loaded in memory yet). */
+  const mirroredCardsChangedCold = (parentSessionId: string): void => {
+    scheduleColdBotStatus(parentSessionId);
+    sessionService.notifyChanged?.(parentSessionId);
+  };
+
   const buildMirroredChildCardRequest = (
     child: ManagedChatSession,
     request: PendingInputRequest,
@@ -67692,7 +67714,7 @@ export function createAgentChatService(args: {
     }
     if (isColdCoordinatorMirrorParent(trimmedParentId, sessionService.get(trimmedParentId))) {
       closeMirroredCard(trimmedParentId, mirroredChildCardItemId(childSessionId, childItemId), outcome);
-      sessionService.notifyChanged?.(trimmedParentId);
+      mirroredCardsChangedCold(trimmedParentId);
       return;
     }
     if (
@@ -67749,7 +67771,7 @@ export function createAgentChatService(args: {
     if (isColdCoordinatorMirrorParent(parentId, sessionService.get(parentId))) {
       trackMirroredChildCardId(child.session.id, parentId, childItemId);
       openMirroredCard(parentId, mirroredId, descriptor, mirroredRequest);
-      sessionService.notifyChanged?.(parentId);
+      mirroredCardsChangedCold(parentId);
       return;
     }
     if (
@@ -67919,7 +67941,7 @@ export function createAgentChatService(args: {
     takeExternalMirroredCardsOf(parentSessionId);
   };
 
-  /** Receives a mirrored child card (or its resolution) from a child in another local scope. Returns true when accepted by a live coordinator mirror parent or when clearing a cached card. */
+  /** Receives a mirrored child card (or its resolution) from a child in another local scope or machine. Returns true when accepted by a live or cold coordinator mirror parent or when clearing a cached card. */
   const receiveExternalChildPendingInput = (event: ExternalChildPendingInputEvent): boolean => {
     const parentSessionId = event.parentSessionId.trim();
     const mirroredId = mirroredChildCardItemId(event.childSessionId, event.childItemId);
@@ -67935,19 +67957,34 @@ export function createAgentChatService(args: {
         ...(sanitizedAnswers ? { answers: sanitizedAnswers } : {}),
       });
       if (parent) mirroredCardsChanged(parent);
-      else if (getSessionLead(parentSessionId)) sessionService.notifyChanged?.(parentSessionId);
+      else if (isColdCoordinatorMirrorParent(parentSessionId, sessionService.get(parentSessionId))) {
+        mirroredCardsChangedCold(parentSessionId);
+      }
       return true;
     }
-    if (!isCoordinatorMirrorParent(parent)) return false;
-    externalMirroredChildCards.set(mirroredId, {
-      parentSessionId: parent.session.id,
+    if (parent) {
+      if (!isCoordinatorMirrorParent(parent)) return false;
+      externalMirroredChildCards.set(mirroredId, {
+        parentSessionId: parent.session.id,
+        childSessionId: event.childSessionId,
+        childProjectRoot: event.childProjectRoot,
+        childItemId: event.childItemId,
+        request: event.request,
+      });
+      openMirroredCard(parent.session.id, mirroredId, { ...event, kind: event.eventKind }, event.request);
+      mirroredCardsChanged(parent);
+      return true;
+    }
+    if (!isColdCoordinatorMirrorParent(parentSessionId, sessionService.get(parentSessionId))) return false;
+    rememberExternalCardShownCold(parentSessionId, mirroredId, {
+      parentSessionId,
       childSessionId: event.childSessionId,
       childProjectRoot: event.childProjectRoot,
       childItemId: event.childItemId,
       request: event.request,
     });
-    openMirroredCard(parent.session.id, mirroredId, { ...event, kind: event.eventKind }, event.request);
-    mirroredCardsChanged(parent);
+    openMirroredCard(parentSessionId, mirroredId, { ...event, kind: event.eventKind }, event.request);
+    mirroredCardsChangedCold(parentSessionId);
     return true;
   };
 
@@ -68002,12 +68039,7 @@ export function createAgentChatService(args: {
         if (seen.has(key)) continue;
         seen.add(key);
         mirrored.push(entry.request);
-        const coldKey = coldShownCardKey(parentSessionId, key);
-        externalCardsShownCold.delete(coldKey);
-        externalCardsShownCold.set(coldKey, entry);
-      }
-      while (externalCardsShownCold.size > MAX_EXTERNAL_CARDS_SHOWN_COLD) {
-        externalCardsShownCold.delete(externalCardsShownCold.keys().next().value!);
+        rememberExternalCardShownCold(parentSessionId, key, entry);
       }
     }
     return mirrored;
@@ -68206,7 +68238,8 @@ export function createAgentChatService(args: {
     for (const entry of externalLive) {
       if (entry.parentSessionId !== sessionId) continue;
       const mirroredId = mirroredChildCardItemId(entry.childSessionId, entry.childItemId);
-      const hadCard = externalMirroredChildCards.has(mirroredId);
+      const hadCard = externalMirroredChildCards.has(mirroredId)
+        || externalCardsShownCold.has(coldShownCardKey(sessionId, mirroredId));
       externalMirroredChildCards.set(mirroredId, entry);
       if (!hadCard) {
         backfilledMirroredCards = true;
@@ -100091,6 +100124,60 @@ export function createAgentChatService(args: {
     botStatusTimers.set(sessionId, timer);
   };
 
+  /** Emits a Scout's "Needs you" status even before its session is loaded in memory. */
+  const emitColdBotStatusIfChanged = (sessionId: string): void => {
+    if (!botStatusListeners.size) return;
+    const managed = managedSessions.get(sessionId);
+    if (managed) {
+      emitBotStatusIfChanged(managed);
+      return;
+    }
+    const row = sessionService.get(sessionId);
+    if (!row || row.archivedAt || !isChatRowToolType(row.toolType)) return;
+    const persisted = readPersistedStateReadOnly(sessionId);
+    if (row.identityKey !== "cto" && persisted?.identityKey !== "cto") return;
+    const botId = scoutIdOfSession({ identityKey: "cto", botId: persisted?.botId ?? row.botId ?? undefined });
+    if (!botId) return;
+    const handRaisedAt = row.attentionRequestedAt ?? null;
+    const needsYou = hasMirroredChildPendingInputForParentId(sessionId, { includeCachedExternal: false })
+      || persisted?.awaitingInput === true
+      || (persisted?.openDeviceCards?.length ?? 0) > 0
+      || Boolean(row.pendingInputItemId?.trim())
+      || Boolean(handRaisedAt);
+    const key = `${botId}|0|${needsYou ? 1 : 0}|0|`;
+    const previous = lastBotStatus.get(sessionId);
+    if (previous?.key === key) return;
+    const needsYouSince = needsYou ? previous?.needsYouSince ?? handRaisedAt ?? nowIso() : null;
+    lastBotStatus.set(sessionId, { key, needsYouSince });
+    const status: BotStatusChange = {
+      sessionId,
+      lastReplySeq: 0,
+      lastReplyAt: null,
+      needsYou,
+      needsYouSince,
+      working: false,
+      activity: null,
+      updatedAt: nowIso(),
+    };
+    for (const listener of botStatusListeners) {
+      try {
+        listener(botId, status);
+      } catch (error) {
+        logger.warn("agent_chat.bot_status_listener_failed", { botId, error: getErrorMessage(error) });
+      }
+    }
+  };
+
+  const scheduleColdBotStatus = (sessionId: string): void => {
+    if (!botStatusListeners.size || botStatusTimers.has(sessionId)) return;
+    const timer = setTimeout(() => {
+      botStatusTimers.delete(sessionId);
+      if (!serviceDisposed) emitColdBotStatusIfChanged(sessionId);
+    }, 0);
+    timer.unref?.();
+    botStatusTimers.set(sessionId, timer);
+  };
+
   /* ── The scout tools' host side (`CtoScoutToolDeps`) ── */
 
   /**
@@ -102299,7 +102386,7 @@ export function createAgentChatService(args: {
           const parent = managedSessions.get(externalEntry.parentSessionId);
           if (parent) mirroredCardsChanged(parent);
           else if (isColdCoordinatorMirrorParent(externalEntry.parentSessionId, sessionService.get(externalEntry.parentSessionId))) {
-            sessionService.notifyChanged?.(externalEntry.parentSessionId);
+            mirroredCardsChangedCold(externalEntry.parentSessionId);
           }
         }
         const stillLiveInRouter = !parseForeignCallerSessionId(externalEntry.parentSessionId)
@@ -102357,7 +102444,7 @@ export function createAgentChatService(args: {
         const parent = managedSessions.get(trimmedParentId);
         if (parent) mirroredCardsChanged(parent);
         else if (isColdCoordinatorMirrorParent(trimmedParentId, sessionService.get(trimmedParentId))) {
-          sessionService.notifyChanged?.(trimmedParentId);
+          mirroredCardsChangedCold(trimmedParentId);
         }
         throw new ChildCardNotWaitingError();
       }

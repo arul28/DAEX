@@ -23,6 +23,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
+import { withoutLeadConfig } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -551,7 +552,9 @@ function isUserClientSession(session: SessionState): boolean {
  * The web and phone clients reach these verbs through `apple.invoke` instead.
  */
 function mayUseUserOnlyActions(session: SessionState): boolean {
-  return isUserClientSession(session) && isDesktopClientName(session.clientName);
+  return isUserClientSession(session)
+    && !session.identity.remoteMcpConnectionId
+    && isDesktopClientName(session.clientName);
 }
 
 /**
@@ -5217,6 +5220,25 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   "setFallbackChain",
 ]);
 
+/** Chat create actions whose `lead` config is reserved for the person's own clients. */
+const LEAD_CREATE_CHAT_ACTIONS = new Set([
+  "createSession",
+  "createSessionAndSend",
+  "startLaunch",
+]);
+
+/** Strips any `lead` field from `chat.createSession`, `chat.createSessionAndSend`, or `chat.startLaunch` args. */
+function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (action === "createSession") return withoutLeadConfig(args);
+  if (action === "createSessionAndSend") {
+    return isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args;
+  }
+  if (action !== "startLaunch") return args;
+  const chat = isRecord(args.chat) ? args.chat : null;
+  const create = chat && isRecord(chat.create) ? chat.create : null;
+  return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+}
+
 /**
  * `args` with the runtime's `actor` in place of anything the caller sent:
  * top-level for most actions, under `chat.create` for `startLaunch`. A null
@@ -7083,7 +7105,7 @@ async function callerRuntimeActor(
   session: SessionState,
   isUserClient: boolean,
 ): Promise<AgentChatRuntimeActor | null> {
-  if (isUserClient) return null;
+  if (isUserClient && !session.identity.remoteMcpConnectionId) return null;
   if (await callerIsTrustedCto(runtime, session)) return { kind: "cto" };
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
 }
@@ -9234,7 +9256,9 @@ async function runTool(args: {
       // shell may be an agent's, as for `sentByUser`: its answer is delivered
       // but not attributed to the person.
       const unattributedAnswer = action === "respondToInput" && !mayUseUserOnlyActions(session);
-      if ((!isUserClient || unattributedAnswer) && (argsList || hasScalarArg)) {
+      const nonDesktopLeadCreate = LEAD_CREATE_CHAT_ACTIONS.has(action) && !mayUseUserOnlyActions(session);
+      const hasRemoteMcp = Boolean(session.identity.remoteMcpConnectionId);
+      if ((!isUserClient || hasRemoteMcp || unattributedAnswer || nonDesktopLeadCreate) && (argsList || hasScalarArg)) {
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidParams,
           `run_ade_action:chat.${action} takes one object argument.`,
@@ -9242,6 +9266,9 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
+      if (nonDesktopLeadCreate) {
+        scopedObjectArgs = stripChatCreateLead(action, scopedObjectArgs);
+      }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
       }

@@ -27,6 +27,12 @@ export type ChatDeleteCascadeDeps = {
   lineageOf(sessionId: string): SpawnLineage | null;
   /** The CTO's or a scout's chat, or one that continues on another machine. */
   isWorkOfItsOwn(sessionId: string): boolean;
+  /**
+   * True for a CTO/scout chat whose own deletion should cancel provisioning Cloud
+   * launches and prune mirrored cards without cascading into project subagents.
+   * False for moved-away cross-machine copies whose work continues elsewhere.
+   */
+  shouldCancelProvisioningOnOwnDelete?(sessionId: string): boolean;
   exists(sessionId: string): boolean;
   /** Names the parents of chats older than the lineage index. */
   indexLineage(): void;
@@ -40,6 +46,8 @@ export type ChatDeleteCascadeDeps = {
   awaitStep(sessionId: string, step: string, work: Promise<unknown>, timeoutMs?: number): Promise<unknown>;
   /** Best effort, in the background: subagents of these deleted chats in other projects and on other machines. */
   deleteSubagentsElsewhere(parentSessionIds: string[]): void;
+  /** Best effort: cancel still-provisioning Cloud launches and prune mirrored cards for deleted CTO/scout chats. */
+  cancelProvisioningForDeletedParents?(parentSessionIds: string[]): void;
   logger: { warn(event: string, meta?: Record<string, unknown>): void };
 };
 
@@ -128,7 +136,26 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
       const expectedParent = args?.onlyIfSubagentOf?.trim();
       const released = (): boolean => Boolean(expectedParent) && !isSubagentOf(id, expectedParent!);
       if (released()) return { recoverable: false };
-      if (!id || args.keepSubagents || !deps.exists(id) || deps.isWorkOfItsOwn(id)) return await deleteOnce(args);
+      if (!id || args.keepSubagents || !deps.exists(id) || deps.isWorkOfItsOwn(id)) {
+        const cancelProvisioning = Boolean(
+          id
+          && !args.keepSubagents
+          && deps.exists(id)
+          && deps.shouldCancelProvisioningOnOwnDelete?.(id),
+        );
+        const result = await deleteOnce(args);
+        if (cancelProvisioning) {
+          try {
+            deps.cancelProvisioningForDeletedParents?.([id]);
+          } catch (error) {
+            deps.logger.warn("agent_chat.cancel_provisioning_for_deleted_parents_failed", {
+              sessionId: id,
+              error: getErrorMessage(error),
+            });
+          }
+        }
+        return result;
+      }
       deps.indexLineage();
       if (subagentIdsOf(id).length > 0) await stopFirst(id);
       try {

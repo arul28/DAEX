@@ -104,6 +104,8 @@ export type CloudLaneLaunchStartInput = {
   madeByAgent?: CloudAgentMaker | null;
   /** This computer's copies of the launch's files from another machine (`CloudLaneLaunchRecord.localCopies`). */
   localCopies?: Record<string, string>;
+  /** Synchronous pre-start check: true when a subagent's parent chat was deleted during async preflight so the pipeline never starts. */
+  isOrphaned?: () => boolean;
 };
 
 export const CANCEL_PIPELINE_WAIT_MS = 15_000;

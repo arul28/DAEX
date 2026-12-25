@@ -1986,6 +1986,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
   };
 
+  const isProvisioningCloudSubagent = (entry: RemoteChildRecord): boolean =>
+    entry.cloud === true && !entry.peer && (!entry.machineKey || entry.provisioning === true);
+
   /**
    * Cancels a still-provisioning DAEX Cloud lane launch whose parent chat was
    * deleted before its child chat started, and clears its durable `working`
@@ -2025,8 +2028,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const deleteStartedRemoteChild = async (
     latestChild: RemoteChildRecord,
     activeMachineKey: string,
+    callRemoteOverride?: CrossScopeChatsDeps["callRemote"],
   ): Promise<"deleted" | "kept" | "not_found"> => {
-    const callRemote = deps.callRemote;
+    const callRemote = callRemoteOverride ?? deps.callRemote;
     if (!callRemote) return "not_found";
     const sessionId = latestChild.childSessionId;
     const located = await callRemote({
@@ -2063,18 +2067,16 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /**
-   * When cancelling a provisioning Cloud launch fails (either because its agent
-   * already started mid-cancel, or with `anyError` after any cancel failure),
-   * re-reads the latest record (which may have bound its `machineKey`) and
-   * deletes the started subagent on that computer so it never leaks.
+   * Re-reads the latest record from disk (which may have bound its `machineKey`
+   * after restart/eviction or mid-cancel) and deletes the started subagent on
+   * that computer so it never leaks.
    */
-  const fallThroughToStartedChild = async (
+  const deleteStartedAfterCancelFallback = async (
     child: RemoteChildRecord,
-    cancelError: unknown,
     fallbackMachineKey: string | null,
-    options?: { anyError?: boolean },
+    options?: { swallowRetryError?: boolean },
   ): Promise<boolean> => {
-    if ((!options?.anyError && !isCloudLaunchAlreadyStartedError(cancelError)) || !deps.callRemote) return false;
+    if (!deps.callRemote) return false;
     mergeChildrenFromDisk();
     const latest = remoteChild(child.childSessionId) ?? child;
     const retryMachineKey = latest.machineKey ?? fallbackMachineKey;
@@ -2083,6 +2085,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       const retried = await deleteStartedRemoteChild(latest, retryMachineKey);
       return retried === "deleted" || retried === "kept";
     } catch (retryError) {
+      if (!options?.swallowRetryError) throw retryError;
       logger?.warn("cross_scope_chats.cloud_launch_cancel_failed", {
         launchId: child.childSessionId,
         parentChatSessionId: child.parentChatSessionId,
@@ -2093,31 +2096,80 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /**
+   * Cancels a still-provisioning Cloud subagent launch; if the launch record is
+   * gone (`false`) or cancel throws after the agent started, falls through to
+   * re-reading from disk and deleting the started remote subagent.
+   */
+  const cancelProvisioningOrDeleteStarted = async (
+    child: RemoteChildRecord,
+    fallbackMachineKey: string | null,
+    options?: { swallowCancelError?: boolean },
+  ): Promise<boolean> => {
+    try {
+      if (await cancelProvisioningCloudSubagent(child)) return true;
+    } catch (cancelError) {
+      if (await deleteStartedAfterCancelFallback(child, fallbackMachineKey, { swallowRetryError: true })) return true;
+      if (options?.swallowCancelError) {
+        if (!isCloudLaunchAlreadyStartedError(cancelError)) {
+          logger?.warn("cross_scope_chats.cloud_launch_cancel_failed", {
+            launchId: child.childSessionId,
+            parentChatSessionId: child.parentChatSessionId,
+            error: errorMessage(cancelError),
+          });
+        }
+        return false;
+      }
+      throw cancelError;
+    }
+    return await deleteStartedAfterCancelFallback(child, fallbackMachineKey, {
+      swallowRetryError: options?.swallowCancelError === true,
+    });
+  };
+
+  /**
+   * Deletes a remote subagent that finished spawning after its local parent was
+   * deleted (so it was never persisted in `remote-children.json`).
+   */
+  const deleteOrphanedRemoteSubagent = async (
+    input: {
+      parentChatSessionId: string;
+      childSessionId: string;
+      machineKey: string;
+      machineName: string;
+    },
+    callRemoteOverride?: CrossScopeChatsDeps["callRemote"],
+  ): Promise<boolean> => {
+    const callRemote = deps.callRemote ?? callRemoteOverride;
+    if (!callRemote) return false;
+    const at = now();
+    const synthetic: RemoteChildRecord = {
+      parentChatSessionId: input.parentChatSessionId,
+      parentScope: null,
+      childSessionId: input.childSessionId,
+      machineKey: input.machineKey,
+      machineName: input.machineName,
+      wakeToken: "",
+      recordedAt: at,
+      usedAt: at,
+    };
+    await deleteStartedRemoteChild(synthetic, input.machineKey, callRemote);
+    return true;
+  };
+
+  /**
    * Deletes a subagent on another machine whose parent here was deleted. That
    * machine's own record decides: a chat since made a peer, taken over or
    * given another parent stays. Its brain takes the subagents below it along.
    * For a DAEX Cloud subagent that is still provisioning (no `machineKey` yet,
-   * or no started chat on its computer yet), cancels the in-flight Cloud launch.
+   * or `provisioning: true` while cloning/setting up), cancels the in-flight
+   * Cloud launch first before calling the remote machine.
    */
   const deleteRemoteSubagent = async (child: RemoteChildRecord): Promise<void> => {
     const callRemote = deps.callRemote;
-    const { machineKey, childSessionId: sessionId, parentChatSessionId } = child;
-    if (!machineKey) {
+    const { machineKey } = child;
+    if (!machineKey || isProvisioningCloudSubagent(child)) {
       if (!child.cloud || child.peer) return;
-      try {
-        if (await cancelProvisioningCloudSubagent(child)) return;
-      } catch (cancelError) {
-        if (await fallThroughToStartedChild(child, cancelError, null, { anyError: true })) return;
-        throw cancelError;
-      }
-      // The Cloud subagent may have bound its machineKey and started after the
-      // launch record left the host; re-read and delete the started chat if present.
-      mergeChildrenFromDisk();
-      const refreshed = remoteChild(sessionId);
-      if (refreshed?.machineKey && callRemote) {
-        const outcome = await deleteStartedRemoteChild(refreshed, refreshed.machineKey);
-        if (outcome === "deleted" || outcome === "kept") return;
-      }
+      await cancelProvisioningOrDeleteStarted(child, machineKey);
       return;
     }
     if (!callRemote) {
@@ -2131,29 +2183,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       outcome = await deleteStartedRemoteChild(child, machineKey);
     } catch (error) {
       if (child.cloud && !child.peer && deps.cancelCloudLaunch) {
-        try {
-          if (await cancelProvisioningCloudSubagent(child)) return;
-        } catch (cancelError) {
-          if (await fallThroughToStartedChild(child, cancelError, machineKey)) return;
-          if (!isCloudLaunchAlreadyStartedError(cancelError)) {
-            logger?.warn("cross_scope_chats.cloud_launch_cancel_failed", {
-              launchId: sessionId,
-              parentChatSessionId,
-              error: errorMessage(cancelError),
-            });
-          }
-        }
+        if (await cancelProvisioningOrDeleteStarted(child, machineKey, { swallowCancelError: true })) return;
       }
       throw error;
     }
     if (outcome !== "not_found") return;
     if (child.cloud && !child.peer && deps.cancelCloudLaunch) {
-      try {
-        await cancelProvisioningCloudSubagent(child);
-      } catch (cancelError) {
-        if (await fallThroughToStartedChild(child, cancelError, machineKey, { anyError: true })) return;
-        throw cancelError;
-      }
+      await cancelProvisioningOrDeleteStarted(child, machineKey);
     }
   };
 
@@ -2214,9 +2250,6 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     mergeChildrenFromDisk();
   };
 
-  const isProvisioningCloudSubagent = (entry: RemoteChildRecord): boolean =>
-    entry.cloud === true && !entry.peer && (!entry.machineKey || entry.provisioning === true);
-
   const router: ExternalParentRouter = {
     deleteSubagentsElsewhere(parentSessionIds) {
       const parents = parentSetOf(parentSessionIds);
@@ -2250,14 +2283,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         });
       };
       for (const child of provisioning) {
-        void (async () => {
-          try {
-            await cancelProvisioningCloudSubagent(child);
-          } catch (cancelError) {
-            if (await fallThroughToStartedChild(child, cancelError, child.machineKey)) return;
-            throw cancelError;
-          }
-        })().catch(warn);
+        void cancelProvisioningOrDeleteStarted(child, child.machineKey).catch(warn);
       }
     },
     async localLineageOfRemoteChild(foreignSessionId) {
@@ -2661,6 +2687,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     rebindRemoteChildrenParent,
     parentReboundSince,
     reportForRemoteChild,
+    deleteOrphanedRemoteSubagent,
     recordMovedParentGrant,
     acceptRemoteWake,
     handoffRemoteToCloudQueue,

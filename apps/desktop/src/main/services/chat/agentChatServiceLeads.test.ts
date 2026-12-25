@@ -1115,7 +1115,7 @@ describe("DAEX Leads runtime contracts", () => {
       collectExternalChildPendingInputs: (parentId) => externalEntries.filter((entry) => entry.parentSessionId === parentId),
     });
     try {
-      // Confirm the Lead is unhydrated (cold): live push returns false, yet read paths still surface its mirrored card.
+      // Unhydrated (cold) Lead accepts live open pushes and also surfaces mirrored cards on read paths.
       expect(service.receiveExternalChildPendingInput({
         kind: "open",
         parentSessionId: coldLeadId,
@@ -1126,7 +1126,7 @@ describe("DAEX Leads runtime contracts", () => {
         requestKind: "question",
         description: "Approve migration",
         request: externalEntries[0]!.request,
-      })).toBe(false);
+      })).toBe(true);
 
       const history = await service.getChatEventHistory(coldLeadId);
       expect(history.events.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(true);
@@ -1413,22 +1413,61 @@ describe("DAEX Leads runtime contracts", () => {
     })).rejects.toThrow(/no longer waiting/i);
     expect(eventsOf(events, coldLeadId, "pending_input_resolved").some((e) => e.itemId === staleItemId)).toBe(true);
     expect(notifiedSessions).toContain(coldLeadId);
+
+    // 5. Cold Lead and cold Scout accept live external open/resolved cards, notifyChanged, and emit cold Scout status.
+    const coldScoutId = "cold-external-scout";
+    const coldScoutBotId = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+    createColdSession(sessionService, coldScoutId, false);
+    Object.assign(sessionService.get(coldScoutId)!, { identityKey: "cto", botId: coldScoutBotId });
+    const botStatuses: Array<{ botId: string; needsYou: boolean }> = [];
+    const unsubBotStatus = service.onBotStatusChange((id, st) => botStatuses.push({ botId: id, needsYou: st.needsYou }));
+    let externalLiveCards: Array<{ parentSessionId: string; childSessionId: string; childProjectRoot: string; childItemId: string; request: any }> = [];
+    const restoreRouter = setExternalParentRouter({
+      route: () => true,
+      collectExternalChildPendingInputs: (parentId) => externalLiveCards.filter((c) => c.parentSessionId === parentId),
+    });
+    try {
+      for (const targetParent of [coldLeadId, coldScoutId]) {
+        const extItemId = `ext-item-${targetParent}`;
+        const extReq = { requestId: extItemId, itemId: extItemId, source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false, questions: [{ id: "q", question: "Continue?" }] } as any;
+        externalLiveCards = [{ parentSessionId: targetParent, childSessionId: "remote-child-1", childProjectRoot: "", childItemId: extItemId, request: extReq }];
+        notifiedSessions.length = 0;
+        expect(service.receiveExternalChildPendingInput({ kind: "open", parentSessionId: targetParent, childSessionId: "remote-child-1", childProjectRoot: "", childItemId: extItemId, eventKind: "tool_call", description: "Continue?", request: extReq })).toBe(true);
+        const mirroredExtId = mirroredChildCardItemId("remote-child-1", extItemId);
+        expect(eventsOf(events, targetParent, "approval_request").some((e) => e.itemId === mirroredExtId)).toBe(true);
+        expect(notifiedSessions).toContain(targetParent);
+        if (targetParent === coldScoutId) await vi.waitFor(() => expect(botStatuses.at(-1)).toEqual({ botId: coldScoutBotId, needsYou: true }));
+
+        externalLiveCards = [];
+        notifiedSessions.length = 0;
+        expect(service.receiveExternalChildPendingInput({ kind: "resolved", parentSessionId: targetParent, childSessionId: "remote-child-1", childItemId: extItemId, resolution: "accepted", answers: { q: "yes" } })).toBe(true);
+        expect(eventsOf(events, targetParent, "pending_input_resolved").some((e) => e.itemId === mirroredExtId && e.resolution === "accepted")).toBe(true);
+        expect(notifiedSessions).toContain(targetParent);
+        if (targetParent === coldScoutId) await vi.waitFor(() => expect(botStatuses.at(-1)).toEqual({ botId: coldScoutBotId, needsYou: false }));
+      }
+    } finally {
+      unsubBotStatus();
+      restoreRouter();
+    }
   });
 
-  it("deleteBotChats cancels provisioning Cloud launches for deleted Scout sessions without cascading project subagents", async () => {
+  it("deleteBotChats and individual Scout deleteSession cancel provisioning Cloud launches without cascading project subagents", async () => {
     mockClaudeReplies([]);
     const { service } = createService();
     const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
     const scoutSessionId = "scout-graduated-1";
-    await service.restoreSavedCloudChat({
-      sessionId: scoutSessionId,
-      laneId: "lane-1",
-      modelId: "claude-opus-5-5",
-      title: "Graduated Scout",
-      envelopes: [],
-      capsule: null,
-      identity: { identityKey: "cto", botId },
-    });
+    const singleScoutId = "scout-single-delete-1";
+    for (const id of [scoutSessionId, singleScoutId]) {
+      await service.restoreSavedCloudChat({
+        sessionId: id,
+        laneId: "lane-1",
+        modelId: "claude-opus-5-5",
+        title: "Graduated Scout",
+        envelopes: [],
+        capsule: null,
+        identity: { identityKey: "cto", botId },
+      });
+    }
     const cancelProvisioning = vi.fn();
     const deleteElsewhere = vi.fn();
     const restoreRouter = setExternalParentRouter({
@@ -1437,6 +1476,8 @@ describe("DAEX Leads runtime contracts", () => {
       deleteSubagentsElsewhere: deleteElsewhere,
     });
     try {
+      await service.deleteSession({ sessionId: singleScoutId });
+      expect(cancelProvisioning).toHaveBeenCalledWith([singleScoutId]);
       expect(await service.deleteBotChats(botId)).toBe(1);
       expect(cancelProvisioning).toHaveBeenCalledWith([scoutSessionId]);
       expect(deleteElsewhere).not.toHaveBeenCalled();
