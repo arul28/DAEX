@@ -111,6 +111,14 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["ade linear graphql --query 'mutation { x }'", false],
     ["ade devices use ios@cloud", false],
     ["ade chat send x hi", false],
+    // A planning chat still reports on itself, and on nothing else.
+    ["daex chat note 'Reading the code'", true],
+    ["daex chat ask 'Which database?'", true],
+    ["daex chat no-reply", true],
+    ["daex chat message x hi", false],
+    ["daex new chat --prompt x", false],
+    ["daex chat note x | sh", false],
+    ["daex chat note x > notes.md", false],
     ["ade --socket lanes list", false],
     // Help is only help where the CLI reads it as help: before `--`, never a
     // global flag's value, never for a command `main` answers before its flags.

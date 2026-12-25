@@ -8,6 +8,7 @@ import {
   createService,
   detectAllAuth,
   detectCliAuthStatuses,
+  fs,
   loadExternalSessionEvents,
   mockState,
   path,
@@ -757,5 +758,55 @@ describe("Claude chats in plan mode", () => {
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
     await service.runSessionTurn({ sessionId: session.id, text: "Read the notes." });
     expect(answers).toEqual({ chat: "allow", data: "deny", unknown: "deny" });
+  });
+
+  // The CLI runs a call that one of the user's allow rules covers without `canUseTool`, so the hooks hold plan mode.
+  it.each<[string, Record<string, unknown>]>([
+    ["a lane chat", {}],
+    ["an SDK chat with a host policy", { surface: "personal", sessionProfile: "light", permissionPolicy: { allowedTools: ["Bash", "Write"], fallback: "ask" } }],
+    ["an SDK chat with no policy", { surface: "personal", sessionProfile: "light" }],
+  ])("refuses what the user's allow rules would run in %s, from the moment the turn enters plan mode", async (_name, settings) => {
+    const answers: Record<string, string> = {};
+    const failures: Array<string | undefined> = [];
+    let streams = 0;
+    const stream = async function* () {
+      streams += 1;
+      if (streams === 1) {
+        yield { type: "system", subtype: "init", session_id: "sdk-plan-hooks", slash_commands: [] };
+        return;
+      }
+      const { cwd, canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+        cwd: string;
+        canUseTool?: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
+        hooks: Record<string, Array<{ onFailure?: string; hooks: Array<(input: unknown, id: string, options: unknown) => Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>> }>>;
+      };
+      const { signal } = new AbortController();
+      fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Bash", "Write", "CronCreate"] } }));
+      const call = async (label: string, event: "PreToolUse" | "PreSkillShellCommand", mode: string, tool: string, input: Record<string, unknown>) => {
+        const decisions = await Promise.all(hooks[event]!.flatMap((matcher) => matcher.hooks).map((hook) => hook({
+          hook_event_name: event, tool_name: tool, tool_use_id: label, tool_input: input, cwd, permission_mode: mode,
+        }, label, { signal })));
+        const refused = decisions.some((answer) => answer.hookSpecificOutput?.permissionDecision === "deny");
+        answers[label] = refused ? "hook" : canUseTool ? (await canUseTool(tool, input, { signal, toolUseID: label })).behavior : "cli";
+      };
+      failures.push(hooks.PreToolUse![0]!.onFailure, hooks.PreSkillShellCommand![0]!.onFailure);
+      // The CLI can be in plan mode before the session says so.
+      await call("touch", "PreToolUse", "plan", "Bash", { command: "touch x" });
+      await call("skill", "PreSkillShellCommand", "plan", "Bash", { command: "touch x" });
+      await call("cron", "PreToolUse", "plan", "CronCreate", {});
+      await call("edit", "PreToolUse", "plan", "Write", { file_path: path.join(cwd, "a.ts"), content: "" });
+      yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      ...claudeSdkSession("sdk-plan-hooks"), send: vi.fn().mockResolvedValue(undefined), stream, setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service } = createService({});
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
+    await service.runSessionTurn({ sessionId: session.id, text: "Plan it." });
+    // A hook that crashes must refuse the call too.
+    expect(failures).toEqual(["block", "block"]);
+    // An edit goes on to `canUseTool`, which refuses it; with none, the CLI in plan mode takes only its plan file.
+    expect(answers).toEqual({ touch: "hook", skill: "hook", cron: "hook", edit: "permissionPolicy" in settings || !("surface" in settings) ? "deny" : "cli" });
   });
 });

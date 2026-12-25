@@ -144,7 +144,10 @@ Three plain JSON rows in the account settings store:
   and a Projects picker so imported secrets are scoped from the first vault write.
 - **Add new MCP** (`McpServerDialog.tsx`, `VendorMcpAppPage.tsx`): includes
   `McpComputersGrid` clickable computer tiles (showing account machines + DAEX
-  Cloud) and a Projects picker before credentials are written.
+  Cloud) and a Projects picker before credentials are written. A server added by
+  hand starts on **This project** when one is open; with none open nothing is
+  picked and **Add** asks for a choice. An import still starts on **All
+  projects**: it stands in for a copy that already worked everywhere.
 - **Who gets them**: read off `registryMcpSupport`
   (`shared/callerMcpServers.ts`), which the launch path uses too.
 - Row status is about this computer: a missing secret value (the server still
@@ -344,6 +347,29 @@ the user's name are left alone (which account it means is not known). Nothing is
 written to either home. Routed Grok and Droid launches get the user's servers
 copied into DAEX's own private config (`userGrokMcpServersToml`,
 `mirrorUserDroidMcpConfig`).
+
+### A server that is off here, in the CLI's own config
+
+A registry server that is off for a project, computer or account can also sit in
+`~/.claude.json` or Codex's `config.toml`, and the CLI would start that copy. So
+Claude and Codex chats keep it out (`resolveNativeMcpBlock`,
+`mcpRegistryLaunch.ts`), matched by name or by the same URL or command:
+
+- **Claude** gets its name in the query's `settings.deniedMcpServers`
+  (`applyClaude`), and the process never starts. That list also covers servers
+  the launch itself passes, so a name in the launch's `mcpServers` never goes on
+  it. `disallowedTools` would only hide the tools of a running server.
+- **Codex** gets `mcp_servers.<name> = { enabled = false }` in the thread config,
+  only for names its `config.toml` has.
+- The machine login's copy is not handed to a DAEX account, nor to a tracked CLI.
+  A terminal still reads its own config as the person left it.
+
+Never kept out: a name or target that is also on here or that the caller passed
+(with `sentry-work` off and `sentry-personal` on at one URL, only a copy named
+`sentry-work` goes), a server that an approved project file redefines, and, when
+no project is known, a server that is off only because of its project scope.
+`McpLaunchRecord.blocked` keeps what a launch left out, so switching such a
+server on or off refreshes the chat on its next turn.
 
 ### Tracked CLI terminals
 

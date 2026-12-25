@@ -102,6 +102,28 @@ describe("caller MCP isolation", () => {
     });
   });
 
+  it("Codex: turns off the user's servers that Settings has off here, and names none its config lacks", async () => {
+    const machineAdeHome = path.join(tmpHomeRoot, "machine");
+    const codexHome = path.join(tmpHomeRoot, ".codex");
+    const server = (name: string, enabled: boolean) => ({ name, transport: "http", url: `https://${name}.test/mcp`, enabled });
+    for (const dir of [machineAdeHome, codexHome]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(machineAdeHome, "account-settings.json"), JSON.stringify({
+      settings: { "all\u0000mcp.servers": { value: [server("off", false), server("not-in-codex", false), server("caller", false)] } },
+    }));
+    fs.writeFileSync(path.join(codexHome, "config.toml"), ["off", "own", "caller"].map((name) => `[mcp_servers.${name}]\nurl = "https://${name}.test/mcp"\n`).join("\n"));
+    process.env.CODEX_HOME = codexHome;
+    const { service } = createService({ machineAdeHome, resolveCodexComputerUseMcp: async () => null });
+
+    const chat = await service.createSession({
+      laneId: "lane-1", provider: "codex", model: "gpt-5.4", mcpServers: { caller: { type: "http", url: "https://caller.test/mcp" } },
+    });
+    await service.sendMessage({ sessionId: chat.id, text: "Do the work." });
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((p) => p.method === "thread/start")).toBe(true));
+
+    const start = mockState.codexRequestPayloads.find((p) => p.method === "thread/start") as any;
+    expect(start.params.config.mcp_servers).toEqual({ off: { enabled: false }, caller: { url: "https://caller.test/mcp", enabled: true } });
+  });
+
   // `computer_use` is BOTH an ADE-managed server and a name that appears in the
   // user's config.toml mcp_servers table. That made it the one name where merge
   // order mattered, and the order was wrong: strict mode disabled ADE's own

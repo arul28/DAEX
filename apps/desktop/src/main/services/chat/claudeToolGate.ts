@@ -100,6 +100,20 @@ export const CLAUDE_PLAN_MODE_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "taskoutput",
   "bashoutput",
   "notebookread",
+  // Read or report only, and all on `CLAUDE_NO_APPROVAL_TOOLS` too: code
+  // intelligence, MCP resources, a background MCP task's status, the agent,
+  // job and notification lists, and a run's own findings or final answer.
+  // `ScheduleWakeup` and `CronCreate` / `CronDelete` stay out: they schedule work.
+  "lsp",
+  "listmcpresourcestool",
+  "readmcpresourcetool",
+  "readmcpresourcedirtool",
+  "mcptaskcheck",
+  "listagents",
+  "cronlist",
+  "readnotifications",
+  "structuredoutput",
+  "reportfindings",
 ]);
 
 /**
@@ -147,7 +161,8 @@ export function claudeToolAllowedInSideChat(toolName: string): boolean {
  */
 export function claudeToolCallAllowedInSideChat(toolName: string, input: Record<string, unknown> | undefined, folder: ReadOnlyShellOptions | null): boolean {
   const shell = claudeShellDialect(toolName);
-  if (shell) return folder !== null && shellCommandIsReadOnly(input?.command, shell, folder);
+  // A side chat has no Work row of its own to report on, so not even that.
+  if (shell) return folder !== null && shellCommandIsReadOnly(input?.command, shell, { ...folder, refuseOwnStatus: true });
   return claudeToolAllowedInSideChat(toolName);
 }
 
@@ -161,6 +176,72 @@ export function claudeToolCallAllowedInPlanMode(toolName: string, input: Record<
   if (claudeToolAllowedInPlanMode(toolName)) return true;
   const shell = claudeShellDialect(toolName);
   return shell !== null && folder !== null && shellCommandIsReadOnly(input?.command, shell, folder);
+}
+
+/** What a call refused by the plan-mode fence is told. */
+export const CLAUDE_PLAN_MODE_REFUSAL = "Plan mode is inspect-only. Present the plan and exit plan mode before making changes.";
+/** What a pinned identity's `EnterPlanMode` is told. */
+export const CLAUDE_PINNED_PLAN_MODE_REFUSAL = "This session is pinned to full access and cannot enter plan mode. Continue directly using your operator tools.";
+const CLAUDE_PLAN_CARD_SKEW_REFUSAL = "This chat is in plan mode, but Claude Code has not switched to it yet, so the user would not see this card. Write the plan or question as your reply and end your turn.";
+const CLAUDE_PLAN_SUBAGENT_MODE_REFUSAL = "Plan mode is inspect-only, so a subagent cannot be started with a mode that makes changes. Start it again without `mode`.";
+/** The `mode` a subagent may name in plan mode. Any other lets it change something without asking. */
+const CLAUDE_PLAN_SUBAGENT_MODES: ReadonlySet<string> = new Set(["plan", "default"]);
+
+/** One hooked Claude call, as the plan-mode fence judges it. */
+export type ClaudePlanFenceCall = {
+  hook: "PreToolUse" | "PreSkillShellCommand";
+  toolName: string;
+  input: Record<string, unknown> | undefined;
+  /** The mode the CLI says it is in (`permission_mode`). It can lag the session, or lead it. */
+  cliMode: string | undefined;
+  /** The call is a subagent's (`agent_id`). */
+  fromSubagent: boolean;
+  sessionInPlanMode: boolean;
+  /** A pinned identity (CTO, scout), which never enters plan mode. */
+  pinnedIdentity: boolean;
+  folder: ReadOnlyShellOptions;
+};
+
+/**
+ * The plan-mode fence for Claude's `PreToolUse` and `PreSkillShellCommand`
+ * hooks: whether the call is made in plan mode, and why it is refused (null
+ * lets it go on to the CLI's own checks).
+ *
+ * `canUseTool` has the same fence, but the CLI never calls it for a tool one
+ * of the user's allow rules covers. Measured on CLI 2.1.354: in plan mode
+ * `Bash(touch:*)` in a settings file ran `touch` with no callback. A hook sees
+ * every call, so the rules are not read here and cannot open anything.
+ *
+ * File edits go on only for the main agent while the CLI itself is in plan
+ * mode. The CLI then writes its own plan file and hands any other edit to
+ * `canUseTool`, whatever the allow rules say and with bypass underneath
+ * (measured on 2.1.354), and that refuses it. In any other CLI mode the edit
+ * could simply run, so it is refused here.
+ */
+export function claudePlanModeFence(call: ClaudePlanFenceCall): { inPlanMode: boolean; refusal: string | null } {
+  const tool = normalizeToolNameForApproval(call.toolName);
+  // Under bypass the CLI enters plan mode without asking `canUseTool`.
+  if (call.hook === "PreToolUse" && tool === "enterplanmode" && call.pinnedIdentity) {
+    return { inPlanMode: false, refusal: CLAUDE_PINNED_PLAN_MODE_REFUSAL };
+  }
+  if (!call.sessionInPlanMode && call.cliMode !== "plan") return { inPlanMode: false, refusal: null };
+  const verdict = (refusal: string | null) => ({ inPlanMode: true, refusal });
+  if (call.hook === "PreToolUse") {
+    if (CLAUDE_FILE_EDIT_TOOLS.has(tool)) {
+      // The plan file is Markdown, never a notebook.
+      const mayBePlanFile = tool !== "notebookedit" && call.cliMode === "plan" && !call.fromSubagent;
+      return verdict(mayBePlanFile ? null : CLAUDE_PLAN_MODE_REFUSAL);
+    }
+    // Still in bypass, the CLI would approve the plan or the question itself.
+    if ((tool === "exitplanmode" || tool === "askuserquestion") && call.sessionInPlanMode && call.cliMode === "bypassPermissions") {
+      return verdict(CLAUDE_PLAN_CARD_SKEW_REFUSAL);
+    }
+    const mode = call.input?.mode;
+    if ((tool === "agent" || tool === "task") && mode != null && !CLAUDE_PLAN_SUBAGENT_MODES.has(String(mode))) {
+      return verdict(CLAUDE_PLAN_SUBAGENT_MODE_REFUSAL);
+    }
+  }
+  return verdict(claudeToolCallAllowedInPlanMode(call.toolName, call.input, call.folder) ? null : CLAUDE_PLAN_MODE_REFUSAL);
 }
 
 /** The shell a Claude shell tool runs, or null for any other tool. */

@@ -10,12 +10,14 @@ import { gifDimensions, imageDimensions, webpDimensions, type ImageDimensions } 
 import type { Logger } from "../logging/logger";
 import {
   MAX_DECODE_PIXELS,
+  MAX_JPEG_EDGE_PX,
   encodeDisplayCopy,
+  encodeFullSizeJpeg,
   fitDecodableImage,
   type CodecDisplayResult,
   type CodecFitResult,
 } from "./providerInlineImageCodec";
-import { encodeDisplayCopyOffThread, fitDecodableImageOffThread } from "./providerInlineImageWorkerPool";
+import { encodeDisplayCopyOffThread, encodeFullSizeJpegOffThread, fitDecodableImageOffThread } from "./providerInlineImageWorkerPool";
 
 /**
  * Fits an image to what a model provider accepts inline, so an attachment can
@@ -223,6 +225,32 @@ async function displayCopy(bytes: Buffer, isPng: boolean, maxEdgePx: number, qua
   if (!offThread) return encodeDisplayCopy(bytes, isPng, maxEdgePx, quality, yieldToEventLoop);
   if (!offThread.ok) throw offThread.error;
   return offThread.result;
+}
+
+/**
+ * A PNG as a JPEG at exactly its own pixel size, for a reader that points at
+ * places in the picture. Null when the PNG should go as it is: not a PNG, too
+ * many pixels to decode, interlaced, damaged, or a copy that saves less than
+ * a fifth of the bytes. Never throws, and never touches a file.
+ */
+export async function jpegCopyOfPng(
+  bytes: Buffer,
+  quality = 78,
+): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number } | null> {
+  if (sniffImageMimeType(bytes) !== "image/png") return null;
+  const dims = imageDimensions(bytes);
+  if (!dims || dims.width * dims.height > MAX_DECODE_PIXELS || Math.max(dims.width, dims.height) > MAX_JPEG_EDGE_PX) return null;
+  if (bytes[28] === 1) return null;
+  try {
+    const offThread = await encodeFullSizeJpegOffThread(bytes, quality);
+    if (offThread && !offThread.ok) throw offThread.error;
+    const copy = offThread ? offThread.result : await encodeFullSizeJpeg(bytes, quality, yieldToEventLoop);
+    return copy && copy.width === dims.width && copy.height === dims.height ? { ...copy, mediaType: "image/jpeg" } : null;
+  } catch (error) {
+    // The PNG goes as it is. Reported, so a codec that fails on real pictures shows.
+    captureError(error, { fingerprint: ["png-jpeg-copy", "encode"] });
+    return null;
+  }
 }
 
 function yieldToEventLoop(): Promise<void> {

@@ -122,6 +122,8 @@ import type {
   SDKSessionInfo,
   SessionMessage as ClaudeSdkSessionMessage,
   HookInput,
+  HookJSONOutput,
+  PreSkillShellCommandHookInput,
   PreToolUseHookInput,
   Options as ClaudeSDKOptions,
   PermissionResult as ClaudePermissionResult,
@@ -792,6 +794,8 @@ import {
   mcpRegistryLaunchNotices,
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
+  resolveNativeMcpBlock,
+  type NativeMcpBlock,
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
 import { mcpShimLaunch } from "./mcpStdioShim";
@@ -2569,7 +2573,10 @@ import {
 } from "../../../shared/permissionPolicy";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, shellInvocationIsReadOnly, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import {
+  CLAUDE_PINNED_PLAN_MODE_REFUSAL,
+  CLAUDE_PLAN_MODE_REFUSAL,
   claudeBuiltInIsReadOnly,
+  claudePlanModeFence,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
   claudeToolInputPaths,
@@ -4593,6 +4600,8 @@ type ClaudeRuntime = {
   compactionSummary?: string;
   /** Where Claude's shell was at each shell call, by tool use id. Its `PreToolUse` hook says so; `canUseTool` does not. */
   shellFolders?: Map<string, string>;
+  /** Calls the plan-mode hook saw in plan mode, by tool use id. The CLI can enter plan mode before the session says so. */
+  planModeToolUses?: Set<string>;
   sdkSessionId: string | null;
   /**
    * `system/init.apiKeySource` from the current query: which credential the CLI
@@ -9271,16 +9280,17 @@ type CodexThreadConfigOptions = {
   computerUse?: CodexComputerUseMcpConfig | null;
   /**
    * Servers an external embedder injected for this chat, plus the names of the
-   * user's configured servers when the caller asked for strict mode. Codex
-   * merges this overlay into config.toml rather than replacing it, so strict
-   * mode is expressed as an explicit `enabled = false` per enumerated server.
+   * servers in the user's config.toml to turn off: all of them when the caller
+   * asked for strict mode, else the ones the registry has off here. Codex
+   * merges this overlay into config.toml rather than replacing it, so that is
+   * expressed as an explicit `enabled = false` per server.
    * A server contributed by a Codex
    * *plugin* is not in config.toml's mcp_servers table, cannot be enumerated,
    * and therefore survives — reported as the `residual` in
    * CALLER_MCP_SUPPORT.codex rather than papered over.
    */
   callerServers?: CallerMcpServers | null;
-  callerStrictAgainstConfiguredServerNames?: readonly string[] | null;
+  disabledConfiguredServerNames?: readonly string[] | null;
   /**
    * The user's own config.toml servers as this thread should start them
    * (`mcpUserServersForLaunch.ts`): the machine login's servers an ADE
@@ -9304,13 +9314,13 @@ function codexThreadConfigArgs(
     reasoningEffort,
     computerUse = null,
     callerServers = null,
-    callerStrictAgainstConfiguredServerNames = null,
+    disabledConfiguredServerNames = null,
     userServers = null,
   } = options;
   const effort = typeof reasoningEffort === "string" ? reasoningEffort.trim() : "";
   const baseMcpServers = computerUse ? { computer_use: computerUse } : null;
-  const callerStrictOverrides = callerStrictAgainstConfiguredServerNames?.length
-    ? codexDisabledMcpServerOverrides(callerStrictAgainstConfiguredServerNames)
+  const disabledOverrides = disabledConfiguredServerNames?.length
+    ? codexDisabledMcpServerOverrides(disabledConfiguredServerNames)
     : null;
   const callerCodexServers = callerServers ? callerMcpServersToCodexConfig(callerServers) : null;
   // Order is load-bearing, and it was wrong: with ADE's servers first, a caller
@@ -9321,9 +9331,9 @@ function codexThreadConfigArgs(
   // but ADE-managed servers now win over both. That matches every other
   // adapter, where the ADE lease is spread last.
   const userOverlay = userServers && Object.keys(userServers).length ? userServers : null;
-  const mcpServers = baseMcpServers || callerStrictOverrides || callerCodexServers || userOverlay
+  const mcpServers = baseMcpServers || disabledOverrides || callerCodexServers || userOverlay
     ? {
-      ...(callerStrictOverrides ?? {}),
+      ...(disabledOverrides ?? {}),
       ...(userOverlay ?? {}),
       ...(callerCodexServers ?? {}),
       ...(baseMcpServers ?? {}),
@@ -15645,11 +15655,32 @@ export function createAgentChatService(args: {
   const laneAppProjectLookup = createLaneAppProjectLookup();
   /** How a launch starts the user's MCP servers (accounts, `npx` without npm, no double copies). */
   const chatUserMcp = createChatUserMcp({ projectRoot: args.projectRoot, logger });
+  /**
+   * The servers in Claude's or Codex's own config that this chat must not
+   * start, because the registry has them off here. Null for a chat the
+   * registry does not reach (`registryMcpServersForChat`), and for the other
+   * providers, whose own servers DAEX cannot turn off for one chat.
+   */
+  const nativeMcpBlockFor = (managed: ManagedChatSession): NativeMcpBlock | null => {
+    const { session } = managed;
+    const adeHome = args.machineAdeHome?.trim();
+    if (!adeHome || (session.provider !== "claude" && session.provider !== "codex")) return null;
+    if (session.strictMcpConfig === true || session.sessionProfile === "light") return null;
+    const isPersonalChat = isPersonalSession(session);
+    return resolveNativeMcpBlock({
+      adeHome,
+      projectRoot: isPersonalChat ? null : args.projectRoot,
+      isPersonalChat,
+      scoutBotId: isPersonalChat || projectCtoBotSet() ? null : scoutIdOfSession(session),
+      callerServers: session.mcpServers ?? null,
+    });
+  };
   const chatMcpTarget = (managed: ManagedChatSession) => ({
     provider: managed.session.provider,
     ignoresUserMcp: managed.session.strictMcpConfig === true || managed.session.sessionProfile === "light",
     cwd: managed.laneWorktreePath,
     env: buildAgentRuntimeEnv(managed),
+    blocked: nativeMcpBlockFor(managed),
   });
   const resolveCodexComputerUseMcp = resolveCodexComputerUseMcpOverride
     ?? resolveCodexComputerUseMcpConfig;
@@ -15715,11 +15746,12 @@ export function createAgentChatService(args: {
 
   /**
    * Adds the user's Claude servers to a query's MCP config
-   * (`chatUserMcp.applyClaude`; the chat's own servers keep their names) and
+   * (`chatUserMcp.applyClaude`; the chat's own servers keep their names),
+   * denies the ones switched off here, and
    * records the user's names Claude now runs registry servers under.
    */
   const applyClaudeMcp = (managed: ManagedChatSession, options: ClaudeMcpOptions): void => {
-    const standIns = chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {})));
+    const standIns = chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {})), nativeMcpBlockFor(managed));
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (launched) mcpRegistryLaunchedBySession.set(managed, withStandIns(launched, standIns));
   };
@@ -15787,12 +15819,14 @@ export function createAgentChatService(args: {
   const registryMcpServersForLaunch = (managed: ManagedChatSession): CallerMcpServers | null => {
     const registry = registryMcpServersForChat(managed);
     if (!registry) return null;
-    const passed = withScoutAppsSubject(managed, chatUserMcp.registryServers(chatMcpTarget(managed), registry.servers));
+    const target = chatMcpTarget(managed);
+    const passed = withScoutAppsSubject(managed, chatUserMcp.registryServers(target, registry.servers));
     // The first read in a runtime's life is its launch; later reads in the
     // same epoch (redaction, status lookups) see what it already runs.
     const epoch = runtimeTeardownEpoch(managed);
     if (mcpRegistryLaunchedBySession.get(managed)?.epoch !== epoch) {
-      mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {})));
+      const blocked = target.blocked ? chatUserMcp.nativeServers(target).filter((server) => server.blocked).map((server) => server.name) : [];
+      mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {}), blocked));
     }
     const { gaps } = registry;
     const key = gaps.join("\n");
@@ -15812,7 +15846,9 @@ export function createAgentChatService(args: {
    * start with (new, or edited to reach another URL or command), minus the
    * ones the provider's own config already runs (`missing`; `changed` names
    * the edited ones among them); and the ones ADE started it with that are no
-   * longer on for it, removed or turned off (`removed`). A server the caller
+   * longer on for it, removed or turned off (`removed`). A server in the
+   * provider's own config counts the same way when the registry switches it
+   * off or back on. A server the caller
    * names itself is the caller's, whatever the registry says, so it is never
    * reported. Empty when the chat has no live agent (its next launch gets the
    * list as it is) or is a chat the registry does not reach. Reads files only;
@@ -15839,14 +15875,20 @@ export function createAgentChatService(args: {
         return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server).key === refusedUnder;
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
-    const removed = [...launched.passed].filter((name) => !Object.hasOwn(current, name) && !callerOwns(name)).sort();
+    const target = chatMcpTarget(managed);
+    // Nothing off now or at launch: no config file to read.
+    const native = target.blocked || launched.blocked.size ? chatUserMcp.nativeServers(target) : [];
+    const switchedOff = native.filter((server) => server.blocked && !launched.blocked.has(server.name)).map((server) => server.name);
+    const switchedOn = native.filter((server) => !server.blocked && launched.blocked.has(server.name)).map((server) => server.name);
+    const removed = [...new Set([...[...launched.passed].filter((name) => !Object.hasOwn(current, name)), ...switchedOff])]
+      .filter((name) => !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
       if (launched.targets.get(name)?.key !== mcpLaunchTarget(server).key && !callerOwns(name)) added[name] = server;
     }
-    if (!Object.keys(added).length) return { missing: [], changed: [], removed, needsSignIn };
-    const leftOut = chatUserMcp.registryServersLeftToProvider(chatMcpTarget(managed), added);
-    const missing = Object.keys(added).filter((name) => !leftOut.has(name)).sort();
+    const leftOut = chatUserMcp.registryServersLeftToProvider(target, added);
+    const missing = [...new Set([...Object.keys(added).filter((name) => !leftOut.has(name)), ...switchedOn])]
+      .filter((name) => !callerOwns(name)).sort();
     return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn };
   };
 
@@ -16148,22 +16190,24 @@ export function createAgentChatService(args: {
     // The two lookups are independent (an npm registry check for the user's
     // `npx` servers, a code-signature check of the Computer Use client), and
     // the thread start waits for both, so they run at the same time.
+    const userTarget = { ...chatMcpTarget(managed), ignoresUserMcp: false };
+    const daexNames = new Set(["computer_use", ...Object.keys(callerServers ?? {})]);
+    // Codex refuses an override that is only `enabled = false` for a server
+    // its config does not have, so only the names it does have are turned off.
+    const switchedOff = callerStrict || !userTarget.blocked
+      ? []
+      : chatUserMcp.nativeServers(userTarget).filter((server) => server.own && server.blocked && !daexNames.has(server.name)).map((server) => server.name);
     const [userServers, computerUse] = await Promise.all([
-      callerStrict
-        ? null
-        : chatUserMcp.codexThreadServers(
-          { ...chatMcpTarget(managed), ignoresUserMcp: false },
-          new Set(["computer_use", ...Object.keys(callerServers ?? {})]),
-        ),
+      callerStrict ? null : chatUserMcp.codexThreadServers(userTarget, new Set([...daexNames, ...switchedOff])),
       policyRefusesComputerUse ? null : resolveCodexComputerUseMcp(),
     ]);
     const threadConfigArgs = codexThreadConfigArgs({
       reasoningEffort,
       computerUse,
       callerServers,
-      callerStrictAgainstConfiguredServerNames: callerStrict
+      disabledConfiguredServerNames: callerStrict
         ? await resolveCodexConfiguredMcpServerNames()
-        : null,
+        : switchedOff,
       userServers,
     });
     return {
@@ -19717,7 +19761,11 @@ export function createAgentChatService(args: {
     // recognize. Anything not on the plan allowlist is refused; read-only
     // built-ins, subagent exploration, the plan-flow tools, and shell commands
     // that only read (`git log`, `ade linear issue ADE-296`) stay usable.
-    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, shellFolder)) {
+    //
+    // `claudePlanModeFence` holds the same line in the hooks, for the calls the
+    // CLI never brings here. A file edit is the one call it leaves to this.
+    const inPlanMode = isSessionInPlanMode(managed.session) || runtime.planModeToolUses?.has(sdkOptions?.toolUseID ?? "") === true;
+    if (inPlanMode && !claudeToolCallAllowedInPlanMode(toolName, input, shellFolder)) {
       logger.warn("agent_chat.plan_mode_tool_denied", {
         sessionId: managed.session.id,
         turnId: runtime.activeTurnId ?? undefined,
@@ -19725,7 +19773,7 @@ export function createAgentChatService(args: {
       });
       return {
         behavior: "deny",
-        message: "Plan mode is inspect-only. Present the plan and exit plan mode before making changes.",
+        message: CLAUDE_PLAN_MODE_REFUSAL,
       };
     }
 
@@ -19761,7 +19809,7 @@ export function createAgentChatService(args: {
       if (isPrimaryPinnedIdentity(managed.session.identityKey)) {
         return {
           behavior: "deny",
-          message: "This session is pinned to full access and cannot enter plan mode. Continue directly using your operator tools.",
+          message: CLAUDE_PINNED_PLAN_MODE_REFUSAL,
         };
       }
       runtime.appliedPermissionMode = null;
@@ -61988,17 +62036,66 @@ export function createAgentChatService(args: {
     if (folders.size > 64) folders.delete(folders.keys().next().value!);
   };
 
-  const buildAdeClaudeHooks = (
+  /** The plan-mode fence on one hooked call: whether it is made in plan mode, and the answer that refuses it. */
+  const fenceClaudePlanMode = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
-    claudeSettingsLocation: () => { configDir?: string | null; cwd: string; settingSources: readonly string[] },
-  ): NonNullable<ClaudeSDKOptions["hooks"]> => ({
+    input: PreToolUseHookInput | PreSkillShellCommandHookInput,
+  ) => {
+    // Read on every call: a turn enters and leaves plan mode while it runs.
+    let verdict: ReturnType<typeof claudePlanModeFence>;
+    try {
+      verdict = claudePlanModeFence({
+        hook: input.hook_event_name,
+        toolName: input.tool_name,
+        input: input.tool_input as Record<string, unknown> | undefined,
+        cliMode: input.permission_mode,
+        fromSubagent: Boolean(input.agent_id),
+        sessionInPlanMode: isSessionInPlanMode(managed.session),
+        pinnedIdentity: isPrimaryPinnedIdentity(managed.session.identityKey),
+        folder: { cwd: input.cwd, root: managed.laneWorktreePath },
+      });
+    } catch (error) {
+      logger.warn("agent_chat.plan_mode_fence_failed", { sessionId: managed.session.id, tool: input.tool_name, error: getErrorMessage(error) });
+      verdict = { inPlanMode: true, refusal: `${BRAND.NAME} could not check this call against plan mode, so it did not run.` };
+    }
+    if (verdict.refusal === null) return { inPlanMode: verdict.inPlanMode, refused: null };
+    logger.warn("agent_chat.plan_mode_tool_denied", {
+      sessionId: managed.session.id,
+      turnId: runtime.activeTurnId ?? undefined,
+      tool: input.tool_name,
+      hook: input.hook_event_name,
+      cliMode: input.permission_mode,
+    });
+    return {
+      inPlanMode: verdict.inPlanMode,
+      refused: {
+        hookSpecificOutput: {
+          hookEventName: input.hook_event_name,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason: verdict.refusal,
+        },
+      },
+    };
+  };
+
+  /**
+   * The hooks that refuse a call no matter which permission rule would run it.
+   * Every Claude query gets them, whichever branch of its options it takes.
+   * `thenAsk` answers a tool call that passed outside plan mode.
+   */
+  const buildClaudeFenceHooks = (
+    managed: ManagedChatSession,
+    runtime: ClaudeRuntime,
+    thenAsk?: (input: PreToolUseHookInput) => Promise<HookJSONOutput>,
+  ): Pick<NonNullable<ClaudeSDKOptions["hooks"]>, "PreToolUse" | "PreSkillShellCommand"> => (
     // A side chat refuses edits, subagents and MCP tools even when the user's
     // allow rules would run them without asking (`canUseTool` never sees
     // those). A shell command runs only when it plainly just reads
     // (`claudeToolCallAllowedInSideChat`); any other is refused, including one
-    // the user's own allow rules would run without asking.
-    ...(managed.session.sideChatParentSessionId
+    // the user's own allow rules would run without asking. It comes before plan
+    // mode, which lets more through.
+    managed.session.sideChatParentSessionId
       ? {
           // `block`: a guard that crashes must refuse the call, not wave it through.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
@@ -62035,37 +62132,57 @@ export function createAgentChatService(args: {
           }] }],
         }
       : {
-          // Manual and Accept edits ask before any tool off the allowlist, but
-          // the CLI runs most built-ins without consulting `canUseTool`. An
-          // "ask" here routes them there, where the card is shown. The user's
-          // own allow rules are checked first, because a hook's "ask" outranks
-          // them in the CLI (`claudeToolNeedsHostAsk`). It fails closed: an
-          // error inside asks, and `block` refuses the call if the hook itself
-          // fails, so a crash never runs a tool without a card.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             if (input.hook_event_name !== "PreToolUse") return { continue: true };
+            const fence = fenceClaudePlanMode(managed, runtime, input);
+            if (fence.refused) return fence.refused;
             noteClaudeShellFolder(runtime, input);
-            const ask = {
-              hookSpecificOutput: {
-                hookEventName: "PreToolUse" as const,
-                permissionDecision: "ask" as const,
-                permissionDecisionReason: `${String(input.tool_name)} is not on the list of tools that run without asking.`,
-              },
-            };
-            try {
-              const mode = typeof input.permission_mode === "string" && input.permission_mode
-                ? input.permission_mode
-                : managed.session.claudePermissionMode ?? "default";
-              if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
-              if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
-                return { continue: true };
-              }
-              return ask;
-            } catch {
-              return ask;
-            }
+            if (!fence.inPlanMode) return thenAsk ? thenAsk(input) : { continue: true };
+            const seen = (runtime.planModeToolUses ??= new Set());
+            seen.add(input.tool_use_id);
+            if (seen.size > 64) seen.delete(seen.values().next().value!);
+            return { continue: true };
           }] }],
-        }),
+          PreSkillShellCommand: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
+            if (input.hook_event_name !== "PreSkillShellCommand") return { continue: true };
+            return fenceClaudePlanMode(managed, runtime, input).refused ?? { continue: true };
+          }] }],
+        }
+  );
+
+  const buildAdeClaudeHooks = (
+    managed: ManagedChatSession,
+    runtime: ClaudeRuntime,
+    claudeSettingsLocation: () => { configDir?: string | null; cwd: string; settingSources: readonly string[] },
+  ): NonNullable<ClaudeSDKOptions["hooks"]> => ({
+    // Manual and Accept edits ask before any tool off the allowlist, but the
+    // CLI runs most built-ins without consulting `canUseTool`. An "ask" here
+    // routes them there, where the card is shown. The user's own allow rules
+    // are checked first, because a hook's "ask" outranks them in the CLI
+    // (`claudeToolNeedsHostAsk`). It fails closed: an error inside asks, and
+    // `block` refuses the call if the hook itself fails, so a crash never runs
+    // a tool without a card.
+    ...buildClaudeFenceHooks(managed, runtime, async (input) => {
+      const ask = {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "ask" as const,
+          permissionDecisionReason: `${String(input.tool_name)} is not on the list of tools that run without asking.`,
+        },
+      };
+      try {
+        const mode = typeof input.permission_mode === "string" && input.permission_mode
+          ? input.permission_mode
+          : managed.session.claudePermissionMode ?? "default";
+        if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
+        if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
+          return { continue: true };
+        }
+        return ask;
+      } catch {
+        return ask;
+      }
+    }),
     PostCompact: [{ hooks: [async (input: HookInput) => {
       if (input.hook_event_name === "PostCompact") runtime.compactionSummary = input.compact_summary;
       return { continue: true };
@@ -63090,11 +63207,6 @@ export function createAgentChatService(args: {
         // lists do not name — an MCP tool of an admitted server, or a mutating
         // command under `fallback: "ask"` — so it is load-bearing, not a spare.
         opts.canUseTool = buildClaudeCanUseTool(runtime, managed) as ClaudeSDKOptions["canUseTool"];
-        // It judges a shell command in the folder where the shell is; only the hook is told that.
-        opts.hooks = { PreToolUse: [{ hooks: [async (input: HookInput) => {
-          if (input.hook_event_name === "PreToolUse") noteClaudeShellFolder(runtime, input);
-          return { continue: true };
-        }] }] };
       }
     } else if (!lightweight) {
       opts.toolConfig = {
@@ -63270,6 +63382,11 @@ export function createAgentChatService(args: {
         } as any;
       }
     }
+    // An embedder's personal chat and a lightweight one have no hooks yet. Plan
+    // mode binds them too, and a policy's `canUseTool` judges a shell command
+    // in the folder where the shell is, which only the hook is told. Before the
+    // machine's choices, which add hooks of their own.
+    opts.hooks ??= buildClaudeFenceHooks(managed, runtime);
     // This machine's Claude choices (Settings › Providers › Claude): keep
     // Claude's own history, and keep Claude's worktrees out of the lane.
     applyClaudeMachineSettingsToSdkOptions(opts, readProviderMachineSettings());
@@ -63278,7 +63395,7 @@ export function createAgentChatService(args: {
     // after its first stop check, so a goal set directly (`askUser: false`)
     // is recorded from the tool's own answer; a proposal waits for approval.
     opts.hooks = {
-      ...(opts.hooks ?? {}),
+      ...opts.hooks,
       PostToolUse: [
         ...(opts.hooks?.PostToolUse ?? []),
         {

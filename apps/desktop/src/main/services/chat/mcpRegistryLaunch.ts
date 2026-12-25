@@ -20,7 +20,10 @@ import {
   parseMcpOAuthToken,
   type McpLaunchScope,
   type McpRegistryWithheld,
+  sameMcpServerTarget,
+  type McpServerTarget,
 } from "../../../shared/mcpRegistry";
+import { mcpServerDefinitionFromConfig } from "../../../shared/mcpServerImport";
 import type { BotId } from "../../../shared/types/bots";
 import type { AgentChatProvider } from "../../../shared/types/chat";
 import { readCachedMcpRegistry, readScoutProjectScope } from "../mcp/mcpRegistryCache";
@@ -382,7 +385,7 @@ const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], w
 
 function readScopedMcpRegistry(args: {
   adeHome: string;
-  projectRoot: string;
+  projectRoot: string | null;
   isPersonalChat?: boolean;
   scoutBotId?: BotId | null;
 }) {
@@ -446,6 +449,56 @@ export function resolveMcpRegistryForLaunch(args: {
     : resolved.servers;
   const ownKeyed = deliverable.filter((server) => mcpOwnAuthHeaderHeld(server, args.readSecret)).map((server) => server.name);
   return { servers, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed };
+}
+
+/**
+ * Whether the provider's own copy of a server (its name and entry in the
+ * CLI's config) must stay out of a launch.
+ */
+export type NativeMcpBlock = (name: string, entry: unknown) => boolean;
+
+/**
+ * The registry's "off here" for the copies the provider CLIs keep themselves.
+ * A server the person switched off for this project, this computer or their
+ * account is left out of the launch, and the same server in `~/.claude.json`
+ * or `config.toml` (by name, or by what it runs or dials) would bring it back.
+ *
+ * A server that is on here, or that the caller passed, keeps its name and its
+ * target: with `sentry-work` off and `sentry-personal` on at one URL, only a
+ * copy named `sentry-work` is blocked. Null when nothing is off here.
+ */
+export function resolveNativeMcpBlock(args: {
+  adeHome: string;
+  /** Null for a chat outside any project. */
+  projectRoot: string | null;
+  isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
+  /** The servers the chat's caller passed (`session.mcpServers`). */
+  callerServers?: Readonly<Record<string, unknown>> | null;
+}): NativeMcpBlock | null {
+  const { cached, launchScope, off } = readScopedMcpRegistry(args);
+  if (!cached || !off) return null;
+  const blocked: Array<McpServerTarget & { name: string }> = [];
+  const kept: Array<McpServerTarget & { name: string }> = Object.entries(args.callerServers ?? {})
+    .flatMap(([name, entry]) => mcpServerDefinitionFromConfig(name, entry) ?? []);
+  for (const server of cached.servers) {
+    const state = mcpRegistryState(server, off, launchScope);
+    // With no project known, "only these projects" reads as off for all of
+    // them. That is right for handing a server over, and no reason to take
+    // away the copy the person set up.
+    const projectUnknown = state === "off-project" && !launchScope.projectKeys?.length && !off.project.includes(server.name);
+    (state === "on" || projectUnknown ? kept : blocked).push(server);
+  }
+  if (!blocked.length) return null;
+  const keptNames = new Set([...Object.keys(args.callerServers ?? {}), ...kept.map((server) => server.name)]);
+  const blockedNames = new Set(blocked.map((server) => server.name));
+  return (name, entry) => {
+    if (keptNames.has(name)) return false;
+    if (blockedNames.has(name)) return true;
+    const own = mcpServerDefinitionFromConfig(name, entry);
+    const runs = (server: McpServerTarget) => own !== null && sameMcpServerTarget(own, server);
+    return blocked.some(runs) && !kept.some(runs);
+  };
 }
 
 /**

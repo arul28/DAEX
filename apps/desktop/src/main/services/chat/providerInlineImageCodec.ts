@@ -92,6 +92,24 @@ export async function encodeDisplayCopy(
   return { data, width: scaled.width, height: scaled.height };
 }
 
+/** The longest side a JPEG header can state. */
+export const MAX_JPEG_EDGE_PX = 65_535;
+
+/**
+ * A JPEG of a PNG the caller has already checked, at its own pixel size, so a
+ * point in the copy is the same point in the picture. Transparent parts go
+ * onto white. Null when the copy saves less than a fifth of the bytes (a flat
+ * screenshot is often smaller as PNG). Throws when the codec fails.
+ */
+export async function encodeFullSizeJpeg(bytes: Buffer, quality: number, pause: CodecPause): Promise<CodecDisplayResult> {
+  await pause();
+  const decoded = decodePng(bytes);
+  await pause();
+  const data = encodeJpegRgba(decoded, quality);
+  if (data.byteLength >= bytes.byteLength * 0.8) return null;
+  return { data, width: decoded.width, height: decoded.height };
+}
+
 function decodePng(bytes: Buffer): Rgba {
   const png = PNG.sync.read(bytes);
   // macOS screenshots carry an alpha channel that is opaque everywhere; writing

@@ -4,12 +4,13 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
-import { claudeUserServersForLaunch, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
+import { createChatUserMcp, type ClaudeMcpOptions } from "./chatUserMcp";
+import { claudeUserServersForLaunch, codexNativeServers, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
 import { resolveTrackedCliUserMcp } from "./trackedCliUserMcp";
 import { scanProviderMcpConfigs } from "./mcpProviderConfigScan";
 import { createMcpRegistryAuthTokenResolver } from "./mcpRegistryService";
-import { renewMcpSignInsForLaunch } from "../chat/mcpRegistryLaunch";
+import { renewMcpSignInsForLaunch, resolveNativeMcpBlock } from "../chat/mcpRegistryLaunch";
 
 let root: string;
 
@@ -215,6 +216,114 @@ describe("the user's MCP servers at launch", () => {
     // A user copy with its own key is not traded for the registry's signed-out copy.
     expect(launch).not.toHaveProperty("keyed");
     expect(launch.Keyed).toEqual(launchServers.Keyed);
+  });
+
+  describe("a server switched off here that the CLI's own config has too", () => {
+    const http = (name: string) => ({ type: "http" as const, url: `https://${name}.example/mcp` });
+    const saved = (name: string, more: Record<string, unknown> = {}) => ({ name, transport: "http", url: http(name).url, enabled: true, ...more });
+    const elsewhere = { projects: { mode: "only", projects: ["repo:github.com/acme/other"], personalChats: false } };
+    let adeHome: string;
+    let project: string;
+
+    beforeEach(() => {
+      adeHome = path.join(root, "ade-home");
+      project = path.join(root, "project");
+      fs.mkdirSync(project, { recursive: true });
+      write(path.join(adeHome, "account-settings.json"), JSON.stringify({ settings: { "all\u0000mcp.servers": { value: [
+        saved("elsewhere", elsewhere),
+        saved("disabled", { enabled: false }),
+        // Two accounts of one server, one of them on.
+        saved("sentry-work", { url: http("sentry").url, enabled: false }),
+        saved("sentry-personal", { url: http("sentry").url }),
+        saved("caller", { enabled: false }),
+      ] } } }));
+    });
+
+    it("keeps a Claude chat from starting or inheriting it, and leaves every other server alone", () => {
+      const accountHome = path.join(root, "claude-account");
+      const loginHome = path.join(root, "claude-login");
+      write(path.join(accountHome, ".claude.json"), JSON.stringify({
+        mcpServers: {
+          elsewhere: http("elsewhere"),
+          "my-copy": http("disabled"),
+          "sentry-work": http("sentry"),
+          // On here by its name, wherever this copy points.
+          "sentry-personal": http("disabled"),
+          "sentry-mine": http("sentry"),
+          caller: http("caller"),
+          own: http("own"),
+          repo: http("disabled"),
+        },
+        projects: { [project]: { mcpServers: { disabled: http("moved") }, enabledMcpjsonServers: ["repo"] } },
+      }));
+      // An approved project server outranks the user's of that name, so it is the one a denial would stop.
+      write(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { repo: http("repo") } }));
+      write(path.join(loginHome, ".claude.json"), JSON.stringify({
+        mcpServers: { "login-copy": http("disabled"), "login-own": http("login-own") },
+      }));
+      vi.stubEnv("CLAUDE_CONFIG_DIR", loginHome);
+      const caller = { caller: http("caller") };
+      const options: ClaudeMcpOptions = {
+        settingSources: ["user", "project", "local"],
+        cwd: project,
+        env: { CLAUDE_CONFIG_DIR: accountHome },
+        mcpServers: { ...caller },
+        settings: { ultracode: true, deniedMcpServers: [{ serverName: "before" }] },
+      };
+
+      createChatUserMcp({ projectRoot: project })
+        .applyClaude(options, new Set(["caller"]), resolveNativeMcpBlock({ adeHome, projectRoot: project, callerServers: caller }));
+
+      const { deniedMcpServers, ...settings } = options.settings as { deniedMcpServers: Array<{ serverName: string }> };
+      expect(settings).toEqual({ ultracode: true });
+      expect(deniedMcpServers.map((entry) => entry.serverName).sort()).toEqual(["before", "disabled", "elsewhere", "my-copy", "sentry-work"]);
+      expect(options.mcpServers).toEqual({ ...caller, "login-own": http("login-own") });
+    });
+
+    it("turns it off for Codex by the names Codex's config has, and no others", () => {
+      const accountHome = path.join(root, "codex-account");
+      const loginHome = path.join(root, "codex-login");
+      const table = (name: string, url = http(name).url) => `[mcp_servers.${name}]\nurl = "${url}"\n`;
+      write(path.join(accountHome, "config.toml"), [table("elsewhere"), table("renamed", http("disabled").url), table("sentry-personal", http("sentry").url), table("own")].join("\n"));
+      write(path.join(loginHome, "config.toml"), [table("disabled"), table("login")].join("\n"));
+
+      const servers = codexNativeServers({
+        env: { CODEX_HOME: accountHome }, baseEnv: { CODEX_HOME: loginHome }, cwd: project,
+        blocked: resolveNativeMcpBlock({ adeHome, projectRoot: project }),
+      });
+
+      expect(servers.filter((server) => server.blocked)).toEqual([
+        { name: "elsewhere", own: true, blocked: true },
+        { name: "renamed", own: true, blocked: true },
+        { name: "disabled", own: false, blocked: true },
+      ]);
+    });
+
+    it("hands no terminal on an account the login's copy of it", async () => {
+      vi.stubEnv("ADE_HOME", adeHome);
+      const claudeLogin = path.join(root, "claude-login");
+      const codexLogin = path.join(root, "codex-login");
+      write(path.join(claudeLogin, ".claude.json"), JSON.stringify({ mcpServers: { elsewhere: http("elsewhere"), own: http("own") } }));
+      write(path.join(codexLogin, "config.toml"), `[mcp_servers.elsewhere]\nurl = "${http("elsewhere").url}"\n\n[mcp_servers.own]\nurl = "${http("own").url}"\n`);
+      vi.stubEnv("CLAUDE_CONFIG_DIR", claudeLogin);
+      vi.stubEnv("CODEX_HOME", codexLogin);
+      const launch = (provider: "claude" | "codex") => resolveTrackedCliUserMcp({
+        provider, cwd: project, projectRoot: project, instance: { id: "work", provider, configHome: path.join(root, `${provider}-account`) },
+      });
+
+      const codex = Object.keys((await launch("codex"))?.codex ?? {});
+      const claude = Object.keys(JSON.parse(fs.readFileSync((await launch("claude"))!.claudeConfigPath!, "utf8")).mcpServers);
+      for (const names of [codex, claude]) {
+        expect(names).toContain("own");
+        expect(names).not.toContain("elsewhere");
+      }
+    });
+
+    it("takes no copy away for its project scope when the project is not known", () => {
+      const blocked = resolveNativeMcpBlock({ adeHome, projectRoot: null });
+      expect(blocked?.("elsewhere", http("elsewhere"))).toBe(false);
+      expect(blocked?.("disabled", http("disabled"))).toBe(true);
+    });
   });
 
   it("never puts a secret on a tracked CLI's command line", async () => {
