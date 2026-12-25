@@ -639,6 +639,7 @@ import {
   permissionFieldsForLevel,
   permissionLevelLabel,
   sessionGrantLevel,
+  SESSION_PERMISSION_FIELDS,
   sessionPermissionLevel,
   type PermissionLevel,
   type SessionPermissionFields,
@@ -30789,12 +30790,15 @@ export function createAgentChatService(args: {
    * refuses it when its chat was closed or deleted since. The message would
    * open that chat again. A message to a chat that had ended before opens it.
    */
-  const chatEndCheck = (managed: ManagedChatSession | undefined): (() => void) => {
+  const chatEndCheck = (
+    managed: ManagedChatSession | undefined,
+    closedMessage = "The chat was closed before it got this message.",
+  ): (() => void) => {
     const { closing, closed } = managed ?? {};
     return () => {
       if (managed?.deleted) throw new Error("This chat was deleted.");
       if ((managed?.closing && !closing) || (managed?.closed && !closed)) {
-        throw new AdeExpectedError("The chat was closed before it got this message.", "user");
+        throw new AdeExpectedError(closedMessage, "user");
       }
     };
   };
@@ -48538,8 +48542,9 @@ export function createAgentChatService(args: {
     // `call_mcp_tool` / `mcp_daex-cto_*`, Grok `daex-cto__*`, Qwen, Kimi, Devin).
     // `matchAcpDaexOwnMcpTool` strictly refuses file locations, shell commands,
     // and third-party servers.
-    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall);
     const hostPolicy = managed.session.permissionPolicy ?? null;
+    // With a host policy also when the tool says that it reads: a server says that itself.
+    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
     let hostPolicyRequiresAsk = false;
     // The chat's mode now, or the one its runtime opened with.
     const readOnlyPosture = runtime.permissionMode === "plan"
@@ -69763,7 +69768,17 @@ export function createAgentChatService(args: {
     const presetModel = presetSpec?.model?.trim() ?? "";
     const rawModelId = presetModel || (typeof modelId === "string" ? modelId.trim() : "");
     const rawModel = presetModel || callerModel;
-    const lookUpRequestedModel = () => (rawModelId ? getModelById(rawModelId) ?? resolveModelAlias(rawModelId) : undefined);
+    // The harness that will launch: a preset's own, whatever the caller sent.
+    const launchingProvider: AgentChatProvider = presetSpec?.harness ?? provider;
+    // A saved key brings its own model and moves the chat nowhere, so a row that
+    // another provider has under the same name does not count. A preset drops the key.
+    const keyBringsModel = !trimmedPresetId && Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
+    const isForeignToKey = (row: ModelDescriptor | undefined): boolean =>
+      keyBringsModel && row !== undefined && resolveProviderGroupForModel(row) !== launchingProvider;
+    const lookUpRequestedModel = () => {
+      const row = rawModelId ? getModelById(rawModelId) ?? resolveModelAlias(rawModelId) : undefined;
+      return isForeignToKey(row) ? undefined : row;
+    };
     let requestedModelDescriptor = lookUpRequestedModel();
     const modelFromModelId = requestedModelDescriptor
       ? requestedModelDescriptor.isCliWrapped
@@ -69785,8 +69800,12 @@ export function createAgentChatService(args: {
               : provider === "pi"
                 ? getDynamicPiModelDescriptors()[0]?.id ?? "pi/default"
                 : "");
-    let resolvedModelId = requestedModelDescriptor?.id
-      ?? resolveModelIdFromStoredValue(normalizedInputModel, provider);
+    const lookUpModelId = (): string | undefined => {
+      if (requestedModelDescriptor) return requestedModelDescriptor.id;
+      const id = resolveModelIdFromStoredValue(normalizedInputModel, provider);
+      return id && isForeignToKey(getModelById(id)) ? undefined : id;
+    };
+    let resolvedModelId = lookUpModelId();
     // The providers above have a default for internal callers (automations,
     // side chats); agents, scripts and ADE MCP were refused a missing model
     // before reaching here. This catches a provider with no default at all.
@@ -69836,16 +69855,14 @@ export function createAgentChatService(args: {
     // the harness's own config (Droid's custom models, Pi's `ade` provider), so
     // a model neither catalog lists is not unknown there. OpenCode's runtime
     // starts only on a model the registry knows, so it keeps the check.
-    // The harness that will launch: a preset's own, whatever the caller sent.
     const presetSuppliesModel = Boolean(presetSpec?.model);
-    const launchingProvider: AgentChatProvider = presetSpec?.harness ?? provider;
     if (launchingProvider === "opencode" && !resolvedModelId && !modelId?.endsWith("/auto")) {
       // OpenCode's models are known only after its inventory is read, which a
       // brain that just started (or just saw a key change) has not done yet:
       // read it once before calling a listed model unknown.
       await refreshOpenCodeModelsForLaunch();
       requestedModelDescriptor = lookUpRequestedModel();
-      resolvedModelId = requestedModelDescriptor?.id ?? resolveModelIdFromStoredValue(normalizedInputModel, provider);
+      resolvedModelId = lookUpModelId();
       if (!resolvedModelId) {
         throw new AdeExpectedError(`OpenCode has no model '${normalizedInputModel}'.${closestOpenCodeModelsHint(normalizedInputModel)} ${unknownModelHint("opencode")}`, "user");
       }
@@ -69861,15 +69878,24 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(`Pi has no model '${normalizedInputModel}' (its list may need a refresh in Settings › Providers). ${unknownModelHint("pi")}`, "user");
     }
     // An ACP agent answers an unknown model on its own default with no error.
-    // `default` asks for that, and a preset brings its own model. A saved key
-    // can too, so its name is not refused, and it moves the chat nowhere. A
-    // `default` in one of the two fields does not hide a name in the other, and
+    // `default` asks for that (`antigravity/default` once a chat stored it), and a
+    // preset brings its own model. A saved key can too, so its name is not refused.
+    // A `default` in one of the two fields does not hide a name in the other, and
     // a preset that this machine cannot read vouches for no name.
+    const asksForDefault = (name: string): boolean => {
+      const row = trimmedPresetId ? undefined : getModelById(name);
+      const owner = row ? resolveProviderGroupForModel(row) : launchingProvider;
+      return (isAcpChatProvider(owner) ? acpModelName(owner, name) : name).toLowerCase() === "default";
+    };
     const requestedName = [rawModelId, rawModel.trim(), normalizedInputModel.trim()]
-      .find((name) => name && name.toLowerCase() !== "default");
+      .find((name) => name && !asksForDefault(name));
+    // The full name in `model` alone is the same row as in `modelId`.
+    if (!requestedName && !resolvedModelId && rawModel.includes("/")) {
+      const row = getModelById(rawModel.trim());
+      if (!isForeignToKey(row)) resolvedModelId = row?.id;
+    }
     let checkedAcpModel: ModelDescriptor | undefined;
     if (!presetSuppliesModel && requestedName) {
-      const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
       const listed = isAcpChatProvider(launchingProvider) ? listedAcpModel(launchingProvider, requestedName) : null;
       // Other providers register some of the same names. For an ACP provider
       // only a full id (`openai/gpt-5.5`) moves the chat to the provider that
@@ -80493,6 +80519,9 @@ export function createAgentChatService(args: {
       descriptor: resolveSessionModelDescriptor(managed.session),
     });
     const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
+    // Both wait for Cursor's list. A switch that came in that time stays: open on its model, or not at all.
+    if (managed.session.provider !== "cursor") throw new Error(CURSOR_START_STOPPED);
+    if (resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return ensureCursorSdkRuntime(managed);
     const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
     const shouldSyncSessionModel = managed.session.model !== launchModelSdkId || !managed.session.modelId;
     if (shouldSyncSessionModel) {
@@ -101807,7 +101836,10 @@ export function createAgentChatService(args: {
         return;
       }
 
-      const mapped = mapApprovalDecisionForCodex(resolvedDecision);
+      // Codex would not ask again for a command that it may run all session, but a plan judges each run.
+      // DAEX remembers the answer below, and gives it again after that check.
+      const onceInPlan = resolvedDecision === "accept_for_session" && isPlanningApprovalGuarded(managed, runtime, pending.request?.turnId);
+      const mapped = mapApprovalDecisionForCodex(onceInPlan ? "accept" : resolvedDecision);
       ensureWritable();
       runtime.sendResponse(pending.requestId, { decision: mapped });
       if (resolvedDecision === "accept_for_session") rememberSessionApprovalGrant(managed, pending.request);
@@ -105943,48 +105975,67 @@ export function createAgentChatService(args: {
     assertCallerMcpSuitsProvider(managed, nextProvider);
   };
 
+  let sessionUpdates = 0;
+  type UpdateField = keyof AgentChatUpdateSessionArgs;
+  /** The number of the newest update that changed a chat's model, set its access (and to what), and set each other field. */
+  const newestUpdateOf = new WeakMap<ManagedChatSession, { model: number; access: { update: number; to: string }; fields: Map<UpdateField, number> }>();
+  /** The access that an update sets, as text to compare. */
+  const accessSetBy = (update: AgentChatUpdateSessionArgs): string => JSON.stringify(SESSION_PERMISSION_FIELDS.map((field) => [field, update[field]]));
+  const NOT_PLAIN_FIELDS: ReadonlySet<UpdateField> = new Set<UpdateField>(["sessionId", "runtimeActor", "modelId", "presetId", ...SESSION_PERMISSION_FIELDS]);
+  /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name. */
+  const plainFieldsSetBy = (update: AgentChatUpdateSessionArgs): UpdateField[] => [
+    ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
+    ...(update.title !== undefined ? ["manuallyNamed" as const] : []),
+    ...((update.fastMode ?? update.codexFastMode) !== undefined ? ["fastMode" as const, "codexFastMode" as const] : []),
+  ];
+
   /**
    * The one session update. `policy` says how it treats the fallback chain:
    * `updateSession` (a person or an agent) removes it on a model change and
    * releases a usage-limit hold; the chain's own move keeps it, lands on the
    * step's account, and is refused once the chain it moves for is gone.
    */
-  const applySessionUpdate = async ({
-    sessionId,
-    title,
-    tag,
-    manuallyNamed,
-    modelId,
-    presetId: requestedPresetIdArg,
-    reasoningEffort,
-    fastMode: requestedFastModeArg,
-    fastTier: requestedFastTier,
-    cursorCloudServiceTier: requestedCursorCloudServiceTier,
-    codexDaybreak: requestedCodexDaybreak,
-    codexFastMode: requestedLegacyFastModeArg,
-    interactionMode,
-    claudePermissionMode,
-    codexApprovalPolicy,
-    codexSandbox,
-    codexConfigSource,
-    opencodePermissionMode,
-    droidPermissionMode,
-    copilotPermissionMode,
-    copilotContextTier,
-    copilotAutoTier,
-    musePermissionMode: requestedMusePermissionModeArg,
-    cursorModeId,
-    cursorConfigValues: requestedCursorConfigValuesArg,
-    acpPermissionMode: requestedAcpPermissionMode,
-    devinPermissionMode: requestedDevinPermissionModeArg,
-    permissionMode,
-    spawnKind: requestedSpawnKind,
-    subagentTakeoverPromptShown,
-    autoContinueAtUsageLimit: requestedAutoContinueAtUsageLimit,
-    mcpServers: requestedMcpServers,
-    attachmentRoots: requestedAttachmentRoots,
-    runtimeActor,
-  }: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy & { clearCredential?: boolean }): Promise<AgentChatUpdateSessionResult> => {
+  const applySessionUpdate = async (
+    update: AgentChatUpdateSessionArgs,
+    /** `updateNumber`: the number that this update already has, when it runs again. */
+    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number },
+  ): Promise<AgentChatUpdateSessionResult> => {
+    const {
+      sessionId,
+      title,
+      tag,
+      manuallyNamed,
+      modelId,
+      presetId: requestedPresetIdArg,
+      reasoningEffort,
+      fastMode: requestedFastModeArg,
+      fastTier: requestedFastTier,
+      cursorCloudServiceTier: requestedCursorCloudServiceTier,
+      codexDaybreak: requestedCodexDaybreak,
+      codexFastMode: requestedLegacyFastModeArg,
+      interactionMode,
+      claudePermissionMode,
+      codexApprovalPolicy,
+      codexSandbox,
+      codexConfigSource,
+      opencodePermissionMode,
+      droidPermissionMode,
+      copilotPermissionMode,
+      copilotContextTier,
+      copilotAutoTier,
+      musePermissionMode: requestedMusePermissionModeArg,
+      cursorModeId,
+      cursorConfigValues: requestedCursorConfigValuesArg,
+      acpPermissionMode: requestedAcpPermissionMode,
+      devinPermissionMode: requestedDevinPermissionModeArg,
+      permissionMode,
+      spawnKind: requestedSpawnKind,
+      subagentTakeoverPromptShown,
+      autoContinueAtUsageLimit: requestedAutoContinueAtUsageLimit,
+      mcpServers: requestedMcpServers,
+      attachmentRoots: requestedAttachmentRoots,
+      runtimeActor,
+    } = update;
     // Cursor's Fast toggle sent as a model option by an older client becomes
     // the chat's Fast tier; an option record left empty by the fold clears.
     const foldedCursorFast = foldLegacyCursorFastConfigValue(
@@ -105996,6 +106047,9 @@ export function createAgentChatService(args: {
       ? foldedCursorFast.configValues ?? null
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
+    const updateNumber = policy.updateNumber ?? ++sessionUpdates;
+    const newest = newestUpdateOf.get(managed) ?? { model: 0, access: { update: 0, to: "" }, fields: new Map() };
+    newestUpdateOf.set(managed, newest);
     const assertExpectedFallbackChain = (): void => {
       if (policy.expectedChain !== undefined && managed.session.fallbackChain !== policy.expectedChain) {
         throw new FallbackChainMoveSupersededError();
@@ -106063,7 +106117,7 @@ export function createAgentChatService(args: {
     if (requestedDevinPermissionModeArg != null && !isAgentChatDevinPermissionMode(requestedDevinPermissionModeArg)) {
       throw new Error(`invalid_argument: devinPermissionMode must be one of ${AGENT_CHAT_DEVIN_PERMISSION_MODE_VALUES.join(", ")}.`);
     }
-    assertAgentPermissionCeiling(managed, {
+    const assertPermissionCeiling = (): void => assertAgentPermissionCeiling(managed, {
       runtimeActor,
       modelId,
       presetHarness: requestedPreset ? requestedPreset.harness : null,
@@ -106074,6 +106128,7 @@ export function createAgentChatService(args: {
       devinPermissionMode: requestedDevinPermissionModeArg,
       acpPermissionMode: requestedAcpPermissionMode,
     });
+    assertPermissionCeiling();
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && (title !== undefined || manuallyNamed !== undefined)) {
       throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
     }
@@ -106089,8 +106144,11 @@ export function createAgentChatService(args: {
         assertNoRerunInFlight(managed);
       }
       // A reconnect ends by writing the thread it got onto the chat, over the new model's.
+      const key = managed.session.credentialId?.trim() ?? "";
+      const nextKey = policy.clearCredential === true ? "" : policy.credentialId?.trim() || key;
       const changesModel = (modelId !== undefined && modelId !== managed.session.modelId)
-        || (requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null));
+        || (requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null))
+        || nextKey !== key;
       if (changesModel && continuityRecoveryInFlight.has(sessionId)) {
         throw markExpected(new Error(`${BRAND.NAME} is reconnecting this chat. Change its model when that is done.`), "user");
       }
@@ -106102,6 +106160,70 @@ export function createAgentChatService(args: {
     if (nextAttachmentRoots !== undefined && !isPersonalSession(managed.session)) {
       throw new Error("invalid_argument: attachmentRoots can only be updated on a personal chat.");
     }
+    // Every check the model switch and the server replacement make runs here,
+    // before either commits anything: a refused update must leave the old
+    // servers, the old reports, and a live runtime exactly as they were.
+    let requestedModel: {
+      /** Null for a preset's model that ADE files under another provider (DeepSeek in Claude Code). */
+      descriptor: ModelDescriptor | null;
+      nextProvider: AgentChatProvider;
+      nextModel: string;
+      presetId?: string;
+      /** A preset's model as its launch names it, when the chat moves onto that preset. */
+      launchModel?: string;
+    } | null = null;
+    if (requestedPreset || modelId !== undefined) {
+      const turnBefore = lastTurnStartedAtBySession.get(sessionId);
+      const busyBefore = runtimeMidTurn(managed);
+      const refuseIfChatEnded = chatEndCheck(managed, "The chat was closed before its model changed.");
+      if (requestedPreset) {
+        const { harness: nextProvider, model: nextModel } = requestedPreset;
+        const descriptor = getModelById(nextModel) ?? resolveModelAlias(nextModel) ?? null;
+        requestedModel = {
+          descriptor: descriptor && resolveProviderGroupForModel(descriptor) === nextProvider ? descriptor : null,
+          nextProvider,
+          nextModel,
+          presetId: requestedPresetId,
+          launchModel: requestedPresetId === managed.session.presetId?.trim()
+            ? nextModel
+            : await resolvePresetLaunchModel(nextProvider, requestedPresetId, nextModel),
+        };
+      } else {
+        requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
+          credentialId: policy.clearCredential === true ? null : policy.credentialId,
+          leavesPreset: requestedPresetIdArg === null,
+        });
+      }
+      // Both can wait for a list of models, and all of these can happen in that time.
+      refuseIfChatEnded();
+      assertExpectedFallbackChain();
+      assertPermissionCeiling();
+      assertNoCompetingChange();
+      const samePreset = requestedPresetIdArg === undefined || (managed.session.presetId ?? "") === requestedPresetId;
+      const sameModelNow = samePreset && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
+      const accessMovedOn = touchesPermissions && newest.access.update > updateNumber && newest.access.to !== accessSetBy(update);
+      if ((newest.model > updateNumber && !sameModelNow) || accessMovedOn) {
+        if (policy.expectedChain !== undefined) throw new FallbackChainMoveSupersededError();
+        throw new AdeExpectedError(`This chat's settings changed while ${BRAND.NAME} checked the model. Pick the model again if you still want it.`, "user");
+      }
+      // The switch would stop a turn or a compaction that started. Between two Cursor models the turn goes on, and
+      // the fallback chain still moves, as it does with no wait.
+      const stopsWork = requestedModel.nextProvider === "cursor"
+        ? managed.session.provider !== "cursor"
+        : requestedPreset !== null || isAcpChatProvider(requestedModel.nextProvider);
+      const turnStarted = (managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore)
+        || (!busyBefore && runtimeMidTurn(managed));
+      if (turnStarted && stopsWork && policy.expectedChain === undefined) {
+        throw turnInFlightError(`This chat started to work while ${BRAND.NAME} checked the model. Change the model when it is done.`);
+      }
+      // A title, an effort or another field that a newer update set stays: only the rest of this update still counts.
+      const replaced = (Object.keys(update) as UpdateField[])
+        .filter((field) => update[field] !== undefined && (newest.fields.get(field) ?? 0) > updateNumber);
+      if (replaced.length) {
+        return applySessionUpdate({ ...update, ...Object.fromEntries(replaced.map((field) => [field, undefined])) }, { ...policy, updateNumber });
+      }
+    }
+    // Read after that wait: another update can have changed these.
     const chatConfig = resolveChatConfig();
     const isIdentitySession = Boolean(managed.session.identityKey);
     const identityPinned = isPrimaryPinnedIdentity(managed.session.identityKey);
@@ -106148,32 +106270,6 @@ export function createAgentChatService(args: {
     /** The fallback chain this update's model change removed. */
     let removedFallbackChain: AgentChatFallbackChain | null = null;
 
-    // Every check the model switch and the server replacement make runs here,
-    // before either commits anything: a refused update must leave the old
-    // servers, the old reports, and a live runtime exactly as they were.
-    let requestedModel: {
-      /** Null for a preset's model that ADE files under another provider (DeepSeek in Claude Code). */
-      descriptor: ModelDescriptor | null;
-      nextProvider: AgentChatProvider;
-      nextModel: string;
-      presetId?: string;
-    } | null = null;
-    if (requestedPreset) {
-      const descriptor = getModelById(requestedPreset.model) ?? resolveModelAlias(requestedPreset.model) ?? null;
-      requestedModel = {
-        descriptor: descriptor && resolveProviderGroupForModel(descriptor) === requestedPreset.harness ? descriptor : null,
-        nextProvider: requestedPreset.harness,
-        nextModel: requestedPreset.model,
-        presetId: requestedPresetId,
-      };
-    } else if (modelId !== undefined) {
-      requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
-        credentialId: policy.clearCredential === true ? null : policy.credentialId,
-        leavesPreset: requestedPresetIdArg === null,
-      });
-      // The check can wait for a provider's list, and a rerun or a reconnect can start in that time.
-      assertNoCompetingChange();
-    }
     if (requestedModel && managed.session.sideChatParentSessionId && requestedModel.nextProvider !== managed.session.provider) {
       throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
     }
@@ -106275,6 +106371,9 @@ export function createAgentChatService(args: {
         }
       }
     }
+    // Only now: a person can keep the old model on Copilot's card, and then this update sets nothing.
+    if (touchesPermissions && updateNumber > newest.access.update) newest.access = { update: updateNumber, to: accessSetBy(update) };
+    for (const field of plainFieldsSetBy(update)) newest.fields.set(field, Math.max(newest.fields.get(field) ?? 0, updateNumber));
 
     // Before the model switch below, so the reports the switch recomputes
     // describe the servers it is switching WITH. Mid-turn the replacement
@@ -106350,6 +106449,7 @@ export function createAgentChatService(args: {
       const credentialChanged = leavesCredential || joinsCredential;
       const modelChanged = providerChanged || leavesPreset || joinsPreset || credentialChanged || !sameModel;
       modelSwitched = modelChanged;
+      if (modelChanged) newest.model = Math.max(newest.model, updateNumber);
       leavesFreeModel = modelChanged && isAdeFreeModelId(previousModelId);
       // A model picked by a person or an agent ends the chat's fallback chain:
       // the chain was built for the model it moved away from. Its own moves
@@ -106384,9 +106484,7 @@ export function createAgentChatService(args: {
         sessionLaunchPlanCache.delete(managed.session.id);
         launchPlanBlockBySession.delete(managed.session.id);
       }
-      const launchModel = joinsPreset && nextPresetId
-        ? await resolvePresetLaunchModel(nextProvider, nextPresetId, nextModel)
-        : nextModel;
+      const launchModel = requestedModel.launchModel ?? nextModel;
       if (providerChanged) {
         // What the Codex server last *reported* describes this session's Codex
         // thread, so leaving it behind a move to another provider draws a badge
@@ -106584,7 +106682,7 @@ export function createAgentChatService(args: {
       // Apply reasoningEffort BEFORE pre-warming so the query is created
       // with the correct thinking configuration. A preset carries its own
       // level and its source model's tiers, which a chat moving onto it takes
-      // unless the update names a level of its own.
+      // unless the update names a level of its own, or a newer update set one.
       const joinsTargetPreset = joinsPreset && Boolean(nextPresetId);
       const currentPreset: PresetReasoningSettings = !joinsTargetPreset && managed.session.presetId?.trim()
         ? presetReasoningSettings(managed.session.presetId.trim())
@@ -106596,7 +106694,8 @@ export function createAgentChatService(args: {
           : {};
       const switchEffort = reasoningEffort !== undefined
         ? reasoningEffort
-        : joinsTargetPreset ? nextPreset.effort : undefined;
+        : !joinsTargetPreset ? undefined
+          : (newest.fields.get("reasoningEffort") ?? 0) > updateNumber ? managed.session.reasoningEffort ?? null : nextPreset.effort;
       // Joining a preset adopts its saved level (or clears to the runtime
       // default when it has none); an explicit update still wins over it.
       if (switchEffort !== undefined || joinsTargetPreset) {

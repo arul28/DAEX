@@ -12,7 +12,8 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { connectSentry } from "../../../shared/sentry/capture";
-import { replaceDynamicCopilotModelDescriptors } from "../../../shared/modelRegistry";
+import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors, replaceDynamicCopilotModelDescriptors } from "../../../shared/modelRegistry";
+import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { copilotSdkModelDescriptors, invalidateCopilotModelCatalogCache, writeCopilotModelCatalogCache } from "./copilotModelsDiscovery";
 import { acquireCopilotSdkConnection } from "./copilotSdkPool";
 import * as harnessLaunch from "./harnessPresetLaunch";
@@ -84,6 +85,33 @@ describe("copilot chat runtime", () => {
     } else {
       expect(pool.setModel).toHaveBeenCalledTimes(1);
       expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/auto");
+    }
+  });
+
+  it("keeps the fields of a switch that waits when the person refuses a newer one on Copilot's card", async () => {
+    const list = (...ids: string[]) => replaceDynamicAcpModelDescriptors("antigravity", ids.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+    list("gemini-4-neon");
+    let listArrives = (): void => {};
+    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation((_provider, options) => options?.force
+      ? new Promise<boolean>((resolve) => { listArrives = () => { list("gemini-4-neon", "gemini-4-argon"); resolve(true); }; })
+      : Promise.resolve(true));
+    try {
+      replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }]));
+      const { harness: { service }, session: { id: sessionId } } = await openCopilotChat("full-auto");
+      const older = service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon", title: "My name" });
+      await waitFor(() => readList.mock.calls.some(([, options]) => options?.force));
+      mockState.copilotPooled.setModel.mockResolvedValueOnce({ needsConfirmation: true });
+      const newer = expect(service.updateSession({ sessionId, modelId: "github-copilot/other", title: "Other name" })).rejects.toThrow();
+      const card = () => service.listPendingInputs({ sessionId }).requests[0];
+      await waitFor(() => Boolean(card()));
+      await service.respondToInput({ sessionId, itemId: card()!.itemId!, decision: "accept", answers: { conversion: ["keep"] } } as never);
+      await newer;
+      listArrives();
+      await older;
+      expect(await service.getSessionSummary(sessionId)).toMatchObject({ modelId: "antigravity/gemini-4-argon", title: "My name" });
+    } finally {
+      readList.mockRestore();
+      replaceDynamicAcpModelDescriptors("antigravity", []);
     }
   });
 
