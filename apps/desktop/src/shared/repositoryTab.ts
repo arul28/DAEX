@@ -2,6 +2,7 @@ import { accountRepoScopeKey } from "./accountSettingsScope";
 import type { AccountProjectCopy, AccountProjectId, AccountProjectView } from "./accountProject";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
 import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
+import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "./projectFolderState";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "./machineIdentity";
 import type { ContainmentPlatform } from "./pathCase";
 import { normalizePathForComparison } from "./pathNormalize";
@@ -55,8 +56,12 @@ export type RepositoryTab =
  */
 export type MachineAddress = OpenProjectBinding;
 
-/** One copy of the tab's repository, joined from the account copy list and the live connections. */
-export type RepositoryCopy = {
+/**
+ * One copy of the tab's repository, joined from the account copy list and the
+ * live connections. Its `FolderPresence` is what the folder's own computer last
+ * said of it; absent when nothing did.
+ */
+export type RepositoryCopy = FolderPresence & {
   /** The tab this copy belongs to. */
   projectId: RepositoryTabId;
   /** The account machine key. Null for this computer until its identity is read, and for an SSH target with no key. */
@@ -228,15 +233,18 @@ export type RepositoryCopyInputs = {
   } | null;
   /** Machine names by account machine key, for machines with no saved connection. */
   machineNames?: Readonly<Record<string, string>>;
+  /** A lane's own ADE Cloud computer (`adeCloudLaneComputerForMachine`). */
+  isAdeCloudMachine?: (machine: { hostname: string | null; machineKey: string | null }) => boolean;
+  /** What an ADE Cloud computer shows ("ADE Cloud"), never its instance id; null for any other machine. */
+  adeCloudMachineLabel?: (machine: { hostname: string | null; machineKey: string | null }) => string | null;
+};
+
+export type RepositoryCopyOptions = {
   /**
    * Keep the Git worktree a project's CTO lives in. It is no copy, so only a
    * caller that looks for the CTO's folder (`pickCtoCheckout`) asks for it.
    */
   withCtoWorktree?: boolean;
-  /** A lane's own ADE Cloud computer (`adeCloudLaneComputerForMachine`). */
-  isAdeCloudMachine?: (machine: { hostname: string | null; machineKey: string | null }) => boolean;
-  /** What an ADE Cloud computer shows ("ADE Cloud"), never its instance id; null for any other machine. */
-  adeCloudMachineLabel?: (machine: { hostname: string | null; machineKey: string | null }) => string | null;
 };
 
 /** A connection's account machine key: the paired machine's key, or the target id for an SSH target. */
@@ -248,7 +256,8 @@ function machineName(connection: RemoteRuntimeConnectionStatus): string {
   return connection.target.name?.trim() || connection.target.hostname || connection.target.id;
 }
 
-function lastOpenedMs(value: string | number | null | undefined): number | null {
+/** A folder's `lastOpenedAt` as a number: this computer's recents hold an ISO time, another's registry epoch ms. */
+export function lastOpenedMs(value: string | number | null | undefined): number | null {
   if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
   if (typeof value !== "string" || !value) return null;
   const parsed = Date.parse(value);
@@ -275,6 +284,13 @@ function isUsableRemoteRow(row: RemoteRuntimeProjectRecord): boolean {
   return row.exists !== false && row.registrationSource !== "test";
 }
 
+/** What the folder's own computer says of a copy: whether it is there, and whether it holds the CTO. */
+function addFolderFacts(copy: RepositoryCopy, row: (FolderPresence & { holdsCto?: boolean }) | null | undefined): void {
+  if (!row) return;
+  Object.assign(copy, folderPresenceOf(row));
+  if (row.holdsCto) copy.holdsCto = true;
+}
+
 /**
  * Every copy of the tab's repository. Account copies (with their main flag)
  * come first; copies the live sources know but the account does not (no
@@ -285,6 +301,7 @@ function isUsableRemoteRow(row: RemoteRuntimeProjectRecord): boolean {
 export function buildRepositoryCopies(
   tab: RepositoryTab | null,
   inputs: RepositoryCopyInputs,
+  options: RepositoryCopyOptions = {},
 ): RepositoryCopy[] {
   if (!tab) return [];
   const thisMachine = inputs.thisMachine;
@@ -292,7 +309,7 @@ export function buildRepositoryCopies(
   const thisPlatform = thisMachine?.pathPlatform;
   const isCloud = inputs.isAdeCloudMachine ?? (() => false);
   const isNoCopy = (row: LinkedWorktreeFlags & { holdsCto?: boolean }): boolean =>
-    isLinkedWorktree(row) && !(inputs.withCtoWorktree && row.holdsCto === true);
+    isLinkedWorktree(row) && !(options.withCtoWorktree && row.holdsCto === true);
   const connectionByKey = new Map<string, RemoteRuntimeConnectionStatus>();
   for (const connection of inputs.connections) {
     connectionByKey.set(connectionMachineKey(connection), connection);
@@ -393,7 +410,7 @@ export function buildRepositoryCopies(
         // The account still lists a folder this computer reports as gone: the
         // copy stays in the list, but nothing can start or read there.
         if (recent?.exists === false) copy.address = null;
-        if (recent?.holdsCto) copy.holdsCto = true;
+        addFolderFacts(copy, recent);
         copies.push(copy);
         continue;
       }
@@ -411,7 +428,7 @@ export function buildRepositoryCopies(
         lastSeenAt: entry.lastSeenAt,
       });
       if (has(copy.machineId, copy.rootPath, copy.checkoutId)) continue;
-      if (row?.holdsCto) copy.holdsCto = true;
+      addFolderFacts(copy, row);
       copies.push(copy);
     }
   }
@@ -433,7 +450,7 @@ export function buildRepositoryCopies(
         isMain: project.isMain === true,
         lastSeenAt: lastOpenedMs(project.lastOpenedAt),
       }));
-      if (project.holdsCto) copies[copies.length - 1]!.holdsCto = true;
+      addFolderFacts(copies[copies.length - 1]!, project);
     }
   }
 
@@ -456,7 +473,7 @@ export function buildRepositoryCopies(
           isMain: row.isMain === true,
           lastSeenAt: lastOpenedMs(row.lastOpenedAt),
         }));
-        if (row.holdsCto) copies[copies.length - 1]!.holdsCto = true;
+        addFolderFacts(copies[copies.length - 1]!, row);
       }
     }
   }
@@ -477,7 +494,7 @@ export function buildRepositoryCopies(
       }
       continue;
     }
-    const best = pickLiveCheckout(list.map((copy) => ({ copy, lastOpenedAt: copy.lastSeenAt })));
+    const best = pickLiveCheckout(list.map((copy) => ({ copy, lastOpenedAt: copy.lastSeenAt, ...folderPresenceOf(copy) })));
     if (best) best.copy.isMain = true;
   }
   return copies;
@@ -552,8 +569,13 @@ export function startOnMachines(inputs: Pick<RepositoryCopyInputs, "connections"
 
 // ── Ordering helpers ────────────────────────────────────────────────────────
 
-/** Main copies first, then the newest, then by machine name, so ties never flip between renders. */
+/**
+ * Copies whose folder may be there first (as `pickLiveCheckout`), then main
+ * copies, then the newest, then by machine name, so ties never flip between renders.
+ */
 function compareCopies(a: RepositoryCopy, b: RepositoryCopy): number {
+  const aMayBeThere = folderMayBeThere(a);
+  if (aMayBeThere !== folderMayBeThere(b)) return aMayBeThere ? -1 : 1;
   if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
   const seen = (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0);
   if (seen !== 0) return seen;

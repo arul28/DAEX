@@ -7,6 +7,8 @@ import type { LaneSummary, OpenProjectBinding, RecentProjectSummary, TerminalSes
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
+import { buildRepositoryCopies, type RepositoryTab } from "../../shared/repositoryTab";
+import { withCtoFolder } from "../components/cto/ctoHomeMachine";
 import { AppStoreProvider, createProjectAppStore, useAppStore, type CrossMachineMachineLanes } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
 import { rowShowsConnected, sessionOwnerBindings } from "./cloudRestingRows";
@@ -275,6 +277,26 @@ describe("this computer's other checkouts of the tab's repository", () => {
     expect(ctoAt(worktree)).toBeNull();
     expect(ctoAt(main, { ...holder, exists: false })).toBe("/work/repo-a");
     expect(ctoAt({ ...holder, gitOriginUrl: "git@github.com:acme/other.git" }, folder("/work/no-origin", { gitOriginUrl: null }))).toBeNull();
+  });
+
+  // The machine list says a computer with only a worktree has no copy, but every CTO call needs the CTO's folder there.
+  it.each([
+    ["reaches the CTO in a Git worktree that is the computer's only folder", true, { hasRepo: true, routable: true, rootPath: "/box/wt" }],
+    ["never takes a worktree the CTO does not live in", false, { hasRepo: false, routable: false, rootPath: null }],
+  ])("%s", (_label, holdsCto, expected) => {
+    const tab: RepositoryTab = { kind: "account", id: "ap_1", displayName: "repo-a", iconDataUrl: null, host: "github.com", repoKeys: ["repo:github.com/acme/repo-a"] };
+    const folders = buildRepositoryCopies(tab, {
+      accountCopies: null,
+      connections: [{
+        state: "connected",
+        target: { id: "box", name: "Box", hostname: "box" },
+        projects: [{ projectId: "wt", rootPath: "/box/wt", displayName: "repo-a", gitOriginUrl: "git@github.com:acme/repo-a.git", exists: true, holdsCto, worktreeOf: { rootPath: "/gone/repo-a", displayName: "repo-a" } }],
+      }],
+      thisMachine: null,
+    } as unknown as Parameters<typeof buildRepositoryCopies>[1], { withCtoWorktree: true });
+    const box = { machineId: "box", machineName: "Box", online: true, pin: null, hasRepo: false, routable: false } as unknown as Parameters<typeof withCtoFolder>[0];
+    const { hasRepo, routable, pin } = withCtoFolder(box, folders);
+    expect({ hasRepo, routable, rootPath: pin?.rootPath ?? null }).toEqual(expected);
   });
 
   it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {

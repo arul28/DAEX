@@ -30,6 +30,7 @@ import {
   type MachineAddress,
   type RepositoryCopy,
   type RepositoryCopyInputs,
+  type RepositoryCopyOptions,
   type RepositoryTab,
   type StartOnChoice,
 } from "../../shared/repositoryTab";
@@ -237,7 +238,11 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
   }), [cloudIndex, computers, connections, list.machineNames, thisComputer]);
 }
 
-function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean, withCtoWorktree = false): RepositoryCopiesState {
+/** Constants, so the copies are not built again on each render. */
+const NO_OPTIONS: RepositoryCopyOptions = {};
+const CTO_FOLDER_OPTIONS: RepositoryCopyOptions = { withCtoWorktree: true };
+
+function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean, options: RepositoryCopyOptions = NO_OPTIONS): RepositoryCopiesState {
   const on = active && tab != null;
   const list = useAccountProjectList();
   const sources = useRepositoryCopySources(on);
@@ -247,11 +252,11 @@ function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean, with
     return list.projects.find((project) => project.id === tab.id)?.copies ?? [];
   }, [list, tab]);
 
-  const inputs = useMemo<RepositoryCopyInputs>(() => ({ ...sources, accountCopies, withCtoWorktree }), [accountCopies, sources, withCtoWorktree]);
+  const inputs = useMemo<RepositoryCopyInputs>(() => ({ ...sources, accountCopies }), [accountCopies, sources]);
 
   const copies = useMemo(
-    () => (tab ? buildRepositoryCopies(tab, inputs) : NO_COPIES),
-    [inputs, tab],
+    () => (tab ? buildRepositoryCopies(tab, inputs, options) : NO_COPIES),
+    [inputs, options, tab],
   );
   return { copies, inputs };
 }
@@ -267,7 +272,7 @@ export function useRepositoryCopies(tab: RepositoryTab | null, active = true): R
 
 /** The folders a project's CTO can live in, for `pickCtoCheckout`: the copies, and a Git worktree that holds it. */
 export function useCtoFolders(tab: RepositoryTab | null, active = true): RepositoryCopy[] {
-  return useRepositoryCopyState(tab, active, true).copies;
+  return useRepositoryCopyState(tab, active, CTO_FOLDER_OPTIONS).copies;
 }
 
 export type StartOnState = {

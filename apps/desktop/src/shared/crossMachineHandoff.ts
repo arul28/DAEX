@@ -17,6 +17,7 @@ import type {
 } from "./types";
 import { BRAND } from "./brand";
 import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
+import { folderMayBeThere, type FolderPresence } from "./projectFolderState";
 
 /**
  * The code a destination's definitive return refusal carries (it never
@@ -314,17 +315,10 @@ export function isHostedRepositoryOrigin(origin: string | null | undefined): ori
 }
 
 /** The fields of a registered project that say which checkout is the one in use. */
-export type RegisteredCheckoutRank = LinkedWorktreeFlags & {
+export type RegisteredCheckoutRank = LinkedWorktreeFlags & FolderPresence & {
   lastOpenedAt?: number | null;
   /** "system" is a folder something ran ADE in, not one the person opened. */
   catalogVisibility?: "recent" | "system" | null;
-  /**
-   * Set by `projects.list`: true when the project's folder is on that machine,
-   * false when it was deleted. Left out when that is not known: its drive is
-   * not plugged in, or the brain is too old to look. Then a folder that is
-   * there goes first.
-   */
-  exists?: boolean;
   /**
    * The repository's main folder on its computer (Settings › Location, "Main").
    * A computer can hold two folders of one repository, often because it was
@@ -339,13 +333,15 @@ export type RegisteredCheckoutRank = LinkedWorktreeFlags & {
  * Picks the checkout of one repository to route to on another machine. A
  * machine often registers a repository several times (a moved checkout, release
  * copies in a temp folder, another tool's worktrees), and every caller that
- * routes by repository must land on the same one: a folder that is there beats
- * one that is gone, a real checkout beats a Git worktree registered as a
- * project, a folder known to be there beats one that may not be (its drive is
- * not plugged in), the repository's main folder beats another copy of it, a project the
+ * routes by repository must land on the same one: a folder that may be there
+ * beats one whose drive is not plugged in, which beats one that is gone, a real
+ * checkout beats a Git worktree registered as a project, the repository's main
+ * folder beats another copy of it, a project the
  * person opened beats one ADE registered on its own, then the most recently
- * opened wins, then registry order. A folder that is gone still wins when
- * nothing else matches, so the caller hears why it can't be opened instead of
+ * opened wins, then registry order. A folder on a slow disk (`unknown`) keeps its
+ * rank. One whose brain says nothing of it (an older brain, with the drive not
+ * plugged in) goes after one the same brain says is there. A folder that is gone
+ * still wins when nothing else matches, so the caller hears why it can't be opened instead of
  * "not found".
  *
  * `candidates` are the records that already match the repository.
@@ -367,12 +363,37 @@ export function pickCtoCheckout<T extends RegisteredCheckoutRank>(candidates: re
   return pickLiveCheckout(candidates.filter((candidate) => candidate.holdsCto === true)) ?? pickLiveCheckout(candidates);
 }
 
+/**
+ * The folder of a repository's CTO among one computer's registered projects:
+ * the one that holds it, also a Git worktree, else a checkout (`pickCtoCheckout`).
+ * A worktree that does not hold it is never the answer, nor is a deleted
+ * folder. `origins` are the repository's addresses.
+ */
+export function pickCtoCheckoutOf<T extends RegisteredCheckoutRank & { gitOriginUrl?: string | null }>(
+  projects: readonly T[],
+  origins: readonly string[],
+): T | null {
+  const identities = origins.map(normalizeGitRemoteIdentity);
+  return pickCtoCheckout(projects.filter((project) => {
+    if (project.exists === false || (project.holdsCto !== true && isLinkedWorktree(project))) return false;
+    const identity = normalizeGitRemoteIdentity(project.gitOriginUrl);
+    return identity !== null && identities.includes(identity);
+  }));
+}
+
+/** Deleted, then on a drive that is not plugged in, then any folder that may be there. */
+function presenceRank(folder: FolderPresence): number {
+  if (folder.exists === false) return 0;
+  return folderMayBeThere(folder) ? 2 : 1;
+}
+
 function checkoutOutranks(candidate: RegisteredCheckoutRank, current: RegisteredCheckoutRank): boolean {
-  const candidatePresent = candidate.exists !== false;
-  if (candidatePresent !== (current.exists !== false)) return candidatePresent;
+  const presence = presenceRank(candidate) - presenceRank(current);
+  if (presence !== 0) return presence > 0;
   const candidateWorktree = isLinkedWorktree(candidate);
   if (candidateWorktree !== isLinkedWorktree(current)) return !candidateWorktree;
-  if ((candidate.exists === true) !== (current.exists === true)) return candidate.exists === true;
+  const candidateSaid = candidate.exists === true || candidate.folderState === "unknown";
+  if (candidateSaid !== (current.exists === true || current.folderState === "unknown")) return candidateSaid;
   if ((candidate.isMain === true) !== (current.isMain === true)) return candidate.isMain === true;
   const candidateOpened = candidate.catalogVisibility !== "system";
   if (candidateOpened !== (current.catalogVisibility !== "system")) return candidateOpened;

@@ -70,8 +70,10 @@ import {
   THIS_MACHINE_ID,
   THIS_MACHINE_NAME,
 } from "../../shared/machineIdentity";
-import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
+import { normalizeGitRemoteIdentity, pickCtoCheckoutOf } from "../../shared/crossMachineHandoff";
 import { isLinkedWorktree } from "../../shared/linkedWorktree";
+import { preferFoldersThatMayBeThere } from "../../shared/projectFolderState";
+import { lastOpenedMs } from "../../shared/repositoryTab";
 import {
   EMPTY_MACHINE_BRANCH_STATES,
   toMachineBranchState,
@@ -443,7 +445,7 @@ function isCheckoutOfRepository(
   return linkedRoots.has(localPathKey(candidate.rootPath));
 }
 
-function localBindingOf(project: RecentProjectSummary): Extract<OpenProjectBinding, { kind: "local" }> {
+function localBindingOf(project: Pick<RecentProjectSummary, "rootPath" | "displayName" | "gitOriginUrl">): Extract<OpenProjectBinding, { kind: "local" }> {
   return {
     kind: "local",
     key: `local:${project.rootPath}`,
@@ -463,7 +465,10 @@ export function resolveThisMachineBindingForOrigin(
   // The repository's main folder first, under any of its addresses. Else a
   // checkout with the tab's own origin, which main accepts on the origin
   // alone; a linked checkout on the other origin only when there is none.
-  const checkouts = projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
+  // A folder whose drive is not plugged in comes after all of them.
+  const checkouts = preferFoldersThatMayBeThere(
+    projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots)),
+  );
   const ownOrigin = originIdentity
     ? checkouts.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
     : [];
@@ -473,23 +478,17 @@ export function resolveThisMachineBindingForOrigin(
   return localProject ? localBindingOf(localProject) : null;
 }
 
-/**
- * This computer's folder of a repository's CTO, whose addresses are `origins`:
- * the folder that holds it, also a Git worktree, else a checkout, the main one
- * first. A worktree that does not hold it is never the answer.
- */
+/** This computer's folder of a repository's CTO, whose addresses are `origins` (`pickCtoCheckoutOf`). */
 export function resolveThisMachineCtoBinding(
   projects: readonly RecentProjectSummary[],
   origins: readonly string[],
 ): Extract<OpenProjectBinding, { kind: "local" }> | null {
-  const identities = origins.map(normalizeGitRemoteIdentity);
-  const folders = projects.filter((project) => {
-    if (project.kind === "remote" || project.exists === false) return false;
-    if (project.holdsCto !== true && isLinkedWorktree(project)) return false;
-    const identity = normalizeGitRemoteIdentity(project.gitOriginUrl);
-    return identity !== null && identities.includes(identity);
-  });
-  const folder = folders.find((project) => project.holdsCto) ?? folders.find((project) => project.isMain) ?? folders[0];
+  const folder = pickCtoCheckoutOf(
+    projects
+      .filter((project) => project.kind !== "remote")
+      .map((project) => ({ ...project, lastOpenedAt: lastOpenedMs(project.lastOpenedAt) })),
+    origins,
+  );
   return folder ? localBindingOf(folder) : null;
 }
 
@@ -5273,7 +5272,7 @@ function useCheckoutCatalog(active: boolean): readonly RecentProjectSummary[] {
   const held = useRef<{ key: string; folders: readonly RecentProjectSummary[] }>({ key: "[]", folders: [] });
   return useMemo(() => {
     const key = JSON.stringify(catalog.map((folder) => [
-      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.isMain === true, folder.worktreeOf != null,
+      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.folderState ?? null, folder.isMain === true, folder.worktreeOf != null,
     ]));
     if (held.current.key !== key) held.current = { key, folders: catalog };
     return held.current.folders;

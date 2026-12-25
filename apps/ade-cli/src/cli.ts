@@ -3024,7 +3024,8 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex projects list --text                     Projects whose folder is gone are hidden; --include-missing lists them
     $ daex projects list --account --text           Your ${BRAND.NAME} account's projects, with each copy and its computer
                                                     Any command takes --project-root <ap_id|owner/name> for this computer's copy,
-                                                    or --machine <name> --machine-project <ap_id|owner/name> for another computer's
+                                                    or --machine <name> --machine-project <ap_id|owner/name|repository address>
+                                                    for another computer's
     $ daex projects add /path/to/project [--display-name <name>]
     $ daex projects add /path/to/project --display-name Clicker
                                                     Rename a project in place: its folder, id and lanes stay.

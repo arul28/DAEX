@@ -86,7 +86,7 @@ const ProjectsCardRowView = memo(function ProjectsCardRowView({ row, ctx, closeD
       && binding.targetId === summary.remote.targetId
       && binding.projectId === summary.remote.projectId;
   });
-  const canMerge = !isRemote && Boolean(rp.worktreeOf) && rp.exists;
+  const canMerge = !isRemote && rp.worktreeOf != null && !rp.worktreeOf.missing && rp.exists;
   const machine = webMachineFor(ctx, targetId);
   // The connect/open stages belong to the row that was clicked. Every other
   // row on the same machine sees the same machine-level "connecting", so it

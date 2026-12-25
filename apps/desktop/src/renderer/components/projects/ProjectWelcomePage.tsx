@@ -738,7 +738,7 @@ export function ProjectWelcomePage() {
         onTogglePin: () => void handleTogglePin(group),
       },
     );
-    const canMerge = !remoteBinding && Boolean(rp.worktreeOf) && rp.exists;
+    const canMerge = !remoteBinding && rp.worktreeOf != null && !rp.worktreeOf.missing && rp.exists;
     const entries: Array<ContextMenuEntry | null> = [
       { kind: "item", key: "open", label: "Open", icon: FolderOpen, onSelect: () => handleOpen(rp) },
       !webMode && (localReady || connected)

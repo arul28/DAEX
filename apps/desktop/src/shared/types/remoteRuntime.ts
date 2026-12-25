@@ -1,3 +1,4 @@
+import type { FolderPresence } from "../projectFolderState";
 import type { ProjectIcon, UpdateWaitingFor, WorktreeParentRef } from "./core";
 import type { SyncPairingHostIdentity, UpdateBlockHolder } from "./sync";
 
@@ -105,12 +106,9 @@ export type RemoteRuntimeProjectRecord = {
   gitOriginUrl: string | null;
   catalogVisibility?: "recent" | "system";
   registrationSource?: "desktop" | "mobile" | "cli-explicit" | "runtime-auto" | "test";
-  /**
-   * False when the project's folder is not on the host (deleted, or on a drive
-   * that isn't mounted). Absent from older hosts and when the check ran out of
-   * time; treat absent as present.
-   */
+  /** Whether the folder is on the host (`FolderPresence`). Treat both absent (an older host) as present. */
   exists?: boolean;
+  folderState?: FolderPresence["folderState"];
   /**
    * The main checkout, when the folder is a Git worktree of one and so not a
    * checkout of its own. Null: the host looked, and it is none. Absent from

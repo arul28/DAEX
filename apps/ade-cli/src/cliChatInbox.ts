@@ -2,7 +2,8 @@ import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
 import { isUserOnlyConsentCard } from "../../desktop/src/shared/types/macDesktop";
 import { readPasswordLoginRequestCard } from "../../desktop/src/shared/passwordLoginRequest";
 import { optionsForQuestion } from "../../desktop/src/shared/pendingInputAnswers";
-import { oneLine, pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
+import { oneLine, printableText } from "../../desktop/src/shared/ansiStrip";
+import { pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../desktop/src/shared/types/sessions";
 import { buildDeeplink, parseDeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
@@ -404,5 +405,5 @@ function formatChatInbox(value: unknown): string {
     for (const command of item.respond) lines.push(`  $ ${command}`);
   }
   for (const row of unavailable) lines.push("", `${asString(row.machine) ?? "machine"}: ${asString(row.unavailable)}`);
-  return lines.map((line) => line.replace(/\p{Cc}+/gu, " ")).join("\n");
+  return lines.map(printableText).join("\n");
 }

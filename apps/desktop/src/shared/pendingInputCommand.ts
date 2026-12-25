@@ -1,3 +1,4 @@
+import { oneLine } from "./ansiStrip";
 import { BRAND } from "./brand";
 import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest } from "./types/chat";
 import { isUserOnlyConsentCard } from "./types/macDesktop";
@@ -18,11 +19,6 @@ import { buildAnswers, isQuestionKind, optionsForQuestion } from "./pendingInput
 const MAX_QUESTION_CHARS = 600;
 const MAX_OPTION_CHARS = 200;
 const MAX_OPTIONS = 12;
-
-/** Text of a card on one line, without the control characters that move a cursor or color a terminal. */
-export function oneLine(text: string): string {
-  return text.replace(/[\s\p{Cc}]+/gu, " ").trim();
-}
 
 function clip(text: string, max: number): string {
   const flat = oneLine(text);

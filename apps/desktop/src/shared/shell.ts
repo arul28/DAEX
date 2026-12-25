@@ -59,6 +59,16 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
 }
 
 /**
+ * One word of a command that is printed for a person or an agent to run: bare
+ * when no shell on `platform` acts on it, so a plain command reads as typed. A
+ * `\` separates folders on Windows only; a POSIX shell takes it off.
+ */
+export function quotePrintedWord(word: string, platform: ShellPlatform = currentShellPlatform()): string {
+  const plain = isWindowsPlatform(platform) ? /^(?!=)[\w@%+=:,./\\-]+$/ : /^(?!=)[\w@%+=:,./-]+$/;
+  return plain.test(word) ? word : quoteShellArg(word, { platform });
+}
+
+/**
  * An id that goes into a suggested command as it is. It can come from another
  * computer, and a person or an agent pastes the command into a shell this app
  * does not know: no spaces or quotes, nothing a shell acts on, and never a

@@ -1,6 +1,7 @@
 // Shared text renderers for the normal CLI and lane-local single actions.
 // Keep this module independent of the full CLI and its runtime dependencies.
 import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
+import { oneLine } from "../../desktop/src/shared/ansiStrip";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON } from "../../desktop/src/shared/types/iosSimulator";
@@ -40,8 +41,8 @@ function displayPrefixWithinCells(value: string, budget: number): string {
 }
 
 export function truncateCell(value: string, width = 42): string {
-  // Another computer can send the value: nothing in it may move the cursor or color the terminal.
-  const normalized = value.replace(/[\s\p{Cc}]+/gu, " ").trim();
+  // Another computer can send the value: nothing in it may move the cursor, color the terminal or reorder the row.
+  const normalized = oneLine(value);
   if (terminalDisplayWidth(normalized) <= width) return normalized;
   if (width <= 3) return displayPrefixWithinCells(normalized, Math.max(0, width));
   return `${displayPrefixWithinCells(normalized, width - 3)}...`;

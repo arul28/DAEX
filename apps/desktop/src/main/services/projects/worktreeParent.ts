@@ -78,7 +78,7 @@ export function listLinkedLaneWorktreeRoots(projectRoot: string): string[] {
 /**
  * The main checkout of a Git worktree, for a label and to tell a worktree from
  * a clone. It may not be there: its drive is not plugged in, or its path is
- * Windows' (`Q:\app`) while this is WSL. A caller that opens it checks first.
+ * Windows' (`Q:\app`) while this is WSL. `missing` says so.
  */
 export function resolveWorktreeParentRef(worktreeRoot: string): WorktreeParentRef | null {
   const managedWorktree = findAdeManagedWorktreeRoot(worktreeRoot);
@@ -92,11 +92,14 @@ export function resolveWorktreeParentRef(worktreeRoot: string): WorktreeParentRe
   const parentRoot = linkedWorktreeParentRoot(worktreeRoot);
   if (!parentRoot) return null;
   // Another OS's path is not looked for: here it would read as a relative one.
-  if (!path.isAbsolute(parentRoot)) return { rootPath: parentRoot, displayName: path.win32.basename(parentRoot) };
+  if (!path.isAbsolute(parentRoot)) return { rootPath: parentRoot, displayName: path.win32.basename(parentRoot), missing: true };
+  let missing = false;
   try {
     if (!fs.statSync(parentRoot).isDirectory()) return null;
-  } catch {
+  } catch (error) {
     // Not there now: the folder is still its worktree, never a checkout of its own.
+    const { code } = error as NodeJS.ErrnoException;
+    missing = code === "ENOENT" || code === "ENOTDIR";
   }
 
   // Canonicalize the same way projectPathInspector's toParentInfo does, so a
@@ -107,5 +110,6 @@ export function resolveWorktreeParentRef(worktreeRoot: string): WorktreeParentRe
   return {
     rootPath: resolvedParentRoot,
     displayName: path.basename(resolvedParentRoot),
+    ...(missing ? { missing: true } : {}),
   };
 }

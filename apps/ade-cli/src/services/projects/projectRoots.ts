@@ -191,9 +191,11 @@ function rememberLinkedWorktreeGit(key: string, entry: LinkedWorktreeGitCacheEnt
  * without spawning git. Git writes the pointer both ways — `<checkout>/.git`
  * names `<common>/worktrees/<name>`, whose `gitdir` file names the checkout's
  * `.git` back — and both are required, so a `.git` file that merely has the
- * right shape cannot claim a repository. The shared directory comes from the
- * admin directory's `commondir` file when Git wrote one (it always does now),
- * which also covers a bare repository whose checkouts are all worktrees.
+ * right shape cannot claim a repository. The shared directory is the one the
+ * admin directory sits in, also for a bare repository whose checkouts are all
+ * worktrees. The admin directory's `commondir` file (Git always writes one now)
+ * must name that same directory: a pointer to an admin directory outside any
+ * repository could otherwise claim someone else's `.git` through it.
  */
 function linkedWorktreeGit(worktreeRoot: string, preStatedGitFile?: fs.Stats): LinkedWorktreeGitResult | null {
   const gitPath = path.join(worktreeRoot, ".git");
@@ -283,7 +285,11 @@ function linkedWorktreeGit(worktreeRoot: string, preStatedGitFile?: fs.Stats): L
   } catch {
     // Older Git without `commondir`: the admin directory sits in `<common>/worktrees/`.
   }
-  const value = { adminDir, commonGitDir };
+  const holdsAdminDir = pathsEqual(
+    realpathIfExists(path.dirname(path.dirname(adminDir))),
+    realpathIfExists(commonGitDir),
+  );
+  const value = holdsAdminDir ? { adminDir, commonGitDir } : null;
   rememberLinkedWorktreeGit(key, {
     gitFileStamp,
     adminGitdirPath,
@@ -392,7 +398,13 @@ export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promis
     if (!pathsEqual(pointedBack, own)) return undefined;
     // Older Git wrote no `commondir`: the admin directory sits in `<common>/worktrees/`.
     const common = (await fs.promises.readFile(path.join(adminDir, "commondir"), "utf8").catch(() => "")).trim();
-    const commonGitDir = common ? path.resolve(adminDir, common) : path.dirname(path.dirname(adminDir));
+    const adminHolder = path.dirname(path.dirname(adminDir));
+    const commonGitDir = common ? path.resolve(adminDir, common) : adminHolder;
+    if (common) {
+      // A `commondir` that names another repository proves nothing (`linkedWorktreeGit`).
+      const [holder, shared] = await Promise.all([fs.promises.realpath(adminHolder), fs.promises.realpath(commonGitDir)]);
+      if (!pathsEqual(holder, shared)) return undefined;
+    }
     if (!nameEquals(path.basename(commonGitDir), ".git")) return null;
     const parent = await fs.promises.realpath(path.dirname(commonGitDir));
     return (await fs.promises.stat(parent)).isDirectory() ? parent : undefined;

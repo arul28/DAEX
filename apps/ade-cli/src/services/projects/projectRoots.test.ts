@@ -92,6 +92,22 @@ describe("linked lane project roots", () => {
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
   });
 
+  // Every folder and file here is the attacker's, so the back-pointer matches.
+  // Believed, commands run in it would act in the victim's project.
+  it("rejects a commondir that claims a repository its admin folder is not in", async () => {
+    const victim = makeLinkedWorktree().parent;
+    const evil = path.join(path.dirname(victim), "evil");
+    const admin = path.join(evil, "meta", "worktrees", "x");
+    fs.mkdirSync(admin, { recursive: true });
+    fs.writeFileSync(path.join(evil, ".git"), `gitdir: ${admin}\n`);
+    fs.writeFileSync(path.join(admin, "gitdir"), `${path.join(evil, ".git")}\n`);
+    fs.writeFileSync(path.join(admin, "commondir"), `${path.join(victim, ".git")}\n`);
+
+    expect(verifiedWorktreeParentRoot(evil)).toBeNull();
+    expect(findLinkedLaneWorktreeRoot(evil)).toBeNull();
+    expect(await readLinkedWorktreeParentRoot(evil)).toBeUndefined();
+  });
+
   it("says a worktree replaced by a plain folder is none, and nothing of a folder that is gone", async () => {
     const { parent, worktree } = makeLinkedWorktree();
     expect(await readLinkedWorktreeParentRoot(worktree)).toBe(fs.realpathSync.native(parent));

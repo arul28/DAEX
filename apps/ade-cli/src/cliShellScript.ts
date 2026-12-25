@@ -7,7 +7,8 @@ const SHELL_SCRIPT_MAX_BYTES = 1_000_000;
 
 export function shellEscapeToken(value: string): string {
   if (!value.length) return "''";
-  if (/^[a-zA-Z0-9_./:=@%+-]+$/.test(value)) return value;
+  // zsh reads a leading `=` as a program to look up.
+  if (/^(?!=)[a-zA-Z0-9_./:=@%+-]+$/.test(value)) return value;
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 

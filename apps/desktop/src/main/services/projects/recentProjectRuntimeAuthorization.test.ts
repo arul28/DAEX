@@ -38,7 +38,7 @@ it.each<[string, (root: string) => string, string | null]>([
     fs.mkdirSync(worktree);
     fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${path.join(main, ".git", "worktrees", "feature")}\n`);
     expect(toShallowRecentProjectSummary({ rootPath: worktree, displayName: "feature", lastOpenedAt: "" }).worktreeOf ?? null)
-      .toEqual(displayName ? { rootPath: main, displayName } : null);
+      .toEqual(displayName ? { rootPath: main, displayName, missing: true } : null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

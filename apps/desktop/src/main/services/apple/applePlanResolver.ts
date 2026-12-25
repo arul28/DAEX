@@ -45,7 +45,7 @@ import {
 } from "../../../shared/applePlan";
 import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
-import { quoteShellArg } from "../../../shared/shell";
+import { quotePrintedWord } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 import { isForeignUncPath } from "../shared/utils";
@@ -3440,7 +3440,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ...(replayPath ? ["--path", replayPath] : []),
       ...(where ? [] : targetFlags(rawArgs.targetPreference)),
       ...buildFlags(rawArgs.build),
-      "--ask"].map((word) => (/^(?!=)[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
+      "--ask"].map((word) => quotePrintedWord(word)).join(" ");
 
     // A preview or a test asks through the one "Where should iPhone work run?" card.
     if (rawArgs.intent === "preview" || rawArgs.intent === "test") {
