@@ -741,7 +741,7 @@ struct WorkCloudLaunchSetupCard: View {
             // GitHub access is the blocker: one tap to the page that fixes it, then Retry.
             WorkChatLaunchCapsuleButton(title: github.label, symbol: "arrow.up.right.square", primary: true) {
               openedGitHubInstallURL = true
-              GitHubDirectClient.shared.invalidateDiagnoses()
+              GitHubDirectClient.invalidateDiagnosesIfInitialized()
               openURL(url)
             }
           }
@@ -792,7 +792,7 @@ struct WorkCloudLaunchSetupCard: View {
     .onChange(of: scenePhase) { _, phase in
       guard phase == .active, openedGitHubInstallURL else { return }
       openedGitHubInstallURL = false
-      GitHubDirectClient.shared.invalidateDiagnoses()
+      GitHubDirectClient.invalidateDiagnosesIfInitialized()
     }
     .alert(
       workCloudLaunchCancelTitle(entry),

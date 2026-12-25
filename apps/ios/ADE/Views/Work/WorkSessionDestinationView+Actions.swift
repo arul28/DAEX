@@ -676,6 +676,56 @@ extension WorkSessionDestinationContent {
     return remote ?? syncService
   }
 
+  /// Target project on the focused computer for `chat.modelCatalog` when the
+  /// in-chat model picker queries `syncService` (`ADE-IOS-45`). Nil for
+  /// personal chats, remote-machine chats (which query their own connection via
+  /// `catalogMachine`), and chats belonging to the focused computer's active
+  /// open project. Non-nil when an account project is focused or the chat
+  /// belongs to another project/checkout on the focused computer.
+  var modelPickerCatalogProject: SyncCatalogProject? {
+    guard !personalChat,
+          let host = providerSignInHost,
+          host === syncService
+    else { return nil }
+    let focusedKey = syncService.focusedMachineKey
+    let candidate: (projectId: String, rootPath: String?)? = {
+      if let context = chatContext,
+         context.machineKey == nil || context.machineKey == focusedKey {
+        let parsed = syncFleetParseMarkedProjectId(context.projectId)
+        if let parsed, parsed.machineKey != focusedKey { return nil }
+        let plainId = (parsed?.projectId ?? context.projectId)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plainId.isEmpty {
+          return (plainId, context.projectRootPath)
+        }
+      }
+      let scope = syncService.chatCommandScope(for: sessionId)
+      if let rawId = scope.projectId {
+        let parsed = syncFleetParseMarkedProjectId(rawId)
+        if let parsed, parsed.machineKey != focusedKey { return nil }
+        let plainId = (parsed?.projectId ?? rawId)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plainId.isEmpty {
+          return (plainId, scope.rootPath)
+        }
+      }
+      if let routed = syncService.routedRemoteMachineChat(sessionId),
+         routed.machineKey == focusedKey {
+        let plainId = routed.projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plainId.isEmpty {
+          return (plainId, routed.rootPath.isEmpty ? nil : routed.rootPath)
+        }
+      }
+      return nil
+    }()
+    guard let candidate else { return nil }
+    if !syncService.isAccountProjectScope,
+       syncService.isActiveProject(id: candidate.projectId, rootPath: candidate.rootPath) {
+      return nil
+    }
+    return SyncCatalogProject(id: candidate.projectId, rootPath: candidate.rootPath)
+  }
+
   /// The chat's own machine is an ADE Cloud computer (its key, never the
   /// tab's machine unless the chat lives there).
   var providerSignInIsAdeCloud: Bool {

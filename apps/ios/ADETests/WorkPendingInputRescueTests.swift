@@ -329,4 +329,82 @@ final class WorkQuestionAnswerBuilderTests: XCTestCase {
     XCTAssertEqual(payload.answers["q1"], .string("ship"))
     XCTAssertEqual(payload.sharedFreeform, "after CI")
   }
+
+  func testEmptyThreadBackfillKeyFiresOnlyWhenIdleEmptyAndPageable() {
+    XCTAssertEqual(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      ),
+      "sess-1"
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 1,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .loading,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .failed("timeout"),
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: false,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: true
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false,
+        emptyPageChainLimitReached: true
+      )
+    )
+  }
+
+  func testModelPickerRefusalErrorMatchesOnlyAdeCode26() {
+    let refusal = NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "Pick a lane on a computer or on DAEX Cloud."])
+    let unreachable = NSError(domain: "ADE", code: 14, userInfo: nil)
+    let otherDomain = NSError(domain: "OtherDomain", code: 26, userInfo: nil)
+    XCTAssertTrue(workModelPickerIsRefusalError(refusal))
+    XCTAssertFalse(workModelPickerIsRefusalError(unreachable))
+    XCTAssertFalse(workModelPickerIsRefusalError(otherDomain))
+    XCTAssertFalse(workModelPickerIsRefusalError(CancellationError()))
+  }
 }

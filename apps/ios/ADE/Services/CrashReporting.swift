@@ -357,6 +357,28 @@ enum CrashReporting {
   /// each one opened its own issue. They group as `mx_hang` plus the ADE
   /// function, else `no_app_frame`: a MetricKit report arrives a day later,
   /// so the screen shown then says nothing about it.
+  /// Early cold-launch window in which an unattributed hang (no in-app frame
+  /// and no shown ADE screen yet) gets its own `launch_no_app_frame`
+  /// fingerprint so launch freezes do not merge into the post-launch
+  /// `no_app_frame` catch-all bucket (`ADE-IOS-3D`).
+  static let launchHangWindowSeconds = 10
+
+  static func appHangFingerprintSite(
+    innermostAppFunction: String?,
+    shownScreen: String?,
+    isMetricKitHang: Bool,
+    secondsSinceLaunch: Int?
+  ) -> String {
+    if let innermostAppFunction { return innermostAppFunction }
+    if !isMetricKitHang, let shownScreen { return "screen:\(shownScreen)" }
+    if !isMetricKitHang,
+       let secondsSinceLaunch,
+       (0...launchHangWindowSeconds).contains(secondsSinceLaunch) {
+      return "launch_no_app_frame"
+    }
+    return "no_app_frame"
+  }
+
   private static func groupAppHang(_ event: Sentry.Event) {
     guard let exception = event.exceptions?.last, let type = exception.type else { return }
     let isMetricKitHang = type == "MXHangDiagnostic"
@@ -370,18 +392,24 @@ enum CrashReporting {
     let screenTag: String? = event.tags?["screen"]
     // Only one of ADE's own screen names reaches a fingerprint.
     let shownScreen: String? = screenTag.flatMap { ADEAnalyticsScreen(rawValue: $0)?.rawValue }
-    let screenSite: String? = isMetricKitHang ? nil : shownScreen.map { "screen:\($0)" }
-    let site: String = innermostAppFunction(frames) ?? screenSite ?? "no_app_frame"
+    // A MetricKit report arrives a day later, so this launch's age and publish
+    // counts say nothing about it.
+    let hangSnapshot: [String: Any]? = isMetricKitHang ? nil : ADEHangContext.shared.snapshot(at: event.timestamp)
+    let secondsSinceLaunch = hangSnapshot?["seconds_since_launch"] as? Int
+    let site = appHangFingerprintSite(
+      innermostAppFunction: innermostAppFunction(frames),
+      shownScreen: shownScreen,
+      isMetricKitHang: isMetricKitHang,
+      secondsSinceLaunch: secondsSinceLaunch
+    )
     let kind = isMetricKitHang ? ["ios", "mx_hang"] : ["ios", "app_hang", type]
     event.fingerprint = kind + [site]
-    // A MetricKit report arrives a day later, so this launch's publish counts
-    // say nothing about it.
     if isMetricKitHang { return }
     // What fed the main thread before the hang. Many hangs hold no ADE frame
     // at all: the stack is SwiftUI working through view updates (ADE-IOS-27,
     // 8 seconds after launch) and says nothing about which state kept
     // changing. The publish counts and the app's age do.
-    if var hang = ADEHangContext.shared.snapshot(at: event.timestamp) {
+    if var hang = hangSnapshot {
       // A phone in Low Power Mode or running hot is slowed down: a 4 s SwiftUI
       // update with no ADE frame on a throttled CPU (ADE-IOS-2M came at 5%
       // battery) reads differently from one on a cool, charged phone.

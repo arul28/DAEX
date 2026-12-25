@@ -561,6 +561,30 @@ func workChatShouldContinueAutomaticOlderHistory(
   return !hasError && hasHostHistory
 }
 
+/// Key driving automatic older-history backfill when the loaded transcript tail
+/// renders zero visible timeline rows (e.g. a long tool-heavy live turn whose
+/// opening prompt fell outside the 256 KiB tail while its tool rows moved onto
+/// the working indicator). Returns nil once visible rows appear, the initial
+/// load is not idle, no older history is available, a fetch failed, or the
+/// automatic empty-page cap was reached (keeping explicit Retry / Load earlier
+/// controls instead of spinning).
+func workChatEmptyThreadBackfillKey(
+  sessionId: String,
+  timelineCount: Int,
+  transcriptLoadState: WorkChatTranscriptLoadState,
+  canRequestOlderHistory: Bool,
+  hasOlderHistoryError: Bool,
+  emptyPageChainLimitReached: Bool = false
+) -> String? {
+  guard timelineCount == 0,
+        transcriptLoadState == .idle,
+        canRequestOlderHistory,
+        !hasOlderHistoryError,
+        !emptyPageChainLimitReached
+  else { return nil }
+  return sessionId
+}
+
 struct WorkChatSummaryRenderContext: Equatable {
   let currentTurnId: String?
   let compactionIdleMode: String
@@ -1367,6 +1391,10 @@ struct WorkChatSessionView: View, Equatable {
   /// Consecutive older pages that added no timeline rows (see
   /// `requestEarlierTimelineEntries`).
   @State var olderHistoryEmptyPageChain = 0
+  /// Set when automatic older-history paging hit `workChatOlderHistoryEmptyPageChainLimit`
+  /// without yielding a visible row, so the empty state stops chaining and
+  /// offers an explicit Load earlier button instead of spinning.
+  @State var olderHistoryEmptyPageChainLimitReached = false
   /// The reveal of buffered history under way; cleared when a frame with at
   /// least that many entries lands.
   @State var olderRevealRequested: OlderRowsReveal?
@@ -1410,6 +1438,11 @@ struct WorkChatSessionView: View, Equatable {
   /// Set while the chat's ADE Cloud computer is not awake: the picker lists
   /// ADE Cloud's models instead of asking a machine the chat is not on.
   var modelPickerCloudCatalog: CloudModelCatalog? = nil
+  /// Target project on the focused computer for `chat.modelCatalog` when this
+  /// chat belongs to a different project/checkout than the open tab (or while
+  /// an account project is focused). Nil for personal chats, remote-machine
+  /// chats, and chats in the focused computer's active open project.
+  var modelPickerCatalogProject: SyncCatalogProject? = nil
   var lanes: [LaneSummary] = []
   var lanesRenderSignature: Int = 0
   var subagentSnapshots: [WorkSubagentSnapshot] = []
@@ -1944,6 +1977,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.sendBlockedReason == rhs.sendBlockedReason,
           lhs.resolvedSessionStatus == rhs.resolvedSessionStatus,
           lhs.modelPickerCloudCatalog == rhs.modelPickerCloudCatalog,
+          lhs.modelPickerCatalogProject == rhs.modelPickerCatalogProject,
           lhs.lanesRenderSignature == rhs.lanesRenderSignature,
           lhs.lanes.count == rhs.lanes.count,
           lhs.subagentSnapshotsRenderSignature == rhs.subagentSnapshotsRenderSignature,
@@ -2611,6 +2645,28 @@ struct WorkChatSessionView: View, Equatable {
     return session.id
   }
 
+  /// Set while the loaded tail has zero visible timeline rows even though
+  /// older history is still available (`ADE-IOS-42`); drives automatic
+  /// backfill instead of flashing the empty greeting.
+  var emptyThreadBackfillKey: String? {
+    workChatEmptyThreadBackfillKey(
+      sessionId: session.id,
+      timelineCount: timelinePresentation.timelineCount,
+      transcriptLoadState: transcriptLoadState,
+      canRequestOlderHistory: canRequestOlderTranscriptHistory,
+      hasOlderHistoryError: olderHistoryLoadError != nil,
+      emptyPageChainLimitReached: olderHistoryEmptyPageChainLimitReached
+    )
+  }
+
+  private var showsEmptyThreadBackfillSkeleton: Bool {
+    guard transcriptLoadState == .idle else { return false }
+    if olderHistoryLoadInFlight { return true }
+    return canRequestOlderTranscriptHistory
+      && olderHistoryLoadError == nil
+      && !olderHistoryEmptyPageChainLimitReached
+  }
+
   var canRequestOlderTranscriptHistory: Bool {
     (frame?.hasOlderHistory ?? false) && onLoadOlderTranscript != nil
   }
@@ -2907,7 +2963,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var olderHistoryHeaderRowVisible: Bool {
-    hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory
+    timelinePresentation.timelineCount > 0 && (hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory)
   }
 
   /// The earlier-messages affordance that leads the transcript: a spinner
@@ -3010,9 +3066,11 @@ struct WorkChatSessionView: View, Equatable {
     }
     if timelinePresentation.timelineCount == 0 {
       // A held message drawn below is the chat's first message: no
-      // "No chat messages yet" above it (loading and a failed load still show).
+      // "No chat messages yet" above it (loading, older-history backfill, and
+      // a failed load still show).
       let heldIsTheFirstMessage: Bool = {
         guard case .idle = transcriptLoadState else { return false }
+        guard !canRequestOlderTranscriptHistory, !olderHistoryLoadInFlight else { return false }
         return !(cloudHeld?.messages.isEmpty ?? true)
       }()
       if !heldIsTheFirstMessage {
@@ -3025,6 +3083,10 @@ struct WorkChatSessionView: View, Equatable {
         hasher.combine(isStartingReplacementCloudComputer)
         hasher.combine(cloudServerOffline)
         hasher.combine(ctoLive != nil && ctoStartersEnabled)
+        hasher.combine(canRequestOlderTranscriptHistory)
+        hasher.combine(olderHistoryLoadInFlight)
+        hasher.combine(olderHistoryLoadError)
+        hasher.combine(olderHistoryEmptyPageChainLimitReached)
         rows.append(
           WorkChatTranscriptRow(id: "chat-empty-state", kind: .emptyState, revision: hasher.finalize())
         )
@@ -3229,7 +3291,10 @@ struct WorkChatSessionView: View, Equatable {
     case .emptyState:
       // The newest messages land over the prompt box: so does their skeleton.
       transcriptEmptyStateSection
-        .frame(minHeight: emptyTranscriptMinHeight, alignment: transcriptLoadState == .loading ? .bottom : .center)
+        .frame(
+          minHeight: emptyTranscriptMinHeight,
+          alignment: (transcriptLoadState == .loading || showsEmptyThreadBackfillSkeleton) ? .bottom : .center
+        )
     case .entry(let index):
       let entries = visibleTimelineRenderEntries
       if index < entries.count {
@@ -3415,9 +3480,65 @@ struct WorkChatSessionView: View, Equatable {
       .frame(maxWidth: .infinity)
       .adeInspectable("Work.Chat.Transcript.LoadFailed")
     case .idle:
-      // Offline, the empty thread means "not loaded", not "no history": the
-      // reconnect copy below says so, not the greeting.
-      if let ctoLive, isLive {
+      // A working chat whose 256 KiB tail missed the user prompt while live
+      // turn tool rows moved onto the working indicator still has older
+      // history on disk or on the machine (`ADE-IOS-42`). Show the loading
+      // skeleton or explicit retry/load control instead of the empty greeting.
+      if olderHistoryLoadInFlight {
+        WorkChatTranscriptSkeleton()
+          .frame(maxWidth: .infinity)
+          .adeInspectable("Work.Chat.Transcript.Loading")
+      } else if let olderHistoryLoadError, canRequestOlderTranscriptHistory {
+        ADEEmptyStateView(
+          symbol: "exclamationmark.triangle",
+          title: "Couldn’t load earlier messages",
+          message: olderHistoryLoadError,
+          tint: ADEColor.warning,
+          centered: true
+        ) {
+          Button {
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = false
+            requestEarlierTimelineEntries(automatically: true)
+          } label: {
+            Label("Retry", systemImage: "arrow.clockwise")
+              .frame(minHeight: 44)
+          }
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
+          .accessibilityLabel("Retry loading earlier messages")
+        }
+        .frame(maxWidth: workChatBodyWidth)
+        .frame(maxWidth: .infinity)
+        .adeInspectable("Work.Chat.Transcript.OlderHistoryFailed")
+      } else if canRequestOlderTranscriptHistory {
+        if olderHistoryEmptyPageChainLimitReached {
+          ADEEmptyStateView(
+            symbol: "clock.arrow.circlepath",
+            title: "Earlier messages are on the machine",
+            message: "Load another page to see the start of this turn.",
+            centered: true
+          ) {
+            Button {
+              olderHistoryEmptyPageChain = 0
+              olderHistoryEmptyPageChainLimitReached = false
+              requestEarlierTimelineEntries(automatically: true)
+            } label: {
+              Label("Load earlier messages", systemImage: "arrow.clockwise")
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+          }
+          .frame(maxWidth: workChatBodyWidth)
+          .frame(maxWidth: .infinity)
+          .adeInspectable("Work.Chat.Transcript.LoadEarlier")
+        } else {
+          WorkChatTranscriptSkeleton()
+            .frame(maxWidth: .infinity)
+            .adeInspectable("Work.Chat.Transcript.Loading")
+        }
+      } else if let ctoLive, isLive {
+        // Offline, the empty thread means "not loaded", not "no history": the
+        // reconnect copy below says so, not the greeting.
         // The CTO's empty thread: it says hi and offers a start.
         // A starter goes into the prompt box once, like a scene's reply: an
         // event, not held state, so a composer that remounts later (after a
@@ -4624,6 +4745,18 @@ struct WorkChatSessionView: View, Equatable {
           _ = await onLoadOlderTranscript()
           olderHistoryLoadInFlight = false
         }
+        .task(id: emptyThreadBackfillKey) {
+          guard emptyThreadBackfillKey != nil else { return }
+          requestEarlierTimelineEntries(automatically: true)
+        }
+        .onChange(of: isLive) { wasLive, nowLive in
+          guard !wasLive, nowLive,
+                timelinePresentation.timelineCount == 0,
+                canRequestOlderTranscriptHistory,
+                olderHistoryLoadError != nil
+          else { return }
+          olderHistoryLoadError = nil
+        }
         .onChange(of: timelinePresentation.timelineCount) { oldCount, newCount in
           let previousTailId = lastTimelineTailId
           let nextTailId = timelinePresentation.timelineLastId
@@ -4702,6 +4835,8 @@ struct WorkChatSessionView: View, Equatable {
           olderHistoryLoadInFlight = false
           olderHistoryLoadError = nil
           olderHistoryAutomaticContinuationPending = false
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = false
           olderHistoryTriggerArmed = true
         }
         .onChange(of: frame?.revision) { _, _ in
@@ -4908,6 +5043,9 @@ struct WorkChatSessionView: View, Equatable {
         }
         .sheet(isPresented: $modelPickerPresented) {
           let currentModelId = chatSummaryContext.currentModelId
+          let pickerMachine: WorkFreeModelsMachine = isPersonalChat
+            ? .automatic
+            : (providerSignInHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable)
           WorkModelPickerSheet(
             currentModelId: currentModelId,
             currentProvider: chatSummaryContext.provider,
@@ -4932,6 +5070,7 @@ struct WorkChatSessionView: View, Equatable {
             lanes: lanes,
             commandScope: isPersonalChat ? .personal : .project,
             personalMachineKey: personalMachineKey,
+            catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
             isBusy: modelUpdateInFlight,
             // A side chat stays on its main chat's provider (the brain refuses
             // any other): offer only that provider's models.
@@ -4942,8 +5081,10 @@ struct WorkChatSessionView: View, Equatable {
             onSelectCopilotTiers: { context, auto in pickedCopilotTiers = (context, auto) },
             cloudCatalog: modelPickerCloudCatalog,
             restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
-            // The chat's own machine: a chat elsewhere never downloads here.
-            freeModelsMachine: isPersonalChat ? .automatic : (providerSignInHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable),
+            // The chat's own machine: both the catalog and free models come from
+            // the chat's computer, never the focused tab's computer (`ADE-IOS-45`).
+            freeModelsMachine: pickerMachine,
+            catalogMachine: pickerMachine,
             adeFreeModelsBlockedInChat: workChatReportsToParent(
               spawnKind: chatSummaryContext.spawnKind,
               parentSessionId: chatSummaryContext.orchestrationParentSessionId

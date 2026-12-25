@@ -26,6 +26,7 @@ extension WorkChatSessionView {
     olderHistoryAutomaticContinuationPending = false
     olderRevealRequested = nil
     olderHistoryEmptyPageChain = 0
+    olderHistoryEmptyPageChainLimitReached = false
   }
 
   /// True while this timeline row belongs to the turn that is streaming right
@@ -103,6 +104,7 @@ extension WorkChatSessionView {
     guard !olderHistoryLoadInFlight else { return }
     olderHistoryAutomaticContinuationPending = false
     olderHistoryLoadError = nil
+    olderHistoryEmptyPageChainLimitReached = false
     let revealedBufferedEntries = hiddenTimelineCount > 0
     if hiddenTimelineCount > 0 {
       // The paging window is an engine overlay: the next frame carries the
@@ -149,14 +151,19 @@ extension WorkChatSessionView {
         // but only then. After a page that DID add rows the geometry is read
         // before layout (it says 0 from the top), so chaining there loaded
         // every page in a burst and threw the reader to the very top.
-        if !result.addedTimelineEntries, !revealedBufferedEntries, result.hasMoreHistory,
-           olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
-          olderHistoryEmptyPageChain += 1
-          olderHistoryTriggerArmed = false
-          requestEarlierTimelineEntries(automatically: true)
+        if !result.addedTimelineEntries, !revealedBufferedEntries, result.hasMoreHistory {
+          if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
+            olderHistoryEmptyPageChain += 1
+            olderHistoryTriggerArmed = false
+            requestEarlierTimelineEntries(automatically: true)
+            return
+          }
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = true
           return
         }
         olderHistoryEmptyPageChain = 0
+        olderHistoryEmptyPageChainLimitReached = false
         guard automatically,
               hiddenTimelineCount > 0 || result.hasMoreHistory
         else { return }

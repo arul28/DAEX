@@ -197,7 +197,7 @@ struct SettingsIntegrationsPage: View {
     .onChange(of: scenePhase) { _, phase in
       guard phase == .active, openedGitHubSettingsLink else { return }
       openedGitHubSettingsLink = false
-      GitHubDirectClient.shared.invalidateDiagnoses()
+      GitHubDirectClient.invalidateDiagnosesIfInitialized()
       Task {
         await accountGitHub.refreshStatus(force: true)
         if connected { await loadGitHub() }
@@ -206,7 +206,7 @@ struct SettingsIntegrationsPage: View {
     }
     .onChange(of: accountGitHub.installationsRevision) { _, _ in
       openedGitHubSettingsLink = false
-      GitHubDirectClient.shared.invalidateDiagnoses()
+      GitHubDirectClient.invalidateDiagnosesIfInitialized()
       Task {
         if connected { await loadGitHub() }
         await loadRepoDiagnostics(force: true)
@@ -630,7 +630,7 @@ struct SettingsIntegrationsPage: View {
             if let url = URL(string: issue.fixUrl) {
               Button(repoIssueActionLabel(issue.cause)) {
                 openedGitHubSettingsLink = true
-                GitHubDirectClient.shared.invalidateDiagnoses()
+                GitHubDirectClient.invalidateDiagnosesIfInitialized()
                 openURL(url)
               }
               .buttonStyle(ADEKitButtonStyle(prominent: false))
@@ -647,7 +647,7 @@ struct SettingsIntegrationsPage: View {
             if let url = URL(string: githubInstallationsSettingsURLString) {
               Button("GitHub") {
                 openedGitHubSettingsLink = true
-                GitHubDirectClient.shared.invalidateDiagnoses()
+                GitHubDirectClient.invalidateDiagnosesIfInitialized()
                 openURL(url)
               }
               .buttonStyle(ADEKitButtonStyle(prominent: false))

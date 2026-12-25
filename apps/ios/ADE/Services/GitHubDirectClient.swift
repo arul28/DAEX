@@ -438,7 +438,41 @@ func githubNextPageURL(_ link: String?, apiHost: String) -> URL? {
 
 @MainActor
 final class GitHubDirectClient {
-  static let shared = GitHubDirectClient()
+  private static var _shared: GitHubDirectClient?
+
+  /// Returns the shared client only if it has already been instantiated, so
+  /// sign-out/cold-launch teardown paths never synchronously construct a
+  /// `URLSession` on the main thread just to clear empty caches (`ADE-IOS-3D`).
+  static var existingShared: GitHubDirectClient? { _shared }
+
+  static var shared: GitHubDirectClient {
+    if let existing = _shared { return existing }
+    let created = GitHubDirectClient()
+    _shared = created
+    return created
+  }
+
+  static func clearIfInitialized() {
+    _shared?.clear()
+  }
+
+  static func invalidateDiagnosesIfInitialized() {
+    _shared?.invalidateDiagnoses()
+  }
+
+  static func forgetInstallationsIfInitialized() {
+    _shared?.forgetInstallations()
+  }
+
+  #if DEBUG
+  static func resetSharedForTesting() {
+    if let existing = _shared {
+      existing.clear()
+      existing.session.invalidateAndCancel()
+      _shared = nil
+    }
+  }
+  #endif
 
   static let apiBase = URL(string: "https://api.github.com")!
   private static let apiVersion = "2022-11-28"

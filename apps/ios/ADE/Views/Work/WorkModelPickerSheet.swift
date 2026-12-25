@@ -17,6 +17,15 @@ enum WorkFreeModelsMachine {
   case unreachable
 }
 
+/// True when `SyncService` refused a project-scoped catalog read because no
+/// computer project is active (e.g. an account-project tab with no explicit
+/// `catalogProject`, or a mid-switch refusal — `ADE` error code 26). Expected
+/// refusals stop the per-provider refresh loop without capturing Sentry noise.
+func workModelPickerIsRefusalError(_ error: Error) -> Bool {
+  let nsError = error as NSError
+  return nsError.domain == "ADE" && nsError.code == 26
+}
+
 /// Mobile model picker — desktop-shaped Favorites / Recents / Providers layout.
 /// Mirrors `apps/desktop/src/renderer/components/shared/ModelPicker/`: a
 /// vertical rail on the leading edge picks the section (Favorites, Recents,
@@ -605,10 +614,11 @@ struct WorkModelPickerSheet: View {
         if loadedCatalogMachineKey != nil { resetHostGroupsForNewMachine() }
         loadedCatalogMachineKey = catalogMachineKey
       }
-      await loadLiveCatalog()
+      let loaded = await loadLiveCatalog()
       pickInitialSelectionIfNeeded()
+      guard loaded else { return }
       if case .providerGroup(let key, _) = selection {
-        await refreshCatalog(for: key)
+        guard await refreshCatalog(for: key) else { return }
       }
       // The host lists a provider whose models come from its own CLI or a
       // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
@@ -619,7 +629,7 @@ struct WorkModelPickerSheet: View {
       if cloudCatalog == nil {
         for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key && $0.withoutAdeFreeModels != nil }) != true {
           guard !Task.isCancelled else { return }
-          await refreshCatalog(for: key)
+          guard await refreshCatalog(for: key) else { break }
         }
       }
     }
@@ -1078,10 +1088,11 @@ struct WorkModelPickerSheet: View {
   }
 
   @MainActor
-  private func loadLiveCatalog() async {
+  @discardableResult
+  private func loadLiveCatalog() async -> Bool {
     if let cloudCatalog {
       await loadCloudCatalog(cloudCatalog)
-      return
+      return true
     }
     let scope = catalogMachineKey
     isLoadingCatalog = true
@@ -1102,12 +1113,14 @@ struct WorkModelPickerSheet: View {
         // A computer still opening the project answers the second read.
         hostCatalog = try await modelCatalog(mode: "cached")
       }
-      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
       apply(hostCatalog: hostCatalog)
+      return true
     } catch {
-      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
       CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
       machineCatalogError = error.localizedDescription
+      return false
     }
   }
 
@@ -1285,7 +1298,9 @@ struct WorkModelPickerSheet: View {
         guard !Task.isCancelled, loadedCatalogMachineKey == scope, catalogMachineKey == scope else { return }
         apply(hostCatalog: fresh)
       } catch {
-        CrashReporting.capture(error, context: ["area": "model_picker.free_refresh"], withText: false)
+        if !(error is CancellationError), !workModelPickerIsRefusalError(error) {
+          CrashReporting.capture(error, context: ["area": "model_picker.free_refresh"], withText: false)
+        }
         return
       }
     }
@@ -1309,7 +1324,9 @@ struct WorkModelPickerSheet: View {
     do {
       read = try await workReadModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider)
     } catch {
-      CrashReporting.capture(error, context: ["area": "model_picker.free_catalog", "mode": mode], withText: false)
+      if !(error is CancellationError), !workModelPickerIsRefusalError(error) {
+        CrashReporting.capture(error, context: ["area": "model_picker.free_catalog", "mode": mode], withText: false)
+      }
       return false
     }
     guard let hostCatalog = read, !Task.isCancelled, freeModelsHostKey == key else { return false }
@@ -1330,22 +1347,29 @@ struct WorkModelPickerSheet: View {
     "copilot", "devin", "antigravity", "lmstudio", "ollama",
   ]
 
-  private func refreshCatalog(for groupKey: String) async {
-    guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return }
+  @MainActor
+  @discardableResult
+  private func refreshCatalog(for groupKey: String) async -> Bool {
+    guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return true }
     let refreshProvider = groupKey
     let scope = catalogMachineKey
     do {
       let hostCatalog = try await modelCatalog(mode: "refresh-stale", refreshProvider: refreshProvider)
-      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
       apply(hostCatalog: hostCatalog)
       if hostCatalog.stale == true {
         let freshCatalog = try await modelCatalog(mode: "force", refreshProvider: refreshProvider)
-        guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+        guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
         apply(hostCatalog: freshCatalog)
       }
+      return true
     } catch {
+      if error is CancellationError || workModelPickerIsRefusalError(error) {
+        return false
+      }
       // Keep stale catalog visible.
       CrashReporting.capture(error, context: ["area": "model_picker.refresh", "provider": groupKey], withText: false)
+      return true
     }
   }
 
