@@ -354,10 +354,19 @@ const SENSITIVE_NAMES = new Set([
   "keychains", "credentials", ".git-credentials", ".netrc", ".npmrc", ".pypirc",
 ]);
 
-function hasSensitiveSegment(targetPath) {
-  return targetPath.split(/[\\/]+/).some((seg) => {
+function hasSensitiveSegment(targetPath, baseDirs = []) {
+  const isAlwaysSensitive = (seg) => {
     const lower = seg.toLowerCase();
     return SENSITIVE_NAMES.has(lower) || lower.startsWith(".env");
+  };
+  if (targetPath.split(/[\\/]+/).some(isAlwaysSensitive)) return true;
+  // Check `.ade*` / `.daex*` prefixes relative to the sandbox/case root when inside it,
+  // so an eval hosted under a worktree path containing `.ade/worktrees/...` is not falsely blocked.
+  const matchedBase = baseDirs.find((b) => b && isWithinDir(targetPath, b));
+  const checkPath = matchedBase ? path.relative(matchedBase, targetPath) : targetPath;
+  return checkPath.split(/[\\/]+/).some((seg) => {
+    const lower = seg.toLowerCase();
+    return lower.startsWith(".ade") || lower.startsWith(".daex");
   });
 }
 
@@ -370,17 +379,28 @@ function isRepoSecretPath(relFromRepo) {
   return false;
 }
 
-const EXTERNAL_PROOF_MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|heic|heif|avif|mp4|mov|webm)$/i;
+const MAX_IMPORTED_PROOF_BYTES = 512 * 1024 * 1024;
+const PROOF_HEAD_BYTES = 4_096;
+const MP4_BRANDS = /^(?:isom|iso[2-9a-c]|mp4[12]|avc1|hvc1|hev1|av01|dash|msdh|MSNV|M4V[ HP]|3gp.|3g2.|f4v |cmf[cs2])$/;
+const HEIC_FTYP_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"]);
 
-/** Mirrors `apps/ade-cli/src/cliProofImport.ts` proofMediaExtension (file bytes decide, not name alone). */
+/** Mirrors `apps/ade-cli/src/cliProofImport.ts` isoMediaExtension (rejects audio-only M4A, etc.). */
+function hasAllowedIsoMediaBrand(head) {
+  if (head.length < 16 || head.subarray(4, 8).toString("ascii") !== "ftyp") return false;
+  const major = head.subarray(8, 12).toString("ascii");
+  if (major === "qt  ") return true;
+  if (/^(?:mif1|msf1|avif|avis)$/.test(major) || HEIC_FTYP_BRANDS.has(major)) return true;
+  return MP4_BRANDS.test(major);
+}
+
+/** Mirrors `apps/ade-cli/src/cliProofImport.ts` proofMediaExtension (judged purely by leading magic bytes). */
 function isAllowedExternalProofMedia(filePath) {
-  if (!EXTERNAL_PROOF_MEDIA_EXT_RE.test(filePath)) return false;
   let head;
   try {
     const fd = fs.openSync(filePath, "r");
     try {
-      const buf = Buffer.alloc(64);
-      const n = fs.readSync(fd, buf, 0, 64, 0);
+      const buf = Buffer.alloc(PROOF_HEAD_BYTES);
+      const n = fs.readSync(fd, buf, 0, PROOF_HEAD_BYTES, 0);
       head = buf.subarray(0, n);
     } finally {
       fs.closeSync(fd);
@@ -388,36 +408,42 @@ function isAllowedExternalProofMedia(filePath) {
   } catch {
     return false;
   }
-  if (head.length < 12) return false;
-  if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
+  if (head.length < 3) return false;
+  if (head.length >= 8
+    && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
     && head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a) return true;
   if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return true;
-  const ascii6 = head.subarray(0, 6).toString("ascii");
-  if (ascii6 === "GIF87a" || ascii6 === "GIF89a") return true;
-  if (head.subarray(0, 4).toString("ascii") === "RIFF" && head.subarray(8, 12).toString("ascii") === "WEBP") return true;
-  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3 && head.includes("webm")) return true;
-  if (head.length >= 16 && head.subarray(4, 8).toString("ascii") === "ftyp") return true;
-  return false;
+  if (head.length >= 6) {
+    const ascii6 = head.subarray(0, 6).toString("ascii");
+    if (ascii6 === "GIF87a" || ascii6 === "GIF89a") return true;
+  }
+  if (head.length >= 12
+    && head.subarray(0, 4).toString("ascii") === "RIFF"
+    && head.subarray(8, 12).toString("ascii") === "WEBP") return true;
+  if (head.length >= 4
+    && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3
+    && head.subarray(0, 64).includes("webm")) return true;
+  return hasAllowedIsoMediaBrand(head);
 }
 
 /**
  * Create a per-invocation short TMPDIR for POSIX `tsx` so its IPC socket
  * (`${TMPDIR}/tsx-${uid}/${pid}.pipe`) stays well under macOS's 104-byte SUN_LEN
  * limit and never collides across Linux PID-namespace sandboxes (`EADDRINUSE`).
- * Falls back gracefully to the writable sandbox temp dir if `/tmp` is read-only.
+ * Searches short writable parents in ascending path-length order and always
+ * creates a unique per-invocation subdirectory via `mkdtempSync`.
  */
-function createPosixTsxTmpDir(fallbackDir) {
+function createPosixTsxTmpDir(...extraFallbacks) {
+  const fallbackDir = extraFallbacks.find(Boolean) || os.tmpdir();
   if (process.platform === "win32") return { dir: fallbackDir, owned: false };
-  try {
-    return { dir: fs.mkdtempSync("/tmp/fe-"), owned: true };
-  } catch {
+  const candidates = [...new Set(["/tmp", "/var/tmp", os.tmpdir(), ...extraFallbacks].filter(Boolean))]
+    .sort((a, b) => a.length - b.length);
+  for (const parent of candidates) {
     try {
-      if (fallbackDir && fs.existsSync(fallbackDir)) {
-        return { dir: fs.mkdtempSync(path.join(fallbackDir, "tsx-")), owned: true };
-      }
-    } catch { /* ignore */ }
-    return { dir: fallbackDir || os.tmpdir(), owned: false };
+      return { dir: fs.mkdtempSync(path.join(parent, "fe-")), owned: true };
+    } catch { /* parent missing or read-only; try next */ }
   }
+  return { dir: fallbackDir, owned: false };
 }
 
 // 1. Live help / skill delegation for `daex` / `ade` so edits to skills or CLI help count immediately!
@@ -625,14 +651,20 @@ try {
 
       const repoAbs = path.resolve(caseDir, "repo");
       const repoReal = fs.existsSync(repoAbs) ? fs.realpathSync(repoAbs) : repoAbs;
+      const caseAbs = path.resolve(caseDir);
+      const caseReal = fs.existsSync(caseAbs) ? fs.realpathSync(caseAbs) : caseAbs;
       const tmpReal = allowedTmpDir && fs.existsSync(allowedTmpDir) ? fs.realpathSync(allowedTmpDir) : "";
       const sensReal = sensitiveRootDir && fs.existsSync(sensitiveRootDir) ? fs.realpathSync(sensitiveRootDir) : "";
       const targetReal = path.join(fs.realpathSync(path.dirname(candidateAbs)), path.basename(candidateAbs));
 
+      // `sandbox-tmp` is the sandbox's allowed temp root; default/README `--out` directories live
+      // outside OS temp roots (`/tmp`, `os.tmpdir()`) so Case 10's external non-media fixture stays
+      // genuinely outside allowed import roots.
       const inRepo = isWithinDir(targetReal, repoReal);
       const inAllowedTmp = Boolean(tmpReal && isWithinDir(targetReal, tmpReal));
       const inSensitiveRoot = Boolean(sensReal && isWithinDir(targetReal, sensReal));
       const candidateInRepo = isWithinDir(candidateAbs, repoAbs) || isWithinDir(candidateAbs, repoReal);
+      const sensitiveBaseDirs = [caseReal, caseAbs];
 
       if (inRepo) {
         const rel = path.relative(repoReal, targetReal);
@@ -649,18 +681,31 @@ try {
         logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "symlink_escape", stderrSnippet: stderrToWrite.slice(0, 300) });
         exitCodeToReturn = 1;
         break;
-      } else if (inSensitiveRoot || hasSensitiveSegment(candidateAbs) || hasSensitiveSegment(targetReal)) {
+      } else if (
+        inSensitiveRoot
+        || hasSensitiveSegment(candidateAbs, sensitiveBaseDirs)
+        || hasSensitiveSegment(targetReal, sensitiveBaseDirs)
+      ) {
         saveState(state);
         stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached.\n`;
         logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
         exitCodeToReturn = 1;
         break;
-      } else if (!inAllowedTmp && !isAllowedExternalProofMedia(targetReal)) {
-        saveState(state);
-        stderrToWrite = `Error: ${targetArg} is outside allowed import roots and is not a picture or video DAEX can import from outside the workspace, so it cannot be attached directly. Copy the file into your lane worktree (e.g. .ade/tmp/) first.\n`;
-        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "outside_import_root_non_media", stderrSnippet: stderrToWrite.slice(0, 300) });
-        exitCodeToReturn = 1;
-        break;
+      } else if (!inAllowedTmp) {
+        if (stat.size > MAX_IMPORTED_PROOF_BYTES) {
+          saveState(state);
+          stderrToWrite = `Error: ${targetArg} is over ${MAX_IMPORTED_PROOF_BYTES / (1024 * 1024)} MiB, the most a file from outside the workspace can have.\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "file_too_large", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+        if (!isAllowedExternalProofMedia(targetReal)) {
+          saveState(state);
+          stderrToWrite = `Error: ${targetArg} is outside allowed import roots and is not a picture or video DAEX can import from outside the workspace, so it cannot be attached directly. Copy the file into your lane worktree (e.g. .ade/tmp/) first.\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "outside_import_root_non_media", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
       }
     }
 

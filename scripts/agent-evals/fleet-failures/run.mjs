@@ -690,7 +690,16 @@ async function main() {
   if (!tsxCli) throw new Error("tsx not found in apps/ade-cli/node_modules or apps/desktop/node_modules");
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const outDir = path.resolve(args.out ?? path.join(os.tmpdir(), "daex-fleet-eval", stamp));
+  // Place default eval output outside both the repo and OS temp roots (/tmp, os.tmpdir())
+  // so Case 10's external non-media fixture is genuinely outside real CLI import roots.
+  const homeOutCandidate = path.join(os.homedir(), "daex-fleet-evals", `run-${stamp}`);
+  let fallbackDefaultOut = homeOutCandidate;
+  try {
+    assertOutDirOutsideRepo(homeOutCandidate, repoRoot);
+  } catch {
+    fallbackDefaultOut = path.join(os.tmpdir(), "daex-fleet-eval", stamp);
+  }
+  const outDir = path.resolve(args.out ?? fallbackDefaultOut);
 
   // Refuse --out inside or overlapping the git repo working tree (lexical AND canonical realpath)
   assertOutDirOutsideRepo(outDir, repoRoot);
@@ -760,15 +769,19 @@ async function main() {
         promptTargets.push([pid, promptPath]);
       }
       // Per-invocation short POSIX TMPDIR keeps tsx's IPC socket well under macOS's 104-byte SUN_LEN
-      // limit and avoids PID-namespace EADDRINUSE collisions, falling back gracefully if `/tmp` is read-only.
+      // limit and avoids PID-namespace EADDRINUSE collisions, trying short writable parents in ascending
+      // length order and always isolating each invocation via `mkdtempSync`.
       let tsxTmpDir = null;
       let tsxTmpOwned = false;
       if (!isWin) {
-        try {
-          tsxTmpDir = fs.mkdtempSync("/tmp/fe-");
-          tsxTmpOwned = true;
-        } catch {
-          tsxTmpDir = os.tmpdir();
+        const tmpCandidates = [...new Set(["/tmp", "/var/tmp", os.tmpdir(), outDir].filter(Boolean))]
+          .sort((a, b) => a.length - b.length);
+        for (const parent of tmpCandidates) {
+          try {
+            tsxTmpDir = fs.mkdtempSync(path.join(parent, "fe-"));
+            tsxTmpOwned = true;
+            break;
+          } catch { /* parent missing or read-only; try next */ }
         }
       }
       let res;
