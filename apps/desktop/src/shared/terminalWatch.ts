@@ -371,6 +371,12 @@ const VALID_STOP_REASONS: ReadonlySet<TerminalWatchStopReason> = new Set([
   "chat_moved",
 ]);
 
+const SAFE_TERMINAL_WATCH_ID_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
+
+export function isSafeTerminalWatchId(value: unknown): value is string {
+  return typeof value === "string" && SAFE_TERMINAL_WATCH_ID_RE.test(value);
+}
+
 function stripControlChars(text: string): string {
   // Keep printable characters and spaces; drop newlines/tabs/control chars from single-line labels.
   let out = "";
@@ -380,6 +386,18 @@ function stripControlChars(text: string): string {
     else out += " ";
   }
   return out.replace(/\s+/g, " ").trim();
+}
+
+function stripExcerptControlChars(text: string): string {
+  // Preserve printable chars, newlines, and tabs; drop NUL, CSI/ESC, CR, DEL, and other C0/C1 controls.
+  let out = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x0a || code === 0x09 || (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f))) {
+      out += text[i];
+    }
+  }
+  return out;
 }
 
 function capUtf8Bytes(text: string, maxBytes: number): string {
@@ -415,14 +433,21 @@ export function readRemoteTerminalWatchWakePayload(value: unknown): RemoteTermin
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (record.version !== 1) return null;
-  const grantId = typeof record.grantId === "string" ? stripControlChars(record.grantId).slice(0, 128) : "";
-  const watchId = typeof record.watchId === "string" ? stripControlChars(record.watchId).slice(0, 128) : "";
-  const terminalId = typeof record.terminalId === "string" ? stripControlChars(record.terminalId).slice(0, 128) : "";
+  const grantId = typeof record.grantId === "string" ? record.grantId.trim() : "";
+  const watchId = typeof record.watchId === "string" ? record.watchId.trim() : "";
+  const terminalId = typeof record.terminalId === "string" ? record.terminalId.trim() : "";
   const seq = typeof record.seq === "number" && Number.isSafeInteger(record.seq) && record.seq > 0 ? record.seq : 0;
-  if (!grantId || !watchId || !terminalId || !seq) return null;
+  if (
+    !isSafeTerminalWatchId(grantId)
+    || !isSafeTerminalWatchId(watchId)
+    || !isSafeTerminalWatchId(terminalId)
+    || !seq
+  ) {
+    return null;
+  }
   const rawTitle = typeof record.terminalTitle === "string" ? stripControlChars(record.terminalTitle).slice(0, 120) : "";
   const rawMatch = typeof record.match === "string" ? stripControlChars(record.match).slice(0, TERMINAL_WATCH_MATCH_MAX_CHARS) : null;
-  const rawExcerpt = typeof record.excerpt === "string" ? capUtf8Bytes(record.excerpt, 4_096) : null;
+  const rawExcerpt = typeof record.excerpt === "string" ? capUtf8Bytes(stripExcerptControlChars(record.excerpt), 4_096) : null;
   const rawFinal = typeof record.finalReason === "string" && VALID_STOP_REASONS.has(record.finalReason as TerminalWatchStopReason)
     ? (record.finalReason as TerminalWatchStopReason)
     : null;
@@ -470,6 +495,8 @@ export function buildTerminalWatchWakeMessage(input: {
   /** Authoritative target machine name when waking from a remote machine. */
   machineName?: string | null;
 }): { text: string; card: AdeCardPayload; summary: string } {
+  const safeWatchId = isSafeTerminalWatchId(input.watchId) ? input.watchId : stripControlChars(input.watchId).replace(/[`\s"']/g, "").slice(0, 128);
+  const safeTerminalId = isSafeTerminalWatchId(input.terminalId) ? input.terminalId : stripControlChars(input.terminalId).replace(/[`\s"']/g, "").slice(0, 128);
   const title = stripControlChars(input.terminalTitle).slice(0, 120) || "Terminal";
   const safeMatch = input.match ? stripControlChars(input.match).slice(0, TERMINAL_WATCH_MATCH_MAX_CHARS) : null;
   const safeMachine = input.machineName ? stripControlChars(input.machineName).slice(0, 120) : null;
@@ -480,16 +507,16 @@ export function buildTerminalWatchWakeMessage(input: {
   let summary: string;
   if (input.finalReason === "terminal_exited") {
     summary = input.exitCode == null ? "exited" : `exited with code ${input.exitCode}`;
-    lines.push(`Terminal watch: "${title}" (terminal ${input.terminalId}${whereSuffix}) ${summary}. This watch has ended.`);
+    lines.push(`Terminal watch: "${title}" (terminal ${safeTerminalId}${whereSuffix}) ${summary}. This watch has ended.`);
   } else if (input.finalReason) {
     summary = `watch ended: ${describeTerminalWatchStop(input.finalReason)}`;
-    lines.push(`Terminal watch on "${title}" (terminal ${input.terminalId}${whereSuffix}) has ended: ${describeTerminalWatchStop(input.finalReason)}.`);
+    lines.push(`Terminal watch on "${title}" (terminal ${safeTerminalId}${whereSuffix}) has ended: ${describeTerminalWatchStop(input.finalReason)}.`);
   } else {
     summary = safeMatch ? `matched ${safeMatch}` : "new output";
-    lines.push(`Terminal watch: new output in "${title}" (terminal ${input.terminalId}${whereSuffix}).`);
+    lines.push(`Terminal watch: new output in "${title}" (terminal ${safeTerminalId}${whereSuffix}).`);
   }
   const boundedExcerpt = input.excerpt
-    ? { ...input.excerpt, text: capUtf8Bytes(input.excerpt.text, 4_096) }
+    ? { ...input.excerpt, text: capUtf8Bytes(stripExcerptControlChars(input.excerpt.text), 4_096) }
     : null;
   if (boundedExcerpt && input.excerptIsTail) {
     const fence = codeFenceFor(boundedExcerpt.text);
@@ -515,8 +542,8 @@ export function buildTerminalWatchWakeMessage(input: {
   } else if (input.finalReason) {
     lines.push("No new output to show.");
   }
-  lines.push("", `Read more: \`daex terminal read --terminal ${input.terminalId}${machineFlag} --text\``);
-  if (!input.finalReason) lines.push(`Stop watching: \`daex terminal unwatch ${input.watchId}${machineFlag}\``);
+  lines.push("", `Read more: \`daex terminal read --terminal ${safeTerminalId}${machineFlag} --text\``);
+  if (!input.finalReason) lines.push(`Stop watching: \`daex terminal unwatch ${safeWatchId}${machineFlag}\``);
   if (
     input.finalReason === "wake_limit"
     || input.finalReason === "expired"
@@ -525,7 +552,7 @@ export function buildTerminalWatchWakeMessage(input: {
     || input.finalReason === "chat_moved"
   ) {
     lines.push(
-      `Watch again if you still need it: \`daex terminal watch ${input.terminalId}${machineFlag}${safeMatch ? ` --match ${JSON.stringify(safeMatch)}` : ""}\``,
+      `Watch again if you still need it: \`daex terminal watch ${safeTerminalId}${machineFlag}${safeMatch ? ` --match ${JSON.stringify(safeMatch)}` : ""}\``,
     );
   }
 
@@ -534,7 +561,7 @@ export function buildTerminalWatchWakeMessage(input: {
   const rows: AdeCardRow[] = shown.map((line) => ({ icon: "info", text: line.length > 160 ? `${line.slice(0, 160)}…` : line }));
   const deliveredAt = new Date(input.nowMs).toISOString();
   const card: AdeCardPayload = {
-    cardId: `terminal-watch:${input.watchId}:${deliveredAt}`,
+    cardId: `terminal-watch:${safeWatchId}:${deliveredAt}`,
     variant: "terminal_watch_wake",
     state: "terminal",
     title: `${title}${whereSuffix} · ${summary}`,

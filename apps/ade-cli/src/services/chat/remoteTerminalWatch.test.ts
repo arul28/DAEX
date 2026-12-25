@@ -55,8 +55,11 @@ function setupCrossScope(options: {
   callRemote?: CrossScopeChatsDeps["callRemote"];
   deliverRemoteTerminalWatch?: CrossScopeChatsDeps["deliverRemoteTerminalWatch"];
   stateDir?: string;
+  ownerId?: string;
+  adoptLegacyOutbox?: boolean;
+  initialClock?: number;
 }) {
-  let clock = 1_000_000;
+  let clock = options.initialClock ?? 1_000_000;
   const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "ade-remote-tw-"));
   if (!options.stateDir) dirs.push(stateDir);
   configureExternalChatStore(path.join(stateDir, "external-chats.json"));
@@ -73,6 +76,8 @@ function setupCrossScope(options: {
     deliverRemoteTerminalWatch: options.deliverRemoteTerminalWatch ?? null,
     callRemote: options.callRemote ?? null,
     stateDir,
+    ownerId: options.ownerId,
+    adoptLegacyOutbox: options.adoptLegacyOutbox,
     now: () => clock,
   });
   return { service, stateDir, advance: (ms: number) => { clock += ms; } };
@@ -330,5 +335,270 @@ describe("cross-machine terminal watch", () => {
     svc.dispose();
     expect(enqueuedFinals).toHaveLength(1);
     expect(enqueuedFinals[0].payload.finalReason).toBe("machine_restarted");
+  });
+
+  it("serializes concurrent wakes per grant, survives disk merges during messageSession, and preserves Lead->Scout ownership & late finals", async () => {
+    const project = fakeCallerRuntime(["lead-old", "scout-new"]);
+    const callRemote = vi.fn(async () => ({ stopped: [] }));
+    let releaseFirstMessage!: () => void;
+    const firstMessageStarted = new Promise<void>((resolve) => {
+      project.chats.messageSession.mockImplementationOnce(async () => {
+        resolve();
+        await new Promise<void>((done) => { releaseFirstMessage = done; });
+      });
+    });
+    const { service, advance } = setupCrossScope({ project, callRemote });
+
+    service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-race", wakeToken: "tok-race", callerChatSessionId: "lead-old",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-race", match: "PASS", armedBy: "agent", lifetimeMs: 60_000,
+    });
+    service.finalizeRemoteTerminalWatch({
+      grantId: "grant-race", watchId: "watch-race", projectId: "proj-r",
+      terminalId: "term-race", terminalTitle: "ci", match: "evil-injected", expiresAtMs: 1_060_000,
+    });
+
+    const wakePayload = (seq: number, extra: Record<string, unknown> = {}) => ({
+      wakeToken: "tok-race",
+      terminalWatch: {
+        version: 1, grantId: "grant-race", watchId: "watch-race", seq,
+        terminalId: "term-race", terminalTitle: "ci", match: "evil-override",
+        excerpt: "\x1b[31mPASS\x07\nok", omittedLines: 0, matchedLines: 1,
+        bytesSinceWake: 12, droppedChars: 0, wakeCount: seq - 1,
+        finalReason: null, exitCode: null, mayWakeCloud: true,
+        ...extra,
+      },
+    });
+
+    const first = service.acceptRemoteWake(wakePayload(1));
+    await firstMessageStarted;
+    // Trigger disk merge mid-await (cloning grant array) and race a duplicate seq=1 delivery.
+    expect(service.listRemoteTerminalWatches({ chatSessionId: "lead-old" })).toHaveLength(1);
+    const concurrentDup = service.acceptRemoteWake(wakePayload(1));
+    releaseFirstMessage();
+    expect(await Promise.all([first, concurrentDup])).toEqual(["delivered", "delivered"]);
+    expect(project.chats.messageSession).toHaveBeenCalledTimes(1);
+    // Caller-authoritative match & sanitized excerpt (no ESC/BEL control chars).
+    const delivered = (project.chats.messageSession.mock.calls[0] as unknown[])[0] as { text: string };
+    expect(delivered.text).not.toContain("evil-");
+    expect(delivered.text).not.toContain("\x1b");
+    expect(delivered.text).not.toContain("\x07");
+    expect(delivered.text).toContain("PASS\nok");
+    // Persisted wakeCount/bytesSeen survived the mid-await disk merge.
+    expect(service.listRemoteTerminalWatches({ chatSessionId: "lead-old" })[0]?.wakeCount).toBe(1);
+    expect(service.listRemoteTerminalWatches({ chatSessionId: "lead-old" })[0]?.bytesSeen).toBe(12);
+
+    // Rebind Lead -> Scout, then delete old Lead: Scout's watch must stay active!
+    service.rebindRemoteChildrenParent("lead-old", "scout-new", { kind: "project", projectId: "project-b" });
+    service.retireRemoteTerminalWatchesForChat("lead-old");
+    expect(service.listRemoteTerminalWatches({ chatSessionId: "scout-new" }).map((w) => w.watchId)).toEqual(["watch-race"]);
+    expect(callRemote).not.toHaveBeenCalled();
+
+    // Unwatching from Scout must still send target unwatch under the original `armedCallerChatSessionId`.
+    const stopped = service.unwatchRemoteTerminalWatches({ chatSessionId: "scout-new", watchId: "watch-race" });
+    expect(stopped).toHaveLength(1);
+    expect(callRemote).toHaveBeenCalledWith(expect.objectContaining({
+      machineKey: "mk-mac",
+      callerChatSessionId: "lead-old",
+    }));
+
+    // Watchdog `watch_lost` allows ONE late concrete final wake, then refuses further finals.
+    service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-late", wakeToken: "tok-late", callerChatSessionId: "scout-new",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-late", match: null, armedBy: "agent", lifetimeMs: 30_000,
+    });
+    service.finalizeRemoteTerminalWatch({
+      grantId: "grant-late", watchId: "watch-late", projectId: "proj-r",
+      terminalId: "term-late", terminalTitle: "build", match: null, expiresAtMs: 1_030_000,
+    });
+    advance(95_000);
+    await service.checkExpiredRemoteTerminalWatches();
+    const callsAfterLost = project.chats.messageSession.mock.calls.length;
+    const lateFinal = {
+      wakeToken: "tok-late",
+      terminalWatch: {
+        version: 1, grantId: "grant-late", watchId: "watch-late", seq: 2,
+        terminalId: "term-late", terminalTitle: "build", match: null,
+        excerpt: "failed with error", omittedLines: 0, matchedLines: 0,
+        bytesSinceWake: 17, droppedChars: 0, wakeCount: 0,
+        finalReason: "terminal_exited", exitCode: 7, mayWakeCloud: true,
+      },
+    };
+    expect(await service.acceptRemoteWake(lateFinal)).toBe("delivered");
+    expect(project.chats.messageSession).toHaveBeenCalledTimes(callsAfterLost + 1);
+    expect(await service.acceptRemoteWake(lateFinal)).toBe("delivered");
+    expect(project.chats.messageSession).toHaveBeenCalledTimes(callsAfterLost + 1);
+    expect(await service.acceptRemoteWake({ ...lateFinal, terminalWatch: { ...lateFinal.terminalWatch, seq: 3 } })).toBe("refused");
+  });
+
+  it("enforces safe IDs, provisional terminal binding, replacement capacity, out-of-order arms, and orphaned final outbox adoption", async () => {
+    const project = fakeCallerRuntime(["chat-1"]);
+    const deliverRemoteTerminalWatch = vi.fn(async () => "delivered" as const);
+    const { service, stateDir, advance } = setupCrossScope({ project, deliverRemoteTerminalWatch });
+
+    service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-safe", wakeToken: "tok-safe", callerChatSessionId: "chat-1",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-a",
+      machineName: "Mac Studio", terminalId: "term-a", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    // Unsafe watchId or mismatched terminalId while provisional are refused.
+    expect(await service.acceptRemoteWake({
+      wakeToken: "tok-safe",
+      terminalWatch: {
+        version: 1, grantId: "grant-safe", watchId: "bad; id", seq: 1,
+        terminalId: "term-a", terminalTitle: "s", match: null, excerpt: "hi",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 2, droppedChars: 0, wakeCount: 0,
+        finalReason: null, exitCode: null, mayWakeCloud: true,
+      },
+    })).toBe("refused");
+    expect(await service.acceptRemoteWake({
+      wakeToken: "tok-safe",
+      terminalWatch: {
+        version: 1, grantId: "grant-safe", watchId: "watch-ok", seq: 1,
+        terminalId: "term-other", terminalTitle: "s", match: null, excerpt: "hi",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 2, droppedChars: 0, wakeCount: 0,
+        finalReason: null, exitCode: null, mayWakeCloud: true,
+      },
+    })).toBe("refused");
+
+    // Provisional grants count toward cap; excluding matches (machine, terminalId) only.
+    expect(service.countActiveRemoteTerminalWatches("chat-1")).toBe(1);
+    expect(service.countActiveRemoteTerminalWatches("chat-1", { machine: "Mac Studio", terminalId: "term-a" })).toBe(0);
+    expect(service.countActiveRemoteTerminalWatches("chat-1", { machine: "Linux Box", terminalId: "term-a" })).toBe(1);
+
+    // Out-of-order overlapping replacement: newer arm finalizes first, older arm retires instead of displacing it.
+    advance(1_000);
+    service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-newer", wakeToken: "tok-newer", callerChatSessionId: "chat-1",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-a",
+      machineName: "Mac Studio", terminalId: "term-a", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    service.finalizeRemoteTerminalWatch({
+      grantId: "grant-newer", watchId: "watch-newer", projectId: "proj-a",
+      terminalId: "term-a", terminalTitle: "s", match: null, expiresAtMs: 1_061_000,
+    });
+    service.finalizeRemoteTerminalWatch({
+      grantId: "grant-safe", watchId: "watch-older", projectId: "proj-a",
+      terminalId: "term-a", terminalTitle: "s", match: null, expiresAtMs: 1_060_000,
+    });
+    expect(service.listRemoteTerminalWatches({ chatSessionId: "chat-1" }).map((w) => w.watchId)).toEqual(["watch-newer"]);
+
+    // Legacy & aged orphaned final-wake outboxes are adopted on startup by an owned brain and cleaned up.
+    const legacyOutboxPath = path.join(stateDir, "remote-terminal-watch-final-wakes.json");
+    fs.writeFileSync(legacyOutboxPath, JSON.stringify([{
+      key: "grant-orphan:9",
+      machineKey: "mk-caller",
+      wakeToken: "tok-orphan",
+      payload: {
+        version: 1, grantId: "grant-orphan", watchId: "watch-orphan", seq: 9,
+        terminalId: "term-o", terminalTitle: "o", match: null, excerpt: "done",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 4, droppedChars: 0, wakeCount: 1,
+        finalReason: "terminal_exited", exitCode: 0, mayWakeCloud: true,
+      },
+      attempts: 0,
+      firstQueuedAt: 99_999_000,
+      nextAttemptAt: 99_999_000,
+    }]));
+    const staleSiblingPath = path.join(stateDir, "remote-terminal-watch-final-wakes-oldbrain.json");
+    fs.writeFileSync(staleSiblingPath, JSON.stringify([]));
+    fs.utimesSync(staleSiblingPath, new Date(0), new Date(0));
+    const adopted = setupCrossScope({
+      stateDir,
+      deliverRemoteTerminalWatch,
+      ownerId: "pipe-new-brain",
+      adoptLegacyOutbox: true,
+      initialClock: 100_000_000,
+    });
+    await adopted.service.pump();
+    expect(deliverRemoteTerminalWatch).toHaveBeenCalledWith("mk-caller", expect.objectContaining({ wakeToken: "tok-orphan" }));
+    expect(fs.existsSync(legacyOutboxPath)).toBe(false);
+    expect(fs.existsSync(staleSiblingPath)).toBe(false);
+  });
+
+  it("tracks mid-flight bytes cleanly, honors offline backoff, and preserves buffered excerpts on offline final/dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      const foreignId = "remote:peer-device-1:caller-chat-2";
+      const watcher = {
+        foreignId, callerChatSessionId: "caller-chat-2",
+        machineKey: "mk-peer", machineName: "Peer", wakeToken: "tok-2", grantId: "grant-2",
+      };
+      const dataListeners: Array<(e: { sessionId: string; data: string }) => void> = [];
+      const exitListeners: Array<(e: { sessionId: string; exitCode: number }) => void> = [];
+      const deliveredPayloads: Array<{ seq: number; bytesSinceWake: number; excerpt: string | null }> = [];
+      const enqueuedFinals: Array<{ payload: { finalReason: string | null; exitCode: number | null; excerpt: string | null } }> = [];
+      let releaseFirstDelivery!: () => void;
+      let deliveryCall = 0;
+      let notifyFirstDelivery!: () => void;
+      const firstDeliveryGate = new Promise<void>((resolve) => { notifyFirstDelivery = resolve; });
+
+      const deliverRemoteWake = vi.fn(async (target: { payload: { seq: number; bytesSinceWake: number; excerpt: string | null } }) => {
+        deliveryCall += 1;
+        deliveredPayloads.push({
+          seq: target.payload.seq,
+          bytesSinceWake: target.payload.bytesSinceWake,
+          excerpt: target.payload.excerpt,
+        });
+        if (deliveryCall === 1) {
+          notifyFirstDelivery();
+          await new Promise<void>((done) => { releaseFirstDelivery = done; });
+          return "delivered" as const;
+        }
+        if (deliveryCall === 2) return "delivered" as const;
+        return "failed" as const;
+      });
+
+      const svc = createTerminalWatchService({
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+        ptyService: {
+          onData: (cb) => { dataListeners.push(cb); return () => { dataListeners.length = 0; }; },
+          onExit: (cb) => { exitListeners.push(cb); return () => { exitListeners.length = 0; }; },
+          readTerminal: async ({ terminalId }) => ({ terminalId: terminalId ?? "shell-2", data: "", nextSince: 0 }),
+          hasLivePty: () => true,
+        },
+        sessionService: { get: () => ({ toolType: "shell", title: "Build", exitCode: null }) },
+        messageSession: vi.fn(async () => undefined),
+        deliverRemoteWake,
+        enqueueRemoteFinalWake: (target) => { enqueuedFinals.push(target); },
+        timing: { quietMs: 25, maxDelayMs: 60, heldRecheckMs: 2_000, remoteLeaseMs: 60_000 },
+      });
+
+      await svc.watch({ chatSessionId: foreignId, terminalId: "shell-2", remoteWatcher: watcher, lifetime: "1h" });
+      for (const listener of dataListeners) listener({ sessionId: "shell-2", data: "one\n" });
+      await vi.advanceTimersByTimeAsync(30);
+      await firstDeliveryGate;
+      // Output arrives while wake 1 is still in flight; wake 2 must report its own bytes (not 0).
+      for (const listener of dataListeners) listener({ sessionId: "shell-2", data: "two more\n" });
+      releaseFirstDelivery();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(deliveredPayloads).toHaveLength(2);
+      expect(deliveredPayloads[0]).toMatchObject({ bytesSinceWake: 4 });
+      expect(deliveredPayloads[1]).toMatchObject({ bytesSinceWake: 9 });
+
+      // Now delivery #3 fails (caller offline): extra bursts must NOT spam retries before backoff,
+      // and terminal exit must hand off combined buffered output to the durable final outbox.
+      for (const listener of dataListeners) listener({ sessionId: "shell-2", data: "first offline line\n" });
+      await vi.advanceTimersByTimeAsync(30);
+      expect(deliverRemoteWake).toHaveBeenCalledTimes(3);
+      for (let i = 0; i < 5; i += 1) {
+        for (const listener of dataListeners) listener({ sessionId: "shell-2", data: `burst ${i}\n` });
+        await vi.advanceTimersByTimeAsync(30);
+      }
+      // Backoff is 2_000ms for deliveryFailures=1, so 5 bursts over 150ms must trigger 0 extra attempts.
+      expect(deliverRemoteWake).toHaveBeenCalledTimes(3);
+
+      for (const listener of exitListeners) listener({ sessionId: "shell-2", exitCode: 3 });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(enqueuedFinals).toHaveLength(1);
+      expect(enqueuedFinals[0].payload.finalReason).toBe("terminal_exited");
+      expect(enqueuedFinals[0].payload.exitCode).toBe(3);
+      expect(enqueuedFinals[0].payload.excerpt).toContain("first offline line");
+      expect(enqueuedFinals[0].payload.excerpt).toContain("burst 4");
+      svc.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

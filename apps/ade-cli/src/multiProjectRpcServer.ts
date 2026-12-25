@@ -2,6 +2,7 @@ import { accountRepoScopeKey as repoScopeKeyOf } from "../../desktop/src/shared/
 import {
   attachVerifiedRemoteTerminalWatcher,
   compileTerminalWatchMatch,
+  isSafeTerminalWatchId,
   parseTerminalWatchLifetimeMs,
   stripVerifiedRemoteTerminalWatcher,
 } from "../../desktop/src/shared/terminalWatch";
@@ -482,6 +483,7 @@ export type MultiProjectRpcHandlerOptions = {
     | "finalizeRemoteTerminalWatch"
     | "retireRemoteTerminalWatch"
     | "retireMatchingRemoteTerminalWatches"
+    | "findRemoteTerminalWatchGrant"
     | "countActiveRemoteTerminalWatches"
   >> | null;
   projectRegistry?: ProjectRegistry;
@@ -5728,10 +5730,15 @@ export function createMultiProjectRpcRequestHandler(
       let remoteWatchWakeToken: string | null = null;
       let remoteWatchMeta: {
         terminalId: string;
+        armedByPtyId: boolean;
         match: string | null;
         armedBy: "agent" | "user";
         lifetimeMs: number;
+        callerStartedAtMs: number;
       } | null = null;
+      let effectiveScope = scope;
+      let remoteUnwatchGrant: ReturnType<NonNullable<NonNullable<typeof options.crossScopeChats>["findRemoteTerminalWatchGrant"]>> = null;
+      let remoteUnwatchHasSelector = false;
       if (isRemoteTerminalWatch) {
         if (!callerChat) {
           throw new JsonRpcError(
@@ -5753,12 +5760,16 @@ export function createMultiProjectRpcRequestHandler(
             "Remote terminal watches require an explicit terminal id.",
           );
         }
+        if ((rawTerminalId && !isSafeTerminalWatchId(rawTerminalId)) || (rawPtyId && !isSafeTerminalWatchId(rawPtyId))) {
+          throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "The terminal id contains invalid characters.");
+        }
         const matcher = compileTerminalWatchMatch(forwardedTerminalArgs.match);
         const lifetimeMs = parseTerminalWatchLifetimeMs(forwardedTerminalArgs.lifetime);
         const localCount = located?.runtime.terminalWatchService
           ?.listWatches({ chatSessionId: callerChat })
           .filter((watch) => watch.status === "active" && !watch.machineKey).length ?? 0;
         const remoteCount = options.crossScopeChats?.countActiveRemoteTerminalWatches?.(callerChat, {
+          machine,
           terminalId: rawTerminalId || null,
         }) ?? 0;
         if (localCount + remoteCount >= 5) {
@@ -5771,10 +5782,39 @@ export function createMultiProjectRpcRequestHandler(
         remoteWatchWakeToken = randomBytes(24).toString("base64url");
         remoteWatchMeta = {
           terminalId: rawTerminalId || rawPtyId,
+          armedByPtyId: !rawTerminalId && Boolean(rawPtyId),
           match: matcher?.label ?? null,
           armedBy: forwardedTerminalArgs.armedBy === "user" ? "user" : "agent",
           lifetimeMs,
+          callerStartedAtMs: Date.now(),
         };
+      }
+      if (forwardedTerminalAction === "unwatch" && callerChat) {
+        const unwatchWatchId = typeof forwardedTerminalArgs.watchId === "string" && forwardedTerminalArgs.watchId.trim() ? forwardedTerminalArgs.watchId.trim() : null;
+        const unwatchGrantId = typeof forwardedTerminalArgs.grantId === "string" && forwardedTerminalArgs.grantId.trim() ? forwardedTerminalArgs.grantId.trim() : null;
+        const unwatchTerminalId = typeof forwardedTerminalArgs.terminalId === "string" && forwardedTerminalArgs.terminalId.trim() ? forwardedTerminalArgs.terminalId.trim() : null;
+        remoteUnwatchHasSelector = Boolean(unwatchWatchId || unwatchGrantId || unwatchTerminalId);
+        remoteUnwatchGrant = options.crossScopeChats?.findRemoteTerminalWatchGrant?.({
+          callerChatSessionId: callerChat,
+          machine,
+          watchId: unwatchWatchId,
+          grantId: unwatchGrantId,
+          terminalId: unwatchTerminalId,
+        }) ?? null;
+        if (remoteUnwatchGrant && remoteUnwatchHasSelector) {
+          if (remoteUnwatchGrant.projectId && effectiveScope.kind === "anyProject") {
+            effectiveScope = { kind: "project", selector: remoteUnwatchGrant.projectId };
+          }
+          if (forwardedAction && !unwatchGrantId) {
+            forwardParams = {
+              ...forwardParams,
+              arguments: {
+                ...forwardedAction,
+                args: { ...forwardedTerminalArgs, grantId: remoteUnwatchGrant.grantId },
+              },
+            };
+          }
+        }
       }
       const wakeToken = startsOwnChild
         ? randomBytes(24).toString("base64url")
@@ -5851,6 +5891,7 @@ export function createMultiProjectRpcRequestHandler(
             machineKey: target.machineKey,
             machineName: target.name,
             terminalId: remoteWatchMeta.terminalId,
+            armedByPtyId: remoteWatchMeta.armedByPtyId,
             match: remoteWatchMeta.match,
             armedBy: remoteWatchMeta.armedBy,
             lifetimeMs: remoteWatchMeta.lifetimeMs,
@@ -5860,14 +5901,15 @@ export function createMultiProjectRpcRequestHandler(
       const effectiveWake = isRemoteTerminalNoWake
         ? false
         : (typeof params.wake === "boolean" ? params.wake : undefined);
+      const effectiveCallerChat = remoteUnwatchGrant?.armedCallerChatSessionId ?? callerChat;
       try {
         const answer = await bridge.call({
           machine,
-          scope,
+          scope: effectiveScope,
           method: forwardMethod,
           params: forwardParams,
           caller: {
-            chatSessionId: callerChat,
+            chatSessionId: effectiveCallerChat,
             permissionLevel: located?.runtime.agentChatService?.permissionLevelOf(callerChat ?? "") ?? null,
             ...(callerChat && located ? { childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChat)) } : {}),
             turnId: callerChat ? located?.runtime.agentChatService?.remoteTurnIdOf(callerChat) ?? null : null,
@@ -6092,24 +6134,37 @@ export function createMultiProjectRpcRequestHandler(
               watchSummary.machine = answer.machine.name;
               watchSummary.machineKey = answer.machine.machineKey;
             }
-          } else if (watchSummary && typeof watchSummary.watchId === "string" && watchSummary.watchId.trim()) {
-            const parsedStarted = typeof watchSummary.startedAt === "string" ? Date.parse(watchSummary.startedAt) : NaN;
-            const parsedExpires = typeof watchSummary.expiresAt === "string" ? Date.parse(watchSummary.expiresAt) : NaN;
-            options.crossScopeChats?.finalizeRemoteTerminalWatch?.({
-              grantId: remoteWatchGrantId,
-              watchId: watchSummary.watchId.trim(),
-              machineName: answer.machine.name,
-              projectId: answer.project?.projectId ?? null,
-              terminalId: typeof watchSummary.terminalId === "string" && watchSummary.terminalId.trim()
-                ? watchSummary.terminalId.trim()
-                : (remoteWatchMeta?.terminalId ?? ""),
-              terminalTitle: typeof watchSummary.terminalTitle === "string" ? watchSummary.terminalTitle : "Terminal",
-              match: typeof watchSummary.match === "string" ? watchSummary.match : null,
-              ...(Number.isFinite(parsedStarted) ? { startedAtMs: parsedStarted } : {}),
-              expiresAtMs: Number.isFinite(parsedExpires) ? parsedExpires : Date.now() + (remoteWatchMeta?.lifetimeMs ?? 7_200_000),
-            });
-            watchSummary.machine = answer.machine.name;
-            watchSummary.machineKey = answer.machine.machineKey;
+          } else if (
+            watchSummary
+            && typeof watchSummary.watchId === "string"
+            && isSafeTerminalWatchId(watchSummary.watchId.trim())
+          ) {
+            const targetTerminalId = typeof watchSummary.terminalId === "string" ? watchSummary.terminalId.trim() : "";
+            const resolvedTerminalId = isSafeTerminalWatchId(targetTerminalId)
+              ? targetTerminalId
+              : (remoteWatchMeta?.terminalId ?? "");
+            if (!isSafeTerminalWatchId(resolvedTerminalId)) {
+              options.crossScopeChats?.retireRemoteTerminalWatch?.(remoteWatchGrantId, "delivery_failed", { notifyTarget: true });
+            } else {
+              // Anchor deadline to the caller's own clock + requested lifetime so target clock skew
+              // cannot cause immediate watch_lost expiry.
+              const callerStartedAtMs = remoteWatchMeta?.callerStartedAtMs ?? Date.now();
+              const callerExpiresAtMs = callerStartedAtMs + (remoteWatchMeta?.lifetimeMs ?? 7_200_000);
+              options.crossScopeChats?.finalizeRemoteTerminalWatch?.({
+                grantId: remoteWatchGrantId,
+                watchId: watchSummary.watchId.trim(),
+                machineName: answer.machine.name,
+                projectId: answer.project?.projectId ?? null,
+                terminalId: resolvedTerminalId,
+                terminalTitle: typeof watchSummary.terminalTitle === "string" ? watchSummary.terminalTitle : "Terminal",
+                match: remoteWatchMeta?.match ?? null,
+                startedAtMs: callerStartedAtMs,
+                expiresAtMs: callerExpiresAtMs,
+              });
+              watchSummary.machine = answer.machine.name;
+              watchSummary.machineKey = answer.machine.machineKey;
+              watchSummary.expiresAt = new Date(callerExpiresAtMs).toISOString();
+            }
           } else {
             options.crossScopeChats?.retireRemoteTerminalWatch?.(remoteWatchGrantId, "delivery_failed");
           }
@@ -6125,7 +6180,7 @@ export function createMultiProjectRpcRequestHandler(
             callerChatSessionId: callerChat,
             ...(stoppedWatchIds.length ? { watchIds: stoppedWatchIds } : {
               watchId: typeof forwardedTerminalArgs.watchId === "string" ? forwardedTerminalArgs.watchId : null,
-              grantId: typeof forwardedTerminalArgs.grantId === "string" ? forwardedTerminalArgs.grantId : null,
+              grantId: remoteUnwatchGrant?.grantId ?? (typeof forwardedTerminalArgs.grantId === "string" ? forwardedTerminalArgs.grantId : null),
               terminalId: typeof forwardedTerminalArgs.terminalId === "string" ? forwardedTerminalArgs.terminalId : null,
             }),
           });
@@ -6133,14 +6188,29 @@ export function createMultiProjectRpcRequestHandler(
         return answer;
       } catch (caught) {
         settleRemoteUse(false);
+        const caughtCode = isRecord(caught) && typeof caught.code === "string" ? caught.code : null;
         if (provisionalWatchRegistered && remoteWatchGrantId) {
-          const caughtCode = isRecord(caught) && typeof caught.code === "string" ? caught.code : null;
           const lostAnswer = caughtCode === "machine_call_timeout" || caughtCode === "machine_connection_dropped";
           options.crossScopeChats?.retireRemoteTerminalWatch?.(
             remoteWatchGrantId,
             "delivery_failed",
             { notifyTarget: lostAnswer },
           );
+        }
+        if (
+          forwardedTerminalAction === "unwatch"
+          && callerChat
+          && (caughtCode === "machine_offline" || caughtCode === "machine_asleep")
+        ) {
+          // If the target is offline or asleep, retire the caller's matching local grant(s) so it stops waiting.
+          if (remoteUnwatchHasSelector && remoteUnwatchGrant) {
+            options.crossScopeChats?.retireRemoteTerminalWatch?.(remoteUnwatchGrant.grantId, "unwatched");
+          } else if (!remoteUnwatchHasSelector) {
+            options.crossScopeChats?.retireMatchingRemoteTerminalWatches?.({
+              machine,
+              callerChatSessionId: callerChat,
+            });
+          }
         }
         let error: unknown = caught;
         // The computer the person picked is gone or off: they are asked for another one.
@@ -7208,15 +7278,17 @@ export function createMultiProjectRpcRequestHandler(
       ...request,
       params: forwardedParams,
     });
-    // When a remote caller sends best-effort `terminal.unwatch` with `grantId`
-    // (e.g. after a timed-out arm before `projectId` was known), also check any
-    // other already-booted project runtimes on this machine so no zombie watch survives.
+    // When a remote caller sends `terminal.unwatch` with `grantId` or `watchId`
+    // and the preferred project has no match, sweep already-booted project runtimes
+    // on this machine so no watch survives in another open project.
     if (
       foreignCaller
       && actionDomain === "terminal"
       && actionName === "unwatch"
-      && typeof actionArgs.grantId === "string"
-      && actionArgs.grantId.trim()
+      && (
+        (typeof actionArgs.grantId === "string" && actionArgs.grantId.trim())
+        || (typeof actionArgs.watchId === "string" && actionArgs.watchId.trim())
+      )
     ) {
       const firstResult = remoteActionResult(result);
       const firstStopped = Array.isArray(firstResult?.stopped) ? firstResult.stopped : [];
