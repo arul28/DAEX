@@ -147,7 +147,7 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowId(pid: record.pid), laneId: laneId)
+                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowIds(pid: record.pid), laneId: laneId)
                         ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
                     pointerHit: { [self] in pointerHit(laneId: laneId, at: $0) }
                 )
@@ -835,13 +835,26 @@ extension DriverRuntime {
         placement: DisplayPlacement,
         rows: [WindowHitTest.WindowServerRow]
     ) -> WindowHitCandidate? {
-        let lane = laneWindows(laneId: laneId, rows: rows)
+        let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
         // A panel or a sheet of another lane that shares the display is no
         // window of this one, also when both have a window of its app.
-        return lane.pointer.first {
+        return WindowHitTest.backgroundCandidates(
+            rows, laneWindowIds: listed, lanePids: Set(lane.map(\.pid)), display: placement.frame
+        ).first {
             $0.frame.contains(point)
-                && (lane.listed.contains($0.windowId) || [nil, laneId].contains(windows.holder(ofWindow: $0.windowId)))
+                && (listed.contains($0.windowId) || !windows.isHeldByAnotherLane([$0.windowId], than: laneId))
         }
+    }
+
+    /// The hidden window that draws an Open or Save panel at a point; nil for any
+    /// other window. The app draws its accessory view in a window of its own there.
+    private func panelPart(
+        of hit: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
+    ) -> WindowHitCandidate? {
+        guard let service = windows.panelService(behind: hit) else { return nil }
+        let named = accessibility.hiddenWindowId(pid: hit.pid, at: point, onScreen: Set(rows.map(\.windowId)))
+            .flatMap(windows.hiddenWindow)
+        return named.flatMap { $0.pid == hit.pid && $0.frame.contains(point) ? $0 : nil } ?? service
     }
 
     /// Where a background click at a point goes now, or nil when that click
@@ -855,7 +868,7 @@ extension DriverRuntime {
         return backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows).map {
             PointerHit(
                 windowId: $0.windowId, onScreen: Set(rows.map(\.windowId)),
-                service: windows.panelService(behind: $0.windowId)?.pid
+                drawnBy: panelPart(of: $0, at: point, rows: rows)?.pid ?? $0.pid
             )
         }
     }
@@ -878,11 +891,11 @@ extension DriverRuntime {
                 message: "No window of this lane is under (\(Int(point.x)), \(Int(point.y))). Observe first and aim inside a window."
             )
         }
-        guard canMoveKeyboard(of: hit.pid, from: accessibility.keyWindowId(pid: hit.pid), laneId: laneId) else {
+        guard canMoveKeyboard(of: hit.pid, from: accessibility.keyWindowIds(pid: hit.pid), laneId: laneId) else {
             throw Self.keyboardRefusal(pid: hit.pid)
         }
         return BackgroundInput.Target(
-            pid: hit.pid, windowId: hit.windowId, frame: hit.frame, service: windows.panelService(behind: hit.windowId)
+            pid: hit.pid, windowId: hit.windowId, frame: hit.frame, panelPart: panelPart(of: hit, at: point, rows: rows)
         )
     }
 
@@ -890,7 +903,7 @@ extension DriverRuntime {
         let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "That app"
         return DriverError(
             code: DriverErrorCode.inputLeaseRequired,
-            message: "\(appName) is the app the user is working in, and acting on its window here would take its keyboard focus from them. Ask for the lease and repeat with --real, or open a separate copy with ade mac-desktop open."
+            message: "\(appName) is in front, and the user or another lane has its keyboard. Acting on its window here would take the keyboard from them. Ask for the lease and repeat with --real, or open a separate copy with ade mac-desktop open."
         )
     }
 

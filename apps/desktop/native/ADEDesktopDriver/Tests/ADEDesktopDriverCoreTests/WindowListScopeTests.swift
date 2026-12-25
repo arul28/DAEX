@@ -81,4 +81,35 @@ final class WindowListScopeTests: XCTestCase {
             )
         }
     }
+
+    func testKeysNeverGoToAMinimizedWindow() {
+        let back = WindowHitCandidate(pid: 200, frame: CGRect(x: 8400, y: 300, width: 800, height: 600), minimized: false)
+        let hidden = WindowHitCandidate(pid: 300, frame: CGRect(x: 8000, y: 0, width: 2000, height: 2000), minimized: true)
+        XCTAssertEqual(WindowHitTest.frontmostPid(in: [hidden, back]), 200)
+        XCTAssertNil(WindowHitTest.frontmostPid(in: [hidden]))
+    }
+
+    /// The "background input never reaches the user's screen" guarantee: only
+    /// the lane's own windows, and a menu or popover only when it lies wholly
+    /// on the lane's display.
+    func testBackgroundCandidatesAdmitOnlyTheLanesWindowsAndItsMenus() {
+        func row(_ pid: pid_t, _ id: UInt32, layer: Int = 0, _ frame: CGRect) -> WindowHitTest.WindowServerRow {
+            WindowHitTest.WindowServerRow(pid: pid, windowId: id, layer: layer, frame: frame)
+        }
+        let laneWindow = row(100, 1, CGRect(x: -2500, y: 30, width: 800, height: 600))
+        // Same process (one Safari for every window), not the lane's window,
+        // straddling onto the lane display from the user's.
+        let usersWindowSameApp = row(100, 2, CGRect(x: -200, y: 100, width: 800, height: 600))
+        let menuOnLane = row(100, 3, layer: 101, CGRect(x: -2400, y: 200, width: 260, height: 120))
+        let menuStraddling = row(100, 4, layer: 101, CGRect(x: -100, y: 200, width: 260, height: 120))
+        let otherAppsMenu = row(300, 5, layer: 101, CGRect(x: -2400, y: 200, width: 260, height: 120))
+        let screenSaverBand = row(100, 6, layer: 1000, CGRect(x: -2500, y: 30, width: 400, height: 400))
+        let candidates = WindowHitTest.backgroundCandidates(
+            [menuOnLane, menuStraddling, otherAppsMenu, screenSaverBand, usersWindowSameApp, laneWindow],
+            laneWindowIds: [1],
+            lanePids: [100],
+            display: CGRect(x: -2560, y: 0, width: 2560, height: 1440)
+        )
+        XCTAssertEqual(candidates.map(\.windowId), [3, 1], "front to back: a click on the open menu goes to the menu")
+    }
 }

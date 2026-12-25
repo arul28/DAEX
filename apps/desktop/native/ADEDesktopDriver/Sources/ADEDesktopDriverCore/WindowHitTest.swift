@@ -27,19 +27,6 @@ public struct WindowHitCandidate: Equatable {
 }
 
 public enum WindowHitTest {
-    /// The frontmost candidate whose frame contains `point`. `candidates` is in
-    /// window-server order, front to back, which is what `CGWindowListCopyWindowInfo`
-    /// returns. A minimized window has no frame on screen and is skipped.
-    public static func pid(at point: CGPoint, in candidates: [WindowHitCandidate]) -> pid_t? {
-        window(at: point, in: candidates)?.pid
-    }
-
-    /// The frontmost candidate under `point`, whole: a background event names
-    /// its window as well as its process.
-    public static func window(at point: CGPoint, in candidates: [WindowHitCandidate]) -> WindowHitCandidate? {
-        candidates.first { !$0.minimized && $0.frame.contains(point) }
-    }
-
     /// One window-server entry, as `CGWindowListCopyWindowInfo` reports it.
     public struct WindowServerRow: Equatable {
         public var pid: pid_t

@@ -369,8 +369,13 @@ final class AccessibilityDriverTests: XCTestCase {
         // app finds only its panel at that point; the service finds the name.
         native.onScreen = [CGWindowID(below.windowNumber)]
         native.pointerWindow = CGWindowID(below.windowNumber)
-        native.service = 7
+        native.drawnBy = 7
         assertLeftToThePointer(native)
+        // Its events go to that window, and never to one behind an ordinary window.
+        let service = CGWindowID(popover.windowNumber)
+        native.drawnBy = getpid()
+        XCTAssertEqual(native.driver.hiddenWindowId(pid: getpid(), at: .zero, onScreen: native.onScreen), service)
+        XCTAssertNil(native.driver.hiddenWindowId(pid: getpid(), at: .zero, onScreen: [service]))
         XCTAssertEqual(native.field.presses, 0)
 
         // The window server looks through a window with no opacity.
@@ -598,13 +603,13 @@ private final class WebKitWindow {
     }
 
     lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] pid, _ in
-        pid == service ?? getpid() ? front : windowElement
+        pid == drawnBy ? front : windowElement
     })
     let window = Node(), page = Node(), field = Node()
     /// What a pointer click at the centre of the field hits.
     lazy var front = element
-    /// The process that draws the field, when that is not the app.
-    var service: pid_t?
+    /// The process that draws the field.
+    var drawnBy = getpid()
     /// The window that the caller's pointer click goes to.
     var pointerWindow: CGWindowID? = 1
     var onScreen: Set<CGWindowID> = []
@@ -649,7 +654,7 @@ private final class WebKitWindow {
 
     func click(_ makeKeyWindow: (() -> Void)?) throws {
         try driver.click(element, record: record, makeKeyWindow: makeKeyWindow) { [unowned self] _ in
-            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, service: service) }
+            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, drawnBy: drawnBy) }
         }
     }
 

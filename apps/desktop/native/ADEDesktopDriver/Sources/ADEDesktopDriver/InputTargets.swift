@@ -28,44 +28,39 @@ extension DriverRuntime {
     /// must keep the keyboard.
     func makeKeyWindow(of record: ObservedElement, laneId: String) {
         // One read: the window that loses the keyboard is the one that was asked about.
-        let key = accessibility.keyWindowId(pid: record.pid)
+        let key = accessibility.keyWindowIds(pid: record.pid)
         guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, from: key, laneId: laneId) else { return }
         backgroundInput.makeKeyWindow(
-            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame), replacing: key
+            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame), replacing: key.first
         )
     }
 
-    /// Whether a lane can move the keyboard of an app from its `key` window: every
-    /// click, scroll, drag and text of a lane that needs no lease asks this. In an
-    /// app that is in front, a person can be typing: in a window of their own, in a
+    /// Whether a lane can move the keyboard of an app from its key window, the first of
+    /// `key`, whose others are the windows that it belongs to (`keyWindowIds`): every
+    /// pointer event and text of a lane that needs no lease asks this. In an app
+    /// that is in front, a person can be typing: in a window of their own, in a
     /// menu bar panel, on the desktop, or in the window of another lane. Nobody
     /// loses the keyboard when a window of this lane has it already. An app that
     /// names no key window can have it in any window, so each must be the lane's.
-    func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> CGWindowID?, laneId: String) -> Bool {
+    func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> [CGWindowID], laneId: String) -> Bool {
         guard isAppActive(pid) else { return true }
         let key = key()
-        let rows = onScreenRows(withDesktop: key == nil)
-        let ids = key.map { [$0] }
-            ?? rows.filter { $0.pid == pid && $0.layer < WindowLayerPolicy.menuBand }.map(\.windowId)
+        let rows = onScreenRows(withDesktop: key.isEmpty).filter { row in
+            if let key = key.first { return row.windowId == key }
+            // Nobody types in a window with no size, or in an icon in the menu bar.
+            return row.pid == pid && !row.frame.isEmpty
+                && (row.layer < WindowLayerPolicy.menuBand || row.frame.height > WindowLayerPolicy.menuBarMaxHeight)
+        }
+        let ids = key.isEmpty ? rows.map(\.windowId) : [key[0]]
+        guard !windows.isHeldByAnotherLane(ids + key, than: laneId) else { return false }
         // Nobody sits at a DAEX Cloud Mac, whose main display is the lane's: only
         // another lane can lose the keyboard there.
-        if windows.isPrimaryDisplayLane(laneId) {
-            return ids.allSatisfy { [nil, laneId].contains(windows.holder(ofWindow: $0)) }
+        if windows.isPrimaryDisplayLane(laneId) { return true }
+        let listed = Set(windows.listWindows(laneId: laneId).map(\.id))
+        return ids.allSatisfy { id in
+            listed.contains(id)
+                || rows.contains { $0.windowId == id && windows.isOnDisplay(ofLane: laneId, $0.frame) }
         }
-        let lane = laneWindows(laneId: laneId, rows: rows)
-        return ids.allSatisfy { id in lane.listed.contains(id) || lane.pointer.contains { $0.windowId == id } }
-    }
-
-    /// The windows of a lane: those it lists, and those a background click of it can
-    /// go to, front to back. A menu or a popover is only among the second.
-    func laneWindows(
-        laneId: String, rows: [WindowHitTest.WindowServerRow]
-    ) -> (listed: Set<CGWindowID>, pointer: [WindowHitCandidate]) {
-        let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
-        guard let display = windows.placement(forLane: laneId)?.frame else { return (listed, []) }
-        return (listed, WindowHitTest.backgroundCandidates(
-            rows, laneWindowIds: listed, lanePids: Set(lane.map(\.pid)), display: display
-        ))
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {

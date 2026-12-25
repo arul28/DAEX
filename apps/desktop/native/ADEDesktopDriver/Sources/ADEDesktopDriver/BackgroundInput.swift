@@ -44,13 +44,17 @@ final class BackgroundInput {
     struct Target {
         let pid: pid_t
         let windowId: UInt32
-        let frame: CGRect
-        /// See `WindowControl.panelService`. The app owns the panel, but passes no
-        /// posted event on: a click on a file there did nothing.
-        var service: (pid: pid_t, windowId: UInt32)?
+        /// Where the events go: to the window itself, or to a part of an Open or Save
+        /// panel (`WindowControl.panelService`). The reply names the window.
+        let receiver: WindowHitCandidate
 
-        /// Where the events go. The guard and the reply keep to the app.
-        var receiver: (pid: pid_t, windowId: UInt32) { service ?? (pid, windowId) }
+        init(pid: pid_t, windowId: UInt32, frame: CGRect, panelPart: WindowHitCandidate? = nil) {
+            self.pid = pid
+            self.windowId = windowId
+            receiver = panelPart ?? WindowHitCandidate(pid: pid, frame: frame, minimized: false, windowId: windowId)
+        }
+
+        func isOwned(by pid: pid_t) -> Bool { pid == self.pid || pid == receiver.pid }
     }
 
     /// What one delivery did, for the reply. The caller still observes the
@@ -183,6 +187,8 @@ final class BackgroundInput {
                 }
                 reached = point
                 post(.leftMouseDragged, at: reached, button: .left, pressed: true, target: target, report: &report)
+                // A long drag must not keep the user's keys from their app.
+                if report.restoredFrontmost == 0 { _ = giveFrontBack(target: target, report: &report) }
             }
         }
     }
@@ -230,7 +236,7 @@ final class BackgroundInput {
     /// the front counts: any other change is the user switching apps, which is
     /// theirs to do and is never undone.
     private func guardFrontmost(target: Target, report: inout Report) {
-        guard let user = report.frontmostBefore, user != target.pid else {
+        guard let user = report.frontmostBefore, !target.isOwned(by: user) else {
             pause(0.05)
             return
         }
@@ -244,19 +250,24 @@ final class BackgroundInput {
         }
         for _ in 0..<6 {
             pause(0.025)
-            guard let front = symbols.frontmostPid() else { continue }
-            if front == target.pid, report.restoredFrontmost < 3 {
-                if symbols.restoreFrontmost(user) {
-                    report.restoredFrontmost += 1
-                    log("background input: pid \(target.pid) took the front; gave it back to pid \(user)")
-                } else {
-                    report.degraded.append("guard:restore_unavailable")
-                    return
-                }
-            } else if front != target.pid && front != user {
-                return
-            }
+            guard giveFrontBack(target: target, report: &report) else { return }
         }
+    }
+
+    /// Gives the user's app the front back when the target took it. False when
+    /// there is nothing more to watch.
+    private func giveFrontBack(target: Target, report: inout Report) -> Bool {
+        guard symbols.readsFrontmostDirectly, let user = report.frontmostBefore, !target.isOwned(by: user) else { return false }
+        guard let front = symbols.frontmostPid(), front != user else { return true }
+        guard target.isOwned(by: front) else { return false }
+        guard report.restoredFrontmost < 3 else { return true }
+        guard symbols.restoreFrontmost(user) else {
+            report.degraded.append("guard:restore_unavailable")
+            return false
+        }
+        report.restoredFrontmost += 1
+        log("background input: pid \(front) took the front; gave it back to pid \(user)")
+        return true
     }
 
     private func post(
@@ -294,7 +305,7 @@ final class BackgroundInput {
         event.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
         event.setIntegerValueField(.mouseEventSubtype, value: 3)
         if let pressed { event.setDoubleValueField(.mouseEventPressure, value: pressed ? 1 : 0) }
-        let local = CGPoint(x: point.x - target.frame.minX, y: point.y - target.frame.minY)
+        let local = CGPoint(x: point.x - target.receiver.frame.minX, y: point.y - target.receiver.frame.minY)
         if !symbols.setWindowLocation(event, local), !report.degraded.contains("route:CGEventSetWindowLocation_unavailable") {
             report.degraded.append("route:CGEventSetWindowLocation_unavailable")
         }
