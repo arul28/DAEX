@@ -659,13 +659,25 @@ function startWithin(text: string, maxChars: number, maxUtf8Bytes: number): stri
   return Buffer.from(text.slice(0, maxChars), "utf8").subarray(0, maxUtf8Bytes).toString("utf8").replace(/\uFFFD+$/, "");
 }
 
-/** A turn's start and its last lines, with {@link REPLAY_OMITTED_TURN_MIDDLE_MARKER} for what is between them. */
+/** The most of the end of `text` that fits, cut between characters. */
+function endWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
+  if (maxChars <= 0 || maxUtf8Bytes <= 0) return "";
+  const bytes = Buffer.from(text.slice(-maxChars), "utf8");
+  let start = Math.max(0, bytes.length - maxUtf8Bytes);
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString("utf8").replace(/^\uFFFD+/, "");
+}
+
+/**
+ * A turn's start and its last lines, with {@link REPLAY_OMITTED_TURN_MIDDLE_MARKER}
+ * for what is between them. A last line too long to fit keeps its own end.
+ */
 function turnStartAndEnd(turn: string, start: string, maxChars: number, maxUtf8Bytes: number): string {
-  const end = newestLinesWithin(
-    turn.slice(start.length),
-    maxChars - start.length,
-    maxUtf8Bytes - Buffer.byteLength(start, "utf8"),
-  );
+  const rest = turn.slice(start.length);
+  const chars = maxChars - start.length;
+  const bytes = maxUtf8Bytes - Buffer.byteLength(start, "utf8");
+  const lines = newestLinesWithin(rest, chars, bytes);
+  const end = lines.trim() ? lines : endWithin(rest.trimEnd(), chars, bytes);
   return `${start}${OMITTED_TURN_MIDDLE}${end.trimStart()}`.trimEnd();
 }
 

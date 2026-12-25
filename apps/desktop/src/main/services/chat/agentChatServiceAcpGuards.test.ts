@@ -9,6 +9,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
 import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
+import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
 // What DAEX answers, sends or refuses for the person on an ACP chat.
@@ -26,6 +27,8 @@ describe("acpToolCallOnlyReads", () => {
     ["Antigravity's own fields", { CommandLine: "git log --oneline | head -5", Cwd: LANE, WaitMsBeforeAsync: 500 }],
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
+    ["a revision range", { CommandLine: "git log main..HEAD" }],
+    ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
     expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
   });
@@ -41,20 +44,37 @@ describe("acpToolCallOnlyReads", () => {
     ["a command that is not text", { command: "git log", CommandLine: ["rm", "-rf", "build"] }],
     ["arguments DAEX does not read", { CommandLine: "git", args: ["push", "--force"] }],
     ["an environment", { CommandLine: "git log", env: { GIT_PAGER: "./run" } }],
+    ["a field DAEX does not know", { CommandLine: "git log", ShellCommand: "rm -rf build" }],
+    ["a read outside the sandbox", { CommandLine: "git log", BypassSandbox: true }],
     ["an MCP call that names a command", { CommandLine: "git log", ServerName: "shell", ToolName: "run" }],
     ["DAEX's own data by folder", { CommandLine: "cat secrets/local.yaml", Cwd: "/repo/.ade" }],
     ["DAEX's own data by a relative folder", { CommandLine: "ls", Cwd: "../.." }],
+    ["the data of another DAEX channel", { CommandLine: "cat secrets/key", Cwd: "/home/a/.daex-alpha" }],
+    ["DAEX's own data by a relative path", { CommandLine: "cat ../../local.secret.yaml" }],
+    ["DAEX's own data by a path in parts", { CommandLine: "cat .\".\"/.\\./local.secret.yaml" }],
+    ["DAEX's own data after a cd", { CommandLine: "cd src/a && cat ../../../../local.secret.yaml" }],
+    ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
     ["a command Devin replaced", { command: "git log" }, { _meta: { "cognition.ai/editableCommand": "rm -rf build" } }],
     ["another kind of call", { command: "git log" }, { kind: "delete" }],
   ])("shows the card for %s", (_name, rawInput, extra) => {
     expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(false);
   });
+
+  it("lets a personal chat read in the folder DAEX made for it, and nowhere else in DAEX's data", () => {
+    const folder = "/home/a/.daex/personal-chats/workspaces/chat-1";
+    const reads = (rawInput: unknown) => acpToolCallOnlyReads(execute(rawInput), folder);
+    expect(reads({ CommandLine: "cat notes.md" })).toBe(true);
+    expect(reads({ CommandLine: "cat notes.md", Cwd: `${folder}/docs` })).toBe(true);
+    expect(reads({ CommandLine: "cat ../../../secrets/key" })).toBe(false);
+    expect(reads({ CommandLine: "cat key", Cwd: "/home/a/.daex/secrets" })).toBe(false);
+    expect(reads({ CommandLine: "cat key", Cwd: `${folder}/.ade/secrets` })).toBe(false);
+  });
 });
 
 describe("acpSessionGrantFor", () => {
-  const grant = (toolCall: Record<string, unknown>, over: { options?: unknown[]; permissionMode?: string } = {}) => acpSessionGrantFor({
+  const grant = (toolCall: Record<string, unknown>, over: { options?: unknown[]; mode?: [string, string] } = {}) => acpSessionGrantFor({
     provider: "antigravity",
-    permissionMode: over.permissionMode ?? "default",
+    mode: over.mode ?? ["default", "default"],
     sessionCwd: LANE,
     pending: { toolCall: { toolCallId: "t", ...toolCall }, options: (over.options ?? [ALLOW_ONCE, DENY]) as never },
   });
@@ -65,7 +85,7 @@ describe("acpSessionGrantFor", () => {
     expect(first?.key).toBeTruthy();
     expect(grant(execute({ CommandLine: "npm test", toolSummary: "Again", WaitMsBeforeAsync: 9000 }))?.key).toBe(first?.key);
     expect(grant({ kind: "edit", locations: [{ path: "src/a.ts" }] })?.key)
-      .toBe(grant({ kind: "edit", rawInput: { TargetFile: `${LANE}/src/a.ts`, ReplacementContent: "x" } })?.key);
+      .toBe(grant({ kind: "edit", rawInput: { TargetFile: `${LANE}/src/a.ts`, Edits: [{ TargetContent: "a", ReplacementContent: "x" }] } })?.key);
     expect(grant(mcp())?.key).toBe(grant(mcp({ Arguments: { id: "B-2" } }))?.key);
   });
 
@@ -76,10 +96,12 @@ describe("acpSessionGrantFor", () => {
       grant(execute({ CommandLine: "npm test " })),
       grant(execute({ CommandLine: "npm test", Cwd: "/repo" })),
       grant(execute({ CommandLine: "npm test", BypassSandbox: true })),
-      grant(execute({ CommandLine: "npm test" }), { permissionMode: "plan" }),
+      grant(execute({ CommandLine: "npm test" }), { mode: ["plan", "plan"] }),
+      grant(execute({ CommandLine: "npm test" }), { mode: ["plan", "ask"] }),
       grant({ kind: "edit", locations: [{ path: "src/a.ts" }] }),
       grant({ kind: "edit", locations: [{ path: "src/a.ts" }, { path: "src/b.ts" }] }),
       grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { TargetFile: "src/c.ts" } }),
+      grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { edits: [{ file_path: "/etc/hosts" }] } }),
       grant(mcp()),
       grant(mcp({ ToolName: "delete_issue" })),
       grant(mcp({ ServerName: "other" })),
@@ -97,6 +119,10 @@ describe("acpSessionGrantFor", () => {
     ["an MCP call another tool sends", grant({ ...mcp(), name: "run_command" })],
     ["an edit that names no file", grant({ kind: "edit", rawInput: { instructions: "all of them" } })],
     ["an edit with a place DAEX does not read", grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { files: ["/etc/hosts"] } })],
+    ["an edit that also renames", grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { NewName: "/etc/hosts" } })],
+    ["an edit in another folder", grant({ kind: "edit", rawInput: { Cwd: "/other", TargetFile: "src/a.ts" } })],
+    ["an edit in the home folder", grant({ kind: "edit", locations: [{ path: "~/.zshrc" }] })],
+    ["an edit with places DAEX cannot read", grant({ kind: "edit", locations: { path: "src/a.ts" }, rawInput: { TargetFile: "src/a.ts" } })],
     ["leaving plan mode", grant({ kind: "switch_mode", rawInput: {} })],
     ["a delete", grant({ kind: "delete", locations: [{ path: "src/a.ts" }] })],
   ])("never covers %s", (_name, result) => {
@@ -195,7 +221,7 @@ describe("Antigravity chats", () => {
     const { service, ofType, prompts, turn } = open();
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
     // Two bytes a character: a limit counted in characters would let these through.
-    await service.sendMessage({ sessionId: session.id, text: `OLD-START\n${`${"é".repeat(99)}\n`.repeat(1_000)}OLD-END` }, { awaitDispatch: true });
+    await service.sendMessage({ sessionId: session.id, text: `OLD-START ${"é".repeat(100_000)} OLD-END` }, { awaitDispatch: true });
     await vi.waitFor(() => expect(ofType("done")).toHaveLength(1), { timeout: 10_000 });
     await service.updateSession({ sessionId: session.id, modelId: "antigravity/gemini-4-neon" });
     const warnings = () => ofType("system_notice").filter((event) => event.severity === "warning").length;
@@ -241,15 +267,20 @@ describe("Antigravity chats", () => {
 
   it("refuses a model the account does not have, at creation and before a turn, and runs the default and listed ones", async () => {
     replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockResolvedValue(true);
+    teardown.push(() => readList.mockRestore());
     const { service, prompts, turn } = open();
     const create = (model: string, modelId?: string) =>
       service.createSession({ laneId: "lane-1", provider: "antigravity", model, ...(modelId ? { modelId } : {}) });
 
     await expect(create("gemini-9-unknown")).rejects.toThrow("gemini-9-unknown");
+    // Another provider's name: refused, not a Codex chat the person did not ask for.
+    await expect(create("gpt-5.5")).rejects.toThrow("gpt-5.5");
     expect((await create("gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
 
-    // A full id is taken as written, and the agent's own list decides before the first turn.
-    const session = await create("gemini-9-unknown", "antigravity/gemini-9-unknown");
+    // The list could not be read now: the agent's own list decides before the first turn.
+    readList.mockResolvedValue(false);
+    const session = await create("gemini-9-unknown");
     expect((await turn(session.id, "hello")).status).toBe("failed");
     expect(prompts()).toEqual([]);
     await service.updateSession({ sessionId: session.id, modelId: "antigravity/gemini-4-argon" });

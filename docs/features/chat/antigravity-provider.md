@@ -275,11 +275,13 @@ before each prompt and reads only the newest new step after it
   `acpToolApproval.ts`): the exact command with its folder and every field that
   is not display text (`BypassSandbox` counts), the exact set of files of an
   edit, or one tool of one MCP server, each only in the permission mode it was
-  given in. A call DAEX cannot read whole gets no such button and always asks.
+  given in. A call DAEX cannot read whole (an edit with a field that is not a
+  file, its text or display text) gets no such button and always asks.
 - In plan mode and side chats a command that only reads runs without a card
   (`acpToolCallOnlyReads`). It reads the command from `command`, `cmd` or
-  `CommandLine`. If they differ, or the call has arguments, an environment or
-  another spelling of these fields, the card is shown.
+  `CommandLine`. If they differ, or the call has any field DAEX does not know,
+  the card is shown. So is one for a read of DAEX's own data: a `..` path from a
+  lane counts, the folder DAEX made for a personal chat or a scout does not.
 - Since 1.5.25, `auto` and `accept-edits` escalations carry
   `_meta.antigravity.autoReview` metadata; `acpPermissionBridge.ts` extracts its escalation reason into the
   permission card's `decisionReason` and description.
@@ -317,8 +319,9 @@ with no error (`ANTIGRAVITY_PROMPT_MAX_BYTES`, `dialect.promptTextMaxBytes`).
 and the earlier conversation gets the room that is left:
 
 1. Text files go as paths when they do not fit.
-2. A message still over the limit is refused before anything is sent.
-3. The replay drops its oldest turns, then the middle of its newest turn, with a
+2. DAEX's guidance waits for the next message when only it does not fit.
+3. A message still over the limit is refused before anything is sent.
+4. The replay drops its oldest turns, then the middle of its newest turn, with a
    warning in the chat. With no room at all it waits for the next message.
 
 A steer over the limit goes to the queue.

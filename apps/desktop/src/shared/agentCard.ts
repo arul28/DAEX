@@ -423,8 +423,10 @@ function commandOf(meta: Record<string, unknown> | undefined): string | null {
   const commandArray = Array.isArray(meta?.command) ? (meta!.command as unknown[]).filter((part): part is string => typeof part === "string") : [];
   if (commandArray.length) return commandArray.join(" ");
   const input = readRecord(meta?.input);
-  // `CommandLine` is Antigravity's `run_command`.
-  return readText(input?.command) ?? readText(input?.cmd) ?? readText(input?.CommandLine);
+  // `CommandLine` is Antigravity's `run_command`. A call that sets two of these
+  // to different text shows both: the person must see all that may run.
+  const texts = [input?.command, input?.cmd, input?.CommandLine].map(readText).filter((text) => text !== null);
+  return texts.length ? [...new Set(texts)].join("\n") : null;
 }
 
 function pathsOf(meta: Record<string, unknown> | undefined): string[] {

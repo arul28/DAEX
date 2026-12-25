@@ -530,6 +530,10 @@ async function applyAcpModel<TSteer>(
 
   const resolution = resolveAcpConfigValue(runtime.configOptions, modelOptionId, modelToken, dialect.modelIdFromAgent);
   if (resolution.kind === "not_offered") {
+    // The session already runs it, and the agent only leaves it out of its choices.
+    const running = runtime.configOptions.find((option) => option.id === modelOptionId)?.value;
+    const plain = dialect.modelIdFromAgent ?? ((id: string) => id);
+    if (typeof running === "string" && plain(running) === plain(modelToken)) return;
     args.logger.warn("agent_chat.acp_model_not_offered", {
       sessionId: args.sessionId,
       provider: runtime.provider,
@@ -559,9 +563,13 @@ async function applyAcpModel<TSteer>(
       model: resolution.value,
       error: getErrorMessage(error),
     });
-    // Invalid params is the agent's answer about this model. Any other failure
-    // says nothing about it: the turn runs, and the served-model notice covers it.
-    if (error instanceof AcpRpcError && error.code === ACP_RPC_INVALID_PARAMS) refuse();
+    // Invalid params is the agent's answer about this model when it listed the
+    // model or names it. An agent with no `model` option answers the same. Any
+    // other failure says nothing either: the turn runs, and the served-model
+    // notice covers it.
+    const aboutModel = resolution.kind === "advertised"
+      || getErrorMessage(error).toLowerCase().includes(resolution.value.toLowerCase());
+    if (error instanceof AcpRpcError && error.code === ACP_RPC_INVALID_PARAMS && aboutModel) refuse();
   }
 }
 

@@ -29,8 +29,12 @@ export type ReadOnlyShellDialect = "bash" | "powershell";
  * Narrows a check to commands whose every program is in `programs` (and still
  * reads). Codex uses it to leave its sandbox only for the programs that need
  * to (`ade`, `gh`), never for a read the sandbox itself refused.
+ *
+ * `cwd` is the folder the command runs in, when the caller knows it. A lane's
+ * checkout is inside DAEX's data folder, so `cat ../../secrets/x` reads that
+ * data and names no part of it.
  */
-export type ReadOnlyShellOptions = { programs?: ReadonlySet<string> };
+export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string };
 
 /** Programs that only read (their writing options are refused separately). */
 const READ_ONLY_PROGRAMS: ReadonlySet<string> = new Set([
@@ -349,9 +353,10 @@ const NULL_TARGETS: Readonly<Record<ReadOnlyShellDialect, ReadonlySet<string>>> 
  * An argument naming DAEX's data folder or a path through it (`./.daex`,
  * `--path=.daex/x`). Both names: after the move `.ade` is a link to `.daex`,
  * and either reaches the same secrets (DAEX-TRACKED-ADE: projects that track
- * `.ade/` keep that folder, so `.ade` stays guarded).
+ * `.ade/` keep that folder, so `.ade` stays guarded). Also a channel's own home
+ * (`.daex-alpha`), and the dots and spaces that Windows drops from a name's end.
  */
-const ADE_DIR_ARGUMENT = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN}([\\/]|$)`, "i");
+const ADE_DIR_ARGUMENT = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN}(?:-[a-z]+)?[. ]*([\\/]|$)`, "i");
 /** A lane's own checkout under `.daex/worktrees/<lane>/` (or `.ade/...`), which holds no DAEX data. */
 const ADE_LANE_WORKTREE = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN}[\\/]worktrees[\\/][^\\/]+([\\/]|$)`, "gi");
 
@@ -364,6 +369,16 @@ export function namesAdeData(word: string): boolean {
   if (!ADE_DIR_ARGUMENT.test(word)) return false;
   if (/(^|[\\/=])\.\.([\\/]|$)/.test(word)) return true;
   return ADE_DIR_ARGUMENT.test(word.replace(ADE_LANE_WORKTREE, "$1lane$2"));
+}
+/**
+ * Whether an argument goes up with `..` while the command runs in, or names, a
+ * folder inside DAEX's data. A `cd` can move the start of any path, so where
+ * the `..` ends is not judged.
+ */
+function climbsInsideAdeData(cwd: string, segments: Segment[]): boolean {
+  const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
+  return args.some((word) => /\.\.[\\/]|(^|[\\/=])\.\.$/.test(word))
+    && [cwd, ...args].some((word) => ADE_DIR_ARGUMENT.test(word));
 }
 /**
  * Whether a PowerShell cmdlet argument may name a provider path (`env:`,
@@ -810,6 +825,7 @@ export function shellCommandIsReadOnly(
   const segments = splitCommand(command, dialect);
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
+  if (options.cwd !== undefined && climbsInsideAdeData(options.cwd, segments)) return false;
   return segments.every((words) => segmentIsReadOnly(words, dialect, options));
 }
 

@@ -10,15 +10,25 @@
 import path from "node:path";
 import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
 import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
+import { isWithinDir } from "../../shared/utils";
 import { namesAdeData, shellInvocationIsReadOnly } from "../readOnlyShellCommand";
+import { WINDOWS_URL_PATH } from "./acpDialects/antigravitySessionUpdates";
 import type { AcpPendingPermission } from "./acpPermissionBridge";
 
 type ToolCall = AcpPendingPermission["toolCall"];
 
 /** The names agents give a command's text: `CommandLine` is Antigravity's `run_command`. */
 const COMMAND_KEYS: readonly string[] = ["command", "cmd", "CommandLine"];
-const CWD_KEYS: readonly string[] = ["cwd", "Cwd"];
+/** `directory` is Qwen's. */
+const CWD_KEYS: readonly string[] = ["cwd", "Cwd", "directory", "workdir"];
 const FILE_KEYS: readonly string[] = ["file_path", "filePath", "path", "Path", "AbsolutePath", "TargetFile"];
+/** Folded names of an edit's text and options: they say what changes in the file, never which file. */
+const EDIT_CONTENT_KEYS: ReadonlySet<string> = new Set([
+  "content", "codecontent", "oldstring", "newstring", "oldtext", "newtext", "targetcontent", "replacementcontent",
+  "replacement", "replaceall", "allowmultiple", "append", "overwrite", "startline", "endline", "instruction",
+]);
+/** Folded names of an edit's list of changes (Antigravity's `Edits`). Each one is read like the call itself. */
+const EDIT_LIST_KEYS: ReadonlySet<string> = new Set(["edits", "replacementchunks"]);
 /** Folded names of fields that change what runs. DAEX reads only the exact names above, so any other spelling means "not known". */
 const COMMAND_LIKE_KEYS: ReadonlySet<string> = new Set([
   "command", "cmd", "commandline", "commands", "script", "args", "argv", "arguments", "env", "environment", "shell",
@@ -29,7 +39,10 @@ const MCP_WRAPPER_KEYS: ReadonlySet<string> = new Set(["servername", "toolname"]
 /** Fields that say how a call is shown or waited for, not what it does. Two calls for one command differ in them. */
 const DISPLAY_KEYS: ReadonlySet<string> = new Set([
   "toolaction", "toolsummary", "description", "explanation", "title", "waitmsbeforeasync", "timeout", "timeoutms",
+  "notificationtimeoutseconds",
 ]);
+/** Folded names of fields that let a command run on after its call. They give a command that only reads nothing more. */
+const RUN_ON_KEYS: ReadonlySet<string> = new Set(["isbackground", "runinbackground", "disabletimeout"]);
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -84,10 +97,24 @@ function shellCallOf(toolCall: ToolCall, sessionCwd: string): ShellCall | null {
   return { command, cwd: path.resolve(sessionCwd, cwd ?? ""), otherInput };
 }
 
-/** Whether an `execute` call is one command that only reads, in a folder outside DAEX's own data. */
+/**
+ * Whether an `execute` call is one command that only reads, in a folder outside
+ * DAEX's own data, with no field that DAEX does not know. A personal chat or a
+ * scout works in a folder DAEX made for it below `~/.daex`, so a folder in the
+ * session's own is judged by its path from there.
+ */
 export function acpToolCallOnlyReads(toolCall: ToolCall, sessionCwd: string): boolean {
   const call = shellCallOf(toolCall, sessionCwd);
-  return call !== null && !namesAdeData(call.cwd) && shellInvocationIsReadOnly(call.command);
+  if (!call) return false;
+  const known = call.otherInput.every(([key, value]) => {
+    const folded = foldedKey(key);
+    // Grok names its shell tool in the input.
+    return DISPLAY_KEYS.has(folded) || RUN_ON_KEYS.has(folded) || (folded === "variant" && value === "Bash");
+  });
+  const folder = isWithinDir(sessionCwd, call.cwd) ? path.relative(sessionCwd, call.cwd) : call.cwd;
+  return known
+    && !namesAdeData(folder)
+    && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd });
 }
 
 /** Every file an `edit` call changes, absolute and sorted, or null when the call may change one it does not name. */
@@ -95,23 +122,32 @@ function editedFilesOf(toolCall: ToolCall, sessionCwd: string): string[] | null 
   if (toolCall.kind !== "edit") return null;
   const files = new Set<string>();
   const add = (value: unknown): boolean => {
-    if (typeof value !== "string" || !value.trim()) return false;
-    files.add(path.resolve(sessionCwd, value));
+    // `~/x` and `file:///x` name a file that is not below the session's folder.
+    if (typeof value !== "string" || !value.trim() || /^\s*(~|[a-z][a-z0-9+.-]+:\/\/)/i.test(value)) return false;
+    files.add(path.resolve(sessionCwd, value.replace(WINDOWS_URL_PATH, "$1")));
     return true;
   };
-  if (!(toolCall.locations ?? []).every((location) => add(location?.path))) return null;
-  for (const part of toolCall.content ?? []) {
-    if (part.type === "diff" && !add(part.path)) return null;
-  }
-  for (const [key, value] of Object.entries(record(toolCall.rawInput) ?? {})) {
-    if (isEmpty(value)) continue;
-    if (FILE_KEYS.includes(key)) {
-      if (!add(value)) return null;
-      continue;
-    }
+  /** False when a field may name another file: a folder, a rename's target, or any field DAEX does not know. */
+  const readInput = (input: Record<string, unknown>): boolean => Object.entries(input).every(([key, value]) => {
+    if (isEmpty(value)) return true;
+    if (FILE_KEYS.includes(key)) return add(value);
     const folded = foldedKey(key);
-    const namesPlace = /path|file|folder|dir|uri|dest/.test(folded) && typeof value !== "boolean";
-    if (namesPlace || COMMAND_LIKE_KEYS.has(folded) || MCP_WRAPPER_KEYS.has(folded)) return null;
+    if (EDIT_LIST_KEYS.has(folded)) {
+      return Array.isArray(value) && value.every((entry) => {
+        const change = record(entry);
+        return change !== null && readInput(change);
+      });
+    }
+    return typeof value !== "object" && (EDIT_CONTENT_KEYS.has(folded) || DISPLAY_KEYS.has(folded));
+  });
+  const locations: unknown = toolCall.locations ?? [];
+  const content: unknown = toolCall.content ?? [];
+  if (!Array.isArray(locations) || !Array.isArray(content)) return null;
+  if (!locations.every((location) => add(record(location)?.path))) return null;
+  if (!content.every((part) => record(part)?.type !== "diff" || add(record(part)?.path))) return null;
+  if (!isEmpty(toolCall.rawInput)) {
+    const input = record(toolCall.rawInput);
+    if (!input || !readInput(input)) return null;
   }
   return files.size ? [...files].sort() : null;
 }
@@ -122,7 +158,7 @@ function mcpToolOf(toolCall: ToolCall): { server: string; tool: string } | null 
   const server = input?.ServerName;
   const tool = input?.ToolName;
   const isName = (value: unknown): value is string => typeof value === "string" && /^[^\p{C}]{1,128}$/u.test(value) && Boolean(value.trim());
-  if (toolCall.kind !== "execute" || !input || !isName(server) || !isName(tool)) return null;
+  if ((toolCall.kind !== "execute" && toolCall.kind !== "other") || !input || !isName(server) || !isName(tool)) return null;
   if ((toolCall.name && toolCall.name !== "call_mcp_tool") || toolCall.locations?.length) return null;
   const known = new Set(["ServerName", "ToolName", "Arguments"]);
   if (Object.entries(input).some(([key, value]) => !known.has(key) && !isEmpty(value) && !DISPLAY_KEYS.has(foldedKey(key)))) return null;
@@ -130,7 +166,7 @@ function mcpToolOf(toolCall: ToolCall): { server: string; tool: string } | null 
 }
 
 export type AcpSessionGrant = {
-  /** Exact: another command, folder, file set, tool or permission mode is another key. */
+  /** Exact: another command, folder, file set, tool or mode is another key. */
   key: string;
   /** What the grant covers, for the button on the card. */
   scope: AcpSessionGrantScope;
@@ -147,7 +183,8 @@ export type AcpSessionGrant = {
  */
 export function acpSessionGrantFor(args: {
   provider: string;
-  permissionMode: string;
+  /** The mode the agent's session runs in, in DAEX's words and the agent's: Devin's Plan and Ask are both `plan` to DAEX. */
+  mode: readonly [permissionMode: string, agentMode: string | null];
   /** The folder the agent's session opened in: where a call that names no folder runs. */
   sessionCwd: string;
   pending: Pick<AcpPendingPermission, "toolCall" | "options">;
@@ -156,7 +193,7 @@ export function acpSessionGrantFor(args: {
   const allows = options.filter((option) => isAllowOptionKind(option.kind));
   if (allows.length !== 1 || allows[0]!.kind !== "allow_once" || !allows[0]!.kindFromWire) return null;
   // The mode is in the key: what the person allowed in one mode never runs without a card in a stricter one.
-  const keyFor = (...parts: unknown[]): string => `acp:${JSON.stringify([args.provider, args.permissionMode, ...parts])}`;
+  const keyFor = (...parts: unknown[]): string => `acp:${JSON.stringify([args.provider, ...args.mode, ...parts])}`;
 
   const shell = shellCallOf(toolCall, args.sessionCwd);
   if (shell) {

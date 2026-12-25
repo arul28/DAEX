@@ -788,7 +788,7 @@ import {
   encodeOpenCodeCustomCredentialId,
   listLaunchableCredentials,
 } from "./harnessPresetCredentialCatalog";
-import { HARNESS_EFFORT_VALUES, HARNESS_PRESET_BODIES, type HarnessPreset, type HarnessPresetBody } from "../../../shared/harnessPresets";
+import { HARNESS_EFFORT_VALUES, HARNESS_PRESET_BODIES, isHarnessPresetBody, type HarnessPreset, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { AdeRecoveryErrorCode } from "../../../shared/types/recovery";
 import { CLAUDE_RUNTIME_AUTH_ERROR, isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
 import { resolveCodexExecutable, type CodexExecutableResolution } from "../ai/codexExecutable";
@@ -24210,6 +24210,7 @@ export function createAgentChatService(args: {
       keptMissedTurns: fit.keptTurnCount,
       missedChars: managed.pendingTranscriptReplay?.length ?? 0,
     });
+    if (fit.newestTurnShortened) emitShortenedNewestTurnWarning(managed, fit, "this chat");
     return true;
   };
 
@@ -48198,17 +48199,21 @@ export function createAgentChatService(args: {
 
     // ── "Allow for this chat", for an agent that cannot remember it ──
     // The person already allowed this exact call for the chat. As for Codex
-    // and OpenCode, a policy that denies by fallback outranks the grant.
-    const sessionGrant = acpSessionGrantFor({
-      provider: runtime.provider,
-      permissionMode: runtime.permissionMode,
-      sessionCwd: runtime.sessionCwd,
-      pending,
-    });
+    // and OpenCode, a policy that denies by fallback outranks the grant. While
+    // the chat waits for a runtime in its new mode, no grant is given or used.
+    const runsInChatMode = resolveAcpPermissionMode(managed.session) === runtime.permissionMode
+      && (runtime.provider !== "devin" || resolveDevinChatPermissionMode(managed.session) === runtime.openedModeValue);
+    const sessionGrant = runsInChatMode
+      ? acpSessionGrantFor({
+          provider: runtime.provider,
+          mode: [runtime.permissionMode, runtime.openedModeValue ?? null],
+          sessionCwd: runtime.sessionCwd,
+          pending,
+        })
+      : null;
     if (
       sessionGrant
       && managed.sessionApprovalGrants?.has(sessionGrant.key)
-      && resolveAcpPermissionMode(managed.session) === runtime.permissionMode
       && !permissionPolicyDeniesByFallback(managed.session)
     ) {
       const allowOnce = chooseProviderOption(acpProviderOptions(pending), "accept");
@@ -49351,10 +49356,9 @@ export function createAgentChatService(args: {
     let refusedBehindActiveTurn = false;
     try {
       runtime = await ensureAcpSessionRuntime(managed);
-      // A preset or a saved key names its model in the agent's own config, so
-      // the agent's list does not decide there.
-      const hasCustomRoute = Boolean(managed.session.presetId?.trim() || managed.session.credentialId?.trim());
-      const modelRefusal = runtime.refusedModel && !runtime.busy && !hasCustomRoute
+      // A custom provider or a saved key that launches the agent names its model
+      // in the agent's own config, so the agent's list does not decide there.
+      const modelRefusal = runtime.refusedModel && !runtime.busy && !resolveSessionLaunchPlan(managed)
         ? await acpModelRefusal(runtime, { sessionId: managed.session.id, logger })
         : null;
       // Stopped during the start: the Stop ended the turn, so nothing is sent.
@@ -49486,10 +49490,17 @@ export function createAgentChatService(args: {
       // person's message comes after the earlier conversation. So the message
       // is measured first, and the conversation gets the room that is left.
       const maxTextBytes = runtime.dialect.promptTextMaxBytes;
-      const own = await buildAcpPromptBlocksWithin(
+      const measureOwn = () => buildAcpPromptBlocksWithin(
         acpPromptBlockArgsFor(runtime, promptWith(null), resolvedAttachments),
         maxTextBytes,
       );
+      let own = await measureOwn();
+      if (acpLaneGuidance && maxTextBytes !== undefined && own.textBytes > maxTextBytes) {
+        // DAEX's guidance never costs the person a message that fits without it.
+        // It is not marked delivered, so the next message carries it.
+        acpLaneGuidance = null;
+        own = await measureOwn();
+      }
       if (maxTextBytes !== undefined && own.textBytes > maxTextBytes) {
         throw new AdeExpectedError(
           `${runtime.dialect.displayName} reads at most ${maxTextBytes.toLocaleString("en-US")} bytes of text in one message. `
@@ -68570,26 +68581,32 @@ export function createAgentChatService(args: {
     }
     // An ACP agent answers an unknown model on its own default with no error.
     // `default` asks for that; a preset or a saved key brings its own model.
-    const namedModel = normalizedInputModel.trim();
+    const requestedName = (rawModelId || normalizedInputModel).trim();
     if (
       isAcpChatProvider(launchingProvider)
       && !trimmedPresetId
-      && !requestedCredentialId?.trim()
-      && namedModel.toLowerCase() !== "default"
+      && !(requestedCredentialId?.trim() && isHarnessPresetBody(launchingProvider))
+      && requestedName.toLowerCase() !== "default"
     ) {
-      // The agent's own row first: other providers register some of the same names.
-      const ownRow = rawModelId ? undefined : resolveAcpModelDescriptor(launchingProvider, namedModel);
-      if (ownRow) {
-        resolvedModelId = ownRow.id;
-      } else if (!resolvedModelId && !acpDialectFor(launchingProvider).modelChoicesIncomplete) {
-        resolvedModelId = (await resolveAcpModelByName(launchingProvider, namedModel))?.id;
-        if (!resolvedModelId) {
-          throw new AdeExpectedError(
-            `${handoffProviderLabel(launchingProvider)} has no model '${namedModel}' for this account. ${unknownModelHint(launchingProvider)}`,
-            "user",
-          );
-        }
+      // Other providers register some of the same names. Only a full id
+      // (`openai/gpt-5.5`) moves the chat to the provider that owns it.
+      const found = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
+      const keepsFound = found !== undefined
+        && (requestedName.includes("/") || resolveProviderGroupForModel(found) === launchingProvider);
+      const row = resolveAcpModelDescriptor(launchingProvider, requestedName)
+        ?? (keepsFound
+          ? found
+          : acpDialectFor(launchingProvider).modelChoicesIncomplete
+            ? getModelById(acpRegistryIdFor(launchingProvider, requestedName))
+            : await resolveAcpModelByName(launchingProvider, requestedName));
+      if (!row) {
+        throw new AdeExpectedError(
+          `${handoffProviderLabel(launchingProvider)} has no model '${requestedName}' for this account. ${unknownModelHint(launchingProvider)}`,
+          "user",
+        );
       }
+      requestedModelDescriptor = row;
+      resolvedModelId = row.id;
     }
 
     const resolvedDescriptor = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
@@ -74738,8 +74755,9 @@ export function createAgentChatService(args: {
 
   /**
    * An ACP provider's model by the name the provider gives it. A list that
-   * misses it can be old: read the list again before giving up on the model.
-   * With no list at all, the name is still what to run.
+   * misses it can be old, so only a list the provider gives now proves that
+   * the account lacks the model. With no such list, the name is still what to
+   * run: the agent's session checks it before the first turn.
    */
   const resolveAcpModelByName = async (
     provider: AcpChatProvider,
@@ -74752,11 +74770,11 @@ export function createAgentChatService(args: {
       ?? null;
     const row = listed();
     if (row) return row;
-    await refreshAcpModelCatalog(provider, { logger, force: true });
+    const listedNow = await refreshAcpModelCatalog(provider, { logger, force: true });
     // A model the person added in Qwen's own settings is not in Qwen's list.
     if (provider === "qwen") await mergeQwenSettingsModels().catch(() => []);
     return listed()
-      ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
+      ?? (listedNow ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
 
   /**
