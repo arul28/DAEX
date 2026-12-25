@@ -414,8 +414,10 @@ final class AccessibilityDriver {
 
     private let handles: HandleRegistry
     private let log: (String) -> Void
-    /// What a pointer click at a point goes to in an app.
-    private let hitTest: (pid_t, CGPoint) -> AXUIElement?
+    /// What a pointer click at a point goes to in an app, among the lane's apps.
+    private let hitTest: (pid_t, CGPoint, Set<pid_t>) -> AXUIElement?
+    /// The apps with a window on a lane, as the observations saw them.
+    private var lanePids: Set<pid_t> = []
     private var elementsByObservation: [String: [AXUIElement]] = [:]
     /// The page field of each app that `type` or a click last gave the
     /// keyboard; see `pageFocus`. When it is not ready, the field did not get
@@ -428,7 +430,7 @@ final class AccessibilityDriver {
     init(
         handles: HandleRegistry,
         log: @escaping (String) -> Void,
-        hitTest: @escaping (pid_t, CGPoint) -> AXUIElement? = AccessibilityDriver.frontElement(pid:at:)
+        hitTest: @escaping (pid_t, CGPoint, Set<pid_t>) -> AXUIElement? = AccessibilityDriver.frontElement(pid:at:lanePids:)
     ) {
         self.handles = handles
         self.log = log
@@ -457,6 +459,7 @@ final class AccessibilityDriver {
         lock.lock()
         sequence += 1
         let observationId = "\(Int(Date().timeIntervalSince1970 * 1000))-\(sequence)"
+        lanePids.formUnion(windows.map(\.pid))
         lock.unlock()
 
         var budget = AXWalkBudget(
@@ -961,7 +964,7 @@ final class AccessibilityDriver {
     private func isReachable(_ element: AXUIElement, record: ObservedElement) -> Bool {
         func isInFront() -> Bool {
             guard let frame = WindowControl.frame(of: element),
-                  let front = hitTest(record.pid, CGPoint(x: frame.midX, y: frame.midY)),
+                  let front = hitTest(record.pid, CGPoint(x: frame.midX, y: frame.midY), lanePids),
                   Self.isInside(front, element) else { return false }
             lock.lock()
             for (id, records) in recordsByObservation where records.indices.contains(record.index)
@@ -979,7 +982,8 @@ final class AccessibilityDriver {
     /// What a pointer click at a point goes to in an app, or nil when that is
     /// another window. The pointer goes by the window server, and Accessibility
     /// looks through some windows, such as the one of Siri beside a text field.
-    private static func frontElement(pid: pid_t, at point: CGPoint) -> AXUIElement? {
+    /// A popup in front can be of any app on the lane, also of a new one.
+    private static func frontElement(pid: pid_t, at point: CGPoint, lanePids: Set<pid_t>) -> AXUIElement? {
         var found: AXUIElement?
         AXUIElementCopyElementAtPosition(shortReadApp(pid), Float(point.x), Float(point.y), &found)
         guard let found else { return nil }
@@ -987,7 +991,8 @@ final class AccessibilityDriver {
         guard let window = topLevel(of: found).flatMap(AXWindowBridge.windowId(of:)) else { return found }
         let rows = DriverRuntime.onScreenRows()
         let front = WindowHitTest.window(at: point, in: WindowHitTest.backgroundCandidates(
-            rows, laneWindowIds: Set(rows.map(\.windowId)), lanePids: [pid], display: .infinite
+            rows, laneWindowIds: Set(rows.map(\.windowId)),
+            lanePids: lanePids.union(rows.filter { $0.layer == 0 }.map(\.pid)), display: .infinite
         ))
         return front == nil || front?.windowId == window ? found : nil
     }

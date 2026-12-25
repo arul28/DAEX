@@ -473,7 +473,7 @@ private final class WebKitWindow {
         }
     }
 
-    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _, _ in front })
+    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _, _, _ in front })
     let window = Node(), page = Node(), field = Node()
     /// What a pointer click at the centre of the field hits.
     lazy var front = element
