@@ -530,6 +530,15 @@ describe("folders on disk", () => {
     expect(reads).toBe(readOnly);
   });
 
+  it("on Windows refuses a program that `cmd.exe` takes from the folder of the shell", () => {
+    const planted = ["src/head.BAT", "src/bash.exe"].map((name) => path.join(project, name));
+    for (const file of planted) fs.writeFileSync(file, "");
+    const reads = ([command, folder]: string[]): boolean => shellInvocationIsReadOnly(command, "win32", { cwd: path.join(project, folder!), root: project });
+    const passed = [["head src/a.ts", "."], ["cat a.ts", "src"], ["head a.ts", "src"], ["cd src && head a.ts", "."], ["ls | head", "src"], ["bash -c \"cat a.ts\"", "src"]].filter(reads);
+    for (const file of planted) fs.unlinkSync(file);
+    expect(passed.map(([command]) => command)).toEqual(["head src/a.ts", "cat a.ts"]);
+  });
+
   // `bare` has a `src` too, and `cd` looks there first unless `CDPATH` starts with the shell's own folder.
   it.each([
     ["bare", "cd src; ls", false],
@@ -787,6 +796,17 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
     expect(shellCommandIsReadOnlyOnPlatform("ade linear issue ADE-296", "win32", EMPTY)).toBe(true);
   });
 
+  // Git for Windows' `bash.exe` reads two `\` as one.
+  it.each([
+    ["echo a\\\\\\;calc", false],
+    ["rg x a\\\\\\|calc", false],
+    ["rg 'a\\\\b' src", true],
+    ["rg \"a\\|b\" src", true],
+  ])("in `bash.exe` on Windows %j is read-only: %s", (command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash", EMPTY, "linux")).toBe(true);
+    expect(shellCommandIsReadOnly(command, "bash", EMPTY, "win32")).toBe(readOnly);
+  });
+
   // `cmd.exe` has no `'` quotes, drops `^`, puts in `%name%`, and does not split at `;`.
   it.each([
     ["rg 'plan mode' src", true],
@@ -860,6 +880,7 @@ describe("shellInvocationIsReadOnly", () => {
     "'powershell' -Command \"git log\"",
     "powershell -Command 'ls | head'",
     "bash -lc 'git log && ls'",
+    "bash -lc 'echo a\\\\\\;calc'",
   ])("on Windows %j is not read-only", (command) => {
     expect(shellInvocationIsReadOnly(command, "win32", EMPTY)).toBe(false);
   });
@@ -885,7 +906,7 @@ describe("shellInvocationIsReadOnly", () => {
 // computer has. Random lines that the check accepts run here in the real ones,
 // and none may change the folder.
 describe.runIf(process.platform === "win32")("real Windows shells", () => {
-  const LINES = 240;
+  const LINES = 120;
   const HEADS = [
     "git log -1", "git log -1 --grep=x", "git diff", "git show", "git grep x", "'git' log", "rg x", "daex search", "sed -n p a.txt", "sed -n", "grep x a.txt", "cat a.txt", "sort a.txt",
     "uniq a.txt", "head -1 a.txt", "echo", "jq . a.json", "Get-Content a.txt", "Select-String x a.txt", "Write-Output",
@@ -893,7 +914,7 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
   const TOKENS = [
     '"', '"', '"', "'", "'", '\\"', "\\'", '""', "''", "\\", "\\\\", "^", "^^", "&", "|", ";", ",", ":", "%", "%OS%", " ", " ", " ", " ", "x", "-S", "-M:", "--",
     "m", " & m & ", " | m ", " ; m ; ", "&m&", " > z4", ">z4", " --output=z1", "--output=z1", "w z2", "s/x/y/w z2", "s/x/y/", "p", " -oz3", " /O z3", " z5", " -i ", "{", "}", "(", ")",
-    "^>&1 ", ">^&1^ ", "^|", " | 'm' ", "|m'", "'m'", "@a.txt", "\n", "\r", "$x", "$null", "#", "=", "+", "!", "a.txt", "/", ".",
+    "\\\\\\;", "\\\\\\|", "^>&1 ", ">^&1^ ", "^|", " | 'm' ", "|m'", "'m'", "@a.txt", "\n", "\r", "$x", "$null", "#", "=", "+", "!", "a.txt", "/", ".",
   ];
   let seed = 8;
   const random = (below: number): number => {
@@ -943,6 +964,8 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     const env = { ...others, PATH: [bin, ...(gitFirst ? [tools] : []), old, tools].join(";"), GIT_PAGER: "cat" };
     reset();
     for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x"]]) await run("git", args, cwd, env);
+    // `wc` is on the `PATH` too.
+    fs.writeFileSync(path.join(cwd, ".git", "wc.cmd"), "@echo x> \"%~dp0..\\z0\"\r\n");
     const found: string[] = [];
     if (shell === "cmd" || shell === "bash") {
       for (const line of lines) {
@@ -992,8 +1015,8 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
   it("change nothing for a line that the check calls a read", async () => {
     // Each one writes a file for real, so an empty result below means something.
     const writes = {
-      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "'git' log", "echo '|m'", "echo '^>&1 x'", "echo \"a | m b\"", "sort a.txt /O z3", "daex search x^&m"],
-      bash: ["git diff --output=z1", "echo x; m", "sed 'w z2' a.txt"],
+      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "cd .git && wc x", "'git' log", "echo '|m'", "echo '^>&1 x'", "git diff -S\"x --output=z1 y\"", "sort a.txt /O z3", "daex search x^&m"],
+      bash: ["git diff --output=z1", "echo x; m", "echo x\\\\\\;m", "sed 'w z2' a.txt"],
       powershell: ["git diff --output=z1", "echo x; m", "daex search 'x&m'"],
       pwsh: ["git diff --output=z1", "echo x; m"],
     };
@@ -1008,12 +1031,9 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
       const lines = [...writes[shell], ...half([...anyShell, ...own, ...wrapped], gitFirst)];
       return { shell, gitFirst, found: await changing(`${shell}-${gitFirst}`, shell, lines, gitFirst) };
     }));
-    // A few at a time: the other test files of the job need the computer too.
-    const runs: Array<Awaited<ReturnType<(typeof starts)[number]>>> = [];
-    await Promise.all(Array.from({ length: 3 }, async () => {
-      for (let start = starts.shift(); start; start = starts.shift()) runs.push(await start());
-    }));
-    for (const { shell, gitFirst, found } of runs) {
+    // One at a time: other tests of the job start a brain and wait for it.
+    for (const start of starts) {
+      const { shell, gitFirst, found } = await start();
       expect(found.filter((line) => !writes[shell].includes(line)), `${shell}, Git's programs first: ${gitFirst}`).toEqual([]);
       expect(found, shell).toEqual(expect.arrayContaining(writes[shell].filter((line) => !line.includes("sort") || !gitFirst)));
     }

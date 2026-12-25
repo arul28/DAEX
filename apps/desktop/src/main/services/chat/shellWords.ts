@@ -273,6 +273,15 @@ export function splitForCmd(command: string): Segment[] | null {
 }
 
 /**
+ * A line as `bash.exe` of Git for Windows gets it from a program that is not one
+ * of its own: it reads two `\` as one. The program that starts it doubles the
+ * ones before a `"` and at the end, so these stay.
+ */
+export function lineForGitBash(command: string): string {
+  return command.replace(/\\+/g, (run, at: number) => (/[^"]/.test(command[at + run.length] ?? "") ? "\\".repeat(Math.ceil(run.length / 2)) : run));
+}
+
+/**
  * How a Windows program splits its line: a `"` quotes, and so does a `'` for the
  * programs of Git for Windows. Before a `"`, two `\` are one, and a single one
  * makes the `"` a letter.

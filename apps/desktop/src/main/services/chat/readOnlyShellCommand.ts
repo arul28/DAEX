@@ -30,7 +30,7 @@ import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
 import { ShellFolders, TooManyPlacesError } from "./shellFolders";
-import { argumentsFromCmd, FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
+import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
  * `cwd` is the folder the command runs in. A link, a repository inside the
@@ -699,7 +699,7 @@ function searchesElsewhereFirst(place: string): boolean {
  * command shows that `cat ../../secrets/x` is a path into that data. Or a link
  * of the project leads to that data (`docs -> ../../secrets`) or a process's.
  */
-function reachesPastItsText(start: string, root: string, segments: Segment[], dialect: ReadOnlyShellDialect, disk: ShellFolders): boolean {
+function reachesPastItsText(start: string, root: string, segments: Segment[], dialect: ReadOnlyShellDialect | "cmd", disk: ShellFolders): boolean {
   const [realRoot = root] = disk.realPlaces(root, "");
   const leadsIntoData = (folder: string, place: string): boolean =>
     disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
@@ -717,6 +717,7 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
     const places = placesIn(args);
+    if (dialect === "cmd" && folders.some((folder) => disk.hasProgram(folder, words[0]?.text ?? ""))) return true;
     // Only a shell knows `~+`, `~-` and `~name`.
     if (places.some((place) => /^~[^\\/]/.test(place))) return true;
     // zsh can put a matching name in the place of `HEAD^` or `a#b`.
@@ -877,9 +878,15 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   return dialect === "powershell" && POWERSHELL_READ_ONLY_PROGRAMS.has(program);
 }
 
-export function shellCommandIsReadOnly(command: unknown, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
-  return typeof command === "string" && Boolean(command.trim())
-    && segmentsAreReadOnly(splitCommand(command, dialect), dialect, options);
+export function shellCommandIsReadOnly(
+  command: unknown,
+  dialect: ReadOnlyShellDialect,
+  options: ReadOnlyShellOptions,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (typeof command !== "string" || !command.trim()) return false;
+  const lines = new Set([command, dialect === "bash" && platform === "win32" ? lineForGitBash(command) : command]);
+  return [...lines].every((line) => segmentsAreReadOnly(splitCommand(line, dialect), dialect, options));
 }
 
 function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
@@ -902,7 +909,7 @@ function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellD
 }
 
 /** Whether a command stays a read when the disk is looked at, in each way that it can be split. */
-function staysReadOnlyOnDisk(readings: Segment[][], dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
+function staysReadOnlyOnDisk(readings: Segment[][], dialect: ReadOnlyShellDialect | "cmd", options: ReadOnlyShellOptions): boolean {
   const { cwd, root = cwd } = options;
   const disk = new ShellFolders();
   try {
@@ -941,7 +948,7 @@ function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): bool
   const readings = argumentsFromCmd(command);
   return !readings[0]!.some(([program]) => program?.text.includes("'"))
     && segmentsAreReadOnly(splitForCmd(command), "powershell", options)
-    && staysReadOnlyOnDisk(readings, "powershell", options);
+    && staysReadOnlyOnDisk(readings, "cmd", options);
 }
 
 /**
@@ -955,7 +962,7 @@ export function shellCommandIsReadOnlyOnPlatform(
   platform: NodeJS.Platform,
   options: ReadOnlyShellOptions,
 ): boolean {
-  if (!shellCommandIsReadOnly(command, "bash", options)) return false;
+  if (!shellCommandIsReadOnly(command, "bash", options, platform)) return false;
   return platform !== "win32"
     || (shellCommandIsReadOnly(command, "powershell", options) && cmdLineIsReadOnly(command as string, options));
 }
@@ -1016,9 +1023,9 @@ export function shellInvocationIsReadOnly(
     const other = shellInvocation(command, "powershell", platform);
     if (other?.shell !== run.shell || other.words.length !== run.words.length) return false;
     if (other.words.some((word, index) => word.text !== run.words[index]!.text)) return false;
-    // `cmd.exe` runs what follows an operator of a script in `'…'`.
-    const [calls] = argumentsFromCmd(command);
-    if (!options.joinedArguments && (/\^["&|<>]/.test(command) || calls!.length !== 1 || calls![0]![0]!.text.includes("'"))) return false;
+    // `cmd.exe` runs what follows an operator of a script in `'…'`, and a `bash.cmd` of the project.
+    const calls = argumentsFromCmd(command)[0]!;
+    if (!options.joinedArguments && (/\^["&|<>]/.test(command) || calls.length !== 1 || calls[0]![0]!.text.includes("'") || !staysReadOnlyOnDisk([calls], "cmd", options))) return false;
   }
   if (run.words.some((word) => word.unsafe || word.globStart !== undefined)) return false;
   const flags = run.words.slice(0, -1).map((word) => word.text);
@@ -1026,6 +1033,6 @@ export function shellInvocationIsReadOnly(
   if (!script || flags.length === 0) return false;
   const posix = POSIX_SHELLS.has(run.shell);
   if (!(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
-  return shellCommandIsReadOnly(script, posix ? "bash" : "powershell", options)
+  return shellCommandIsReadOnly(script, posix ? "bash" : "powershell", options, platform)
     && (platform !== "win32" || cmdLineIsReadOnly(script, options));
 }

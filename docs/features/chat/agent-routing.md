@@ -794,7 +794,11 @@ so a program's name with a `'` is refused on Windows. It also runs what follows 
 it is refused there, also in a read such as `rg "a|b" src`. `argumentsFromCmd` reads the
 names that a program can get, and the disk is looked at for all of them. Codex starts the
 shell itself and only shows its arguments, so its call can have an operator in `'…'`
-(`joinedArguments`).
+(`joinedArguments`). `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
+refused when a folder where the shell can be has a file such as `git.cmd` for one of its
+programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
+program gives it, so on Windows a bash line must read as written and in that form
+(`lineForGitBash`).
 
 
 ## Model selection flow
