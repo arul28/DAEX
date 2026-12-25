@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { openLocalProjectHome } from "../projects/projectHome";
 import { createLinearClient } from "./linearClient";
 import { createLinearCredentialService } from "./linearCredentialService";
+import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createLinearOAuthService,
   LINEAR_MOBILE_OAUTH_REDIRECT_URI,
@@ -935,12 +936,12 @@ describe("linearCredentialService OAuth token refresh", () => {
     }
   });
 
-  function makeService(fetchImpl: unknown, credentialStore = new MemoryCredentialStore()) {
+  function makeService(fetchImpl: unknown) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refresh-"));
     return createLinearCredentialService({
       adeDir: path.join(root, ".ade"),
       logger: createLogger(),
-      credentialStore,
+      credentialStore: new MemoryCredentialStore(),
       fetchImpl: fetchImpl as typeof fetch,
     });
   }
@@ -969,23 +970,38 @@ describe("linearCredentialService OAuth token refresh", () => {
     expect(service.getStatus()).toMatchObject({ authMode: "oauth", refreshTokenStored: true });
   });
 
-  it("keeps a renewed grant that the store refused, and does not send the spent token again", async () => {
-    const fetchImpl = vi.fn(async () => okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 }));
-    const store = new MemoryCredentialStore();
-    const service = makeService(fetchImpl, store);
-    service.setOAuthToken({ accessToken: "at_1", refreshToken: "rt_1", expiresAt: new Date(Date.now() + 30_000).toISOString() });
-    expect(service.getToken()).toBe("at_1");
-    const fullDisk = vi.spyOn(store, "setSync").mockImplementation(() => {
-      throw new Error("ENOSPC: no space left on device");
+  it.each(["the disk is full", "the drive goes away"])("keeps a renewed grant when %s during the exchange, and does not send the spent token again", async (fault) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refused-"));
+    const adeDir = path.join(root, ".ade");
+    const store = new EncryptedFileCredentialStore({ secretsDir: path.join(adeDir, "secrets"), projectRoot: root });
+    let repair = () => {};
+    const fetchImpl = vi.fn(async () => {
+      if (fault === "the disk is full") {
+        const fullDisk = vi.spyOn(store, "setSync").mockImplementation(() => {
+          throw new Error("ENOSPC: no space left on device");
+        });
+        repair = () => fullDisk.mockRestore();
+      } else {
+        fs.renameSync(root, `${root}-away`);
+        repair = () => fs.renameSync(`${root}-away`, root);
+      }
+      return okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 });
     });
-    await expect(service.ensureFreshToken()).rejects.toThrow("ENOSPC");
+    const start = () => createLinearCredentialService({ adeDir, logger: createLogger(), credentialStore: store, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const service = start();
+    service.setOAuthToken({ accessToken: "at_1", refreshToken: "rt_1", expiresAt: new Date(Date.now() + 30_000).toISOString() });
+    await expect(service.ensureFreshToken()).rejects.toThrow();
     await service.ensureFreshToken();
     expect([service.getToken(), service.getRefreshToken()]).toEqual(["at_2", "rt_2"]);
 
-    fullDisk.mockRestore();
+    repair();
     await service.ensureFreshToken();
+    expect([start().getToken(), start().getRefreshToken()]).toEqual(["at_2", "rt_2"]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect([store.getSync("linear.token.v1"), store.getSync("linear.refreshToken.v1")]).toEqual(["at_2", "rt_2"]);
+    service.clearToken();
+    await service.ensureFreshToken();
+    expect(service.getToken()).toBeNull();
+    fs.rmSync(root, { recursive: true, force: true });
   });
 
   it("does not refresh a Linear grant owned by another machine", async () => {

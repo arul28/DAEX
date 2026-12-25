@@ -3,9 +3,9 @@ import type { LinearAccountCredential } from "./linearAccountSync";
 type UnsavedLinearChange = {
   /** The whole connection, or null for a sign-out. */
   credential: LinearAccountCredential | null;
-  /** The stored token it replaces. `undefined`: the store could not be read then, so it is the first token that the store shows again. */
+  /** The stored token it replaces. `undefined`: no read has shown one yet, so it is the first token that the store shows. */
   replaces: string | null | undefined;
-  /** Makes the whole change, so that a second run completes one that stopped halfway. */
+  /** Makes the whole change in the store, and nothing else, because it can run again much later. */
   write: () => void;
 };
 
@@ -20,12 +20,27 @@ export function createLinearUnsavedChange(args: {
   storeIsUnreadable: () => boolean;
 }) {
   let change: UnsavedLinearChange | null = null;
+  /** What the last good read showed. A change made while the store cannot be read replaces this token, not a later one. */
+  let lastStoredToken: string | null | undefined;
+
+  /** False when the store cannot be read now. */
+  const readStoredToken = (): boolean => {
+    try {
+      const stored = args.readStored();
+      if (!stored && args.storeIsUnreadable()) return false;
+      lastStoredToken = stored?.token ?? null;
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   /** Throws when the store refuses the change. */
   const save = (credential: LinearAccountCredential | null, write: () => void): void => {
-    const stored = args.readStored();
-    change = { credential, replaces: stored ? stored.token : args.storeIsUnreadable() ? undefined : null, write };
+    readStoredToken();
+    change = { credential, replaces: lastStoredToken, write };
     write();
+    lastStoredToken = credential?.token ?? null;
     change = null;
   };
 
@@ -35,13 +50,11 @@ export function createLinearUnsavedChange(args: {
    * change, or another process changed the store after it.
    */
   const settle = (): Pick<UnsavedLinearChange, "credential"> | null => {
-    if (!change) return null;
-    const stored = args.readStored();
-    if (!stored && args.storeIsUnreadable()) return change;
-    const storedToken = stored?.token ?? null;
-    if (change.replaces === undefined) change.replaces = storedToken;
+    const readable = readStoredToken();
+    if (!change || !readable) return change;
+    if (change.replaces === undefined) change.replaces = lastStoredToken;
     // Its own token there is a change that stopped halfway, not another process's.
-    if (storedToken !== change.replaces && storedToken !== (change.credential?.token ?? null)) {
+    if (lastStoredToken !== change.replaces && lastStoredToken !== (change.credential?.token ?? null)) {
       change = null;
       return null;
     }
@@ -57,6 +70,10 @@ export function createLinearUnsavedChange(args: {
     save,
     settle,
     current: (): Pick<UnsavedLinearChange, "credential"> | null => change,
+    /** After another change that the store took. */
+    forget(): void {
+      change = null;
+    },
     /** For a caller that compares the store with the account: the stored connection is not the one in use. */
     assertSaved(): void {
       if (settle()) throw new Error("The last change of the Linear connection is not saved yet.");

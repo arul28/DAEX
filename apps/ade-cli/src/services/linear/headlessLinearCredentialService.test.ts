@@ -297,6 +297,38 @@ describe("headless Linear credential service", () => {
         cleanUp();
       }
     });
+
+    it("does not put a refused sign-in over a newer one of the account", async () => {
+      const { vault, start, cleanUp } = setUp();
+      try {
+        const service = start();
+        const fullDisk = fillDisk(0);
+        expect(() => service.setOAuthToken({ accessToken: "access-refused", refreshToken: "refresh-refused", expiresAt: at(600) })).toThrow("ENOSPC");
+        await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-other", refreshToken: "refresh-other", expiresAt: at(600) }), { refreshOwner: "other-device" });
+        fullDisk.mockRestore();
+        await service.hydrateFromVault();
+        await service.ensureFreshToken();
+        expect((await vault.get()).value).toContain("access-other");
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each(["clearToken", "setToken"] as const)("does not undo another process's sign-in with an older refused %s", async (change) => {
+      const { root, start, cleanUp } = setUp(false);
+      try {
+        const service = start();
+        service.setToken("lin_first");
+        fs.renameSync(root, `${root}-away`);
+        expect(() => (change === "clearToken" ? service.clearToken() : service.setToken("lin_refused"))).toThrow("isn't there");
+        fs.renameSync(`${root}-away`, root);
+        start().setToken("lin_newer");
+        await service.ensureFreshToken();
+        expect([service.getToken(), start().getToken()]).toEqual(["lin_newer", "lin_newer"]);
+      } finally {
+        cleanUp();
+      }
+    });
   });
 
   it("A1: does not hydrate or change an environment Linear token", async () => {

@@ -210,11 +210,15 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     }
   };
 
+  let machineReadFailed = false;
   const readMachineCredential = (key: string): string | null => {
     if (!credentialStore) return null;
     try {
-      return credentialStore.getSync(key)?.trim() || null;
+      const value = credentialStore.getSync(key)?.trim() || null;
+      machineReadFailed = false;
+      return value;
     } catch (error: unknown) {
+      machineReadFailed = true;
       args.logger?.warn("linear_sync.machine_credential_read_failed", {
         key,
         error: getErrorMessage(error),
@@ -647,7 +651,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
   const unsavedRenewal = createLinearUnsavedChange({
     readStored: () => toAccountCredential(readLocalStoredToken()),
-    storeIsUnreadable: () => isSecureStorageCheckPending()
+    storeIsUnreadable: () => machineReadFailed
+      || isSecureStorageCheckPending()
       || credentialStore?.getLastReadState?.() === "unreadable"
       || !fs.existsSync(path.dirname(args.adeDir)),
   });
@@ -766,6 +771,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
     setToken(token: string): void {
       persistToken({ token, authMode: "manual" }, deviceCredentialProvenance());
+      unsavedRenewal.forget();
       invalidateCache();
     },
 
@@ -787,11 +793,13 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
         deviceCredentialProvenance(),
         deviceCredentialProvenance(),
       );
+      unsavedRenewal.forget();
       invalidateCache();
     },
 
     clearToken(): void {
       persistToken(null);
+      unsavedRenewal.forget();
       invalidateCache();
     },
 
@@ -847,6 +855,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
         }
         if (oauthClientSource.source === "account") persistOAuthClientCredentials(null);
       }
+      if (tokenSource.source === "account") unsavedRenewal.forget();
       invalidateCache();
     },
 
