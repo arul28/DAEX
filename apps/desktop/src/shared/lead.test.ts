@@ -676,9 +676,22 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(demotedNesting.attachedShellsByParentId.get("outer")?.map((s) => s.id)).toEqual(["cli-running-settled-lead"]);
     expect(demotedNesting.attachedShellsByParentId.has("nested-lead-settled")).toBe(false);
 
-    // Pinned + settled unsnoozed nested Lead stays top-level (matching `filesAsSettled`).
+    // Pinned + settled unsnoozed nested Lead stays top-level (matching `filesAsSettled`)
+    // and remains an active parent in `isQuietParent` so its running subagent stays nested.
     const pinnedSettledLead = makeSession({ ...settledNestedLead, id: "nested-lead-pinned-settled", pinned: true });
-    expect(buildWorkNesting([outer, pinnedSettledLead], { nowMs }).nestedChildIds.has("nested-lead-pinned-settled")).toBe(false);
+    const runningChildOfPinnedLead = makeSession({
+      id: "sub-running-of-pinned-settled-lead",
+      laneId: "lane-other",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "nested-lead-pinned-settled",
+      runtimeState: "running",
+    });
+    const pinnedLeadNesting = buildWorkNesting([outer, pinnedSettledLead, runningChildOfPinnedLead], { nowMs });
+    expect(pinnedLeadNesting.nestedChildIds.has("nested-lead-pinned-settled")).toBe(false);
+    expect(pinnedLeadNesting.nestedChildToRootParentId.get("sub-running-of-pinned-settled-lead")).toBe("nested-lead-pinned-settled");
+    // Snooze still outranks pin, so a snoozed pinned Lead ejects its running subagent.
+    const snoozedPinnedLead = makeSession({ ...pinnedSettledLead, snoozedUntil: "2026-12-24T12:00:00.000Z" });
+    expect(buildWorkNesting([outer, snoozedPinnedLead, runningChildOfPinnedLead], { nowMs }).nestedChildIds.has("sub-running-of-pinned-settled-lead")).toBe(false);
 
     // Corrupted parent cycle passing through a settled Lead refuses to nest either node.
     const cycLead = makeSession({ ...settledNestedLead, id: "cyc-lead", orchestrationParentSessionId: "cyc-other" });

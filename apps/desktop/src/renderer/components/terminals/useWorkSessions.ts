@@ -65,6 +65,7 @@ import {
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
+import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
 import {
   canonicalInputFromSummary,
@@ -1691,10 +1692,25 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     void allKnownSessions;
     return Date.now();
   }, [allKnownSessions, listShown, snoozeEpoch]);
-  const effectiveFilingBuckets = useMemo(
-    () => effectiveSessionFilingBuckets(allKnownSessions, filingNowMs),
-    [allKnownSessions, filingNowMs],
-  );
+  const optimisticLeadMembershipVersion = useOptimisticLeadMembershipVersion();
+  const prevEffectiveFilingBucketsRef = useRef<Map<string, ReturnType<typeof sessionFilingBucket>> | null>(null);
+  const effectiveFilingBuckets = useMemo(() => {
+    void optimisticLeadMembershipVersion;
+    const next = effectiveSessionFilingBuckets(allKnownSessions, filingNowMs, isEffectiveLeadSession);
+    const prev = prevEffectiveFilingBucketsRef.current;
+    if (prev && prev.size === next.size) {
+      let identical = true;
+      for (const [id, bucket] of next) {
+        if (prev.get(id) !== bucket) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    prevEffectiveFilingBucketsRef.current = next;
+    return next;
+  }, [allKnownSessions, filingNowMs, optimisticLeadMembershipVersion]);
   const sessionsByIdRef = useRef(sessionsById);
   useLayoutEffect(() => {
     sessionsByIdRef.current = sessionsById;
@@ -3832,14 +3848,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return decorated;
     };
 
+    const findKnownRow = (id: string): TerminalSessionSummary | undefined => (
+      sessionsRef.current.find((session) => session.id === id)
+      ?? hydratedLocalSessionsRef.current.get(id)
+      ?? olderLocalRowsRef.current.get(id)
+    );
+    const removalNeedsListRefresh = (row: TerminalSessionSummary | undefined): boolean => Boolean(
+      row && ((row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
+    );
+
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
+      const previousKnown = changedId ? findKnownRow(changedId) : undefined;
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderPage = Boolean(changedId && olderLocalRowsRef.current.has(changedId));
-      const knownInHost = Boolean(
-        changedId
-        && (inHydrated || inOlderPage || sessionsRef.current.some((session) => session.id === changedId)),
-      );
+      const knownInHost = Boolean(previousKnown);
       if (changedId && event.reason === "deleted") {
         bumpSessionHydrationGen(changedId);
         updateRetainedRow(changedId, null);
@@ -3868,6 +3891,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           hydratedLocalSessionsRef.current.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+          if (removalNeedsListRefresh(previousKnown)) {
+            markSessionListDirtyOrRefresh(80);
+          }
           return;
         }
         const requestedStateKey = projectStateKeyRef.current;
@@ -3883,14 +3909,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               return;
             }
             hostSessionMutationRevRef.current += 1;
+            const previous = findKnownRow(changedId) ?? previousKnown;
             if (!fresh || fresh.archivedAt) {
               hydratedLocalSessionsRef.current.delete(changedId);
               updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);
               setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+              if (removalNeedsListRefresh(previous)) {
+                markSessionListDirtyOrRefresh(80);
+              }
               return;
             }
-            const previous = sessionsRef.current.find((session) => session.id === changedId);
             const settledTransitionOnSubagent = Boolean(
               (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
               && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),
