@@ -378,7 +378,7 @@ export function useChatChildRoster(
   // Hydrate the lane when the host reports omitted settled subagents OR when
   // the open chat itself is off-page in the compact Work roster (e.g. an
   // unpinned settled nested Lead whose settled children now stop at the Lead).
-  const offPageInCompactList = Boolean(trimmedParentId && machineSessions !== null && !parentRow);
+  const offPageInCompactList = Boolean(trimmedParentId && machineSessions?.length && !parentRow);
   const laneFetchKey = (hostSettledSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
     ? `${targetPin.key}|${resolvedLaneId}|${parentRow ? hostSettledSubagentCount : "off-page"}`
     : null;
@@ -441,14 +441,20 @@ export function useChatChildRoster(
         });
     };
     refreshLaneSessions(false);
+    let refreshTimer: number | null = null;
     const onChanged = window.ade?.sessions?.onChanged;
     const unsubscribe = typeof onChanged === "function"
       ? onChanged(() => {
-          refreshLaneSessions(true);
+          if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+          refreshTimer = window.setTimeout(() => {
+            refreshTimer = null;
+            if (!cancelled) refreshLaneSessions(true);
+          }, 300);
         }, targetPin)
       : undefined;
     return () => {
       cancelled = true;
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       unsubscribe?.();
     };
   }, [laneFetchKey, resolvedLaneId, targetPin]);

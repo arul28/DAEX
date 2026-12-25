@@ -6,7 +6,7 @@ import type {
   TerminalSessionDetail,
   TerminalSessionSummary,
 } from "../../../shared/types";
-import { hiddenChatMarker, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
+import { hiddenChatMarker, isTerminalSessionDone, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { isLeadSession } from "../../../shared/lead";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
@@ -438,7 +438,7 @@ export async function rescueTruncatedSubagentParents(
     target: Map<string, string>,
     session: TerminalSessionSummary,
   ) => {
-    if (isChatToolType(session.toolType) || session.settledAt) return;
+    if (isChatToolType(session.toolType) || isTerminalSessionDone(session)) return;
     const chatParentId = session.chatSessionId?.trim() ?? "";
     if (!chatParentId || sessionById.has(chatParentId) || visitedParentIds.has(chatParentId) || target.has(chatParentId)) return;
     if (parseForeignCallerSessionId(chatParentId)) return;
@@ -542,16 +542,24 @@ export async function rescueTruncatedSubagentParents(
   let nextSessions = [...sessions, ...rescuedVisible];
   const protectedIds = new Set<string>(rescuedIds);
   const newestChildByRescuedParent = new Map<string, TerminalSessionSummary>();
-  for (const row of nextSessions) {
-    const chat = chatById.get(row.id);
-    const parentId = (chat?.orchestrationParentSessionId ?? row.orchestrationParentSessionId)?.trim()
-      || (!isChatToolType(row.toolType) ? row.chatSessionId?.trim() : "");
-    if (!parentId || !sessionById.has(parentId)) continue;
+  const protectParent = (parentId: string | undefined, row: TerminalSessionSummary) => {
+    if (!parentId || !sessionById.has(parentId)) return;
     protectedIds.add(parentId);
     if (rescuedIds.has(parentId)) {
       const prev = newestChildByRescuedParent.get(parentId);
       if (!prev || compareSettledRecencyAsc(prev, row) < 0) {
         newestChildByRescuedParent.set(parentId, row);
+      }
+    }
+  };
+  for (const row of nextSessions) {
+    const chat = chatById.get(row.id);
+    const orchestrationParentId = (chat?.orchestrationParentSessionId ?? row.orchestrationParentSessionId)?.trim();
+    protectParent(orchestrationParentId, row);
+    if (!isChatToolType(row.toolType)) {
+      const chatParentId = row.chatSessionId?.trim();
+      if (chatParentId && chatParentId !== orchestrationParentId) {
+        protectParent(chatParentId, row);
       }
     }
   }
