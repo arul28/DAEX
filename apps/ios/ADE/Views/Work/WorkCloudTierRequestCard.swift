@@ -22,6 +22,7 @@ struct WorkCloudTierRequestFacts: Equatable {
   let instanceId: String
   let computerName: String
   /// Keys of the two sizes (`cloudSizeKey`): a tier, or a shape id for a size with none.
+  /// The machine leaves the size it has now out when that has no tier: `cloudSizeChange` then goes by the computer.
   let fromSizeKey: String?
   let fromLabel: String?
   let toSizeKey: String
@@ -76,6 +77,8 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   static let shared = WorkCloudTierRequestRuns()
 
   @Published private(set) var runs: [String: WorkCloudTierRequestRun] = [:]
+  /// The computers read here, by id: for a card whose computer isn't in the phone's list.
+  @Published private(set) var computers: [String: CloudServerInstance] = [:]
   /// The computers a change of this phone runs on: one change of a computer at a time.
   private var changing: Set<String> = []
 
@@ -90,6 +93,13 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   func isWorking(_ requestId: String) -> Bool {
     if case .working = runs[requestId] { return true }
     return false
+  }
+
+  /// Reads a computer whose kind a card can't tell, so it can say restart or move.
+  func readComputer(_ instanceId: String) async {
+    guard computers[instanceId] == nil, let client = await SyncService.shared?.cloudServerClient(),
+          let box = try? await client.instance(instanceId) else { return }
+    computers[instanceId] = box
   }
 
   /// Keep the size: the agent is told, on the chat's own machine.
@@ -110,8 +120,9 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   /// Do it now: the agent hears the yes on its chat's machine, the change runs
   /// on the account server with the phone's sign-in (a resize, or a move to
   /// the other kind), and the chat hears how it ended. Again after a failed
-  /// change: the card's yes stands, and the new end is told.
-  func changeNow(_ facts: WorkCloudTierRequestFacts, sessionId: String) async {
+  /// change: the card's yes stands, and the new end is told. `said` is what the
+  /// card called the change when it was tapped: a move it didn't announce never starts.
+  func changeNow(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?) async {
     guard !isWorking(facts.requestId), !changing.contains(facts.instanceId), let sync = SyncService.shared else { return }
     changing.insert(facts.instanceId)
     defer { changing.remove(facts.instanceId) }
@@ -145,10 +156,17 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     } catch {
       return refuse(cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't read this computer.")
     }
+    computers[facts.instanceId] = box
+    guard let change = cloudSizeChange(to: tier.kind, computerType: box.type, fromKey: facts.fromSizeKey) else {
+      return refuse("\(Brand.cloudName) didn't say what kind of computer this is, so nothing changed. Change its size on the \(Brand.cloudName) page.")
+    }
+    // A move deletes this computer: the card says so first, and the person taps again.
+    if change == .move, said != .move {
+      return refuse("Nothing changed yet: this turned out to be a move, not a restart.")
+    }
     // A resize can't shrink the disk: refused before anything stops.
     let from = box.resources.map { CloudComputerShape(type: box.type, cpu: $0.cpu, memoryGb: $0.memory) }
     if let refusal = cloudSizeDiskRefusal(tier, diskGb: box.resources?.disk, from: from) { return refuse(refusal) }
-    let move = (box.type == "vm" ? "vm" : "default") != tier.type
 
     // The yes first, while the chat's computer is still up: a resize restarts it.
     do {
@@ -159,7 +177,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     }
 
     let outcome: (end: String, error: String?)
-    if move {
+    if change == .move {
       runs[facts.requestId] = .working("Moving \(facts.computerName) to \(tier.withArticle). It takes a few minutes.")
       let request = sync.cloudTierRequestChatPin(sessionId: sessionId).map {
         CloudMoveChatRequest(requestId: facts.requestId, chatSessionId: sessionId, pin: $0)
@@ -274,6 +292,7 @@ struct WorkCloudTierRequestCard: View {
   var canAct: Bool = true
   @ObservedObject private var runs = WorkCloudTierRequestRuns.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
 
   var body: some View {
     if let facts = WorkCloudTierRequestFacts(card), !sessionId.isEmpty {
@@ -290,8 +309,10 @@ struct WorkCloudTierRequestCard: View {
           default: EmptyView()
           }
           if canRetry(facts, run: run) {
+            changeLine(facts)
             Button {
-              Task { await runs.changeNow(facts, sessionId: sessionId) }
+              let said = change(facts)
+              Task { await runs.changeNow(facts, sessionId: sessionId, said: said) }
             } label: {
               Text("Try again")
                 .font(.system(size: 12.5, weight: .semibold))
@@ -338,7 +359,7 @@ struct WorkCloudTierRequestCard: View {
     let sizes = accountCloud.allSizes
     let words = CloudBalanceWords(accountCloud.account)
     guard let to = sizes.first(where: { $0.id == facts.toSizeKey }) else { return facts.rateText }
-    let from = facts.fromSizeKey.flatMap { key in sizes.first { $0.id == key } }
+    let from = facts.fromSizeKey.flatMap { key in sizes.first { $0.id == key } } ?? computer(facts)?.cloudTier(accountCloud.account?.catalog)
     // Pricing v3: the computer's own price now, and both prices of the new size.
     // One borrowed by a chat that runs on a cloud computer itself has the full price: no ad pays for it.
     let pricing = cloudPricing()
@@ -352,8 +373,61 @@ struct WorkCloudTierRequestCard: View {
     return hours.map { "\(line). \($0)" } ?? line
   }
 
+  /// The computer as the phone knows it now; nil until it is read.
+  private func computer(_ facts: WorkCloudTierRequestFacts) -> CloudServerInstance? {
+    syncPublishes.service.cloudServerInstances.first { $0.id == facts.instanceId } ?? runs.computers[facts.instanceId]
+  }
+
+  /// The size asked for, as the account's catalog has it.
+  private func target(_ facts: WorkCloudTierRequestFacts) -> CloudPhoneTier? {
+    accountCloud.allSizes.first { $0.id == facts.toSizeKey }
+  }
+
+  /// Restart or move; nil while the computer's kind isn't known.
+  private func change(_ facts: WorkCloudTierRequestFacts) -> CloudSizeChange? {
+    cloudSizeChange(
+      to: target(facts)?.kind ?? cloudSizeKind(key: facts.toSizeKey),
+      computerType: computer(facts)?.type,
+      fromKey: facts.fromSizeKey
+    )
+  }
+
+  /// What "Do it now" does to the computer, always beside the button that does it.
+  private func changeLine(_ facts: WorkCloudTierRequestFacts) -> some View {
+    let kind = change(facts)
+    return Text(changeSentence(facts, kind))
+      .font(.system(size: 11.5))
+      .foregroundStyle(ADEColor.textMuted)
+      .fixedSize(horizontal: false, vertical: true)
+      .task(id: kind == nil) {
+        if kind == nil, canAct { await runs.readComputer(facts.instanceId) }
+      }
+  }
+
+  private func changeSentence(_ facts: WorkCloudTierRequestFacts, _ change: CloudSizeChange?) -> String {
+    switch change {
+    case .restart:
+      return "It restarts on the new size in about 2 minutes: files and chats stay, the running turn stops."
+    case .move:
+      let to = target(facts)
+      // Kept to the two kinds, as the change itself is judged.
+      let now = computer(facts)
+      let shape = now?.resources.map { CloudComputerShape(type: now?.type == "vm" ? "vm" : "default", cpu: $0.cpu, memoryGb: $0.memory) }
+        ?? facts.fromSizeKey.flatMap(cloudShape(ofKey:))
+      let leaves = (to?.kind ?? cloudSizeKind(key: facts.toSizeKey)) == .standard ? cloudMoveLeavesSentence : nil
+      let disk = to.flatMap { size in shape.flatMap { cloudSizeDiskLine(size, diskGb: now?.resources?.disk, from: $0) } } ?? leaves
+      return [
+        "This is a move: files and chats are copied to a new computer in a few minutes, then this one is deleted. The running turn stops.",
+        disk,
+      ].compactMap { $0 }.joined(separator: " ")
+    case nil:
+      return "\(Brand.name) hasn't read this computer yet. If the new size only needs a restart, it starts when you tap, and the running turn stops. If it needs a move to a new computer, \(Brand.name) asks you again first."
+    }
+  }
+
   private func asking(_ facts: WorkCloudTierRequestFacts) -> some View {
     let run = runs.runs[facts.requestId]
+    let now = facts.fromLabel ?? computer(facts)?.cloudTier(accountCloud.account?.catalog)?.label
     let working = runs.isWorking(facts.requestId)
     return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
@@ -370,14 +444,14 @@ struct WorkCloudTierRequestCard: View {
           .foregroundStyle(ADEColor.textMuted)
       }
       HStack(spacing: 6) {
-        Text(facts.fromLabel ?? "Now")
+        Text(now ?? "Now")
         Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold))
         Text(facts.toLabel).fontWeight(.semibold)
       }
       .font(.system(size: 12.5))
       .foregroundStyle(ADEColor.textSecondary)
       .accessibilityElement(children: .combine)
-      .accessibilityLabel("From \(facts.fromLabel ?? "its size") to \(facts.toLabel)")
+      .accessibilityLabel("From \(now ?? "its size") to \(facts.toLabel)")
       if let rates = rates(facts) {
         Text(rates)
           .font(.system(size: 12).monospacedDigit())
@@ -401,18 +475,15 @@ struct WorkCloudTierRequestCard: View {
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.warning)
           .fixedSize(horizontal: false, vertical: true)
+        changeLine(facts)
       case nil:
-        Text(isMove(facts)
-          ? "\(Brand.name) moves it to a new computer in a few minutes: files and chats come along, the running turn stops."
-          : "It restarts on the new size in about 2 minutes: files and chats stay, the running turn stops.")
-          .font(.system(size: 11.5))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
+        changeLine(facts)
       }
       if canAct && !isDone(run) {
         HStack(spacing: 8) {
           Button {
-            Task { await runs.changeNow(facts, sessionId: sessionId) }
+            let said = change(facts)
+            Task { await runs.changeNow(facts, sessionId: sessionId, said: said) }
           } label: {
             Text(working ? "Working…" : "Do it now")
               .font(.system(size: 12.5, weight: .semibold))
@@ -445,12 +516,6 @@ struct WorkCloudTierRequestCard: View {
     .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ADEColor.accent.opacity(0.26), lineWidth: 1))
     .accessibilityElement(children: .contain)
-  }
-
-  /// Standard and full computers are different kinds: a change between them is a move to a new computer.
-  private func isMove(_ facts: WorkCloudTierRequestFacts) -> Bool {
-    guard let from = facts.fromSizeKey.flatMap(cloudSizeKind(key:)), let to = cloudSizeKind(key: facts.toSizeKey) else { return false }
-    return from != to
   }
 
   /// A yes whose change failed, here or as the card says: the same change again.

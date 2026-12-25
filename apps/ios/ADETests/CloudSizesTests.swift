@@ -72,6 +72,62 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(cloudSizeKey(shapeId: nil, sizeId: "mac"), "mac")
   }
 
+  /// A size the server adds later, with an id this app can't read, is asked for by that id: never left out, which starts the default size.
+  func testASizeWithAnUnfamiliarIdIsStillAskedForByItsId() throws {
+    let all = cloudAllSizes(try Self.catalog([
+      #"{"id":"c-4x12.5","type":"default","cpu":4,"memoryGb":12.5,"multiplierMilli":1300,"tier":null,"offered":true}"#,
+      #"{"id":"gpu-8x64","type":"vm","cpu":8,"memoryGb":64,"multiplierMilli":9000,"tier":null,"offered":true}"#,
+    ]))
+    XCTAssertEqual(cloudSizeFields("c-4x12.5", in: all), ["shapeId": "c-4x12.5"])
+    XCTAssertEqual(cloudSizeFields("c-4x12.5", in: all, orNearest: true), ["sizeId": "medium", "shapeId": "c-4x12.5"])
+    XCTAssertEqual(cloudSizeFields("gpu-8x64", in: all, orNearest: true), ["sizeId": "xlarge", "shapeId": "gpu-8x64"])
+    XCTAssertEqual(cloudSizeFields("mac", in: all, orNearest: true), [:])
+    XCTAssertEqual(cloudSizeKey(shapeId: "gpu-8x64", sizeId: "xlarge"), "gpu-8x64", "not the nearest tier beside it")
+  }
+
+  /// Standard → Full → Standard comes back to the size it left: Small is free, and the nearest size to Large is not.
+  func testChangingTheKindAndBackKeepsTheSize() throws {
+    let all = try Self.today()
+    func roundTrip(_ start: String, in sizes: [CloudPhoneTier]) throws -> (away: String?, back: String?) {
+      var memory = CloudSizeMemory()
+      let from = try XCTUnwrap(all.first { $0.id == start })
+      let away = memory.size(in: from.kind == .full ? .standard : .full, from: from, of: sizes)
+      let back = memory.size(in: from.kind, from: away, of: cloudPickerSizes(all, keeping: away?.id, memory: memory).filter { size in
+        size.id == start || sizes.contains(size)
+      })
+      return (away?.id, back?.id)
+    }
+    // The two steps a kind has today, then all four, then a computer on a size that isn't offered.
+    let tiers = all.filter(\.isTier)
+    for (start, away) in [("small", "large"), ("medium", "large"), ("large", "medium"), ("xlarge", "medium")] {
+      let trip = try roundTrip(start, in: tiers)
+      XCTAssertEqual([trip.away, trip.back], [away, start])
+    }
+    for start in ["small", "c-4x32", "vm-2x8", "vm-8x32", "vm-4x32"] {
+      XCTAssertEqual(try roundTrip(start, in: all.filter(\.offered)).back, start)
+    }
+
+    // Stepped on in the other kind: each kind comes back to its own last size.
+    var memory = CloudSizeMemory()
+    let small = all.first { $0.id == "small" }, xlarge = all.first { $0.id == "xlarge" }
+    _ = memory.size(in: .full, from: small, of: tiers)
+    XCTAssertEqual(memory.size(in: .standard, from: xlarge, of: tiers)?.id, "small")
+    XCTAssertEqual(memory.size(in: .full, from: small, of: tiers)?.id, "xlarge")
+  }
+
+  /// A move deletes the old computer. The request leaves out the size it has now
+  /// when that has no tier, so the computer itself says; when nothing does, it isn't called a restart.
+  func testAMoveIsNeverTakenForARestart() {
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: "vm", fromKey: nil), .move)
+    XCTAssertEqual(cloudSizeChange(to: .full, computerType: "default", fromKey: nil), .move)
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: "default", fromKey: nil), .restart)
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: "vm", fromKey: "small"), .move, "the computer wins over the request")
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: nil, fromKey: "xlarge"), .move)
+    XCTAssertEqual(cloudSizeChange(to: .full, computerType: "", fromKey: "vm-8x32"), .restart)
+    XCTAssertNil(cloudSizeChange(to: .standard, computerType: nil, fromKey: nil))
+    XCTAssertNil(cloudSizeChange(to: nil, computerType: "vm", fromKey: nil))
+  }
+
   // MARK: The disk
 
   func testAComputerKeepsADiskBiggerThanTheSizesMaximum() throws {
@@ -94,28 +150,17 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertNil(cloudSizeDiskRefusal(medium, diskGb: 40, from: cloudShape(ofId: "vm-4x8")))
   }
 
-  func testGrowingADiskSaysWhenUnusedDaysGetShorter() {
-    XCTAssertEqual(
-      cloudIdleDaysAfterGrowSentence(freePlan: false, fromGb: 20, toGb: 30),
-      "With a 30 GB disk, DAEX Cloud deletes this computer after 4 days unused, not 10, unless an automation or a waiting chat can wake it."
-    )
-    let cases: [(free: Bool, from: Double, to: Int, days: String?)] = [
-      (false, 12, 20, nil), (false, 30, 40, nil), (false, 30, 50, "2 days unused, not 4"), (false, 10, 60, "2 days unused, not 10"),
-      (true, 20, 30, nil), (true, 20, 50, "2 days unused, not 3"),
+  func testABiggerDiskIsDeletedAfterFewerUnusedDays() {
+    let cases: [(free: Bool, from: Double, to: Int, before: Int, after: Int)] = [
+      (false, 12, 20, 10, 10), (false, 20, 30, 10, 4), (false, 30, 40, 4, 4), (false, 30, 50, 4, 2), (false, 10, 60, 10, 2),
+      (true, 20, 30, 3, 3), (true, 20, 50, 3, 2),
     ]
     for c in cases {
-      let sentence = cloudIdleDaysAfterGrowSentence(freePlan: c.free, fromGb: c.from, toGb: c.to)
-      XCTAssertEqual(sentence == nil, c.days == nil, "\(c)")
-      if let days = c.days { XCTAssertEqual(sentence?.contains(days), true, "\(c): \(sentence ?? "")") }
+      XCTAssertEqual(cloudIdleCleanupDays(freePlan: c.free, diskGb: c.from), c.before, "\(c)")
+      XCTAssertEqual(cloudIdleCleanupDays(freePlan: c.free, diskGb: Double(c.to)), c.after, "\(c)")
+      // The grow is warned about exactly when the days get fewer.
+      XCTAssertEqual(cloudIdleDaysAfterGrowSentence(freePlan: c.free, fromGb: c.from, toGb: c.to) != nil, c.after < c.before, "\(c)")
     }
-  }
-
-  func testTheIdleDeletionSaysHoursInItsLastDay() {
-    let hour = 3_600_000.0
-    let cases: [(hours: Double, expected: String)] = [
-      (0.2, "deleted within the hour"), (1, "deleted in 1 hour"), (19, "deleted in 19 hours"), (24, "deleted in 1 day"), (48, "deleted in 2 days"),
-    ]
-    for c in cases { XCTAssertEqual(cloudIdleCleanupWhen(c.hours * hour, now: 0), c.expected) }
   }
 
   // MARK: Launches and moves

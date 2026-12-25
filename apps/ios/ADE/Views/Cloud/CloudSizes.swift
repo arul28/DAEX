@@ -50,19 +50,24 @@ func cloudShape(ofId shapeId: String) -> CloudComputerShape? {
   return CloudComputerShape(type: parts[0] == "vm" ? "vm" : "default", cpu: cpu, memoryGb: Double(memory))
 }
 
-/// A size's kind by its key (a tier or a shape id); nil for another word.
-func cloudSizeKind(key: String) -> CloudSizeKind? {
-  cloudTierOrder.first { $0.id == key }?.kind ?? cloudShape(ofId: key)?.kind
+/// A size's kind and shape by its key (a tier or a shape id); nil for another word.
+func cloudShape(ofKey key: String) -> CloudComputerShape? {
+  guard let tier = cloudTierOrder.first(where: { $0.id == key }) else { return cloudShape(ofId: key) }
+  return CloudComputerShape(type: tier.kind.rawValue, cpu: tier.cpu, memoryGb: tier.memoryGb)
 }
 
+func cloudSizeKind(key: String) -> CloudSizeKind? { cloudShape(ofKey: key)?.kind }
+
 /// The key of a size a server record names (`sizeKeyOf`). `shapeId` wins: beside
-/// it, `sizeId` is only the nearest tier. A shape that is one of the tiers reads as that tier.
+/// it, `sizeId` is only the nearest tier. A shape that is one of the tiers reads
+/// as that tier; one spelled in a way this app doesn't know stays as it is, for
+/// the catalog to name.
 func cloudSizeKey(shapeId: String?, sizeId: String?) -> String? {
   for id in [shapeId, sizeId].compactMap({ $0.flatMap { nonEmptyTrimmed($0) } }) {
     guard let shape = cloudShape(ofId: id) else { continue }
     return cloudTierOrder.first { $0.kind == shape.kind && $0.cpu == shape.cpu && $0.memoryGb == shape.memoryGb }?.id ?? id
   }
-  return sizeId.flatMap { nonEmptyTrimmed($0) }
+  return shapeId.flatMap { nonEmptyTrimmed($0) } ?? sizeId.flatMap { nonEmptyTrimmed($0) }
 }
 
 /// Every size in the catalog, also those it doesn't offer: for a computer, a
@@ -133,10 +138,24 @@ func cloudSizeLabel(key: String?, in sizes: [CloudPhoneTier]) -> String? {
   return "\(kind.label) \(shape.cpu) CPU, \(cloudGbText(shape.memoryGb)) GB"
 }
 
+/// The size last shown in each kind of one picker, so Standard → Full → Standard
+/// comes back to the size it left: the nearest one instead can cost credits
+/// where that one was free.
+struct CloudSizeMemory: Equatable {
+  fileprivate private(set) var last: [CloudSizeKind: String] = [:]
+
+  /// The size to show in `kind`, coming from `shown`: the one last shown there, else the nearest (`cloudSizeStep`).
+  mutating func size(in kind: CloudSizeKind, from shown: CloudPhoneTier?, of sizes: [CloudPhoneTier]) -> CloudPhoneTier? {
+    if let shown { last[shown.kind] = shown.id }
+    return sizes.first { $0.kind == kind && $0.id == last[kind] } ?? cloudSizeStep(into: kind, from: shown, in: sizes)
+  }
+}
+
 /// The sizes a picker lists while `key` is chosen: the offered ones, and
 /// `key`'s own when the catalog has it but doesn't offer it (it runs at it now).
-func cloudPickerSizes(_ all: [CloudPhoneTier], keeping key: String?) -> [CloudPhoneTier] {
-  all.filter { $0.offered || $0.id == key }
+/// One like that also stays while the picker shows the other kind (`memory`).
+func cloudPickerSizes(_ all: [CloudPhoneTier], keeping key: String?, memory: CloudSizeMemory = CloudSizeMemory()) -> [CloudPhoneTier] {
+  all.filter { $0.offered || $0.id == key || $0.id == memory.last[$0.kind] }
 }
 
 /// The size to go to in `kind` from `size`: the smallest with no less memory, else that kind's biggest.
@@ -145,19 +164,37 @@ func cloudSizeStep(into kind: CloudSizeKind, from size: CloudPhoneTier?, in size
   return steps.first { $0.memoryGb >= (size?.memoryGb ?? 0) } ?? steps.last
 }
 
+/// What a change of a computer to another size does to it.
+enum CloudSizeChange: Equatable {
+  /// The same computer restarts at the new size.
+  case restart
+  /// A size of the other kind: a new computer, and the old one deleted.
+  case move
+}
+
+/// Which of the two a change to a size of kind `to` is: by the computer's own
+/// `type`, else by the size a request says it has now (`fromKey`, which it leaves
+/// out for a size with no tier). Nil when neither says: never call that a restart.
+func cloudSizeChange(to: CloudSizeKind?, computerType: String?, fromKey: String?) -> CloudSizeChange? {
+  let live = computerType.flatMap { nonEmptyTrimmed($0) }.map { $0 == "vm" ? CloudSizeKind.full : .standard }
+  guard let to, let from = live ?? fromKey.flatMap(cloudSizeKind(key:)) else { return nil }
+  return from == to ? .restart : .move
+}
+
 // MARK: - Asking the server for one
 
 /// The nearest tier of a size with none (the server's `nearestTier`): the
 /// biggest tier of its kind with no more memory, else that kind's smallest.
-private func cloudNearestTierId(_ shape: CloudComputerShape) -> String? {
-  let tiers = cloudTierOrder.filter { $0.kind == shape.kind }
-  return (tiers.last { $0.memoryGb <= shape.memoryGb } ?? tiers.first)?.id
+private func cloudNearestTierId(_ kind: CloudSizeKind?, memoryGb: Double) -> String? {
+  let tiers = cloudTierOrder.filter { $0.kind == kind }
+  return (tiers.last { $0.memoryGb <= memoryGb } ?? tiers.first)?.id
 }
 
 /// The fields a request names a size with (`CloudShapeAsk`): its `shapeId`,
 /// which wins on the server, and its tier as `sizeId` for a server that knows
 /// only tiers. A size with no tier sends its nearest one only with `orNearest`:
 /// a new computer may start there, a resize or a move must not end there.
+/// A shape id spelled in a way this app doesn't know goes as the catalog has it.
 func cloudSizeFields(_ key: String?, in sizes: [CloudPhoneTier], orNearest: Bool = false) -> [String: String] {
   guard let key = key.flatMap({ nonEmptyTrimmed($0) }) else { return [:] }
   var fields: [String: String] = [:]
@@ -166,7 +203,10 @@ func cloudSizeFields(_ key: String?, in sizes: [CloudPhoneTier], orNearest: Bool
     fields["shapeId"] = sizes.first { $0.id == key }?.shapeId
   } else if let shape = cloudShape(ofId: key) {
     fields["shapeId"] = key
-    if orNearest { fields["sizeId"] = cloudNearestTierId(shape) }
+    if orNearest { fields["sizeId"] = cloudNearestTierId(shape.kind, memoryGb: shape.memoryGb) }
+  } else if let row = sizes.first(where: { $0.id == key }), let shapeId = row.shapeId {
+    fields["shapeId"] = shapeId
+    if orNearest { fields["sizeId"] = cloudNearestTierId(row.kind, memoryGb: row.memoryGb) }
   }
   return fields
 }
@@ -194,12 +234,15 @@ func cloudSizeDiskRefusal(_ size: CloudPhoneTier, diskGb: Double?, from: CloudCo
   return "\(size.label) holds a disk of up to \(cloudGbText(max)) GB, and this computer's disk is \(cloudGbText(diskGb)) GB. A disk can't shrink, so pick a size that holds it."
 }
 
+/// What a move to a Standard computer leaves behind (`MOVE_LEAVES_SENTENCE`).
+let cloudMoveLeavesSentence = "Docker images, containers and volumes, and files outside its home folder, aren't copied."
+
 /// One line on the disk after a change to `size`: a resize keeps it, a move makes
-/// a new one and leaves a Full computer's Docker data behind (`MOVE_LEAVES_SENTENCE`).
+/// a new one and leaves a Full computer's Docker data behind.
 func cloudSizeDiskLine(_ size: CloudPhoneTier, diskGb: Double?, from: CloudComputerShape?) -> String? {
   let max = size.diskMaxGb
   if let kind = from?.kind, kind != size.kind {
-    let leaves = kind == .full ? " Docker images, containers and volumes, and files outside its home folder, aren't copied." : ""
+    let leaves = kind == .full ? " \(cloudMoveLeavesSentence)" : ""
     guard let max else { return nonEmptyTrimmed(leaves) }
     if let diskGb, diskGb > max {
       return "\(size.label) holds up to \(cloudGbText(max)) GB and this computer's disk is \(cloudGbText(diskGb)) GB, so its files must fit. \(Brand.name) checks that first.\(leaves)"

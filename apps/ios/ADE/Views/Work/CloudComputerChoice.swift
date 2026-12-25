@@ -195,6 +195,7 @@ struct CloudComputerPage: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @State private var macStopOpen = false
+  @State private var memory = CloudSizeMemory()
   @ScaledMetric(relativeTo: .subheadline) private var rowIcon: CGFloat = 12
 
   private var onMac: CloudMacOffer? { choice.onMac }
@@ -218,7 +219,6 @@ struct CloudComputerPage: View {
             CloudSizeStepper(
               sizes: choice.tiers,
               selected: current,
-              showsKinds: false,
               words: choice.words,
               leftMilli: choice.leftMilli,
               ad: choice.ad,
@@ -261,7 +261,7 @@ struct CloudComputerPage: View {
       // Back from the Mac to the kind it was on: the size stays, picked or not.
       if choice.current?.kind == kind {
         choice.mac = false
-      } else if let next = cloudSizeStep(into: kind, from: choice.current, in: choice.tiers) {
+      } else if let next = memory.size(in: kind, from: choice.current, of: choice.tiers) {
         choice.pick(next)
       }
     }

@@ -102,7 +102,10 @@ enum BotHome: Hashable {
       ]
       if let name { out["name"] = name }
       // A size with no tier goes with its nearest one, for an app that reads only tiers.
-      out.merge(cloudSizeFields(sizeId, in: [], orNearest: true)) { _, picked in picked }
+      var size = cloudSizeFields(sizeId, in: [], orNearest: true)
+      // A shape id this app can't read is kept as it is: the launch asks the catalog for it.
+      if size.isEmpty, let sizeId { size["shapeId"] = sizeId }
+      out.merge(size) { _, picked in picked }
       return out
     }
   }
@@ -742,8 +745,9 @@ enum BotRegistry {
       let machineKey = stringOrNull(object["machineKey"])
       guard instanceId.ok, deviceId.ok, machineKey.ok else { return nil }
       let name = stringOrNull(object["name"])
-      let sizeId = cloudSizeKey(shapeId: nonEmpty(object["shapeId"]), sizeId: nonEmpty(object["sizeId"]))
-        .flatMap { cloudSizeKind(key: $0) == nil ? nil : $0 }
+      let shapeId = nonEmpty(object["shapeId"])
+      let sizeId = cloudSizeKey(shapeId: shapeId, sizeId: nonEmpty(object["sizeId"]))
+        .flatMap { shapeId == nil && cloudSizeKind(key: $0) == nil ? nil : $0 }
       return .cloud(instanceId: instanceId.value, deviceId: deviceId.value, machineKey: machineKey.value, name: name.ok ? name.value : nil, sizeId: sizeId, chosenAt: chosenAt)
     default:
       return nil

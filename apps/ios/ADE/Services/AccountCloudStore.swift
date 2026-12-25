@@ -505,7 +505,7 @@ final class AccountCloudStore: ObservableObject {
     // only when the app names it (`continueOnNewComputer`). The line says that size.
     let lastSizeId = sizeId != nil ? nil : cloudDeletedComputerFacts(
       fleetKey: ADECloudMachine.savedFleetKeyPrefix + machineKey, sync: sync, store: self
-    )?.laneSizeId.flatMap { cloudShape(ofId: $0) == nil ? nil : $0 }
+    )?.laneSizeId.flatMap { cloudPhoneTierLabel(id: $0) == nil ? $0 : nil }
     let size = cloudSizeFields(sizeId ?? lastSizeId, in: allSizes, orNearest: true)
     do {
       let result = try await client.queueMessage(machineKey: machineKey, chatId: chatId, messageId: messageId, text: text, attachments: attachments, size: size, compactFirst: compactFirst, picks: picks?.isEmpty == false ? picks : nil)

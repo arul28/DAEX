@@ -44,7 +44,7 @@ struct CloudDashboardScreen: View {
   @ViewBuilder private var computersRegion: some View {
     // A move of a computer to the other kind, while it runs (and its reason once it failed).
     ForEach(store.shownMoves) { move in
-      CloudMoveCard(store: store, move: move, onOpenKept: onOpenComputer)
+      CloudMoveCard(store: store, move: move, onOpenKept: onOpenComputer, linksKept: onOpenComputer == nil)
     }
     CloudLanesCard(store: store, pushes: pushes, onOpenComputer: onOpenComputer)
     CloudSavedLaneWorkCard(store: store)

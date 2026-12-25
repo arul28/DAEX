@@ -75,8 +75,8 @@ struct CloudSizeStepper: View {
   let selected: CloudPhoneTier
   /// The size the computer runs at now, marked Current; nil before there is one.
   var currentId: String? = nil
-  /// Standard | Full above it. False where the page has its own switch with a Mac.
-  var showsKinds = true
+  /// Standard | Full above it, and the size each was last on. Nil where the page has its own switch with a Mac.
+  var memory: Binding<CloudSizeMemory>? = nil
   let words: CloudBalanceWords
   let leftMilli: Int?
   /// Both prices under Pricing v3.
@@ -93,9 +93,9 @@ struct CloudSizeStepper: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      if showsKinds, kinds.count > 1 {
+      if let memory, kinds.count > 1 {
         CloudKindSwitch(kinds: kinds.map(CloudComputerKind.linux), selected: .linux(selected.kind)) { kind in
-          guard case .linux(let kind) = kind, let next = cloudSizeStep(into: kind, from: selected, in: sizes) else { return }
+          guard case .linux(let kind) = kind, let next = memory.wrappedValue.size(in: kind, from: selected, of: sizes) else { return }
           onSelect(next)
         }
       }

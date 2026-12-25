@@ -14,6 +14,7 @@ import SwiftUI
 /// - `duo-providers-cloud`: Settings › Providers with ADE Cloud as the place;
 /// - `duo-provider-signin`: the sign-in sheet at its approve step;
 /// - `duo-cloud-tier-request`: an agent's size request in its chat, with its buttons;
+/// - `duo-cloud-tier-request-untold`: two that leave out the size the computer has now, one of a computer the phone knows;
 /// - `duo-cloud-idle[-scout]`: a computer that is deleted soon because nobody
 ///   uses it; `-scout`: a scout's own computer beside it.
 /// - `duo-cloud-held-<kind>[-why|-nolane|-machine|-old]`: a computer the idle
@@ -27,7 +28,7 @@ import SwiftUI
 ///   wait on GitHub (the server sends 0 of them): the connect card.
 enum CloudPreviews {
   static let names: Set<String> = [
-    "duo-cloud", "duo-cloud-sizes", "duo-cloud-new-computer", "duo-cloud-mac-new-computer", "duo-cloud-move-kept", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-limits-sheet", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
+    "duo-cloud", "duo-cloud-sizes", "duo-cloud-new-computer", "duo-cloud-mac-new-computer", "duo-cloud-move-kept", "duo-cloud-move-kept-settings", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-limits-sheet", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request", "duo-cloud-tier-request-untold",
     "duo-cloud-sponsored-consent", "duo-cloud-sponsored-small", "duo-cloud-sponsored-notice", "duo-cloud-sponsored-again", "duo-cloud-sponsored-ad", "duo-cloud-sponsored-pick", "duo-cloud-sponsored-settings", "duo-cloud-sponsored-settings-gpc", "duo-cloud-sponsored-settings-lapsed", "duo-cloud-sponsored-settings-abroad",
     "duo-cloud-sponsored-ad-below", "duo-cloud-sponsored-ad-above-prompt", "duo-cloud-sponsored-ad-inline",
     "duo-cloud-sponsored-ad-question", "duo-cloud-sponsored-ad-midturn",
@@ -74,6 +75,8 @@ enum CloudPreviews {
       return AnyView(ProviderSignInSheet(fixture: controller, machineName: "Mac Studio", expected: "arul@example.com"))
     case "duo-cloud-tier-request":
       return AnyView(CloudTierRequestChatFixture())
+    case "duo-cloud-tier-request-untold":
+      return AnyView(CloudTierRequestChatFixture(untold: true))
     default:
       break
     }
@@ -218,11 +221,11 @@ enum CloudPreviews {
       })
     case "duo-cloud-new-computer", "duo-cloud-mac-new-computer":
       return AnyView(CloudNewComputerFixture(account: store.account))
-    case "duo-cloud-move-kept":
+    case "duo-cloud-move-kept", "duo-cloud-move-kept-settings":
       // A move that failed after the old computer went: its card opens the new one.
       let move = #"{"moveId":"m1","sourceInstanceId":"gone","sourceName":"android-emulator-suite","targetInstanceId":"k2p8a1b2c3","to":"full","state":"failed","message":"The copy stopped partway. android-emulator-suite was deleted meanwhile, so DAEX kept the new computer with the files that arrived.","error":"The copy stopped partway. android-emulator-suite was deleted meanwhile, so DAEX kept the new computer with the files that arrived.","sourceDeleted":true}"#
       guard let kept = try? JSONDecoder().decode(CloudServerMove.self, from: Data(move.utf8)) else { return nil }
-      return AnyView(CloudKeptMoveFixture(store: store, move: kept))
+      return AnyView(CloudKeptMoveFixture(store: store, move: kept, settings: name.hasSuffix("-settings")))
     case "duo-cloud-sizes":
       return AnyView(NavigationStack {
         ScrollView {
@@ -1164,7 +1167,32 @@ private struct ProvidersCloudFixture: View {
 /// An agent's size request in its chat (sample data, as `cloud.tier_request`
 /// writes it): an X-Large computer the agent asks to move down to Medium.
 private struct CloudTierRequestChatFixture: View {
+  /// Requests of computers whose size now has no tier, so their cards don't name it.
+  var untold = false
   private let sessionId = "fixture-chat"
+
+  private func untoldCard(_ computer: String) -> WorkAdeCardModel {
+    workAdeCardModel(from: [
+      "cardId": "cloud-tier-request:\(computer)",
+      "variant": "cloud_tier_request",
+      "state": "live",
+      "title": "Change \(computer) to Medium?",
+      "rows": [
+        ["key": "tier_request_computer", "icon": "info", "text": computer, "detail": computer],
+        ["key": "tier_request_size", "icon": "info", "text": "8 credits an hour on Medium", "detail": "medium"],
+        ["key": "tier_request_shape", "icon": "info", "text": "c-4x8", "detail": "c-4x8"],
+        ["key": "tier_request_to_label", "icon": "info", "text": "Medium"],
+        ["key": "tier_request_reason", "icon": "info", "text": "The build is done; the tests run fine on a Medium."],
+      ],
+      "fallbackText": "The agent asks to change \(computer) to Medium.",
+    ], sessionId: sessionId, timestamp: "2026-11-26T10:00:00Z", sequence: 2, turnId: "turn-2")
+  }
+
+  private func seedKnownComputer() {
+    let known = #"{"id":"known-computer","name":"known-computer","status":"running","pastDue":false,"type":"vm","resources":{"cpu":8,"memory":32,"disk":30}}"#
+    guard untold, let box = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(known.utf8)) else { return }
+    SyncMenuSafePublisher.shared.service.cloudServerInstances = [box]
+  }
 
   private var card: WorkAdeCardModel {
     workAdeCardModel(from: [
@@ -1213,6 +1241,10 @@ private struct CloudTierRequestChatFixture: View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
+          if untold {
+            WorkCloudTierRequestCard(card: untoldCard("known-computer"), sessionId: sessionId)
+            WorkCloudTierRequestCard(card: untoldCard("unread-computer"), sessionId: sessionId)
+          }
           WorkCloudTierRequestCard(card: failedCard, sessionId: sessionId)
           Text("The tests pass. I don't need the big computer any more, so I asked to go back to Medium.")
             .font(.system(size: 15))
@@ -1226,6 +1258,7 @@ private struct CloudTierRequestChatFixture: View {
       .navigationTitle("fix-login-redirect")
       .navigationBarTitleDisplayMode(.inline)
     }
+    .onAppear(perform: seedKnownComputer)
   }
 }
 
@@ -1393,16 +1426,33 @@ private struct CloudNewComputerFixture: View {
 private struct CloudKeptMoveFixture: View {
   let store: CloudPaneStore
   let move: CloudServerMove
-  @State private var path: [String] = []
+  /// As in Settings: the page is itself pushed on a path of Settings' own pages.
+  let settings: Bool
+  @State private var path: [String]
+
+  init(store: CloudPaneStore, move: CloudServerMove, settings: Bool) {
+    self.store = store
+    self.move = move
+    self.settings = settings
+    _path = State(initialValue: settings ? ["cloud"] : [])
+  }
 
   var body: some View {
     NavigationStack(path: $path) {
-      ScrollView { CloudMoveCard(store: store, move: move, onOpenKept: { path = [$0] }).padding(16) }
-        .background(ADEColor.pageBackground.ignoresSafeArea())
-        .navigationTitle(Brand.cloudName)
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: String.self) { CloudMachineScreen(store: store, instanceId: $0) }
+      page
+        .navigationDestination(for: String.self) { value in
+          if settings { page } else { CloudMachineScreen(store: store, instanceId: value) }
+        }
     }
+  }
+
+  private var page: some View {
+    ScrollView {
+      CloudMoveCard(store: store, move: move, onOpenKept: settings ? nil : { path = [$0] }, linksKept: settings).padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .navigationTitle(Brand.cloudName)
+    .navigationBarTitleDisplayMode(.inline)
   }
 }
 #endif

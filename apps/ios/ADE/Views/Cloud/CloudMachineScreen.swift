@@ -130,6 +130,8 @@ struct CloudMoveCard: View {
   let move: CloudServerMove
   /// Opens the new computer a failed move kept (`keptTargetId`).
   var onOpenKept: ((String) -> Void)? = nil
+  /// Without `onOpenKept`, a plain link opens it: Settings' stack has no path of computers to push on.
+  var linksKept = false
   @Environment(\.openURL) private var openURL
 
   private var failed: Bool { move.state == "failed" }
@@ -171,11 +173,16 @@ struct CloudMoveCard: View {
             store.dismissMove(move.moveId)
           })
         }
-        if move.approval != nil || move.canCancel || (kept != nil && onOpenKept != nil) {
+        if move.approval != nil || move.canCancel || (kept != nil && (onOpenKept != nil || linksKept)) {
           CloudFlowRow {
-            if let kept, let onOpenKept {
-              Button { ADEHaptics.light(); onOpenKept(kept) } label: {
-                Label("Open the new computer", systemImage: "arrow.right.circle")
+            if let kept, onOpenKept != nil || linksKept {
+              let label = Label("Open the new computer", systemImage: "arrow.right.circle")
+              Group {
+                if let onOpenKept {
+                  Button { ADEHaptics.light(); onOpenKept(kept) } label: { label }
+                } else {
+                  NavigationLink { CloudMachineScreen(store: store, instanceId: kept) } label: { label }
+                }
               }
               .buttonStyle(ADEKitButtonStyle(prominent: true))
               .adeInspectable("Cloud.OpenKeptComputer")
@@ -218,6 +225,7 @@ struct CloudMachineSizeCard: View {
   let machine: CloudPhoneMachine
   /// The size stepped to; nil shows the one it has.
   @State private var pickedId: String?
+  @State private var memory = CloudSizeMemory()
   @State private var ask: CloudPhoneTier?
 
   private var isScout: Bool {
@@ -240,6 +248,7 @@ struct CloudMachineSizeCard: View {
             sizes: sizes,
             selected: picked,
             currentId: current.id,
+            memory: $memory,
             words: store.words,
             leftMilli: store.hoursLeftMilli,
             ad: CloudAdPriceWords(AccountCloudStore.shared.account),
@@ -250,8 +259,10 @@ struct CloudMachineSizeCard: View {
         }
       }
       // Another computer in the same view, or its change went through: start from the size it has.
-      .onChange(of: machine.instanceId) { _, _ in pickedId = nil }
-      .onChange(of: current.id) { _, _ in pickedId = nil }
+      .onChange(of: [machine.instanceId, current.id]) { _, _ in
+        pickedId = nil
+        memory = CloudSizeMemory()
+      }
       .alert(
         confirmTitle(current: current),
         isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }),
@@ -267,7 +278,7 @@ struct CloudMachineSizeCard: View {
         if size.kind == current.kind {
           Text("It restarts, so running chats and terminals stop. Chats are saved first.\n\n\(rates(current: current, tier: size))")
         } else {
-          Text("\(moves) to a new computer, and this one is deleted. The copy takes a few minutes and uses \(store.words.unit) on both.\n\n\(rates(current: current, tier: size))")
+          Text("\(moves) to a new computer, and this one is deleted. The copy takes a few minutes.\n\n\(rates(current: current, tier: size))")
         }
       }
     }

@@ -11,15 +11,17 @@ struct BotCloudSizePick: View {
   let sizeId: String
   let onPick: (String) -> Void
   @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @State private var memory = CloudSizeMemory()
 
   var body: some View {
     let account = cloudStore.account
-    let sizes = cloudPickerSizes(cloudStore.allSizes, keeping: sizeId)
+    let sizes = cloudPickerSizes(cloudStore.allSizes, keeping: sizeId, memory: memory)
     if let size = sizes.first(where: { $0.id == sizeId }) {
       VStack(alignment: .leading, spacing: 8) {
         CloudSizeStepper(
           sizes: sizes,
           selected: size,
+          memory: $memory,
           words: CloudBalanceWords(account),
           leftMilli: account?.displayHoursLeftMilli,
           ad: CloudAdPriceWords(account),
