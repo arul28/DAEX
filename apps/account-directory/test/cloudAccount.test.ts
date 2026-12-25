@@ -9911,7 +9911,7 @@ describe("DAEX Scouts: a bot's cloud computer", () => {
   // through the person's own delete while it rests with its work saved. Every other case keeps it, deleting nothing.
   describe("a deleted scout's computer", () => {
     const OTHER_BOT = `bot_${"b".repeat(26)}`;
-    type Facts = { deleted: string[]; cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }>; machineHomes?: Array<{ botId: string; deviceId: string }> };
+    type Facts = { deleted: string[]; cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }> };
     let facts: Facts | null;
     let asked: unknown[];
     const deletes = () => providerCalls(harness, new RegExp(`DELETE .*/instances/${INSTANCE}$`));
@@ -9946,10 +9946,6 @@ describe("DAEX Scouts: a bot's cloud computer", () => {
       ["the scout isn't deleted", () => { facts = { deleted: [], cloudHomes: [] }; }, false],
       ["another live scout is homed on it", () => { facts!.cloudHomes = [{ botId: OTHER_BOT, instanceId: INSTANCE, machineKey: null }]; }, false],
       ["another live scout is homed on its machine", () => { facts!.cloudHomes = [{ botId: OTHER_BOT, instanceId: null, machineKey: "key-scout" }]; }, false],
-      ["another live scout is homed on its device", () => {
-        harness.insert("machines", { user_id: OWNER, machine_key: "key-scout", device_id: "dev-scout", last_seen_at: NOW });
-        facts!.machineHomes = [{ botId: OTHER_BOT, deviceId: "dev-scout" }];
-      }, false],
       ["a CTO home computer made before scouts (no scout launch)", () => harness.exec("update cloud_bot_computers set launched = 0"), false],
       ["its last save failed", () => harness.exec("update cloud_computers set backup_rest_at = null, backup_report_state = 'failed' where instance_id = ?", INSTANCE), false],
       ["the push relay doesn't answer", () => { facts = null; }, false],

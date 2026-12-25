@@ -106,6 +106,31 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("cancelled");
   });
 
+  it("a deleted scout's computer stays while another live scout is homed on it by its device only", async () => {
+    let machineHomes = [{ botId: OTHER_BOT, deviceId: "dev-scout" }];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: { fetch: async () => Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [BOT], cloudHomes: [], machineHomes }] }) },
+    });
+    seedComputer(harness, {
+      status: "sleeping", awake_since: null, machine_key: "key-scout", bot_id: BOT,
+      backup_rest_at: NOW - HOUR, backup_report_id: "d".repeat(32), backup_report_state: "current",
+    });
+    harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", INSTANCE);
+    harness.insert("machines", { user_id: OWNER, machine_key: "key-scout", device_id: "dev-scout", last_seen_at: NOW });
+    provide(harness, INSTANCE, "sleeping");
+    const deletedAt = async () => {
+      clock += 10 * MINUTE;
+      await runBotComputerReleases(harness.env as never, createCloudProvider("provider-key"), clock);
+      return computer(harness).deleted_at;
+    };
+    expect(await deletedAt()).toBeNull();
+
+    machineHomes = [];
+    expect(await deletedAt()).toBe(clock);
+  });
+
   it("a deleted scout's old computer keeps the saved chats of the scouts that moved on with it, until the computer they moved to goes too", async () => {
     const MIDDLE = "middle123456";
     let cloudHomes = [{ botId: OTHER_BOT, instanceId: MADE, machineKey: "key-new" }];
