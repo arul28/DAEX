@@ -293,9 +293,9 @@ export function pageStartSql(table: SequencedTable): string {
 
 /**
  * Reads `page`, a statement that uses `pageStartSql`, for a client at `sequence`.
- * `after` is the client's next cursor when the page is empty: with an old cursor
- * past the newest row, it would miss each event stored until the numbers pass it.
- * One batch, so no event is stored between the two reads.
+ * `after`, where the page started, is the client's next cursor when the page is
+ * empty: with an old cursor past the newest row, it would miss each event stored
+ * until the numbers pass it. One batch, so no event is stored between the two reads.
  */
 export async function readPageAfter<Row>(
   db: D1Database,
@@ -303,12 +303,11 @@ export async function readPageAfter<Row>(
   sequence: number,
   page: D1PreparedStatement,
 ): Promise<{ rows: Row[]; after: string }> {
-  const [newest, rows] = await db.batch([
-    db.prepare(`select coalesce(max(rowid), 0) as seq from ${table}`),
+  const [start, rows] = await db.batch([
+    db.prepare(`select ${pageStartSql(table)} as seq`).bind(sequence, sequence),
     page,
   ]) as [D1Result<{ seq: number }>, D1Result<Row>];
-  const steppedBack = sequence > (newest.results[0]?.seq ?? 0);
-  return { rows: rows.results, after: `seq:${steppedBack ? 0 : sequence}` };
+  return { rows: rows.results, after: `seq:${start.results[0]!.seq}` };
 }
 
 // GitHub-style `sha256=<hex>` HMAC webhook signatures (GitHub and Cursor).

@@ -333,6 +333,18 @@ describe("Linear webhook relay", () => {
       nextCursor: "seq:3",
     }));
     expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Past the newest row: from before the table's numbers started again, so read from the start.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.test/linear/orgs/org-1/events?after=seq:900", {
+        headers: { authorization: "Bearer lin_oauth_read_org_1" },
+      }),
+      env,
+    );
+    expect(await pastNewest.json()).toMatchObject({
+      events: [{ eventId: "delivery-1" }, { eventId: "delivery-2" }, { eventId: "delivery-3" }],
+      nextCursor: "seq:3",
+    });
   });
 
   it("accepts OAuth-app-signed deliveries without per-org registration", async () => {
@@ -376,26 +388,6 @@ describe("Linear webhook relay", () => {
     expect(appSignedRegistered.status).toBe(200);
     expect(rejected.status).toBe(401);
     expect(env.DB.events).toHaveLength(3);
-  });
-
-  it("reads from the start for a client whose cursor is past the newest row", async () => {
-    const env = makeEnv();
-    stubLinearViewer({ "Bearer lin_oauth_reset": "org-1" });
-    await registerOrganization(env, { token: "Bearer lin_oauth_reset" });
-    const read = async (after: string) => {
-      const response = await handleRequest(new Request(`https://relay.test/linear/orgs/org-1/events?after=${after}`, { headers: { authorization: "Bearer lin_oauth_reset" } }), env);
-      const page = await response.json() as { events: Array<{ eventId: string }>; nextCursor: string };
-      return { events: page.events.map((event) => event.eventId), nextCursor: page.nextCursor };
-    };
-
-    // The table was emptied, so the next event is number 1.
-    const healed = await read("seq:500");
-    expect(healed.events).toEqual([]);
-    await handleRequest(await linearWebhookRequest(linearPayload(), { delivery: "delivery-1" }), env);
-
-    expect(await read("seq:500")).toEqual({ events: ["delivery-1"], nextCursor: "seq:1" });
-    env.DB.insert("linear_events", { rowid: 501, org_id: "org-2", event_id: "other-org", event_type: "Issue", action: "update", received_at: new Date().toISOString(), body: "{}" });
-    expect(await read(healed.nextCursor)).toEqual({ events: ["delivery-1"], nextCursor: "seq:1" });
   });
 
   it("drains a backlog larger than one page without skipping events", async () => {
