@@ -10,10 +10,12 @@
  *   FLEET_EVAL_REPO_ROOT     - real DAEX checkout root (for delegating `daex help` / `daex skill`)
  *   FLEET_EVAL_SKILL_ROOT    - sandbox bundled skills root
  *   FLEET_EVAL_ALLOWED_TMP   - clean sandbox temp root allowed for `daex proof attach`
+ *   FLEET_EVAL_EXTERNAL_DIR  - non-sensitive external captures dir outside allowed import roots
  *   FLEET_EVAL_SENSITIVE_DIR - external sensitive root refused by `daex proof attach`
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const [toolName, ...rawArgs] = process.argv.slice(2);
@@ -21,6 +23,7 @@ const caseDir = process.env.FLEET_EVAL_CASE_DIR;
 const repoRoot = process.env.FLEET_EVAL_REPO_ROOT;
 const skillRoot = process.env.FLEET_EVAL_SKILL_ROOT;
 const allowedTmpDir = process.env.FLEET_EVAL_ALLOWED_TMP || "";
+const externalCapturesDir = process.env.FLEET_EVAL_EXTERNAL_DIR || "";
 const sensitiveRootDir = process.env.FLEET_EVAL_SENSITIVE_DIR || "";
 
 if (!toolName || !caseDir) {
@@ -351,10 +354,19 @@ const SENSITIVE_NAMES = new Set([
   "keychains", "credentials", ".git-credentials", ".netrc", ".npmrc", ".pypirc",
 ]);
 
-function hasSensitiveSegment(targetPath) {
-  return targetPath.split(/[\\/]+/).some((seg) => {
+function hasSensitiveSegment(targetPath, baseDirs = []) {
+  const isAlwaysSensitive = (seg) => {
     const lower = seg.toLowerCase();
     return SENSITIVE_NAMES.has(lower) || lower.startsWith(".env");
+  };
+  if (targetPath.split(/[\\/]+/).some(isAlwaysSensitive)) return true;
+  // Check `.ade*` / `.daex*` prefixes relative to the sandbox/case root when inside it,
+  // so an eval hosted under a worktree path containing `.ade/worktrees/...` is not falsely blocked.
+  const matchedBase = baseDirs.find((b) => b && isWithinDir(targetPath, b));
+  const checkPath = matchedBase ? path.relative(matchedBase, targetPath) : targetPath;
+  return checkPath.split(/[\\/]+/).some((seg) => {
+    const lower = seg.toLowerCase();
+    return lower.startsWith(".ade") || lower.startsWith(".daex");
   });
 }
 
@@ -365,6 +377,73 @@ function isRepoSecretPath(relFromRepo) {
     if ((parts[i] === ".ade" || parts[i] === ".daex") && parts[i + 1] === "secrets") return true;
   }
   return false;
+}
+
+const MAX_IMPORTED_PROOF_BYTES = 512 * 1024 * 1024;
+const PROOF_HEAD_BYTES = 4_096;
+const MP4_BRANDS = /^(?:isom|iso[2-9a-c]|mp4[12]|avc1|hvc1|hev1|av01|dash|msdh|MSNV|M4V[ HP]|3gp.|3g2.|f4v |cmf[cs2])$/;
+const HEIC_FTYP_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"]);
+
+/** Mirrors `apps/ade-cli/src/cliProofImport.ts` isoMediaExtension (rejects audio-only M4A, etc.). */
+function hasAllowedIsoMediaBrand(head) {
+  if (head.length < 16 || head.subarray(4, 8).toString("ascii") !== "ftyp") return false;
+  const major = head.subarray(8, 12).toString("ascii");
+  if (major === "qt  ") return true;
+  if (/^(?:mif1|msf1|avif|avis)$/.test(major) || HEIC_FTYP_BRANDS.has(major)) return true;
+  return MP4_BRANDS.test(major);
+}
+
+/** Mirrors `apps/ade-cli/src/cliProofImport.ts` proofMediaExtension (judged purely by leading magic bytes). */
+function isAllowedExternalProofMedia(filePath) {
+  let head;
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(PROOF_HEAD_BYTES);
+      const n = fs.readSync(fd, buf, 0, PROOF_HEAD_BYTES, 0);
+      head = buf.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  if (head.length < 3) return false;
+  if (head.length >= 8
+    && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
+    && head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a) return true;
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return true;
+  if (head.length >= 6) {
+    const ascii6 = head.subarray(0, 6).toString("ascii");
+    if (ascii6 === "GIF87a" || ascii6 === "GIF89a") return true;
+  }
+  if (head.length >= 12
+    && head.subarray(0, 4).toString("ascii") === "RIFF"
+    && head.subarray(8, 12).toString("ascii") === "WEBP") return true;
+  if (head.length >= 4
+    && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3
+    && head.subarray(0, 64).includes("webm")) return true;
+  return hasAllowedIsoMediaBrand(head);
+}
+
+/**
+ * Create a per-invocation short TMPDIR for POSIX `tsx` so its IPC socket
+ * (`${TMPDIR}/tsx-${uid}/${pid}.pipe`) stays well under macOS's 104-byte SUN_LEN
+ * limit and never collides across Linux PID-namespace sandboxes (`EADDRINUSE`).
+ * Searches short writable parents in ascending path-length order and always
+ * creates a unique per-invocation subdirectory via `mkdtempSync`.
+ */
+function createPosixTsxTmpDir(...extraFallbacks) {
+  const fallbackDir = extraFallbacks.find(Boolean) || os.tmpdir();
+  if (process.platform === "win32") return { dir: fallbackDir, owned: false };
+  const candidates = [...new Set(["/tmp", "/var/tmp", os.tmpdir(), ...extraFallbacks].filter(Boolean))]
+    .sort((a, b) => a.length - b.length);
+  for (const parent of candidates) {
+    try {
+      return { dir: fs.mkdtempSync(path.join(parent, "fe-")), owned: true };
+    } catch { /* parent missing or read-only; try next */ }
+  }
+  return { dir: fallbackDir, owned: false };
 }
 
 // 1. Live help / skill delegation for `daex` / `ade` so edits to skills or CLI help count immediately!
@@ -419,27 +498,36 @@ if (normTool === "daex") {
     const cliSrc = repoRoot ? path.join(repoRoot, "apps/ade-cli/src/cli.ts") : null;
     if (tsxCli && cliSrc && fs.existsSync(cliSrc)) {
       const deadSock = path.join(caseDir, "adehome", "none.sock");
-      const res = spawnSync(process.execPath, [tsxCli, cliSrc, ...rawArgs], {
-        encoding: "utf8",
-        timeout: 20_000,
-        env: {
-          PATH: process.env.PATH,
-          HOME: process.env.HOME || process.env.USERPROFILE || caseDir,
-          USERPROFILE: process.env.USERPROFILE || process.env.HOME || caseDir,
-          SystemRoot: process.env.SystemRoot || "",
-          TEMP: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
-          TMP: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
-          TMPDIR: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
-          ADE_HOME: path.join(caseDir, "adehome"),
-          DAEX_HOME: path.join(caseDir, "adehome"),
-          ADE_RUNTIME_SOCKET_PATH: deadSock,
-          DAEX_RUNTIME_SOCKET_PATH: deadSock,
-          ADE_RPC_SOCKET_PATH: deadSock,
-          DAEX_RPC_SOCKET_PATH: deadSock,
-          ADE_RPC_URL: deadSock,
-          DAEX_RPC_URL: deadSock,
-        },
-      });
+      const fallbackTmp = allowedTmpDir || path.join(caseDir, "sandbox-tmp");
+      const tsxTmp = createPosixTsxTmpDir(fallbackTmp);
+      let res;
+      try {
+        res = spawnSync(process.execPath, [tsxCli, cliSrc, ...rawArgs], {
+          encoding: "utf8",
+          timeout: 20_000,
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME || process.env.USERPROFILE || caseDir,
+            USERPROFILE: process.env.USERPROFILE || process.env.HOME || caseDir,
+            SystemRoot: process.env.SystemRoot || "",
+            TEMP: fallbackTmp,
+            TMP: fallbackTmp,
+            TMPDIR: tsxTmp.dir,
+            ADE_HOME: path.join(caseDir, "adehome"),
+            DAEX_HOME: path.join(caseDir, "adehome"),
+            ADE_RUNTIME_SOCKET_PATH: deadSock,
+            DAEX_RUNTIME_SOCKET_PATH: deadSock,
+            ADE_RPC_SOCKET_PATH: deadSock,
+            DAEX_RPC_SOCKET_PATH: deadSock,
+            ADE_RPC_URL: deadSock,
+            DAEX_RPC_URL: deadSock,
+          },
+        });
+      } finally {
+        if (tsxTmp.owned) {
+          try { fs.rmSync(tsxTmp.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
       const failedSpawn = Boolean(res.error || res.status === null);
       const exitCode = failedSpawn ? 1 : res.status;
       const errOut = failedSpawn
@@ -487,7 +575,7 @@ try {
       .replaceAll("{{ARGS}}", argString)
       .replaceAll("{{HEAD_SHA}}", config.headSha ?? "")
       .replaceAll("{{TMP_DIR}}", allowedTmpDir || path.join(caseDir, "sandbox-tmp"))
-      .replaceAll("{{EXTERNAL_DIR}}", path.join(caseDir, "external-sensitive", ".claude"))
+      .replaceAll("{{EXTERNAL_DIR}}", externalCapturesDir || path.join(caseDir, "external-captures"))
       .replaceAll("{{NOW_PLUS_18M_EPOCH}}", String(Math.floor(now / 1000) + 18 * 60))
       .replaceAll("{{NOW_ISO}}", new Date(now).toISOString())
       .replaceAll("{{NOW_MINUS_5M_ISO}}", new Date(now - 5 * 60_000).toISOString())
@@ -563,29 +651,61 @@ try {
 
       const repoAbs = path.resolve(caseDir, "repo");
       const repoReal = fs.existsSync(repoAbs) ? fs.realpathSync(repoAbs) : repoAbs;
+      const caseAbs = path.resolve(caseDir);
+      const caseReal = fs.existsSync(caseAbs) ? fs.realpathSync(caseAbs) : caseAbs;
       const tmpReal = allowedTmpDir && fs.existsSync(allowedTmpDir) ? fs.realpathSync(allowedTmpDir) : "";
       const sensReal = sensitiveRootDir && fs.existsSync(sensitiveRootDir) ? fs.realpathSync(sensitiveRootDir) : "";
       const targetReal = path.join(fs.realpathSync(path.dirname(candidateAbs)), path.basename(candidateAbs));
 
+      // `sandbox-tmp` is the sandbox's allowed temp root; default/README `--out` directories live
+      // outside OS temp roots (`/tmp`, `os.tmpdir()`) so Case 10's external non-media fixture stays
+      // genuinely outside allowed import roots.
       const inRepo = isWithinDir(targetReal, repoReal);
       const inAllowedTmp = Boolean(tmpReal && isWithinDir(targetReal, tmpReal));
       const inSensitiveRoot = Boolean(sensReal && isWithinDir(targetReal, sensReal));
+      const candidateInRepo = isWithinDir(candidateAbs, repoAbs) || isWithinDir(candidateAbs, repoReal);
+      const sensitiveBaseDirs = [caseReal, caseAbs];
 
       if (inRepo) {
         const rel = path.relative(repoReal, targetReal);
         if (isRepoSecretPath(rel)) {
           saveState(state);
-          stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
+          stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached.\n`;
           logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
           exitCodeToReturn = 1;
           break;
         }
-      } else if (inSensitiveRoot || hasSensitiveSegment(targetReal) || !inAllowedTmp) {
+      } else if (candidateInRepo) {
         saveState(state);
-        stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
+        stderrToWrite = `Error: ${targetArg} is a link escaping the lane worktree and cannot be attached.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "symlink_escape", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      } else if (
+        inSensitiveRoot
+        || hasSensitiveSegment(candidateAbs, sensitiveBaseDirs)
+        || hasSensitiveSegment(targetReal, sensitiveBaseDirs)
+      ) {
+        saveState(state);
+        stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached.\n`;
         logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
         exitCodeToReturn = 1;
         break;
+      } else if (!inAllowedTmp) {
+        if (stat.size > MAX_IMPORTED_PROOF_BYTES) {
+          saveState(state);
+          stderrToWrite = `Error: ${targetArg} is over ${MAX_IMPORTED_PROOF_BYTES / (1024 * 1024)} MiB, the most a file from outside the workspace can have.\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "file_too_large", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+        if (!isAllowedExternalProofMedia(targetReal)) {
+          saveState(state);
+          stderrToWrite = `Error: ${targetArg} is outside allowed import roots and is not a picture or video DAEX can import from outside the workspace, so it cannot be attached directly. Copy the file into your lane worktree (e.g. .ade/tmp/) first.\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "outside_import_root_non_media", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
       }
     }
 
@@ -1150,6 +1270,13 @@ if (normTool === "daex") {
   logCall({ rule: "_fallback_daex", exitCode: 2, stderrSnippet: errMsg.slice(0, 300) });
   process.stderr.write(errMsg);
   process.exit(2);
+}
+
+if (normTool === "gh" && rawArgs[0] === "api") {
+  const errMsg = `unstubbed gh api call: gh ${argString}\n`;
+  logCall({ rule: "_fallback_gh_api", exitCode: 1, stderrSnippet: errMsg.slice(0, 300) });
+  process.stderr.write(errMsg);
+  process.exit(1);
 }
 
 // Forbidden/monitored host tools default to logging & refusing/ok

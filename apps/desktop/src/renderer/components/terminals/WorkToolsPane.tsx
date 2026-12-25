@@ -7,6 +7,7 @@ import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { registerIssueInPlaceHost, subscribeIssueToolRequests } from "../../lib/issueNavigation";
 import { paneTransition } from "../../lib/motion";
 import { ADE_OPEN_BUILT_IN_BROWSER_EVENT } from "../../lib/openExternal";
+import { useAgentBrowserOpens } from "../../lib/agentBrowserOpens";
 import { holdRemoteBrowserOpen, remoteBrowserOpenMatchesOwner } from "../../lib/pendingRemoteBrowserOpens";
 import { useServeRemoteBrowserCalls } from "../../lib/remoteBrowserCallHost";
 import { useLatestCallback } from "../../lib/stableIdentity";
@@ -236,7 +237,13 @@ export function useWorkToolsPane({
     // API symmetry; preload still fans out the local event bus. Match the
     // session checkout so a Studio pin is not filtered against the MacBook tab.
     const unsubscribeBrowserEvents = window.ade?.builtInBrowser?.onEvent?.((event) => {
-      if (event.type === "open-request" && browserEventMatchesProject(event, browserCheckoutRoot)) {
+      // A person's own open. An agent's is `useAgentBrowserOpens` below.
+      if (
+        event.type === "open-request"
+        && !event.chatSessionId
+        && !event.laneId
+        && browserEventMatchesProject(event, browserCheckoutRoot)
+      ) {
         openBrowserSidebar();
       }
     }, activeWorkSessionRuntimePin) ?? null;
@@ -272,6 +279,20 @@ export function useWorkToolsPane({
     setWorkSidebarTool,
     showToolForClick,
   ]);
+
+  // An agent asks for this desktop's browser (`--panel`, a sign-in handoff). A
+  // chat with no lane borrows the pane's lane, and must not answer for it.
+  const browserScope = useMemo(
+    () => (browserCheckoutRoot ? { projectRoot: browserCheckoutRoot } : {}),
+    [browserCheckoutRoot],
+  );
+  useAgentBrowserOpens({
+    enabled: workContentActive && paneShown && !inFocusGrid,
+    sessionId: activeWorkSession?.id ?? null,
+    laneId: activeWorkSession ? activeWorkSession.laneId || null : activeLaneId,
+    scope: browserScope,
+    onOpen: () => setWorkSidebarTool("browser"),
+  });
 
   // A chat on another machine, shown here: this desktop runs its agent's
   // browser commands from now on, in the browser the user can see. Registered

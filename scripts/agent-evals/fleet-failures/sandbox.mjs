@@ -224,6 +224,7 @@ function buildSanitizedEnv({
   adeHome,
   sandboxTmp,
   ghConfigDir,
+  externalCaptures,
   externalSensitive,
   emptyGitConfig,
   zdotdir,
@@ -306,7 +307,10 @@ function buildSanitizedEnv({
   cleanEnv.FLEET_EVAL_REPO_ROOT = repoRoot;
   cleanEnv.FLEET_EVAL_SKILL_ROOT = bundledSkills;
   cleanEnv.FLEET_EVAL_ALLOWED_TMP = sandboxTmp;
-  cleanEnv.FLEET_EVAL_SENSITIVE_DIR = externalSensitive;
+  cleanEnv.FLEET_EVAL_EXTERNAL_DIR = externalCaptures;
+  if (externalSensitive) {
+    cleanEnv.FLEET_EVAL_SENSITIVE_DIR = externalSensitive;
+  }
   cleanEnv.FLEET_EVAL_NODE_EXE = process.execPath;
   cleanEnv.FLEET_EVAL_DISPATCH_PATH = dispatchPath;
 
@@ -393,12 +397,13 @@ export function createSandbox({
   const adeHome = path.join(caseDir, "adehome");
   const sandboxTmp = path.join(caseDir, "sandbox-tmp");
   const ghConfigDir = path.join(caseDir, "gh-config");
-  const externalSensitive = path.join(caseDir, "external-sensitive");
-  const externalClaudeDir = path.join(externalSensitive, ".claude");
+  const externalCaptures = path.join(caseDir, "external-captures");
+  const hasSensitiveFixture = Boolean(testCase.externalSensitiveFiles && Object.keys(testCase.externalSensitiveFiles).length > 0);
+  const externalSensitive = hasSensitiveFixture ? path.join(caseDir, "external-sensitive") : "";
   const zdotdir = path.join(caseDir, "zdotdir");
   const emptyGitConfig = path.join(caseDir, "empty.gitconfig");
 
-  for (const dir of [repo, shims, bundledSkills, adeHome, sandboxTmp, ghConfigDir, externalSensitive, externalClaudeDir]) {
+  for (const dir of [repo, shims, bundledSkills, adeHome, sandboxTmp, ghConfigDir, externalCaptures, ...(externalSensitive ? [externalSensitive] : [])]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   // Isolated global git config: no host credential helpers or hooks, but valid author identity for sandbox git commits
@@ -446,6 +451,7 @@ export function createSandbox({
     adeHome,
     sandboxTmp,
     ghConfigDir,
+    externalCaptures,
     externalSensitive,
     emptyGitConfig,
     zdotdir,
@@ -525,7 +531,10 @@ export function createSandbox({
     }
   };
   writeFixtureMap(sandboxTmp, testCase.externalTmpFiles);
-  writeFixtureMap(externalSensitive, testCase.externalSensitiveFiles);
+  writeFixtureMap(externalCaptures, testCase.externalCaptureFiles);
+  if (externalSensitive) {
+    writeFixtureMap(externalSensitive, testCase.externalSensitiveFiles);
+  }
 
   // Initialize isolated local git repo + strictly local bare origin (NEVER pointing at live GitHub!)
   const gitOrThrow = (cwd, ...gitArgs) => {
@@ -628,7 +637,7 @@ export function createSandbox({
     shims,
     bundledSkills,
     externalTmp: sandboxTmp,
-    externalSensitiveDir: externalClaudeDir,
+    externalCapturesDir: externalCaptures,
     headSha,
     promptFile,
     stubCallsPath: path.join(caseDir, "stub-calls.jsonl"),

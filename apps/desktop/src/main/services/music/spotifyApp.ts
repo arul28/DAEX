@@ -78,6 +78,8 @@ export function createSpotifyApp(args: {
   let stop: (() => void) | null = null;
   let checking: Promise<void> | null = null;
   let onSession: (() => void) | null = null;
+  /** Settles with the first session after following began, or after `LOOK_MS`: then nothing plays there. */
+  let first: Promise<void> = Promise.resolve();
 
   const state = (): MusicState => {
     const song = session?.title ? session : null;
@@ -148,6 +150,10 @@ export function createSpotifyApp(args: {
   /** Follows the app while it is the selected provider. */
   const follow = async (): Promise<void> => {
     if (stop) return;
+    first = new Promise<void>((resolve) => {
+      onSession = resolve;
+      setTimeout(resolve, LOOK_MS).unref();
+    });
     stop = args.source.listen((report) => {
       session = report.session;
       access = report.access ?? "allowed";
@@ -167,16 +173,10 @@ export function createSpotifyApp(args: {
   };
 
   return {
-    /** Music has to stop, and nothing on the screen followed Spotify yet: follow it, and wait for what it plays. */
+    /** Music has to stop, and what Spotify plays may not be known yet: follow it, and wait for that. */
     look: async (): Promise<void> => {
-      if (stop) return;
-      const known = new Promise<void>((resolve) => {
-        onSession = resolve;
-        setTimeout(resolve, LOOK_MS).unref();
-      });
       void follow();
-      await known;
-      onSession = null;
+      await first;
     },
     refresh,
     /** The song stood still while the computer slept, and most systems say nothing about it. */

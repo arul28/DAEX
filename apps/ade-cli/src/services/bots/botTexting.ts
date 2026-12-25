@@ -139,6 +139,8 @@ type State = {
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
   held: TextEvent[];
+  /** The card a restart left open that the newest text closes: `held` doesn't wait for it. */
+  closes: string | null;
   outgoing: Outgoing[];
   /** Relay deliveries already handled, newest last. */
   seen: string[];
@@ -178,7 +180,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], closes: null, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -235,6 +237,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let hookId: string | null = null;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryHeldTimer: ReturnType<typeof setTimeout> | null = null;
   let snagTimer: ReturnType<typeof setTimeout> | null = null;
   let askTimer: ReturnType<typeof setTimeout> | null = null;
   let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -557,18 +560,29 @@ export function createBotTexting(deps: BotTextingDeps) {
     return request && request.blocking !== false ? request : null;
   };
 
-  /** The chat takes no message until `request` is answered: ask it (if it wasn't), and send this one after. */
-  const holdBehind = async (botId: BotId, event: TextEvent, request: PendingInputRequest): Promise<void> => {
+  /** Last in the line of texts that wait. */
+  const hold = (event: TextEvent): void => {
     state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
     save();
+  };
+  /** The chat takes no message until `request` is answered: ask it (if it wasn't), and send this one after. */
+  const holdBehind = async (botId: BotId, event: TextEvent, request: PendingInputRequest): Promise<void> => {
+    hold(event);
     if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
   };
 
-  /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
+  /**
+   * Sends the scout what waited behind a question, once none is open but the one the newest text `closes`. A text the
+   * chat doesn't take is tried again, as often as one that never waited.
+   */
   const sendHeld = async (botId: BotId): Promise<void> => {
     try {
       const host = await deps.host(botId);
-      while (state.botId === botId && state.held.length && !blockingRequest(host)) {
+      const blocked = (): boolean => {
+        const request = blockingRequest(host);
+        return request !== null && pendingInputItemId(request) !== state.closes;
+      };
+      while (state.botId === botId && state.held.length && !blocked()) {
         const next = state.held[0]!;
         try {
           await deliver(host, next);
@@ -579,11 +593,33 @@ export function createBotTexting(deps: BotTextingDeps) {
           throw error;
         }
         state.held = state.held.filter((event) => event.id !== next.id);
+        tries.delete(next.id);
         save();
       }
     } catch (error) {
-      logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
+      const next = state.botId === botId ? state.held[0] : undefined;
+      const tried = next ? (tries.get(next.id) ?? 0) + 1 : 0;
+      logger.warn("bots.text_not_taken", { botId, held: true, tried, error: errorText(error) });
+      if (!next) return;
+      tries.set(next.id, tried);
+      if (tried >= HANDLE_TRIES) {
+        // The person hears it, and the texts behind it go on.
+        state.held = state.held.filter((event) => event.id !== next.id);
+        save();
+        await giveUpOn(botId, next.id);
+      }
+      if (state.held.length) releaseHeldSoon();
     }
+  };
+
+  const releaseHeldSoon = (): void => {
+    if (disposed) return;
+    retryHeldTimer ??= setTimeout(() => {
+      retryHeldTimer = null;
+      // Texting went off or moved meanwhile: they wait for the line (`connect`).
+      if (currentKey && state.botId) void releaseHeld(state.botId);
+    }, HANDLE_RETRY_MS);
+    retryHeldTimer.unref?.();
   };
 
   /** One at a time. A caller waits for the one under way, then sends what that one had to leave. */
@@ -613,12 +649,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       return;
     }
     const words = event.text.trim();
+    state.closes = null;
     if (request) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
         // One a restart left open is closed by the message itself, with no "no" to the agent.
-        if (!leftByRestart(host, request)) {
+        if (leftByRestart(host, request)) {
+          state.closes = pendingInputItemId(request);
+        } else {
           await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
         }
         state.asked = null;
@@ -627,12 +666,19 @@ export function createBotTexting(deps: BotTextingDeps) {
         return;
       }
     }
-    await releaseHeld(botId);
+    // A try that waits for its time stays there: quick texts must not use up the tries of the one before them.
+    if (!retryHeldTimer) await releaseHeld(botId);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
     if (asked && (!request || pendingInputItemId(asked) !== pendingInputItemId(request))) {
       await holdBehind(botId, event, asked);
+      return;
+    }
+    // The chat didn't take an older text yet: this one goes after it.
+    if (state.held.length) {
+      hold(event);
+      releaseHeldSoon();
       return;
     }
     await deliver(host, event);
@@ -642,6 +688,13 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (state.seen.includes(id)) return;
     state.seen = [...state.seen, id].slice(-SEEN_MAX);
     save();
+  };
+  /** The chat didn't take this text in any of its tries. */
+  const giveUpOn = async (botId: BotId, id: string): Promise<void> => {
+    tries.delete(id);
+    markSeen(id);
+    stopTyping();
+    await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${id}`);
   };
   const drainSoon = (): void => {
     retryDrainTimer ??= setTimeout(() => {
@@ -682,8 +735,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         // Not taken: the relay keeps it for the retry.
         throw error;
       }
-      stopTyping();
-      await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${event.id}`);
+      await giveUpOn(botId, event.id);
     }
     tries.delete(event.id);
     markSeen(event.id);
@@ -714,7 +766,9 @@ export function createBotTexting(deps: BotTextingDeps) {
     state.owed = open > 0;
     state.more = Math.max(0, open - 1);
     save();
-    if (!state.owed) stopTyping();
+    if (state.owed) return;
+    stopTyping();
+    endSnagWait();
   };
   /** The scout will never read these. */
   const neverRead = (gone: Handed[]): void => {
@@ -872,6 +926,10 @@ export function createBotTexting(deps: BotTextingDeps) {
       case "user_message":
         noteUserMessage(botId, event);
         return;
+      case "status":
+        // A retry can start with no message of its own.
+        if (event.turnStatus === "started") goOnWithout();
+        return;
       case "command_lifecycle": {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
         if (!handed) return;
@@ -881,6 +939,8 @@ export function createBotTexting(deps: BotTextingDeps) {
         save();
         if (event.status !== "started" || !handed.left) return;
         endSnagWait();
+        // Claude outlived the failed turn, and so did the rest of its queue.
+        if (handed.passed) for (const other of state.handed) delete other.passed;
         if (handed.counted) startTyping(botId);
         else noteRead(botId);
         return;
@@ -1171,7 +1231,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       disposed = true;
       nextOutgoingRetryAt = null;
       stopLine();
-      for (const timer of [retryDrainTimer, snagTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
+      for (const timer of [retryDrainTimer, retryHeldTimer, snagTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
     },
   };
 }

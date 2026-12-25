@@ -41,10 +41,17 @@ export type AgentElementSnapshot = {
   covered?: boolean;
   /** Short description of the element occluding this control's center. */
   coveredBy?: string | null;
+  /**
+   * Only in a whole-page list: whether the element is outside the window until
+   * something scrolls to it. Its presence says `index` counts the whole page.
+   */
+  offscreen?: boolean;
   /** True when the element (or its ancestor) is actively fading out. */
   fadingOut?: boolean;
   /** CDP frameId when collected from a same-site sandboxed (e.g. srcdoc) child frame. */
   cdpFrameId?: string | null;
+  /** Where that frame's content box was when the element was listed. */
+  cdpFrameOrigin?: { x: number; y: number };
   /** CDP backendNodeId when collected from a closed shadow root. */
   cdpBackendNodeId?: number | null;
   checked?: boolean | null;

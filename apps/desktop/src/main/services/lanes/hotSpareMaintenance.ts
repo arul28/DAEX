@@ -3,15 +3,14 @@ import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import {
-  acquireExclusiveLockFile,
+  holdLockFile,
   isHotSparePoolInPlace,
-  isLockFileStale,
   isPathInsideHotSparePool,
   isSpareSlotId,
   quarantineAndRemoveDir,
   readSpareSlotMeta,
   removeGitAdminDirSafe,
-  STALE_CLAIM_LOCK_MS,
+  removeStaleLockFile,
 } from "./hotSpareFs";
 import { findOwnWorktreeRecord, removeLaneTrashInBackground } from "./laneFolderRemoval";
 import type { HotSparePoolConfig, SpareSlotMeta } from "./hotSparePool";
@@ -96,10 +95,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   }
 
   // 1. Clean stale warm.lock.
-  if (fs.existsSync(warmLockPath) && isLockFileStale(warmLockPath, STALE_CLAIM_LOCK_MS)) {
-    fs.rmSync(warmLockPath, { force: true });
-    result.cleanedLocks += 1;
-  }
+  if (removeStaleLockFile(warmLockPath)) result.cleanedLocks += 1;
 
   // 2. Clean stale claim locks and inspect slot entries.
   const validAdminIds = new Set<string>();
@@ -116,9 +112,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     const activeLockedSlotIds = new Set<string>();
     for (const entry of entries) {
       if (entry.isFile() && entry.name.endsWith(".claim.lock")) {
-        const lockPath = path.join(slotsDir, entry.name);
-        if (isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS)) {
-          fs.rmSync(lockPath, { force: true });
+        if (removeStaleLockFile(path.join(slotsDir, entry.name))) {
           result.cleanedLocks += 1;
         } else {
           activeLockedSlotIds.add(entry.name.slice(0, -".claim.lock".length));
@@ -216,16 +210,8 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     const isExcess = !config.enabled || remainingReady > config.targetCount;
     if (!isIdleExpired && !lowDisk && !isExcess) continue;
 
-    const lockPath = slotClaimLockPath(slot.slotId);
-    if (
-      !acquireExclusiveLockFile(
-        lockPath,
-        { pid: process.pid, claimedAt: new Date().toISOString(), laneId: "evict", targetWorktreePath: "" },
-        platform,
-      )
-    ) {
-      continue;
-    }
+    const lock = holdLockFile(slotClaimLockPath(slot.slotId), { laneId: "evict" }, platform);
+    if (!lock) continue;
     try {
       if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
       quarantineAndRemoveDir(slotDirPath(slot.slotId), quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger);
@@ -238,7 +224,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         reason: !config.enabled ? "disabled" : lowDisk ? "low-disk" : isIdleExpired ? "idle-expired" : "excess",
       });
     } finally {
-      fs.rmSync(lockPath, { force: true });
+      lock.release();
     }
   }
 

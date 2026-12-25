@@ -676,6 +676,11 @@ export type CloudKeepAwake = {
   watchPersonSleep(): void;
   /** The server keeps the computer after all (`ade cloud unfreeze`): the Sleep or the delete it prepared does not come. */
   noteKept(): void;
+  /**
+   * The server read this computer asleep at `sleptAt` and woke it. A sleep's freeze from before that ends, one whose
+   * ask lost its answer to the sleep too: a pause of a few seconds looks like none to the watch. A later one holds.
+   */
+  noteSlept(sleptAt: number): void;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -1293,6 +1298,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     askedToSleep = true;
     const rest = pingThroughRestSteps(url);
     const stillIdle = (): boolean => !usedSinceTick && !rest.slept();
+    // This ask's own freeze. The person's Sleep can come at any step and takes the door over (`watchPersonSleep`):
+    // from then on nothing here ends a freeze, or the computer takes work after the backups of that Sleep.
+    let mine: typeof freeze = null;
     try {
       // An image behind its channel's goes first: the update restarts the
       // machine, and the new brain sleeps it once it is idle again. A failed
@@ -1314,8 +1322,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         options.logger?.warn("cloud.idle_use_report_failed", { error: error instanceof Error ? error.message : String(error) });
       });
       await rest.end();
-      // The brain is stopping: nothing to freeze, and nothing to ask.
-      if (disposed) return;
+      // The brain is stopping: nothing to freeze, and nothing to ask. Or the person's own Sleep came during the save,
+      // and may have ended again (`woke`): the computer then gets its full idle wait.
+      if (disposed || freeze || !askedToSleep) return;
       if (rest.slept()) {
         options.logger?.info("cloud.idle_steps_cut_by_sleep", {});
         woke(now(), true);
@@ -1332,9 +1341,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // runs). Someone's work during the look ends the freeze at once
       // (`useEndsFreezeBeforeAsk`) and goes ahead; from the ask on, work is
       // refused at the door with `computer_sleeping`, before it changes anything.
-      // The person's own Sleep came during the save: its watch (`watchPersonSleep`) has the door.
-      if (freeze) return;
-      freeze = newFreeze();
+      mine = freeze = newFreeze();
       freezeCloudComputerForIdleSleep(now(), Math.max(freezeLimitMs, FREEZE_ASK_TIMEOUT_MS) + FREEZE_BACKSTOP_SLACK_MS);
       // Busy is read again too: work that started during the save may not be in it.
       // A timer that changed during the save (a project done opening) is
@@ -1343,6 +1350,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         (busy) => busy.busy || liveWakeAt(busy.nextWakeAt) !== checkedWakeAt,
         () => true,
       );
+      if (freeze && freeze !== mine) return;
       if (usedSinceTick || busyAfterSave) {
         endFreeze("came_work");
         askedToSleep = false;
@@ -1351,7 +1359,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Disposed during the look: the brain is stopping, nothing to ask.
       if (!freeze) return;
       // Its own wake for what nobody else wakes it for, unless a timer already wakes it sooner.
-      if (!await sendRestWake(url)) {
+      const wakeSent = await sendRestWake(url);
+      if (freeze && freeze !== mine) return;
+      if (!wakeSent) {
         endFreeze("came_work");
         askedToSleep = false;
         // The sleep waits one idle stretch, as after work: the next check would
@@ -1401,6 +1411,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       options.logger?.info("cloud.idle_sleep_requested", { idleMs: at - lastBusyAt });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (freeze && freeze !== mine) {
+        options.logger?.info("cloud.idle_sleep_left_to_person_sleep", { error: message });
+        return;
+      }
       // The server sleeps the machine while this ask is still open, so its
       // answer is lost and the ask times out seconds after the next wake. A
       // gap that long means the machine slept: the ask worked.
@@ -1785,10 +1799,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       await Promise.all(pingsOut);
     },
     watchPersonSleep() {
-      // An idle sleep still on its way has its own watch, which sees this sleep too.
-      if (!enabled || disposed || (freeze && !freeze.answered)) return;
-      if (freeze?.watch) clearInterval(freeze.watch);
-      freeze = { ...newFreeze(), answered: true, answeredAt: now(), relayPaused: freeze?.relayPaused ?? false };
+      if (!enabled || disposed) return;
+      // An idle sleep still on its way gives its freeze up: its refusal must not open the door for this sleep.
+      const before = freeze;
+      if (before?.watch) clearInterval(before.watch);
+      freeze = { ...newFreeze(), answered: true, answeredAt: now(), relayPaused: before?.relayPaused ?? false };
+      before?.leaveAsk?.();
       freezeCloudComputerForIdleSleep(now(), freezeLimitMs + FREEZE_BACKSTOP_SLACK_MS);
       watchFreeze();
     },
@@ -1797,6 +1813,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (freeze?.answered) endFreeze("refused");
       // The messages the delete's freeze held go now. An idle sleep still on its way goes on.
       else if (!freeze) woke(now(), false);
+    },
+    noteSlept(sleptAt) {
+      if (!enabled || disposed || freeze?.askedAt == null || freeze.askedAt >= sleptAt) return;
+      endFreeze("woke");
     },
     tick,
   };

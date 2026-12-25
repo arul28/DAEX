@@ -82,7 +82,8 @@ bypass the global 30 s IPC timeout. The chat terminal surface is
 - **Launch** runs the command in a chat-owned terminal, then attaches.
 - **Connect** attaches to an app already exposing a CDP port.
 - **Stop** quits a launched app with its process tree; a connected app is only
-  detached.
+  detached. A launch or connect during `stopping` waits up to 5 s, then replaces
+  the app without `--force`.
 - **Release** happens when the owning chat ends and on lane archive/delete
   (`appControlService.stopForLane`).
 
@@ -93,7 +94,9 @@ bypass the global 30 s IPC timeout. The chat terminal surface is
    and then substitutes the flags in the command (literal placeholder, or the
    variable outside Windows), adds them to a package script or `electron` /
    `npx electron` launch, or for any other launcher only exports the variables
-   (it must forward them).
+   (it must forward them). DAEX's own `npm run dev:desktop` then builds main once,
+   without the watcher, so a rebuild cannot restart the app under test
+   (`ADE_DEV_NO_WATCH=0` turns it back on).
 2. The command runs in the chat's PTY (`terminalSessionId`, `terminalPtyId`).
 3. DAEX polls `http://127.0.0.1:<port>/json` (500 ms, then 2 s once a target is
    picked). `pickCdpTarget` prefers `page`, then `webview`, then any

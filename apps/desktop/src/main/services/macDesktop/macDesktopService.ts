@@ -2243,7 +2243,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       return await recording.startRecording(args);
     },
 
-    async stopRecording(args: { laneId: string; chatSessionId?: string | null; proof?: boolean | null }): Promise<MacDesktopRecordingStatus> {
+    async stopRecording(args: { laneId: string; caption?: string | null; chatSessionId?: string | null; proof?: boolean | null }): Promise<MacDesktopRecordingStatus> {
       assertSupported();
       return await recording.stopRecording(args);
     },

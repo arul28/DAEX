@@ -33,21 +33,21 @@ node scripts/agent-evals/fleet-failures/run.mjs \
   --providers claude \
   --cases 03-ship-poll-flags-no-json-error,05-windows-ps51-json-and-grep \
   --runs 1 \
-  --out /tmp/eval-smoke
+  --out ~/daex-evals/smoke
 
 # Full baseline across Claude (haiku) & Codex (gpt-6-luna) subscriptions
 node scripts/agent-evals/fleet-failures/run.mjs \
-  --providers claude,codex --cases all --runs 1 --out /tmp/eval-baseline
+  --providers claude,codex --cases all --runs 1 --out ~/daex-evals/baseline
 
 # Run a single case or override model / timeout
 node scripts/agent-evals/fleet-failures/run.mjs \
   --providers claude --model claude=sonnet --timeout 240 --cases 01-ship-pending-ci-no-poll
 
 # Re-grade saved runs with $0 model calls after editing graders
-node scripts/agent-evals/fleet-failures/run.mjs --rescore /tmp/eval-baseline
+node scripts/agent-evals/fleet-failures/run.mjs --rescore ~/daex-evals/baseline
 
 # Compare pass rates (%) before vs after editing AGENTS.md / skills / systemPrompt.ts / scripts
-node scripts/agent-evals/fleet-failures/run.mjs --compare /tmp/eval-baseline /tmp/eval-iter1
+node scripts/agent-evals/fleet-failures/run.mjs --compare ~/daex-evals/baseline ~/daex-evals/candidate
 ```
 
 ## Safety & Isolation

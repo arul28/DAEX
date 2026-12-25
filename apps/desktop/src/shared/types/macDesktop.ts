@@ -2355,8 +2355,11 @@ export type MacDesktopServiceApi = {
 
   screenshot(args: MacDesktopScreenshotArgs): Promise<MacDesktopScreenshotResult>;
   startRecording(args: MacDesktopRecordStartArgs): Promise<MacDesktopRecordingStatus>;
-  /** `proof: false` files nothing here (a caller on another machine files it in its own drawer). */
-  stopRecording(args: { laneId: string; chatSessionId?: string | null; proof?: boolean | null }): Promise<MacDesktopRecordingStatus>;
+  /**
+   * `proof: false` files nothing here (a caller on another machine files it in its own drawer).
+   * A `caption` files the video as proof, and replaces the one it started with.
+   */
+  stopRecording(args: { laneId: string; caption?: string | null; chatSessionId?: string | null; proof?: boolean | null }): Promise<MacDesktopRecordingStatus>;
 
   /** The only call that hands out the stream token. */
   startStream(args: MacDesktopStartStreamArgs): Promise<MacDesktopStreamStatus>;
