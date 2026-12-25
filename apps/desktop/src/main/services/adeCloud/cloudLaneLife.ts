@@ -627,11 +627,11 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     Object.assign(stageOf(record, "start") ?? {}, { status: "pending", detail: null, error: null, startedAt: null, endedAt: null });
   };
 
-  /** The step a move is on, or stopped at: the copy once it runs, else the first of the move's own steps that didn't end. */
-  const moveStepOf = (record: JobRecord): CloudLaneJobStageId =>
-    stageOf(record, "copy")?.status === "running"
-      ? "copy"
-      : (["computer", "copy", "remove"] as const).find((id) => !finished(stageOf(record, id))) ?? "remove";
+  /** The step a move is on, or stopped at, as the web names it (`activeStageOf`): the new computer until the copy begins, the old one after it. */
+  const moveStepOf = (record: JobRecord): CloudLaneJobStageId => {
+    const copy = stageOf(record, "copy");
+    return finished(copy) ? "remove" : copy?.status === "running" ? "copy" : "computer";
+  };
 
   /** These steps as before the job began. */
   const resetStages = (record: JobRecord, ids: readonly CloudLaneJobStageId[]): void => {

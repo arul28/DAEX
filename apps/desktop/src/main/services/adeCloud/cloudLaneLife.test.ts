@@ -569,6 +569,15 @@ describe("cloud lane life: the work check", () => {
       const steps = () => job().stages.map((stage) => `${stage.id}:${stage.status}`);
       await lane.changeTier(change as unknown as Parameters<typeof lane.changeTier>[0]);
       await until(() => moves.length === 1);
+      // Its new computer is up and the copy hasn't begun: a stop here is not the copy's.
+      at({ state: "copying", step: "save", copyStarted: false, message: "Saving the chats" });
+      await until(() => steps().includes("computer:done"));
+      offline = true;
+      await until(() => job().phase === "failed");
+      expect(steps()).toEqual(expect.arrayContaining(["computer:failed", "copy:pending"]));
+      offline = false;
+      await lane.retryJob({ jobId: job().jobId });
+
       at({ state: "finishing", step: "register", saveState: "done", cancellable: false });
       await until(() => steps().includes("copy:done"));
       offline = true;
