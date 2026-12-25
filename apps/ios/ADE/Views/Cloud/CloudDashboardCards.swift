@@ -644,32 +644,34 @@ struct CloudIdleDeletingCard: View {
           .padding(.top, 12)
           .transition(.opacity)
         }
-        HStack(spacing: 14) {
-          if let machine {
-            Button("Keep it") { ADEHaptics.light(); Task { await store.keep(machine) } }
-              .buttonStyle(ADEKitButtonStyle(prominent: true))
-              .disabled(store.busy.contains(instanceId))
-          }
-          if !factsOpen {
-            Button {
-              withAnimation(.easeOut(duration: 0.18)) { showsFacts = !factsShown }
-            } label: {
-              HStack(spacing: 4) {
-                Text("What's kept?")
-                Image(systemName: "chevron.down")
-                  .font(.system(size: 10, weight: .semibold))
-                  .rotationEffect(.degrees(factsShown ? 180 : 0))
-              }
-              .font(.footnote.weight(.medium))
-              .foregroundStyle(ADEColor.textSecondary)
-              .frame(minHeight: 36)
-              .contentShape(Rectangle().inset(by: -4))
+        if machine != nil || !factsOpen {
+          HStack(spacing: 14) {
+            if let machine {
+              Button("Keep it") { ADEHaptics.light(); Task { await store.keep(machine) } }
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
+                .disabled(store.busy.contains(instanceId))
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(factsShown ? "Open" : "Closed")
+            if !factsOpen {
+              Button {
+                withAnimation(.easeOut(duration: 0.18)) { showsFacts = !factsShown }
+              } label: {
+                HStack(spacing: 4) {
+                  Text("What's kept?")
+                  Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(factsShown ? 180 : 0))
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ADEColor.textSecondary)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle().inset(by: -4))
+              }
+              .buttonStyle(.plain)
+              .accessibilityValue(factsShown ? "Open" : "Closed")
+            }
           }
+          .padding(.top, 11)
         }
-        .padding(.top, 11)
       }
     }
     .adeKitCard()
